@@ -419,18 +419,23 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
 /// Instance's running Processes that restart on deploy restart. The next deploy renders the same `.env`. Before the
 /// first release it contacts no node and answers `release: pending`.
 pub async fn sync_environment(state: AppState, id: i64) -> JobResult {
-    sync_environment_with(&state, id, None).await
-}
-
-/// [`sync_environment`] sent as the job's named step `step`, so a job that renders the `.env` more than once (a
-/// rollback after a forward write) keeps each order's id when it runs again after a Gateway restart.
-pub async fn sync_environment_step(state: &AppState, id: i64, step: &str) -> JobResult {
-    sync_environment_with(state, id, Some(step)).await
-}
-
-async fn sync_environment_with(state: &AppState, id: i64, step: Option<&str>) -> JobResult {
-    let started = Instant::now();
     let (i, p) = load(id).await?;
+    sync_environment_with(&state, &i, &p, None).await
+}
+
+/// Renders a release's `.env` from the supplied Instance, including any candidate values, in a named step.
+pub(crate) async fn sync_environment_step(state: &AppState, i: &Instance, step: &str) -> JobResult {
+    let p = ops::project_by_id(i.project_id).await?;
+    sync_environment_with(state, i, &p, Some(step)).await
+}
+
+async fn sync_environment_with(
+    state: &AppState,
+    i: &Instance,
+    p: &Project,
+    step: Option<&str>,
+) -> JobResult {
+    let started = Instant::now();
     if i.release_live.is_none() {
         // No release holds a `.env` yet: the first release renders the stored values.
         return Ok(json!({"instance_id": i.id, "release": "pending"}));
@@ -452,7 +457,7 @@ async fn sync_environment_with(state: &AppState, id: i64, step: Option<&str>) ->
     let params = json!({
         "flavor": "production",
         "instance_id": i.id,
-        "application": application(&i, &p),
+        "application": application(i, p),
         "environment": render_env(&i.environment),
         "restart": restart,
     });

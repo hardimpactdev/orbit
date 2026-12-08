@@ -105,7 +105,7 @@ pub(crate) async fn load(id: i64) -> Result<(Instance, Project), String> {
     Ok((i, p))
 }
 
-async fn project_by_id(id: i64) -> Result<Project, String> {
+pub(crate) async fn project_by_id(id: i64) -> Result<Project, String> {
     pdb::get_project_by_id(id)
         .await
         .map_err(db_err)?

@@ -112,13 +112,7 @@ pub async fn job(
 /// `env:update`'s job: writes `set` into the Instance's `.env`, then stores the values the node confirmed. A failed
 /// write or a kept reference stores nothing. The values live only in this task until they are stored.
 pub async fn update(state: AppState, instance_id: i64, set: Map<String, Value>) -> JobResult {
-    let keys: Vec<String> = set.keys().cloned().collect();
-    let edit = Edit {
-        keys,
-        pending: &set,
-        remove: &[],
-    };
-    let out = write(&state, instance_id, "update".into(), edit, false, None).await?;
+    let out = write_pending(&state, instance_id, &set).await?;
     crate::db::transaction(async |_| {
         for (key, value) in &set {
             idb::put_environment(instance_id, key, value).await?;
@@ -140,6 +134,20 @@ pub async fn write_step(
 ) -> JobResult {
     let edit = Edit::stored(keys);
     write(state, instance_id, "update".into(), edit, false, Some(step)).await
+}
+
+/// Writes candidate values to an Instance's `.env` without storing them.
+pub(crate) async fn write_pending(
+    state: &AppState,
+    instance_id: i64,
+    pending: &Map<String, Value>,
+) -> JobResult {
+    let edit = Edit {
+        keys: pending.keys().cloned().collect(),
+        pending,
+        remove: &[],
+    };
+    write(state, instance_id, "update".into(), edit, false, None).await
 }
 
 /// Removes from the Instance's `.env` each line `(key, value)` that Orbit wrote as `KEY=value` (`value` rendered as its

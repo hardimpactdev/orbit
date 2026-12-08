@@ -54,14 +54,13 @@ pub struct NewRoute {
     pub upstream: Option<String>,
 }
 
-/// A running route.update reserves the domain it moves its Route away from until it ends, so its rollback can always
-/// take the domain back. True when such an update of a Route other than parameter `$except` (NULL: any Route) reserves
-/// domain `?1`. A macro, so each query stays one static string.
+/// A running route.update reserves its candidate domain until it can commit the Route change. The Route row reserves
+/// the current domain. True when an update of a Route other than parameter `$except` (NULL: any Route) reserves `?1`.
 macro_rules! reserved_by_update {
     ($except:literal) => {
         concat!(
             "EXISTS (SELECT 1 FROM operations WHERE status = 'running' AND kind = 'route.update'
-             AND json_extract(params, '$.previous.domain') = ?1
+             AND json_extract(params, '$.domain') = ?1
              AND (?",
             $except,
             " IS NULL OR json_extract(params, '$.route_id') != ?",
@@ -253,7 +252,7 @@ mod tests {
     use crate::db;
 
     #[laravel::test(app = crate::app::testing)]
-    async fn a_running_update_reserves_its_previous_domain() {
+    async fn a_running_update_reserves_its_candidate_domain() {
         let now = Utc::now();
         db::insert_node("n1", "h", &[], now).await.unwrap();
         let new = |domain: &str| NewRoute {
@@ -264,7 +263,8 @@ mod tests {
             web_root: None,
             upstream: Some("http://127.0.0.1:9000".into()),
         };
-        let a = insert(&new("new.orbit"), now).await.unwrap().unwrap();
+        let a = insert(&new("old.orbit"), now).await.unwrap().unwrap();
+        let b = insert(&new("other.orbit"), now).await.unwrap().unwrap();
         let op = db::Operation {
             id: uuid::Uuid::new_v4(),
             node: "n1".into(),
@@ -278,21 +278,19 @@ mod tests {
             finished_at: None,
         };
         db::insert_operation(&op).await.unwrap();
-        // No other Route takes the old domain while the update may still roll back to it.
+        // The stored old name and the in-flight new name both stay reserved.
         assert!(insert(&new("old.orbit"), now).await.unwrap().is_none());
-        assert!(domain_taken("old.orbit", None).await.unwrap());
-        // The updating Route itself takes it back.
-        assert!(!domain_taken("old.orbit", Some(a)).await.unwrap());
-        assert!(update(a, "old.orbit", "private", None, now).await.unwrap());
-        assert!(update(a, "new.orbit", "private", None, now).await.unwrap());
-        // Once the update ends, the domain is free.
-        sql("UPDATE operations SET status = 'succeeded'")
+        assert!(insert(&new("new.orbit"), now).await.unwrap().is_none());
+        assert!(!update(b, "new.orbit", "private", None, now).await.unwrap());
+        assert!(!domain_taken("new.orbit", Some(a)).await.unwrap());
+        // A failed update releases its candidate domain.
+        sql("UPDATE operations SET status = 'failed'")
             .unwrap()
             .update()
             .await
             .unwrap();
-        assert!(!domain_taken("old.orbit", None).await.unwrap());
-        assert!(insert(&new("old.orbit"), now).await.unwrap().is_some());
+        assert!(!domain_taken("new.orbit", None).await.unwrap());
+        assert!(insert(&new("new.orbit"), now).await.unwrap().is_some());
     }
 
     #[laravel::test(app = crate::app::testing)]

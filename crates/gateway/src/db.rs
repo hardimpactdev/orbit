@@ -703,41 +703,43 @@ pub async fn last_instance_operation(
 
 /// Records an Operation's outcome and forgets its steps ([`put_operation_step`]).
 pub async fn finish_operation(op: &Operation) -> Result<()> {
-    crate::db::transaction(async |_| {
-        sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5 WHERE id = ?1")?
+    crate::db::transaction(async |_| finish_operation_in_tx(op).await).await
+}
+
+/// Records an Operation's outcome in the caller's transaction.
+pub(crate) async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
+    sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5 WHERE id = ?1")?
+        .bind(op.id.to_string())
+        .bind(op.status.as_str())
+        .bind(op.result.as_ref().map(|v| v.to_string()))
+        .bind(&op.error)
+        .bind(op.finished_at.map(ts))
+        .update()
+        .await?;
+    // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
+    if let Some(settled) = op.status.settled_phase() {
+        sql("UPDATE operation_progress SET state = ?2, updated_at = ?3 WHERE operation_id = ?1 AND state = 'running'")?
             .bind(op.id.to_string())
-            .bind(op.status.as_str())
-            .bind(op.result.as_ref().map(|v| v.to_string()))
-            .bind(&op.error)
-            .bind(op.finished_at.map(ts))
+            .bind(settled)
+            .bind(ts(op.finished_at.unwrap_or_else(Utc::now)))
             .update()
             .await?;
-        // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
-        if let Some(settled) = op.status.settled_phase() {
-            sql("UPDATE operation_progress SET state = ?2, updated_at = ?3 WHERE operation_id = ?1 AND state = 'running'")?
-                .bind(op.id.to_string())
-                .bind(settled)
-                .bind(ts(op.finished_at.unwrap_or_else(Utc::now)))
-                .update()
-                .await?;
+    }
+    realtime::updated(Record::Operation(op.id)).await?;
+    let id = op.id;
+    laravel::db::after_commit(move || async move {
+        // The Operation ended: its holds go, and every waiter checks again.
+        if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
+            state.locks.release(id);
         }
-        realtime::updated(Record::Operation(op.id)).await?;
-        let id = op.id;
-        laravel::db::after_commit(move || async move {
-            // The Operation ended: its holds go, and every waiter checks again.
-            if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
-                state.locks.release(id);
-            }
-            Ok(())
-        })
-        .await?;
-        sql("DELETE FROM operation_steps WHERE operation = ?1")?
-            .bind(op.id.to_string())
-            .delete()
-            .await?;
         Ok(())
     })
-    .await
+    .await?;
+    sql("DELETE FROM operation_steps WHERE operation = ?1")?
+        .bind(op.id.to_string())
+        .delete()
+        .await?;
+    Ok(())
 }
 
 /// One step a running Operation finished: its result and when it was done.

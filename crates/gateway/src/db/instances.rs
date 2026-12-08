@@ -232,6 +232,7 @@ pub(crate) async fn put_environment(id: i64, key: &str, value: &Value) -> Result
 }
 
 /// Removes one stored `.env` key from an Instance.
+#[cfg(test)]
 pub(crate) async fn delete_environment(id: i64, key: &str) -> Result<()> {
     sql("DELETE FROM instance_environment WHERE instance_id = ?1 AND key = ?2")?
         .bind(id)

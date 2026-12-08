@@ -443,18 +443,63 @@ where
 }
 
 fn spawn(mut op: Operation, job: impl Future<Output = JobResult> + Send + 'static) {
+    let id = op.id;
+    spawn_job(id, async move {
+        finish(&mut op, job.await).await;
+    });
+}
+
+/// Runs node work first, then commits the candidate records and the Operation's success together.
+pub(crate) fn run_committing<T, Job, Commit>(
+    state: &AppState,
+    mut op: Operation,
+    job: impl FnOnce(AppState) -> Job,
+    commit: impl FnOnce(T) -> Commit + Send + 'static,
+) where
+    T: Send + 'static,
+    Job: Future<Output = Result<T, String>> + Send + 'static,
+    Commit: Future<Output = db::Result<Value>> + Send + 'static,
+{
+    let job = job(state.clone());
+    spawn_job(op.id, async move {
+        let error = match job.await {
+            Ok(candidate) => {
+                let result = db::transaction(async |_| {
+                    let result = commit(candidate).await?;
+                    conclude(&mut op, Ok(result));
+                    db::finish_operation_in_tx(&op).await
+                })
+                .await;
+                match result {
+                    Ok(()) => return,
+                    Err(error) => {
+                        if let Err(release) = interrupt::release(&op).await {
+                            tracing::error!(%release, id = %op.id, "release records after commit failed");
+                        }
+                        db_err(error)
+                    }
+                }
+            }
+            Err(error) => error,
+        };
+        finish(&mut op, Err(error)).await;
+    });
+}
+
+fn spawn_job(operation: Uuid, job: impl Future<Output = ()> + Send + 'static) {
     let steps = Steps {
-        operation: op.id,
+        operation,
         sent: Mutex::default(),
     };
     // laravel's task carries the application context, so the job's queries reach the database.
-    // A stop does not wait for the job: the next start resumes it from the orders it sent.
-    laravel::task::spawn(STEPS.scope(steps, async move {
-        conclude(&mut op, job.await);
-        if let Err(err) = db::finish_operation(&op).await {
-            tracing::error!(%err, id = %op.id, "store operation outcome");
-        }
-    }));
+    laravel::task::spawn(STEPS.scope(steps, job));
+}
+
+async fn finish(op: &mut Operation, outcome: JobResult) {
+    conclude(op, outcome);
+    if let Err(err) = db::finish_operation(op).await {
+        tracing::error!(%err, id = %op.id, "store operation outcome");
+    }
 }
 
 /// Ends `op` with its job's outcome and logs it. Failure text and the named command-output fields in
@@ -476,6 +521,7 @@ fn conclude(op: &mut Operation, outcome: JobResult) {
         }
         Err(error) => {
             op.status = Status::Failed;
+            op.result = None;
             op.error = Some(orbit_redact::redact_credentials(&error));
         }
     }

@@ -129,6 +129,214 @@ fn app_url(i: &idb::Instance) -> &Value {
     &i.environment["APP_URL"]
 }
 
+#[derive(Clone, Copy)]
+enum InterruptedChange {
+    Create,
+    Update,
+    Target,
+}
+
+fn retry_interrupted_change(change: InterruptedChange) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (method, uri, body, id, route_id, before_route, before_instance) =
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&first).await;
+            let (method, uri, body, instance, route) = match change {
+                InterruptedChange::Create => {
+                    let i = dev_instance_without_route(&agent).await;
+                    (
+                        Method::POST,
+                        "/api/v1/routes".into(),
+                        json!({"domain": "store.orbit", "instance_id": i}),
+                        i,
+                        None,
+                    )
+                }
+                InterruptedChange::Update => {
+                    let (i, r) = dev_instance_with_route(&agent).await;
+                    (
+                        Method::PATCH,
+                        format!("/api/v1/routes/{r}"),
+                        json!({"domain": "store.orbit"}),
+                        i,
+                        Some(r),
+                    )
+                }
+                InterruptedChange::Target => {
+                    let (old, r) = dev_instance_with_route(&agent).await;
+                    let project = idb::get(old).await.unwrap().unwrap().project_id;
+                    idb::set_status(old, idb::status::FAILED, Utc::now())
+                        .await
+                        .unwrap();
+                    let i = second_dev_instance(project, "replacement", "10.253.0.21").await;
+                    (
+                        Method::PUT,
+                        format!("/api/v1/routes/{r}/target"),
+                        json!({"instance_id": i}),
+                        i,
+                        Some(r),
+                    )
+                }
+            };
+            let before_route = match route {
+                Some(r) => rdb::get(r).await.unwrap(),
+                None => None,
+            };
+            let before_instance = idb::get(instance).await.unwrap().unwrap();
+            // The node accepts Caddy and .env. The Gateway stops after instance.env reaches the node
+            // and before the Gateway sees its receipt.
+            agent.hold_kind(action::INSTANCE_DEV_ENV);
+            let (status, res) = call(&s, method.clone(), &uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            agent.wait_for_held_receipt().await;
+            let op = &res["data"];
+            (
+                method,
+                uri,
+                body,
+                op["id"].as_str().unwrap().to_owned(),
+                op["input"]["route_id"].as_i64().unwrap(),
+                before_route,
+                before_instance,
+            )
+        }));
+    drop(first);
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let s = state(&second).await;
+        crate::operations::resume(&s).await.unwrap();
+        let interrupted = finished(&s, &id).await;
+        assert_eq!(interrupted["status"], "failed");
+        assert_eq!(interrupted["error"], crate::operations::interrupt::ERROR);
+        assert!(agent.resent().is_empty());
+        let route = rdb::get(route_id).await.unwrap().unwrap();
+        if let Some(before) = before_route {
+            assert_eq!(route, before);
+        } else {
+            assert_eq!(route.status, "failed");
+            assert_eq!(route.domain, "store.orbit");
+            assert_eq!(route.instance_id, Some(before_instance.id));
+        }
+        let instance = idb::get(before_instance.id).await.unwrap().unwrap();
+        assert_eq!(instance.domain, before_instance.domain);
+        assert_eq!(instance.environment, before_instance.environment);
+
+        crate::presence::test_seen("prod", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let (status, retry) = call(&s, method, &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
+        let retry_id = retry["data"]["id"].as_str().unwrap();
+        assert_ne!(retry_id, id);
+        assert_eq!(retry["data"]["input"]["route_id"], route_id);
+        let done = finished(&s, retry_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["app_url_written"], true, "{done}");
+        if matches!(change, InterruptedChange::Target) {
+            assert_eq!(done["result"]["changed"], true);
+        }
+        let runs = agent.runs();
+        let retry_runs: Vec<_> = runs
+            .iter()
+            .filter(|r| r.order.starts_with(retry_id))
+            .collect();
+        assert_eq!(
+            retry_runs
+                .iter()
+                .map(|r| r.kind.as_str())
+                .collect::<Vec<_>>(),
+            [
+                action::ROUTE_CADDY_CONVERGE,
+                action::INSTANCE_SYNC_ENVIRONMENT,
+                action::INSTANCE_DEV_ENV
+            ]
+        );
+        let domain = if matches!(change, InterruptedChange::Target) {
+            "shop.orbit"
+        } else {
+            "store.orbit"
+        };
+        assert_eq!(retry_runs[0].params["sites"][0]["domain"], domain);
+        assert_eq!(retry_runs[0].params["sites"][0]["instance_id"], instance.id);
+        assert_eq!(
+            retry_runs[1].params["set"][0]["value"],
+            format!("https://{domain}")
+        );
+        assert_eq!(retry_runs[2].params["domain"], domain);
+        let route = rdb::get(route_id).await.unwrap().unwrap();
+        assert_eq!(route.domain, domain);
+        assert_eq!(route.status, "active");
+        assert_eq!(route.instance_id, Some(instance.id));
+        let instance = idb::get(instance.id).await.unwrap().unwrap();
+        assert_eq!(instance.domain.as_deref(), Some(domain));
+        assert_eq!(app_url(&instance), &json!(format!("https://{domain}")));
+    }));
+}
+
+#[test]
+fn an_interrupted_route_create_leaves_instance_rows_and_retries_all_node_work() {
+    retry_interrupted_change(InterruptedChange::Create);
+}
+
+#[test]
+fn an_interrupted_route_update_leaves_rows_and_retries_all_node_work() {
+    retry_interrupted_change(InterruptedChange::Update);
+}
+
+#[test]
+fn an_interrupted_route_target_set_leaves_rows_and_retries_all_node_work() {
+    retry_interrupted_change(InterruptedChange::Target);
+}
+
+#[test]
+fn rollback_restores_the_dev_env_saved_for_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, params| {
+        if kind == action::INSTANCE_DEV_ENV && params["domain"] == "store.orbit" {
+            return Err("dev env failed after saving the domain".into());
+        }
+        Ok(json!({}))
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, r) = dev_instance_with_route(&agent).await;
+        idb::set_power(i, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/routes/{r}"),
+            Some(json!({"domain": "store.orbit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        let runs = agent.runs();
+        assert!(
+            runs.iter()
+                .all(|r| r.kind != action::INSTANCE_SYNC_ENVIRONMENT)
+        );
+        let saved: Vec<_> = runs
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_DEV_ENV)
+            .map(|r| &r.params["domain"])
+            .collect();
+        assert_eq!(saved, [&json!("store.orbit"), &json!("shop.orbit")]);
+    }));
+}
+
 /// A new domain becomes the Instance's APP_URL: stored, and written to its `.env` after Caddy serves the new name.
 #[test]
 fn a_domain_change_writes_the_new_app_url() {
@@ -663,6 +871,18 @@ fn a_busy_route_refuses_only_its_own_operations() {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{update}");
         wait_pending(&agent, 1).await;
+        let id = update["data"]["id"].as_str().unwrap();
+        let checkpoints: i64 = db::sql("SELECT COUNT(*) FROM operation_steps WHERE operation = ?1")
+            .unwrap()
+            .bind(id)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            checkpoints, 0,
+            "an in-flight Route update has no resume steps"
+        );
         let (status, busy) = call(
             &s,
             Method::PATCH,
