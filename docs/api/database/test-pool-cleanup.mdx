@@ -36,7 +36,7 @@ description: "Reset expired (or forced) leased test databases on the server and 
 | `409` | `database.test_pool_missing` | The database connection has no provisioned test database pool. |
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
-| `409` | `operation.target_busy` | The database connection is busy (`pending`, `removing`, or importing). |
+| `409` | `operation.target_busy` | The database connection is busy (`pending`, `removing`, or importing), or another Operation owns its database server. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another cleanup request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — unknown body field or invalid `Idempotency-Key`. |
 | `422` | `database.driver_unsupported` | The database server engine does not support test database pools. |

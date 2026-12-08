@@ -14,7 +14,7 @@ description: "Check fields on a managed database connection. Managed connections
   - An empty object, any unknown field, or a value of the wrong type returns `422` (`validation.failed`).
 - **Guards**:
   - The database connection and its backing server must exist (`404 not_found`).
-  - The database must not be `pending`, `removing`, or importing (`409 operation.target_busy`).
+  - The database must not be `pending`, `removing`, or importing, and no other Operation may own its backing database server (`409 operation.target_busy`).
 - **Execution**:
   1. Compares each supplied field against the stored managed connection (`node` against the server's node name and `port` against the server's port).
   2. Managed PostgreSQL, MySQL, and Valkey connections keep their identity and credentials. If any supplied field differs from the stored value, Orbit refuses with `409` (`database.server_connection_managed`); create a new connection and move its consumers instead.
@@ -38,7 +38,7 @@ description: "Check fields on a managed database connection. Managed connections
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No database connection has this slug, or its backing server is missing. |
 | `409` | `database.server_connection_managed` | One or more supplied fields differ from the managed connection's stored values. |
-| `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing. |
+| `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing, or another Operation owns its database server. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.update` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is not a JSON object, supplies no fields, includes an unknown field, has an invalid field value, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

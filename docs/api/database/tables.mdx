@@ -14,7 +14,7 @@ description: "List a database's tables, or include each table's column definitio
 - **Guards**:
   - The database connection, its server, and its hosting node must exist (`404 not_found`).
   - The database connection must use a SQL engine (`pgsql` or `mysql`); Valkey (`redis`) returns `422 database.driver_unsupported`.
-  - The database must not be `pending`, `removing`, or importing (`409 operation.target_busy`) and must be `active` (`409 database.connection_inactive`).
+  - The database must not be `pending`, `removing`, or importing, and no other Operation may own its backing database server (`409 operation.target_busy`); the database must be `active` (`409 database.connection_inactive`).
   - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds while the heartbeat subscriber is current (`503 node.liveness_unknown` when liveness cannot be judged, `409 database.node_offline` when offline).
   - The database server must have a recorded private address (`409 database.server_inactive`).
 - **Execution**:
@@ -44,7 +44,7 @@ description: "List a database's tables, or include each table's column definitio
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No database connection has this slug, or its server or node is missing. |
-| `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing. |
+| `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing, or another Operation owns its database server. |
 | `409` | `database.connection_inactive` | The database is not `active`. |
 | `409` | `database.server_inactive` | The database server has no recorded private address yet. |
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |

@@ -20,7 +20,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 
 - **Guards**:
   - The database connection, its server, and its hosting node must exist (`404 not_found`).
-  - The database must not be `pending`, `removing`, or already importing (`409 operation.target_busy`).
+  - The database must not be `pending`, `removing`, or already importing, and no other Operation may own its backing database server (`409 operation.target_busy`).
   - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds while the heartbeat subscriber is current (`503 node.liveness_unknown` when liveness cannot be judged, `409 database.node_offline` when offline).
   - Both the database and its server must be `active`, and the engine must be `pgsql` or `mysql` (`422 database.import_unsupported`; Valkey `redis` connections are refused). The server must also have a recorded private address (`409 database.server_inactive`).
   - Only one import runs per database at a time. While an import holds the database, no other import, query, table read, update, user creation, or destroy is admitted (`409 operation.target_busy`).
@@ -61,7 +61,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 | `400` | `database.import_upload_failed` | The request body ended before the upload completed. |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No database connection has this slug, or its server or node is missing. |
-| `409` | `operation.target_busy` | The database is `pending`, `removing`, or already importing. |
+| `409` | `operation.target_busy` | The database is `pending`, `removing`, or already importing, or another Operation owns its database server. |
 | `409` | `database.server_inactive` | The database server has no recorded private address yet. |
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |

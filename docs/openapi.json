@@ -4440,7 +4440,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, `database.server_slug_conflict`, `database.server_port_in_use`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, `database.server_slug_conflict`, `database.server_port_in_use`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4558,7 +4558,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.server_inactive`, `database.server_in_use`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.server_inactive`, `database.server_in_use`, `database.node_role_missing`, `database.node_offline`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4622,7 +4622,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.server_in_use`, `database.server_busy`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.server_in_use`, `database.server_busy`, `database.node_role_missing`, `database.node_offline`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4834,7 +4834,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.slug_conflict`, `database.name_conflict`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.slug_conflict`, `database.name_conflict`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4961,7 +4961,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.slug_conflict`, `database.name_conflict`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.slug_conflict`, `database.name_conflict`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
