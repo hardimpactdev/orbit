@@ -164,6 +164,63 @@ async fn create_admits_the_default_and_keeps_its_env_secret(app: Application) {
     assert_eq!(code(&again), "instance.placement_conflict");
 }
 
+/// Orbit's `CreateRouteAction::ensureForInstance` on every retry: a failed create whose Route was destroyed gets its
+/// Route again when retried, so it never ends active with a domain and `APP_URL` but no Route. When another Route now
+/// holds the domain, the retry is `409 route.domain_conflict` and changes nothing.
+#[laravel::test(app = crate::app::testing)]
+async fn create_retry_records_the_route_again_after_it_was_destroyed(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    project(&s, "shop", "laravel-app").await;
+    let req = json!({"project": "shop", "node": "dev", "name": "default", "domain": "shop.orbit"});
+    let (status, first) = create(&s, req.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let id = first["data"]["input"]["instance_id"].as_i64().unwrap();
+    settle(&s, &first["data"]).await;
+    assert_eq!(idb::get(id).await.unwrap().unwrap().status, status::FAILED);
+    let failed = crate::db::routes::for_instance(id).await.unwrap();
+    assert_eq!(failed[0].status, "failed");
+    crate::db::routes::delete(failed[0].id).await.unwrap();
+
+    // Another Route took the domain: the retry is refused and the Instance stays failed, without a Route.
+    let other = crate::db::routes::insert(
+        &crate::db::routes::NewRoute {
+            domain: "shop.orbit".into(),
+            publication: "private".into(),
+            node: "dev".into(),
+            instance_id: None,
+            web_root: Some("/srv/www".into()),
+            upstream: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (status, refused) = create(&s, req.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(code(&refused), "route.domain_conflict");
+    assert_eq!(idb::get(id).await.unwrap().unwrap().status, status::FAILED);
+    assert!(
+        crate::db::routes::for_instance(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    crate::db::routes::delete(other).await.unwrap();
+
+    // The domain is free again: the retry records the Instance's Route as pending.
+    let (status, retried) = create(&s, req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{retried}");
+    assert_eq!(retried["data"]["input"]["instance_id"].as_i64(), Some(id));
+    let routes = crate::db::routes::for_instance(id).await.unwrap();
+    assert_eq!(routes.len(), 1, "{routes:?}");
+    assert_eq!(routes[0].domain, "shop.orbit");
+    assert_eq!(routes[0].node, "dev");
+    assert_eq!(routes[0].publication, "private");
+    settle(&s, &retried["data"]).await;
+}
+
 /// Ported from `php:StartDevelopmentInstanceCreateAction::assertRetry`: retrying the same create returns the same
 /// Instance/Operation (or retries a failed create on the same Instance) instead of failing with `instance.exists`;
 /// differing placement is `instance.placement_conflict` and a removing Instance is `instance.removal_conflict`.

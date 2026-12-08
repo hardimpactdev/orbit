@@ -550,6 +550,41 @@ async fn claim_create_route(
     Ok(Some(claim))
 }
 
+/// Records the create's Route for `domain` on `node` as `pending` (Orbit's `CreateRouteAction::ensureForInstance`, run on
+/// every create and retry of an Instance that is not active), unless the Instance already holds one for it: a retry
+/// after the failed Route was destroyed gets it again, so the Instance does not end active with a domain and `APP_URL`
+/// but no Route. The domain passed [`crate::api::routes::assert_domain_available`]; another Route holding it is
+/// `409 route.domain_conflict`.
+async fn ensure_create_route(
+    state: &AppState,
+    instance_id: i64,
+    node: &str,
+    domain: &str,
+    held: &[rdb::Route],
+) -> ApiResult<()> {
+    if held.iter().any(|r| r.domain == domain) {
+        return Ok(());
+    }
+    let suffix = format!(".{}", state.domain_suffix);
+    let route = NewRoute {
+        domain: domain.to_owned(),
+        publication: if domain.ends_with(&suffix) {
+            "private"
+        } else {
+            "public"
+        }
+        .into(),
+        node: node.to_owned(),
+        instance_id: Some(instance_id),
+        web_root: None,
+        upstream: None,
+    };
+    match rdb::insert(&route, Utc::now()).await? {
+        Some(_) => Ok(()),
+        None => Err(crate::api::routes::domain_conflict(domain)),
+    }
+}
+
 enum CreateOutcome {
     Start(i64, db::Operation, Option<crate::converge::Claim>),
     Replay(db::Operation),
@@ -643,6 +678,10 @@ async fn create(
                         c.domain.is_some() || !routes.is_empty(),
                     )
                     .await?;
+                    if let Some(domain) = &c.domain {
+                        ensure_create_route(&state, existing.id, &existing.node, domain, &routes)
+                            .await?;
+                    }
                     let op = operations::record(&existing.node, ops::CREATE, input).await?;
                     return Ok(CreateOutcome::Start(existing.id, op, claim));
                 }
@@ -687,6 +726,10 @@ async fn create(
                     .await?;
                     let now = Utc::now();
                     idb::set_status(existing.id, status::CREATING, now).await?;
+                    if let Some(domain) = &c.domain {
+                        ensure_create_route(&state, existing.id, &existing.node, domain, &routes)
+                            .await?;
+                    }
                     for r in routes {
                         if r.status == "failed" {
                             rdb::set_status(r.id, "pending", now).await?;
@@ -746,23 +789,7 @@ async fn create(
         }
         let claim = if let Some(domain) = &c.domain {
             let claim = claim_create_route(&state, &instance.node, true).await?;
-            let suffix = format!(".{}", state.domain_suffix);
-            let route = NewRoute {
-                domain: domain.clone(),
-                publication: if domain.ends_with(&suffix) {
-                    "private"
-                } else {
-                    "public"
-                }
-                .into(),
-                node: instance.node.clone(),
-                instance_id: Some(instance.id),
-                web_root: None,
-                upstream: None,
-            };
-            if rdb::insert(&route, Utc::now()).await?.is_none() {
-                return Err(crate::api::routes::domain_conflict(domain));
-            }
+            ensure_create_route(&state, instance.id, &instance.node, domain, &[]).await?;
             claim
         } else {
             None
