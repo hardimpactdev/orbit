@@ -356,10 +356,15 @@ fn own_machine_id(project: &str, name: &str) -> Result<(), String> {
     )
 }
 
-/// Starts the container. A copy of `unshift`'s seed first has its files shifted back by the seed's ID map (Orbit's
-/// `unshift`): Incus copies them as they are on disk but drops the copy's record of the map, so the first start would
-/// shift them again from the wrong base. A failed unshift deletes the copy, as in Orbit.
+/// Starts the container. A stopped container gets `systemd-networkd-wait-online.service` masked to `/dev/null` before
+/// boot (covering cached images and seed snapshots made before the image mask, as Orbit's `instance.prepare` and
+/// `instance-container-phase.yml` do). A copy of `unshift`'s seed first has its files shifted back by the seed's ID map
+/// (Orbit's `unshift`): Incus copies them as they are on disk but drops the copy's record of the map, so the first start
+/// would shift them again from the wrong base. A failed unshift deletes the copy, as in Orbit.
 fn start_container(project: &str, name: &str, unshift: Option<&str>) -> Result<(), String> {
+    if incus::instance(project, name)?.is_some_and(|c| c.status != "Running") {
+        incus::mask_wait_online(project, name)?;
+    }
     let mut order = json!({"state": "running"});
     if let Some(source) = unshift {
         order["unshift"] = json!({"project": project, "instance": source});

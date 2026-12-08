@@ -28,11 +28,18 @@ install -d -o agent -g www-data -m 2770 {{vp_home}}/cache
 for part in bin js_runtime node_modules recipe config.json; do
     ln -s {{shared_vp_home}}/$part {{vp_home}}/$part
 done
-{{apt_proxy}}echo 'proc /proc proc defaults,hidepid=invisible 0 0' >> /etc/fstab
+{{apt_proxy}}mkdir -p /etc/netplan
+printf '# Managed by Orbit.\nnetwork:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n      dhcp4-overrides:\n        use-dns: false\n        use-domains: false\n' > /etc/netplan/90-{{prefix}}-no-dns.yaml
+chmod 0600 /etc/netplan/90-{{prefix}}-no-dns.yaml
+mkdir -p /etc/systemd/resolved.conf.d
+printf '# Managed by Orbit.\n[Resolve]\nDNS=\nFallbackDNS=\n' > /etc/systemd/resolved.conf.d/90-{{prefix}}-no-dns.conf
+chmod 0644 /etc/systemd/resolved.conf.d/90-{{prefix}}-no-dns.conf
+echo 'proc /proc proc defaults,hidepid=invisible 0 0' >> /etc/fstab
 printf '# Managed by Orbit.\nuser.max_user_namespaces = 0\n' > /etc/sysctl.d/90-{{prefix}}-no-userns.conf
 mkdir -p /etc/systemd/system.conf.d
 printf '# Managed by Orbit.\n[Manager]\nDefaultEnvironment={{systemd_environment}}\n' > /etc/systemd/system.conf.d/90-{{prefix}}-runtime.conf
 printf '# Managed by Orbit.\nexport {{shell_environment}}\n' > /etc/profile.d/90-{{prefix}}-runtime.sh
+systemctl mask systemd-networkd-wait-online.service
 apt-get clean
 find /var/lib/apt/lists -mindepth 1 -delete
 truncate --size 0 /etc/machine-id

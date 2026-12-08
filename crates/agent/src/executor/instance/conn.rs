@@ -123,7 +123,7 @@ fn session_id(id: &str) -> bool {
 /// The unit that runs the server as `agent`.
 pub fn unit(id: u64, conn: &Conn) -> String {
     format!(
-        "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter=network-online.target\nWants=network-online.target\n\n\
+        "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter=network.target\n\n\
          [Service]\nUser=agent\nEnvironment=HOME={HOME}\nWorkingDirectory={workspace}\n\
          ExecStart={BINARY} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
          Restart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
@@ -648,6 +648,13 @@ mod tests {
         assert!(u.contains("User=agent\n"));
         assert!(u.contains("WantedBy=multi-user.target"));
         assert_ne!(unit(13, &conn()), u, "a copy has its own state folder");
+    }
+
+    #[test]
+    fn the_unit_orders_after_network_target_without_network_online() {
+        let u = unit(12, &conn());
+        assert!(u.contains("After=network.target\n"), "{u}");
+        assert!(!u.contains("network-online.target"), "{u}");
     }
 
     #[test]

@@ -24,7 +24,7 @@ use super::super::render::{self, Names};
 use super::super::{
     AGENT_UID, APP_GID, WORKSPACE, address, as_agent, bridge_gateway, create_from_image, exec,
     fetch, git_error, incus, machine::mirror_has_first_parent, own_machine_id, pull_file,
-    push_file, snapshot, stability, start_container, wait_active, wait_systemd,
+    push_file, snapshot, stability, start_container, wait_active,
 };
 use super::ReleaseParams;
 use super::flow::{Inventory, Journal, Record, Releases, Unit, UnitState, short};
@@ -663,10 +663,9 @@ impl<'a> Node<'a> {
         Ok(incus::instance(&self.project, name)?.map(|c| c.status))
     }
 
-    /// Starts `name` and waits for its systemd; `degraded` counts as up.
+    /// Starts `name` (masking `systemd-networkd-wait-online.service` if stopped) and waits for its systemd; `degraded` counts as up.
     fn start(&self, name: &str) -> Result<(), String> {
-        incus::ensure(&self.project, name, 120, json!({"state": "running"}))?;
-        wait_systemd(&self.project, name)
+        start_container(&self.project, name, None)
     }
 
     /// The `.env`, FrankenPHP's configuration and unit, the Processes and the Schedules' timers (installed stopped and

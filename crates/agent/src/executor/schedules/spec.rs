@@ -163,7 +163,7 @@ pub fn render(input: &Intent, paths: &Paths) -> Result<Artifacts, ScheduleError>
     .join(" ");
     let login = if context.login_shell { " --login" } else { "" };
     let service = format!(
-        "[Unit]\nDescription=Orbit Schedule {id}\n{marker}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nUser={user}\nGroup={group}\nWorkingDirectory={directory}\nExecStart={exec}{login} {script_path}\nTimeoutStartSec={timeout}\n{stop_post}\n",
+        "[Unit]\nDescription=Orbit Schedule {id}\n{marker}\nAfter=network.target\n\n[Service]\nType=oneshot\nUser={user}\nGroup={group}\nWorkingDirectory={directory}\nExecStart={exec}{login} {script_path}\nTimeoutStartSec={timeout}\n{stop_post}\n",
         marker = unit_marker(id),
         stop_post = stop_post(&paths.runs, id),
         group = context.group,

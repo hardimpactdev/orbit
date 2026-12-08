@@ -809,3 +809,19 @@ fn release_definitions_install_every_timer_stopped() {
     assert_eq!(fixture.state("is-active"), "inactive");
     assert_eq!(fixture.t.installed_ids().unwrap(), [OTHER]);
 }
+
+#[test]
+fn schedule_service_orders_after_network_target_without_network_online() {
+    let f = Fixture::new();
+    let rendered = spec::render(&f.input, &f.paths()).expect("render schedule");
+    assert!(
+        rendered.service.contains("After=network.target\n"),
+        "{}",
+        rendered.service
+    );
+    assert!(
+        !rendered.service.contains("network-online.target"),
+        "{}",
+        rendered.service
+    );
+}

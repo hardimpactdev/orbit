@@ -235,8 +235,29 @@ pub fn prepare(s: &Settings, flavor: Flavor) -> String {
     ImageBuild::from_settings(s, flavor).render_prepare(s.instance_proxy.as_deref().unwrap_or(""))
 }
 
+/// The two container no-DNS files written into the Instance image and converged onto existing
+/// containers (Orbit's `InstanceImage::egress`): netplan ignores DHCP DNS/domains on `eth0` and
+/// `systemd-resolved` clears global and fallback resolvers so direct lookups fail at once instead
+/// of waiting for a server the bridge does not answer for.
+pub fn container_no_dns_files(prefix: &str) -> [(String, &'static str, &'static str); 2] {
+    [
+        (
+            format!("/etc/netplan/90-{prefix}-no-dns.yaml"),
+            "0600",
+            "# Managed by Orbit.\nnetwork:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n      dhcp4-overrides:\n        use-dns: false\n        use-domains: false\n",
+        ),
+        (
+            format!("/etc/systemd/resolved.conf.d/90-{prefix}-no-dns.conf"),
+            "0644",
+            "# Managed by Orbit.\n[Resolve]\nDNS=\nFallbackDNS=\n",
+        ),
+    ]
+}
+
 /// What [`Step::InstanceImage`] needs to build the node's Instance image once the bridge (and
-/// therefore the node's egress proxy address `http://<gateway>:3128`) exists.
+/// therefore the node's egress proxy address `http://<gateway>:3128`) exists. Carries the embedded
+/// `prepare` and `build_script` templates so `check::plan_digest` changes whenever the image
+/// definition changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageBuild {
     pub project: String,
@@ -250,6 +271,8 @@ pub struct ImageBuild {
     pub path: String,
     pub vp_home: String,
     pub apt_egress_conf: String,
+    pub prepare: &'static str,
+    pub build_script: &'static str,
 }
 
 impl ImageBuild {
@@ -266,6 +289,8 @@ impl ImageBuild {
             path: path(s, flavor),
             vp_home: vp_home(s),
             apt_egress_conf: apt_egress_conf(s),
+            prepare: PREPARE,
+            build_script: IMAGE,
         }
     }
 
@@ -676,11 +701,14 @@ pub fn converge(host: &Host) -> Result<bool, String> {
     Ok(changes > 0)
 }
 
-/// Converges `NO_PROXY` / `no_proxy` on every existing container in `host.project`: reads each
-/// container's attached ACL endpoints and Orbit-managed `/etc/hosts` names, updates its container
-/// `environment.NO_PROXY` / `environment.no_proxy` and `99-` guest drop-ins, and for running
-/// containers updates systemd's manager environment and restarts active `<prefix>-*.service` units
-/// when changed.
+/// Converges existing containers in `host.project`:
+/// 1. Ensures the no-DNS netplan/resolved files and `systemd-networkd-wait-online.service` mask
+///    are in place (reloading systemd and restarting `systemd-resolved` if active on running
+///    containers when changed).
+/// 2. Re-composes `NO_PROXY` / `no_proxy` from each container's attached ACL endpoints and
+///    Orbit-managed `/etc/hosts` names, updates its container `environment.NO_PROXY` / `no_proxy`
+///    and `99-` guest drop-ins, and for running containers updates systemd's manager environment
+///    and restarts active `<prefix>-*.service` units when changed.
 ///
 /// Any read error on an ACL or `/etc/hosts` (anything other than an explicit "missing" answer:
 /// HTTP 404 for an ACL, `state == "absent"` for `/etc/hosts`) leaves that container's `NO_PROXY`
@@ -699,6 +727,9 @@ fn converge_existing_instances(host: &Host, gateway: &str) -> Result<bool, Strin
         items,
         host,
         gateway,
+        |name, running| {
+            converge_container_no_dns(&host.egress.prefix, &host.project, name, running)
+        },
         |acl| {
             let acl_path = format!("/1.0/network-acls/{acl}?project=default");
             local
@@ -725,16 +756,63 @@ fn converge_existing_instances(host: &Host, gateway: &str) -> Result<bool, Strin
     )
 }
 
-fn converge_existing_instances_with<FAcl, FHosts, FApply, FRefresh>(
+/// Converges the container's no-DNS netplan/resolved files and `systemd-networkd-wait-online.service`
+/// mask. On a running container, reloads systemd if the mask changed and try-restarts
+/// `systemd-resolved.service` if the resolved drop-in changed. Answers whether anything changed.
+fn converge_container_no_dns(
+    prefix: &str,
+    project: &str,
+    name: &str,
+    running: bool,
+) -> Result<bool, String> {
+    use crate::executor::instance::incus;
+
+    let mut changed = false;
+    let mut resolved_changed = false;
+    for (path, mode, content) in container_no_dns_files(prefix) {
+        if incus::push_file_changed(project, name, &path, 0, 0, mode, content.as_bytes())? {
+            changed = true;
+            if path.contains("/resolved.conf.d/") {
+                resolved_changed = true;
+            }
+        }
+    }
+    let mask_changed = incus::ensure_wait_online_masked(project, name, running)?;
+    if mask_changed {
+        changed = true;
+    }
+    if running {
+        if mask_changed {
+            incus::exec(project, name, 30, &["systemctl", "daemon-reload"])?;
+        }
+        if resolved_changed {
+            let _ = incus::exec(
+                project,
+                name,
+                30,
+                &["systemctl", "try-restart", "systemd-resolved.service"],
+            );
+        }
+    }
+    Ok(changed)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test seam injecting Incus and guest I/O"
+)]
+fn converge_existing_instances_with<FNoDns, FAcl, FHosts, FApply, FRefresh>(
     items: &[serde_json::Value],
     host: &Host,
     gateway: &str,
+    mut apply_no_dns: FNoDns,
     mut read_acl: FAcl,
     mut read_hosts: FHosts,
     mut apply_proxy: FApply,
     mut refresh_units: FRefresh,
 ) -> Result<bool, String>
 where
+    FNoDns: FnMut(&str, bool) -> Result<bool, String>,
     FAcl: FnMut(&str) -> Result<Option<serde_json::Value>, String>,
     FHosts: FnMut(&str) -> Result<Option<Vec<u8>>, String>,
     FApply: FnMut(&str, &str, bool) -> Result<bool, String>,
@@ -752,6 +830,16 @@ where
             continue;
         }
         let running = item.get("status").and_then(serde_json::Value::as_str) == Some("Running");
+        match apply_no_dns(name, running) {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(err) => {
+                failures.push(format!(
+                    "{}/{name}: no-dns/wait-online: {err}",
+                    host.project
+                ));
+            }
+        }
         let mut hosts = Vec::new();
         let mut names = Vec::new();
         let mut container_failed = false;
@@ -1426,6 +1514,83 @@ mod tests {
         let bad = prepare(&s, Flavor::Development);
         assert!(!bad.contains("Acquire::http::Proxy"), "{bad}");
         assert!(!bad.contains("secret"), "{bad}");
+    }
+
+    #[test]
+    fn image_prepare_disables_dns_and_masks_wait_online() {
+        let s = settings("orbit-omega");
+        let p = prepare(&s, Flavor::Development);
+        assert!(
+            p.contains("/etc/netplan/90-orbit-omega-no-dns.yaml"),
+            "missing netplan no-dns config:\n{p}"
+        );
+        assert!(p.contains("use-dns: false"), "{p}");
+        assert!(p.contains("use-domains: false"), "{p}");
+        assert!(
+            p.contains("chmod 0600 /etc/netplan/90-orbit-omega-no-dns.yaml"),
+            "{p}"
+        );
+        assert!(
+            p.contains("/etc/systemd/resolved.conf.d/90-orbit-omega-no-dns.conf"),
+            "missing resolved no-dns drop-in:\n{p}"
+        );
+        assert!(p.contains("[Resolve]"), "{p}");
+        assert!(p.contains("FallbackDNS="), "{p}");
+        let mask_at = p
+            .find("systemctl mask systemd-networkd-wait-online.service")
+            .expect("image prepare must mask systemd-networkd-wait-online.service");
+        let clean_at = p.find("apt-get clean").expect("apt-get clean");
+        assert!(mask_at < clean_at, "mask must run before apt-get clean");
+
+        // Verify the rendered netplan and resolved snippets produce the exact bytes converge writes.
+        let dir = std::env::temp_dir().join(format!("orbit-no-dns-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("netplan")).unwrap();
+        std::fs::create_dir_all(dir.join("resolved.conf.d")).unwrap();
+        let expected = container_no_dns_files("orbit-omega");
+        let netplan_out = dir.join("netplan/90-orbit-omega-no-dns.yaml");
+        let resolved_out = dir.join("resolved.conf.d/90-orbit-omega-no-dns.conf");
+        for (needle, from, to, want) in [
+            (
+                "90-orbit-omega-no-dns.yaml",
+                expected[0].0.as_str(),
+                &netplan_out,
+                expected[0].2,
+            ),
+            (
+                "90-orbit-omega-no-dns.conf",
+                expected[1].0.as_str(),
+                &resolved_out,
+                expected[1].2,
+            ),
+        ] {
+            let snippet = p
+                .lines()
+                .find(|l| l.starts_with("printf ") && l.contains(needle))
+                .expect(needle)
+                .replace(from, to.to_str().unwrap());
+            let status = std::process::Command::new("sh")
+                .args(["-c", &snippet])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{snippet}");
+            assert_eq!(std::fs::read_to_string(to).unwrap(), want);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn image_build_plan_digest_tracks_prepare_and_build_scripts() {
+        let s = settings("orbit");
+        let base = ImageBuild::from_settings(&s, Flavor::Development);
+        let mut changed_prepare = base.clone();
+        changed_prepare.prepare = "changed";
+        let mut changed_script = base.clone();
+        changed_script.build_script = "changed";
+        let digest = |b: ImageBuild| {
+            crate::executor::roles::check::plan_digest(&[Step::InstanceImage(Box::new(b))])
+        };
+        assert_ne!(digest(base.clone()), digest(changed_prepare));
+        assert_ne!(digest(base), digest(changed_script));
     }
 
     /// Runs `body` with stub `incus`, `ufw` and `systemd-detect-virt` first on `PATH`. The stubs log every call to
@@ -2506,12 +2671,17 @@ esac
                 }
             }),
         ];
+        let mut no_dns = Vec::new();
         let mut applied = Vec::new();
         let mut refreshed = Vec::new();
         let err = converge_existing_instances_with(
             &items,
             &host,
             "10.253.2.1",
+            |name, running| {
+                no_dns.push((name.to_owned(), running));
+                Ok(false)
+            },
             |acl| match acl {
                 "acl-broken" => Err("incus.api_failed: HTTP 500".into()),
                 "acl-ok" => Ok(Some(json!({
@@ -2548,6 +2718,7 @@ esac
                 true,
             )]
         );
+        assert_eq!(no_dns.len(), 4);
         assert_eq!(refreshed, vec!["inst-ok"]);
         assert!(err.contains("inst-acl-err"), "{err}");
         assert!(err.contains("inst-hosts-err"), "{err}");
@@ -2572,12 +2743,17 @@ esac
                 "eth0": {"security.acls": format!("{},acl-gone", host.guard_acl)}
             }
         })];
+        let mut no_dns = Vec::new();
         let mut applied = Vec::new();
         let mut refreshed = Vec::new();
         let changed = converge_existing_instances_with(
             &items,
             &host,
             "10.253.2.1",
+            |name, running| {
+                no_dns.push((name.to_owned(), running));
+                Ok(true)
+            },
             |_| Ok(None),
             |_| Ok(None),
             |name, no_proxy, running| {
@@ -2592,6 +2768,7 @@ esac
         .expect("explicit missing ACL and /etc/hosts count as empty");
 
         assert!(changed);
+        assert_eq!(no_dns, vec![("inst-missing".into(), false)]);
         assert_eq!(
             applied,
             vec![(

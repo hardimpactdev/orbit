@@ -224,6 +224,76 @@ pub fn remove_file(project: &str, name: &str, path: &str) -> Result<(), String> 
     .map_err(host_error)
 }
 
+/// The systemd unit path masked inside every Instance container so services ordered after
+/// `network-online.target` do not wait for DHCP DNS that `raw.dnsmasq=port=0` intentionally omits
+/// (Orbit's `InstanceImage::WaitOnlineUnit` and `instance.prepare`).
+pub const WAIT_ONLINE_UNIT_PATH: &str = "/etc/systemd/system/systemd-networkd-wait-online.service";
+
+fn mask_wait_online_argv(project: &str, name: &str) -> [String; 10] {
+    [
+        "incus".to_owned(),
+        "--project".to_owned(),
+        project.to_owned(),
+        "file".to_owned(),
+        "create".to_owned(),
+        "--create-dirs".to_owned(),
+        "--type=symlink".to_owned(),
+        "--force".to_owned(),
+        format!("{name}{WAIT_ONLINE_UNIT_PATH}"),
+        "/dev/null".to_owned(),
+    ]
+}
+
+/// Masks `systemd-networkd-wait-online.service` inside `name` by linking it to `/dev/null`.
+/// Works on both stopped and running containers (ported from Orbit's `instance.prepare` and
+/// `instance-container-phase.yml`).
+pub fn mask_wait_online(project: &str, name: &str) -> Result<(), String> {
+    let argv = mask_wait_online_argv(project, name);
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    command(30, &refs).map(drop)
+}
+
+/// Whether `systemd-networkd-wait-online.service` inside `name` is already masked to `/dev/null`.
+fn is_wait_online_masked(project: &str, name: &str, running: bool) -> Result<bool, String> {
+    if running {
+        return Ok(exec(
+            project,
+            name,
+            15,
+            &["readlink", "--", WAIT_ONLINE_UNIT_PATH],
+        )
+        .ok()
+        .is_some_and(|target| target.trim() == "/dev/null"));
+    }
+    let read = orbit_host::file_read(
+        &orbit_host::NodeSystem::new(),
+        &json!({
+            "at": {"instance": {"project": project, "name": name}},
+            "path": WAIT_ONLINE_UNIT_PATH,
+        }),
+    )
+    .map_err(host_error)?;
+    let doc = serde_json::to_value(read).map_err(|e| e.to_string())?;
+    if doc["state"] != "present" || doc["type"] != "symlink" {
+        return Ok(false);
+    }
+    let query =
+        format!("/1.0/instances/{name}/files?project={project}&path={WAIT_ONLINE_UNIT_PATH}");
+    Ok(command(15, &["incus", "query", "--raw", &query])
+        .ok()
+        .is_some_and(|target| target.trim() == "/dev/null"))
+}
+
+/// Ensures `systemd-networkd-wait-online.service` inside `name` is masked to `/dev/null`.
+/// Answers whether the mask was written.
+pub fn ensure_wait_online_masked(project: &str, name: &str, running: bool) -> Result<bool, String> {
+    if is_wait_online_masked(project, name, running)? {
+        return Ok(false);
+    }
+    mask_wait_online(project, name)?;
+    Ok(true)
+}
+
 /// A plain file of the container: its numeric owner, group and mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
@@ -335,5 +405,25 @@ mod tests {
         )
         .expect_err("a bad name");
         assert!(incus_error(failure).starts_with("incus.input_invalid: "));
+    }
+
+    #[test]
+    fn mask_wait_online_argv_creates_forced_dev_null_symlink() {
+        let argv = mask_wait_online_argv("orbit-omega-instances", "instance-7");
+        assert_eq!(
+            argv,
+            [
+                "incus",
+                "--project",
+                "orbit-omega-instances",
+                "file",
+                "create",
+                "--create-dirs",
+                "--type=symlink",
+                "--force",
+                "instance-7/etc/systemd/system/systemd-networkd-wait-online.service",
+                "/dev/null",
+            ]
+        );
     }
 }
