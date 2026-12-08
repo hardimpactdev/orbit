@@ -61,6 +61,8 @@ Route upstreams always live on the node or inside the fleet, so the web proxy co
 
 If rendering or validation fails, the live proxy keeps serving its previous valid configuration and the [Operation](/concepts/operations) reports the error. Running convergence again produces the exact same configuration.
 
+Only one Route publication runs on a node at a time. Route changes, Instance creates, copies, transfers and destroys that publish Routes answer `409 route.publication_held` while another publication runs there. A deploy or a Process destroy holds the node only during its own web proxy converge, not for its whole run, so it never blocks other Route work on the node for long.
+
 ## Serving a Cluster through its Router
 
 <Note>
