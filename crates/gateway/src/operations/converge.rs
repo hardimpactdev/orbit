@@ -18,8 +18,10 @@
 //!
 //! A node whose fresh report names another Instance bridge address than its `websocket` record or an active database
 //! server holds (the bridge came or went after they started) takes the registry or `database_server.create` again, so
-//! they bind the bridge as it is now ([`Rebind`]), also when the caller named only other roles. A resumed job whose
-//! stored work sends a node no roles waits for that node's next report first, so it still compares the bridge.
+//! they bind the bridge as it is now ([`Rebind`]), also when the caller named only other roles. A node that sends no
+//! roles and has such a service, but no fresh report (a resumed job, or one that waited for the agent change on another
+//! node first), waits up to [`REPORT_WAIT`] for its next report; without one its converge fails
+//! (`node.report_missing`) rather than skip the comparison.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -42,9 +44,15 @@ use crate::{
     db::{self, Operation},
 };
 
-/// How long a resumed converge without a stored plan waits for each node's next report: one report interval and a
-/// little more. A node that sends none is planned as one without a fresh report: every item gets work.
-const REPORT_WAIT: Duration = Duration::from_secs(STATE_INTERVAL_SECS + 5);
+/// How long a converge waits for a node's next report: one report interval and a little more (tests wait less for a
+/// report that never comes). A resumed converge without a stored plan then plans a node that sent none as one without
+/// a fresh report: every item gets work. A node whose bridge binds need a report fails without one
+/// ([`Rebind::known`]).
+const REPORT_WAIT: Duration = Duration::from_secs(if cfg!(test) {
+    3
+} else {
+    STATE_INTERVAL_SECS + 5
+});
 const REPORT_POLL: Duration = Duration::from_secs(1);
 
 /// One node to converge: its desired roles with the status each had at admission, and whether its
@@ -216,18 +224,7 @@ async fn plans(
     };
     if let Some(stored) = stored {
         // After a Gateway restart it holds no node report. A node whose stored work sends no roles gets no fresh state
-        // from `node.converge`, so its rebinds ([`Rebind`]) read its next report.
-        if resumed {
-            let reportless: Vec<Target> = targets
-                .iter()
-                .filter(|t| {
-                    serde_json::from_value::<Stored>(stored["nodes"][&t.node].clone())
-                        .is_ok_and(|s| s.work.roles.is_empty())
-                })
-                .cloned()
-                .collect();
-            wait_for_reports(state, &reportless).await;
-        }
+        // from `node.converge`; its rebinds wait for its next report ([`Rebind::known`]).
         let mut out = Vec::new();
         for target in targets {
             out.push(
@@ -358,10 +355,10 @@ async fn apply(
     } else {
         WebsocketActivation::Immediate
     };
-    let mut rebind = Rebind::of(state, target).await?;
+    let rebind = Rebind::of(state, target).await?;
     if work.is_empty() {
         record_roles(target, &work.unchanged, None, ws_activation).await?;
-        if !websocket && rebind.is_empty() {
+        if !websocket && rebind.as_ref().is_some_and(Rebind::is_empty) {
             out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
             return Ok(out);
         }
@@ -371,6 +368,13 @@ async fn apply(
         Some(false) => return Err("node is offline".into()),
         Some(true) => {}
     }
+    let mut rebind = match rebind {
+        Some(rebind) => rebind,
+        // Without roles no `node.converge` answer brings a fresh state: the next report must.
+        None if work.roles.is_empty() => Rebind::known(state, target).await?,
+        // Compared below with the state the agent answers.
+        None => Rebind::default(),
+    };
     if !work.is_empty() || websocket || !rebind.is_empty() {
         out["status"] = json!("converged");
     }
@@ -398,7 +402,7 @@ async fn apply(
         }
         role_outcomes = Some(res["roles"].clone());
         // The roles may have made or removed the bridge: compare with the state the agent answered.
-        rebind = Rebind::of(state, target).await?;
+        rebind = Rebind::known(state, target).await?;
     }
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().filter_map(|t| t["id"].as_i64()).collect();
@@ -472,7 +476,7 @@ pub(crate) async fn role_params(
 }
 
 /// What still binds another Instance bridge address than the node reports now (its fresh state's `bridge_address`):
-/// the bridge came or went after Reverb's listener or a database server started. Nothing without a fresh report.
+/// the bridge came or went after Reverb's listener or a database server started.
 #[derive(Default)]
 struct Rebind {
     /// Reverb's listener: the node's `websocket` record holds another bridge address.
@@ -482,29 +486,58 @@ struct Rebind {
 }
 
 impl Rebind {
-    async fn of(state: &AppState, target: &Target) -> Result<Self, String> {
-        let Some(observed) = state.node_states.fresh(&target.node, Utc::now()) else {
-            return Ok(Self::default());
-        };
-        let bridge = observed.bridge_address.as_deref();
+    /// What needs a rebind, or `None` when the node has Reverb's listener or an active database server but no fresh
+    /// report to compare their bridge address with.
+    async fn of(state: &AppState, target: &Target) -> Result<Option<Self>, String> {
         // The node's websocket role, whether or not the caller scoped the converge to it.
         let has_websocket = target.roles.iter().any(|(role, _)| role == "websocket")
             || db::get_role(&target.node, "websocket")
                 .await
                 .map_err(db_err)?
                 .is_some_and(|r| r.status == "active");
-        let websocket = has_websocket
-            && crate::db::websockets::node_record(&target.node)
+        let listener = if has_websocket {
+            crate::db::websockets::node_record(&target.node)
                 .await
                 .map_err(db_err)?
-                .is_some_and(|r| r.bridge_address.as_deref() != bridge);
-        let servers = db::databases::list_servers_on_node(&target.node)
+        } else {
+            None
+        };
+        let servers: Vec<db::databases::Server> = db::databases::list_servers_on_node(&target.node)
             .await
             .map_err(db_err)?
             .into_iter()
-            .filter(|s| s.status == "active" && s.bridge_address.as_deref() != bridge)
+            .filter(|s| s.status == "active")
             .collect();
-        Ok(Self { websocket, servers })
+        if listener.is_none() && servers.is_empty() {
+            return Ok(Some(Self::default()));
+        }
+        let Some(observed) = state.node_states.fresh(&target.node, Utc::now()) else {
+            return Ok(None);
+        };
+        let bridge = observed.bridge_address.as_deref();
+        Ok(Some(Self {
+            websocket: listener.is_some_and(|r| r.bridge_address.as_deref() != bridge),
+            servers: servers
+                .into_iter()
+                .filter(|s| s.bridge_address.as_deref() != bridge)
+                .collect(),
+        }))
+    }
+
+    /// [`Self::of`], after waiting up to [`REPORT_WAIT`] for the node's next report when it has none; fails
+    /// (`node.report_missing`) when none comes, so a rebind is never dropped unseen.
+    async fn known(state: &AppState, target: &Target) -> Result<Self, String> {
+        if let Some(rebind) = Self::of(state, target).await? {
+            return Ok(rebind);
+        }
+        wait_for_reports(state, std::slice::from_ref(target)).await;
+        Self::of(state, target).await?.ok_or_else(|| {
+            format!(
+                "node.report_missing: the node sent no report within {}s, so its Instance bridge binds were not \
+                 compared; converge it again",
+                REPORT_WAIT.as_secs()
+            )
+        })
     }
 
     fn is_empty(&self) -> bool {

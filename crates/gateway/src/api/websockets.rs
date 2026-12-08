@@ -907,6 +907,30 @@ mod tests {
         assert_eq!(wdb::confirmed(2).await.unwrap()[0].node, "dev");
         assert!(wdb::owing().await.unwrap().is_empty());
 
+        // The node reports its role in sync and the bridge its listener binds.
+        use orbit_proto::state::{NodeState, RoleState};
+        use std::collections::BTreeMap;
+        let listener = wdb::node_record("dev").await.unwrap().unwrap();
+        s.node_states.record(
+            NodeState {
+                node: "dev".into(),
+                observed_at: Utc::now(),
+                roles: BTreeMap::from([(
+                    "websocket".into(),
+                    RoleState {
+                        planned: "p".into(),
+                        applied: Some("p".into()),
+                        drift: vec![],
+                    },
+                )]),
+                tools: BTreeMap::new(),
+                settings: "s".into(),
+                role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                bridge_address: listener.bridge_address,
+                reserved: BTreeMap::new(),
+            },
+            Utc::now(),
+        );
         // node:converge sends nothing to a node that holds the current revision, and the registry to one that owes it.
         let converge = "/api/v1/nodes/dev/converge";
         let done = run(&s, Method::POST, converge, Some(json!({}))).await;

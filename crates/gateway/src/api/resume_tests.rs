@@ -1199,12 +1199,14 @@ fn node_converge_resumes_with_the_plan_it_stored() {
 
 #[test]
 fn converge_of_several_nodes_resumes_and_each_node_converges_once() {
-    restart_during(
-        async |agent| {
+    restart_with(
+        async |agent, _| {
             fleet(agent).await;
             let body = json!({"nodes": ["n", "db2"]});
             (Method::POST, "/api/v1/nodes/converge".into(), Some(body))
         },
+        // The new Gateway hears `n` report, so it compares the bridge its server and listener bind.
+        async |state| report(state, &[]),
         async |done, runs| {
             let mut nodes: Vec<_> = runs
                 .iter()
@@ -1303,6 +1305,43 @@ fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
             sent[0].order,
             format!("{}.database-server.create.rebind-{}", op.id, server.id)
         );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A resumed converge whose stored plan has no work, on a node that sends no report, fails rather than drop the rebind
+/// of a database server whose bridge address it cannot compare.
+#[test]
+fn a_resumed_converge_without_a_report_fails_rather_than_drop_a_rebind() {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        fleet(&agent).await;
+        let server = ddb::get_server("pg").await.unwrap().unwrap();
+        ddb::set_server_active(server.id, "10.0.0.7", None, Utc::now())
+            .await
+            .unwrap();
+        let op = crate::operations::record(
+            "n",
+            crate::operations::kind::NODE_CONVERGE,
+            json!({"roles": null, "full": false}),
+        )
+        .await
+        .unwrap();
+        let empty = json!({"work": {"roles": [], "tools": [], "unchanged": ["role:app-dev"]}, "observed_at": null});
+        db::put_operation_plan(op.id, &json!({"nodes": {"n": empty}}))
+            .await
+            .unwrap();
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op.id.to_string()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(done.to_string().contains("node.report_missing"), "{done}");
+        assert!(of(&agent.runs(), action::DATABASE_SERVER_CREATE).is_empty());
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
