@@ -106,7 +106,6 @@ impl Box_ {
                 runtime,
                 unit: "orbit-agent.service".into(),
                 state: base.join("state"),
-                project: "orbit-instances".into(),
                 swap_unit: "orbit-agent-install".into(),
             },
         }
@@ -338,7 +337,6 @@ fn a_prepared_swap_is_taken_once() {
         version: "v2".into(),
         previous: "v1".into(),
         unit: "orbit-agent.service".into(),
-        project: "orbit-instances".into(),
         state: "/var/lib/orbit/agent".into(),
     };
     PENDING.with(|p| *p.borrow_mut() = Some(plan.clone()));

@@ -7,8 +7,7 @@
 //!    ([`runtime::build`]).
 //! 2. Once the action's result is journaled and its receipt sent, the executor bus starts the swap ([`start`]) in the transient
 //!    unit `<prefix>-agent-install.service`, from the running version's binary. The swap ([`swap`])
-//!    flips `current`, restarts the agent and the container agents, and flips back when the new
-//!    agent does not come up.
+//!    flips `current`, restarts the agent, and flips back when the new agent does not come up.
 //!
 //! The heartbeat reports the outcome: `runtime_version` names the version that runs, `sha256` its
 //! binary, and `install` the swap's record ([`record_path`]).
@@ -19,7 +18,6 @@
 //! `observer_fetch`); here the agent fetches it itself, as the release Tools do
 //! ([`super::tools::release`]).
 
-pub mod containers;
 pub mod runtime;
 pub mod swap;
 
@@ -39,7 +37,6 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::Context;
-use super::roles::runtime::Flavor;
 use super::tools::{ToolError, ToolInput, release};
 
 /// The agent Tool's manager.
@@ -111,8 +108,6 @@ pub struct Node {
     pub runtime: PathBuf,
     pub unit: String,
     pub state: PathBuf,
-    /// The Incus project of the Instance containers.
-    pub project: String,
     /// `<prefix>-agent-install`: the swap's transient unit.
     pub swap_unit: String,
 }
@@ -123,7 +118,6 @@ impl Node {
             runtime: PathBuf::from(ctx.roles.agent_folder()),
             unit: ctx.agent_unit.clone(),
             state: PathBuf::from(&ctx.roles.state),
-            project: super::roles::instances::project(&ctx.roles, Flavor::Development),
             swap_unit: format!("{}-agent-install", ctx.roles.prefix),
         }
     }
@@ -355,7 +349,6 @@ pub fn write(ctx: &Context, input: &ToolInput) -> Result<Value, ToolError> {
                 version: input.desired_version.clone().unwrap_or_default(),
                 previous: previous.clone(),
                 unit: node.unit.clone(),
-                project: node.project.clone(),
                 state: node.state.clone(),
             };
             write_json(&plan_path(&node.state), &plan)

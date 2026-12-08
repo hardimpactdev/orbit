@@ -3,13 +3,11 @@
 //! does not stop it and a new version that fails cannot stop the way back.
 //!
 //! Ported from the old agent's `commands/agent.rs` (`replace`, `Observer::restart_and_check`):
-//! replace, restart the agent, require it to come up and stay active for the health window, restart
-//! the services that run the same binary, and on any failure put the kept version back and restart
-//! everything again. Here the kept binary is the previous version folder and the replacement is a
+//! replace, restart the agent, require it to come up and stay active for the health window, and on
+//! any failure put the kept version back and restart it again. Here the kept binary is the previous version folder and the replacement is a
 //! flip of `current`. Orbit's observer check (the running digest on an active unit) becomes: the
 //! unit's main process runs the new version's binary and has published a heartbeat.
 
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -19,14 +17,14 @@ use orbit_proto::{InstallOutcome, InstallRecord};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Health, containers, record_path, runtime, write_json};
+use super::{Health, record_path, runtime, write_json};
 
 /// How long a restarted agent has to publish its first heartbeat.
 pub const HEALTH_WAIT: Duration = Duration::from_secs(30);
 /// The agent must stay active this long after its first heartbeat (Orbit's `HEALTH_WINDOW`).
 pub const HEALTH_WINDOW: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
-/// How long one `systemctl` or `incus` command may take.
+/// How long one `systemctl` command may take.
 const COMMAND_SECS: &str = "90";
 
 /// What the swap needs; the agent Tool's write leaves it next to the agent's state.
@@ -39,10 +37,8 @@ pub struct Plan {
     pub version: String,
     /// The version the agent ran when the install started; the way back.
     pub previous: String,
-    /// The agent's unit on the host and in each container.
+    /// The agent's unit.
     pub unit: String,
-    /// The Incus project of the Instance containers.
-    pub project: String,
     /// The agent's state folder, which holds the heartbeat health file and the install record.
     pub state: PathBuf,
 }
@@ -57,10 +53,6 @@ pub trait Host {
     fn exe(&mut self, pid: u32) -> Option<PathBuf>;
     /// The agent's last heartbeat health file.
     fn health(&mut self) -> Option<Health>;
-    /// The containers whose agent runs the host's binary.
-    fn containers(&mut self) -> io::Result<Vec<String>>;
-    /// Restarts the agent in a container when it runs there. Whether that worked.
-    fn restart_container_agent(&mut self, container: &str) -> bool;
     fn now(&self) -> Instant;
     fn sleep(&mut self, duration: Duration);
 }
@@ -97,13 +89,10 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<String>) {
         );
     }
     tracing::info!(version = %plan.version, "current flipped; restarting the agent");
-    let error = if !healthy(plan, host, &plan.version) {
-        "tool.agent_health_check_failed: the new agent did not come up and stay active"
-    } else if !restart_containers(plan, host) {
-        "tool.agent_health_check_failed: a container agent did not restart"
-    } else {
+    if healthy(plan, host, &plan.version) {
         return (InstallOutcome::Installed, None);
-    };
+    }
+    let error = "tool.agent_health_check_failed: the new agent did not come up and stay active";
     tracing::warn!(previous = %plan.previous, error, "flipping current back");
     if let Err(err) = runtime::flip(&plan.root, &plan.previous) {
         return (
@@ -113,9 +102,7 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<String>) {
             )),
         );
     }
-    let back = healthy(plan, host, &plan.previous);
-    let containers = restart_containers(plan, host);
-    if back && containers {
+    if healthy(plan, host, &plan.previous) {
         (InstallOutcome::RolledBack, Some(error.into()))
     } else {
         (
@@ -159,20 +146,6 @@ fn healthy(plan: &Plan, host: &mut impl Host, version: &str) -> bool {
     true
 }
 
-/// Restarts every container agent; all must succeed (Orbit's `restart_with`).
-fn restart_containers(plan: &Plan, host: &mut impl Host) -> bool {
-    let Ok(containers) = host.containers() else {
-        return false;
-    };
-    let mut ok = true;
-    for container in containers {
-        let restarted = host.restart_container_agent(&container);
-        tracing::info!(container, restarted, unit = %plan.unit, "container agent");
-        ok = restarted && ok;
-    }
-    ok
-}
-
 /// The swap's process: reads the plan, runs the swap on this node and exits 0 when the new version
 /// runs, 2 when the previous version runs again, 3 when neither came up.
 pub fn main(plan: &Path) -> ExitCode {
@@ -187,9 +160,6 @@ pub fn main(plan: &Path) -> ExitCode {
         }
     };
     let mut host = System {
-        project: plan.project.clone(),
-        unit: plan.unit.clone(),
-        root: plan.root.clone(),
         state: plan.state.clone(),
     };
     let record = run(&plan, &mut host);
@@ -201,15 +171,10 @@ pub fn main(plan: &Path) -> ExitCode {
     })
 }
 
-/// The real node: systemd, `/proc`, and Incus.
+/// The real node: systemd and `/proc`.
 struct System {
-    project: String,
-    unit: String,
-    root: PathBuf,
     state: PathBuf,
 }
-
-const INCUS_SOCKET: &str = "/var/lib/incus/unix.socket";
 
 fn quiet(program: &str, args: &[&str]) -> bool {
     Command::new("timeout")
@@ -265,31 +230,6 @@ impl Host for System {
         serde_json::from_slice(&std::fs::read(super::health_path(&self.state)).ok()?).ok()
     }
 
-    fn containers(&mut self) -> io::Result<Vec<String>> {
-        if !Path::new(INCUS_SOCKET).exists() || !quiet("incus", &["project", "show", &self.project])
-        {
-            return Ok(Vec::new());
-        }
-        let listing = output(
-            "incus",
-            &["list", "--project", &self.project, "--format", "json"],
-        )
-        .ok_or_else(|| io::Error::other("incus list failed"))?;
-        containers::mounting(&listing, &self.root.to_string_lossy())
-    }
-
-    fn restart_container_agent(&mut self, container: &str) -> bool {
-        let exec = |args: &[&str]| {
-            let mut argv = vec!["exec", "--project", &self.project, container, "--"];
-            argv.extend_from_slice(args);
-            quiet("incus", &argv)
-        };
-        if !exec(&["systemctl", "is-active", "--quiet", &self.unit]) {
-            return true;
-        }
-        exec(&["systemctl", "restart", &self.unit])
-    }
-
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -302,7 +242,6 @@ impl Host for System {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     /// A node whose agent unit runs whatever binary `current` points at, as systemd would.
     struct Fake {
@@ -314,9 +253,6 @@ mod tests {
         pid: u32,
         running: Option<String>,
         restarts: Vec<String>,
-        containers: BTreeMap<String, bool>,
-        container_restarts: Vec<String>,
-        listing_fails: bool,
     }
 
     impl Fake {
@@ -329,9 +265,6 @@ mod tests {
                 pid: 100,
                 running: Some(plan.previous.clone()),
                 restarts: Vec::new(),
-                containers: BTreeMap::new(),
-                container_restarts: Vec::new(),
-                listing_fails: false,
             }
         }
 
@@ -369,17 +302,6 @@ mod tests {
                 sent_at: Utc::now(),
             })
         }
-        fn containers(&mut self) -> io::Result<Vec<String>> {
-            if self.listing_fails {
-                return Err(io::Error::other("incus list failed"));
-            }
-            Ok(self.containers.keys().cloned().collect())
-        }
-        fn restart_container_agent(&mut self, container: &str) -> bool {
-            self.container_restarts
-                .push(format!("{container}@{}", self.current()));
-            self.containers[container]
-        }
         fn now(&self) -> Instant {
             self.start + self.elapsed
         }
@@ -401,7 +323,6 @@ mod tests {
             version: "v2".into(),
             previous: "v1".into(),
             unit: "orbit-agent.service".into(),
-            project: "orbit-instances".into(),
             state,
         }
     }
@@ -415,16 +336,14 @@ mod tests {
     }
 
     #[test]
-    fn a_good_version_stays_current_and_restarts_the_container_agents() {
+    fn a_good_version_stays_current() {
         let plan = plan();
         let mut host = Fake::new(&plan, &["v1", "v2"]);
-        host.containers.insert("instance-1".into(), true);
         let record = run(&plan, &mut host);
         assert_eq!(record.outcome, InstallOutcome::Installed);
         assert_eq!(record.error, None);
         assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v2"));
         assert_eq!(host.restarts, ["v2"]);
-        assert_eq!(host.container_restarts, ["instance-1@v2"]);
         assert_eq!(stored(&plan), record);
         // The health window is waited out.
         assert!(host.elapsed >= HEALTH_WINDOW);
@@ -435,7 +354,6 @@ mod tests {
     fn a_version_that_exits_at_once_is_rolled_back() {
         let plan = plan();
         let mut host = Fake::new(&plan, &["v1"]);
-        host.containers.insert("instance-1".into(), true);
         let record = run(&plan, &mut host);
         assert_eq!(record.outcome, InstallOutcome::RolledBack);
         assert!(
@@ -447,45 +365,10 @@ mod tests {
         );
         assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v1"));
         assert_eq!(host.restarts, ["v2", "v1"]);
-        // Containers were never moved to the bad version; after the flip back they restart on v1.
-        assert_eq!(host.container_restarts, ["instance-1@v1"]);
         assert_eq!(host.running.as_deref(), Some("v1"));
         assert_eq!(stored(&plan).outcome, InstallOutcome::RolledBack);
         // It gave the new agent the whole wait.
         assert!(host.elapsed >= HEALTH_WAIT);
-        clean(&plan);
-    }
-
-    #[test]
-    fn a_container_agent_that_does_not_restart_rolls_back() {
-        let plan = plan();
-        let mut host = Fake::new(&plan, &["v1", "v2"]);
-        host.containers.insert("instance-1".into(), true);
-        host.containers.insert("instance-2".into(), false);
-        let record = run(&plan, &mut host);
-        assert_eq!(record.outcome, InstallOutcome::RollbackFailed);
-        assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v1"));
-        assert_eq!(host.restarts, ["v2", "v1"]);
-        assert_eq!(
-            host.container_restarts,
-            [
-                "instance-1@v2",
-                "instance-2@v2",
-                "instance-1@v1",
-                "instance-2@v1"
-            ]
-        );
-        clean(&plan);
-    }
-
-    #[test]
-    fn a_container_listing_that_fails_rolls_back() {
-        let plan = plan();
-        let mut host = Fake::new(&plan, &["v1", "v2"]);
-        host.listing_fails = true;
-        let record = run(&plan, &mut host);
-        assert_eq!(record.outcome, InstallOutcome::RollbackFailed);
-        assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v1"));
         clean(&plan);
     }
 
@@ -527,12 +410,6 @@ mod tests {
             }
             fn health(&mut self) -> Option<Health> {
                 self.0.health().map(|h| Health { pid: 1, ..h })
-            }
-            fn containers(&mut self) -> io::Result<Vec<String>> {
-                self.0.containers()
-            }
-            fn restart_container_agent(&mut self, c: &str) -> bool {
-                self.0.restart_container_agent(c)
             }
             fn now(&self) -> Instant {
                 self.0.now()

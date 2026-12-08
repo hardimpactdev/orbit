@@ -144,7 +144,7 @@ It takes the release Tools' pin: an exact `desired_version` and `release: {url, 
 1. Downloads the tarball and checks its SHA-256 before unpacking.
 2. Builds the next version folder `/opt/orbit-agent/<version>` with the new agent binary. The agent folder holds only the agent: the PHP build and Composer live in the runtime folders that roles build. `current` does not move yet.
 3. Answers with `status: "swapping"` and an `install_id`.
-4. Once the receipt is sent, starts a swap in the transient unit `orbit-agent-install.service` from the previous version's binary. The swap flips `current`, cycles the agent service, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more. It then cycles the agent in each running Instance container that mounts the agent folder read-only.
+4. Once the receipt is sent, starts a swap in the transient unit `orbit-agent-install.service` from the previous version's binary. The swap flips `current`, cycles the agent service, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more.
 5. When the new agent fails its checks, flips `current` back and starts the previous version again.
 
 The heartbeat reports the result: `runtime_version`, the binary's `sha256`, and `install` with the swap's `id` and `outcome` (`installed`, `rolled_back`, or `rollback_failed`). The Gateway waits up to 80 seconds for that heartbeat. A version that already runs with the pinned digest is `unchanged`.
