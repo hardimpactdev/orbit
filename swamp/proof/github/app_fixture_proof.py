@@ -6,23 +6,26 @@ recorded GitHub REST answers on 127.0.0.1:18787 and drives the Gateway's HTTP AP
 sync, the signed webhook, destroy and adopt. The Gateway must run with ORBIT_GITHUB_API_URL=http://127.0.0.1:18787
 (the clone is disposable; never point a real Gateway at this). No request reaches github.com.
 
-    python3 app_fixture_proof.py --key test_app_key.pem [--api http://127.0.0.1:8080] [--env /etc/orbit/gateway.env]
+    python3 app_fixture_proof.py --key test_app_key.pem [--api http://10.232.2.11:8080] [--env /etc/orbit/gateway.env]
 
-The key is the throwaway test key committed under crates/gateway/src/github/; it belongs to no GitHub App. The bearer
-token is read from the env file and never printed. Exit 0 when every step passes.
+The key is the throwaway test key committed under crates/gateway/src/github/. The Gateway must recognize its own
+serving address. Before running, assign an unused local address in the clone's WireGuard CIDR, for example
+`ip address add 10.232.2.99/32 dev lo`. Pass `--peer-address` if it differs from 10.232.2.99. The proof first calls
+from this address as an unknown peer, then enrolls it without a Gateway grant. Exit 0 when every step passes.
 """
 
 import argparse
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import sqlite3
 import subprocess
 import sys
 import threading
-import urllib.error
-import urllib.request
+import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_ID = 77
@@ -95,33 +98,63 @@ def fixture_handler(pem: str):
 
 
 class Gateway:
-    def __init__(self, base: str, token: str):
-        self.base = base.rstrip("/")
-        self.token = token
+    def __init__(self, base: str, source: str | None = None):
+        self.base = urllib.parse.urlsplit(base.rstrip("/"))
+        self.source = (source, 0) if source else None
 
-    def call(self, method: str, path: str, body=None, token=True, headers=None, raw: bytes | None = None):
+    def call(self, method: str, path: str, body=None, headers=None, raw: bytes | None = None):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
-        req = urllib.request.Request(f"{self.base}/api/v1/{path}", data=data, method=method)
-        if token:
-            req.add_header("Authorization", f"Bearer {self.token}")
+        headers = dict(headers or {})
         if data is not None:
-            req.add_header("Content-Type", "application/json")
-        for k, v in (headers or {}).items():
-            req.add_header(k, v)
+            headers.setdefault("Content-Type", "application/json")
+        connection = http.client.HTTPSConnection if self.base.scheme == "https" else http.client.HTTPConnection
+        conn = connection(self.base.hostname, self.base.port, timeout=20, source_address=self.source)
         try:
-            with urllib.request.urlopen(req, timeout=20) as res:
-                text = res.read().decode()
-                status = res.status
-                hdrs = {k.lower(): v for k, v in res.headers.items()}
-        except urllib.error.HTTPError as err:
-            text = err.read().decode()
-            status = err.code
-            hdrs = {k.lower(): v for k, v in err.headers.items()}
+            conn.request(method, f"{self.base.path}/api/v1/{path}", body=data, headers=headers)
+            response = conn.getresponse()
+            text = response.read().decode()
+            status = response.status
+            hdrs = {k.lower(): v for k, v in response.getheaders()}
+        finally:
+            conn.close()
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError:
             parsed = None
         return status, parsed, text, hdrs
+
+
+def prove_peer_refusals(gw: Gateway, peer: Gateway, address: str) -> None:
+    status, body, _, _ = peer.call("GET", "github/app")
+    code = (body or {}).get("error", {}).get("code")
+    unknown = status == 403 and code == "peer.identity_unknown"
+    check("show refuses an unknown peer address", unknown, f"GET github/app returned {status} {code}")
+    if not unknown:
+        return
+    name = "proof-github-app-peer"
+    status, body, _, _ = gw.call("POST", "nodes", {"name": name, "agent": False, "wireguard_ip": address})
+    code = (body or {}).get("error", {}).get("code")
+    check("enroll a peer without a Gateway grant", status == 201, f"POST nodes returned {status} {code}")
+    if status != 201:
+        return
+    try:
+        status, body, _, _ = peer.call("GET", "github/app")
+        code = (body or {}).get("error", {}).get("code")
+        check("show refuses a known peer without a grant", status == 403 and code == "node_access.required",
+              f"GET github/app returned {status} {code}")
+    finally:
+        status, body, _, _ = gw.call("DELETE", f"nodes/{name}", {"offline": True, "force": True})
+        check("start removing the proof peer", status == 202)
+        if status == 202:
+            operation = body["data"]
+            deadline = time.monotonic() + 30
+            while operation["status"] == "running" and time.monotonic() < deadline:
+                time.sleep(operation.get("poll_after_seconds") or 1)
+                status, body, _, _ = gw.call("GET", f"operations/{operation['id']}")
+                if status != 200:
+                    break
+                operation = body["data"]
+            check("remove the proof peer", operation["status"] == "succeeded")
 
 
 FAILED: list[str] = []
@@ -152,15 +185,20 @@ def env_value(path: str, name: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--key", required=True)
-    ap.add_argument("--api", default="http://127.0.0.1:8080")
+    ap.add_argument("--api", default="http://10.232.2.11:8080")
+    ap.add_argument("--peer-address", default="10.232.2.99")
     ap.add_argument("--env", default="/etc/orbit/gateway.env")
     ap.add_argument("--unit", default="orbit-gateway")
     args = ap.parse_args()
     pem = open(args.key).read()
-    gw = Gateway(args.api, env_value(args.env, "ORBIT_TOKEN"))
+    gw = Gateway(args.api)
+    peer = Gateway(args.api, source=args.peer_address)
     db_path = env_value(args.env, "ORBIT_DB")
     api_url = env_value(args.env, "ORBIT_GITHUB_API_URL")
-    check("gateway points at the fixture GitHub", api_url == f"http://127.0.0.1:{FIXTURE_PORT}", api_url)
+    fixture_url = f"http://127.0.0.1:{FIXTURE_PORT}"
+    check("gateway points at the fixture GitHub", api_url == fixture_url, api_url)
+    if api_url != fixture_url:
+        return 1
 
     server = ThreadingHTTPServer(("127.0.0.1", FIXTURE_PORT), fixture_handler(pem))
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -172,8 +210,7 @@ def main() -> int:
         gw.call("DELETE", "github/app")
         st, body, _, _ = gw.call("GET", "github/app")
     check("show without an App is github.app_missing", st == 404 and body["error"]["code"] == "github.app_missing")
-    st, _, _, _ = gw.call("GET", "github/app", token=False)
-    check("show needs the bearer token", st == 401)
+    prove_peer_refusals(gw, peer, args.peer_address)
 
     # github:app:install -> register page -> callback.
     st, body, _, _ = gw.call("POST", "github/app/install", {"name": "Orbit Fixture", "owner": "acme",
@@ -181,16 +218,16 @@ def main() -> int:
                                                             "webhook_url": "https://hooks.example/api/v1/github/webhook"})
     check("install starts a registration", st == 200 and body["data"]["step"] == "register", str(body))
     state = body["data"]["url"].split("state=", 1)[1]
-    st, _, html, hdrs = gw.call("GET", f"github/app/register?state={state}", token=False)
-    check("register serves the manifest page without a token", st == 200 and "settings/apps/new" in html
+    st, _, html, hdrs = peer.call("GET", f"github/app/register?state={state}")
+    check("register serves the manifest page for an unknown peer", st == 200 and "settings/apps/new" in html
           and hdrs.get("cache-control") == "no-store")
-    st, body, _, _ = gw.call("GET", "github/app/register?state=wrong", token=False)
+    st, body, _, _ = gw.call("GET", "github/app/register?state=wrong")
     check("register refuses another state", st == 422 and body["error"]["code"] == "github.registration_invalid")
-    st, body, text, _ = gw.call("GET", f"github/app/callback?state={state}&code=fixture-code", token=False)
+    st, body, text, _ = peer.call("GET", f"github/app/callback?state={state}&code=fixture-code")
     check("callback exchanges the code and stores the App", st == 200 and body["data"]["status"] == "registered"
           and body["data"]["app_id"] == APP_ID and body["data"]["webhook_configured"] is True, text)
     check("callback answer holds no key or secret", secrets_absent(text, pem))
-    st, _, _, _ = gw.call("GET", f"github/app/callback?state={state}&code=fixture-code", token=False)
+    st, _, _, _ = peer.call("GET", f"github/app/callback?state={state}&code=fixture-code")
     check("a replayed callback is refused", st == 422)
     check("the code was exchanged once", HITS.get("/app-manifests/fixture-code/conversions") == 1, str(HITS))
 
@@ -205,18 +242,18 @@ def main() -> int:
 
     # The webhook.
     payload = json.dumps({"action": "created", "installation": {"id": 8, "app_id": APP_ID}}).encode()
-    st, body, _, _ = gw.call("POST", "github/webhook", token=False, raw=payload,
+    st, body, _, _ = peer.call("POST", "github/webhook", raw=payload,
                              headers={"X-GitHub-Event": "installation"})
     check("an unsigned delivery is refused", st == 401 and body["error"]["code"] == "github.signature_invalid")
-    st, _, _, _ = gw.call("POST", "github/webhook", token=False, raw=payload,
+    st, _, _, _ = peer.call("POST", "github/webhook", raw=payload,
                           headers={"X-GitHub-Event": "installation", "X-Hub-Signature-256": sign(b"{}")})
     check("a delivery signed over another body is refused", st == 401)
     before = HITS.get("/app/installations", 0)
-    st, body, _, _ = gw.call("POST", "github/webhook", token=False, raw=payload,
+    st, body, _, _ = peer.call("POST", "github/webhook", raw=payload,
                              headers={"X-GitHub-Event": "installation", "X-Hub-Signature-256": sign(payload)})
     check("a signed installation event syncs", st == 200 and body["data"]["handled"] == "synced"
           and HITS.get("/app/installations", 0) == before + 1, str(body))
-    st, body, _, _ = gw.call("POST", "github/webhook", token=False, raw=b"{}",
+    st, body, _, _ = peer.call("POST", "github/webhook", raw=b"{}",
                              headers={"X-GitHub-Event": "ping", "X-Hub-Signature-256": sign(b"{}")})
     check("ping is answered", st == 200 and body["data"]["handled"] == "pong")
 
