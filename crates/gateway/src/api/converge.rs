@@ -208,6 +208,7 @@ async fn many_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Respo
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::num::NonZeroU16;
 
     use axum::http::{Method, StatusCode};
     use chrono::Utc;
@@ -278,6 +279,37 @@ mod tests {
 
     async fn post(state: &TestState, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
         call(state, Method::POST, uri, body).await
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn node_show_reports_stale_gateway_transport_ports(app: Application) {
+        let state = state(&app).await;
+        node("n1", &[("gateway", "active")]).await;
+        crate::presence::test_heartbeat("n1", Utc::now())
+            .await
+            .unwrap();
+        report(&state, "n1", &[("gateway", true)]).await;
+        let mut observed = state.node_states.fresh("n1", Utc::now()).unwrap();
+        let firewall = observed.firewall.as_mut().unwrap();
+        firewall.transport_ports.as_mut().unwrap().realtime = NonZeroU16::new(4423);
+        state.node_states.record(observed, Utc::now());
+
+        let (status, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let node = &body["data"];
+        assert_eq!(node["health"], "drifted", "{body}");
+        let firewall = node["drift"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["family"] == "firewall")
+            .unwrap();
+        assert_eq!(
+            firewall["drift"],
+            json!(["firewall.transport_ports_mismatch"])
+        );
+        assert_eq!(firewall["matches"], false);
+        assert_eq!(firewall["unverifiable"], false);
     }
 
     /// An app-dev converge carries each active development Instance's recorded address, so the agent pins a running
@@ -362,8 +394,6 @@ mod tests {
     #[laravel::test(app = with_converge_agent)]
     async fn changed_ports_send_node_configuration_without_reapplying_roles(app: Application) {
         use orbit_proto::action;
-        use std::num::NonZeroU16;
-
         let state = state(&app).await;
         node("n1", &[("gateway", "active")]).await;
         let agent = state.bus.agent().unwrap();

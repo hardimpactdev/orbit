@@ -730,7 +730,8 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
 
         let loaded = db::get_node("beast-clear").await.unwrap().unwrap();
         let desired = crate::converge::desired(&loaded, &[]);
-        let items = crate::converge::items(&desired, Some(&old_state));
+        let observed = state.node_states.newest(&loaded.name).unwrap().0;
+        let items = crate::converge::items(&desired, Some(&observed));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].observed.as_deref(), Some("changed"));
         assert!(!items[0].matches);

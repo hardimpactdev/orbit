@@ -12,6 +12,7 @@
 //! `dev/converge-contract.md`.
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -26,33 +27,70 @@ use serde_json::{Value, json};
 use crate::{db, presence::Liveness};
 
 /// A node's state and when the bucket stored it.
-type Received = (NodeState, DateTime<Utc>);
+type Received = (Arc<NodeState>, DateTime<Utc>);
+
+/// A node report with the Gateway transport configuration used when comparing it for drift.
+#[derive(Debug)]
+pub struct Observation {
+    state: Arc<NodeState>,
+    transport_ports: Option<TransportPorts>,
+}
+
+impl Deref for Observation {
+    type Target = NodeState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
 
 /// The newest state each node put into the node state bucket, fed by [`crate::presence`].
 #[derive(Clone, Default)]
-pub struct NodeStates(Arc<RwLock<HashMap<String, Received>>>);
+pub struct NodeStates {
+    reports: Arc<RwLock<HashMap<String, Received>>>,
+    transport_ports: Option<TransportPorts>,
+}
 
 impl NodeStates {
+    /// Creates a report store that compares nodes with the Gateway's configured transport ports.
+    pub fn with_transport_ports(transport_ports: TransportPorts) -> Self {
+        Self {
+            transport_ports: Some(transport_ports),
+            ..Self::default()
+        }
+    }
+
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) {
-        self.0
+        self.reports
             .write()
             .unwrap()
-            .insert(state.node.clone(), (state, received_at));
+            .insert(state.node.clone(), (Arc::new(state), received_at));
     }
 
     pub fn forget(&self, node: &str) {
-        self.0.write().unwrap().remove(node);
+        self.reports.write().unwrap().remove(node);
     }
 
     /// The node's state when it arrived less than [`STATE_FRESH_SECS`] before `now`.
     pub fn fresh(&self, node: &str, now: DateTime<Utc>) -> Option<NodeState> {
-        self.newest(node)
-            .and_then(|(state, at)| is_fresh(at, now).then_some(state))
+        self.reports
+            .read()
+            .unwrap()
+            .get(node)
+            .filter(|(_, at)| is_fresh(*at, now))
+            .map(|(state, _)| state.as_ref().clone())
     }
 
     /// The node's newest state and when it arrived, however old.
-    pub fn newest(&self, node: &str) -> Option<Received> {
-        self.0.read().unwrap().get(node).cloned()
+    pub fn newest(&self, node: &str) -> Option<(Observation, DateTime<Utc>)> {
+        let (state, at) = self.reports.read().unwrap().get(node).cloned()?;
+        Some((
+            Observation {
+                state,
+                transport_ports: self.transport_ports,
+            },
+            at,
+        ))
     }
 }
 
@@ -158,7 +196,18 @@ pub struct Item {
 
 /// Compares `desired` with `observed` (a fresh report, or `None`) item by item. A role the node
 /// reports but should not have is an item that expects it `absent`.
-pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
+pub fn items(desired: &Desired, observed: Option<&Observation>) -> Vec<Item> {
+    let ports = desired
+        .transport_ports
+        .or_else(|| observed.and_then(|report| report.transport_ports));
+    compare_items(desired, observed.map(Observation::deref), ports)
+}
+
+fn compare_items(
+    desired: &Desired,
+    observed: Option<&NodeState>,
+    ports: Option<TransportPorts>,
+) -> Vec<Item> {
     let mut out = Vec::new();
     let settings_match = |s: &NodeState| desired.settings_match(s);
     for role in ROLES {
@@ -192,7 +241,7 @@ pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
         });
     }
     if let Some(firewall) = observed.and_then(|state| state.firewall) {
-        out.push(firewall_item(firewall));
+        out.push(firewall_item(firewall, ports));
     }
     for (tool, _) in &desired.tools {
         let packages = observed.and_then(|s| s.tools.get(&tool.manager));
@@ -210,7 +259,11 @@ pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
     out
 }
 
-fn firewall_item(firewall: FirewallState) -> Item {
+fn transport_ports_mismatch(firewall: FirewallState, ports: TransportPorts) -> bool {
+    firewall.transport_ports != Some(ports)
+}
+
+fn firewall_item(firewall: FirewallState, ports: Option<TransportPorts>) -> Item {
     let mut drift = Vec::new();
     if firewall
         .detected_mode
@@ -220,6 +273,9 @@ fn firewall_item(firewall: FirewallState) -> Item {
     }
     if firewall.in_sync == Some(false) {
         drift.push("firewall.table_drifted".into());
+    }
+    if ports.is_some_and(|ports| transport_ports_mismatch(firewall, ports)) {
+        drift.push("firewall.transport_ports_mismatch".into());
     }
     let unverifiable =
         drift.is_empty() && (firewall.detected_mode.is_none() || firewall.in_sync.is_none());
@@ -286,7 +342,7 @@ pub fn plan(desired: &Desired, observed: Option<&NodeState>, full: bool) -> Plan
         observed
             .and_then(|state| state.firewall)
             .is_none_or(|firewall| {
-                firewall.transport_ports != Some(ports)
+                transport_ports_mismatch(firewall, ports)
                     || firewall.detected_mode.is_none()
                     || firewall.needs_reconcile()
             })
@@ -327,6 +383,10 @@ mod tests {
     use orbit_proto::state::RoleState;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
+        compare_items(desired, observed, desired.transport_ports)
+    }
 
     fn role(in_sync: bool) -> RoleState {
         RoleState {

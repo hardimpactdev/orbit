@@ -313,7 +313,9 @@ impl AppState {
             process_admission_wait: PROCESS_ADMISSION_WAIT,
             domain_suffix: config.domain_suffix.as_str().into(),
             conn_ports: config.conn_ports,
-            node_states: converge::NodeStates::default(),
+            node_states: converge::NodeStates::with_transport_ports(
+                config.firewall_ports.transport(),
+            ),
             locks: locks::Locks::default(),
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
@@ -351,7 +353,9 @@ impl AppState {
             process_admission_wait: PROCESS_ADMISSION_WAIT,
             domain_suffix: "orbit".into(),
             conn_ports: (3800, 3999),
-            node_states: converge::NodeStates::default(),
+            node_states: converge::NodeStates::with_transport_ports(
+                firewall::GatewayPorts::default().transport(),
+            ),
             locks: locks::Locks::default(),
             bootstrap: Arc::new(bootstrap::testing::FakeBootstrap::default()),
             nats_keys: Arc::new(
