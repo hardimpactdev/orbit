@@ -349,7 +349,9 @@ pub fn testing_mcp() -> Application {
 }
 
 #[cfg(test)]
-pub fn testing_mcp_with(change: fn(&mut AppState)) -> Application {
+pub fn testing_mcp_with(
+    change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
+) -> Application {
     let builder = testing_builder(change).with_middleware(|middleware, _| {
         middleware.prepend(mcp_test_peer);
     });
@@ -379,7 +381,9 @@ async fn mcp_test_peer(
 }
 
 #[cfg(test)]
-pub(crate) fn testing_builder(change: fn(&mut AppState)) -> ApplicationBuilder {
+pub(crate) fn testing_builder(
+    change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
+) -> ApplicationBuilder {
     use laravel::crypt::{Cipher, Encrypter};
 
     let env = Env::from_iter([
@@ -393,11 +397,15 @@ pub(crate) fn testing_builder(change: fn(&mut AppState)) -> ApplicationBuilder {
     )
     .refresh_database()
     .with_services(move |services| {
-        services.singleton(move |_| async move {
-            api::tests::seed_serving().await?;
-            let mut state = with_access_hooks(AppState::offline().await);
-            change(&mut state);
-            Ok(state)
+        let change = change.clone();
+        services.singleton(move |_| {
+            let change = change.clone();
+            async move {
+                api::tests::seed_serving().await?;
+                let mut state = with_access_hooks(AppState::offline().await);
+                change(&mut state);
+                Ok(state)
+            }
         });
     })
 }
@@ -677,6 +685,7 @@ mod tests {
             "DROP TABLE node_pki".to_owned(),
             "DROP TABLE gateway_releases".to_owned(),
             "DELETE FROM migrations".to_owned(),
+            "DROP TABLE ai_router_setups".to_owned(),
             "DROP TABLE probe_project_settings".to_owned(),
             "DROP TABLE probe_secrets".to_owned(),
             "DROP TABLE probe_dependent_secrets".to_owned(),

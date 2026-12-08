@@ -10953,6 +10953,91 @@
         }
       }
     },
+    "/api/v1/ai-router": {
+      "post": {
+        "operationId": "ai-router-setup",
+        "summary": "Set up AI Router on the Gateway",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cliproxy_url",
+                  "cliproxy_management_key"
+                ],
+                "properties": {
+                  "cliproxy_url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "description": "The HTTP or HTTPS CLIProxyAPI URL as reached from the Gateway."
+                  },
+                  "cliproxy_management_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "format": "password",
+                    "writeOnly": true
+                  },
+                  "cliproxy_client_key": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "format": "password",
+                    "writeOnly": true,
+                    "description": "The client key. Omit it or send null to keep the stored key."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The setup is saved and its JetStream KV bucket exists."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or another request holds the setup lock."
+          },
+          "422": {
+            "description": "The setup input is invalid."
+          },
+          "503": {
+            "description": "The snapshot bucket could not be created."
+          }
+        }
+      },
+      "delete": {
+        "operationId": "ai-router-destroy",
+        "summary": "Remove the AI Router setup and its snapshot bucket",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "The setup, stored credentials, and snapshot bucket are gone."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled, an enabled extension needs it, or another request holds the setup lock."
+          },
+          "503": {
+            "description": "The snapshot bucket could not be deleted."
+          }
+        }
+      }
+    },
     "/api/v1/probe": {
       "get": {
         "operationId": "probe-ping",

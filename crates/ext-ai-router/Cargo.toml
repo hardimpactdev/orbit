@@ -1,0 +1,19 @@
+[package]
+name = "orbit-ext-ai-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The AI Router extension and its CLIProxyAPI setup."
+
+[dependencies]
+orbit-extension = { path = "../extension" }
+async-nats.workspace = true
+axum.workspace = true
+laravel-rust.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url = "2"
+
+[lints]
+workspace = true

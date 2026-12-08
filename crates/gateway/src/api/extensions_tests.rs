@@ -61,6 +61,153 @@ async fn tool(s: &TestState, name: &str, arguments: Value) -> (Value, bool) {
     )
 }
 
+const AI_ROUTER_PATH: &str = "/api/v1/ai-router";
+const AI_ROUTER_BUCKET: &str = "orbit_ai_router_snapshot";
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
+    let s = state(&app).await;
+    let names = tool_names(&s).await;
+    for (method, name, input) in [
+        (Method::POST, "ai-router-setup", Some(json!({}))),
+        (Method::DELETE, "ai-router-destroy", None),
+    ] {
+        assert!(!names.iter().any(|listed| listed == name));
+        let (status, body) = call(&s, method, AI_ROUTER_PATH, input.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code(&body), "extension.disabled");
+        let (body, is_error) = tool(&s, name, input.unwrap_or(json!({}))).await;
+        assert!(is_error);
+        assert_eq!(body["status"], 409);
+        assert_eq!(code(&body), "extension.disabled");
+    }
+    assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+    let listed = mcp(&s, "tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let schema = &tools
+        .iter()
+        .find(|t| t["name"] == "ai-router-setup")
+        .unwrap()["inputSchema"];
+    assert_eq!(
+        schema["required"],
+        json!(["cliproxy_management_key", "cliproxy_url"])
+    );
+    assert_eq!(schema["properties"].as_object().unwrap().len(), 3);
+    assert!(tools.iter().any(|t| t["name"] == "ai-router-destroy"));
+}
+
+#[tokio::test]
+async fn ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
+    use crate::db::{self, Encrypted};
+
+    let Some(server) = crate::nats_auth::tests::Live::boot().await else {
+        return;
+    };
+    let js = async_nats::jetstream::new(server.gateway.clone());
+    let nats = server.gateway.clone();
+    let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
+    app.scope(async || {
+        let s = state(&app).await;
+        assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            AI_ROUTER_PATH,
+            Some(json!({
+                "cliproxy_url": "https://cliproxy.example.test/",
+                "cliproxy_management_key": "initial-management-secret",
+                "cliproxy_client_key": "initial-client-secret"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["data"],
+            json!({
+                "enabled": true,
+                "hostname": format!("collector.ai-router.{}", s.domain_suffix),
+                "collected_at": null
+            })
+        );
+        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
+        bucket.put("snapshot", "fixture".into()).await.unwrap();
+
+        let (repeated, is_error) = tool(
+            &s,
+            "ai-router-setup",
+            json!({
+                "cliproxy_url": "https://cliproxy.example.test/",
+                "cliproxy_management_key": "replaced-management-secret"
+            }),
+        )
+        .await;
+        assert!(!is_error, "{repeated}");
+        assert_eq!(repeated, body);
+        assert_eq!(
+            bucket.get("snapshot").await.unwrap().unwrap().as_ref(),
+            b"fixture"
+        );
+
+        let row = db::sql(
+            "SELECT router_url, management_key, client_key FROM ai_router_setups WHERE id = 1",
+        )
+        .unwrap()
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            row.try_get::<String>(0).unwrap(),
+            "https://cliproxy.example.test"
+        );
+        for (index, secret) in [
+            (1, "replaced-management-secret"),
+            (2, "initial-client-secret"),
+        ] {
+            assert_ne!(row.try_get::<String>(index).unwrap(), secret);
+            assert_eq!(
+                row.try_get::<Encrypted<String>>(index)
+                    .unwrap()
+                    .into_inner(),
+                secret
+            );
+        }
+        let attempts = db::activities::list(
+            &db::activities::Filter {
+                command: Some("ai-router:setup"),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.iter().all(|row| row.properties["input"].is_null()));
+
+        assert_eq!(switch(&s, "ai-router", "disable").await.0, StatusCode::OK);
+        assert_eq!(
+            bucket.get("snapshot").await.unwrap().unwrap().as_ref(),
+            b"fixture"
+        );
+        assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+        let (destroyed, is_error) = tool(&s, "ai-router-destroy", json!({})).await;
+        assert!(!is_error, "{destroyed}");
+        assert_eq!(destroyed["data"]["enabled"], false);
+        assert!(js.get_key_value(AI_ROUTER_BUCKET).await.is_err());
+        let remaining: Option<i64> = db::sql("SELECT id FROM ai_router_setups")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap();
+        assert_eq!(remaining, None);
+
+        let (status, repeated) = call(&s, Method::DELETE, AI_ROUTER_PATH, None).await;
+        assert_eq!(status, StatusCode::OK, "{repeated}");
+        assert_eq!(repeated, destroyed);
+    })
+    .await;
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn the_list_shows_every_extension_and_a_new_install_starts_with_all_off(app: Application) {
     let s = state(&app).await;

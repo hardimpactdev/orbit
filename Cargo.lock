@@ -3126,6 +3126,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-ext-ai-router"
+version = "0.1.0"
+dependencies = [
+ "async-nats",
+ "axum",
+ "laravel-rust",
+ "orbit-extension",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "orbit-ext-conn"
 version = "0.1.0"
 dependencies = [
@@ -3197,6 +3210,7 @@ dependencies = [
  "laravel-rust-core",
  "laravel-rust-database",
  "nkeys",
+ "orbit-ext-ai-router",
  "orbit-ext-conn",
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",

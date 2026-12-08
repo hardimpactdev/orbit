@@ -8,6 +8,7 @@ license.workspace = true
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
 orbit-extension = { path = "../extension" }
+orbit-ext-ai-router = { path = "../ext-ai-router" }
 orbit-ext-conn = { path = "../ext-conn" }
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }

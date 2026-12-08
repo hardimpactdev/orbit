@@ -314,6 +314,51 @@ mod tests {
         .create()
     }
 
+    #[test]
+    fn ai_router_credentials_rotate_while_the_extension_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let first = gateway(&path, &old, None);
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            sql("INSERT INTO ai_router_setups (id, router_url, management_key, client_key, created_at, updated_at)
+                 VALUES (1, 'https://router.example.test', ?1, ?2, 't', 't')")
+                .unwrap()
+                .bind(encrypt("fixture-management".to_owned()).await.unwrap())
+                .bind(encrypt("fixture-client".to_owned()).await.unwrap())
+                .statement()
+                .await
+                .unwrap();
+        }));
+
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert!(!db::extensions::is_enabled("ai-router").await.unwrap());
+            assert_eq!(reencrypt().await.unwrap(), 2);
+            assert_eq!(reencrypt().await.unwrap(), 0);
+        }));
+
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            let row = sql("SELECT management_key, client_key FROM ai_router_setups")
+                .unwrap()
+                .select_one()
+                .await
+                .unwrap()
+                .unwrap();
+            for (index, secret) in [(0, "fixture-management"), (1, "fixture-client")] {
+                assert_eq!(
+                    row.try_get::<Encrypted<String>>(index)
+                        .unwrap()
+                        .into_inner(),
+                    secret
+                );
+            }
+        }));
+    }
+
     const PROBE_SECRETS: [&str; 2] = [
         "SELECT secret, settings FROM probe_secrets",
         "SELECT secret, settings FROM probe_dependent_secrets",
