@@ -104,6 +104,9 @@ work=$(mktemp -d /var/tmp/orbit-proof-seed.XXXXXX)
 trap 'incus --project orbit-instances delete "$2" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 incus --project orbit-instances copy "$1" "$2" >&2
 devices=$(incus --project orbit-instances config device list "$2")
+if ! printf '%s\n' "$devices" | grep -qx root; then
+  incus --project orbit-instances config device override "$2" root >&2
+fi
 for device in $devices; do
   if [ "$device" != root ]; then
     incus --project orbit-instances config device remove "$2" "$device" >&2
