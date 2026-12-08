@@ -3,8 +3,8 @@
 //!
 //! A key has holders of two sorts:
 //!
-//! - A [`Claim`]: exclusive, all-or-nothing over its keys, held while its guard lives (a converge of a node, a Route
-//!   publication, an import of a database, the capacity check, one idempotency key's admission). A claim fails, or
+//! - A [`Claim`]: exclusive, all-or-nothing over its keys, held while its guard lives (a converge of a node, one send of
+//!   a node's Routes, an import of a database, the capacity check, one idempotency key's admission). A claim fails, or
 //!   waits, while any holder holds one of its keys.
 //! - An Operation hold: an Instance a running Operation works on, tagged with the Operation's kind. Recording the
 //!   Operation registers it ([`crate::operations::record`]); a rollback of that transaction drops it; the Operation's
@@ -31,8 +31,11 @@ use uuid::Uuid;
 pub enum ResourceKind {
     /// A node a converge, a role change, node add or remove, or a Tool change works on.
     Node,
-    /// A node's Route publication (`409 route.publication_held`).
-    RoutePublication,
+    /// A Route a running Operation publishes, changes or withdraws (`409 operation.target_busy`).
+    Route,
+    /// A node's Route sends: one converge at a time computes its sites and sends them, so the node applies them in the
+    /// order the Gateway computed them. Held only while one send runs; a sender waits for it, never refused.
+    RouteSend,
     /// A managed database server an Operation changes (`409 operation.target_busy`).
     DatabaseServer,
     /// A database an import fills: its id and when it was made, so a record made again under the same id is another.
@@ -147,6 +150,20 @@ impl Locks {
             .expect("locks")
             .get(key)
             .is_some_and(|h| !h.is_empty())
+    }
+
+    /// Whether a running Operation other than `except` holds `key`.
+    pub fn held_by_other(&self, key: &Key, except: Option<Uuid>) -> bool {
+        self.0
+            .held
+            .lock()
+            .expect("locks")
+            .get(key)
+            .is_some_and(|holders| {
+                holders
+                    .iter()
+                    .any(|h| matches!(h, Holder::Operation { id, .. } if Some(*id) != except))
+            })
     }
 
     /// Whether a running Operation of one of `kinds` holds `key`.
@@ -328,7 +345,7 @@ mod tests {
         let locks = Locks::default();
         let _node = locks.try_claim([node("n1")]).unwrap();
         locks
-            .try_claim([Key::new(ResourceKind::RoutePublication, "n1")])
+            .try_claim([Key::new(ResourceKind::RouteSend, "n1")])
             .unwrap();
     }
 

@@ -58,7 +58,7 @@ async fn start(
     body: Result<Json<Body>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    let (plan, op, claim) = transaction(async || {
+    let (plan, op) = transaction(async || {
         let i = settled(&id, "instance.lifecycle_conflict").await?;
         if i.node == body.node {
             return Err(ApiError::conflict(
@@ -105,11 +105,6 @@ async fn start(
                     })?,
             ),
         };
-        let nodes = [i.node.clone(), body.node.clone()];
-        let claim = crate::api::routes::claim_publication(&state, &nodes)?;
-        for node in &nodes {
-            crate::api::routes::ensure_no_running_publication(node).await?;
-        }
         let plan = transfer::Plan {
             instance_id: i.id,
             source: i.node.clone(),
@@ -122,13 +117,11 @@ async fn start(
             conn_to,
         };
         let op = operations::record(&i.node, transfer::TRANSFER, plan.input()).await?;
-        Ok((plan, op, claim))
+        Ok((plan, op))
     })
     .await?;
     operations::run(&state, op.clone(), move |s| async move {
-        let res = transfer::transfer(s, plan).await;
-        drop(claim);
-        res
+        transfer::transfer(s, plan).await
     });
     Ok(accepted(op))
 }

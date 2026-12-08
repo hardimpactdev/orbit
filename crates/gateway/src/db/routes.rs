@@ -108,8 +108,14 @@ pub async fn list(
 
 /// The Routes a node's Caddy serves: every Route on the node that is not being removed and
 /// did not fail, by domain.
+#[cfg(test)]
 pub async fn served_on(node: &str) -> Result<Vec<Route>> {
     sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE node = ?1 AND status IN ('pending', 'active') ORDER BY domain")?.bind(node).select().await?.iter().map(row).collect()
+}
+
+/// Every Route on `node`, whatever its status.
+pub async fn on_node(node: &str) -> Result<Vec<Route>> {
+    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE node = ?1 ORDER BY domain")?.bind(node).select().await?.iter().map(row).collect()
 }
 
 pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
@@ -251,33 +257,6 @@ pub async fn delete(id: i64) -> Result<()> {
     .await
 }
 
-/// Whether a running Operation already holds Route publication on `node`:
-/// any Route-family Operation on `node`, `instance.clone` on `node`, `instance.create` on `node`
-/// that reserved a Route, `instance.destroy` on `node` with a pending/active/removing Route, or
-/// `instance.transfer` whose source or destination is `node`.
-pub async fn has_running_publication(node: &str) -> Result<bool> {
-    Ok(sql(
-        "SELECT 1 FROM operations
-         WHERE status = 'running'
-           AND (
-             (kind IN ('route.create', 'route.destroy', 'route.target_set', 'route.caddy_converge', 'route.update', 'instance.clone')
-              AND node = ?1)
-             OR (kind = 'instance.create' AND node = ?1
-                 AND EXISTS (SELECT 1 FROM routes r WHERE r.instance_id = json_extract(operations.params, '$.instance_id')))
-             OR (kind = 'instance.destroy' AND node = ?1
-                 AND EXISTS (SELECT 1 FROM routes r WHERE r.instance_id = json_extract(operations.params, '$.instance_id')
-                             AND r.status IN ('pending', 'active', 'removing')))
-             OR (kind = 'instance.transfer'
-                 AND (node = ?1 OR json_extract(operations.params, '$.destination') = ?1))
-           )
-         LIMIT 1",
-    )?
-    .bind(node)
-    .scalar::<i64>()
-    .await?
-    .is_some())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,105 +338,5 @@ mod tests {
         let refused = db::node_removal::delete("n1", true).await;
         assert!(refused.unwrap_err().to_string().contains("node.has_routes"));
         assert!(get(a).await.unwrap().is_some());
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    async fn has_running_publication_matches_route_and_caddy_instance_operations() {
-        let now = Utc::now();
-        db::insert_node("n1", "h1", &[], now).await.unwrap();
-        db::insert_node("n2", "h2", &[], now).await.unwrap();
-        assert!(!has_running_publication("n1").await.unwrap());
-
-        async fn record_running(node: &str, kind: &str, input: serde_json::Value) -> uuid::Uuid {
-            crate::operations::record(node, kind, input)
-                .await
-                .unwrap()
-                .id
-        }
-        async fn finish(id: uuid::Uuid) {
-            let mut op = db::get_operation(id).await.unwrap().unwrap();
-            op.status = db::Status::Succeeded;
-            op.finished_at = Some(Utc::now());
-            db::finish_operation(&op).await.unwrap();
-        }
-
-        // Route-family ops and instance.clone hold their node.
-        for kind in [
-            "route.create",
-            "route.destroy",
-            "route.target_set",
-            "route.caddy_converge",
-            "route.update",
-            "instance.clone",
-        ] {
-            let id = record_running("n1", kind, serde_json::json!({})).await;
-            assert!(has_running_publication("n1").await.unwrap(), "{kind}");
-            assert!(!has_running_publication("n2").await.unwrap(), "{kind}");
-            finish(id).await;
-            assert!(!has_running_publication("n1").await.unwrap(), "{kind}");
-        }
-
-        // instance.transfer holds both source (node) and destination (params.destination).
-        let transfer = record_running(
-            "n1",
-            "instance.transfer",
-            serde_json::json!({"instance_id": 1, "source": "n1", "destination": "n2"}),
-        )
-        .await;
-        assert!(has_running_publication("n1").await.unwrap());
-        assert!(has_running_publication("n2").await.unwrap());
-        finish(transfer).await;
-        assert!(!has_running_publication("n1").await.unwrap());
-        assert!(!has_running_publication("n2").await.unwrap());
-
-        // instance.create holds only when the Instance has a Route.
-        let create_no_route = record_running(
-            "n1",
-            "instance.create",
-            serde_json::json!({"instance_id": 10}),
-        )
-        .await;
-        assert!(!has_running_publication("n1").await.unwrap());
-        let route_id = insert(
-            &NewRoute {
-                domain: "a.orbit".into(),
-                publication: "private".into(),
-                node: "n1".into(),
-                instance_id: Some(10),
-                web_root: None,
-                upstream: None,
-            },
-            now,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(has_running_publication("n1").await.unwrap());
-        finish(create_no_route).await;
-
-        // instance.destroy holds for pending/active/removing Routes, not for failed Routes.
-        let destroy_op = record_running(
-            "n1",
-            "instance.destroy",
-            serde_json::json!({"instance_id": 10}),
-        )
-        .await;
-        assert!(has_running_publication("n1").await.unwrap());
-        set_status(route_id, "active", now).await.unwrap();
-        assert!(has_running_publication("n1").await.unwrap());
-        set_status(route_id, "removing", now).await.unwrap();
-        assert!(has_running_publication("n1").await.unwrap());
-        set_status(route_id, "failed", now).await.unwrap();
-        assert!(!has_running_publication("n1").await.unwrap());
-        finish(destroy_op).await;
-
-        // instance.deploy and process.destroy never hold the node for their run, even with an
-        // active Route: they hold it only while their own converge runs.
-        set_status(route_id, "active", now).await.unwrap();
-        for kind in ["instance.deploy", "process.destroy"] {
-            let op_id = record_running("n1", kind, serde_json::json!({"instance_id": 10})).await;
-            assert!(!has_running_publication("n1").await.unwrap(), "{kind}");
-            finish(op_id).await;
-        }
     }
 }

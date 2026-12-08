@@ -248,24 +248,6 @@ async fn create_retry_returns_same_instance_and_operation(app: Application) {
         "failed"
     );
 
-    // Retrying a failed create with a Route while Caddy publication is held on its node is refused cleanly.
-    let held = s
-        .locks
-        .try_claim_all(
-            crate::locks::ResourceKind::RoutePublication,
-            &["dev".into()],
-        )
-        .unwrap();
-    let (status, blocked) = create(&s, req.clone()).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
-    assert_eq!(code(&blocked), "route.publication_held");
-    assert_eq!(idb::get(id).await.unwrap().unwrap().status, status::FAILED);
-    assert_eq!(
-        crate::db::routes::for_instance(id).await.unwrap()[0].status,
-        "failed"
-    );
-    drop(held);
-
     // Same placement on a failed create retries the same Instance and resets its failed Route to pending.
     let (status, retried) = create(
         &s,

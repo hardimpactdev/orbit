@@ -537,19 +537,6 @@ async fn check_create_databases_reachable(
     Ok(())
 }
 
-async fn claim_create_route(
-    state: &AppState,
-    node: &str,
-    holds_route: bool,
-) -> ApiResult<Option<crate::locks::Claim>> {
-    if !holds_route {
-        return Ok(None);
-    }
-    let claim = crate::api::routes::claim_publication(state, &[node.to_owned()])?;
-    crate::api::routes::ensure_no_running_publication(node).await?;
-    Ok(Some(claim))
-}
-
 /// Records the create's Route for `domain` on `node` as `pending` (Orbit's `CreateRouteAction::ensureForInstance`, run on
 /// every create and retry of an Instance that is not active), unless the Instance already holds one for it: a retry
 /// after the failed Route was destroyed gets it again, so the Instance does not end active with a domain and `APP_URL`
@@ -586,7 +573,7 @@ async fn ensure_create_route(
 }
 
 enum CreateOutcome {
-    Start(i64, db::Operation, Option<crate::locks::Claim>),
+    Start(i64, db::Operation),
     Replay(db::Operation),
 }
 
@@ -672,18 +659,12 @@ async fn create(
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
-                    let claim = claim_create_route(
-                        &state,
-                        &existing.node,
-                        c.domain.is_some() || !routes.is_empty(),
-                    )
-                    .await?;
                     if let Some(domain) = &c.domain {
                         ensure_create_route(&state, existing.id, &existing.node, domain, &routes)
                             .await?;
                     }
                     let op = operations::record(&existing.node, ops::CREATE, input).await?;
-                    return Ok(CreateOutcome::Start(existing.id, op, claim));
+                    return Ok(CreateOutcome::Start(existing.id, op));
                 }
                 status::ACTIVE => {
                     if let Some(op) =
@@ -719,12 +700,6 @@ async fn create(
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
-                    let claim = claim_create_route(
-                        &state,
-                        &existing.node,
-                        c.domain.is_some() || !routes.is_empty(),
-                    )
-                    .await?;
                     let now = Utc::now();
                     idb::set_status(existing.id, status::CREATING, now).await?;
                     if let Some(domain) = &c.domain {
@@ -737,7 +712,7 @@ async fn create(
                         }
                     }
                     let op = operations::record(&existing.node, ops::CREATE, input).await?;
-                    return Ok(CreateOutcome::Start(existing.id, op, claim));
+                    return Ok(CreateOutcome::Start(existing.id, op));
                 }
             }
         }
@@ -788,13 +763,9 @@ async fn create(
                 ),
             ));
         }
-        let claim = if let Some(domain) = &c.domain {
-            let claim = claim_create_route(&state, &instance.node, true).await?;
+        if let Some(domain) = &c.domain {
             ensure_create_route(&state, instance.id, &instance.node, domain, &[]).await?;
-            claim
-        } else {
-            None
-        };
+        }
         let mut input = json!({
             "instance_id": instance.id,
             "project": c.project,
@@ -805,17 +776,15 @@ async fn create(
             input["databases"] = json!(c.databases);
         }
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
-        Ok(CreateOutcome::Start(instance.id, op, claim))
+        Ok(CreateOutcome::Start(instance.id, op))
     })
     .await?;
     let archive = c.seed_archive.clone();
     let databases = c.databases.clone();
     match outcome {
-        CreateOutcome::Start(id, op, claim) => {
+        CreateOutcome::Start(id, op) => {
             operations::run(&state, op.clone(), move |s| async move {
-                let res = ops::create(s, id, archive, databases).await;
-                drop(claim);
-                res
+                ops::create(s, id, archive, databases).await
             });
             Ok(accepted(op))
         }
@@ -892,7 +861,7 @@ async fn record(id: &str) -> ApiResult<Value> {
 /// copies (Orbit's `instance.default_has_copies`).
 async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     wait_for_processes(&state, find(&id).await?.id).await?;
-    let (i, op, claim) = crate::api::transaction(async || {
+    let (i, op) = crate::api::transaction(async || {
         let i = find(&id).await?;
         if idb::clone_candidate(i.id).await? {
             return Err(ApiError::conflict(
@@ -915,28 +884,14 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
                 "destroy the Instances copied from this default first",
             ));
         }
-        let holds_route = rdb::for_instance(i.id)
-            .await?
-            .iter()
-            .any(|r| matches!(r.status.as_str(), "pending" | "active" | "removing"));
-        let claim = if holds_route {
-            let claim =
-                crate::api::routes::claim_publication(&state, std::slice::from_ref(&i.node))?;
-            crate::api::routes::ensure_no_running_publication(&i.node).await?;
-            Some(claim)
-        } else {
-            None
-        };
         idb::set_status(i.id, status::DESTROYING, Utc::now()).await?;
         let op = operations::record(&i.node, ops::DESTROY, json!({"instance_id": i.id})).await?;
-        Ok((i, op, claim))
+        Ok((i, op))
     })
     .await?;
     let id = i.id;
     operations::run(&state, op.clone(), move |s| async move {
-        let res = ops::destroy(s, id).await;
-        drop(claim);
-        res
+        ops::destroy(s, id).await
     });
     Ok(accepted(op))
 }

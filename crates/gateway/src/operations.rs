@@ -354,14 +354,22 @@ pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<O
     Ok(op)
 }
 
-/// Registers the Instances running `op` holds ([`instances::held_instances`]) in the lock map, right away so the next
+/// What a running Operation of `kind` holds: its Instances ([`instances::held_instances`]) and the Route a Route
+/// Operation changes ([`crate::api::routes::held_route`]).
+pub(crate) fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
+    let mut keys = instances::held_instances(kind, input);
+    keys.extend(crate::api::routes::held_route(kind, input));
+    keys
+}
+
+/// Registers what running `op` holds ([`held_keys`]) in the lock map, right away so the next
 /// admission sees them. A rollback of the transaction that records `op` drops them; its end releases them
 /// ([`db::finish_operation`]).
 pub(crate) async fn hold(op: &Operation) -> crate::db::Result<()> {
     if op.status != Status::Running {
         return Ok(());
     }
-    let keys = instances::held_instances(&op.kind, &op.input);
+    let keys = held_keys(&op.kind, &op.input);
     if keys.is_empty() {
         return Ok(());
     }
@@ -527,54 +535,15 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
         )),
         transfer::TRANSFER => {
             let plan = transfer::Plan::from_input(&op.input)?;
-            let claim = state
-                .locks
-                .try_claim_all(
-                    crate::locks::ResourceKind::RoutePublication,
-                    &[plan.source.clone(), plan.destination.clone()],
-                )
-                .ok()?;
-            Box::pin(async move {
-                let res = transfer::transfer(s, plan).await;
-                drop(claim);
-                res
-            })
+            Box::pin(async move { transfer::transfer(s, plan).await })
         }
         kind::NODE_CONVERGE => return converge::resume(state, op),
         _ => return None,
     })
 }
 
-/// Rebuilds a running durable Operation's job on Gateway start. An `instance.create` with a Route reclaims the node's
-/// Route publication hold first.
+/// Rebuilds a running durable Operation's job on Gateway start.
 async fn resume_job(state: &AppState, op: &Operation) -> crate::db::Result<Option<Job>> {
-    let holds_route = match op.kind.as_str() {
-        instances::CREATE => match op.input["instance_id"].as_i64() {
-            Some(id) => !db::routes::for_instance(id).await?.is_empty(),
-            None => return Ok(None),
-        },
-        _ => false,
-    };
-    if holds_route {
-        let Some(claim) = state
-            .locks
-            .try_claim_all(
-                crate::locks::ResourceKind::RoutePublication,
-                std::slice::from_ref(&op.node),
-            )
-            .ok()
-        else {
-            return Ok(None);
-        };
-        let Some(job) = resumable(state, op) else {
-            return Ok(None);
-        };
-        return Ok(Some(Box::pin(async move {
-            let res = job.await;
-            drop(claim);
-            res
-        })));
-    }
     Ok(resumable(state, op))
 }
 
@@ -586,11 +555,9 @@ pub async fn resume(state: &AppState) -> crate::db::Result<()> {
     // Every running Operation holds its Instances again before any job starts; one that cannot resume releases them
     // when it is marked failed.
     for op in &running {
-        state.locks.hold(
-            op.id,
-            &op.kind,
-            &instances::held_instances(&op.kind, &op.input),
-        );
+        state
+            .locks
+            .hold(op.id, &op.kind, &held_keys(&op.kind, &op.input));
     }
     for mut op in running {
         let job = if DURABLE.contains(&op.kind.as_str()) {
@@ -1813,14 +1780,5 @@ mod resume_tests {
             .is_none()
         );
         drop(held);
-        // A transfer holds the Route publication of both its nodes.
-        let held_route = state
-            .locks
-            .try_claim_all(crate::locks::ResourceKind::RoutePublication, &["n1".into()])
-            .unwrap();
-        for input in [transfer_from("n1", "b"), transfer_from("a", "n1")] {
-            assert!(resumable(&state, &op(transfer::TRANSFER, input)).is_none());
-        }
-        drop(held_route);
     }
 }

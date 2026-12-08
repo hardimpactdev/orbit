@@ -2,12 +2,16 @@
 //!
 //! Fields, rules and refusal codes follow Orbit's StoreRouteRequest, SetRouteTargetRequest and
 //! the route actions. A Route is served by one node's `<prefix>-caddy`: every change sends
-//! that node `route.caddy_converge` with all Routes it serves; the agent writes one site file
-//! per Route, validates the whole configuration, swaps it in and reloads Caddy. One per-node
-//! Route publication hold serializes every Operation that publishes or withdraws Routes on a
-//! node (`409 route.publication_held`), matching Orbit's `route_publication_holds`. Orbit's
-//! certificate authority, private DNS and cluster Ingress are not part of this Gateway; a
-//! private Route uses Caddy's internal certificate authority instead.
+//! that node `route.caddy_converge` with all Routes it serves; the agent changes Caddy through
+//! its admin socket (one `PATCH` when only a Route's target changed, else one load).
+//!
+//! A Route Operation holds its Route (and its Instances) while it runs: another Operation on the
+//! same Route is refused (`409 operation.target_busy`), and a converge any other Operation sends
+//! names the held Routes in `keep`, so the node leaves them as it serves them. Operations on other
+//! Routes of the same node run side by side. One send to a node runs at a time
+//! ([`ResourceKind::RouteSend`]), so the node applies the sets in the order the Gateway computed
+//! them. Private Routes take their certificates from the node's intermediate under the Fleet Root
+//! CA.
 
 use axum::{
     Json,
@@ -26,6 +30,7 @@ use super::{
     ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, optional_json, page,
     page_limit,
 };
+use crate::locks::{Key, ResourceKind};
 use crate::{
     AppState,
     db::{
@@ -260,31 +265,26 @@ async fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
     Ok(n)
 }
 
-/// Holds every node in `nodes` for a Route publication or withdrawal Operation, matching Orbit's
-/// per-node `route_publication_holds` (`409 route.publication_held`).
-pub(crate) fn claim_publication(
-    state: &AppState,
-    nodes: &[String],
-) -> ApiResult<crate::locks::Claim> {
-    state
-        .locks
-        .try_claim_all(crate::locks::ResourceKind::RoutePublication, nodes)
-        .map_err(|busy| {
-            ApiError::conflict(
-                "route.publication_held",
-                format!("another Route publication is running on node {busy}"),
-            )
-        })
+fn route_key(id: i64) -> Key {
+    Key::new(ResourceKind::Route, id.to_string())
 }
 
-/// Refuses a Route publication or withdrawal Operation when SQLite already records a running
-/// Route-publishing Operation on `node` (`409 route.publication_held`). Call inside the admission
-/// transaction together with [`claim_publication`] and [`operations::record`].
-pub(crate) async fn ensure_no_running_publication(node: &str) -> ApiResult<()> {
-    if rdb::has_running_publication(node).await? {
+/// The Route a running Operation of `kind` changes, which it holds: its input's `route_id`, for each Route kind.
+pub(crate) fn held_route(kind: &str, input: &Value) -> Option<Key> {
+    HOLDING_KINDS
+        .contains(&kind)
+        .then(|| input["route_id"].as_i64())
+        .flatten()
+        .map(route_key)
+}
+
+/// Refuses a Route Operation while another one changes Route `id` (`409 operation.target_busy`). Call inside the
+/// admission transaction that records the Operation, which then holds the Route ([`held_route`]).
+fn ensure_route_free(state: &AppState, id: i64) -> ApiResult<()> {
+    if state.locks.held(&route_key(id)) {
         return Err(ApiError::conflict(
-            "route.publication_held",
-            format!("another Route publication is running on node {node}"),
+            "operation.target_busy",
+            format!("route {id} is busy with another Operation"),
         ));
     }
     Ok(())
@@ -438,9 +438,7 @@ async fn create(
         new.node = target.node;
     }
     serving_node(&state, &new.node).await?;
-    let (id, op, claim) = super::transaction(async || {
-        let claim = claim_publication(&state, std::slice::from_ref(&new.node))?;
-        ensure_no_running_publication(&new.node).await?;
+    let (id, op) = super::transaction(async || {
         if let Some(instance) = new.instance_id {
             ensure_instances_free(&[instance]).await?;
             let target = rdb::instance_target(instance)
@@ -479,17 +477,16 @@ async fn create(
                     .ok_or_else(|| domain_conflict(&new.domain))?
             }
         };
+        ensure_route_free(&state, id)?;
         let input = json!({"route_id": id, "domain": new.domain, "publication": new.publication,
             "instance_id": new.instance_id, "web_root": new.web_root, "upstream": new.upstream});
         let op = operations::record(&new.node, kind::CREATE, input).await?;
-        Ok((id, op, claim))
+        Ok((id, op))
     })
     .await?;
     let node = new.node.clone();
     operations::run(&state, op.clone(), move |s| async move {
-        let res = create_job(s, node, id).await;
-        drop(claim);
-        res
+        create_job(s, node, id).await
     });
     Ok(accepted(op))
 }
@@ -661,7 +658,7 @@ async fn destroy(
     let route = find(&id).await?;
     if route.status == "removing" {
         return Err(ApiError::conflict(
-            "route.publication_held",
+            "operation.target_busy",
             format!("route {} is already being removed", route.id),
         ));
     }
@@ -673,32 +670,29 @@ async fn destroy(
         Err(e) => return Err(e),
     };
     // Checked again with the write, so an Instance that became active meanwhile still keeps its Route
-    // and concurrent Route publications on the node cannot slip past admission.
-    let (route, previous, op, claim) = super::transaction(async || {
+    // and another Operation on the Route cannot slip past admission.
+    let (route, previous, op) = super::transaction(async || {
         let route = find(&id).await?;
         if route.status == "removing" {
             return Err(ApiError::conflict(
-                "route.publication_held",
+                "operation.target_busy",
                 format!("route {} is already being removed", route.id),
             ));
         }
         assert_detachable(&route).await?;
-        let claim = claim_publication(&state, std::slice::from_ref(&route.node))?;
-        ensure_no_running_publication(&route.node).await?;
+        ensure_route_free(&state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
         let previous = route.status.clone();
         rdb::set_status(route.id, "removing", Utc::now()).await?;
         let input = json!({"route_id": route.id, "domain": route.domain, "force": force,
             "previous": previous, "contact": contact, "instance_id": route.instance_id});
         let op = operations::record(&route.node, kind::DESTROY, input).await?;
-        Ok((route, previous, op, claim))
+        Ok((route, previous, op))
     })
     .await?;
     let node = route.node.clone();
     operations::run(&state, op.clone(), move |s| async move {
-        let res = destroy_job(s, node, route.id, previous, contact).await;
-        drop(claim);
-        res
+        destroy_job(s, node, route.id, previous, contact).await
     });
     Ok(accepted(op))
 }
@@ -820,13 +814,12 @@ pub(crate) async fn start_update(
     assert_domain_available(&domain, &state.domain_suffix)?;
     require_active(&route)?;
     serving_node(state, &route.node).await?;
-    let (route, op, claim) = super::transaction(async || {
+    let (route, op) = super::transaction(async || {
         let route = rdb::get(route.id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
         require_active(&route)?;
-        let claim = claim_publication(state, std::slice::from_ref(&route.node))?;
-        ensure_no_running_publication(&route.node).await?;
+        ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
         if rdb::domain_taken(&domain, Some(route.id)).await? {
             return Err(domain_conflict(&domain));
@@ -835,13 +828,11 @@ pub(crate) async fn start_update(
             "instance_id": route.instance_id,
             "previous": {"domain": route.domain, "publication": route.publication}});
         let op = operations::record(&route.node, kind::UPDATE, input).await?;
-        Ok((route, op, claim))
+        Ok((route, op))
     })
     .await?;
     operations::run(state, op.clone(), move |s| async move {
-        let res = update_job(s, route, domain, publication).await;
-        drop(claim);
-        res
+        update_job(s, route, domain, publication).await
     });
     Ok(op)
 }
@@ -1134,7 +1125,7 @@ async fn target_set(
         .ok_or_else(|| ApiError::not_found(format!("instance {} not found", body.instance_id)))?;
     check_target(&route, &target).await?;
     serving_node(&state, &route.node).await?;
-    let (route, target_id, unchanged, op, claim) = super::transaction(async || {
+    let (route, target_id, unchanged, op) = super::transaction(async || {
         let route = find(&id).await?;
         require_active(&route)?;
         let target = rdb::instance_target(body.instance_id)
@@ -1143,8 +1134,7 @@ async fn target_set(
                 ApiError::not_found(format!("instance {} not found", body.instance_id))
             })?;
         check_target(&route, &target).await?;
-        let claim = claim_publication(&state, std::slice::from_ref(&route.node))?;
-        ensure_no_running_publication(&route.node).await?;
+        ensure_route_free(&state, route.id)?;
         let mut touched = vec![target.id];
         touched.extend(route.instance_id.filter(|&previous| previous != target.id));
         ensure_instances_free(&touched).await?;
@@ -1152,14 +1142,12 @@ async fn target_set(
         let input = json!({"route_id": route.id, "instance_id": target.id, "changed": !unchanged,
             "previous_instance_id": route.instance_id});
         let op = operations::record(&route.node, kind::TARGET_SET, input).await?;
-        Ok((route, target.id, unchanged, op, claim))
+        Ok((route, target.id, unchanged, op))
     })
     .await?;
     let node = route.node.clone();
     operations::run(&state, op.clone(), move |s| async move {
-        let res = target_job(s, node, route.id, target_id, unchanged).await;
-        drop(claim);
-        res
+        target_job(s, node, route.id, target_id, unchanged).await
     });
     Ok(accepted(op))
 }
@@ -1422,33 +1410,30 @@ async fn converge_node(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     serving_node(&state, &body.node).await?;
-    let (op, claim) = super::transaction(async || {
-        let claim = claim_publication(&state, std::slice::from_ref(&body.node))?;
-        ensure_no_running_publication(&body.node).await?;
-        let op = operations::record(&body.node, kind::CADDY_CONVERGE, json!({"node": body.node}))
-            .await?;
-        Ok((op, claim))
+    let op = super::transaction(async || {
+        Ok(
+            operations::record(&body.node, kind::CADDY_CONVERGE, json!({"node": body.node}))
+                .await?,
+        )
     })
     .await?;
     let node = body.node.clone();
     operations::run(&state, op.clone(), move |s| async move {
-        let res = converge(&s, &node, &[], None).await;
-        drop(claim);
-        res
+        converge(&s, &node, &[], None).await
     });
     Ok(accepted(op))
 }
 
-/// The site the agent renders for one Route: a custom proxy's upstream, or the FrankenPHP port of the Instance an app
-/// Route serves (Orbit's container site: `<address>:8080` on the node's Instance bridge). `None` while that Instance has
-/// no container yet. An app Route carries the wake handler (Orbit's `container_wake`): while its development Instance
-/// sleeps, a visit first goes to `activation_origin`'s runtime activation endpoint.
+/// The site the agent serves for one Route: a custom proxy's upstream, or the FrankenPHP port of the Instance an app
+/// Route serves (Orbit's container site: `<address>:8080` on the node's Instance bridge), with that Instance's id.
+/// `None` while that Instance has no container yet. An app Route carries the wake handler (Orbit's `container_wake`):
+/// while its development Instance sleeps, a visit first goes to `activation_origin`'s runtime activation endpoint.
 pub fn site(
     r: &Route,
     target: Option<&rdb::InstanceTarget>,
     activation_origin: &str,
 ) -> Result<Option<Value>, String> {
-    // A production Instance's site imports its upstream file, which serves 503 until the first release switches it.
+    // A production Instance's site follows its live release on the node, and answers 503 until the first release.
     if let (None, Some(t)) = (&r.upstream, target)
         && t.production
     {
@@ -1478,6 +1463,8 @@ pub fn site(
         "id": r.id, "domain": r.domain, "publication": r.publication, "upstream": upstream,
     });
     if let (None, Some(id)) = (&r.upstream, r.instance_id) {
+        // The node swaps the sites of a sleeping Instance by this id.
+        site["instance_id"] = json!(id);
         site["wake"] = json!({"instance_id": id, "activation_origin": activation_origin});
     }
     Ok(Some(site))
@@ -1493,8 +1480,8 @@ pub fn published(routes: Vec<Route>, publishing: &[i64]) -> Vec<Route> {
 }
 
 /// Sends the node every Route it serves; `publishing` names the pending Routes this converge makes live, and
-/// `retarget` points one Route at another Instance. The node skips a production site whose `upstream.caddy` is not
-/// there yet and serves the rest; a skipped Route this converge must serve fails it.
+/// `retarget` points one Route at another Instance. The Routes another running Operation holds go in `keep`: the node
+/// leaves them as it serves them, and their own Operation publishes or withdraws them.
 pub async fn converge(
     state: &AppState,
     node: &str,
@@ -1523,8 +1510,30 @@ async fn converge_with(
     retarget: Option<(i64, i64)>,
     step: Option<&str>,
 ) -> JobResult {
-    let sites = {
-        let mut routes = published(rdb::served_on(node).await.map_err(db_err)?, publishing);
+    // One send to the node at a time, computed under the same claim: the node applies the sets in the order they were
+    // computed. Held only for this send.
+    let _send = state
+        .locks
+        .claim([Key::new(ResourceKind::RouteSend, node)], None)
+        .await
+        .map_err(|busy| format!("route.send_failed: {} stayed held", busy.name()))?;
+    let current = operations::current_operation();
+    let (sites, keep) = {
+        let all = rdb::on_node(node).await.map_err(db_err)?;
+        // Another running Operation changes these Routes: the node keeps them as it serves them.
+        let held = |r: &Route| {
+            state.locks.held_by_other(&route_key(r.id), current)
+                || r.instance_id.is_some_and(|i| {
+                    state
+                        .locks
+                        .held_by_other(&operations::instances::instance_key(i), current)
+                })
+        };
+        let (kept, own): (Vec<Route>, Vec<Route>) = all.into_iter().partition(|r| {
+            !publishing.contains(&r.id) && retarget.is_none_or(|(id, _)| id != r.id) && held(r)
+        });
+        let keep: Vec<i64> = kept.iter().map(|r| r.id).collect();
+        let mut routes = published(own, publishing);
         if let Some((id, instance)) = retarget {
             for r in routes.iter_mut().filter(|r| r.id == id) {
                 r.instance_id = Some(instance);
@@ -1538,49 +1547,16 @@ async fn converge_with(
             };
             sites.extend(site(r, target.as_ref(), &state.gateway_url)?);
         }
-        sites
+        (sites, keep)
     };
+    let params = json!({"sites": &sites, "keep": keep});
     let out = match step {
         Some(step) => {
-            operations::send_step(
-                state,
-                node,
-                action::ROUTE_CADDY_CONVERGE,
-                step,
-                json!({"sites": &sites}),
-            )
-            .await?
+            operations::send_step(state, node, action::ROUTE_CADDY_CONVERGE, step, params).await?
         }
-        None => {
-            operations::send_action(
-                state,
-                node,
-                action::ROUTE_CADDY_CONVERGE,
-                json!({"sites": &sites}),
-            )
-            .await?
-        }
+        None => operations::send_action(state, node, action::ROUTE_CADDY_CONVERGE, params).await?,
     };
-    let required: Vec<i64> = publishing
-        .iter()
-        .copied()
-        .chain(retarget.map(|(id, _)| id))
-        .collect();
-    if let Some(id) = unserved(&out, &required) {
-        return Err(format!(
-            "route.target_not_ready: route {id}'s production Instance has no upstream.caddy on node {node}"
-        ));
-    }
     Ok(out)
-}
-
-/// The first of `required` the node skipped.
-fn unserved(out: &Value, required: &[i64]) -> Option<i64> {
-    out["skipped"]
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_i64)
-        .find(|id| required.contains(id))
 }
 
 fn db_err(err: laravel::Error) -> String {
@@ -1790,7 +1766,7 @@ mod tests {
 
         let (status, res) = post_route(&s, proxy("a.orbit")).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(res["error"]["code"], "route.publication_held");
+        assert_eq!(res["error"]["code"], "route.domain_conflict");
 
         // The converge waits on NATS, which is down here; the Route stays pending meanwhile.
         let (_, r) = call(&s, Method::GET, "/api/v1/routes/1", None).await;
@@ -1950,14 +1926,6 @@ mod tests {
         let ids = |rs: Vec<Route>| rs.into_iter().map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(ids(published(routes.clone(), &[])), vec![1]);
         assert_eq!(ids(published(routes, &[3])), vec![1, 3]);
-    }
-
-    #[test]
-    fn a_skipped_route_fails_only_the_converge_that_must_serve_it() {
-        let out = json!({"reloaded": true, "skipped": [7]});
-        assert_eq!(unserved(&out, &[7]), Some(7));
-        assert_eq!(unserved(&out, &[8]), None);
-        assert_eq!(unserved(&json!({}), &[7]), None);
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -2151,10 +2119,10 @@ mod tests {
         assert_eq!(res["data"]["kind"], "route.update");
         assert_eq!(res["data"]["input"]["domain"], "a.example.com");
         assert_eq!(res["data"]["input"]["publication"], "public");
-        // The republish holds the node's Routes.
+        // The republish holds the Route.
         let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"domain": "c.orbit"}))).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(res["error"]["code"], "route.publication_held");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
         assert_eq!(
             call(
                 &s,
@@ -2205,13 +2173,14 @@ mod tests {
         // Node Caddy sends the whole site to the container's FrankenPHP, which owns /__orbit/vite.
         let app = site(&r, Some(&t), origin).unwrap().unwrap();
         assert_eq!(app["upstream"], "http://10.253.0.20:8080");
+        assert_eq!(app["instance_id"], 1);
         assert!(!app.to_string().contains("vite"), "{app}");
         // Its visits wake the sleeping Instance through the Gateway first.
         assert_eq!(
             app["wake"],
             json!({"instance_id": 1, "activation_origin": "http://10.0.0.1:8080"})
         );
-        // A production Instance's site imports its upstream file, also before its first release has an address.
+        // A production Instance's site follows its live release, also before its first release has an address.
         let mut prod = t.clone();
         prod.production = true;
         prod.address = None;
