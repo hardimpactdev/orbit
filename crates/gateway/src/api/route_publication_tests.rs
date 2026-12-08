@@ -638,6 +638,9 @@ fn parallel_route_creates_run_side_by_side_and_the_node_serves_every_route() {
 
 /// Another Operation on the same Route is refused (`409 operation.target_busy`); an Operation on another Route of the
 /// node is admitted, and its converge keeps the busy Route as the node serves it.
+///
+/// The busy update waits after its own converge, at its `.env` write: one send to a node runs at a time, so the other
+/// converge can only be planned once the update's converge is done, and the update must still hold its Route then.
 #[test]
 fn a_busy_route_refuses_only_its_own_operations() {
     let dir = tempfile::tempdir().unwrap();
@@ -647,23 +650,10 @@ fn a_busy_route_refuses_only_its_own_operations() {
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
-        online_node(&agent, "prod", "10.0.0.7", &["app-dev"]).await;
-        let create = async |domain: &str| {
-            call(
-                &s,
-                Method::POST,
-                "/api/v1/routes",
-                Some(json!({"domain": domain, "node": "prod", "upstream": "http://10.0.0.9:8080"})),
-            )
-            .await
-        };
-        let (status, first) = create("a.orbit").await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
-        finished(&s, first["data"]["id"].as_str().unwrap()).await;
-        let a = first["data"]["input"]["route_id"].as_i64().unwrap();
+        let (_, a) = dev_instance_with_route(&agent).await;
 
-        // An update of `a` waits at its converge.
-        agent.hold(true);
+        // An update of `a` converges, then waits at its Instance's `.env` write.
+        agent.hold_kind(action::INSTANCE_SYNC_ENVIRONMENT);
         let (status, update) = call(
             &s,
             Method::PATCH,
@@ -682,14 +672,19 @@ fn a_busy_route_refuses_only_its_own_operations() {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{busy}");
         assert_eq!(busy["error"]["code"], "operation.target_busy", "{busy}");
-        agent.hold(false);
 
-        // Another Route of the node goes ahead, and its converge leaves `a` to its update.
-        let (status, other) = create("b.orbit").await;
+        // Another Route of the node goes ahead while `a` is still busy, and its converge leaves `a` to its update.
+        let (status, other) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "b.orbit", "node": "prod", "upstream": "http://10.0.0.9:8080"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{other}");
-        s.bus.release_held();
         let done = finished(&s, other["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
+        s.bus.release_held();
         let done = finished(&s, update["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         let converges: Vec<_> = agent
@@ -697,16 +692,19 @@ fn a_busy_route_refuses_only_its_own_operations() {
             .into_iter()
             .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
             .collect();
-        let b_converge = converges
+        assert_eq!(converges.len(), 2, "{converges:?}");
+        let b_converge = &converges[1];
+        let domains: Vec<_> = b_converge.params["sites"]
+            .as_array()
+            .unwrap()
             .iter()
-            .find(|r| {
-                r.params["sites"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|site| site["domain"] == "b.orbit")
-            })
-            .unwrap();
+            .map(|site| site["domain"].clone())
+            .collect();
+        assert!(domains.contains(&json!("b.orbit")), "{domains:?}");
+        assert!(
+            !domains.contains(&json!("shop.orbit")) && !domains.contains(&json!("c.orbit")),
+            "{domains:?}"
+        );
         assert_eq!(b_converge.params["keep"], json!([a]));
         assert_eq!(rdb::get(a).await.unwrap().unwrap().domain, "c.orbit");
     }));
