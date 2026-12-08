@@ -24,6 +24,7 @@ use tokio::{
     sync::Semaphore,
 };
 
+use crate::executor::roles::Settings;
 use crate::executor::{Context, instance};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -44,11 +45,10 @@ pub async fn run(
     ctx: Arc<Context>,
     key: Arc<SealKey>,
 ) -> anyhow::Result<()> {
-    let cgroup = format!("lxc.payload.{}_instance-", instance::project(&ctx.roles));
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (stream, _) = listener.accept().await?;
-        let Some(caller) = peer_instance(&stream, &cgroup) else {
+        let Some(caller) = peer_instance(&stream, &ctx.roles) else {
             continue;
         };
         let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
@@ -81,10 +81,10 @@ pub(crate) async fn serve_connection<F: Future<Output = Credential>>(
 }
 
 /// The development Instance the peer runs in as its designated agent user.
-fn peer_instance(stream: &UnixStream, cgroup: &str) -> Option<u64> {
+fn peer_instance(stream: &UnixStream, settings: &Settings) -> Option<u64> {
     crate::peer::inspect(stream, |uid, proc| {
         let membership = fs::read_to_string(proc.join("cgroup")).ok()?;
-        let id = instance_from_cgroup(&membership, cgroup)?;
+        let id = instance_from_cgroup(&membership, settings)?;
         let map = container_uid_map(proc)?;
         agent_peer(uid, &map).then_some(id)
     })
@@ -122,11 +122,11 @@ fn agent_peer(uid: u32, map: &str) -> bool {
     })
 }
 
-fn instance_from_cgroup(membership: &str, cgroup: &str) -> Option<u64> {
-    let root = crate::peer::top_level(membership)?;
-    let suffix = root.strip_prefix(cgroup)?;
+fn instance_from_cgroup(membership: &str, settings: &Settings) -> Option<u64> {
+    let root = crate::peer::top_level(membership)?.strip_prefix("lxc.payload.")?;
+    let (project, suffix) = root.rsplit_once("_instance-")?;
     let id = suffix.parse::<u64>().ok()?;
-    (id != 0 && suffix == id.to_string()).then_some(id)
+    (id != 0 && suffix == id.to_string() && project == instance::project(settings)).then_some(id)
 }
 
 pub(crate) enum Credential {
@@ -234,7 +234,8 @@ mod tests {
     #[tokio::test]
     async fn an_unrelated_process_is_no_instance() {
         let (server, _peer) = UnixStream::pair().unwrap();
-        assert_eq!(peer_instance(&server, "lxc.payload.test-instance-"), None);
+        let roles = crate::executor::roles::tests::settings("orbit-test");
+        assert_eq!(peer_instance(&server, &roles), None);
     }
 
     #[test]
@@ -249,8 +250,10 @@ mod tests {
 
     #[test]
     fn only_a_top_level_dev_instance_cgroup_identifies_the_caller() {
-        let matches =
-            |cgroup| instance_from_cgroup(cgroup, "lxc.payload.orbit-instances_instance-");
+        let mut roles = crate::executor::roles::tests::settings("orbit");
+        let dir = tempfile::tempdir().unwrap();
+        roles.state = dir.path().to_str().unwrap().into();
+        let matches = |cgroup| instance_from_cgroup(cgroup, &roles);
         assert_eq!(
             matches("0::/lxc.payload.orbit-instances_instance-42/user.slice"),
             Some(42)
@@ -267,5 +270,25 @@ mod tests {
             matches("0::/lxc.payload.orbit-instances_instance-042"),
             None
         );
+    }
+
+    #[test]
+    fn credential_peers_follow_the_persisted_project_after_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = crate::executor::roles::tests::settings("orbit");
+        roles.state = dir.path().to_str().unwrap().into();
+        let matches = |cgroup| instance_from_cgroup(cgroup, &roles);
+        let default = "0::/lxc.payload.orbit-instances_instance-42/user.slice";
+        let configured = "0::/lxc.payload.omega-instances_instance-42/user.slice";
+        assert_eq!(matches(default), Some(42));
+        assert_eq!(matches(configured), None);
+        roles
+            .save_role_settings(&orbit_proto::RoleSettings {
+                instance_project: Some("omega-instances".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(matches(configured), Some(42));
+        assert_eq!(matches(default), None);
     }
 }
