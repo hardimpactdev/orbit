@@ -150,7 +150,7 @@ sequenceDiagram
 
 ## Open questions
 
-All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+Original 2026-12-07 scope notes (operations & user-facing contracts). **Implementation mechanics are governed by [../architecture-charter.md](../architecture-charter.md)** (databases attached before setup steps, no 540s setup-step cap, no 10s dev `NRestarts` sleep, container-side `/__orbit/vite` in FrankenPHP).
 
 1. **Automatic deploys.** Decided: manual `instance:deploy` first. Orbit's per-minute automatic deploy policy is ported in
    slice 4, with the same admission.

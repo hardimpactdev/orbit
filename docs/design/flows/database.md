@@ -189,7 +189,7 @@ Production Instances get the keys at their next deploy (the release plan renders
 
 ## Open questions
 
-All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+Original 2026-12-07 scope notes (operations & user-facing contracts). **Implementation mechanics are governed by [../architecture-charter.md](../architecture-charter.md)** (Docker via `bollard`, tmpfs init secrets, no UFW bridge rules, no shared-host DB paranoia).
 
 1. **Server create against the role.** Decided: as Orbit. The `database` role installs Docker only; `database:server:create`
    runs the server container.

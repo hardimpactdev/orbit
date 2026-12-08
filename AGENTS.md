@@ -5,25 +5,24 @@
 - The Gateway uses SQLite in WAL mode.
 - There is no CLI. Callers use the HTTP API or MCP.
 
-## Build on what already exists: this is a migration
+## Build on what already exists — contract parity, native implementation
 
-This repo is a migration of Orbit, not a new design. Before writing anything, take the existing work as context and port it. Write new code only where nothing exists, or where you read the existing solution and deliberately chose a better way. In both cases, say why in your hand-back and name the old source you considered.
+This repo migrates Orbit's **operations, HTTP API endpoints, MCP tools, and domain semantics** onto a new stack — it does **not** blindly copy old Orbit's implementation mechanics.
 
-Sources, in this order (read only; never edit, commit or push there). Clone hardimpactdev/orbit read-only (for example to /tmp/orbit-old) and fetch the branch:
+Before building or modifying any subsystem, read **[docs/design/architecture-charter.md](docs/design/architecture-charter.md)** first. Its locked decisions and hard invariants override any older design notes or old-Orbit code.
 
-1. **Rust, branch `feat/gateway-rust-migration` of hardimpactdev/orbit.** It is newer than main.
-   - `apps/gateway-rust`: the Rust Gateway on laravel-rust (families, route publication, credentials and sealing, MCP, activity, GitHub App, operation rules).
-   - `apps/agent`: the Rust agent and its primitives (crates host, incus, git, docker, firewall, instance, route, and more). Never port the agent from main; main is older.
-2. **Proofs and flows.**
-   - Swamp proof cases: `swamp/proof/<family>/*.cases.yaml`, `swamp/proof/runner`, `batches.yaml` in hardimpactdev/orbit (branch and main).
-   - Sequence diagrams and flows: `docs/cli/<family>/*.mmd`, `docs/reference/gateway-engine.md`, and the ADRs in `docs/decisions` of hardimpactdev/orbit. Copy them; change only clear deviations.
-   - Review checks and target shapes: `review/first-pass/` and `review/target/` in hardimpactdev/orbit-omega-panel-old.
-   - Fan-out and proof tooling: `dev/fanout/` here (the weekend model: base on Beast, LAN copies to Shark and Sabre, clones).
-3. **Orbit's PHP Gateway (`apps/gateway`) and Ansible (`swamp/ansible`)**, only for behavior the Rust code does not cover.
+- **Preserve the contracts:** operations, endpoints, MCP tools, and user-facing behavior for each slice.
+- **Optimize natively for Omega's stack:** Rust Gateway (`laravel-rust` + SQLite WAL + `Encrypted<T>`), NATS (JetStream WorkQueues for multi-minute jobs, JetStream KV for presence/state/config sync, Core NATS Request/Reply for fast reads, NATS WebSockets for HUD live events), Incus 7.0.2 on ZFS for app containers, Docker via `bollard` for managed databases / Reverb / user Docker processes, pure netlink nftables (`crates/firewall`), Rust `orbit-proxy`, and Caddy Admin JSON API (`admin.sock`).
+- **Reject legacy edge cases that cannot occur here:** never port PHP stateless-request patterns, SQLite outbox triggers, `tokio::time::sleep` polling loops, `ufw`/`nft` CLI wrappers (outside the single ~40-LOC Beast coexistence shim), Squid/Ansible/Swamp workarounds, pre-v1 `agent_features` flags, untyped in-process JSON-RPC wrappers, Caddyfile text rendering / `caddy.adopt`, Gateway-hairpin wake, or shared-host DB paranoia.
 
-Port what is proven and useful, with its tests. Leave out what is bad: legacy or compatibility paths, PHP admission quirks, Swamp-run operations, signed-order and receipt-plan machinery, WireGuard-era plumbing, dead code. Every hand-back lists old path → new path for what you ported and what you left out and why.
+Reference sources (read-only; never edit, commit, or push there) — use them to check **expected API contracts, edge semantics, and proof coverage**, not to copy legacy plumbing:
 
-Never ask questions and never end on a question. When a decision is needed, follow Orbit's way or the recorded decisions, note it in your hand-back, and continue.
+1. **Proofs and specs:** `docs/design/architecture-charter.md` (authoritative), `docs/design/flows/` (contract reference; overridden by the charter where they conflict), and `swamp/proof/<family>/*.cases.yaml` in `hardimpactdev/orbit` (`feat/gateway-rust-migration` / `main`).
+2. **Old Orbit (`hardimpactdev/orbit`, `feat/gateway-rust-migration`):** consult `apps/gateway-rust`, `apps/agent`, and `apps/gateway` only to verify contract details and domain rules — never copy an old workaround without proving it still applies on Omega's stack.
+
+Every hand-back notes what contract it satisfies and confirms compliance with the Hard Invariants in `docs/design/architecture-charter.md`.
+
+Never ask questions and never end on a question. When a decision is needed, follow `docs/design/architecture-charter.md` and first principles, note it in your hand-back, and continue.
 
 ## Code and boundaries
 

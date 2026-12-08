@@ -228,7 +228,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 
 ## Open questions
 
-All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+Original 2026-12-07 scope notes (operations & user-facing contracts). **Implementation mechanics are governed by [../architecture-charter.md](../architecture-charter.md)** (Caddy `admin.sock` JSON switch instead of `upstream.caddy`, real RSS + ZFS capacity check, immutable `app-prod` base-image runtime, no double 50k-file SHA-256 digest or 600s `ss` drain loop).
 
 1. **How a production Instance is made.** Decided: as Orbit. A new production Instance comes from a candidate through
    `instance:clone`, built the Orbit way in the production flow's slice. The `instance:create` deviation in the chart is

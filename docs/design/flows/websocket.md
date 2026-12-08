@@ -129,7 +129,7 @@ sequenceDiagram
 
 ## Open questions
 
-All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+Original 2026-12-07 scope notes (operations & user-facing contracts). **Implementation mechanics are governed by [../architecture-charter.md](../architecture-charter.md)** (upstream Laravel Reverb in Docker with read-only bind-mounted `apps.json` synced via NATS KV `watch()`, no on-node Composer, no loopback Caddy HTTPS site, no multi-node consensus; Gateway → HUD stays on NATS WebSockets).
 
 1. **Reports.** Decided: as Orbit. The Gateway waits for each Reverb process's runtime report, so a restarted process cannot
    confirm with stale state.

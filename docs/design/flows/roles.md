@@ -156,7 +156,7 @@ From gateway-rust's `node-role-*-review.md` and this reading:
 
 ## Open questions
 
-All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
+Original 2026-12-07 scope notes (operations & user-facing contracts). **Implementation mechanics are governed by [../architecture-charter.md](../architecture-charter.md)** (pure netlink default-drop `crates/firewall` + 40-LOC Beast UFW shim, static `NO_PROXY`, Rust `orbit-proxy`, managed Caddy `admin.sock` JSON API without `caddy.adopt`).
 
 1. **One action per role or orders per phase.** Decided: one whole action per role (whole actions, see
    [README](/design/flows#decided)). The action reports its phases (prerequisites, role, sites, firewall, check) as progress and

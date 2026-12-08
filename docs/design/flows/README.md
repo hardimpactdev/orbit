@@ -39,10 +39,12 @@ gateway-rust already sends (branch `feat/gateway-rust-migration`). **(new)** mar
    cause of Orbit's slow migration. Where a page lists small orders, they are steps inside one whole action unless the page
    says a step must stay separate. `AGENTS.md` stays as it is.
 
+> **Superseded on implementation mechanics by [../architecture-charter.md](../architecture-charter.md) (2026-12-08).**
+> Preserve the operations and HTTP/MCP contracts documented in these flow pages, but implement them natively per the Architectural Charter (Docker via `bollard`, Dockerized Reverb on NATS KV, container-side `/__orbit/vite`, pure netlink nftables + Rust `orbit-proxy`, NATS KV + Request/Reply Gateway core, Caddy `admin.sock` JSON API + local `wake.sock` + Fleet Root CA, typed `incus`/`git` clients).
+
 ## Per-flow decisions
 
-All decided by Nick on 2026-12-07 (details on each page). His rule: every feature Orbit has is ported; the orchestrator
-picks the slice; only real design choices go to him.
+Original 2026-12-07 scope notes (operations & user-facing features to include per slice; implementation details overridden by [../architecture-charter.md](../architecture-charter.md) wherever they conflict):
 
 | Flow | Question | Decided |
 | --- | --- | --- |
