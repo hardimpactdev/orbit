@@ -216,14 +216,15 @@ class Fleet:
             else:
                 answer['operation'], answer['operation_error'] = self.follow_operation(
                     str(op_id), seconds=int(request.get('seconds') or OPERATION_SECONDS),
+                    source=request.get('as'),
                 )
         return answer
 
-    def follow_operation(self, op_id, seconds=OPERATION_SECONDS):
+    def follow_operation(self, op_id, seconds=OPERATION_SECONDS, source=None):
         deadline = time.monotonic() + seconds
         last = None
         while True:
-            reply = self.api({'method': 'GET', 'path': f'/api/v1/operations/{op_id}'}, timeout=30)
+            reply = self.api({'method': 'GET', 'path': f'/api/v1/operations/{op_id}', 'as': source}, timeout=30)
             doc = reply.get('body')
             if reply['status'] != 200 or not isinstance(doc, dict) or not isinstance(doc.get('data'), dict):
                 return last, f'operation-show {op_id}: HTTP {reply["status"]}'

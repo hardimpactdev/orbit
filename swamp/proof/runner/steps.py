@@ -436,7 +436,8 @@ def mcp(run, args):
     return failures
 
 
-@registry.step('mcp_list', ('act', 'expect'), set(), {'has', 'none', 'min_count', 'schema_valid', 'as'}, lock='read')
+@registry.step('mcp_list', ('act', 'expect'), set(),
+               {'has', 'none', 'min_count', 'schema_valid', 'required_inputs', 'as'}, lock='read')
 def mcp_list(run, args):
     """Call `tools/list` on POST /mcp and verify present/absent tool names and schemas."""
     request = {
@@ -469,6 +470,14 @@ def mcp_list(run, args):
             if not isinstance(t, dict) or not t.get('name') or not isinstance(t.get('inputSchema'), dict):
                 failures.append(f'mcp tools/list: invalid tool entry {t!r}')
                 break
+    schemas = {tool['name']: tool.get('inputSchema') for tool in tools if isinstance(tool, dict) and 'name' in tool}
+    for tool, required in (args.get('required_inputs') or {}).items():
+        schema = schemas.get(tool)
+        properties = schema.get('properties', {}) if isinstance(schema, dict) else {}
+        declared = schema.get('required', []) if isinstance(schema, dict) else []
+        for field in required:
+            if field not in properties or field not in declared:
+                failures.append(f'mcp tools/list: {tool!r} schema is missing required input {field!r}')
     return failures
 
 

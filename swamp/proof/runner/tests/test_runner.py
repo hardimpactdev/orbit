@@ -264,7 +264,7 @@ class FleetTransportTest(unittest.TestCase):
                 if clone:
                     self.assertIn(clone, run.call_args.args[0])
 
-    def test_operation_polls_run_from_gateway_without_authorization(self):
+    def test_operation_polls_preserve_the_calling_peer_address(self):
         fleet = fleet_module.Fleet(FakeFleet().nodes, outer_clone='')
         with patch.object(fleet_module.subprocess, 'run', side_effect=[
             self.response(202, {'data': {'id': 'op-1'}}),
@@ -277,7 +277,7 @@ class FleetTransportTest(unittest.TestCase):
         start, first_poll, second_poll = run.call_args_list
         self.assert_request(start, 'app-prod', 'POST', '/api/v1/instances/5/setup')
         for poll in (first_poll, second_poll):
-            self.assert_request(poll, 'gateway', 'GET', '/api/v1/operations/op-1')
+            self.assert_request(poll, 'app-prod', 'GET', '/api/v1/operations/op-1')
 
 
 class RunnerExecutionTest(unittest.TestCase):

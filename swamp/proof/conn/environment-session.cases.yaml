@@ -23,7 +23,7 @@ cases:
     batch: no-grant
     covers: [main, conn.session_hold, conn.pairing_revoke, revoked]
     timeout: 900
-    summary: A direct grant permits a held Conn session and removing that grant revokes the existing session.
+    summary: A direct grant permits a held Conn session and lets its consumer poll the hold. Removing the grant revokes the session and polling access.
     setup:
       - project_fixture: {as: proj}
       - instance_fixture: {as: inst, project: "${proj.slug}"}
@@ -50,6 +50,7 @@ cases:
           method: GET
           path: "conn/environments/${env_id}/session"
           as: app-prod
+          save: {data.id: hold_operation}
           expect:
             status: 202
             operation:
@@ -68,11 +69,17 @@ cases:
               - {path: data.token_type, equals: Bearer}
               - {path: data.access_token, type: string, min_len: 8}
               - {path: data.expires_at, is_null: true}
+              - {path: data.pairing_id, absent: true}
       - api:
           method: DELETE
           path: nodes/app-dev/access/app-prod
           expect: {status: 200, json: [{path: data.already_absent, equals: false}]}
     expect:
+      - api:
+          method: GET
+          path: 'operations/${hold_operation}'
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
       - api:
           method: GET
           path: "conn/environments/${env_id}/session"

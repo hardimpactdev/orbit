@@ -58,6 +58,9 @@ cases:
           none: [github-app-adopt, github-token, seed-archive-create, realtime-auth, conn-environment-session, node-credentials]
           min_count: 10
           schema_valid: true
+          required_inputs:
+            node-add: [name, wireguard_ip]
+            project-show: [project]
     expect:
       - unchanged: {since: act, what: [operations]}
 
