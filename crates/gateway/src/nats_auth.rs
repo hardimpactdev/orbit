@@ -602,7 +602,8 @@ pub(crate) mod tests {
                     }
                 }
             });
-            gateway.flush().await.unwrap();
+            // Nodes connect on their own connections: the callout must be registered first.
+            synced(&gateway, "$JS.API.INFO".into()).await;
             Some(Self {
                 _server: server,
                 url,
@@ -636,6 +637,17 @@ pub(crate) mod tests {
                 .unwrap()
         }
 
+        /// Waits until the server has handled every subscribe node `node` sent on `client` so far, so a message
+        /// another connection publishes next reaches them.
+        pub(crate) async fn node_synced(client: &async_nats::Client, node: &str) {
+            let consumer = stream::node_consumer(node);
+            let info = format!(
+                "$JS.API.CONSUMER.INFO.{}.{consumer}",
+                stream::orders("omega")
+            );
+            synced(client, info).await;
+        }
+
         /// The server's permission violations so far.
         pub(crate) fn violations(&self) -> Vec<String> {
             std::fs::read_to_string(&self.log)
@@ -645,6 +657,16 @@ pub(crate) mod tests {
                 .map(str::to_owned)
                 .collect()
         }
+    }
+
+    /// Waits until the server has handled every operation `client` sent before: it answers `subject`, a JetStream API
+    /// request the client may publish, on the same connection, and so only after them. `flush` is no such wait: it only
+    /// writes the client's buffer to the socket, and the server can handle another connection's publish first.
+    async fn synced(client: &async_nats::Client, subject: String) {
+        client
+            .request(subject, Default::default())
+            .await
+            .expect("nats-server answers a JetStream API request");
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -696,8 +718,8 @@ pub(crate) mod tests {
         let mut refused = worker.subscribe(wire::subject("omega", ">")).await.unwrap();
         let mut other_inbox = worker.subscribe("_INBOX.worker.registry").await.unwrap();
         let mut other_bucket = ws.subscribe("$KV.omega_other.>").await.unwrap();
-        ws.flush().await.unwrap();
-        worker.flush().await.unwrap();
+        Live::node_synced(&ws, "ws").await;
+        Live::node_synced(&worker, "worker").await;
 
         let app = db::websockets::get("chat").await.unwrap().unwrap();
         crate::websocket_apps::upsert(&state, &app, &v)
@@ -1037,8 +1059,8 @@ pub(crate) mod tests {
         let mut own = node_a.subscribe(subject::rpc("omega", "a")).await.unwrap();
         let mut stolen = node_a.subscribe(subject::rpc("omega", "b")).await.unwrap();
         let mut b_calls = node_b.subscribe(subject::rpc("omega", "b")).await.unwrap();
-        node_a.flush().await.unwrap();
-        node_b.flush().await.unwrap();
+        Live::node_synced(&node_a, "a").await;
+        Live::node_synced(&node_b, "b").await;
         let mut answers = live.gateway.subscribe("_INBOX.gw.call-1").await.unwrap();
         live.gateway.flush().await.unwrap();
         live.gateway
