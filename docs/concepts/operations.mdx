@@ -60,8 +60,9 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 | 30 seconds (default) | Fast reads and controls (`ping`, `node.remove`, `schedule.logs`, and others) |
 | 90 seconds | `websocket.registry_apply` |
 | 25 minutes | `process.update`, and `process.create` for a `docker` Process |
-| 5 minutes | `process.create` for a `systemd` Process, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `schedule.*`, `instance.connection_environment`, `instance.sync_environment`, `database.write`, `database.import`, `database_server.destroy`, `database_server.close` |
+| 5 minutes | `process.create` for a `systemd` Process, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `schedule.*`, `instance.connection_environment`, `instance.sync_environment`, `database.write`, `database_server.destroy`, `database_server.close` |
 | 6 minutes | `instance.sleep`, `instance.wake` |
+| 62 minutes | `database.import` (the load's 60-minute hard limit and 2 minutes to pull the order and send the receipt) |
 | 10 minutes | `database_user.create` |
 | 15 minutes | `database_server.create` |
 | 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |
@@ -71,7 +72,7 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 
 A call (`process.logs`, `tool.scan`, `database.tables`, `database.schema`, `database.query`) is no order: the Gateway waits 5 minutes for a database read's answer and 30 seconds for the others, and an agent that does not listen answers at once.
 
-- **Long steps.** While a step runs, `orbit-agent` sends progress acknowledgements every 5 seconds (well inside JetStream's 30-second ack wait) so JetStream does not redeliver active work.
+- **Long steps.** Each order runs on its own task, up to 8 at once per node, so a long order never holds up the others. While a step runs, `orbit-agent` sends progress acknowledgements every 10 seconds (well inside JetStream's 30-second ack wait) so JetStream does not redeliver active work; a node's consumer lets 64 orders wait for their acknowledgement.
 - **Results journal and receipts.** When a step finishes, `orbit-agent` writes the order's **kind** and result atomically (write temp file, fsync, rename) to its root-only local results journal (`0700` directory, `0600` files, retained for 7 days), publishes the receipt, waits until JetStream stores the receipt, and only then acknowledges the order. A resent order with the same ID and kind returns the journaled answer without running twice; the agent refuses an order whose ID already ran as a different action kind, never returning another action's result.
 - **Receipt routing.** One durable Gateway consumer routes every receipt to its waiting job. A receipt claiming another node's order is refused. A receipt arriving while its Operation is still `running` with no waiting job yet is returned to the stream (retried after 2 seconds) so a resumed job picks it up.
 

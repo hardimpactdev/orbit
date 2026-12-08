@@ -8685,7 +8685,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Streams a plain or gzipped PostgreSQL or MySQL dump body (1 byte to 4 GiB, up to 1 hour upload timeout) into the `<prefix>-database-dumps` JetStream object store with its SHA-256, starts a `database.import` Operation, and deletes the object when the load ends.",
+        "description": "Streams a plain or gzipped PostgreSQL or MySQL dump body (1 byte to 4 GiB, up to 1 hour upload timeout) into the server node's in-bucket `<prefix>-in-<node>` with its SHA-256, starts a `database.import` Operation that sends one long `database.import` order, and deletes the object when the load ends or its 62-minute budget is spent.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -15867,7 +15867,6 @@
         "type": "string",
         "enum": [
           "ping",
-          "database.import_read",
           "instance.sleep",
           "instance.wake",
           "instance.activity",
