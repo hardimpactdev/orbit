@@ -23,8 +23,9 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::routing::Router;
+use orbit_extension::Extension;
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit};
 use crate::db::{
@@ -34,6 +35,7 @@ use crate::db::{
     routes as rdb,
 };
 use crate::operations::instances as ops;
+use processes::StrictValue;
 use rules::{Errors, ProjectType};
 
 pub fn routes(route: &mut Router) {
@@ -48,8 +50,61 @@ pub fn routes(route: &mut Router) {
     source::routes(route);
 }
 
-fn view(p: Project) -> Value {
+fn view(p: &Project) -> Value {
     json!(p)
+}
+
+/// Project responses include public settings from enabled extensions.
+async fn full_view(project: Project) -> ApiResult<Value> {
+    let id = project.id;
+    let mut value = view(&project);
+    let enabled = db::extensions::enabled().await?;
+    for extension in crate::extensions::registry().iter() {
+        let names = extension.project_settings();
+        if names.is_empty() || !enabled.iter().any(|slug| slug == extension.slug()) {
+            continue;
+        }
+        for (name, setting) in extension.show_project_settings(id).await? {
+            if !names.contains(&name.as_str()) || value.get(&name).is_some() {
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "extension.project_setting_invalid",
+                    format!(
+                        "The {} extension returned an invalid Project setting.",
+                        extension.slug()
+                    ),
+                ));
+            }
+            value[name] = setting;
+        }
+    }
+    Ok(value)
+}
+
+/// Pulls declared wire fields out of the update before core validation.
+async fn extension_settings(
+    body: &mut Map<String, Value>,
+    project: &Project,
+) -> ApiResult<Vec<(&'static dyn Extension, Map<String, Value>)>> {
+    let registry = crate::extensions::registry();
+    let mut settings = Vec::new();
+    let project_fields = view(project);
+    for extension in registry.iter() {
+        let changes: Map<String, Value> = extension
+            .project_settings()
+            .iter()
+            .filter(|&&name| project_fields.get(name).is_none())
+            .filter_map(|&name| body.remove(name).map(|value| (name.to_owned(), value)))
+            .collect();
+        if changes.is_empty() {
+            continue;
+        }
+        if !db::extensions::is_enabled(extension.slug()).await? {
+            return Err(super::extensions::disabled(extension.slug()));
+        }
+        settings.push((extension, changes));
+    }
+    Ok(settings)
 }
 
 pub(super) async fn find_project(slug: &str) -> ApiResult<Project> {
@@ -214,7 +269,7 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
                     ),
                 ));
             }
-            return Ok(data(view(existing)).into_response());
+            return Ok(data(full_view(existing).await?).into_response());
         }
 
         if let Some(node) = &fields.node {
@@ -261,7 +316,7 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
                 })?;
         }
         let project = pdb::insert_project(&fields, Utc::now()).await?;
-        Ok((StatusCode::CREATED, data(view(project))).into_response())
+        Ok((StatusCode::CREATED, data(full_view(project).await?)).into_response())
     })
     .await
 }
@@ -315,13 +370,13 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
         None
     };
     Ok(page(
-        projects.into_iter().map(view).collect::<Vec<_>>(),
+        projects.into_iter().map(|p| view(&p)).collect::<Vec<_>>(),
         next,
     ))
 }
 
 async fn show(Path(project): Path<String>) -> ApiResult {
-    Ok(data(view(find_project(&project).await?)))
+    Ok(data(full_view(find_project(&project).await?).await?))
 }
 
 // ---- update ----
@@ -374,13 +429,6 @@ impl UpdateBody {
 
 /// Validates an update against the stored Project and returns the new fields.
 fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiError> {
-    if b.is_empty() {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "project.update_required",
-            "provide at least one Project update",
-        ));
-    }
     let mut e = Errors::default();
     let mut f = ProjectFields::from(p);
     let stored_kind: ProjectType = p.kind.parse().expect("stored type is valid");
@@ -503,45 +551,73 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
 
 async fn update(
     Path(project): Path<String>,
-    body: Result<Json<UpdateBody>, JsonRejection>,
+    body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult {
     crate::api::transaction(async move || {
-        let Json(body) = body?;
-        let p = pdb::get_project(&project)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("project {project} not found")))?;
-        let f = validate_update(&p, &body)?;
-        if f.slug != p.slug
-            && pdb::project_holding(ProjectUnique::Slug, &f.slug, None)
-                .await?
-                .is_some()
-        {
-            return Err(ApiError::conflict(
-                "project.slug_conflict",
-                "another Project uses this slug",
+        let Json(StrictValue(body)) = body?;
+        let Value::Object(mut body) = body else {
+            return Err(ApiError::validation(
+                "body",
+                "the request body must be a JSON object",
+            ));
+        };
+        let p = find_project(&project).await?;
+        let settings = extension_settings(&mut body, &p).await?;
+        let body: UpdateBody = serde_json::from_value(Value::Object(body))
+            .map_err(|err| ApiError::validation("body", err.to_string()))?;
+        if body.is_empty() && settings.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "project.update_required",
+                "provide at least one Project update",
             ));
         }
-        if f.code != p.code
-            && pdb::project_holding(ProjectUnique::Code, &f.code, Some(p.id))
-                .await?
-                .is_some()
-        {
-            return Err(code_conflict());
+        let updated = if body.is_empty() {
+            p
+        } else {
+            update_core_fields(&p, &body).await?
+        };
+        for (extension, changes) in settings {
+            extension
+                .update_project_settings(updated.id, changes)
+                .await?;
         }
-        if let Some(identity) = &f.repository_identity
-            && pdb::project_holding(ProjectUnique::RepositoryIdentity, identity, Some(p.id))
-                .await?
-                .is_some()
-        {
-            return Err(ApiError::conflict(
-                "project.repository_identity_conflict",
-                "the repository is already owned by another Project",
-            ));
-        }
-        check_instances(&p, &f, &body).await?;
-        Ok(data(view(pdb::update_project(p.id, &f, Utc::now()).await?)))
+        Ok(data(full_view(updated).await?))
     })
     .await
+}
+
+async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project> {
+    let f = validate_update(p, body)?;
+    if f.slug != p.slug
+        && pdb::project_holding(ProjectUnique::Slug, &f.slug, None)
+            .await?
+            .is_some()
+    {
+        return Err(ApiError::conflict(
+            "project.slug_conflict",
+            "another Project uses this slug",
+        ));
+    }
+    if f.code != p.code
+        && pdb::project_holding(ProjectUnique::Code, &f.code, Some(p.id))
+            .await?
+            .is_some()
+    {
+        return Err(code_conflict());
+    }
+    if let Some(identity) = &f.repository_identity
+        && pdb::project_holding(ProjectUnique::RepositoryIdentity, identity, Some(p.id))
+            .await?
+            .is_some()
+    {
+        return Err(ApiError::conflict(
+            "project.repository_identity_conflict",
+            "the repository is already owned by another Project",
+        ));
+    }
+    check_instances(p, &f, body).await?;
+    Ok(pdb::update_project(p.id, &f, Utc::now()).await?)
 }
 
 /// An Instance of the Project, with whether a Route serves it.
@@ -708,8 +784,11 @@ async fn destroy(Path(project): Path<String>) -> ApiResult {
             .await?
             .ok_or_else(|| ApiError::not_found(format!("project {project} not found")))?;
         refuse_with_instances(&p.slug, pdb::project_instance_count(p.id).await?)?;
+        for extension in crate::extensions::registry().iter() {
+            extension.destroying_project(p.id).await?;
+        }
         pdb::delete_project(p.id).await?;
-        Ok(data(view(p)))
+        Ok(data(view(&p)))
     })
     .await
 }

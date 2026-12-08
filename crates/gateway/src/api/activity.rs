@@ -436,12 +436,12 @@ mod tests {
     async fn every_api_route_has_a_command(app: Application) {
         let routes = app.routes();
         let mut missing = Vec::new();
-        // Extensions bring their own routes and docs (the probe extension's route exists only in tests); the
+        // Extensions bring their own routes and docs (the probe extension's routes exist only in tests); the
         // extension switch has no docs page yet. Every other route must have a command.
         let core = |uri: &str| {
             uri.starts_with("/api/v1")
                 && !uri.starts_with("/api/v1/extensions")
-                && uri != "/api/v1/probe"
+                && !matches!(uri, "/api/v1/probe" | "/api/v1/probe/caller")
         };
         for route in routes.iter().filter(|r| core(&r.uri)) {
             for method in &route.methods {

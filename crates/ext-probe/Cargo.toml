@@ -7,6 +7,9 @@ publish = false
 description = "A test-only extension that proves the extension switch: one route and one MCP tool."
 
 [dependencies]
+axum.workspace = true
+futures.workspace = true
+serde.workspace = true
 orbit-extension = { path = "../extension" }
 laravel-rust.workspace = true
 serde_json.workspace = true

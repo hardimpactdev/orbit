@@ -3,7 +3,7 @@
 use axum::http::{Method, StatusCode};
 use laravel::Application;
 use laravel::testing::MakesHttpRequests;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::api::tests::{TestState, call, state};
 
@@ -85,7 +85,7 @@ async fn the_list_shows_every_extension_and_a_new_install_starts_with_all_off(ap
     assert_eq!(
         Value::Array(probes),
         json!([
-            {"name": "probe", "description": "A test extension with one route and one MCP tool.",
+            {"name": "probe", "description": "A test extension that exercises the switch and Gateway hooks.",
              "dependencies": [], "enabled": false},
             {"name": "probe-dependent", "description": "A test extension that needs the probe extension.",
              "dependencies": ["probe"], "enabled": false},
@@ -254,4 +254,268 @@ async fn disabling_keeps_the_switch_table_free_of_the_extension(app: Application
     assert_eq!(crate::db::extensions::enabled().await.unwrap(), ["probe"]);
     switch(&s, "probe", "disable").await;
     assert!(crate::db::extensions::enabled().await.unwrap().is_empty());
+}
+
+const PROJECT: &str = "/api/v1/projects/probe-project";
+
+async fn create_project(s: &TestState) -> i64 {
+    let (status, body) = call(
+        s,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "slug": "probe-project",
+            "type": "laravel-app",
+            "repository_url": "https://github.com/acme/probe-project.git",
+            "root": "public",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["data"]["id"].as_i64().unwrap()
+}
+
+async fn patch_project(s: &TestState, fields: Value) -> (StatusCode, Value) {
+    call(s, Method::PATCH, PROJECT, Some(fields)).await
+}
+
+async fn probe_events(s: &TestState) -> Vec<(String, Value)> {
+    let mut events = Vec::new();
+    crate::realtime::drain(s, |subject, bytes| {
+        if subject.ends_with(".probe.setting_changed") {
+            events.push((subject, serde_json::from_slice(&bytes).unwrap()));
+        }
+        std::future::ready(true)
+    })
+    .await;
+    events
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn probe_project_settings_migrate_while_disabled_and_follow_the_switch(app: Application) {
+    let s = state(&app).await;
+    let id = create_project(&s).await;
+    let table: i64 =
+        crate::db::sql("SELECT COUNT(*) FROM probe_project_settings WHERE project_id = ?1")
+            .unwrap()
+            .bind(id)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(table, 0, "the table exists before the switch is enabled");
+
+    let (status, body) = patch_project(&s, json!({"probe_setting": "saved"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "extension.disabled");
+    assert!(body["data"].get("probe_setting").is_none());
+
+    assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
+    let (_, default) = call(&s, Method::GET, PROJECT, None).await;
+    assert_eq!(default["data"].get("probe_setting"), Some(&Value::Null));
+
+    let (status, body) =
+        patch_project(&s, json!({"name": "Changed", "probe_setting": "saved"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["name"], "Changed");
+    assert_eq!(body["data"]["probe_setting"], "saved");
+
+    assert_eq!(switch(&s, "probe", "disable").await.0, StatusCode::OK);
+    let (_, hidden) = call(&s, Method::GET, PROJECT, None).await;
+    assert!(hidden["data"].get("probe_setting").is_none());
+    assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
+    let (_, restored) = call(&s, Method::GET, PROJECT, None).await;
+    assert_eq!(restored["data"]["probe_setting"], "saved");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn probe_live_events_wait_for_commit_and_discard_refused_updates(app: Application) {
+    let s = state(&app).await;
+    let id = create_project(&s).await;
+    assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
+
+    let owner = crate::extensions::registry()
+        .project_setting_owner("probe_setting")
+        .unwrap();
+    crate::api::transaction(async || {
+        owner
+            .update_project_settings(
+                id,
+                Map::from_iter([("probe_setting".into(), json!("saved"))]),
+            )
+            .await?;
+        assert!(
+            probe_events(&s).await.is_empty(),
+            "the outbox is empty inside the transaction"
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let mut committed = probe_events(&s).await;
+    assert_eq!(committed.len(), 1);
+    let (subject, event) = committed.pop().unwrap();
+    assert_eq!(subject, "orbit.events.probe.setting_changed");
+    assert_eq!(event["type"], "probe.setting_changed");
+    assert_eq!(event["id"], id);
+    assert_eq!(event["data"], json!({"value": "saved"}));
+    assert!(event["at"].is_string());
+
+    let (status, body) = patch_project(
+        &s,
+        json!({"name": "Should roll back", "probe_setting": "reject"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "probe.setting_refused");
+    assert_eq!(body["error"]["details"], json!({"project_id": id}));
+    assert!(
+        probe_events(&s).await.is_empty(),
+        "a rollback emits no extension event"
+    );
+    let (_, project) = call(&s, Method::GET, PROJECT, None).await;
+    assert_ne!(project["data"]["name"], "Should roll back");
+    assert_eq!(project["data"]["probe_setting"], "saved");
+
+    assert_eq!(
+        patch_project(&s, json!({"probe_setting": "profile"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let events = probe_events(&s).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].0,
+        format!("orbit.profiles.{id}.probe.setting_changed")
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn probe_destroy_hook_runs_while_disabled_and_rolls_back_its_own_writes(app: Application) {
+    let s = state(&app).await;
+    let id = create_project(&s).await;
+    assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
+    assert_eq!(
+        patch_project(&s, json!({"probe_setting": "held"})).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(switch(&s, "probe", "disable").await.0, StatusCode::OK);
+
+    let (status, body) = call(&s, Method::DELETE, PROJECT, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "probe.project_held");
+    assert_eq!(body["error"]["details"], json!({"project_id": id}));
+
+    assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
+    let (status, project) = call(&s, Method::GET, PROJECT, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(project["data"]["probe_setting"], "held");
+    assert_eq!(
+        patch_project(&s, json!({"probe_setting": "released"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(switch(&s, "probe", "disable").await.0, StatusCode::OK);
+    assert_eq!(
+        call(&s, Method::DELETE, PROJECT, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&s, Method::GET, PROJECT, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn probe_http_and_mcp_get_the_same_authenticated_caller_and_refusal_details(
+    app: Application,
+) {
+    let s = state(&app).await;
+    assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
+    crate::db::insert_node("operator", "10.1.2.3", &[], chrono::Utc::now())
+        .await
+        .unwrap();
+
+    for ip in [[10, 1, 2, 3], [10, 1, 2, 4]] {
+        let response = app
+            .request(Method::GET, "/api/v1/probe/caller")
+            .token("t")
+            .with_ip(ip)
+            .await;
+        let http: Value = serde_json::from_str(&response.text()).unwrap();
+        let reply = app
+            .request(Method::POST, "/mcp")
+            .token("t")
+            .with_ip(ip)
+            .json(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "probe-caller"},
+            }))
+            .await;
+        let reply: Value = serde_json::from_str(&reply.text()).unwrap();
+        let result = &reply["result"];
+        let mcp: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        if ip == [10, 1, 2, 3] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(http["data"], json!({"node": "operator", "online": false}));
+            assert_eq!(mcp, http);
+            assert_eq!(result["isError"], false);
+        } else {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(code(&http), "probe.caller_unknown");
+            assert_eq!(
+                http["error"]["details"],
+                json!({"identity": "unidentified"})
+            );
+            assert_eq!(mcp["error"], http["error"]);
+            assert_eq!(mcp["status"], 403);
+            assert_eq!(result["isError"], true);
+        }
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn probe_committed_settings_are_published_to_real_nats(app: Application) {
+    use futures::StreamExt as _;
+
+    let Some(server) = crate::nats_auth::tests::Live::start(&[]).await else {
+        return;
+    };
+    let s = state(&app).await;
+    let id = create_project(&s).await;
+    assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
+
+    let topic = "omega.events.probe.setting_changed";
+    let client = async_nats::ConnectOptions::with_token("api-token".into())
+        .connect(&server.url)
+        .await
+        .unwrap();
+    let mut subscription = client.subscribe(topic).await.unwrap();
+    client.flush().await.unwrap();
+
+    let mut publisher = (*s).clone();
+    publisher.nats = server.gateway.clone();
+    publisher.subject_prefix = "omega".into();
+    let publisher = tokio::spawn(crate::realtime::run(publisher));
+
+    assert_eq!(
+        patch_project(&s, json!({"probe_setting": "published"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let received = tokio::time::timeout(std::time::Duration::from_secs(5), subscription.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.subject.as_str(), topic);
+    let event: Value = serde_json::from_slice(&received.payload).unwrap();
+    assert_eq!(event["id"], id);
+    assert_eq!(event["data"]["value"], "published");
+    publisher.abort();
+    assert!(publisher.await.unwrap_err().is_cancelled());
 }

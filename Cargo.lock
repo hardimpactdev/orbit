@@ -3138,8 +3138,11 @@ dependencies = [
 name = "orbit-ext-probe"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "futures",
  "laravel-rust",
  "orbit-extension",
+ "serde",
  "serde_json",
 ]
 

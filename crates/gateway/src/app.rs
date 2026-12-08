@@ -519,6 +519,7 @@ mod tests {
             "DROP TABLE fleet_ca".to_owned(),
             "DROP TABLE node_pki".to_owned(),
             "DELETE FROM migrations".to_owned(),
+            "DROP TABLE probe_project_settings".to_owned(),
         ];
         for (name, on) in RECORD_TRIGGERS {
             statements.push(format!(
@@ -584,13 +585,16 @@ mod tests {
 
             migrate().await.unwrap();
             assert_eq!(schema().await, fresh);
-            let ran: String = crate::db::sql("SELECT group_concat(migration) FROM migrations")
+            let ran: Vec<String> = crate::db::sql("SELECT migration FROM migrations ORDER BY migration")
                 .unwrap()
-                .scalar()
+                .select()
                 .await
                 .unwrap()
-                .unwrap();
-            assert_eq!(ran, "2026_12_07_000000_schema");
+                .iter()
+                .map(|r| r.try_get(0).unwrap())
+                .collect();
+            let registered: Vec<_> = migrations().by_name().into_keys().collect();
+            assert_eq!(ran, registered);
             let nodes: i64 = crate::db::sql("SELECT COUNT(*) FROM nodes")
                 .unwrap()
                 .scalar()
