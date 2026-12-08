@@ -285,6 +285,14 @@ impl Request {
                 .is_none_or(|prefix| body.starts_with(prefix.as_bytes()))
     }
 
+    /// Whether a check or the answer reads the body.
+    fn reads_body(&self) -> bool {
+        self.answer.is_some()
+            || self.prefix.is_some()
+            || !self.contains.is_empty()
+            || !self.lacks.is_empty()
+    }
+
     /// curl's command line: the fixed flags, then the request's own.
     fn argv(&self, pid: Option<u32>, seconds: &str) -> Vec<String> {
         let mut argv = Vec::new();
@@ -302,15 +310,11 @@ impl Request {
             argv.push("--fail".to_owned());
         }
         argv.extend(strings(&["--max-redirs", "0"]));
-        if matches!(self.status, Some(ExpectedStatus::Mode(_)))
-            && self.answer.is_none()
-            && self.prefix.is_none()
-            && self.contains.is_empty()
-            && self.lacks.is_empty()
-        {
-            argv.extend(strings(&["--output", "/dev/null"]));
-        } else {
+        if self.reads_body() {
             argv.extend(strings(&["--max-filesize", &MAX_FILESIZE.to_string()]));
+        } else {
+            // No check reads the body: discard it, so a page of any size answers with its status alone.
+            argv.extend(strings(&["--output", "/dev/null"]));
         }
         argv.extend(strings(&["--write-out", STATUS]));
         if pid.is_some() {

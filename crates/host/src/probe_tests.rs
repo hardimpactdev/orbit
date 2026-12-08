@@ -391,8 +391,8 @@ fn at_reads_in_the_instance_network_namespace_without_a_proxy() {
         "--fail",
         "--max-redirs",
         "0",
-        "--max-filesize",
-        "61440",
+        "--output",
+        "/dev/null",
         "--write-out",
         "%{http_code}",
         "--noproxy",
@@ -930,6 +930,37 @@ fn a_resolve_pin_runs_only_when_its_host_and_port_match_the_url() {
         "ex%61mple.test:80:192.0.2.10",
     );
     refuses("https://[2001:db8::1]/health", "2001:db8::1:443:192.0.2.10");
+}
+
+#[test]
+fn a_request_without_body_checks_discards_the_body_for_every_status_expectation() {
+    for input in [
+        json!({"url": URL, "budget_ms": 600, "status": 200}),
+        json!({"url": URL, "budget_ms": 600, "status": "non5xx"}),
+        json!({"url": URL, "budget_ms": 600, "insecure": true}),
+    ] {
+        let script = Script::new(vec![answered(b"", "200")]);
+        assert_eq!(probe_status(&script, &input), Ok(200), "{input}");
+        let argv = script.curls()[0].clone();
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "--output" && pair[1] == "/dev/null"),
+            "{input}: {argv:?}"
+        );
+        assert!(!argv.iter().any(|part| part == "--max-filesize"), "{input}");
+    }
+    // A body check keeps the cap: the body is read.
+    let script = Script::new(vec![answered(b"ok", "200")]);
+    assert_eq!(
+        probe_status(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "status": 200, "contains": ["ok"]})
+        ),
+        Ok(200)
+    );
+    let argv = script.curls()[0].clone();
+    assert!(argv.iter().any(|part| part == "--max-filesize"));
+    assert!(!argv.iter().any(|part| part == "/dev/null"));
 }
 
 #[test]

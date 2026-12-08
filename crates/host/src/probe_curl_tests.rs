@@ -267,3 +267,26 @@ fn the_probe_reads_no_file_url_and_follows_no_redirect_to_one() {
         "http.probe_unmet"
     );
 }
+
+#[test]
+fn a_status_probe_answers_a_body_above_the_cap_and_a_body_check_stops_at_it() {
+    let large = vec![b'x'; crate::MAX_OUTPUT_BYTES + 10 * 1024];
+    let port = serve(ok(&large));
+    let url = format!("http://127.0.0.1:{port}/");
+    for input in [
+        json!({"url": url, "budget_ms": 3000, "status": 200}),
+        json!({"url": url, "budget_ms": 3000, "status": "non5xx"}),
+        json!({"url": url, "budget_ms": 3000, "insecure": true}),
+    ] {
+        assert_eq!(probe_status(&NodeSystem::new(), &input), Ok(200), "{input}");
+    }
+    assert_eq!(
+        probe(
+            &NodeSystem::new(),
+            &json!({"url": url, "budget_ms": 3000, "status": 200, "contains": ["x"]})
+        )
+        .expect_err("too large")
+        .code,
+        "http.probe_too_large"
+    );
+}
