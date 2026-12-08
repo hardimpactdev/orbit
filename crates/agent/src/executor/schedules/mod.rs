@@ -6,8 +6,9 @@
 //! - `schedule.run` starts one run now; the timer keeps its state.
 //! - `schedule.destroy` disables the timer and deletes the Schedule's files.
 //! - `schedule.logs` reads the service's newest journal entries.
-//! - Each run's end is written in the container by the service's `ExecStopPost`; [`runs`] reads it for the
-//!   Gateway's run record (Orbit's `schedule:complete`).
+//! - Each run's end is written in the container by the service's `ExecStopPost`; the container's [`reporter`] sends it
+//!   to the agent's socket as it lands, and [`runs`] queues it for the Gateway's run record (Orbit's
+//!   `schedule:complete`).
 //! - `schedule.install_instance_definitions` installs a new Instance's Schedules (the Project's
 //!   definitions) and removes any other Schedule its container holds, such as a seed's.
 //!
@@ -24,6 +25,7 @@
 //! every Schedule of a seed from its copy.
 
 mod guest;
+pub mod reporter;
 pub mod runs;
 pub mod spec;
 
@@ -132,6 +134,8 @@ pub struct Paths {
     /// The folder each ended run's record goes in, and this Schedule's record.
     pub runs: String,
     pub run: String,
+    /// This Schedule's record once the reporter took it ([`runs::held_folder`]).
+    pub held: String,
 }
 
 /// The system a Schedule lives on: its guest, the prefix of its names, and the ids of root.
@@ -182,6 +186,7 @@ impl<G: Guest> Target<G> {
             timer_unit,
             runs: self.runs(),
             run: format!("{}/{id}", self.runs()),
+            held: format!("{}/{id}", runs::held_folder(&self.prefix)),
         })
     }
 
@@ -215,6 +220,47 @@ impl<G: Guest> Target<G> {
         self.guest
             .chmod(&directory, 0o711)
             .map_err(|_| ScheduleError::ArtifactConflict {})
+    }
+
+    /// Installs the container's run [`reporter`] and starts its path unit. A repeat with the files in place changes
+    /// nothing and runs no command in the container. Answers whether anything changed.
+    pub fn ensure_reporter(&mut self) -> Result<bool, ScheduleError> {
+        self.shared_orbit_directory()?;
+        let (uid, gid) = (self.uid, self.gid);
+        let mut changed = false;
+        for file in reporter::files(&self.prefix) {
+            let current = match self.guest.meta(&file.path) {
+                Ok(Some(meta))
+                    if meta.regular
+                        && meta.uid == uid
+                        && meta.gid == gid
+                        && meta.mode & 0o7777 == file.mode =>
+                {
+                    self.guest.read(&file.path).ok()
+                }
+                Ok(_) => None,
+                Err(_) => return Err(failed("reporter")),
+            };
+            if current.as_deref() != Some(file.content.as_str()) {
+                self.guest
+                    .write(&file.path, &file.content, uid, gid, file.mode)
+                    .map_err(|_| failed("reporter"))?;
+                changed = true;
+            }
+        }
+        let unit = reporter::path_unit(&self.prefix);
+        let wanted = format!("{UNITS}/paths.target.wants/{unit}");
+        let enabled = matches!(self.guest.meta(&wanted), Ok(Some(_)));
+        if !(changed || !enabled) {
+            return Ok(false);
+        }
+        if self.guest.systemctl(&["daemon-reload"])
+            && self.guest.systemctl(&["enable", "--now", &unit])
+        {
+            Ok(true)
+        } else {
+            Err(failed("reporter"))
+        }
     }
 
     fn previous_file(
@@ -303,6 +349,7 @@ impl<G: Guest> Target<G> {
             return Err(ScheduleError::CalendarInvalid {});
         }
         self.shared_orbit_directory()?;
+        self.ensure_reporter()?;
         let candidates = self.candidates();
         let script = format!("{candidates}/{}.sh", input.id);
         let service = format!("{candidates}/{}", paths.service_unit);
@@ -433,7 +480,13 @@ impl<G: Guest> Target<G> {
                 _ => return Err(ScheduleError::Busy {}),
             }
         }
-        for path in [&paths.timer, &paths.service, &paths.script, &paths.run] {
+        for path in [
+            &paths.timer,
+            &paths.service,
+            &paths.script,
+            &paths.run,
+            &paths.held,
+        ] {
             if self.guest.remove(path).is_err() {
                 return Err(failed("remove"));
             }
@@ -680,6 +733,31 @@ fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, 
         path: instances::path(&ctx.roles),
         _live: live,
     })
+}
+
+/// Puts the run [`reporter`] in an existing running container that holds Schedules, as `schedule.create` does (node
+/// converge, for containers whose Schedules came before it). Answers whether anything changed.
+pub fn converge_reporter(prefix: &str, project: &str, name: &str) -> Result<bool, String> {
+    let mut target = Target {
+        guest: Container {
+            project: project.into(),
+            name: name.into(),
+        },
+        prefix: prefix.into(),
+        uid: 0,
+        gid: 0,
+    };
+    let scripts = target.scripts();
+    let has_schedules = target
+        .guest
+        .list(&scripts)
+        .map_err(|error| format!("list {scripts}: {error}"))?
+        .iter()
+        .any(|name| name.ends_with(".sh"));
+    if !has_schedules {
+        return Ok(false);
+    }
+    target.ensure_reporter().map_err(|error| error.to_string())
 }
 
 /// The timer state verified by the publication or enable operation.

@@ -23,6 +23,7 @@ use orbit_incus::{NetworkRequest, PoolQuery, PoolRequest, ProfileRequest, Projec
 use serde_json::{Value, json};
 
 use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime};
+use crate::executor::schedules::reporter;
 use runtime::Flavor;
 
 const IMAGE: &str = include_str!("../../../../../node/scripts/instance-image.sh");
@@ -832,9 +833,10 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
 /// The project's default profile: the root disk on the pool, `eth0` on the bridge isolated from the
 /// other ports behind the guard ACL ([`access`]) with IPv4/MAC filtering, and, for development
 /// containers, the runtime folder read-only at its own path without an idmap (`shift: false`): its
-/// files are root's and world-readable, so the container reads them as `nobody`. Every session gets
-/// the runtime folder's `PATH`, Vite+ home, and `proxy` (`http://<gateway>:3128`) as its egress
-/// proxy.
+/// files are root's and world-readable, so the container reads them as `nobody`. Every container
+/// mounts the agent's Schedule run report folder read-only at its own path
+/// ([`crate::executor::schedules::reporter`]). Every session gets the runtime folder's `PATH`,
+/// Vite+ home, and `proxy` (`http://<gateway>:3128`) as its egress proxy.
 pub fn profile(host: &Host, proxy: Option<&str>) -> ProfileRequest {
     let mut config = BTreeMap::from([("environment.PATH".to_owned(), host.path.clone())]);
     for (key, value) in environment(&host.vp_home, proxy) {
@@ -867,6 +869,18 @@ pub fn profile(host: &Host, proxy: Option<&str>) -> ProfileRequest {
         );
         host_sources.push(runtime.clone());
     }
+    let reports = reporter::socket_folder(&host.egress.prefix);
+    devices.insert(
+        "schedule-reports".into(),
+        device(&[
+            ("type", "disk"),
+            ("source", &reports),
+            ("path", &reports),
+            ("readonly", "true"),
+            ("shift", "false"),
+        ]),
+    );
+    host_sources.push(reports);
     ProfileRequest {
         project: host.project.clone(),
         name: "default".into(),
@@ -1067,6 +1081,8 @@ pub fn converge(
     })
     .map_err(incus)?;
     let proxy = egress::origin(gateway);
+    let reports = reporter::socket_folder(&host.egress.prefix);
+    std::fs::create_dir_all(&reports).map_err(|e| format!("create {reports}: {e}"))?;
     changes += orbit_incus::profile_ensure(&profile(host, Some(&proxy))).map_err(incus)?;
     let (existing, problems) = converge_existing_instances(host, dev_addresses)?;
     if existing {
@@ -1100,8 +1116,20 @@ fn converge_existing_instances(
     let no_dns = converge_existing_instances_no_dns(items, &host.project, |name, running| {
         converge_container_no_dns(&host.egress.prefix, &host.project, name, running)
     });
+    let reporters = converge_existing_containers(
+        items,
+        &host.project,
+        "Schedule run reporter",
+        |name, running| {
+            if !running {
+                return Ok(false);
+            }
+            crate::executor::schedules::converge_reporter(&host.egress.prefix, &host.project, name)
+        },
+    );
     let Some(recorded) = dev_addresses else {
-        return no_dns.map(|changed| (changed, Vec::new()));
+        let changed = no_dns?;
+        return reporters.map(|reported| (changed || reported, Vec::new()));
     };
     use crate::executor::instance::incus;
     let pins = pin_running_addresses(
@@ -1112,7 +1140,7 @@ fn converge_existing_instances(
         |name, ip| incus::pin_address(None, &host.project, name, ip),
     );
     record_address_problems(&host.address_problems, &host.project, &pins)?;
-    let changed = no_dns?;
+    let changed = no_dns? | reporters?;
     let credentials = converge_existing_containers(
         items,
         &host.project,
@@ -1127,7 +1155,6 @@ fn converge_existing_instances(
             if name != crate::executor::instance::container_name(id) {
                 return Ok(false);
             }
-            let _instance = super::super::instance_lock::hold(id);
             crate::executor::instance::github::converge_existing(
                 &host.egress.prefix,
                 &host.project,
@@ -1307,6 +1334,19 @@ fn converge_existing_instances_no_dns(
     converge_existing_containers(items, project, "no-dns/wait-online", apply)
 }
 
+/// The Instance a container belongs to: a development container `instance-<id>`, a release `instance-<id>-<sha>`, or a
+/// release in preparation `prepare-instance-<id>`.
+fn container_instance(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("prepare-").unwrap_or(name);
+    let rest = rest.strip_prefix("instance-")?;
+    let digits = rest.split('-').next()?;
+    digits.parse().ok().filter(|id| *id > 0)
+}
+
+/// Applies one converge step to each existing container of `project`. Each step holds its Instance's lock
+/// ([`super::super::instance_lock`]), as every order that changes the Instance does: a step never touches a container
+/// that an `instance.destroy`, deploy or sleep is changing at that moment (an exec or file call Incus admits while
+/// the container still runs can write into its rootfs mount point after the destroy's stop unmounted it).
 fn converge_existing_containers(
     items: &[serde_json::Value],
     project: &str,
@@ -1325,6 +1365,7 @@ fn converge_existing_containers(
             continue;
         }
         let running = item.get("status").and_then(serde_json::Value::as_str) == Some("Running");
+        let _instance = container_instance(name).map(super::super::instance_lock::hold);
         match apply(name, running) {
             Ok(true) => changed = true,
             Ok(false) => {}
@@ -2260,7 +2301,16 @@ exit 0
         assert_eq!(real.devices["runtime"]["readonly"], "true");
         assert_eq!(real.devices["eth0"]["security.port_isolation"], "true");
         assert_eq!(real.devices["root"]["pool"], "orbit-instances");
-        assert_eq!(real.host_sources, ["/opt/orbit-runtime"]);
+        assert_eq!(
+            real.host_sources,
+            ["/opt/orbit-runtime", "/var/lib/orbit-schedule-reports"]
+        );
+        // Every container reaches the agent's Schedule run report socket, read-only, at the node's own path.
+        let reports = &real.devices["schedule-reports"];
+        assert_eq!(reports["source"], "/var/lib/orbit-schedule-reports");
+        assert_eq!(reports["path"], "/var/lib/orbit-schedule-reports");
+        assert_eq!(reports["readonly"], "true");
+        assert_eq!(reports["shift"], "false");
         assert_eq!(
             real.config["environment.https_proxy"],
             "http://10.253.0.1:3128"
@@ -2285,7 +2335,11 @@ exit 0
         };
         let release = profile(&releases, Some("http://10.253.0.1:3128"));
         assert!(!release.devices.contains_key("runtime"));
-        assert!(release.host_sources.is_empty());
+        assert_eq!(release.host_sources, ["/var/lib/orbit-schedule-reports"]);
+        assert_eq!(
+            release.devices["schedule-reports"],
+            real.devices["schedule-reports"]
+        );
         let plain = profile(&host, None);
         assert!(!plain.config.contains_key("environment.http_proxy"));
         assert!(!plain.config.contains_key("environment.NODE_USE_ENV_PROXY"));
@@ -2293,6 +2347,44 @@ exit 0
             plain.config["environment.VP_HOME"],
             "/var/lib/orbit/vite-plus-home"
         );
+    }
+
+    #[test]
+    fn every_instance_container_names_its_instance() {
+        assert_eq!(container_instance("instance-12"), Some(12));
+        assert_eq!(container_instance("instance-7-abcdef012345"), Some(7));
+        assert_eq!(container_instance("prepare-instance-7"), Some(7));
+        for other in ["instance-0", "instance-x", "omega-build", "prepare-7", "image-build"] {
+            assert_eq!(container_instance(other), None, "{other}");
+        }
+    }
+
+    /// A converge step never touches a container while an order holds its Instance, as `instance.destroy` does from
+    /// its teardown to the container's deletion. The step runs once the order lets go.
+    #[test]
+    fn a_converge_step_waits_for_the_order_that_holds_the_instance() {
+        use std::sync::mpsc;
+        let items = vec![
+            json!({"name": "instance-901377", "type": "container", "status": "Running"}),
+            json!({"name": "instance-901378", "type": "container", "status": "Running"}),
+        ];
+        let destroy = crate::executor::instance_lock::hold(901_377);
+        let (touched, seen) = mpsc::channel();
+        let step = std::thread::spawn(move || {
+            converge_existing_containers(&items, "orbit-instances", "test", |name, _| {
+                touched.send(name.to_owned()).unwrap();
+                Ok(false)
+            })
+        });
+        assert_eq!(
+            seen.recv_timeout(Duration::from_millis(300)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "the step touched a container its destroy holds"
+        );
+        drop(destroy);
+        assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), "instance-901377");
+        assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), "instance-901378");
+        assert_eq!(step.join().unwrap(), Ok(false));
     }
 
     fn nested_host(dir: &std::path::Path) -> Host {

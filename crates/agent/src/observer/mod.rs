@@ -2,7 +2,6 @@
 //! asks for through a call (`tool.scan`) or an action (`tool.manager_list`).
 
 pub mod packages;
-pub mod schedule_runs;
 pub mod state;
 
 pub mod websocket_apps;

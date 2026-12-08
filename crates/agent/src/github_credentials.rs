@@ -1,12 +1,6 @@
 //! Serves a node-local Unix socket for development Instance GitHub credentials.
 
-use std::{
-    future::Future,
-    io,
-    os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, io, sync::Arc, time::Duration};
 
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{
@@ -71,54 +65,13 @@ pub(crate) async fn serve_connection<F: Future<Output = Credential>>(
     .await;
 }
 
-/// The host's procfs gives the peer's cgroup relative to the agent's cgroup namespace.
+/// The development Instance the peer runs in, by the cgroup the kernel names for it.
 fn peer_instance(stream: &UnixStream, cgroup: &str) -> Option<u64> {
-    let pidfd = peer_pidfd(stream).ok()?;
-    let pid = stream.peer_cred().ok()?.pid()?;
-    let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    // Check the numeric PID still denotes the peer after reading procfs. A reaped peer's fdinfo
-    // reports -1, even if Linux has already reused its PID for a process in a different Instance.
-    let fdinfo =
-        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd())).ok()?;
-    let peer = fdinfo
-        .lines()
-        .find_map(|line| line.strip_prefix("Pid:"))?
-        .trim()
-        .parse::<i32>()
-        .ok()?;
-    if pid != peer {
-        return None;
-    }
-    instance_from_cgroup(&membership, cgroup)
-}
-
-fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
-    let mut fd = -1;
-    let mut size = size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: stream owns a connected Unix fd. Both output pointers are writable and size
-    // is the size of fd, where the kernel writes a new fd on success.
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERPIDFD,
-            (&raw mut fd).cast(),
-            &raw mut size,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a successful SO_PEERPIDFD call returned a fresh descriptor owned by this process.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    instance_from_cgroup(&crate::peer::cgroup(stream)?, cgroup)
 }
 
 fn instance_from_cgroup(membership: &str, cgroup: &str) -> Option<u64> {
-    let root = membership
-        .lines()
-        .find_map(|line| line.strip_prefix("0::/"))?
-        .split('/')
-        .next()?;
+    let root = crate::peer::top_level(membership)?;
     let suffix = root.strip_prefix(cgroup)?;
     let id = suffix.parse::<u64>().ok()?;
     (id != 0 && suffix == id.to_string()).then_some(id)
@@ -230,17 +183,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn the_kernel_identifies_the_actual_peer_and_denies_an_unrelated_process() {
+    async fn an_unrelated_process_is_no_instance() {
         let (server, _peer) = UnixStream::pair().unwrap();
-        let pid = server.peer_cred().unwrap().pid().unwrap();
-        assert_eq!(u32::try_from(pid).unwrap(), std::process::id());
-        let fd = peer_pidfd(&server).unwrap();
-        let info =
-            std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
-        assert!(info.lines().any(|line| {
-            line.strip_prefix("Pid:")
-                .is_some_and(|pid| pid.trim() == std::process::id().to_string())
-        }));
         assert_eq!(peer_instance(&server, "lxc.payload.test-instance-"), None);
     }
 

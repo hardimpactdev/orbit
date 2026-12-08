@@ -5,7 +5,9 @@ mod credentials;
 mod executor;
 mod github_credentials;
 mod observer;
+mod peer;
 mod proxy_cli;
+mod schedule_reports;
 mod wake;
 
 use anyhow::Context;
@@ -245,12 +247,22 @@ async fn serve() -> anyhow::Result<()> {
         &config.roles.state,
         executor::vpn::dns::PORT,
     );
-    // Ended Schedule runs in the Instance containers, for the Gateway's run records.
-    tokio::spawn(observer::schedule_runs::run(
+    // Ended Schedule runs, as each Instance container reports them, for the Gateway's run records. The socket is made
+    // anew at every start, which tells each container's reporter to send what it still holds.
+    let runs_queued = std::sync::Arc::new(tokio::sync::Notify::new());
+    let reports_socket = schedule_reports::bind(&config.roles.prefix)
+        .context("bind the Schedule run report socket")?;
+    let reports = tokio::spawn(schedule_reports::serve(
+        reports_socket,
+        config.roles.clone(),
+        std::sync::Arc::clone(&runs_queued),
+    ));
+    tokio::spawn(schedule_reports::deliver(
         client.clone(),
         config.subject_prefix.clone(),
         config.node.clone(),
         config.roles.clone(),
+        runs_queued,
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let changed = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -334,6 +346,7 @@ async fn serve() -> anyhow::Result<()> {
         res = calls => res??,
         res = wake => res??,
         res = github => res??,
+        res = reports => res??,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
     Ok(())

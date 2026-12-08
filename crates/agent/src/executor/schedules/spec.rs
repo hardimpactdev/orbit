@@ -187,13 +187,17 @@ pub fn render(input: &Intent, paths: &Paths) -> Result<Artifacts, ScheduleError>
 }
 
 /// `ExecStopPost`, as root: records how the run ended in `<runs>/<id>` (written whole, then renamed), one line of
-/// `<unix seconds> <SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS>`, `-` for a value systemd did not set. The agent reads
-/// and reports it ([`super::runs`]); it holds no command and no output. `$$` and `%%` are systemd's escapes.
+/// `<unix seconds> <SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS>`, `-` for a value systemd did not set. The container's
+/// [`super::reporter`] sends it to the agent ([`super::runs`]); it holds no command and no output. `$$` and `%%` are systemd's escapes.
 fn stop_post(runs: &str, id: &str) -> String {
     format!(
-        "ExecStopPost=+/bin/sh -c 'umask 077; mkdir -p -- \"$$1\" && echo \"$$(date +%%s) $${{SERVICE_RESULT:--}} $${{EXIT_CODE:--}} $${{EXIT_STATUS:--}}\" > \"$$1/.$$2\" && mv -f -- \"$$1/.$$2\" \"$$1/$$2\"' sh {runs} {id}"
+        "ExecStopPost=+/bin/sh -c '{}' sh {runs} {id}",
+        STOP_POST.replace('$', "$$").replace('%', "%%")
     )
 }
+
+/// The `ExecStopPost` shell, before systemd's escapes: `$1` the runs folder, `$2` the Schedule id.
+pub(crate) const STOP_POST: &str = r#"umask 077; mkdir -p -- "$1" && echo "$(date +%s) ${SERVICE_RESULT:--} ${EXIT_CODE:--} ${EXIT_STATUS:--}" > "$1/.$2" && mv -f -- "$1/.$2" "$1/$2""#;
 
 /// The context and command of an installed script.
 pub fn execution(script: &str, id: &str) -> Result<(ExecutionContext, String), ScheduleError> {

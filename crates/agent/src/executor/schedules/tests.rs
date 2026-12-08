@@ -182,6 +182,12 @@ impl Fixture {
             format!(
                 r#"#!/bin/sh
 state='{state}'
+# The run reporter's path unit has its own state: `enable` links it as systemd does.
+case "$*" in
+  *-schedule-reports.path)
+    [ "$1" != enable ] || {{ mkdir -p "$state/etc/systemd/system/paths.target.wants" && : > "$state/etc/systemd/system/paths.target.wants/$3"; }}
+    exit 0 ;;
+esac
 case "$1" in
   is-enabled) cat "$state/enabled" 2>/dev/null || echo disabled ;;
   is-active) case "$2" in *.service) cat "$state/service-active" 2>/dev/null || echo inactive;; *) cat "$state/active" 2>/dev/null || echo inactive;; esac ;;
@@ -857,4 +863,50 @@ fn a_schedule_container_must_exist_and_run() {
         assert_eq!(err.code(), "schedule.target_inactive", "{inactive}: {err}");
         assert!(err.to_string().contains(inactive), "{inactive}: {err}");
     }
+}
+
+/// The first install puts the container's run reporter in place and starts its path unit; a repeat changes no
+/// reporter file and needs no `systemctl` call for it, so a failing reload is the Schedule's own.
+#[test]
+fn install_puts_the_run_reporter_in_place_once() {
+    let mut fixture = Fixture::new();
+    fixture.install().unwrap();
+    for file in reporter::files("orbit") {
+        let path = fixture.t.guest.at(&file.path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), file.content, "{}", file.path);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            file.mode
+        );
+    }
+    assert!(fixture.exists("/etc/systemd/system/paths.target.wants/orbit-schedule-reports.path"));
+    // The timer's state is the Schedule's, not the reporter's.
+    assert_eq!(fixture.state("is-enabled"), "enabled");
+    fixture.fail("reload");
+    fixture.t.ensure_reporter().unwrap();
+    // A changed reporter file is written again and reloaded.
+    fs::write(fixture.t.guest.at("/etc/orbit/schedule-reports.sh"), "old").unwrap();
+    assert_eq!(fixture.t.ensure_reporter(), Err(failed("reporter")));
+    fixture.pass("reload");
+    fixture.t.ensure_reporter().unwrap();
+    assert_eq!(
+        fs::read_to_string(fixture.t.guest.at("/etc/orbit/schedule-reports.sh")).unwrap(),
+        reporter::SCRIPT
+    );
+}
+
+/// Removing a Schedule deletes its record in the runs folder and the one its reporter holds.
+#[test]
+fn removal_deletes_the_written_and_the_held_record() {
+    let mut fixture = Fixture::new();
+    let group = fixture.group();
+    fixture.install().unwrap();
+    let paths = fixture.paths();
+    for (folder, record) in [(&paths.runs, &paths.run), (&runs::held_folder("orbit"), &paths.held)] {
+        fs::create_dir_all(fixture.t.guest.at(folder)).unwrap();
+        fs::write(fixture.t.guest.at(record), "1765000000 success exited 0\n").unwrap();
+    }
+    fixture.t.remove(ID, &group, false).unwrap();
+    assert!(!fixture.exists(&paths.run));
+    assert!(!fixture.exists(&paths.held));
 }
