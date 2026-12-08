@@ -23,6 +23,8 @@ Each development Instance's Route carries a wake handler. While the asleep marke
 
 Wake prefetches the recorded memory pages back from swap, unfreezes the container (or boots a container that sleep powered off), and waits up to 30 seconds for the app's web port to answer. Only then does it remove the marker. A wake that fails keeps the marker, so visitors never reach an app that does not answer.
 
+Lifecycle actions that need a sleeping development container running ([`instance:deploy`](/api/instance/deploy), `instance:setup`, [`instance:clone`](/api/instance/clone), [`instance:rename`](/api/instance/rename) with `branch`, and [`instance:destroy`](/api/instance/destroy) when teardown steps are configured, including on a `failed`, `asleep` Instance) wake it through the power path first without waiting for an HTTP app probe and update `power` to `awake`.
+
 ### How Orbit knows an Instance is idle
 
 The web proxy writes every visit to the Instance's access log on the node, except wake requests and health probes (requests with the header `X-Orbit-Probe: 1`). The time the log last changed is the Instance's last visit. The access log is kept to 1 MiB.
