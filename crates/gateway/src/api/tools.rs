@@ -805,7 +805,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let tool = tdb::get(tool).await?.expect("adopted tool");
     let mut out = view(&tool);
     out["outcome"] = json!(outcome);
-    let liveness = state.agents.liveness(node.last_seen, now);
+    let liveness = state.presence.of(&node);
     Ok((
         StatusCode::CREATED,
         data(json!({
@@ -814,7 +814,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                 "online": liveness.is_online(),
                 "state": liveness.state(),
                 "since": liveness.since(),
-                "last_seen": node.last_seen,
+                "last_seen": state.presence.last_seen(&node.name),
             },
         })),
     )

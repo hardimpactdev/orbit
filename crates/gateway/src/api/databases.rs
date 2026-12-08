@@ -2278,7 +2278,9 @@ mod tests {
             .await
             .unwrap();
         if online {
-            db::test_heartbeat("db", Utc::now()).await.unwrap();
+            crate::presence::test_heartbeat("db", Utc::now())
+                .await
+                .unwrap();
         }
     }
 
@@ -2321,7 +2323,9 @@ mod tests {
         )
         .await;
         assert_eq!(res["error"]["code"], "database.node_offline");
-        db::test_heartbeat("db", Utc::now()).await.unwrap();
+        crate::presence::test_heartbeat("db", Utc::now())
+            .await
+            .unwrap();
         let (status, res) = call(
             &s,
             Method::POST,
@@ -2361,7 +2365,7 @@ mod tests {
             db::set_role(node, "database", "active", Utc::now())
                 .await
                 .unwrap();
-            db::record_heartbeat(node, "0.1.0", Utc::now())
+            crate::presence::test_seen(node, "0.1.0", Utc::now())
                 .await
                 .unwrap();
             let (status, res) = call(
@@ -2787,7 +2791,9 @@ mod tests {
             .await
             .unwrap();
         db::set_role("db", "database", "active", now).await.unwrap();
-        db::record_heartbeat("db", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("db", "0.1.0", now)
+            .await
+            .unwrap();
         db::record_seal_key("db", &agent.seal_key("db"))
             .await
             .unwrap();
@@ -3047,7 +3053,9 @@ mod tests {
         db::record_seal_key("db", &agent.seal_key("db"))
             .await
             .unwrap();
-        db::record_heartbeat("db", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("db", "0.1.0", now)
+            .await
+            .unwrap();
         let pg_server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, now)
             .await
             .unwrap()

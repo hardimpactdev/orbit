@@ -56,7 +56,9 @@ fn a_cloning_production_route_stays_off_other_converges() {
         db::record_seal_key("prod", &agent.seal_key("prod"))
             .await
             .unwrap();
-        db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("prod", "0.1.0", now)
+            .await
+            .unwrap();
         let i =
             crate::api::instances::tests::instance_on("prod", "shop", "laravel-app", "creating")
                 .await;
@@ -110,7 +112,9 @@ pub(super) async fn dev_instance_with_route(agent: &Agent) -> (i64, i64) {
     db::record_seal_key("prod", &agent.seal_key("prod"))
         .await
         .unwrap();
-    db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+    crate::presence::test_seen("prod", "0.1.0", now)
+        .await
+        .unwrap();
     let i =
         crate::api::instances::tests::instance_on("prod", "shop", "laravel-app", "active").await;
     idb::set_power(i, idb::power::AWAKE, now).await.unwrap();
@@ -983,7 +987,9 @@ fn a_production_route_rollback_without_a_previous_app_url_renders_no_line() {
         db::record_seal_key("prod", &agent.seal_key("prod"))
             .await
             .unwrap();
-        db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("prod", "0.1.0", now)
+            .await
+            .unwrap();
         let i = crate::api::instances::tests::instance_on("prod", "shop", "laravel-app", "active")
             .await;
         idb::set_production(i, i, "main", "abc1234", now)
@@ -1051,7 +1057,9 @@ fn parallel_route_creates_admit_one_at_a_time_and_publish_every_active_route() {
         db::record_seal_key("prod", &agent.seal_key("prod"))
             .await
             .unwrap();
-        db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("prod", "0.1.0", now)
+            .await
+            .unwrap();
 
         let total = 8usize;
         let mut remaining: Vec<String> = (0..total).map(|i| format!("r{i}.orbit")).collect();
@@ -1157,7 +1165,9 @@ async fn online_node(agent: &Agent, name: &str, host: &str, roles: &[&str]) {
     db::record_seal_key(name, &agent.seal_key(name))
         .await
         .unwrap();
-    db::record_heartbeat(name, "0.1.0", now).await.unwrap();
+    crate::presence::test_seen(name, "0.1.0", now)
+        .await
+        .unwrap();
 }
 
 async fn wait_pending(agent: &Agent, expected: usize) {
@@ -2087,7 +2097,9 @@ async fn dev_instance_without_route(agent: &Agent) -> i64 {
     db::record_seal_key("prod", &agent.seal_key("prod"))
         .await
         .unwrap();
-    db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+    crate::presence::test_seen("prod", "0.1.0", now)
+        .await
+        .unwrap();
     let i =
         crate::api::instances::tests::instance_on("prod", "shop", "laravel-app", "active").await;
     idb::set_power(i, idb::power::AWAKE, now).await.unwrap();
@@ -2392,7 +2404,7 @@ fn identical_route_create_restarts_failed_route_and_activates_it() {
     let app2 = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));
     laravel::testing::__run(app2.scope(async || {
         let s = state(&app2).await;
-        db::record_heartbeat("prod", "0.1.0", Utc::now())
+        crate::presence::test_seen("prod", "0.1.0", Utc::now())
             .await
             .unwrap();
 
@@ -2618,7 +2630,7 @@ fn dev_server_destroy_respects_route_hold_and_keeps_row_on_failure() {
         db::record_seal_key("dev", &agent.seal_key("dev"))
             .await
             .unwrap();
-        db::record_heartbeat("dev", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("dev", "0.1.0", now).await.unwrap();
         let inst =
             crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", "active").await;
         idb::set_container(inst, "c1", "10.253.0.30", "main", "abc1234", now)
@@ -2734,7 +2746,7 @@ fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and
         db::record_seal_key("dev", &agent.seal_key("dev"))
             .await
             .unwrap();
-        db::record_heartbeat("dev", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("dev", "0.1.0", now).await.unwrap();
         let inst =
             crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", "active").await;
         let i = idb::get(inst).await.unwrap().unwrap();
@@ -2968,7 +2980,9 @@ fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
         db::record_seal_key("dev", &agent.seal_key("dev"))
             .await
             .unwrap();
-        db::record_heartbeat("dev", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("dev", "0.1.0", now)
+            .await
+            .unwrap();
         let def =
             crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", "active").await;
         let def_rec = idb::get(def).await.unwrap().unwrap();

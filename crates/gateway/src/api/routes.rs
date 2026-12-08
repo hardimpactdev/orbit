@@ -1781,7 +1781,9 @@ mod tests {
             .await
             .unwrap();
         if online {
-            db::test_heartbeat("web", Utc::now()).await.unwrap();
+            crate::presence::test_heartbeat("web", Utc::now())
+                .await
+                .unwrap();
         }
     }
 

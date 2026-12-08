@@ -610,7 +610,7 @@ mod tests {
             .unwrap();
         let seal_key = s.bus.agent().unwrap().seal_key("ws");
         db::record_seal_key("ws", &seal_key).await.unwrap();
-        db::test_heartbeat("ws", now).await.unwrap();
+        crate::presence::test_heartbeat("ws", now).await.unwrap();
 
         let (is_err, started) = mcp_tool(&s, "websocket-sync", json!({})).await;
         assert!(!is_err, "{started}");

@@ -63,7 +63,9 @@ async fn nodes(agent: &Agent) {
         db::record_seal_key(node, &agent.seal_key(node))
             .await
             .unwrap();
-        db::record_heartbeat(node, "0.1.0", now).await.unwrap();
+        crate::presence::test_seen(node, "0.1.0", now)
+            .await
+            .unwrap();
     }
 }
 

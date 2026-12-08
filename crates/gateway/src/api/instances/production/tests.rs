@@ -634,7 +634,7 @@ async fn a_rollback_asks_github_for_no_token(app: Application) {
     db::record_seal_key("prod", &agent.seal_key("prod"))
         .await
         .unwrap();
-    db::record_heartbeat("prod", "0.1.0", Utc::now())
+    crate::presence::test_seen("prod", "0.1.0", Utc::now())
         .await
         .unwrap();
     for r in db::routes::for_instance(id).await.unwrap() {
@@ -734,7 +734,7 @@ async fn a_failed_release_follows_what_serves_and_uses_only_active_routes(app: A
     db::record_seal_key("prod", &agent.seal_key("prod"))
         .await
         .unwrap();
-    db::record_heartbeat("prod", "0.1.0", Utc::now())
+    crate::presence::test_seen("prod", "0.1.0", Utc::now())
         .await
         .unwrap();
     // `shop.orbit` serves; `www`, `pending`, and `gone` are not active and must never be probed or published.
@@ -987,7 +987,7 @@ async fn a_succeeded_release_whose_readback_fails_still_records_processes(app: A
     db::record_seal_key("prod", &agent.seal_key("prod"))
         .await
         .unwrap();
-    db::record_heartbeat("prod", "0.1.0", Utc::now())
+    crate::presence::test_seen("prod", "0.1.0", Utc::now())
         .await
         .unwrap();
     for r in rdb::for_instance(id).await.unwrap() {

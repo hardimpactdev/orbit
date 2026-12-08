@@ -86,7 +86,9 @@ async fn only_an_unmanaged_node_takes_a_platform(app: Application) {
     let state = state(&app).await;
     node("web", &["app-dev"]).await;
     node("n1", &[]).await;
-    db::test_heartbeat("n1", Utc::now()).await.unwrap();
+    crate::presence::test_heartbeat("n1", Utc::now())
+        .await
+        .unwrap();
     for name in ["web", "n1"] {
         let (status, res) = patch(&state, name, json!({"platform": "macos"})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{name}: {res}");
@@ -124,7 +126,9 @@ async fn update_validates_its_fields(app: Application) {
 async fn a_managed_node_keeps_its_name_and_its_own_key(app: Application) {
     let state = state(&app).await;
     node("n1", &[]).await;
-    db::test_heartbeat("n1", Utc::now()).await.unwrap();
+    crate::presence::test_heartbeat("n1", Utc::now())
+        .await
+        .unwrap();
     let (status, res) = patch(&state, "n1", json!({"name": "n9"})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(res["error"]["code"], "node.rename_managed");
@@ -646,7 +650,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         db::record_seal_key("beast-clear", &agent.seal_key("beast-clear"))
             .await
             .unwrap();
-        db::record_heartbeat("beast-clear", "0.1.0", now)
+        crate::presence::test_seen("beast-clear", "0.1.0", now)
             .await
             .unwrap();
 

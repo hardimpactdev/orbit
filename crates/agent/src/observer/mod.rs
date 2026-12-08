@@ -1,5 +1,5 @@
-//! Reports node state and events to the Gateway: the heartbeat, and read-only facts the Gateway asks for through a call
-//! (`tool.scan`) or an action (`tool.manager_list`).
+//! Reports node state and events to the Gateway: the heartbeat in the presence bucket, and read-only facts the Gateway
+//! asks for through a call (`tool.scan`) or an action (`tool.manager_list`).
 
 pub mod packages;
 pub mod schedule_runs;
@@ -88,22 +88,18 @@ fn install_record(state: &Path) -> Option<InstallRecord> {
     serde_json::from_slice(&std::fs::read(agent_install::record_path(state)).ok()?).ok()
 }
 
-/// Publishes a heartbeat to `subject` every `HEARTBEAT_INTERVAL_SECS` seconds. After each heartbeat
-/// NATS took, it writes the health file an `agent.install` swap waits for.
-pub async fn run(client: async_nats::Client, subject: String, facts: Facts) -> anyhow::Result<()> {
+/// Puts a heartbeat on the node's presence key subject `subject` every `HEARTBEAT_INTERVAL_SECS` seconds. After each
+/// heartbeat the presence bucket stored, it writes the health file an `agent.install` swap waits for.
+pub async fn run(
+    js: async_nats::jetstream::Context,
+    subject: String,
+    facts: Facts,
+) -> anyhow::Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     loop {
         tick.tick().await;
         let hb = facts.heartbeat();
-        let sent = client
-            .publish(subject.clone(), serde_json::to_vec(&hb)?.into())
-            .await
-            .map_err(|e| e.to_string());
-        let sent = match sent {
-            Ok(()) => client.flush().await.map_err(|e| e.to_string()),
-            Err(e) => Err(e),
-        };
-        match sent {
+        match orbit_proto::kv::put(&js, subject.clone(), serde_json::to_vec(&hb)?).await {
             Ok(()) => {
                 let health = Health {
                     pid: std::process::id(),
@@ -116,7 +112,7 @@ pub async fn run(client: async_nats::Client, subject: String, facts: Facts) -> a
                     tracing::warn!(%err, "health file write failed");
                 }
             }
-            Err(err) => tracing::warn!(%err, "heartbeat publish failed"),
+            Err(err) => tracing::warn!(%err, "heartbeat put failed"),
         }
     }
 }

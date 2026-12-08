@@ -39,7 +39,6 @@ pub const APT_REPOSITORY_REMOVE: &str = "tool.apt_repository_remove";
 /// How long a job waits for the heartbeat that reports an agent swap: up to 35 s of checks, a
 /// rollback's 35 s more, and a heartbeat interval.
 pub const SWAP_WAIT: Duration = Duration::from_secs(80);
-const SWAP_POLL: Duration = Duration::from_secs(1);
 
 /// Fails with `tool.node_offline` unless the node is known and online.
 async fn require_online(state: &AppState, node: &str) -> Result<(), String> {
@@ -163,7 +162,8 @@ async fn settle_swap(state: &AppState, tool: &Tool, mut out: Value) -> JobResult
     Ok(out)
 }
 
-/// Waits for the heartbeat that reports swap `id` on `node`, then judges it ([`swap_outcome`]).
+/// Waits for the heartbeat that reports swap `id` on `node`, then judges it ([`swap_outcome`]). It wakes on each change
+/// of the presence view.
 pub async fn wait_for_swap(
     state: &AppState,
     node: &str,
@@ -171,21 +171,25 @@ pub async fn wait_for_swap(
     version: &str,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + SWAP_WAIT;
+    let mut changes = state.presence.changes();
     loop {
+        changes.mark_unchanged();
         if let Some(outcome) = state
-            .agents
+            .presence
             .newest(node)
             .and_then(|hb| swap_outcome(&hb, id, version))
         {
             return outcome;
         }
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::timeout_at(deadline, changes.changed())
+            .await
+            .is_err()
+        {
             return Err(format!(
                 "tool.agent_swap_unconfirmed: no heartbeat reported swap {id} within {}s; check the node",
                 SWAP_WAIT.as_secs()
             ));
         }
-        tokio::time::sleep(SWAP_POLL).await;
     }
 }
 

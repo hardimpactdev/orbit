@@ -40,7 +40,6 @@ use crate::{
         self,
         websockets::{self as wdb, App, CreateRefused},
     },
-    heartbeats::Liveness,
     operations::{self, JobResult},
     secret,
 };
@@ -128,33 +127,23 @@ impl Targets {
     }
 }
 
-/// Every node with an active websocket role, online or not. Refused with `node.liveness_unknown`
-/// when the heartbeat subscriber is not current, or `websocket.runtime_unavailable` when none is
-/// online.
+/// Every node with an active websocket role, online or not. Refused with `websocket.runtime_unavailable` when none
+/// is online.
 async fn targets(state: &AppState) -> ApiResult<Targets> {
-    let now = Utc::now();
     let mut online = Vec::new();
     let mut offline = Vec::new();
-    let mut any_unknown = false;
     for name in wdb::role_holders().await? {
         let Some(n) = db::get_node(&name).await? else {
             continue;
         };
-        match state.agents.liveness(n.last_seen, now) {
-            Liveness::Online => online.push(Runtime {
+        if state.presence.is_online(&n.name) {
+            online.push(Runtime {
                 node: n.name.clone(),
                 address: private_address(&n)?,
-            }),
-            Liveness::Unknown => any_unknown = true,
-            Liveness::Offline { .. } | Liveness::NotSeen => offline.push(n.name),
+            });
+        } else {
+            offline.push(n.name);
         }
-    }
-    if any_unknown {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "node.liveness_unknown",
-            "websocket node liveness is unknown: the Gateway's heartbeat subscriber is not current",
-        ));
     }
     if online.is_empty() {
         return Err(ApiError::conflict(
@@ -607,11 +596,10 @@ pub(crate) async fn catch_up_once(state: &AppState) -> crate::db::Result<Option<
     if owing.is_empty() || websocket_operation_running().await? {
         return Ok(None);
     }
-    let now = Utc::now();
     let mut online = Vec::new();
     for name in owing {
         if let Some(n) = db::get_node(&name).await?
-            && state.agents.liveness(n.last_seen, now).is_online()
+            && state.presence.is_online(&n.name)
             && private_address(&n).is_ok()
         {
             online.push(n.name);
@@ -758,7 +746,9 @@ mod tests {
         db::set_role("ws", "websocket", "active", Utc::now())
             .await
             .unwrap();
-        db::test_heartbeat("ws", Utc::now()).await.unwrap();
+        crate::presence::test_heartbeat("ws", Utc::now())
+            .await
+            .unwrap();
     }
 
     /// The registry answer of a websocket agent: the revision it was sent, and its listener.
@@ -815,7 +805,9 @@ mod tests {
             .await
             .unwrap();
         if online {
-            db::test_heartbeat(name, Utc::now()).await.unwrap();
+            crate::presence::test_heartbeat(name, Utc::now())
+                .await
+                .unwrap();
         }
     }
 
@@ -865,7 +857,9 @@ mod tests {
         db::record_seal_key("dev", &agent.seal_key("dev"))
             .await
             .unwrap();
-        db::test_heartbeat("dev", Utc::now()).await.unwrap();
+        crate::presence::test_heartbeat("dev", Utc::now())
+            .await
+            .unwrap();
         let done = run(
             &s,
             Method::POST,
@@ -990,7 +984,9 @@ mod tests {
         assert!(wdb::node_records().await.unwrap().is_empty());
 
         // Online: converge applies the registry first, records websocket_nodes, then activates the role.
-        db::test_heartbeat("dev", Utc::now()).await.unwrap();
+        crate::presence::test_heartbeat("dev", Utc::now())
+            .await
+            .unwrap();
         let done = run(
             &s,
             Method::POST,
@@ -1350,7 +1346,9 @@ mod tests {
         db::record_seal_key("dev", &agent.seal_key("dev"))
             .await
             .unwrap();
-        db::test_heartbeat("dev", Utc::now()).await.unwrap();
+        crate::presence::test_heartbeat("dev", Utc::now())
+            .await
+            .unwrap();
 
         // Case 1: no fresh report -> node.converge runs role:websocket (succeeds), then registry apply fails.
         let done = run(
@@ -1444,7 +1442,7 @@ mod tests {
         assert_eq!(done["status"], "succeeded", "{done}");
         assert!(wdb::owing().await.unwrap().is_empty());
 
-        db::test_heartbeat("ws-b", Utc::now() - chrono::TimeDelta::minutes(10))
+        crate::presence::test_heartbeat("ws-b", Utc::now() - chrono::TimeDelta::minutes(10))
             .await
             .unwrap();
         let done = run(&s, Method::DELETE, "/api/v1/websocket-apps/chat", None).await;
@@ -1465,7 +1463,9 @@ mod tests {
         // Offline still: nothing to do.
         assert!(catch_up_once(&s).await.unwrap().is_none());
 
-        db::test_heartbeat("ws-b", Utc::now()).await.unwrap();
+        crate::presence::test_heartbeat("ws-b", Utc::now())
+            .await
+            .unwrap();
         let op = catch_up_once(&s).await.unwrap().expect("a sync for ws-b");
         assert_eq!(op.kind, kind::SYNC);
         assert_eq!(op.input["nodes"], json!(["ws-b"]));

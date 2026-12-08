@@ -115,33 +115,17 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Error returned by request-time checks when the heartbeat subscriber is not current (stale,
-/// disconnected, or still settling), so the Gateway cannot judge whether the node is online.
-pub(crate) fn liveness_unknown(node: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "node.liveness_unknown",
-        format!(
-            "node {node} liveness is unknown: the Gateway's heartbeat subscriber is not current"
-        ),
-    )
-}
-
-/// Checks `node`'s liveness at request time using the Gateway's single liveness rule.
-/// - `Online` -> `Ok(())`
-/// - `Unknown` -> `503 node.liveness_unknown`
-/// - `Offline` / `NotSeen` -> `offline()`
+/// Checks `node`'s liveness at request time using the Gateway's single liveness rule: `offline()` unless it is
+/// online.
 pub(crate) fn require_online_at_request(
     state: &AppState,
     node: &crate::db::Node,
     offline: impl FnOnce() -> ApiError,
 ) -> ApiResult<()> {
-    match state.agents.liveness(node.last_seen, chrono::Utc::now()) {
-        crate::heartbeats::Liveness::Online => Ok(()),
-        crate::heartbeats::Liveness::Unknown => Err(liveness_unknown(&node.name)),
-        crate::heartbeats::Liveness::Offline { .. } | crate::heartbeats::Liveness::NotSeen => {
-            Err(offline())
-        }
+    if state.presence.is_online(&node.name) {
+        Ok(())
+    } else {
+        Err(offline())
     }
 }
 

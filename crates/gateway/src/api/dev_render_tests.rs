@@ -198,7 +198,7 @@ fn every_wake_path_renders_stale_units() {
         db::record_seal_key("b", &agent.seal_key("b"))
             .await
             .unwrap();
-        db::record_heartbeat("b", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("b", "0.1.0", now).await.unwrap();
         let queue =
             active_process(i, "queue", json!(["/usr/bin/php", "artisan", "queue:work"])).await;
         let stale = async || {
@@ -373,7 +373,7 @@ fn a_transfer_rolled_back_after_its_render_renders_on_the_source() {
         db::record_seal_key("b", &agent.seal_key("b"))
             .await
             .unwrap();
-        db::record_heartbeat("b", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("b", "0.1.0", now).await.unwrap();
         let queue =
             active_process(i, "queue", json!(["/usr/bin/php", "artisan", "queue:work"])).await;
         db::processes::set_rendered_projection(queue, None)

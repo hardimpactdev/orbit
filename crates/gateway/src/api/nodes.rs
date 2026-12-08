@@ -43,7 +43,7 @@ pub(super) fn view(
     detail: bool,
 ) -> Value {
     let now = Utc::now();
-    let liveness = state.agents.liveness(n.last_seen, now);
+    let liveness = state.presence.of(&n);
     let newest = state.node_states.newest(&n.name);
     let fresh = newest
         .as_ref()
@@ -56,7 +56,7 @@ pub(super) fn view(
         "online": liveness.is_online(),
         "health": converge::health(liveness, &items),
         "agent": liveness.agent_json(),
-        "last_seen": n.last_seen,
+        "last_seen": state.presence.last_seen(&n.name),
         "version": n.version,
         "created_at": n.created_at,
         "nats_key": n.nats_key,
@@ -499,6 +499,8 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
         Ok((updated, nats_seed))
     })
     .await?;
+    // The node's seal key is gone; its next presence put records the one its agent holds now.
+    state.presence.forget(&node);
     let tools = db::tools::list(&updated.name).await?;
     Ok(with_credentials(
         StatusCode::OK,

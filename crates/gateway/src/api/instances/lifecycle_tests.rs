@@ -26,7 +26,7 @@ async fn dev_node(name: &str, host: &str, online: bool) {
         .await
         .unwrap();
     if online {
-        db::record_heartbeat(name, "0.1.0", Utc::now())
+        crate::presence::test_seen(name, "0.1.0", Utc::now())
             .await
             .unwrap();
     }
@@ -826,7 +826,7 @@ async fn sleeping_dev_instance_wakes_through_power_for_deploy_setup_rename_clone
     db::set_role("prod", "app-prod", "active", Utc::now())
         .await
         .unwrap();
-    db::record_heartbeat("prod", "0.1.0", Utc::now())
+    crate::presence::test_seen("prod", "0.1.0", Utc::now())
         .await
         .unwrap();
     db::record_seal_key("prod", &agent.seal_key("prod"))
@@ -1179,7 +1179,7 @@ async fn a_running_clone_holds_its_candidate(app: Application) {
         db::set_role(prod, "app-prod", "active", Utc::now())
             .await
             .unwrap();
-        db::record_heartbeat(prod, "0.1.0", Utc::now())
+        crate::presence::test_seen(prod, "0.1.0", Utc::now())
             .await
             .unwrap();
         db::record_seal_key(prod, &agent.seal_key(prod))
@@ -1271,7 +1271,7 @@ async fn logs_of_a_production_instance_name_its_flavor(app: Application) {
     db::set_role("prod", "app-prod", "active", Utc::now())
         .await
         .unwrap();
-    db::record_heartbeat("prod", "0.1.0", Utc::now())
+    crate::presence::test_seen("prod", "0.1.0", Utc::now())
         .await
         .unwrap();
     db::record_seal_key("prod", &agent.seal_key("prod"))

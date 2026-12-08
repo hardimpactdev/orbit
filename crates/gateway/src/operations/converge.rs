@@ -7,10 +7,11 @@
 //! one node first: the rest follow only when that node runs the new agent and passed its checks.
 //! Each request has the role action timeout as its deadline, so the gather ends within it.
 //!
-//! The plans come from the nodes' live state, so the job records them as its `plan` step before it sends anything
-//! (they hold no secret), and takes its order ids per node up front, in node order. After a Gateway restart the job
-//! ([`resume`]) sends the recorded work under the same ids: the agent answers an order it already ran from its journal.
-//! A resumed job that recorded no plan yet plans from the nodes' next reports.
+//! The plans come from the node states in the node state bucket, so the job records them as its `plan` step before it
+//! sends anything (they hold no secret), and takes its order ids per node up front, in node order. After a Gateway
+//! restart the job ([`resume`]) sends the recorded work under the same ids: the agent answers an order it already ran
+//! from its journal. A resumed job that recorded no plan yet plans from the states the Gateway seeded from the bucket
+//! at start.
 //!
 //! A node with the `websocket` role that is not yet `active` (for example `failed`) or owes the current app registry
 //! revision ([`crate::db::websockets::node_confirms_current`]) also takes it (`websocket.registry_apply`), whether or
@@ -18,20 +19,15 @@
 //!
 //! A node whose fresh report names another Instance bridge address than its `websocket` record or an active database
 //! server holds (the bridge came or went after they started) takes the registry or `database_server.create` again, so
-//! they bind the bridge as it is now ([`Rebind`]), also when the caller named only other roles. A node that sends no
-//! roles and has such a service, but no fresh report (a resumed job, or one that waited for the agent change on another
-//! node first), waits up to [`REPORT_WAIT`] for its next report; without one its converge fails
-//! (`node.report_missing`) rather than skip the comparison.
+//! they bind the bridge as it is now ([`Rebind`]), also when the caller named only other roles. A node with such a
+//! service but no state in the bucket binds them all again rather than skip the comparison.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use orbit_proto::{
-    action, is_singleton_role,
-    state::{NodeState, STATE_INTERVAL_SECS},
-};
+use orbit_proto::{action, is_singleton_role, state::NodeState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -44,17 +40,6 @@ use crate::{
     db::{self, Operation},
     locks::Claim,
 };
-
-/// How long a converge waits for a node's next report: one report interval and a little more (tests wait less for a
-/// report that never comes). A resumed converge without a stored plan then plans a node that sent none as one without
-/// a fresh report: every item gets work. A node whose bridge binds need a report fails without one
-/// ([`Rebind::known`]).
-const REPORT_WAIT: Duration = Duration::from_secs(if cfg!(test) {
-    3
-} else {
-    STATE_INTERVAL_SECS + 5
-});
-const REPORT_POLL: Duration = Duration::from_secs(1);
 
 /// One node to converge: its desired roles with the status each had at admission, and whether its
 /// Tools converge.
@@ -90,14 +75,8 @@ fn changes_agent(work: &Plan) -> bool {
         .any(|t| t["manager"] == db::tools::AGENT_MANAGER)
 }
 
-/// Converges `targets`. `claim` holds the nodes until the job ends. `resumed` is a run after a Gateway restart.
-pub async fn run(
-    state: AppState,
-    targets: Vec<Target>,
-    full: bool,
-    resumed: bool,
-    claim: Claim,
-) -> JobResult {
+/// Converges `targets`. `claim` holds the nodes until the job ends.
+pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim) -> JobResult {
     let started = Instant::now();
     // Each node's `node.converge`, `tool.converge` and `websocket.registry_apply` orders, whether it needs them or not.
     let orders: Vec<Orders> = (0..targets.len())
@@ -107,7 +86,7 @@ pub async fn run(
             registry: step_order_id(action::WEBSOCKET_REGISTRY_APPLY, &format!("node-{i}")),
         })
         .collect();
-    let mut prepared = plans(&state, &targets, full, resumed).await?;
+    let mut prepared = plans(&state, &targets, full).await?;
     let mut seen_singletons: HashMap<String, String> = HashMap::new();
     for (target, entry) in targets.iter().zip(&mut prepared) {
         if entry.is_err() {
@@ -219,11 +198,8 @@ async fn plans(
     state: &AppState,
     targets: &[Target],
     full: bool,
-    resumed: bool,
 ) -> Result<Vec<Result<Prepared, String>>, String> {
     if let Some(stored) = load_step(STEP_PLAN).await? {
-        // After a Gateway restart it holds no node report. A node whose stored work sends no roles gets no fresh state
-        // from `node.converge`; its rebinds wait for its next report ([`Rebind::known`]).
         let mut out = Vec::new();
         for target in targets {
             out.push(
@@ -238,9 +214,6 @@ async fn plans(
             );
         }
         return Ok(out);
-    }
-    if resumed {
-        wait_for_reports(state, targets).await;
     }
     let prepared = join_all(targets.iter().map(|t| prepare(state, t, full))).await;
     let nodes: Map<String, Value> = targets
@@ -257,18 +230,6 @@ async fn plans(
         .collect();
     record_step(STEP_PLAN, &json!({"nodes": nodes})).await?;
     Ok(prepared)
-}
-
-/// Waits until every target has a fresh report, or [`REPORT_WAIT`] passed.
-async fn wait_for_reports(state: &AppState, targets: &[Target]) {
-    let deadline = tokio::time::Instant::now() + REPORT_WAIT;
-    while targets
-        .iter()
-        .any(|t| state.node_states.fresh(&t.node, Utc::now()).is_none())
-        && tokio::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(REPORT_POLL).await;
-    }
 }
 
 /// Refuses activating or converging any singleton role on `node` while another node holds it
@@ -353,7 +314,7 @@ async fn apply(
     let rebind = Rebind::of(state, target).await?;
     if work.is_empty() {
         record_roles(target, &work.unchanged, None, ws_activation).await?;
-        if !websocket && rebind.as_ref().is_some_and(Rebind::is_empty) {
+        if !websocket && rebind.is_empty() {
             out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
             return Ok(out);
         }
@@ -363,13 +324,7 @@ async fn apply(
         Some(false) => return Err("node is offline".into()),
         Some(true) => {}
     }
-    let mut rebind = match rebind {
-        Some(rebind) => rebind,
-        // Without roles no `node.converge` answer brings a fresh state: the next report must.
-        None if work.roles.is_empty() => Rebind::known(state, target).await?,
-        // Compared below with the state the agent answers.
-        None => Rebind::default(),
-    };
+    let mut rebind = rebind;
     if !work.is_empty() || websocket || !rebind.is_empty() {
         out["status"] = json!("converged");
     }
@@ -397,7 +352,7 @@ async fn apply(
         }
         role_outcomes = Some(res["roles"].clone());
         // The roles may have made or removed the bridge: compare with the state the agent answered.
-        rebind = Rebind::known(state, target).await?;
+        rebind = Rebind::of(state, target).await?;
     }
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().filter_map(|t| t["id"].as_i64()).collect();
@@ -481,9 +436,9 @@ struct Rebind {
 }
 
 impl Rebind {
-    /// What needs a rebind, or `None` when the node has Reverb's listener or an active database server but no fresh
-    /// report to compare their bridge address with.
-    async fn of(state: &AppState, target: &Target) -> Result<Option<Self>, String> {
+    /// What needs a rebind. A node with no state in the node state bucket binds its listener and every active database
+    /// server again, as a node without a state gets every item: a rebind is never dropped unseen.
+    async fn of(state: &AppState, target: &Target) -> Result<Self, String> {
         // The node's websocket role, whether or not the caller scoped the converge to it.
         let has_websocket = target.roles.iter().any(|(role, _)| role == "websocket")
             || db::get_role(&target.node, "websocket")
@@ -503,35 +458,19 @@ impl Rebind {
             .into_iter()
             .filter(|s| s.status == "active")
             .collect();
-        if listener.is_none() && servers.is_empty() {
-            return Ok(Some(Self::default()));
-        }
         let Some(observed) = state.node_states.fresh(&target.node, Utc::now()) else {
-            return Ok(None);
+            return Ok(Self {
+                websocket: listener.is_some(),
+                servers,
+            });
         };
         let bridge = observed.bridge_address.as_deref();
-        Ok(Some(Self {
+        Ok(Self {
             websocket: listener.is_some_and(|r| r.bridge_address.as_deref() != bridge),
             servers: servers
                 .into_iter()
                 .filter(|s| s.bridge_address.as_deref() != bridge)
                 .collect(),
-        }))
-    }
-
-    /// [`Self::of`], after waiting up to [`REPORT_WAIT`] for the node's next report when it has none; fails
-    /// (`node.report_missing`) when none comes, so a rebind is never dropped unseen.
-    async fn known(state: &AppState, target: &Target) -> Result<Self, String> {
-        if let Some(rebind) = Self::of(state, target).await? {
-            return Ok(rebind);
-        }
-        wait_for_reports(state, std::slice::from_ref(target)).await;
-        Self::of(state, target).await?.ok_or_else(|| {
-            format!(
-                "node.report_missing: the node sent no report within {}s, so its Instance bridge binds were not \
-                 compared; converge it again",
-                REPORT_WAIT.as_secs()
-            )
         })
     }
 
@@ -577,7 +516,7 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
                 },
             });
         }
-        run(state, targets, full, true, claim).await
+        run(state, targets, full, claim).await
     }))
 }
 

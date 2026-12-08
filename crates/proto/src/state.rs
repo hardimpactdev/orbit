@@ -1,4 +1,4 @@
-//! The node state digest the agent's observer publishes on `<prefix>.agent.<node>.state`, and
+//! The node state digest the agent's observer puts into the node state bucket ([`crate::kv::node_state_subject`]), and
 //! the rules the Gateway uses to decide which converge items a node still needs.
 //!
 //! The digest is cheap to compute and carries no secret: role digests are keyed with a key that

@@ -9,7 +9,6 @@ mod db;
 mod extensions;
 mod firewall;
 mod github;
-mod heartbeats;
 mod import;
 mod locks;
 mod logs;
@@ -17,6 +16,7 @@ mod mcp;
 mod nats_auth;
 mod objects;
 mod operations;
+mod presence;
 mod presets;
 mod realtime;
 mod redact;
@@ -175,7 +175,7 @@ pub struct AppState {
     pub subject_prefix: Arc<str>,
     pub token: Arc<str>,
     pub started_at: chrono::DateTime<chrono::Utc>,
-    /// How long node.add waits for the node's first heartbeat.
+    /// How long node.add waits for the node's first presence put.
     pub node_add_timeout: chrono::TimeDelta,
     /// How long a change of an Instance's Processes, or of the Instance while its Processes change, waits for the
     /// other change to end before it answers `process.operation_busy` (Orbit's Process admission lock: 30 s). A visit to a
@@ -194,8 +194,8 @@ pub struct AppState {
     pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
     /// The Gateway's NATS user and the auth callout's issuer.
     pub nats_keys: Arc<nats_auth::Keys>,
-    /// The newest heartbeat each node sent.
-    pub agents: heartbeats::Agents,
+    /// Each node's presence, from the presence KV bucket.
+    pub presence: presence::Presence,
     /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
     pub realtime_url: Option<Arc<str>>,
     /// `ORBIT_GATEWAY_URL`: where a Route's wake handler sends a sleeping Instance's visit.
@@ -235,7 +235,7 @@ impl AppState {
             node_states: converge::NodeStates::default(),
             locks: locks::Locks::default(),
             bootstrap: Arc::new(ssh),
-            agents: heartbeats::Agents::default(),
+            presence: presence::Presence::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
             gateway_url: config.gateway_url.trim_end_matches('/').into(),
             log_streams: logs::Streams::default(),
@@ -275,10 +275,7 @@ impl AppState {
                 nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
                     .expect("a valid test seed"),
             ),
-            // A Gateway that has taken heartbeats for a while; a restart test sets a fresh intake.
-            agents: heartbeats::Agents::listening_since(
-                chrono::Utc::now() - chrono::TimeDelta::seconds(orbit_proto::ONLINE_WINDOW_SECS),
-            ),
+            presence: presence::Presence::default(),
             realtime_url: None,
             gateway_url: "http://10.0.0.1:8080".into(),
             log_streams: logs::Streams::default(),

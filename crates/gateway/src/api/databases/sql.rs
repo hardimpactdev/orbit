@@ -230,7 +230,7 @@ pub(super) mod tests {
         db::set_role("db", "database", "active", Utc::now())
             .await
             .unwrap();
-        db::record_heartbeat("db", "0.1.0", Utc::now())
+        crate::presence::test_seen("db", "0.1.0", Utc::now())
             .await
             .unwrap();
         let server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, Utc::now())

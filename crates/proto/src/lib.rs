@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 pub mod docker;
 pub mod health_check;
+pub mod kv;
 pub mod object;
 pub mod role_settings;
 pub mod rpc;
@@ -106,11 +107,8 @@ pub fn is_login_user(user: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-/// How often the agent publishes a heartbeat.
+/// How often the agent puts its heartbeat into the presence bucket ([`kv::presence_subject`]).
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
-
-/// A node counts as online when its last heartbeat is at most this old (Orbit's `FreshSeconds`).
-pub const ONLINE_WINDOW_SECS: i64 = 15;
 
 /// Roles a node can hold.
 pub const ROLES: &[&str] = &[
@@ -533,11 +531,6 @@ pub const DEFAULT_AGENT_UNIT: &str = "orbit-agent.service";
 
 /// NATS subjects. Each takes the configured subject prefix.
 pub mod subject {
-    /// `<prefix>.agent.<node>.heartbeat`
-    pub fn heartbeat(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.heartbeat")
-    }
-
     /// `_INBOX.<node>`: the inbox prefix of the node's agent. Its replies (JetStream acks, pulled
     /// orders) arrive under it, and its NATS user may subscribe to nothing else.
     pub fn inbox(node: &str) -> String {
@@ -553,21 +546,6 @@ pub mod subject {
     /// Wildcard that matches every record event.
     pub fn events_all(prefix: &str) -> String {
         format!("{prefix}.events.>")
-    }
-
-    /// Wildcard that matches every node's heartbeat.
-    pub fn heartbeat_all(prefix: &str) -> String {
-        format!("{prefix}.agent.*.heartbeat")
-    }
-
-    /// `<prefix>.agent.<node>.state`: the observer's [`crate::state::NodeState`].
-    pub fn state(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.state")
-    }
-
-    /// Wildcard that matches every node's state.
-    pub fn state_all(prefix: &str) -> String {
-        format!("{prefix}.agent.*.state")
     }
 
     /// `<prefix>.agent.<node>.orders`: the node's orders, one per whole action, on the orders stream.
@@ -930,13 +908,6 @@ mod tests {
     #[test]
     fn subjects() {
         let p = DEFAULT_SUBJECT_PREFIX;
-        assert_eq!(
-            subject::heartbeat(p, "local"),
-            "orbit.agent.local.heartbeat"
-        );
-        assert_eq!(subject::heartbeat_all(p), "orbit.agent.*.heartbeat");
-        assert_eq!(subject::state(p, "local"), "orbit.agent.local.state");
-        assert_eq!(subject::state_all(p), "orbit.agent.*.state");
         assert_eq!(subject::orders(p, "local"), "orbit.agent.local.orders");
         assert_eq!(
             subject::receipts("next", "local"),

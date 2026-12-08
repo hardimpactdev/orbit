@@ -29,7 +29,7 @@ use crate::{
     AppState,
     bootstrap::Target,
     db::{self, Operation, Status},
-    heartbeats::Liveness,
+    presence::Liveness,
 };
 
 /// How long the Gateway waits for an agent to answer an action.
@@ -219,9 +219,6 @@ fn release_environment_timeout(params: &Value) -> Duration {
         .map_or(0, Vec::len);
     orbit_proto::release_limits::environment_worst_case(units) + RELEASE_ENVIRONMENT_MARGIN
 }
-
-/// How often node.add checks for the first heartbeat, and a liveness check for the next one.
-const HEARTBEAT_POLL: Duration = Duration::from_secs(1);
 
 /// Operation kinds.
 pub mod kind {
@@ -623,9 +620,7 @@ pub(crate) async fn node_liveness(
     state: &AppState,
     node: &str,
 ) -> Result<Option<Liveness>, String> {
-    Ok(load_node(node)
-        .await?
-        .map(|n| state.agents.liveness(n.last_seen, Utc::now())))
+    Ok(load_node(node).await?.map(|n| state.presence.of(&n)))
 }
 
 pub(crate) fn db_err(err: laravel::Error) -> String {
@@ -667,7 +662,7 @@ pub async fn node_add(
         .await
         .map_err(db_err)?;
         if !joined {
-            state.agents.forget(&name);
+            state.presence.forget(&name);
             state.node_states.forget(&name);
         }
     }
@@ -698,23 +693,35 @@ async fn add_node(
         .as_str()
         .and_then(|t| t.parse::<DateTime<Utc>>().ok())
         .ok_or("node.add: the recorded bootstrap has no key time")?;
-    // The agent counts as joined at its first heartbeat after it got this node.add's key: that heartbeat records the
-    // seal key every order needs.
+    // The agent counts as joined at its first presence put after it got this node.add's key: that put records the
+    // seal key every order needs. The job wakes on each change of the presence view.
+    let mut changes = state.presence.changes();
+    let until = tokio::time::Instant::now() + (deadline - Utc::now()).to_std().unwrap_or_default();
     let node = loop {
+        changes.mark_unchanged();
         match load_node(&name).await? {
             None => return Err(format!("node {name} was removed")),
-            Some(n) if n.seal_key.is_some() && n.last_seen.is_some_and(|t| t >= keyed_at) => {
+            Some(n)
+                if n.seal_key.is_some()
+                    && state.presence.is_online(&name)
+                    && state
+                        .presence
+                        .last_seen(&name)
+                        .is_some_and(|t| t >= keyed_at) =>
+            {
                 break n;
             }
             Some(_) => {}
         }
-        if Utc::now() >= deadline {
+        if tokio::time::timeout_at(until, changes.changed())
+            .await
+            .is_err()
+        {
             return Err(format!(
                 "no heartbeat from node {name} within {}s",
                 state.node_add_timeout.num_seconds()
             ));
         }
-        tokio::time::sleep(HEARTBEAT_POLL).await;
     };
     *joined = true;
     let heartbeat = Utc::now();
@@ -785,6 +792,8 @@ async fn bootstrap_node(
     })
     .await
     .map_err(db_err)?;
+    // The node's seal key is gone; its next presence put records the one its agent holds now.
+    state.presence.forget(&target.name);
     Ok(done)
 }
 
@@ -1036,6 +1045,8 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
     db::node_removal::delete(&node, offline)
         .await
         .map_err(db_err)?;
+    state.presence.forget(&node);
+    state.node_states.forget(&node);
     Ok(json!({
         "contacted": agent.is_some(),
         "agent": agent,
@@ -1156,19 +1167,9 @@ pub async fn node_action(state: AppState, node: String, kind: String, params: Va
     send_action(&state, &node, &kind, params).await
 }
 
-/// Whether the node is online, by the heartbeats this Gateway takes; None when it is not known.
-/// While liveness is [`Liveness::Unknown`] (before the 15 s window settles after start/recovery,
-/// or while the heartbeat subscriber is stale or disconnected), the check waits rather than
-/// judging the node offline.
+/// Whether the node is online by the presence view; None when it is not known.
 pub(crate) async fn online(state: &AppState, node: &str) -> Result<Option<bool>, String> {
-    loop {
-        match node_liveness(state, node).await? {
-            None => return Ok(None),
-            Some(Liveness::Online) => return Ok(Some(true)),
-            Some(Liveness::Offline { .. } | Liveness::NotSeen) => return Ok(Some(false)),
-            Some(Liveness::Unknown) => tokio::time::sleep(HEARTBEAT_POLL).await,
-        }
-    }
+    Ok(node_liveness(state, node).await?.map(Liveness::is_online))
 }
 
 pub(crate) async fn require_online(state: &AppState, node: &str) -> Result<(), String> {

@@ -1,4 +1,4 @@
-//! The node state digest ([`NodeState`]) on `<prefix>.agent.<node>.state`: each installed role's
+//! The node state digest ([`NodeState`]), put into the node state bucket (`$KV.<prefix>_node_state.<node>`): each installed role's
 //! plan digests and drift, the installed apt packages, release Tools and agent version, and a
 //! digest of the agent settings.
 //!
@@ -7,7 +7,7 @@
 //! pass since its last publish. It publishes when the state changed or on that last heartbeat, the
 //! rule of `FactSender` in `apps/agent/src/facts.rs` (hardimpactdev/orbit `main`). So a publish
 //! follows the one before it within the interval and one read, even when an action woke a read in
-//! between that sent nothing, and the Gateway's wait for a report covers it.
+//! between that sent nothing, well within the bucket's 75 s max age.
 //!
 //! Role and settings digests are keyed with a random key made at agent start that never leaves
 //! the process. They compare equal only within one message stream, which is all the Gateway
@@ -202,10 +202,10 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
         .collect()
 }
 
-/// Publishes the node's state to `subject` on change and every [`STATE_INTERVAL`]. `changed`
+/// Puts the node's state on its key subject `subject` on change and every [`STATE_INTERVAL`]. `changed`
 /// wakes it after an action.
 pub async fn run(
-    client: async_nats::Client,
+    js: async_nats::jetstream::Context,
     subject: String,
     settings: Settings,
     node: String,
@@ -233,12 +233,9 @@ pub async fn run(
         if !sender.due(&state, read_at) {
             continue;
         }
-        match client
-            .publish(subject.clone(), serde_json::to_vec(&state)?.into())
-            .await
-        {
+        match orbit_proto::kv::put(&js, subject.clone(), serde_json::to_vec(&state)?).await {
             Ok(()) => sender.sent(&state, read_at),
-            Err(err) => tracing::warn!(%err, "state publish failed"),
+            Err(err) => tracing::warn!(%err, "state put failed"),
         }
     }
 }

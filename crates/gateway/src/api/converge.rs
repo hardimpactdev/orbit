@@ -133,7 +133,7 @@ async fn start(
     })
     .await?;
     operations::run(state, op.clone(), move |s| {
-        operations::converge::run(s, targets, full, false, claim)
+        operations::converge::run(s, targets, full, claim)
     });
     Ok(accepted(op))
 }
@@ -472,7 +472,7 @@ mod tests {
     async fn node_reads_show_health_and_the_drift_record_from_each_report(app: Application) {
         let state = state(&app).await;
         node("n1", &[("websocket", "active"), ("database", "active")]).await;
-        db::record_heartbeat("n1", "0.1.0", Utc::now())
+        crate::presence::test_seen("n1", "0.1.0", Utc::now())
             .await
             .unwrap();
         let health = |state: &TestState| {
@@ -643,15 +643,10 @@ mod tests {
                     std::slice::from_ref(&first),
                 )
                 .unwrap();
-            let err = crate::operations::converge::run(
-                (*state).clone(),
-                vec![target],
-                false,
-                false,
-                claim,
-            )
-            .await
-            .unwrap_err();
+            let err =
+                crate::operations::converge::run((*state).clone(), vec![target], false, claim)
+                    .await
+                    .unwrap_err();
             assert!(
                 err.contains("node.role_conflict")
                     && err.contains(&format!(

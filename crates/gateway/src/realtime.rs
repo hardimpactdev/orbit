@@ -13,7 +13,6 @@
 //! publisher's channel without blocking. Events are live notices, not a log: one queued while no publisher runs, or
 //! lost with the process, is gone; a client reads the lists again after it reconnects.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -25,7 +24,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::{AppState, converge, db, heartbeats::Liveness};
+use crate::{AppState, converge, db};
 
 /// Every event type a client can receive.
 pub const EVENT_TYPES: &[&str] = &[
@@ -45,9 +44,6 @@ pub const EVENT_TYPES: &[&str] = &[
     "operation.updated",
     "activity.created",
 ];
-
-/// How often node liveness is compared for `node.updated` on an online or offline change.
-const LIVENESS_EVERY: Duration = Duration::from_secs(1);
 
 /// A committed change's event, before it is decoded for clients.
 #[derive(Debug, Clone)]
@@ -165,7 +161,8 @@ impl Record<'_> {
 }
 
 const NODE_SNAPSHOT: &str = "SELECT json_object(
-    'name', n.name, 'host', n.host, 'version', n.version, 'last_seen', n.last_seen,
+    'name', n.name, 'host', n.host, 'version', n.version,
+    'checked_in', n.seal_key IS NOT NULL OR n.version IS NOT NULL,
     'created_at', n.created_at, 'platform', n.platform,
     'roles', json(COALESCE(
         (SELECT json_group_array(json_object('role', role, 'status', status, 'created_at', created_at))
@@ -329,7 +326,9 @@ struct StoredNode {
     name: String,
     host: String,
     version: Option<String>,
-    last_seen: Option<String>,
+    /// 1 when the node's agent ever checked in.
+    #[serde(default)]
+    checked_in: i64,
     created_at: String,
     platform: String,
     #[serde(default)]
@@ -445,9 +444,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
         "node.created" | "node.updated" => {
             let n: StoredNode = serde_json::from_str(snapshot).ok()?;
             let now = Utc::now();
-            let last_seen = parse_opt_ts(n.last_seen.as_deref());
             let created_at = parse_ts(&n.created_at)?;
-            let liveness = state.agents.liveness(last_seen, now);
+            let liveness = state.presence.liveness(&n.name, n.checked_in != 0);
             let roles: Vec<RolePayload> = n
                 .roles
                 .into_iter()
@@ -463,7 +461,6 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 name: n.name.clone(),
                 host: n.host.clone(),
                 version: n.version.clone(),
-                last_seen,
                 created_at,
                 roles: roles
                     .iter()
@@ -495,7 +492,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "online": liveness.is_online(),
                 "health": health,
                 "agent": liveness.agent_json(),
-                "last_seen": last_seen,
+                "last_seen": state.presence.last_seen(&n.name),
                 "version": n.version,
                 "created_at": created_at,
                 "platform": n.platform,
@@ -636,65 +633,13 @@ where
     sent
 }
 
-/// Queues `node.updated` with the node's fixed snapshot for each node that went online or offline
-/// since the last check. A heartbeat alone sends nothing, so this is how a client learns a node's
-/// liveness changed.
-///
-/// While a node's liveness is [`Liveness::Unknown`] (the heartbeat subscriber is stalled, disconnected, or still
-/// settling), it is left at its previous known state so a stalled subscriber never flaps every node offline.
-pub async fn check_liveness(
-    state: &AppState,
-    online: &mut HashMap<String, bool>,
-) -> db::Result<()> {
-    let now = Utc::now();
-    let mut current = HashMap::new();
-    for r in db::sql("SELECT name, last_seen FROM nodes")?
-        .select()
-        .await?
-    {
-        let name: String = r.try_get(0)?;
-        match state.agents.liveness(db::opt_time(&r, 1)?, now) {
-            Liveness::Unknown => {
-                if let Some(&was) = online.get(&name) {
-                    current.insert(name, was);
-                }
-            }
-            Liveness::Online => {
-                current.insert(name, true);
-            }
-            Liveness::Offline { .. } | Liveness::NotSeen => {
-                current.insert(name, false);
-            }
-        }
-    }
-    for (name, is) in &current {
-        if online.get(name).is_some_and(|was| was != is) {
-            updated(Record::Node(name)).await?;
-        }
-    }
-    *online = current;
-    Ok(())
-}
-
-/// Sends each committed event as it arrives until the Gateway stops: it waits on the outbox, never on a timer. Node
-/// liveness changes are compared on their own interval ([`check_liveness`]).
+/// Sends each committed event as it arrives until the Gateway stops: it waits on the outbox, never on a timer. The
+/// presence view queues `node.updated` when a node goes online or offline ([`crate::presence`]).
 pub async fn run(state: AppState) {
     let Some(mut rx) = state.events.take() else {
         tracing::error!("record events already have a publisher");
         return;
     };
-    let liveness = state.clone();
-    laravel::task::spawn(async move {
-        let mut online = HashMap::new();
-        let mut every = tokio::time::interval(LIVENESS_EVERY);
-        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            every.tick().await;
-            if let Err(err) = check_liveness(&liveness, &mut online).await {
-                tracing::error!(%err, "check node liveness for record events");
-            }
-        }
-    });
     while let Some(event) = rx.recv().await {
         let mut batch = vec![event];
         while let Ok(more) = rx.try_recv() {
@@ -1214,85 +1159,44 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn a_node_going_offline_or_online_sends_node_updated(app: Application) {
+    async fn node_updated_carries_the_presence_view(app: Application) {
         let s = state(&app).await;
         db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
-        db::test_heartbeat("n1", Utc::now()).await.unwrap();
-        let mut online = HashMap::new();
-        check_liveness(&s, &mut online).await.unwrap();
-        drain(&s, |_, _| std::future::ready(true)).await;
-
-        // A heartbeat alone sends nothing.
-        db::test_heartbeat("n1", Utc::now()).await.unwrap();
-        check_liveness(&s, &mut online).await.unwrap();
-        let client = Client::default();
-        drain(&s, client.publish()).await;
-        assert!(client.all().is_empty(), "{:?}", client.all());
-
-        db::test_heartbeat("n1", Utc::now() - chrono::TimeDelta::hours(1))
+        crate::presence::test_heartbeat("n1", Utc::now())
             .await
             .unwrap();
-        check_liveness(&s, &mut online).await.unwrap();
+        drain(&s, |_, _| std::future::ready(true)).await;
+
+        updated(Record::Node("n1")).await.unwrap();
+        let client = Client::default();
         drain(&s, client.publish()).await;
         let events = client.all();
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].1["type"], "node.updated");
+        assert_eq!(events[0].1["data"]["online"], true);
+        assert_eq!(events[0].1["data"]["version"], "0.1.0");
+
+        let since = Utc::now() - chrono::TimeDelta::hours(1);
+        crate::presence::test_heartbeat("n1", since).await.unwrap();
+        updated(Record::Node("n1")).await.unwrap();
+        let client = Client::default();
+        drain(&s, client.publish()).await;
+        let events = client.all();
+        assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].1["data"]["online"], false);
         assert_eq!(events[0].1["data"]["health"], "offline");
         assert_eq!(events[0].1["data"]["agent"]["state"], "offline");
-    }
+        assert_eq!(events[0].1["data"]["agent"]["since"], json!(since));
 
-    #[laravel::test(app = crate::app::testing)]
-    async fn a_stalled_subscriber_does_not_flap_nodes_offline_in_realtime_events(app: Application) {
-        let s = state(&app).await;
-        let now = Utc::now();
-        db::insert_node("n1", "h", &[], now).await.unwrap();
-        db::insert_node("n2", "h2", &[], now).await.unwrap();
-        db::test_heartbeat("n1", now).await.unwrap();
-        db::test_heartbeat("n2", now).await.unwrap();
-        let mut online = HashMap::new();
-        check_liveness(&s, &mut online).await.unwrap();
-        drain(&s, |_, _| std::future::ready(true)).await;
-
-        // Subscriber stalls (> 30s) and nodes have no fresh heartbeats: zero node.updated events.
-        let old = now - chrono::TimeDelta::seconds(crate::heartbeats::SUBSCRIBER_STALE_SECS + 5);
-        db::test_heartbeat("n1", old).await.unwrap();
-        db::test_heartbeat("n2", old).await.unwrap();
-        s.agents.set_subscriber_updated_at(old);
-        check_liveness(&s, &mut online).await.unwrap();
+        // A node that checked in before this Gateway started and has no presence now is offline, not unseen.
+        s.presence.forget("n1");
+        updated(Record::Node("n1")).await.unwrap();
         let client = Client::default();
         drain(&s, client.publish()).await;
-        assert!(
-            client.all().is_empty(),
-            "stalled subscriber flapped nodes offline: {:?}",
-            client.all()
+        assert_eq!(
+            client.all()[0].1["data"]["agent"],
+            json!({"state": "offline", "since": null})
         );
-
-        // Subscriber recovers and n1 reports again; n2 stays silent while settling -> still no flap.
-        let recovered = Utc::now();
-        s.agents.record_received(recovered);
-        db::test_heartbeat("n1", recovered).await.unwrap();
-        check_liveness(&s, &mut online).await.unwrap();
-        drain(&s, client.publish()).await;
-        assert!(
-            client.all().is_empty(),
-            "settling after recovery flapped n2 offline early: {:?}",
-            client.all()
-        );
-
-        // Once the post-recovery listening window settles, only the truly silent node (n2) emits node.updated.
-        let settled_now = Utc::now();
-        s.agents.set_subscriber_state(
-            settled_now - chrono::TimeDelta::seconds(orbit_proto::ONLINE_WINDOW_SECS),
-            settled_now,
-        );
-        check_liveness(&s, &mut online).await.unwrap();
-        drain(&s, client.publish()).await;
-        let events = client.all();
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0].1["type"], "node.updated");
-        assert_eq!(events[0].1["id"], "n2");
-        assert_eq!(events[0].1["data"]["agent"]["state"], "offline");
     }
 
     /// End to end through a real `nats-server` with the Gateway's auth callout: a client that connects with the API

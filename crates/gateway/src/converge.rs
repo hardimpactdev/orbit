@@ -15,21 +15,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use futures::StreamExt;
 use orbit_proto::{
     ROLES,
     state::{DesiredTool, NodeState, STATE_FRESH_SECS},
-    subject,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{AppState, db};
+use crate::{db, presence::Liveness};
 
-/// A node's state and the Gateway's time of receipt.
+/// A node's state and when the bucket stored it.
 type Received = (NodeState, DateTime<Utc>);
 
-/// The newest state each node reported.
+/// The newest state each node put into the node state bucket, fed by [`crate::presence`].
 #[derive(Clone, Default)]
 pub struct NodeStates(Arc<RwLock<HashMap<String, Received>>>);
 
@@ -60,38 +58,6 @@ impl NodeStates {
 /// Whether a state that arrived at `at` still counts at `now`.
 pub fn is_fresh(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now - at < TimeDelta::seconds(STATE_FRESH_SECS)
-}
-
-/// Records the states agents publish on `<prefix>.agent.*.state` for known nodes.
-pub async fn listen(state: AppState) -> anyhow::Result<()> {
-    let mut sub = state
-        .nats
-        .subscribe(subject::state_all(&state.subject_prefix))
-        .await?;
-    while let Some(msg) = sub.next().await {
-        let observed: NodeState = match serde_json::from_slice(&msg.payload) {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(subject = %msg.subject, %err, "bad node state");
-                continue;
-            }
-        };
-        // The subject names the node; never trust a payload that claims another one.
-        if msg.subject.as_str() != subject::state(&state.subject_prefix, &observed.node) {
-            tracing::warn!(subject = %msg.subject, node = %observed.node, "state node does not match subject");
-            continue;
-        }
-        match db::get_node(&observed.node).await {
-            Ok(Some(n)) if n.nats_key.is_some() => {}
-            Ok(_) => continue,
-            Err(err) => {
-                tracing::error!(%err, "read node for state");
-                continue;
-            }
-        }
-        state.node_states.record(observed, Utc::now());
-    }
-    anyhow::bail!("node state subscription ended")
 }
 
 /// What a node should have.
@@ -223,16 +189,12 @@ pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
     out
 }
 
-/// One word for a node: `unknown` (heartbeat subscriber unavailable or settling), `offline` (no
-/// fresh heartbeat), `drifted` (an item does not match), `unverified` (an item cannot be checked)
-/// or `healthy`.
-pub fn health(liveness: crate::heartbeats::Liveness, items: &[Item]) -> &'static str {
+/// One word for a node: `offline` (no live presence), `drifted` (an item does not match), `unverified` (an item
+/// cannot be checked) or `healthy`.
+pub fn health(liveness: Liveness, items: &[Item]) -> &'static str {
     match liveness {
-        crate::heartbeats::Liveness::Unknown => "unknown",
-        crate::heartbeats::Liveness::Offline { .. } | crate::heartbeats::Liveness::NotSeen => {
-            "offline"
-        }
-        crate::heartbeats::Liveness::Online => {
+        Liveness::Offline { .. } | Liveness::NotSeen => "offline",
+        Liveness::Online => {
             if items.iter().any(|i| !i.matches && !i.unverifiable) {
                 "drifted"
             } else if items.iter().any(|i| i.unverifiable) {
@@ -426,18 +388,8 @@ mod tests {
             ]
         );
         assert_eq!(items[2].drift, ["service docker.service"]);
-        assert_eq!(
-            health(crate::heartbeats::Liveness::Online, &items),
-            "drifted"
-        );
-        assert_eq!(
-            health(crate::heartbeats::Liveness::NotSeen, &items),
-            "offline"
-        );
-        assert_eq!(
-            health(crate::heartbeats::Liveness::Unknown, &items),
-            "unknown"
-        );
+        assert_eq!(health(Liveness::Online, &items), "drifted");
+        assert_eq!(health(Liveness::NotSeen, &items), "offline");
     }
 
     #[test]
@@ -452,10 +404,7 @@ mod tests {
             none.iter()
                 .all(|i| i.unverifiable && !i.matches && i.observed.is_none())
         );
-        assert_eq!(
-            health(crate::heartbeats::Liveness::Online, &none),
-            "unverified"
-        );
+        assert_eq!(health(Liveness::Online, &none), "unverified");
 
         // A report without the Tool's manager cannot show that Tool.
         let mut state = observed();
@@ -469,10 +418,7 @@ mod tests {
         let partial = items(&desired, Some(&state));
         assert!(partial[0].matches, "{partial:?}");
         assert!(partial[1].unverifiable);
-        assert_eq!(
-            health(crate::heartbeats::Liveness::Online, &partial),
-            "unverified"
-        );
+        assert_eq!(health(Liveness::Online, &partial), "unverified");
 
         let healthy = items(
             &Desired {
@@ -483,10 +429,7 @@ mod tests {
             Some(&observed()),
         );
         // database is reported but no longer wanted.
-        assert_eq!(
-            health(crate::heartbeats::Liveness::Online, &healthy),
-            "drifted"
-        );
+        assert_eq!(health(Liveness::Online, &healthy), "drifted");
         let mut only_ws = observed();
         only_ws.roles.remove("database");
         let healthy = items(
@@ -497,10 +440,7 @@ mod tests {
             },
             Some(&only_ws),
         );
-        assert_eq!(
-            health(crate::heartbeats::Liveness::Online, &healthy),
-            "healthy"
-        );
+        assert_eq!(health(Liveness::Online, &healthy), "healthy");
     }
 
     #[test]

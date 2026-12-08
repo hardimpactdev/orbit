@@ -288,7 +288,7 @@ mod tests {
         db::record_seal_key("dev", &agent.seal_key("dev"))
             .await
             .unwrap();
-        db::record_heartbeat("dev", "0.1.0", Utc::now())
+        crate::presence::test_seen("dev", "0.1.0", Utc::now())
             .await
             .unwrap();
         instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await

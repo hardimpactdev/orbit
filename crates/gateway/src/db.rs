@@ -108,8 +108,8 @@ pub async fn ping() -> Result<()> {
 pub struct Node {
     pub name: String,
     pub host: String,
+    /// The agent version the node last put in its presence; written only when it changes.
     pub version: Option<String>,
-    pub last_seen: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub roles: Vec<Role>,
     /// The public half of the nkey node add issued the node.
@@ -133,9 +133,10 @@ pub struct Role {
 }
 
 impl Node {
-    /// Whether this node's agent has ever checked in (reported a heartbeat, version, or seal key).
+    /// Whether this node's agent has ever checked in: a presence put recorded its seal key and version. New
+    /// credentials clear the seal key; the version stays.
     pub fn has_checked_in(&self) -> bool {
-        self.last_seen.is_some() || self.seal_key.is_some() || self.version.is_some()
+        self.seal_key.is_some() || self.version.is_some()
     }
 
     /// Whether `node:add` may re-enroll this existing node record (ported from Orbit's
@@ -260,47 +261,25 @@ pub async fn reenroll_node_with_settings(
     .await
 }
 
-/// Stores a heartbeat for a known node. Returns false when the Gateway does not know the node.
-#[cfg(test)]
-pub async fn record_heartbeat(name: &str, version: &str, seen: DateTime<Utc>) -> Result<bool> {
-    let n = sql("UPDATE nodes SET version = ?2, last_seen = ?3 WHERE name = ?1")?
-        .bind(name)
-        .bind(version)
-        .bind(ts(seen))
-        .update()
-        .await?;
-    Ok(n > 0)
-}
-
-/// Records an agent heartbeat arriving over NATS (version, `last_seen`, and `seal_key` once) in
-/// one transaction, only while the node holds an active NATS key (`nats_key IS NOT NULL`). A node
-/// whose enrollment key was revoked (or not yet issued) cannot check in even if an earlier NATS
-/// connection lingers. Returns `Ok(None)` when the node is unknown or has no active NATS key.
-pub async fn record_agent_heartbeat(
+/// Admits a presence put from a node, only while the node holds an active NATS key (`nats_key IS NOT NULL`): records
+/// its seal key once, and its agent `version` when that changed. A node whose enrollment key was revoked (or not yet
+/// issued) cannot check in even if an earlier NATS connection lingers. Returns `Ok(None)` when the node is unknown or
+/// has no active NATS key.
+pub async fn admit_presence(
     name: &str,
     seal_key: &str,
     version: &str,
-    seen: DateTime<Utc>,
 ) -> Result<Option<SealKeyRecord>> {
     crate::db::transaction(async |_| {
-        // Clients hear of a new agent version, never of a heartbeat alone.
-        let new_version = sql("SELECT 1 FROM nodes WHERE name = ?1 AND version IS NOT ?2")?
+        let keyed = sql("SELECT 1 FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL")?
             .bind(name)
-            .bind(version)
             .scalar::<i64>()
-            .await?
-            .is_some();
-        let updated = sql(
-            "UPDATE nodes SET version = ?2, last_seen = ?3 WHERE name = ?1 AND nats_key IS NOT NULL",
-        )?
-        .bind(name)
-        .bind(version)
-        .bind(ts(seen))
-        .update()
-        .await?;
-        if updated == 0 {
+            .await?;
+        if keyed.is_none() {
             return Ok(None);
         }
+        // Clients hear of a new agent version, never of a heartbeat alone.
+        let new_version = record_version(name, version).await?;
         let seal = record_seal_key(name, seal_key).await?;
         if new_version && seal != SealKeyRecord::Recorded {
             realtime::updated(Record::Node(name)).await?;
@@ -310,24 +289,33 @@ pub async fn record_agent_heartbeat(
     .await
 }
 
+/// Records the node's agent version when it differs from the recorded one; answers whether it did.
+pub async fn record_version(name: &str, version: &str) -> Result<bool> {
+    let n = sql("UPDATE nodes SET version = ?2 WHERE name = ?1 AND version IS NOT ?2")?
+        .bind(name)
+        .bind(version)
+        .update()
+        .await?;
+    Ok(n > 0)
+}
+
 fn node_row(r: &AnyRow) -> Result<Node> {
     Ok(Node {
         name: r.try_get(0)?,
         host: r.try_get(1)?,
         version: r.try_get(2)?,
-        last_seen: opt_time(r, 3)?,
-        created_at: time(r, 4)?,
+        created_at: time(r, 3)?,
         roles: Vec::new(),
-        nats_key: r.try_get(5)?,
-        seal_key: r.try_get(6)?,
-        platform: r.try_get(7)?,
-        wireguard_public_key: r.try_get(8)?,
-        settings: json(r, 9)?,
+        nats_key: r.try_get(4)?,
+        seal_key: r.try_get(5)?,
+        platform: r.try_get(6)?,
+        wireguard_public_key: r.try_get(7)?,
+        settings: json(r, 8)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key, settings FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -344,7 +332,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key, settings FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)
@@ -358,11 +346,10 @@ pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> 
     Ok(nodes)
 }
 
-/// `last_seen` of every recorded node, so `/gateway/status` counts online nodes through the single
-/// liveness rule.
-pub async fn node_last_seens() -> Result<Vec<Option<DateTime<Utc>>>> {
-    let rows = sql("SELECT last_seen FROM nodes")?.select().await?;
-    rows.iter().map(|r| opt_time(r, 0)).collect()
+/// The name of every recorded node, so `/gateway/status` counts online nodes through the single liveness rule.
+pub async fn node_names() -> Result<Vec<String>> {
+    let rows = sql("SELECT name FROM nodes")?.select().await?;
+    rows.iter().map(|r| r.try_get(0)).collect()
 }
 
 /// Gives the node a new NATS key (the public half of the nkey just issued) and forgets its seal
@@ -380,17 +367,14 @@ pub async fn set_nats_key(name: &str, nats_key: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Revokes a node's NATS key and clears any pre-join check-in fields (`seal_key`, `last_seen`,
-/// `version`) when `node.add` fails before check-in, so the NATS auth callout and heartbeat intake
-/// refuse any late check-in from the bootstrapped agent.
+/// Revokes a node's NATS key and clears its check-in fields (`seal_key`, `version`) when `node.add` fails before
+/// check-in, so the NATS auth callout and the presence intake refuse any late check-in from the bootstrapped agent.
 pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {
-    let n = sql(
-        "UPDATE nodes SET nats_key = NULL, seal_key = NULL, last_seen = NULL, version = NULL
-         WHERE name = ?1",
-    )?
-    .bind(name)
-    .update()
-    .await?;
+    let n =
+        sql("UPDATE nodes SET nats_key = NULL, seal_key = NULL, version = NULL WHERE name = ?1")?
+            .bind(name)
+            .update()
+            .await?;
     if n > 0 {
         realtime::updated(Record::Node(name)).await?;
     }
@@ -446,13 +430,6 @@ pub async fn node_seal_key(name: &str) -> Result<Option<Option<String>>> {
     row.map(|r| r.try_get::<Option<String>>(0)).transpose()
 }
 
-/// What a node's heartbeat stores, for tests: its seal key (once) and its last contact.
-#[cfg(test)]
-pub async fn test_heartbeat(name: &str, seen: DateTime<Utc>) -> Result<bool> {
-    record_seal_key(name, &orbit_proto::seal::SealKey::generate().public()).await?;
-    record_heartbeat(name, "0.1.0", seen).await
-}
-
 // ---- roles ----
 
 fn role_row(r: &AnyRow) -> Result<Role> {
@@ -496,7 +473,6 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
            AND r.node != ?2
            AND (
              r.status != 'failed'
-             OR n.last_seen IS NOT NULL
              OR n.seal_key IS NOT NULL
              OR n.version IS NOT NULL
            )
@@ -905,12 +881,8 @@ mod tests {
     use super::*;
 
     #[laravel::test(app = crate::app::testing)]
-    async fn heartbeat_only_updates_known_nodes() {
-        assert!(
-            !record_heartbeat("ghost", "0.1.0", Utc::now())
-                .await
-                .unwrap()
-        );
+    async fn only_a_keyed_node_is_admitted_and_its_seal_key_is_recorded_once() {
+        assert_eq!(admit_presence("ghost", "k1", "v1").await.unwrap(), None);
         assert!(get_node("ghost").await.unwrap().is_none());
         assert!(
             insert_node("a", "h", &["database".into()], Utc::now())
@@ -918,9 +890,28 @@ mod tests {
                 .unwrap()
         );
         assert!(!insert_node("a", "h", &[], Utc::now()).await.unwrap());
-        assert!(record_heartbeat("a", "0.1.0", Utc::now()).await.unwrap());
+        assert_eq!(
+            admit_presence("a", "k1", "v1").await.unwrap(),
+            None,
+            "no NATS key yet"
+        );
+        assert!(!get_node("a").await.unwrap().unwrap().has_checked_in());
+        assert!(set_nats_key("a", "nkey").await.unwrap());
+        assert_eq!(
+            admit_presence("a", "k1", "v1").await.unwrap(),
+            Some(SealKeyRecord::Recorded)
+        );
+        assert_eq!(
+            admit_presence("a", "k2", "v2").await.unwrap(),
+            Some(SealKeyRecord::Different)
+        );
         let n = get_node("a").await.unwrap().unwrap();
-        assert!(n.last_seen.is_some());
+        assert_eq!(n.seal_key.as_deref(), Some("k1"));
+        assert_eq!(n.version.as_deref(), Some("v2"));
+        assert!(n.has_checked_in());
+        // New credentials clear the seal key; the node still checked in before.
+        assert!(set_nats_key("a", "nkey2").await.unwrap());
+        assert!(get_node("a").await.unwrap().unwrap().has_checked_in());
         assert_eq!(n.roles[0].status, "pending");
         assert!(node_removal::delete("a", false).await.unwrap());
         assert!(list_roles("a").await.unwrap().is_empty());

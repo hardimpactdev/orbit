@@ -804,7 +804,7 @@ async fn online_dev(s: &TestState) {
     db::record_seal_key("dev", &agent.seal_key("dev"))
         .await
         .unwrap();
-    db::record_heartbeat("dev", "0.1.0", Utc::now())
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
         .await
         .unwrap();
 }
@@ -1255,7 +1255,7 @@ async fn create_instance_attaches_requested_databases_and_validates_inputs(app: 
         db::record_seal_key(node, &agent.seal_key(node))
             .await
             .unwrap();
-        db::record_heartbeat(node, "0.1.0", Utc::now())
+        crate::presence::test_seen(node, "0.1.0", Utc::now())
             .await
             .unwrap();
     }
@@ -1475,7 +1475,7 @@ async fn a_deploy_after_database_add_seeds_without_the_credentials(app: Applicat
         db::record_seal_key(node, &agent.seal_key(node))
             .await
             .unwrap();
-        db::record_heartbeat(node, "0.1.0", Utc::now())
+        crate::presence::test_seen(node, "0.1.0", Utc::now())
             .await
             .unwrap();
     }
@@ -1567,7 +1567,7 @@ async fn create_without_databases_sends_no_attachments(app: Application) {
     db::record_seal_key("dev", &agent.seal_key("dev"))
         .await
         .unwrap();
-    db::record_heartbeat("dev", "0.1.0", Utc::now())
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
         .await
         .unwrap();
     project(&s, "shop", "laravel-app").await;

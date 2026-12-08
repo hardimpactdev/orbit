@@ -52,8 +52,8 @@ const EARLIER: &[&str] = &[
 
 /// What the schema left out after the earlier chain: a column only a one-time backfill read, the record event outbox
 /// with its triggers (the Gateway publishes record events itself after each commit), the secrets and plans of running
-/// Operations (a restart resumes only the long jobs, from their records and steps) and the Caddy adoptions (Omega runs
-/// its own Caddy).
+/// Operations (a restart resumes only the long jobs, from their records and steps), the Caddy adoptions (Omega runs
+/// its own Caddy) and the heartbeat column `last_seen` (node presence lives in a JetStream KV bucket).
 const LEFT_OUT: &[&str] = &[
     "ALTER TABLE nodes DROP COLUMN settings_backfilled",
     "DROP TRIGGER record_activity_created",
@@ -80,6 +80,7 @@ const LEFT_OUT: &[&str] = &[
     "DROP TABLE operation_secrets",
     "DROP TABLE operation_plans",
     "DROP TABLE caddy_adoptions",
+    "ALTER TABLE nodes DROP COLUMN last_seen",
 ];
 
 /// Every table, index and trigger, in creation order.
@@ -88,7 +89,6 @@ const SCHEMA: &[&str] = &[
         name TEXT PRIMARY KEY,
         host TEXT NOT NULL,
         version TEXT,
-        last_seen TEXT,
         created_at TEXT NOT NULL,
         nats_key TEXT,
         seal_key TEXT,

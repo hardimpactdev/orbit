@@ -14,7 +14,7 @@ use crate::{
     AppState,
     db::firewall::{self as fdb, drift, status},
     firewall::{self, Listed},
-    heartbeats::Liveness,
+    presence::Liveness,
 };
 
 pub const ALLOW: &str = "firewall.allow";
@@ -135,7 +135,6 @@ pub async fn read_and_record(
                 Err(e) => Read::Unverifiable(firewall::error(&e).0),
             }
         }
-        Some(Liveness::Unknown) => Read::Unverifiable("node.liveness_unknown".into()),
         None | Some(Liveness::Offline { .. } | Liveness::NotSeen) => {
             Read::Unverifiable("node.offline".into())
         }

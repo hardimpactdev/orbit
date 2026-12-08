@@ -69,7 +69,7 @@ async fn setup_database_server() -> i64 {
     db::set_role("db", "database", "active", Utc::now())
         .await
         .unwrap();
-    db::record_heartbeat("db", "0.1.0", Utc::now())
+    crate::presence::test_seen("db", "0.1.0", Utc::now())
         .await
         .unwrap();
     let server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, Utc::now())
@@ -89,7 +89,9 @@ async fn setup_websocket_runtime() {
     db::set_role("ws", "websocket", "active", Utc::now())
         .await
         .unwrap();
-    db::test_heartbeat("ws", Utc::now()).await.unwrap();
+    crate::presence::test_heartbeat("ws", Utc::now())
+        .await
+        .unwrap();
 }
 
 async fn setup_app_node(s: &TestState) {
@@ -99,7 +101,9 @@ async fn setup_app_node(s: &TestState) {
     db::set_role("dev", "app-dev", "active", Utc::now())
         .await
         .unwrap();
-    db::test_heartbeat("dev", Utc::now()).await.unwrap();
+    crate::presence::test_heartbeat("dev", Utc::now())
+        .await
+        .unwrap();
     let (status, res) = call(
         s,
         Method::POST,
@@ -314,7 +318,9 @@ async fn route_create_replays_same_operation_and_refuses_changed_body(app: Appli
     db::set_role("web", "app-dev", "active", Utc::now())
         .await
         .unwrap();
-    db::test_heartbeat("web", Utc::now()).await.unwrap();
+    crate::presence::test_heartbeat("web", Utc::now())
+        .await
+        .unwrap();
 
     let body = json!({
         "domain": "api.orbit",
@@ -397,7 +403,9 @@ fn replay_and_conflict_survive_a_gateway_restart() {
             db::record_seal_key(node, &agent.seal_key(node))
                 .await
                 .unwrap();
-            db::record_heartbeat(node, "0.1.0", now).await.unwrap();
+            crate::presence::test_seen(node, "0.1.0", now)
+                .await
+                .unwrap();
         }
         let server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, now)
             .await
@@ -586,7 +594,9 @@ async fn secret_inputs_stay_encrypted_at_rest_and_still_detect_changes(app: Appl
     db::set_role("dev", "app-dev", "active", Utc::now())
         .await
         .unwrap();
-    db::test_heartbeat("dev", Utc::now()).await.unwrap();
+    crate::presence::test_heartbeat("dev", Utc::now())
+        .await
+        .unwrap();
     let inst = crate::api::instances::tests::instance_on(
         "dev",
         "shop",
@@ -932,7 +942,9 @@ async fn apt_repository_add_keeps_password_out_of_plain_fingerprint_and_detects_
     db::set_role("dev", "app-dev", "active", Utc::now())
         .await
         .unwrap();
-    db::test_heartbeat("dev", Utc::now()).await.unwrap();
+    crate::presence::test_heartbeat("dev", Utc::now())
+        .await
+        .unwrap();
 
     let repo_body = |password: &str| {
         json!({

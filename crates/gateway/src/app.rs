@@ -12,7 +12,7 @@ use laravel::http::middleware::{
     ConvertEmptyStringsToNull, HandleCors, SpoofMethods, TrimStrings, TrustHosts,
 };
 
-use crate::{AppState, Config, api, converge, heartbeats, operations};
+use crate::{AppState, Config, api, operations, presence};
 
 /// The encryption settings, the only variables laravel-rust reads from the process. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
@@ -128,7 +128,7 @@ pub fn tool(db_path: &str) -> Application {
 }
 
 /// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
-/// the heartbeat listener.
+/// the presence and node state view.
 pub fn serve(config: Config) -> ApplicationBuilder {
     let env = Env::from_iter(
         PASSED_THROUGH
@@ -198,24 +198,17 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
                 std::process::exit(1);
             });
-            // Heartbeats first: a resumed job judges a node's liveness by the heartbeats this
-            // Gateway takes, never by a last_seen from before the restart. The subscriber restarts
-            // itself on NATS drops or stalls while reporting Unknown liveness until it recovers.
-            laravel::task::spawn(heartbeats::run((*state).clone()));
+            // Presence and node state first: the view is seeded from the KV buckets before a resumed job or a request
+            // reads it, so every node that is online counts as online from the start.
+            presence::start(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
             operations::resume(&state).await?;
             let runs = (*state).clone();
             laravel::task::spawn(async move {
                 // Without it no Schedule run is recorded; systemd restarts the Gateway.
                 if let Err(err) = crate::schedule_runs::run(runs).await {
                     tracing::error!(%err, "Schedule run listener ended");
-                }
-                std::process::exit(1);
-            });
-            let states = (*state).clone();
-            laravel::task::spawn(async move {
-                // Without node states every converge sends all work; systemd restarts it.
-                if let Err(err) = converge::listen(states).await {
-                    tracing::error!(%err, "node state listener ended");
                 }
                 std::process::exit(1);
             });
@@ -316,6 +309,7 @@ pub fn testing_on_changed(
         ("APP_ENV", "testing".to_owned()),
         ("APP_KEY", key.to_owned()),
     ]);
+    let file = path.to_path_buf();
     configure(
         "127.0.0.1:8080",
         env,
@@ -325,6 +319,7 @@ pub fn testing_on_changed(
         services.singleton(move |_| {
             let agent = Arc::clone(&agent);
             let bootstrap = Arc::clone(&bootstrap);
+            let path = file.clone();
             async move {
                 let mut state = AppState::offline().await;
                 state.bus = Arc::new(
@@ -332,6 +327,8 @@ pub fn testing_on_changed(
                         .with_agent(agent),
                 );
                 state.bootstrap = bootstrap;
+                // The presence bucket outlives a Gateway: a Gateway started again on the same file sees it.
+                state.presence = crate::presence::Presence::bucket_for(&path);
                 change(&mut state);
                 Ok(state)
             }
@@ -466,12 +463,13 @@ mod tests {
         ("record_route_updated", "AFTER UPDATE ON routes"),
     ];
 
-    /// As the earlier chain left a database: its extra column, its record event outbox and triggers, its tables for
+    /// As the earlier chain left a database: its extra columns, its record event outbox and triggers, its tables for
     /// running Operations' secrets and plans and for Caddy adoptions, and its migration records in place of the
     /// schema's.
     async fn as_the_earlier_chain_left_it(names: &[&str]) {
         let mut statements = vec![
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
+            "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
             "CREATE TABLE record_events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL,
                 record_id TEXT NOT NULL, snapshot TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
                 .to_owned(),
@@ -527,8 +525,8 @@ mod tests {
         (dir, app)
     }
 
-    /// A database every earlier migration ran on is taken as the schema: it keeps its rows, loses the column and tables
-    /// nothing reads, and records only the schema migration.
+    /// A database every earlier migration ran on is taken as the schema: it keeps its rows, loses the columns and
+    /// tables nothing reads (the heartbeat column `last_seen` too), and records only the schema migration.
     #[test]
     fn a_database_the_earlier_chain_built_is_adopted() {
         let (dir, app) = scratch("adopt");
@@ -539,7 +537,7 @@ mod tests {
             assert_eq!(names.len(), 40);
             as_the_earlier_chain_left_it(&names).await;
             crate::db::sql(
-                "INSERT INTO nodes (name, host, created_at) VALUES ('n1', '10.0.0.1', 't')",
+                "INSERT INTO nodes (name, host, created_at, version, last_seen) VALUES ('n1', '10.0.0.1', 't', 'v', 't')",
             )
             .unwrap()
             .statement()

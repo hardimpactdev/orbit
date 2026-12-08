@@ -45,7 +45,6 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
              WHERE r.node = ?1 AND r.role = 'gateway'
                AND (
                  r.status = 'active'
-                 OR n.last_seen IS NOT NULL
                  OR n.seal_key IS NOT NULL
                  OR n.version IS NOT NULL
                )
@@ -64,7 +63,6 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
              WHERE r.node = ?1 AND r.role = 'vpn'
                AND (
                  r.status = 'active'
-                 OR n.last_seen IS NOT NULL
                  OR n.seal_key IS NOT NULL
                  OR n.version IS NOT NULL
                )

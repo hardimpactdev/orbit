@@ -73,7 +73,9 @@ async fn fleet(agent: &Agent) -> i64 {
         db::record_seal_key(node, &agent.seal_key(node))
             .await
             .unwrap();
-        db::record_heartbeat(node, "0.1.0", now).await.unwrap();
+        crate::presence::test_seen(node, "0.1.0", now)
+            .await
+            .unwrap();
     }
     let id = crate::api::instances::tests::instance_on(
         "sabre",

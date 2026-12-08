@@ -97,8 +97,8 @@ pub fn issue_node_key() -> (String, String) {
 }
 
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
-/// own orders, publish its own receipts, heartbeats and observations, receive replies on its
-/// own inbox and the Gateway's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Gateway's object relay for its own in-bucket's objects
+/// own orders, publish its own receipts and observations, put its own presence and state keys
+/// ([`orbit_proto::kv`]), receive replies on its own inbox and the Gateway's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Gateway's object relay for its own in-bucket's objects
 /// ([`orbit_proto::object`]). Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) {
@@ -109,8 +109,8 @@ pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) 
         format!("$JS.API.CONSUMER.MSG.NEXT.{orders}.{consumer}"),
         format!("$JS.ACK.{orders}.{consumer}.>"),
         subject::receipts(prefix, node),
-        subject::heartbeat(prefix, node),
-        subject::state(prefix, node),
+        orbit_proto::kv::presence_subject(prefix, node),
+        orbit_proto::kv::node_state_subject(prefix, node),
         subject::progress(prefix, node),
         subject::websocket_runtime(prefix, node),
         subject::schedule_runs(prefix, node),
@@ -404,7 +404,7 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -1083,8 +1083,8 @@ mod tests {
         let subscribe = user["nats"]["sub"]["allow"].as_array().unwrap();
         assert!(publish.contains(&json!("$JS.API.CONSUMER.MSG.NEXT.OMEGA_ORDERS.node-a")));
         assert!(publish.contains(&json!("omega.agent.a.receipts")));
-        assert!(publish.contains(&json!("omega.agent.a.heartbeat")));
-        assert!(publish.contains(&json!("omega.agent.a.state")));
+        assert!(publish.contains(&json!("$KV.omega_presence.a")));
+        assert!(publish.contains(&json!("$KV.omega_node_state.a")));
         assert!(publish.contains(&json!("omega.agent.a.progress")));
         assert!(publish.contains(&json!("omega.agent.a.schedule_runs")));
         assert_eq!(
@@ -1116,7 +1116,17 @@ mod tests {
         assert!(
             publish.iter().all(|s| s.starts_with("$JS.")
                 || s.starts_with("omega.")
-                || s == "$O.omega-out-a.>"),
+                || s == "$O.omega-out-a.>"
+                || s == "$KV.omega_presence.a"
+                || s == "$KV.omega_node_state.a"),
+            "{publish:?}"
+        );
+        // Presence and state: a put on its own two keys only, and no JetStream API for any KV bucket.
+        assert!(
+            publish
+                .iter()
+                .filter(|s| s.starts_with("$JS.API."))
+                .all(|s| s.contains(".OMEGA_ORDERS.node-a")),
             "{publish:?}"
         );
         // Objects: write into its own out-bucket and ask the relay; no JetStream read API on any bucket.

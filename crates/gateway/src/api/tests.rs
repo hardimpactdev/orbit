@@ -156,7 +156,9 @@ async fn optional_json_bodies_answer_in_the_envelope(app: Application) {
 }
 
 async fn heartbeat(node: &str) {
-    db::test_heartbeat(node, Utc::now()).await.unwrap();
+    crate::presence::test_heartbeat(node, Utc::now())
+        .await
+        .unwrap();
 }
 
 /// Polls operation:show until the Operation leaves `running`.
@@ -481,7 +483,7 @@ async fn a_failed_actions_error_holds_no_secret(app: Application) {
     db::record_seal_key("n", &agent.seal_key("n"))
         .await
         .unwrap();
-    db::record_heartbeat("n", "0.1.0", Utc::now())
+    crate::presence::test_seen("n", "0.1.0", Utc::now())
         .await
         .unwrap();
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
@@ -548,7 +550,7 @@ async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: App
     db::record_seal_key("n", &agent.seal_key("n"))
         .await
         .unwrap();
-    db::record_heartbeat("n", "0.1.0", Utc::now())
+    crate::presence::test_seen("n", "0.1.0", Utc::now())
         .await
         .unwrap();
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
@@ -1501,141 +1503,60 @@ async fn an_order_to_a_node_without_a_seal_key_is_not_sent(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn stalled_subscriber_reports_unknown_and_recovers(app: Application) {
+async fn node_liveness_comes_from_the_presence_view(app: Application) {
     let state = state(&app).await;
     let now = Utc::now();
     db::insert_node("n1", "10.0.0.5", &[], now).await.unwrap();
-    for role in ["app-dev", "database", "websocket"] {
-        db::set_role("n1", role, "active", now).await.unwrap();
-    }
     db::insert_node("n2", "10.0.0.6", &[], now).await.unwrap();
-    db::test_heartbeat("n1", now).await.unwrap();
+    crate::presence::test_heartbeat("n1", now).await.unwrap();
 
-    // Healthy subscriber: n1 is online, n2 is not_seen.
+    // n1 put its presence: online, with the version it put. n2 never checked in.
     let (status, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["online"], true);
-    assert_eq!(body["data"]["agent"]["state"], "online");
-    assert_eq!(body["data"]["agent"]["since"], Value::Null);
-
-    let (status, body) = call(&state, Method::GET, "/api/v1/nodes/n2", None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["agent"],
+        json!({"state": "online", "since": null})
+    );
+    assert_eq!(body["data"]["version"], "0.1.0");
+    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n2", None).await;
     assert_eq!(body["data"]["online"], false);
     assert_eq!(body["data"]["health"], "offline");
     assert_eq!(body["data"]["agent"]["state"], "not_seen");
+    let (_, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
+    assert_eq!(body["data"]["nodes"], json!({"total": 2, "online": 1}));
+    assert!(body["data"].get("heartbeat_subscriber").is_none(), "{body}");
 
-    // Stall the subscriber past 30s: every node becomes unknown, never offline.
-    let stalled_at = now - TimeDelta::seconds(crate::heartbeats::SUBSCRIBER_STALE_SECS + 1);
-    db::test_heartbeat("n1", stalled_at).await.unwrap();
-    state.agents.set_subscriber_updated_at(stalled_at);
-
-    for name in ["n1", "n2"] {
-        let (status, body) =
-            call(&state, Method::GET, &format!("/api/v1/nodes/{name}"), None).await;
-        assert_eq!(status, StatusCode::OK, "{name}: {body}");
-        assert_eq!(body["data"]["online"], false, "{name}: {body}");
-        assert_eq!(body["data"]["health"], "unknown", "{name}: {body}");
-        assert_eq!(body["data"]["agent"]["state"], "unknown", "{name}: {body}");
-        assert_eq!(
-            body["data"]["agent"]["since"],
-            Value::Null,
-            "{name}: {body}"
-        );
-    }
-
-    let (status, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["data"]["heartbeat_subscriber"]["state"], "stale");
-    assert_eq!(body["data"]["heartbeat_subscriber"]["current"], false);
+    // n1's presence ran out: offline since its last put.
+    let last = now - TimeDelta::seconds(16);
+    crate::presence::test_heartbeat("n1", last).await.unwrap();
+    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+    assert_eq!(body["data"]["health"], "offline");
+    assert_eq!(
+        body["data"]["agent"],
+        json!({"state": "offline", "since": last})
+    );
+    let (_, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
     assert_eq!(body["data"]["nodes"], json!({"total": 2, "online": 0}));
 
-    // Live firewall read returns immediately with agent unknown and node.liveness_unknown.
-    let (status, body) = call(
+    // A node that checked in before this Gateway started, and has no presence now, is offline.
+    state.presence.forget("n1");
+    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+    assert_eq!(
+        body["data"]["agent"],
+        json!({"state": "offline", "since": null})
+    );
+
+    // A request that needs the node online is refused as offline.
+    let (status, res) = call(
         &state,
-        Method::GET,
-        "/api/v1/firewall-rules?node=n1&live=true",
-        None,
+        Method::POST,
+        "/api/v1/database-servers",
+        Some(json!({"slug": "pg", "node": "n1"})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["data"][0]["agent"]["state"], "unknown");
-    assert_eq!(
-        body["data"][0]["live"]["error_code"],
-        "node.liveness_unknown"
-    );
-
-    // Request-time checks needing an online node answer 503 node.liveness_unknown, never offline.
-    for (method, path, body) in [
-        (
-            Method::POST,
-            "/api/v1/routes",
-            Some(json!({"domain": "docs.orbit", "node": "n1", "upstream": "http://10.0.0.9:8080"})),
-        ),
-        (
-            Method::POST,
-            "/api/v1/database-servers",
-            Some(json!({"slug": "pg", "node": "n1"})),
-        ),
-        (
-            Method::POST,
-            "/api/v1/websocket-apps",
-            Some(json!({"name": "chat"})),
-        ),
-        (Method::GET, "/api/v1/tool-inventory?node=n1", None),
-        (Method::GET, "/api/v1/tool-managers?node=n1", None),
-        (
-            Method::DELETE,
-            "/api/v1/nodes/n1",
-            Some(json!({"force": true})),
-        ),
-    ] {
-        let (status, res) = call(&state, method, path, body).await;
-        assert_eq!(
-            status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{path}: expected 503, got {res}"
-        );
-        assert_eq!(
-            res["error"]["code"], "node.liveness_unknown",
-            "{path}: {res}"
-        );
-    }
-
-    // Recovery: subscriber receives a fresh heartbeat for n1 -> n1 is online immediately while
-    // n2 stays unknown during the 15s recovery window.
-    let recovered = Utc::now();
-    state.agents.record_received(recovered);
-    db::test_heartbeat("n1", recovered).await.unwrap();
-
-    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
-    assert_eq!(body["data"]["online"], true);
-    assert_eq!(body["data"]["agent"]["state"], "online");
-
-    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n2", None).await;
-    assert_eq!(body["data"]["health"], "unknown");
-    assert_eq!(body["data"]["agent"]["state"], "unknown");
-
-    // Once the recovery window settles, silent nodes report offline/not_seen again.
-    let settled_now = Utc::now();
-    state.agents.set_subscriber_state(
-        settled_now - TimeDelta::seconds(orbit_proto::ONLINE_WINDOW_SECS),
-        settled_now,
-    );
-    db::test_heartbeat(
-        "n1",
-        settled_now - TimeDelta::seconds(orbit_proto::ONLINE_WINDOW_SECS + 1),
-    )
-    .await
-    .unwrap();
-
-    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
-    assert_eq!(body["data"]["health"], "offline");
-    assert_eq!(body["data"]["agent"]["state"], "offline");
-    assert!(body["data"]["agent"]["since"].is_string());
-
-    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n2", None).await;
-    assert_eq!(body["data"]["health"], "offline");
-    assert_eq!(body["data"]["agent"]["state"], "not_seen");
+    assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{res}");
+    assert_ne!(res["error"]["code"], "node.liveness_unknown", "{res}");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -2733,7 +2654,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
         // must refuse with `409 operation.target_busy` rather than stopping the agent mid-install.
         db::insert_node("x", "10.0.0.41", &[], Utc::now()).await.unwrap();
         db::record_seal_key("x", &agent.seal_key("x")).await.unwrap();
-        db::record_heartbeat("x", "0.1.0", Utc::now()).await.unwrap();
+        crate::presence::test_seen("x", "0.1.0", Utc::now()).await.unwrap();
         agent.hold_kind(action::ROLE_ADD);
         let (status, role_op) = call(
             &state,
@@ -2768,7 +2689,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
         db::insert_node("y", "10.0.0.45", &[], Utc::now()).await.unwrap();
         db::set_role("y", "database", "active", Utc::now()).await.unwrap();
         db::record_seal_key("y", &agent.seal_key("y")).await.unwrap();
-        db::record_heartbeat("y", "0.1.0", Utc::now()).await.unwrap();
+        crate::presence::test_seen("y", "0.1.0", Utc::now()).await.unwrap();
         for (op_node, op_kind, op_input) in [
             ("y", crate::operations::kind::NODE_ADD, json!({"name": "y", "roles": []})),
             ("y", crate::operations::kind::NODE_REMOVE, json!({"offline": false, "force": true})),
@@ -2839,7 +2760,7 @@ fn role_add_gateway_is_refused_during_node_remove() {
         db::record_seal_key("x", &agent.seal_key("x"))
             .await
             .unwrap();
-        db::record_heartbeat("x", "0.1.0", Utc::now())
+        crate::presence::test_seen("x", "0.1.0", Utc::now())
             .await
             .unwrap();
 
@@ -2951,7 +2872,7 @@ fn node_add_fences_role_add_and_only_touches_its_own_target_roles() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         db::record_seal_key("n1", &agent.seal_key("n1")).await.unwrap();
-        db::record_heartbeat("n1", "0.1.0", Utc::now()).await.unwrap();
+        crate::presence::test_seen("n1", "0.1.0", Utc::now()).await.unwrap();
         let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         let installed: Vec<_> = agent
@@ -2983,7 +2904,7 @@ fn node_add_fences_role_add_and_only_touches_its_own_target_roles() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         db::record_seal_key("n2", &agent.seal_key("n2")).await.unwrap();
-        db::record_heartbeat("n2", "0.1.0", Utc::now()).await.unwrap();
+        crate::presence::test_seen("n2", "0.1.0", Utc::now()).await.unwrap();
         let done2 = finished(&state, op2["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done2["status"], "failed", "{done2}");
         assert_eq!(db::get_role("n2", "app-prod").await.unwrap().unwrap().status, "failed");
@@ -3043,7 +2964,7 @@ fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
         db::record_seal_key("ws", &agent.seal_key("ws"))
             .await
             .unwrap();
-        db::record_heartbeat("ws", "0.1.0", Utc::now())
+        crate::presence::test_seen("ws", "0.1.0", Utc::now())
             .await
             .unwrap();
 
@@ -3111,7 +3032,7 @@ fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
         db::record_seal_key("ws-pub", &agent.seal_key("ws-pub"))
             .await
             .unwrap();
-        db::record_heartbeat("ws-pub", "0.1.0", Utc::now())
+        crate::presence::test_seen("ws-pub", "0.1.0", Utc::now())
             .await
             .unwrap();
 
@@ -3221,7 +3142,7 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
                 db::record_seal_key("hub", &agent.seal_key("hub"))
                     .await
                     .unwrap();
-                db::record_heartbeat("hub", "0.1.0", Utc::now())
+                crate::presence::test_seen("hub", "0.1.0", Utc::now())
                     .await
                     .unwrap();
                 break;
@@ -3279,7 +3200,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
         let state = state(&app).await;
 
         // Seed failed never-checked-in `vpn` and `gateway` nodes (simulating bootstrap failure or
-        // heartbeat timeout with `nats_key` set, `last_seen`/`seal_key`/`version` all null).
+        // heartbeat timeout with `nats_key` set, `seal_key`/`version` null).
         db::insert_node("hub-1", "10.0.0.10", &["vpn".into()], Utc::now())
             .await
             .unwrap();
@@ -3361,7 +3282,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
         db::record_seal_key("gw-2", &agent.seal_key("gw-2"))
             .await
             .unwrap();
-        db::record_heartbeat("gw-2", "0.1.0", Utc::now())
+        crate::presence::test_seen("gw-2", "0.1.0", Utc::now())
             .await
             .unwrap();
         let (status, op_gw2) = call(
@@ -3428,7 +3349,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
                 db::record_seal_key("hub-2", &agent.seal_key("hub-2"))
                     .await
                     .unwrap();
-                db::record_heartbeat("hub-2", "0.1.0", Utc::now())
+                crate::presence::test_seen("hub-2", "0.1.0", Utc::now())
                     .await
                     .unwrap();
                 break;
@@ -3548,26 +3469,22 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
             install: None,
             seal_key: orbit_proto::seal::SealKey::generate().public(),
         };
-        let msg = async_nats::Message {
-            subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "hub-1").into(),
-            reply: None,
-            payload: serde_json::to_vec(&late_hb).unwrap().into(),
-            headers: None,
-            status: None,
-            description: None,
-            length: 0,
-        };
-        crate::heartbeats::handle_message(&state, msg, Utc::now()).await;
+        crate::presence::take_put(
+            &state,
+            "hub-1",
+            &serde_json::to_vec(&late_hb).unwrap(),
+            Utc::now(),
+            Utc::now(),
+        )
+        .await;
 
         let hub1 = db::get_node("hub-1").await.unwrap().unwrap();
         assert!(
             !hub1.has_checked_in(),
             "late heartbeat must not check in a node whose NATS key was revoked"
         );
-        assert_eq!(hub1.last_seen, None);
         assert_eq!(hub1.seal_key, None);
-        assert_eq!(hub1.version, None);
-        assert!(state.agents.newest("hub-1").is_none());
+        assert!(state.presence.newest("hub-1").is_none());
 
         // hub-1 can still be removed offline+force even with its failed vpn role.
         let (status, del) = call(
@@ -3626,16 +3543,14 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
                     install: None,
                     seal_key: agent2.seal_key("hub-2"),
                 };
-                let msg = async_nats::Message {
-                    subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "hub-2").into(),
-                    reply: None,
-                    payload: serde_json::to_vec(&hb).unwrap().into(),
-                    headers: None,
-                    status: None,
-                    description: None,
-                    length: 0,
-                };
-                crate::heartbeats::handle_message(&state, msg, Utc::now()).await;
+                crate::presence::take_put(
+                    &state,
+                    "hub-2",
+                    &serde_json::to_vec(&hb).unwrap(),
+                    Utc::now(),
+                    Utc::now(),
+                )
+                .await;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -3699,7 +3614,7 @@ fn role_remove_partial_failure_marks_role_failed_and_clears_websocket_nodes() {
         db::record_seal_key("ws1", &agent.seal_key("ws1"))
             .await
             .unwrap();
-        db::record_heartbeat("ws1", "0.1.0", Utc::now())
+        crate::presence::test_seen("ws1", "0.1.0", Utc::now())
             .await
             .unwrap();
         let v = db::websockets::version().await.unwrap();
@@ -3761,7 +3676,7 @@ fn role_remove_partial_failure_marks_role_failed_and_clears_websocket_nodes() {
         db::record_seal_key("dev1", &agent.seal_key("dev1"))
             .await
             .unwrap();
-        db::record_heartbeat("dev1", "0.1.0", Utc::now())
+        crate::presence::test_seen("dev1", "0.1.0", Utc::now())
             .await
             .unwrap();
         let (status, op) = call(
@@ -3793,7 +3708,7 @@ fn role_remove_partial_failure_marks_role_failed_and_clears_websocket_nodes() {
         db::record_seal_key("db1", &agent.seal_key("db1"))
             .await
             .unwrap();
-        db::record_heartbeat("db1", "0.1.0", Utc::now())
+        crate::presence::test_seen("db1", "0.1.0", Utc::now())
             .await
             .unwrap();
         let (status, op) = call(
@@ -3858,7 +3773,7 @@ fn role_remove_refusal_before_change_keeps_previous_status_and_routing() {
         db::record_seal_key("dev1", &agent.seal_key("dev1"))
             .await
             .unwrap();
-        db::record_heartbeat("dev1", "0.1.0", Utc::now())
+        crate::presence::test_seen("dev1", "0.1.0", Utc::now())
             .await
             .unwrap();
         let (status, op) = call(
@@ -3914,7 +3829,7 @@ fn role_remove_refusal_before_change_keeps_previous_status_and_routing() {
         db::record_seal_key("prod1", &agent.seal_key("prod1"))
             .await
             .unwrap();
-        db::record_heartbeat("prod1", "0.1.0", Utc::now())
+        crate::presence::test_seen("prod1", "0.1.0", Utc::now())
             .await
             .unwrap();
         let (status, op) = call(
@@ -3946,7 +3861,7 @@ fn role_remove_refusal_before_change_keeps_previous_status_and_routing() {
         db::record_seal_key("ws1", &agent.seal_key("ws1"))
             .await
             .unwrap();
-        db::record_heartbeat("ws1", "0.1.0", Utc::now())
+        crate::presence::test_seen("ws1", "0.1.0", Utc::now())
             .await
             .unwrap();
         let v = db::websockets::version().await.unwrap();
@@ -4087,16 +4002,14 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
                     install: None,
                     seal_key: agent.seal_key("hub-2"),
                 };
-                let msg = async_nats::Message {
-                    subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "hub-2").into(),
-                    reply: None,
-                    payload: serde_json::to_vec(&hb).unwrap().into(),
-                    headers: None,
-                    status: None,
-                    description: None,
-                    length: 0,
-                };
-                crate::heartbeats::handle_message(&state, msg, now).await;
+                crate::presence::take_put(
+                    &state,
+                    "hub-2",
+                    &serde_json::to_vec(&hb).unwrap(),
+                    now,
+                    Utc::now(),
+                )
+                .await;
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4148,7 +4061,9 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
         db::insert_node("no-verifier", "10.0.0.21", &[], Utc::now())
             .await
             .unwrap();
-        db::test_heartbeat("no-verifier", Utc::now()).await.unwrap();
+        crate::presence::test_heartbeat("no-verifier", Utc::now())
+            .await
+            .unwrap();
         let (status, res) = call(
             &state,
             Method::POST,
@@ -4174,7 +4089,9 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
                 .unwrap();
             let k = nkeys::KeyPair::new_user().public_key();
             db::set_nats_key(&name, &k).await.unwrap();
-            db::test_heartbeat(&name, Utc::now()).await.unwrap();
+            crate::presence::test_heartbeat(&name, Utc::now())
+                .await
+                .unwrap();
             let (status, res) = call(
                 &state,
                 Method::POST,
@@ -4264,16 +4181,14 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
             install: None,
             seal_key: agent.seal_key("app-1"),
         };
-        let msg = async_nats::Message {
-            subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "app-1").into(),
-            reply: None,
-            payload: serde_json::to_vec(&hb).unwrap().into(),
-            headers: None,
-            status: None,
-            description: None,
-            length: 0,
-        };
-        crate::heartbeats::handle_message(state, msg, now).await;
+        crate::presence::take_put(
+            state,
+            "app-1",
+            &serde_json::to_vec(&hb).unwrap(),
+            now,
+            Utc::now(),
+        )
+        .await;
     };
 
     // 1. Start node.add with node.setup held; call credentials both before check-in and after

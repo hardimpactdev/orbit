@@ -492,7 +492,7 @@ fn with_online_agent() -> Application {
 async fn mark_online(s: &TestState, node: &str) {
     let seal = s.bus.agent().expect("fake agent").seal_key(node);
     db::record_seal_key(node, &seal).await.unwrap();
-    db::record_heartbeat(node, "0.1.0", Utc::now())
+    crate::presence::test_seen(node, "0.1.0", Utc::now())
         .await
         .unwrap();
 }
@@ -782,7 +782,7 @@ async fn a_failed_docker_process_without_a_container_is_repaired_by_its_update(a
 #[laravel::test(app = crate::app::testing)]
 async fn logs_follow_reads_node_units_only(app: Application) {
     let s = with_node(&app).await;
-    db::record_heartbeat("n1", "0.1.0", Utc::now())
+    crate::presence::test_seen("n1", "0.1.0", Utc::now())
         .await
         .unwrap();
     with_instance().await;

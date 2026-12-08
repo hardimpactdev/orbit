@@ -10,7 +10,7 @@ use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
-use orbit_proto::{ONLINE_WINDOW_SECS, action};
+use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
 use crate::api::tests::{FP, TestState, assert_operations_hold_none_of, call, finished, state};
@@ -18,7 +18,6 @@ use crate::bus::fake::{Agent, Run};
 use crate::db::{
     self, databases as ddb, instances as idb, routes as rdb, tools as tdb, websockets as wdb,
 };
-use crate::heartbeats::Agents;
 use crate::operations;
 
 /// The install id of every agent swap the fake agent starts.
@@ -228,7 +227,9 @@ async fn fleet(agent: &Agent) -> i64 {
         db::record_seal_key(node, &agent.seal_key(node))
             .await
             .unwrap();
-        db::record_heartbeat(node, "0.1.0", now).await.unwrap();
+        crate::presence::test_seen(node, "0.1.0", now)
+            .await
+            .unwrap();
     }
     let server = ddb::upsert_server("pg", "pgsql", "n", "18", 5432, now)
         .await
@@ -284,18 +285,19 @@ fn of(runs: &[Run], kind: &str) -> Vec<Value> {
         .collect()
 }
 
-/// A node that stays silent is offline once heartbeat intake has run the online window, and not before.
+/// A node whose presence ran out is offline at once: no job waits for a settling window.
 #[laravel::test(app = crate::app::testing)]
-async fn a_silent_node_is_offline_once_heartbeat_intake_has_run_its_window(app: Application) {
+async fn a_silent_node_is_offline_at_once(app: Application) {
     let state = state(&app).await;
-    let mut live = (*state).clone();
-    live.agents = Agents::listening_since(Utc::now() - TimeDelta::seconds(ONLINE_WINDOW_SECS - 2));
-    let before = Utc::now() - TimeDelta::seconds(4 * ONLINE_WINDOW_SECS);
+    let live = (*state).clone();
+    let before = Utc::now() - TimeDelta::seconds(60);
     db::insert_node("lone", "10.0.0.9", &[], before)
         .await
         .unwrap();
     db::set_role("lone", "vpn", "active", before).await.unwrap();
-    db::record_heartbeat("lone", "0.1.0", before).await.unwrap();
+    crate::presence::test_seen("lone", "0.1.0", before)
+        .await
+        .unwrap();
 
     let started = std::time::Instant::now();
     let err = operations::role_add(live.clone(), "lone".into(), "app-prod".into())
@@ -303,8 +305,8 @@ async fn a_silent_node_is_offline_once_heartbeat_intake_has_run_its_window(app: 
         .unwrap_err();
     assert!(err.contains("node lone is offline"), "{err}");
     assert!(
-        started.elapsed() >= std::time::Duration::from_secs(1),
-        "judged offline before heartbeat intake ran its window"
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "waited before judging the node offline"
     );
     let role = db::get_role("lone", "app-prod").await.unwrap().unwrap();
     assert_eq!(role.status, "failed");
@@ -340,57 +342,6 @@ async fn a_silent_node_is_offline_once_heartbeat_intake_has_run_its_window(app: 
         .unwrap();
     assert_eq!(out["contacted"], false);
     assert!(db::get_node("lone").await.unwrap().is_none());
-}
-
-/// While the heartbeat subscriber is stale (> 30s), a running or resumed job must wait rather than
-/// judging the node offline, and proceed once the subscriber recovers and a fresh heartbeat arrives.
-#[laravel::test(app = crate::app::testing)]
-async fn a_job_waits_while_the_heartbeat_subscriber_is_stale_and_succeeds_after_recovery(
-    app: Application,
-) {
-    let state = state(&app).await;
-    let agent = Agent::new(answer);
-    let mut live = (*state).clone();
-    live.bus = Arc::new(
-        crate::bus::Bus::new(live.nats.clone(), &live.subject_prefix)
-            .with_agent(Arc::clone(&agent)),
-    );
-    let now = Utc::now();
-    let before = now - TimeDelta::seconds(4 * ONLINE_WINDOW_SECS);
-    // Subscriber started long ago (past the 15s startup window) but has been stale for > 30s.
-    live.agents = Agents::listening_since(now - TimeDelta::seconds(120));
-    live.agents.set_subscriber_updated_at(
-        now - TimeDelta::seconds(crate::heartbeats::SUBSCRIBER_STALE_SECS + 5),
-    );
-    db::insert_node("lone", "10.0.0.9", &[], before)
-        .await
-        .unwrap();
-    db::set_role("lone", "vpn", "active", before).await.unwrap();
-    db::record_seal_key("lone", &agent.seal_key("lone"))
-        .await
-        .unwrap();
-    db::record_heartbeat("lone", "0.1.0", before).await.unwrap();
-
-    let agents = live.agents.clone();
-    laravel::task::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        let recovered = Utc::now();
-        agents.record_received(recovered);
-        db::record_heartbeat("lone", "0.1.0", recovered)
-            .await
-            .unwrap();
-    });
-
-    let started = std::time::Instant::now();
-    operations::role_add(live, "lone".into(), "app-prod".into())
-        .await
-        .expect("job should wait for subscriber recovery and succeed");
-    assert!(
-        started.elapsed() >= std::time::Duration::from_secs(1),
-        "job did not wait while subscriber was stale"
-    );
-    let role = db::get_role("lone", "app-prod").await.unwrap().unwrap();
-    assert_eq!(role.status, "active");
 }
 
 /// Node `n` reports its roles in sync, its Instance bridge, and the apt packages `installed`, now.
@@ -587,10 +538,10 @@ fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A resumed converge whose stored plan has no work, on a node that sends no report, fails rather than drop the rebind
-/// of a database server whose bridge address it cannot compare.
+/// A resumed converge whose stored plan has no work, on a node with no state in the node state bucket, binds its
+/// database server again rather than drop a rebind whose bridge address it cannot compare.
 #[test]
-fn a_resumed_converge_without_a_report_fails_rather_than_drop_a_rebind() {
+fn a_resumed_converge_without_a_node_state_rebinds_rather_than_drop_a_rebind() {
     let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
@@ -616,10 +567,14 @@ fn a_resumed_converge_without_a_report_fails_rather_than_drop_a_rebind() {
             .await
             .unwrap();
         crate::operations::resume(&state).await.unwrap();
+        let started = std::time::Instant::now();
         let done = finished(&state, &op.id.to_string()).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert!(done.to_string().contains("node.report_missing"), "{done}");
-        assert!(of(&agent.runs(), action::DATABASE_SERVER_CREATE).is_empty());
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the converge waited for a report"
+        );
+        assert_eq!(of(&agent.runs(), action::DATABASE_SERVER_CREATE).len(), 1);
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -694,7 +649,7 @@ async fn agent_heartbeat(agent: &Agent) {
     db::record_seal_key("n", &agent.seal_key("n"))
         .await
         .unwrap();
-    db::record_heartbeat("n", "0.1.0", Utc::now())
+    crate::presence::test_seen("n", "0.1.0", Utc::now())
         .await
         .unwrap();
 }
@@ -1061,7 +1016,7 @@ async fn seed_online_node_with_roles(agent: &Agent, roles: &[(&str, &str)]) {
     db::record_seal_key("n", &agent.seal_key("n"))
         .await
         .unwrap();
-    db::record_heartbeat("n", "0.1.0", now).await.unwrap();
+    crate::presence::test_seen("n", "0.1.0", now).await.unwrap();
 }
 
 /// Online forced `node:remove` of a node with active and failed roles sends every non-protected
@@ -1256,7 +1211,9 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
             db::record_seal_key(node, &agent.seal_key(node))
                 .await
                 .unwrap();
-            db::record_heartbeat(node, "0.1.0", now).await.unwrap();
+            crate::presence::test_seen(node, "0.1.0", now)
+                .await
+                .unwrap();
         }
         let inst_id = crate::api::instances::tests::instance_on(
             "src",
@@ -2249,7 +2206,9 @@ fn production_branch_head_deploy_resumes_with_its_recorded_commit_after_a_new_pu
         db::record_seal_key("prod", &agent.seal_key("prod"))
             .await
             .unwrap();
-        db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+        crate::presence::test_seen("prod", "0.1.0", now)
+            .await
+            .unwrap();
         let id = crate::api::instances::tests::instance_on(
             "prod",
             "shop",
@@ -2370,7 +2329,9 @@ async fn lone(agent: &Agent) {
     db::record_seal_key("lone", &agent.seal_key("lone"))
         .await
         .unwrap();
-    db::record_heartbeat("lone", "0.1.0", now).await.unwrap();
+    crate::presence::test_seen("lone", "0.1.0", now)
+        .await
+        .unwrap();
 }
 
 /// A role install the restart cut off ends `operation.interrupted`, and the role it held `pending` turns `failed`, so
