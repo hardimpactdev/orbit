@@ -12,10 +12,13 @@ parallel: 1
 
 cases:
   - id: unknown-instance-or-service-not-found
-    batch: standing-fixture
-    read_only: true
+    batch: service-fleet
+    timeout: 600
     covers: [refused, not-found]
     summary: Attaching to an unknown Instance, unknown database, or unknown websocket app returns 404 not_found with no Operation.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
     act:
       - api:
           method: PUT
@@ -24,7 +27,7 @@ cases:
           expect: {status: 404, code: not_found, request: none}
       - api:
           method: PUT
-          path: instances/1/database-connections/no-such-db
+          path: "instances/${inst.id}/database-connections/no-such-db"
           body: {}
           expect: {status: 404, code: not_found, request: none}
       - api:
@@ -33,7 +36,7 @@ cases:
           expect: {status: 404, code: not_found, request: none}
       - api:
           method: PUT
-          path: instances/1/websocket-apps/no-such-ws-app
+          path: "instances/${inst.id}/websocket-apps/no-such-ws-app"
           expect: {status: 404, code: not_found, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
@@ -46,7 +49,7 @@ cases:
     act:
       - api:
           method: PUT
-          path: instances/1/database-connections/fixture-dev
+          path: instances/999999/database-connections/fixture-dev
           body: {prefix: "bad-prefix!"}
           expect: {status: 422, code: validation.failed, request: none}
     expect:

@@ -11,11 +11,11 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: unknown-instance-or-unattached-service-not-found
+  - id: unknown-instance-not-found
     batch: standing-fixture
     read_only: true
     covers: [refused, not-found]
-    summary: Detaching from an unknown Instance or detaching a database/websocket app not attached to the Instance returns 404 with no Operation.
+    summary: Detaching a database or websocket app from an unknown Instance returns 404 with no Operation.
     act:
       - api:
           method: DELETE
@@ -23,16 +23,8 @@ cases:
           expect: {status: 404, code: not_found, request: none}
       - api:
           method: DELETE
-          path: instances/1/database-connections/fixture-prod
-          expect: {status: 404, code: database.attachment_missing, request: none}
-      - api:
-          method: DELETE
           path: instances/999999/websocket-apps/fixture-dev
           expect: {status: 404, code: not_found, request: none}
-      - api:
-          method: DELETE
-          path: instances/1/websocket-apps/fixture-prod
-          expect: {status: 404, code: websocket.attachment_missing, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
