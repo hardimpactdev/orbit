@@ -222,6 +222,19 @@ pub enum Step {
         path: String,
         target: String,
     },
+    /// A systemd drop-in with exact content. A change reloads systemd at once and restarts nothing: the drop-in
+    /// orders the unit at its next start (for example at boot), so a running unit keeps running.
+    DropIn {
+        owned: Owned,
+        content: String,
+    },
+    /// A kernel setting kept in a file under `/etc/sysctl.d` (`<key> = <value>`), so it holds after a reboot, and set
+    /// live when the running kernel has another value.
+    Sysctl {
+        owned: Owned,
+        key: String,
+        value: String,
+    },
     /// An embedded script from `node/scripts/`, run with `sh -c`. Its last output line is
     /// `changed` or `unchanged`. With `user`, it runs as that user.
     Script {
@@ -251,6 +264,11 @@ pub enum Step {
     DatabaseRemove {
         prefix: String,
         purge: bool,
+    },
+    /// Starts every database server container under `prefix` that is down ([`database::start_stopped`]). A container
+    /// still in its first start belongs to `database_server.create` and is left alone.
+    DatabaseServersRunning {
+        prefix: String,
     },
     /// A release Tool from its pinned tarball (`tools::release`), owned by the role: `/opt/<prefix>/tools/<package>`,
     /// linked at `/opt/<prefix>/tools/bin/<binary>`.
@@ -522,7 +540,10 @@ pub(crate) mod tests {
             Step::Dir(o) | Step::File { owned: o, .. } | Step::SecretFile { owned: o, .. } => {
                 vec![o.path.clone()]
             }
-            Step::Link { path, .. } | Step::Remove { path } => vec![path.clone()],
+            Step::Link { path, .. } | Step::Remove { path } => vec![sysctl_name(path)],
+            Step::DropIn { owned, .. } => vec![owned.path.clone()],
+            Step::Sysctl { owned, .. } => vec![sysctl_name(&owned.path)],
+            Step::DatabaseServersRunning { prefix } => vec![format!("{prefix}-db-*")],
             Step::Script { args, .. } => args
                 .iter()
                 .filter(|a| a.starts_with('/') && !a.starts_with("/var/cache/"))
@@ -583,6 +604,14 @@ pub(crate) mod tests {
                 );
                 vec![]
             }
+        }
+    }
+
+    /// A file under `/etc/sysctl.d` without its two-digit load order (`60-`), which comes before the prefix.
+    fn sysctl_name(path: &str) -> String {
+        match path.strip_prefix("/etc/sysctl.d/") {
+            Some(file) => format!("/etc/sysctl.d/{}", file.get(3..).unwrap_or(file)),
+            None => path.to_owned(),
         }
     }
 

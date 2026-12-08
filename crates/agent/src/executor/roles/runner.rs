@@ -32,6 +32,11 @@ pub(super) fn describe(step: &Step) -> String {
         Step::Dir(o) => format!("dir {}", o.path),
         Step::File { owned, .. } => format!("file {}", owned.path),
         Step::SecretFile { owned, .. } => format!("secret file {}", owned.path),
+        Step::DropIn { owned, .. } => format!("drop-in {}", owned.path),
+        Step::Sysctl { owned, key, value } => format!("sysctl {key} = {value} in {}", owned.path),
+        Step::DatabaseServersRunning { prefix } => {
+            format!("database server containers under {prefix} running")
+        }
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Script { name, .. } => format!("script {name}"),
         Step::Service { unit, .. } => format!("service {unit}"),
@@ -149,6 +154,31 @@ impl Run {
                 self.mark(&owned.path, true);
                 Ok(true)
             }
+            Step::DropIn { owned, content } => {
+                // The unit's drop-in folder, which other drop-ins may share.
+                if let Some(folder) = Path::new(&owned.path).parent().and_then(Path::to_str) {
+                    let folder = Owned::root(folder, 0o755);
+                    ensure(
+                        json!({"state": "directory", "path": folder.path, "owner": owner(&folder)}),
+                        None,
+                    )?;
+                }
+                let changed = write_file(owned, content.as_bytes(), None)?;
+                // Not marked: a drop-in orders the unit's next start and never restarts a running unit.
+                if changed {
+                    manager()?;
+                }
+                Ok(changed)
+            }
+            Step::Sysctl { owned, key, value } => {
+                let written = write_file(owned, sysctl_line(key, value).as_bytes(), None)?;
+                let live = sysctl_live(key).as_deref() == Some(value.as_str());
+                if !live {
+                    command(&["sysctl", "--quiet", "-w", &format!("{key}={value}")])?;
+                }
+                Ok(written || !live)
+            }
+            Step::DatabaseServersRunning { prefix } => super::database::start_stopped(prefix),
             Step::Link { path, target } => {
                 let changed = link(path, target)?;
                 self.mark(path, changed);
@@ -230,7 +260,12 @@ impl Run {
                     json!({"state": "absent", "path": path, "recursive": true}),
                     None,
                 )?;
-                self.mark(path, changed);
+                // A removed drop-in, like a written one, reloads systemd at once and restarts nothing.
+                if changed && is_drop_in(path) {
+                    manager()?;
+                } else {
+                    self.mark(path, changed);
+                }
                 Ok(changed)
             }
             Step::RemoveUser { name } => {
@@ -473,6 +508,26 @@ impl crate::executor::tools::Checks for NoProcesses {
     }
 }
 
+/// Whether `path` lies in a unit's drop-in folder (`/etc/systemd/system/<unit>.d/`).
+fn is_drop_in(path: &str) -> bool {
+    path.strip_prefix("/etc/systemd/system/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(folder, _)| folder.ends_with(".d"))
+}
+
+/// The line a [`Step::Sysctl`] file holds.
+pub(super) fn sysctl_line(key: &str, value: &str) -> String {
+    format!("{key} = {value}\n")
+}
+
+/// The running kernel's value of `key` (`net.ipv4.ip_nonlocal_bind` reads `/proc/sys/net/ipv4/ip_nonlocal_bind`), or
+/// `None` when the kernel has no such setting.
+pub(super) fn sysctl_live(key: &str) -> Option<String> {
+    fs::read_to_string(Path::new("/proc/sys").join(key.replace('.', "/")))
+        .ok()
+        .map(|v| v.trim().to_owned())
+}
+
 /// systemd has loaded the unit files on disk (`daemon-reload` once when a unit needs it).
 pub(super) fn manager() -> Result<(), String> {
     orbit_host::manager_ensure(
@@ -659,6 +714,25 @@ fn command_env(argv: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drop_in_is_a_file_in_a_units_dot_d_folder() {
+        assert!(is_drop_in(
+            "/etc/systemd/system/docker.service.d/orbit-database.conf"
+        ));
+        assert!(!is_drop_in("/etc/systemd/system/docker.service"));
+        assert!(!is_drop_in("/etc/sysctl.d/60-orbit-nonlocal-bind.conf"));
+    }
+
+    #[test]
+    fn a_sysctl_key_reads_its_proc_file() {
+        assert_eq!(
+            sysctl_line("net.ipv4.ip_nonlocal_bind", "1"),
+            "net.ipv4.ip_nonlocal_bind = 1\n"
+        );
+        assert_eq!(sysctl_live("kernel.ostype").as_deref(), Some("Linux"));
+        assert_eq!(sysctl_live("kernel.no_such_setting"), None);
+    }
 
     #[test]
     fn script_reports_its_last_line() {

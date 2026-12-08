@@ -14,7 +14,11 @@ Orbit manages your application databases on your own hardware without putting ad
 The `database` [role](/concepts/nodes-and-roles#roles) prepares a Linux node to run Docker and marks it as a host for managed database servers. The role owns no database containers itself: managed servers run as isolated containers on that node.
 
 - **Shared nodes:** `database` shares a node with `app-dev`, `app-prod`, `websocket`, and other workload roles in any order. Dedicated control-plane and public-edge roles (`gateway`, `vpn`, `ingress`) stay separate.
-- **Role removal:** Removing the `database` role deletes only the role assignment; Docker and existing database containers stay intact.
+- **Reboots:** Docker brings each server container back at boot (restart `unless-stopped`), but a container whose address bind fails stays down, and the Instance bridge's address exists only once Incus has brought the bridge up. So the role keeps three things in place:
+  - The kernel setting `net.ipv4.ip_nonlocal_bind = 1`, in `/etc/sysctl.d/60-orbit-nonlocal-bind.conf` and live, so Docker can bind an address the node does not hold yet.
+  - The drop-in `/etc/systemd/system/docker.service.d/orbit-database.conf` (`Wants=` and `After=incus.service`), so Docker starts after Incus where the node has it. A change reloads systemd and never restarts Docker.
+  - Every server container running. A container that is down makes the role drift (`database server <slug> container running`), and [`node:converge`](/api/node/converge) starts it again.
+- **Role removal:** Removing the `database` role deletes the role assignment, the Docker drop-in, and the kernel setting file (its live value stays until the next boot); Docker stays installed.
 
 ## Database servers
 

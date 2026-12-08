@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Settings, Step, instances, pins};
+use super::{Owned, Settings, Step, instances, pins};
 
 /// Orbit's `DatabaseServerProcess::POSTGRES_INITDB_ARGS`.
 const INITDB_ARGS: &str = "--auth-local=peer --auth-host=scram-sha-256";
@@ -349,15 +349,134 @@ pub fn converge_servers_ufw(
     Ok(changed)
 }
 
-pub fn install(_s: &Settings) -> Vec<Step> {
+/// The kernel setting that lets Docker publish a server on an address the node does not hold yet.
+const NONLOCAL_BIND: &str = "net.ipv4.ip_nonlocal_bind";
+
+/// The sysctl file that keeps [`NONLOCAL_BIND`] on across a reboot: `/etc/sysctl.d/60-<prefix>-nonlocal-bind.conf`.
+pub fn nonlocal_bind_file(s: &Settings) -> String {
+    format!("/etc/sysctl.d/60-{}-nonlocal-bind.conf", s.prefix)
+}
+
+/// The role's Docker drop-in: `/etc/systemd/system/docker.service.d/<prefix>-database.conf`.
+pub fn docker_dropin(s: &Settings) -> String {
+    format!(
+        "/etc/systemd/system/docker.service.d/{}-database.conf",
+        s.prefix
+    )
+}
+
+/// Docker starts at boot after Incus has brought up the Instance bridge its servers publish on. Incus is
+/// socket-activated, so `After=` alone orders nothing: `Wants=` puts it in the boot. On a node without Incus both lines
+/// name a unit that does not exist, and systemd ignores them.
+const DOCKER_DROPIN: &str = "# Managed by Orbit. The database role writes this file.\n\
+[Unit]\n\
+# Database servers publish on the Instance bridge's address, which Incus brings up.\n\
+Wants=incus.service\n\
+After=incus.service\n";
+
+/// Docker, a kernel setting and a drop-in so the servers come back after a reboot, and every server container
+/// running. Docker restores each container at boot (restart `unless-stopped`) and does not retry a failed bind, so:
+///
+/// - `net.ipv4.ip_nonlocal_bind = 1` lets a server bind the Instance bridge's address before Incus brings it up, as
+///   Orbit's node kernel policy sets it on every node;
+/// - the drop-in starts Docker after Incus where the node has it;
+/// - the last step starts a server container that is down anyway, and the drift check names each one.
+pub fn install(s: &Settings) -> Vec<Step> {
     vec![
+        Step::Sysctl {
+            owned: Owned::root(nonlocal_bind_file(s), 0o644),
+            key: NONLOCAL_BIND.into(),
+            value: "1".into(),
+        },
         Step::Packages(vec!["docker.io|docker-ce".into()]),
+        Step::DropIn {
+            owned: Owned::root(docker_dropin(s), 0o644),
+            content: DOCKER_DROPIN.into(),
+        },
         Step::Service {
             unit: "docker.service".into(),
             restart_when: vec![],
             reload_when: vec![],
         },
+        Step::DatabaseServersRunning {
+            prefix: s.prefix.clone(),
+        },
     ]
+}
+
+/// One server container of the role, as [`server_containers`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerContainer {
+    pub name: String,
+    pub running: bool,
+}
+
+/// The role's server containers under `prefix`, by server slug. A container that still carries a first-start
+/// variable is left out: `database_server.create` owns it until it scrubs it. None without Docker.
+pub fn server_containers(
+    prefix: &str,
+) -> Result<std::collections::BTreeMap<String, ServerContainer>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if !Path::new("/var/run/docker.sock").exists() {
+        return Ok(out);
+    }
+    let names = orbit_docker::container_names(&json!({
+        "labels": role_labels(prefix),
+        "timeout_seconds": 30,
+    }))
+    .map_err(docker)?;
+    for name in names {
+        let read = orbit_docker::container_read(&json!({
+            "name": name,
+            "labels": ["orbit.database.server", "orbit.database.driver"],
+            "timeout_seconds": 30,
+        }));
+        let container = match read {
+            Ok(container) => container,
+            // Removed since the list: no server to report.
+            Err(f) if f.code == "docker.container_missing" => continue,
+            Err(f) => return Err(docker(f)),
+        };
+        let labels = container.labels.unwrap_or_default();
+        // The pre-rename `<prefix>-postgres` container carries no slug; converge adopts it.
+        let Some(slug) = labels.get("orbit.database.server") else {
+            continue;
+        };
+        let running = container.status == "running";
+        if !running && in_first_start(&name, labels.get("orbit.database.driver"))? {
+            continue;
+        }
+        out.insert(slug.clone(), ServerContainer { name, running });
+    }
+    Ok(out)
+}
+
+/// Whether the stopped container `name` still carries a first-start variable of its engine.
+fn in_first_start(name: &str, driver: Option<&String>) -> Result<bool, String> {
+    let Some(driver) = driver.and_then(|d| Driver::parse(d)) else {
+        return Ok(false);
+    };
+    let names = orbit_docker::container_env_names(&json!({"name": name, "timeout_seconds": 30}))
+        .map_err(docker)?;
+    Ok(names.is_some_and(|names| names.iter().any(|n| driver.startup_variable(n))))
+}
+
+/// Starts each server container under `prefix` that is down, on the binds it has, and answers whether it started any.
+pub fn start_stopped(prefix: &str) -> Result<bool, String> {
+    let mut started = false;
+    for (slug, container) in server_containers(prefix)? {
+        if container.running {
+            continue;
+        }
+        orbit_docker::container_restart(&json!({
+            "name": container.name,
+            "timeout_seconds": orbit_proto::database_limits::CONTAINER_COMMAND.as_secs(),
+        }))
+        .map_err(|f| format!("database server {slug}: {}", docker(f)))?;
+        tracing::info!(%slug, "started a database server container that was down");
+        started = true;
+    }
+    Ok(started)
 }
 
 /// One database server container and its data volume.
@@ -895,6 +1014,14 @@ pub fn uninstall(s: &Settings, purge: bool) -> Vec<Step> {
             tag: "database-valkey",
             state: instances::BridgeFirewallState::Absent,
         }),
+        Step::Remove {
+            path: docker_dropin(s),
+        },
+        // Only the role's own file goes. The live kernel value stays until the next boot: another file under
+        // /etc/sysctl.d may still ask for it.
+        Step::Remove {
+            path: nonlocal_bind_file(s),
+        },
     ]
 }
 
@@ -907,9 +1034,9 @@ mod tests {
     fn the_role_installs_docker_and_pins_all_three_engines() {
         let s = settings("orbit-omega");
         let steps = install(&s);
-        assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0], Step::Packages(vec!["docker.io|docker-ce".into()]));
-        assert!(matches!(&steps[1], Step::Service { unit, .. } if unit == "docker.service"));
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[1], Step::Packages(vec!["docker.io|docker-ce".into()]));
+        assert!(matches!(&steps[3], Step::Service { unit, .. } if unit == "docker.service"));
 
         let pg = server(&s, Driver::Pgsql, "main-pg", 5432);
         assert_eq!(pg.container, "orbit-omega-db-main-pg");
@@ -1391,7 +1518,7 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
     fn removal_keeps_data_unless_purged() {
         let s = settings("orbit");
         let kept = uninstall(&s, false);
-        assert_eq!(kept.len(), 4);
+        assert_eq!(kept.len(), 6);
         assert_eq!(
             kept[0],
             Step::DatabaseRemove {
@@ -1430,5 +1557,55 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
                 purge: true
             }
         );
+    }
+
+    /// A server bound to the Instance bridge comes back after a reboot: the kernel lets Docker bind the bridge's address
+    /// before Incus brings it up, Docker starts after Incus, and the role starts a server container that is down.
+    #[test]
+    fn servers_come_back_after_a_reboot() {
+        let s = settings("orbit-omega");
+        let steps = install(&s);
+        assert_eq!(
+            steps[0],
+            Step::Sysctl {
+                owned: Owned::root("/etc/sysctl.d/60-orbit-omega-nonlocal-bind.conf", 0o644),
+                key: "net.ipv4.ip_nonlocal_bind".into(),
+                value: "1".into(),
+            }
+        );
+        let at = |want: &dyn Fn(&Step) -> bool| steps.iter().position(want).unwrap();
+        let dropin = at(&|st| matches!(st, Step::DropIn { .. }));
+        let Step::DropIn { owned, content } = &steps[dropin] else {
+            unreachable!()
+        };
+        assert_eq!(
+            owned.path,
+            "/etc/systemd/system/docker.service.d/orbit-omega-database.conf"
+        );
+        assert!(content.contains("\n[Unit]\n"), "{content}");
+        assert!(content.contains("\nWants=incus.service\n"), "{content}");
+        assert!(content.contains("\nAfter=incus.service\n"), "{content}");
+        let docker = at(&|st| matches!(st, Step::Service { unit, .. } if unit == "docker.service"));
+        let running = at(&|st| {
+            *st == Step::DatabaseServersRunning {
+                prefix: "orbit-omega".into(),
+            }
+        });
+        assert!(dropin < docker && docker < running, "{steps:?}");
+
+        // Removing the role takes its own files and nothing else under /etc/sysctl.d.
+        let removed = uninstall(&s, false);
+        for path in [
+            "/etc/systemd/system/docker.service.d/orbit-omega-database.conf",
+            "/etc/sysctl.d/60-orbit-omega-nonlocal-bind.conf",
+        ] {
+            assert!(
+                removed.contains(&Step::Remove { path: path.into() }),
+                "{path}"
+            );
+        }
+        assert!(!removed.iter().any(
+            |st| matches!(st, Step::Remove { path } if path == "/etc/sysctl.d/60-orbit-nonlocal-bind.conf")
+        ));
     }
 }
