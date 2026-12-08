@@ -7,7 +7,7 @@ use laravel::{
     db::{AnyConnection, Migrations},
 };
 use orbit_extension::{
-    Api, Caller, Extension, Host, HostResult, Refusal, Registry,
+    Api, Caller, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, Refusal, Registry,
     live::{self, Audience, LiveEvent, RecordId},
 };
 use serde::Serialize;
@@ -49,6 +49,18 @@ impl Extension for Probe {
 
     fn migrations(&self) -> Migrations {
         laravel::db::migrations!("database/migrations")
+    }
+
+    fn encrypted_tables(&self) -> &'static [EncryptedTable] {
+        const {
+            &[EncryptedTable::new(
+                "probe_secrets",
+                &[
+                    EncryptedColumn::Text("secret"),
+                    EncryptedColumn::Json("settings"),
+                ],
+            )]
+        }
     }
 
     fn project_settings(&self) -> &'static [&'static str] {

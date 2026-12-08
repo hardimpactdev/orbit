@@ -5,198 +5,54 @@
 //! with the old key still read. When the Gateway starts, [`reencrypt`] writes each of them again
 //! under the current key; after that start the old key can leave `APP_PREVIOUS_KEYS`.
 
-use laravel::crypt::Encryptable;
-use serde_json::Value;
-
-use super::{Encrypted, Result, encrypt, sql};
-
-/// One encrypted column: the query that reads `(rowid, value)` and the one that writes a value
-/// back by rowid.
-struct Column {
-    name: &'static str,
-    select: &'static str,
-    update: &'static str,
-}
-
-/// Database server admin passwords, added after the baseline, so the encrypt-secrets migration never saw them.
-const ADMIN: Column = Column {
-    name: "database_servers.root_password",
-    select: "SELECT rowid, root_password FROM database_servers WHERE root_password IS NOT NULL",
-    update: "UPDATE database_servers SET root_password = ?2 WHERE rowid = ?1",
+use orbit_extension::{
+    EncryptedColumn::{Json, Text},
+    EncryptedTable,
 };
 
-/// Schedule commands and the commands of setup, dev deploy, teardown and production deploy steps, encrypted after the
-/// baseline.
-const LATER_TEXT: [Column; 5] = [
-    Column {
-        name: "project_setup_steps.command",
-        select: "SELECT rowid, command FROM project_setup_steps",
-        update: "UPDATE project_setup_steps SET command = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "instance_deploy_steps.command",
-        select: "SELECT rowid, command FROM instance_deploy_steps",
-        update: "UPDATE instance_deploy_steps SET command = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "schedules.command",
-        select: "SELECT rowid, command FROM schedules",
-        update: "UPDATE schedules SET command = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "project_dev_deploy_steps.command",
-        select: "SELECT rowid, command FROM project_dev_deploy_steps",
-        update: "UPDATE project_dev_deploy_steps SET command = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "project_teardown_steps.command",
-        select: "SELECT rowid, command FROM project_teardown_steps",
-        update: "UPDATE project_teardown_steps SET command = ?2 WHERE rowid = ?1",
-    },
+use super::Result;
+
+const CORE_TABLES: &[EncryptedTable] = &[
+    EncryptedTable::new("database_servers", &[Text("root_password")]),
+    EncryptedTable::new("operation_idempotency_keys", &[Text("secret_verifier")]),
+    EncryptedTable::new("conn_held_sessions", &[Text("token")]),
+    EncryptedTable::new("database_connections", &[Text("password")]),
+    EncryptedTable::new("database_users", &[Text("password")]),
+    EncryptedTable::new("websocket_apps", &[Text("secret")]),
+    EncryptedTable::new("instance_environment", &[Text("value")]),
+    EncryptedTable::new("project_setup_steps", &[Text("command")]),
+    EncryptedTable::new("instance_deploy_steps", &[Text("command")]),
+    EncryptedTable::new("schedules", &[Text("command")]),
+    EncryptedTable::new("project_dev_deploy_steps", &[Text("command")]),
+    EncryptedTable::new("project_teardown_steps", &[Text("command")]),
+    EncryptedTable::new("github_app", &[Text("private_key"), Text("webhook_secret")]),
+    EncryptedTable::new("fleet_ca", &[Text("private_key")]),
+    EncryptedTable::new("node_pki", &[Text("private_key")]),
+    EncryptedTable::new("project_schedules", &[Json("spec")]),
+    EncryptedTable::new("apt_repositories", &[Json("auth")]),
+    EncryptedTable::new("processes", &[Json("spec")]),
+    EncryptedTable::new("project_processes", &[Json("spec")]),
 ];
 
-/// Project schedule specs, which hold commands, added after the baseline.
-const LATER_JSON: Column = Column {
-    name: "project_schedules.spec",
-    select: "SELECT rowid, spec FROM project_schedules",
-    update: "UPDATE project_schedules SET spec = ?2 WHERE rowid = ?1",
-};
-
-/// The text columns: database passwords, WebSocket app secrets and Instance `.env` values.
-const TEXT: [Column; 4] = [
-    Column {
-        name: "database_connections.password",
-        select: "SELECT rowid, password FROM database_connections",
-        update: "UPDATE database_connections SET password = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "database_users.password",
-        select: "SELECT rowid, password FROM database_users",
-        update: "UPDATE database_users SET password = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "websocket_apps.secret",
-        select: "SELECT rowid, secret FROM websocket_apps",
-        update: "UPDATE websocket_apps SET secret = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "instance_environment.value",
-        select: "SELECT rowid, value FROM instance_environment",
-        update: "UPDATE instance_environment SET value = ?2 WHERE rowid = ?1",
-    },
-];
-
-/// The GitHub App's private key and webhook secret, added after the baseline.
-const GITHUB_APP: [Column; 2] = [
-    Column {
-        name: "github_app.private_key",
-        select: "SELECT rowid, private_key FROM github_app",
-        update: "UPDATE github_app SET private_key = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "github_app.webhook_secret",
-        select: "SELECT rowid, webhook_secret FROM github_app WHERE webhook_secret IS NOT NULL",
-        update: "UPDATE github_app SET webhook_secret = ?2 WHERE rowid = ?1",
-    },
-];
-
-/// The Fleet Root CA's key and each node intermediate's key ([`crate::pki`]).
-const PKI: [Column; 2] = [
-    Column {
-        name: "fleet_ca.private_key",
-        select: "SELECT rowid, private_key FROM fleet_ca",
-        update: "UPDATE fleet_ca SET private_key = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "node_pki.private_key",
-        select: "SELECT rowid, private_key FROM node_pki",
-        update: "UPDATE node_pki SET private_key = ?2 WHERE rowid = ?1",
-    },
-];
-
-/// Encrypted idempotency verifiers for endpoints that accept secret fields.
-const IDEMPOTENCY_VERIFIER: Column = Column {
-    name: "operation_idempotency_keys.secret_verifier",
-    select: "SELECT rowid, secret_verifier FROM operation_idempotency_keys WHERE secret_verifier IS NOT NULL",
-    update: "UPDATE operation_idempotency_keys SET secret_verifier = ?2 WHERE rowid = ?1",
-};
-
-/// Until-revoked bearer tokens for held Conn sessions. Issuing and revoking rows may have no token.
-const CONN_TOKEN: Column = Column {
-    name: "conn_held_sessions.token",
-    select: "SELECT rowid, token FROM conn_held_sessions WHERE token IS NOT NULL",
-    update: "UPDATE conn_held_sessions SET token = ?2 WHERE rowid = ?1",
-};
-
-/// Signed apt repository logins, added after the baseline.
-const APT_AUTH: Column = Column {
-    name: "apt_repositories.auth",
-    select: "SELECT rowid, auth FROM apt_repositories WHERE auth IS NOT NULL",
-    update: "UPDATE apt_repositories SET auth = ?2 WHERE rowid = ?1",
-};
-
-/// The JSON columns: Process and Project process specs, which hold environment values.
-const JSON: [Column; 2] = [
-    Column {
-        name: "processes.spec",
-        select: "SELECT rowid, spec FROM processes",
-        update: "UPDATE processes SET spec = ?2 WHERE rowid = ?1",
-    },
-    Column {
-        name: "project_processes.spec",
-        select: "SELECT rowid, spec FROM project_processes",
-        update: "UPDATE project_processes SET spec = ?2 WHERE rowid = ?1",
-    },
-];
-
-fn string_columns() -> impl Iterator<Item = &'static Column> {
-    [&ADMIN, &IDEMPOTENCY_VERIFIER, &CONN_TOKEN]
-        .into_iter()
-        .chain(&TEXT)
-        .chain(&LATER_TEXT)
-        .chain(&GITHUB_APP)
-        .chain(&PKI)
-}
-
-fn json_columns() -> impl Iterator<Item = &'static Column> {
-    [&LATER_JSON, &APT_AUTH].into_iter().chain(&JSON)
-}
-
-/// Encrypts again, with the current key, every value a key in `APP_PREVIOUS_KEYS` encrypted.
-/// Answers how many values it wrote. A value no key decrypts fails the whole run.
+/// Rewrites values encrypted with previous keys, including data owned by disabled extensions.
+/// Returns the number of values rewritten. An unreadable value fails the whole run.
 pub async fn reencrypt() -> Result<usize> {
-    crate::db::transaction(async |_| {
+    crate::db::transaction(async |tx| {
         let mut written = 0;
-        for column in string_columns() {
-            written += column.reencrypt::<String>().await?;
+        for table in CORE_TABLES {
+            written += table
+                .rotate_keys(tx)
+                .await
+                .map_err(|error| laravel::Error::msg(error.to_string()))?;
         }
-        for column in json_columns() {
-            written += column.reencrypt::<Value>().await?;
+        for extension in crate::extensions::registry().iter() {
+            written += extension.rotate_keys(tx).await.map_err(|error| {
+                laravel::Error::msg(format!("rotate keys for {}: {error}", extension.slug()))
+            })?;
         }
         Ok(written)
     })
     .await
-}
-
-impl Column {
-    async fn reencrypt<T: Encryptable>(&self) -> Result<usize> {
-        let mut written = 0;
-        for row in sql(self.select)?.select().await? {
-            let rowid: i64 = row.try_get(0)?;
-            let value: Encrypted<T> = row
-                .try_get(1)
-                .map_err(|err| err.context(format!("decrypt {}", self.name)))?;
-            if value.uses_previous_key() {
-                sql(self.update)?
-                    .bind(rowid)
-                    .bind(&encrypt(value.into_inner()).await?)
-                    .update()
-                    .await?;
-                written += 1;
-            }
-        }
-        Ok(written)
-    }
 }
 
 #[cfg(test)]
@@ -207,10 +63,13 @@ mod tests {
     use laravel::Application;
     use laravel::config::Env;
     use laravel::crypt::{Cipher, Encrypter};
-    use serde_json::{Map, json};
+    use serde_json::{Map, Value, json};
 
     use super::*;
-    use crate::db::{self, databases as ddb, instances as idb, processes as pdb, projects};
+    use crate::db::{
+        self, Encrypted, databases as ddb, encrypt, instances as idb, processes as pdb, projects,
+        sql,
+    };
 
     #[laravel::test(app = crate::app::testing)]
     async fn rotation_covers_every_encrypted_column_in_the_schema() {
@@ -232,10 +91,28 @@ mod tests {
                 }
             }
         }
-        let registered: BTreeMap<_, _> = string_columns()
-            .map(|column| (column.name.to_owned(), "String".to_owned()))
-            .chain(json_columns().map(|column| (column.name.to_owned(), "Value".to_owned())))
-            .collect();
+        let tables = CORE_TABLES.iter().chain(
+            crate::extensions::registry()
+                .iter()
+                .flat_map(|extension| extension.encrypted_tables()),
+        );
+        let mut registered = BTreeMap::new();
+        for table in tables {
+            for column in table.columns {
+                let (name, kind) = match column {
+                    Text(name) => (name, "String"),
+                    Json(name) => (name, "Value"),
+                    _ => panic!("unknown encrypted column type"),
+                };
+                assert!(
+                    registered
+                        .insert(format!("{}.{name}", table.name), kind.to_owned())
+                        .is_none(),
+                    "duplicate encrypted column {}.{name}",
+                    table.name
+                );
+            }
+        }
         assert_eq!(registered, expected);
     }
 
@@ -354,9 +231,16 @@ mod tests {
     /// Every stored secret value, as the raw text the database file holds.
     async fn stored() -> Vec<String> {
         let mut out = Vec::new();
-        for column in TEXT.iter().chain(&JSON) {
-            for row in sql(column.select).unwrap().select().await.unwrap() {
-                out.push(row.try_get::<String>(1).unwrap());
+        for select in [
+            "SELECT password FROM database_connections",
+            "SELECT password FROM database_users",
+            "SELECT secret FROM websocket_apps",
+            "SELECT value FROM instance_environment",
+            "SELECT spec FROM processes",
+            "SELECT spec FROM project_processes",
+        ] {
+            for row in sql(select).unwrap().select().await.unwrap() {
+                out.push(row.try_get::<String>(0).unwrap());
             }
         }
         out
@@ -430,6 +314,117 @@ mod tests {
         .create()
     }
 
+    const PROBE_SECRETS: [&str; 2] = [
+        "SELECT secret, settings FROM probe_secrets",
+        "SELECT secret, settings FROM probe_dependent_secrets",
+    ];
+
+    async fn rotation_ciphertexts() -> Vec<String> {
+        let mut values = vec![
+            sql("SELECT private_key FROM github_app")
+                .unwrap()
+                .scalar::<String>()
+                .await
+                .unwrap()
+                .unwrap(),
+        ];
+        for select in PROBE_SECRETS {
+            let rows = sql(select).unwrap().select().await.unwrap();
+            values.push(rows[0].try_get::<String>(0).unwrap());
+            values.push(rows[0].try_get::<String>(1).unwrap());
+        }
+        values
+    }
+
+    #[test]
+    fn extension_key_rotation_covers_both_switch_states_and_rolls_back_on_bad_ciphertext() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let unknown = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let unreadable = Encrypter::new(unknown, Cipher::Aes256Cbc)
+            .unwrap()
+            .encrypt_string(r#"{"token":"unreadable-fixture-token"}"#)
+            .unwrap();
+        let settings = json!({"token": "probe-fixture-token"});
+
+        let first = gateway(&path, &old, None);
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let registry = crate::extensions::registry();
+            let switches = db::extensions::Store;
+            registry.enable("probe", &switches).await.unwrap();
+            registry.enable("probe-dependent", &switches).await.unwrap();
+            for insert in [
+                "INSERT INTO probe_secrets (secret, settings) VALUES (?1, ?2)",
+                "INSERT INTO probe_dependent_secrets (secret, settings) VALUES (?1, ?2)",
+            ] {
+                sql(insert)
+                    .unwrap()
+                    .bind(encrypt("probe-fixture-secret".to_owned()).await.unwrap())
+                    .bind(encrypt(settings.clone()).await.unwrap())
+                    .statement()
+                    .await
+                    .unwrap();
+            }
+            registry
+                .disable("probe-dependent", &switches)
+                .await
+                .unwrap();
+            assert!(
+                db::github::insert_app(&github_identity(), "app-key-plain", None, Utc::now())
+                    .await
+                    .unwrap()
+            );
+        }));
+
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert_eq!(db::extensions::enabled().await.unwrap(), ["probe"]);
+            let good: String = sql(PROBE_SECRETS[1])
+                .unwrap()
+                .select()
+                .await
+                .unwrap()[0]
+                .try_get(1)
+                .unwrap();
+            let update = "UPDATE probe_dependent_secrets SET settings = ?1";
+            sql(update)
+                .unwrap()
+                .bind(&unreadable)
+                .statement()
+                .await
+                .unwrap();
+
+            let before = rotation_ciphertexts().await;
+            let error = reencrypt().await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "rotate keys for probe-dependent: could not decrypt probe_dependent_secrets.settings"
+            );
+            assert_eq!(rotation_ciphertexts().await, before);
+
+            sql(update).unwrap().bind(good).statement().await.unwrap();
+            assert_eq!(reencrypt().await.unwrap(), 5);
+            assert_eq!(reencrypt().await.unwrap(), 0);
+        }));
+
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            assert_eq!(db::extensions::enabled().await.unwrap(), ["probe"]);
+            for select in PROBE_SECRETS {
+                let rows = sql(select).unwrap().select().await.unwrap();
+                let secret: Encrypted<String> = rows[0].try_get(0).unwrap();
+                let stored_settings: Encrypted<Value> = rows[0].try_get(1).unwrap();
+                assert_eq!(secret.as_str(), "probe-fixture-secret");
+                assert_eq!(stored_settings.into_inner(), settings);
+            }
+            let app = db::github::app().await.unwrap().unwrap();
+            assert_eq!(app.private_key.as_str(), "app-key-plain");
+        }));
+    }
+
     #[test]
     fn held_conn_tokens_move_to_the_new_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -488,8 +483,11 @@ mod tests {
             assert_no_plaintext(&stored().await);
             let admin = ddb::root_password(1, "admin-plain").await.unwrap();
             assert_eq!(admin.as_str(), "admin-plain");
-            let raw: String = sql(ADMIN.select).unwrap().select().await.unwrap()[0]
-                .try_get(1)
+            let raw: String = sql("SELECT root_password FROM database_servers")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
                 .unwrap();
             assert!(!raw.contains("admin-plain"));
             assert!(
@@ -502,8 +500,11 @@ mod tests {
                 .await
                 .unwrap()
             );
-            let raw: String = sql(GITHUB_APP[0].select).unwrap().select().await.unwrap()[0]
-                .try_get(1)
+            let raw: String = sql("SELECT private_key FROM github_app")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
                 .unwrap();
             assert!(!raw.contains("app-key-plain"));
         }));
@@ -562,8 +563,11 @@ mod tests {
             )
             .await
             .unwrap();
-            let raw: String = sql(APT_AUTH.select).unwrap().select().await.unwrap()[0]
-                .try_get(1)
+            let raw: String = sql("SELECT auth FROM apt_repositories")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
                 .unwrap();
             assert!(!raw.contains("apt-secret-plain"));
         }));

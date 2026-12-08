@@ -3150,6 +3150,7 @@ dependencies = [
 name = "orbit-ext-probe-dependent"
 version = "0.1.0"
 dependencies = [
+ "laravel-rust",
  "orbit-extension",
 ]
 

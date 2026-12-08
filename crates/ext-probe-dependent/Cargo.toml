@@ -7,6 +7,7 @@ publish = false
 description = "A test-only extension that depends on the probe extension."
 
 [dependencies]
+laravel-rust.workspace = true
 orbit-extension = { path = "../extension" }
 
 [lints]

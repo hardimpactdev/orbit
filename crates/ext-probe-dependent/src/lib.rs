@@ -1,7 +1,8 @@
 //! A test-only extension that depends on the `probe` extension, to prove the dependency rules of the switch. The
 //! Gateway registers it only in its tests.
 
-use orbit_extension::{Extension, Registry};
+use laravel::db::Migrations;
+use orbit_extension::{EncryptedColumn, EncryptedTable, Extension, Registry};
 
 /// The switch slug.
 pub const SLUG: &str = "probe-dependent";
@@ -20,6 +21,22 @@ impl Extension for ProbeDependent {
 
     fn dependencies(&self) -> &'static [&'static str] {
         &["probe"]
+    }
+
+    fn migrations(&self) -> Migrations {
+        laravel::db::migrations!("database/migrations")
+    }
+
+    fn encrypted_tables(&self) -> &'static [EncryptedTable] {
+        const {
+            &[EncryptedTable::new(
+                "probe_dependent_secrets",
+                &[
+                    EncryptedColumn::Text("secret"),
+                    EncryptedColumn::Json("settings"),
+                ],
+            )]
+        }
     }
 }
 

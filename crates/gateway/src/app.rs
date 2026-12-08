@@ -677,6 +677,8 @@ mod tests {
             "DROP TABLE node_pki".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE probe_project_settings".to_owned(),
+            "DROP TABLE probe_secrets".to_owned(),
+            "DROP TABLE probe_dependent_secrets".to_owned(),
         ];
         for (name, on) in RECORD_TRIGGERS {
             statements.push(format!(

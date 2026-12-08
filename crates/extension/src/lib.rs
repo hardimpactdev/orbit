@@ -11,13 +11,14 @@
 
 mod host;
 pub mod live;
+mod rotation;
 
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use laravel::db::Migrations;
+use laravel::db::{AnyTransaction, Migrations};
 
 mod api;
 pub use api::{Api, Operation};
@@ -28,6 +29,7 @@ pub use host::{
     HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts,
     ProjectFacts, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess,
 };
+pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 
 /// The peer identity established by the Gateway for the current request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +158,30 @@ pub trait Extension: Send + Sync + 'static {
     /// Use unique names that sort after any migrations they depend on.
     fn migrations(&self) -> Migrations {
         Migrations::default()
+    }
+
+    /// Extension-owned SQLite tables with columns encrypted by `APP_KEY`.
+    fn encrypted_tables(&self) -> &'static [EncryptedTable] {
+        &[]
+    }
+
+    /// Re-encrypts values written with a previous key and returns the number of values rewritten.
+    /// The Gateway calls this inside its rotation transaction even while the extension is disabled.
+    ///
+    /// # Errors
+    ///
+    /// An unreadable value or failed write aborts the Gateway's entire rotation transaction.
+    fn rotate_keys<'a>(
+        &'a self,
+        tx: &'a mut AnyTransaction<'_>,
+    ) -> BoxFuture<'a, Result<usize, KeyRotationError>> {
+        Box::pin(async move {
+            let mut written = 0;
+            for table in self.encrypted_tables() {
+                written += table.rotate_keys(tx).await?;
+            }
+            Ok(written)
+        })
     }
 
     /// Wire field names the extension owns on Project reads and updates while enabled.
