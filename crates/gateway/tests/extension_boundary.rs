@@ -181,3 +181,33 @@ fn no_core_crate_pulls_extension_source_in_by_path() {
         }
     }
 }
+
+#[test]
+fn no_core_node_role_names_an_extension_workload() {
+    let core_roles = orbit_proto::ROLES
+        .iter()
+        .chain(orbit_proto::SINGLETON_ROLES)
+        .chain(orbit_proto::IMMUTABLE_ROLES)
+        .copied()
+        .chain(
+            orbit_proto::ROLE_CONFLICT_PAIRS
+                .iter()
+                .flat_map(|&(a, b)| [a, b]),
+        );
+    let workloads = [
+        "ci-runner",
+        "metrics",
+        "analytics",
+        "ai-router",
+        "vault",
+        "tasks",
+        "conn",
+        "documents",
+    ];
+    for role in core_roles {
+        assert!(
+            !workloads.contains(&role),
+            "core node role {role} names an extension workload; use an extension-managed Docker Process"
+        );
+    }
+}
