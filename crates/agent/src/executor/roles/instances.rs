@@ -414,8 +414,6 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         guard_acl: access::guard_acl(s),
         allowed_bridge_ports: access::bridge_ports(s, flavor),
         isolated: flavor == Flavor::Development,
-        role_marks: s.role_marks(),
-        postgres_port: s.postgres_port,
         address_problems: s.address_problems(),
     })));
     steps.push(Step::InstanceImage(Box::new(ImageBuild::from_settings(
@@ -600,13 +598,22 @@ pub fn host_free(local: &orbit_incus::Local, r: &Removal) -> Result<(), String> 
 
 /// Removes the project (its images and default profile with it), the pool when it carries the role's owner key, the
 /// pool's folder `<folder>/pool` and `<folder>` unless the node mounts it, the guard ACL and the bridge once nothing uses
-/// them, and with the bridge every ufw rule commented `<bridge>-*`. An operator's pool, its folder and Incus stay. Incus
-/// itself refuses to delete a project or pool still in use. Answers whether anything changed.
+/// them, and (on shared hosts with an active external UFW) the bridge's static coexistence rules. An operator's pool,
+/// its folder and Incus stay. Incus itself refuses to delete a project or pool still in use. Answers whether anything
+/// changed.
 ///
 /// # Errors
 ///
 /// An Incus call or a folder removal that fails.
-pub fn host_remove(local: &orbit_incus::Local, r: &Removal, ufw: &str) -> Result<bool, String> {
+pub fn host_remove(local: &orbit_incus::Local, r: &Removal) -> Result<bool, String> {
+    host_remove_with(local, r, orbit_firewall::ufw_shim::remove_bridge)
+}
+
+fn host_remove_with(
+    local: &orbit_incus::Local,
+    r: &Removal,
+    remove_ufw_bridge: impl FnOnce(&str) -> Result<bool, String>,
+) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_secs(REMOVAL_SECS);
     let read = |path: &str| {
         local
@@ -692,7 +699,7 @@ pub fn host_remove(local: &orbit_incus::Local, r: &Removal, ufw: &str) -> Result
         change("DELETE", &network, None)?;
         changed = true;
     }
-    if read(&network)?.is_none() && revoke_prefix(&r.bridge, "", ufw)? {
+    if read(&network)?.is_none() && remove_ufw_bridge(&r.bridge)? {
         changed = true;
     }
     Ok(changed)
@@ -755,31 +762,9 @@ pub struct Host {
     /// map instead, as Orbit's do: every release of an Instance mounts its one shared volume, which Incus maps to a
     /// single ID map.
     pub isolated: bool,
-    /// Where the agent records installed roles (`/var/lib/<prefix>/agent/roles`), so converging the bridge also admits
-    /// bridge-reachable roles (`websocket`, `database`) that were added before the container host.
-    pub role_marks: String,
-    /// The node's PostgreSQL port, for admitting `database` when it was added before the container host.
-    pub postgres_port: u16,
     /// Where the agent records development containers it could not pin ([`crate::executor::roles::Settings::address_problems`]):
     /// the drift check names each, and converge retries it.
     pub address_problems: String,
-}
-
-/// A role's ufw rule on the node's Instance bridge, commented `<bridge>-<tag>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BridgeFirewall {
-    pub bridge: String,
-    pub tag: &'static str,
-    pub state: BridgeFirewallState,
-}
-
-/// Desired state of a role's bridge ufw rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BridgeFirewallState {
-    /// Admit TCP traffic from the bridge to the bridge's own address on `port`, when the bridge exists.
-    Present { port: u16 },
-    /// Remove any rule commented `<bridge>-<tag>`.
-    Absent,
 }
 
 /// Orbit's Instance restrictions on the project: only this bridge, only isolated unprivileged containers, no VMs. Backups
@@ -1011,12 +996,7 @@ pub fn converge(
     changes += orbit_incus::network_ensure(&bridge_order(&host.bridge, &address)).map_err(incus)?;
     let gateway = address.split('/').next().unwrap_or_default();
     let cidr = network_cidr(&address)?;
-    if admit_bridge(&host.bridge, gateway, "ufw")? {
-        changes += 1;
-    }
-    let installed = crate::executor::role::installed_roles(&host.role_marks);
-    let extra = bridge_role_rules(&host.bridge, gateway, &installed, host.postgres_port);
-    if !extra.is_empty() && admit(&host.bridge, extra, "ufw")? {
+    if orbit_firewall::ufw_shim::ensure_bridge(&host.bridge)? {
         changes += 1;
     }
     if egress::converge(&host.egress, &host.bridge, gateway, &cidr, full)? {
@@ -1464,331 +1444,6 @@ fn zfs_dataset_exists(dataset: &str) -> Result<bool, String> {
     ))
 }
 
-/// The ufw rules a container bridge needs, as Orbit's `task-container-host-prepare.yml` adds them
-/// for an Instance host (`container_dns: false`): DHCP from the bridge, and forwarding of the
-/// bridge's traffic. Containers get no DNS; the egress proxy resolves names (`egress::ufw_rule`
-/// adds `<bridge>-egress`). Each is `(what, arguments)`; its comment is `<bridge>-<what>`.
-pub fn ufw_rules(bridge: &str, _gateway: &str) -> Vec<(&'static str, Vec<String>)> {
-    let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    vec![
-        (
-            "dhcp",
-            args(&[
-                "allow", "in", "on", bridge, "proto", "udp", "from", "any", "port", "68", "to",
-                "any", "port", "67",
-            ]),
-        ),
-        ("forward", args(&["route", "allow", "in", "on", bridge])),
-    ]
-}
-
-/// One ufw rule admitting TCP traffic from `bridge` to `gateway` on `port`, commented `<bridge>-<what>`.
-pub fn bridge_tcp_rule(
-    bridge: &str,
-    gateway: &str,
-    what: &'static str,
-    port: u16,
-) -> (&'static str, Vec<String>) {
-    let (_, args) = bridge_tcp_rule_owned(bridge, gateway, what, port);
-    (what, args)
-}
-
-/// Owned variant of [`bridge_tcp_rule`] for per-resource comment tags such as `database-server-<slug>`.
-pub fn bridge_tcp_rule_owned(
-    bridge: &str,
-    gateway: &str,
-    what: impl Into<String>,
-    port: u16,
-) -> (String, Vec<String>) {
-    let port = port.to_string();
-    (
-        what.into(),
-        [
-            "allow", "in", "on", bridge, "to", gateway, "port", &port, "proto", "tcp",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
-    )
-}
-
-/// Bridge ufw rules for roles already installed on the node when the container host converges after them.
-/// Database server rules are per-server (`database-server-<slug>`) and converged separately from recorded servers.
-pub fn bridge_role_rules(
-    bridge: &str,
-    gateway: &str,
-    installed_roles: &[String],
-    _postgres_port: u16,
-) -> Vec<(&'static str, Vec<String>)> {
-    let mut rules = Vec::new();
-    if installed_roles.iter().any(|r| r == "websocket") {
-        rules.push(bridge_tcp_rule(
-            bridge,
-            gateway,
-            "websocket",
-            access::INSTANCE_REVERB_PORT,
-        ));
-    }
-    rules
-}
-
-/// Runs `ufw` with `args`. Returns `Ok(None)` when `ufw` is not installed (`NotFound`).
-fn run_ufw(ufw: &str, args: &[&str]) -> Result<Option<String>, String> {
-    let out = match std::process::Command::new(ufw).args(args).output() {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("ufw: {e}")),
-    };
-    if out.status.success() {
-        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
-    } else {
-        Err(format!(
-            "ufw exited with {}: {}",
-            out.status,
-            orbit_redact::redact_tail(&String::from_utf8_lossy(&out.stderr), 5)
-        ))
-    }
-}
-
-/// Extracts the exact comment from a `ufw show added` line (`ufw ... comment '<comment>'`).
-fn added_line_comment(line: &str) -> Option<&str> {
-    let trimmed = line.trim_end();
-    let rest = trimmed.strip_suffix('\'')?;
-    let (_, comment) = rest.rsplit_once(" comment '")?;
-    Some(comment)
-}
-
-/// Whether a `ufw show added` line carries the exact comment `comment`.
-fn added_line_has_comment(line: &str, comment: &str) -> bool {
-    added_line_comment(line) == Some(comment)
-}
-
-/// Extracts the rule number and exact comment from one `ufw status numbered` line, such as
-/// `[ 6] 10.253.0.1 8443/tcp on orbitinst0 ALLOW IN Anywhere # orbitinst0-websocket`.
-fn parse_numbered_comment(line: &str) -> Option<(u32, &str)> {
-    let rest = line.trim_start().strip_prefix('[')?;
-    let (num, tail) = rest.split_once(']')?;
-    let number: u32 = num.trim().parse().ok()?;
-    let (_, comment) = tail.rsplit_once(" # ")?;
-    Some((number, comment.trim_end()))
-}
-
-/// Whether a `ufw show added` line already matches the destination address and port of `rule` (so a changed bridge
-/// subnet or service port replaces the stale rule instead of skipping it by comment alone).
-fn added_line_matches_rule(line: &str, rule: &[String]) -> bool {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    let has_pair = |key: &str, value: &str| {
-        tokens
-            .windows(2)
-            .any(|pair| pair[0] == key && pair[1] == value)
-    };
-    for pair in rule.windows(2) {
-        if matches!(pair[0].as_str(), "on" | "to" | "port" | "proto")
-            && !has_pair(&pair[0], &pair[1])
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// Converts a `ufw show added` line (`ufw <spec> comment '<comment>'`) into arguments for `ufw --force delete ...`.
-fn delete_args_from_added(line: &str, comment: &str) -> Option<Vec<String>> {
-    let body = line
-        .trim()
-        .strip_prefix("ufw ")?
-        .strip_suffix(&format!(" comment '{comment}'"))?;
-    let mut args: Vec<String> = vec!["--force".into(), "delete".into()];
-    args.extend(body.split_whitespace().map(str::to_owned));
-    args.push("comment".into());
-    args.push(comment.to_owned());
-    Some(args)
-}
-
-/// On a node whose ufw is active (it denies incoming and routed traffic by default, as on a node shared with the running
-/// Orbit), adds each of [`ufw_rules`] that `ufw show added` lacks by its comment. Answers whether it added one. `ufw` is
-/// the program to run.
-pub fn admit_bridge(bridge: &str, gateway: &str, ufw: &str) -> Result<bool, String> {
-    admit(bridge, ufw_rules(bridge, gateway), ufw)
-}
-
-/// Adds each of `rules` that `ufw show added` lacks (or whose destination/port drifted) by its comment `<bridge>-<what>`,
-/// on a node whose ufw is active. Answers whether anything changed.
-pub fn admit<S: AsRef<str>>(
-    bridge: &str,
-    rules: Vec<(S, Vec<String>)>,
-    ufw: &str,
-) -> Result<bool, String> {
-    let Ok(Some(status)) = run_ufw(ufw, &["status"]) else {
-        return Ok(false);
-    };
-    if !status.lines().any(|l| l.trim() == "Status: active") {
-        return Ok(false);
-    }
-    let Some(added) = run_ufw(ufw, &["show", "added"])? else {
-        return Ok(false);
-    };
-    let mut changed = false;
-    for (what, rule) in rules {
-        let what = what.as_ref();
-        let comment = format!("{bridge}-{what}");
-        let existing: Vec<&str> = added
-            .lines()
-            .filter(|line| added_line_has_comment(line, &comment))
-            .collect();
-        if existing.len() == 1 && added_line_matches_rule(existing[0], &rule) {
-            continue;
-        }
-        if !existing.is_empty() {
-            revoke(bridge, what, ufw)?;
-        }
-        let mut args: Vec<&str> = rule.iter().map(String::as_str).collect();
-        args.extend(["comment", comment.as_str()]);
-        run_ufw(ufw, &args)?;
-        changed = true;
-    }
-    Ok(changed)
-}
-
-/// The comments of the rules `ufw show added` lists, on a node whose ufw is active; `None` when ufw is absent or not
-/// active, as [`admit`] then adds no rule.
-pub fn active_comments(ufw: &str) -> Result<Option<BTreeSet<String>>, String> {
-    let Ok(Some(status)) = run_ufw(ufw, &["status"]) else {
-        return Ok(None);
-    };
-    if !status.lines().any(|l| l.trim() == "Status: active") {
-        return Ok(None);
-    }
-    Ok(run_ufw(ufw, &["show", "added"])?.map(|added| {
-        added
-            .lines()
-            .filter_map(added_line_comment)
-            .map(str::to_owned)
-            .collect()
-    }))
-}
-
-/// Removes every ufw rule whose comment satisfies `matches`. Works when ufw is active
-/// (`status numbered` + `--force delete <n>`, highest first) and when ufw is inactive
-/// (`show added` + `--force delete <spec>`), and returns `Ok(false)` when ufw is absent.
-fn revoke_matching(ufw: &str, matches: impl Fn(&str) -> bool) -> Result<bool, String> {
-    let Ok(Some(numbered)) = run_ufw(ufw, &["status", "numbered"]) else {
-        return Ok(false);
-    };
-    if numbered.lines().any(|l| l.trim() == "Status: active") {
-        let mut numbers: Vec<u32> = numbered
-            .lines()
-            .filter_map(parse_numbered_comment)
-            .filter(|(_, c)| matches(c))
-            .map(|(n, _)| n)
-            .collect();
-        numbers.sort_unstable_by(|a, b| b.cmp(a));
-        for n in &numbers {
-            let num = n.to_string();
-            run_ufw(ufw, &["--force", "delete", &num])?;
-        }
-        return Ok(!numbers.is_empty());
-    }
-    let Some(added) = run_ufw(ufw, &["show", "added"])? else {
-        return Ok(false);
-    };
-    let mut changed = false;
-    for line in added.lines() {
-        let Some(comment) = added_line_comment(line) else {
-            continue;
-        };
-        if !matches(comment) {
-            continue;
-        }
-        if let Some(args) = delete_args_from_added(line, comment) {
-            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_ufw(ufw, &argv)?;
-            changed = true;
-        }
-    }
-    Ok(changed)
-}
-
-/// Removes every ufw rule whose comment is `<bridge>-<what>`. Answers whether any rule was removed.
-/// Works when ufw is active (`status numbered` + `--force delete <n>`, highest first) and when ufw is inactive
-/// (`show added` + `--force delete <spec>`), and returns `Ok(false)` when ufw is absent.
-pub fn revoke(bridge: &str, what: &str, ufw: &str) -> Result<bool, String> {
-    let comment = format!("{bridge}-{what}");
-    revoke_matching(ufw, |c| c == comment)
-}
-
-/// Removes every ufw rule whose comment starts with `<bridge>-<prefix>`.
-pub fn revoke_prefix(bridge: &str, prefix: &str, ufw: &str) -> Result<bool, String> {
-    let full = format!("{bridge}-{prefix}");
-    revoke_matching(ufw, |c| c.starts_with(&full))
-}
-
-/// Removes every ufw rule whose comment is `<bridge>-<prefix><name>` for a `name` that `keep` does not hold.
-pub fn revoke_prefix_except(
-    bridge: &str,
-    prefix: &str,
-    keep: &BTreeSet<&str>,
-    ufw: &str,
-) -> Result<bool, String> {
-    let full = format!("{bridge}-{prefix}");
-    revoke_matching(ufw, |c| {
-        c.strip_prefix(&full)
-            .is_some_and(|name| !keep.contains(name))
-    })
-}
-
-/// Revokes `<bridge>-<what>` only if its added rule targets `port` (used to migrate a legacy
-/// driver-only database rule when creating a server on that same port without clobbering another
-/// server on a different port).
-pub fn revoke_if_port_matches(
-    bridge: &str,
-    what: &str,
-    port: u16,
-    ufw: &str,
-) -> Result<bool, String> {
-    let Some(added) = run_ufw(ufw, &["show", "added"])? else {
-        return Ok(false);
-    };
-    let comment = format!("{bridge}-{what}");
-    let port_str = port.to_string();
-    let matches_port = added.lines().any(|line| {
-        if !added_line_has_comment(line, &comment) {
-            return false;
-        }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        tokens
-            .windows(2)
-            .any(|pair| pair[0] == "port" && pair[1] == port_str)
-    });
-    if !matches_port {
-        return Ok(false);
-    }
-    revoke(bridge, what, ufw)
-}
-
-/// Applies one [`BridgeFirewall`] step: admits the TCP rule on the bridge when the bridge exists and ufw is active, or
-/// revokes it by comment.
-pub fn apply_bridge_firewall(rule: &BridgeFirewall, ufw: &str) -> Result<bool, String> {
-    match rule.state {
-        BridgeFirewallState::Present { port } => {
-            let Some(gateway) = access::bridge_gateway_for(&rule.bridge)? else {
-                return Ok(false);
-            };
-            admit(
-                &rule.bridge,
-                vec![bridge_tcp_rule(
-                    &rule.bridge,
-                    &gateway.to_string(),
-                    rule.tag,
-                    port,
-                )],
-                ufw,
-            )
-        }
-        BridgeFirewallState::Absent => revoke(&rule.bridge, rule.tag, ufw),
-    }
-}
-
 /// The type of the filesystem at `path`, as `stat -f` names it.
 fn filesystem(path: &str) -> Option<String> {
     let out = std::process::Command::new("stat")
@@ -2004,234 +1659,6 @@ mod tests {
         assert_ne!(digest(base), digest(changed_script));
     }
 
-    /// Runs `body` with stub `incus`, `ufw` and `systemd-detect-virt` first on `PATH`. The stubs log every call to
-    /// `<dir>/log`; `ufw` keeps its rules in `<dir>/rules`, one `ufw <rule> comment '<c>'` line each, as `ufw show added`
-    /// prints them.
-    fn with_stubs(dir: &std::path::Path, body: &str, args: &[&str]) -> (String, String) {
-        use std::os::unix::fs::PermissionsExt;
-        let stub = |name: &str, script: &str| {
-            let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\nd={}\n{script}", dir.display())).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        stub(
-            "incus",
-            r#"echo "incus $*" >> "$d/log"
-case "$1 $2" in
-"storage list") echo 'omega-instances,zfs' ;;
-"network get") echo 10.253.9.1/24 ;;
-"network show") [ -e "$d/bridge-gone" ] && exit 1; echo 'used_by: []' ;;
-"storage show") [ -e "$d/pool" ] || exit 1; cat "$d/pool" ;;
-"storage get") [ -e "$d/pool-owned" ] && echo true ;;
-"storage delete") rm "$d/pool" ;;
-"project show") exit 1 ;;
-"list "*) ;;
-esac
-exit 0
-"#,
-        );
-        stub(
-            "ufw",
-            r#"echo "ufw $*" >> "$d/log"
-touch "$d/rules"
-case "$*" in
-status) if [ -e "$d/ufw-inactive" ]; then echo 'Status: inactive'; else echo 'Status: active'; fi ;;
-"show added") cat "$d/rules" ;;
-"status numbered")
-   if [ -e "$d/ufw-inactive" ]; then
-     echo 'Status: inactive'
-   else
-     echo 'Status: active'
-     n=0; while IFS= read -r l; do n=$((n+1)); c=${l##*comment \'}; echo "[ $n] x ALLOW IN y # ${c%\'}"; done < "$d/rules"
-   fi ;;
-"--force delete "[0-9]*) sed -i "${3}d" "$d/rules" ;;
-"--force delete "*)
-   last=; for a in "$@"; do last=$a; done
-   grep -v " comment '$last'$" "$d/rules" > "$d/rules.tmp" || true
-   mv "$d/rules.tmp" "$d/rules" ;;
-*) last=; for a in "$@"; do prev=$last; last=$a; done
-   rule=$(printf '%s ' "$@" | sed 's/ comment .*//'); echo "ufw $rule comment '$last'" >> "$d/rules" ;;
-esac
-"#,
-        );
-        stub("systemd-detect-virt", "exit 1\n");
-        stub("mountpoint", "[ -e \"$d/mounted\" ]\n");
-        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
-        let out = std::process::Command::new("sh")
-            .args(["-c", body, "sh"])
-            .args(args)
-            .env("PATH", path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
-        std::fs::remove_file(dir.join("log")).ok();
-        (String::from_utf8_lossy(&out.stdout).into_owned(), log)
-    }
-
-    #[test]
-    fn an_active_ufw_admits_the_bridge_once_and_removal_takes_the_rules() {
-        let dir = std::env::temp_dir().join(format!("orbit-host-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let s = settings("omega");
-        let f = Flavor::Development;
-        let (project, bridge) = (project(&s, f), bridge(&s));
-        // The stubs alone; the host side runs in Rust against the stub `ufw`.
-        with_stubs(&dir, "true", &[]);
-        let ufw = dir.join("ufw");
-        let ufw = ufw.to_str().unwrap();
-        assert_eq!(admit_bridge(&bridge, "10.253.9.1", ufw), Ok(true));
-        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
-        std::fs::remove_file(dir.join("log")).ok();
-        let added: Vec<&str> = log
-            .lines()
-            .filter(|l| l.starts_with("ufw ") && l.contains(" comment "))
-            .collect();
-        assert_eq!(
-            added,
-            [
-                "ufw allow in on omegainst0 proto udp from any port 68 to any port 67 comment omegainst0-dhcp",
-                "ufw route allow in on omegainst0 comment omegainst0-forward",
-            ]
-        );
-        // A second run finds every rule by its comment and adds none.
-        assert_eq!(admit_bridge(&bridge, "10.253.9.1", ufw), Ok(false));
-        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
-        std::fs::remove_file(dir.join("log")).ok();
-        assert!(!log.contains(" comment "), "{log}");
-        // Another rule of the node's stays when the bridge goes, while per-server database rules
-        // whose slugs contain digits are removed with the rest of the bridge rules.
-        let rules = dir.join("rules");
-        let mut kept = std::fs::read_to_string(&rules).unwrap();
-        kept.insert_str(0, "ufw allow 22/tcp comment 'orbit:ssh'\n");
-        kept.push_str(
-            "ufw allow in on omegainst0 to 10.253.9.1 port 5432 proto tcp comment 'omegainst0-database-server-pg-18'\n",
-        );
-        kept.push_str(
-            "ufw allow in on omegainst0 to 10.253.9.1 port 3306 proto tcp comment 'omegainst0-database-server-mysql84'\n",
-        );
-        std::fs::write(&rules, &kept).unwrap();
-        // An Incus without the bridge: removal takes every `<bridge>-*` rule.
-        let incus = orbit_incus::fake::Fake::new();
-        let removal = Removal {
-            project: project.clone(),
-            bridge: bridge.clone(),
-            pool: pool(&s, f),
-            owner: pool_owner(&s),
-            folder: dir.join("no-folder").display().to_string(),
-            guard_acl: String::new(),
-        };
-        let local = orbit_incus::Local::at(&incus.socket());
-        assert_eq!(host_remove(&local, &removal, ufw), Ok(true));
-        assert_eq!(
-            std::fs::read_to_string(&rules).unwrap(),
-            "ufw allow 22/tcp comment 'orbit:ssh'\n"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn bridge_service_rules_admit_replace_and_revoke_idempotently() {
-        let dir = std::env::temp_dir().join(format!("orbit-ufw-svc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        with_stubs(&dir, "true", &[]);
-        let ufw = dir.join("ufw");
-        let ufw = ufw.to_str().unwrap();
-        let rules_file = dir.join("rules");
-        let bridge = "omegainst0";
-
-        // Add base bridge rules plus websocket (8443), database (5432), and a foreign rule.
-        std::fs::write(&rules_file, "ufw allow 22/tcp comment 'orbit:ssh'\n").unwrap();
-        assert_eq!(admit_bridge(bridge, "10.253.9.1", ufw), Ok(true));
-        let ws_rule = bridge_tcp_rule(bridge, "10.253.9.1", "websocket", 8443);
-        let db_rule = bridge_tcp_rule(bridge, "10.253.9.1", "database", 5432);
-        assert_eq!(
-            admit(bridge, vec![ws_rule.clone(), db_rule.clone()], ufw),
-            Ok(true)
-        );
-
-        // Second admit is a no-op (idempotent).
-        std::fs::remove_file(dir.join("log")).ok();
-        assert_eq!(admit(bridge, vec![ws_rule, db_rule], ufw), Ok(false));
-        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
-        assert!(
-            !log.contains(" comment "),
-            "unexpected add on repeat: {log}"
-        );
-
-        // A changed gateway IP or port replaces the stale rule under the same comment.
-        let ws_moved = bridge_tcp_rule(bridge, "10.253.10.1", "websocket", 8443);
-        assert_eq!(admit(bridge, vec![ws_moved], ufw), Ok(true));
-        let stored = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(stored.contains("to 10.253.10.1 port 8443"), "{stored}");
-        assert!(!stored.contains("to 10.253.9.1 port 8443"), "{stored}");
-
-        // Revoking websocket removes only omegainst0-websocket, never omegainst0-database or other rules.
-        assert_eq!(revoke(bridge, "websocket", ufw), Ok(true));
-        let stored = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(!stored.contains("omegainst0-websocket"), "{stored}");
-        assert!(stored.contains("omegainst0-database"), "{stored}");
-        assert!(stored.contains("omegainst0-dhcp"), "{stored}");
-        assert!(stored.contains("orbit:ssh"), "{stored}");
-
-        // Second revoke is a no-op (idempotent).
-        assert_eq!(revoke(bridge, "websocket", ufw), Ok(false));
-
-        // Revoking while ufw is inactive still removes the stored rule from `ufw show added`.
-        std::fs::write(dir.join("ufw-inactive"), "").unwrap();
-        assert_eq!(revoke(bridge, "database", ufw), Ok(true));
-        let stored = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(!stored.contains("omegainst0-database"), "{stored}");
-        assert!(stored.contains("orbit:ssh"), "{stored}");
-        assert_eq!(revoke(bridge, "database", ufw), Ok(false));
-
-        // Missing ufw binary is a clean no-op.
-        assert_eq!(
-            revoke(bridge, "websocket", "/nonexistent/ufw-binary"),
-            Ok(false)
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn bridge_role_rules_cover_roles_installed_before_the_bridge() {
-        let installed = vec!["database".into(), "websocket".into()];
-        let rules = bridge_role_rules("orbitinst0", "10.253.0.1", &installed, 5433);
-        assert_eq!(
-            rules,
-            vec![bridge_tcp_rule(
-                "orbitinst0",
-                "10.253.0.1",
-                "websocket",
-                8443
-            )]
-        );
-        assert!(
-            bridge_role_rules("orbitinst0", "10.253.0.1", &["app-dev".into()], 5432).is_empty()
-        );
-    }
-
-    #[test]
-    fn numbered_status_parser_extracts_exact_comments() {
-        assert_eq!(
-            parse_numbered_comment(
-                "[ 6] 10.253.0.1 8443/tcp on orbitinst0 ALLOW IN    Anywhere                   # orbitinst0-websocket"
-            ),
-            Some((6, "orbitinst0-websocket"))
-        );
-        assert_eq!(
-            parse_numbered_comment(
-                "[10] Anywhere (v6)              ALLOW FWD   Anywhere (v6) on orbitinst0 # orbitinst0-forward"
-            ),
-            Some((10, "orbitinst0-forward"))
-        );
-        assert_eq!(parse_numbered_comment("Status: active"), None);
-    }
-
     /// Runs the image build with a stub `incus` whose build container has no DNS and whose `apt-get update` fails
     /// `apt_failures` times before it reaches the archive (through the proxy), and a stub `sleep`. Answers the exit
     /// status, stdout, stderr and the `incus` calls.
@@ -2375,7 +1802,6 @@ exit 0
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("instance-pool");
         std::fs::create_dir_all(folder.join("pool")).unwrap();
-        let ufw = dir.path().join("no-ufw").display().to_string();
         let (incus, r) = host_fixture(&folder);
         let local = orbit_incus::Local::at(&incus.socket());
         let pool_path = format!("/1.0/storage-pools/{}", r.pool);
@@ -2389,26 +1815,25 @@ exit 0
         };
         // An operator's pool (no owner key) stays, with its folder.
         incus.insert(&pool_path, pool_doc(&r.owner, false, &[]));
-        assert_eq!(host_remove(&local, &r, &ufw), Ok(false));
+        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(false));
         assert!(deleted(&incus).is_empty());
         assert!(folder.join("pool").exists());
         // The role's own pool goes, and its folder with it.
         incus.insert(&pool_path, pool_doc(&r.owner, true, &[]));
-        assert_eq!(host_remove(&local, &r, &ufw), Ok(true));
+        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(true));
         assert_eq!(deleted(&incus), std::slice::from_ref(&pool_path));
         assert!(!folder.exists());
         // A second run has nothing left to do.
-        assert_eq!(host_remove(&local, &r, &ufw), Ok(false));
+        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(false));
         // A run that stopped after the pool went leaves `<folder>/pool`; the next run takes it.
         std::fs::create_dir_all(folder.join("pool")).unwrap();
-        assert_eq!(host_remove(&local, &r, &ufw), Ok(true));
+        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(true));
         assert!(!folder.exists());
     }
 
     #[test]
     fn removal_empties_and_deletes_the_project_then_the_unused_acl_and_bridge() {
         let dir = tempfile::tempdir().unwrap();
-        let ufw = dir.path().join("no-ufw").display().to_string();
         let (incus, r) = host_fixture(&dir.path().join("none"));
         let local = orbit_incus::Local::at(&incus.socket());
         incus.insert(
@@ -2435,7 +1860,7 @@ exit 0
             &format!("/1.0/networks/{}", r.bridge),
             json!({"name": r.bridge, "used_by": []}),
         );
-        assert_eq!(host_remove(&local, &r, &ufw), Ok(true));
+        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(true));
         let writes: Vec<(String, String)> = incus
             .calls()
             .into_iter()
@@ -2468,7 +1893,7 @@ exit 0
             &format!("/1.0/networks/{}", r.bridge),
             json!({"name": r.bridge, "used_by": ["/1.0/instances/web?project=default"]}),
         );
-        assert_eq!(host_remove(&local, &r, &ufw), Ok(false));
+        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(false));
         assert!(incus.calls().iter().all(|c| c.method == "GET"));
     }
 
@@ -2667,8 +2092,6 @@ exit 0
             guard_acl: "orbit-instances".into(),
             allowed_bridge_ports: [1025, 3128].into(),
             isolated: true,
-            role_marks: s.role_marks(),
-            postgres_port: s.postgres_port,
             address_problems: s.address_problems(),
         };
         let real = profile(&host, Some("http://10.253.0.1:3128"));

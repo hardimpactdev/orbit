@@ -6,8 +6,8 @@
 //! itself, as the release Tool `mailpit` from its pinned upstream tarball, and runs it as `<prefix>-mailpit.service`:
 //!
 //! - SMTP on the bridge's own address at `ORBIT_MAILPIT_SMTP_PORT` (default 1025), which only the node's containers
-//!   reach. The bridge's address is chosen when the container host converges, so [`bind`] reads it then and writes it
-//!   into `/etc/<prefix>/mailpit.env`, with a ufw rule `<bridge>-mail` on a node whose ufw is active.
+//!   reach (guarded by Incus NIC ACLs and Orbit's netlink firewall floor). The bridge's address is chosen when the
+//!   container host converges, so [`bind`] reads it then and writes it into `/etc/<prefix>/mailpit.env`.
 //! - The web UI and API on the node's loopback at `ORBIT_MAILPIT_UI_PORT` (default 8025). The Gateway records a Route
 //!   for it; `route.caddy_converge` serves that Route like any other, with upstream `127.0.0.1:<ui port>`.
 //!
@@ -71,12 +71,6 @@ pub fn environment(bind: &Bind, gateway: &str) -> String {
     )
 }
 
-/// The ufw rule that lets the node's containers reach SMTP on the bridge's address (comment `<bridge>-mail`, which
-/// `mailpit::uninstall` and the container host's removal remove).
-pub fn ufw_rule(bind: &Bind, gateway: &str) -> (&'static str, Vec<String>) {
-    instances::bridge_tcp_rule(&bind.bridge, gateway, "mail", bind.smtp_port)
-}
-
 pub fn install(s: &Settings) -> Vec<Step> {
     let effective = s.effective();
     let s = &effective;
@@ -122,11 +116,6 @@ pub fn install(s: &Settings) -> Vec<Step> {
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::RemoveUnit { unit: unit(s) },
-        Step::BridgeFirewall(instances::BridgeFirewall {
-            bridge: instances::bridge(s),
-            tag: "mail",
-            state: instances::BridgeFirewallState::Absent,
-        }),
         Step::Remove {
             path: environment_file(s),
         },
@@ -203,33 +192,5 @@ mod tests {
             ],
             reload_when: vec![],
         }));
-    }
-
-    #[test]
-    fn the_mail_rule_admits_only_smtp_on_the_bridge_address() {
-        let s = settings("orbit");
-        let Some(Step::MailpitBind(bind)) = install(&s)
-            .into_iter()
-            .find(|st| matches!(st, Step::MailpitBind(_)))
-        else {
-            panic!("no bind step");
-        };
-        assert_eq!(
-            ufw_rule(&bind, "10.253.0.1"),
-            (
-                "mail",
-                "allow in on orbitinst0 to 10.253.0.1 port 1025 proto tcp"
-                    .split(' ')
-                    .map(str::to_owned)
-                    .collect()
-            )
-        );
-        assert!(
-            uninstall(&s).contains(&Step::BridgeFirewall(instances::BridgeFirewall {
-                bridge: "orbitinst0".into(),
-                tag: "mail",
-                state: instances::BridgeFirewallState::Absent,
-            }))
-        );
     }
 }

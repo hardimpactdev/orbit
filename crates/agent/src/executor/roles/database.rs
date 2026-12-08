@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Owned, Settings, Step, instances, pins};
+use super::{Owned, Settings, Step, pins};
 
 /// Orbit's `DatabaseServerProcess::POSTGRES_INITDB_ARGS`.
 const INITDB_ARGS: &str = "--auth-local=peer --auth-host=scram-sha-256";
@@ -275,139 +275,6 @@ pub fn first_start_dir(s: &Settings) -> String {
     format!("/run/{}/database", s.prefix)
 }
 
-/// Legacy driver-only ufw comment tags before per-server rules (`database-server-<slug>`).
-pub const LEGACY_UFW_TAGS: &[&str] = &["database", "database-mysql", "database-valkey"];
-
-/// Prefix for per-server database ufw rule tags (`<bridge>-database-server-<slug>`).
-pub const SERVER_UFW_TAG_PREFIX: &str = "database-server-";
-
-/// Legacy driver-only ufw comment tag for `driver`.
-pub const fn legacy_ufw_tag(driver: Driver) -> &'static str {
-    match driver {
-        Driver::Pgsql => "database",
-        Driver::Mysql => "database-mysql",
-        Driver::Redis => "database-valkey",
-    }
-}
-
-/// Per-server ufw tag (`database-server-<slug>`), never colliding with legacy driver-only tags.
-pub fn ufw_tag_for(slug: &str) -> String {
-    format!("{SERVER_UFW_TAG_PREFIX}{slug}")
-}
-
-/// The ufw rule that lets Instance containers reach one database server on the bridge's address
-/// (comment `<bridge>-database-server-<slug>`).
-pub fn ufw_rule_for(s: &Settings, gateway: &str, slug: &str, port: u16) -> (String, Vec<String>) {
-    instances::bridge_tcp_rule_owned(&instances::bridge(s), gateway, ufw_tag_for(slug), port)
-}
-
-/// Admits the per-server ufw bridge rule for `slug` on `port`, and migrates away a legacy
-/// driver-only rule for `driver` when it targets that same port.
-pub fn admit_server_ufw(
-    s: &Settings,
-    gateway: &str,
-    slug: &str,
-    driver: Driver,
-    port: u16,
-    ufw: &str,
-) -> Result<bool, String> {
-    let bridge = instances::bridge(s);
-    let mut changed = instances::admit(&bridge, vec![ufw_rule_for(s, gateway, slug, port)], ufw)?;
-    if instances::revoke_if_port_matches(&bridge, legacy_ufw_tag(driver), port, ufw)? {
-        changed = true;
-    }
-    Ok(changed)
-}
-
-/// Removes the per-server ufw bridge rule for `slug` (`<bridge>-database-server-<slug>`).
-pub fn revoke_server_ufw(s: &Settings, slug: &str, ufw: &str) -> Result<bool, String> {
-    instances::revoke(&instances::bridge(s), &ufw_tag_for(slug), ufw)
-}
-
-/// Converges the per-server ufw bridge rules to the Gateway's records, then migrates away the old driver-only rules
-/// (`database`, `database-mysql`, `database-valkey`). `servers` is every server the Gateway records on the node, with
-/// its port and status, as the converge read them at its start; `active` is the node's active servers file
-/// ([`active_servers_file`]).
-///
-/// A server in the snapshot that the active list names gets its rule: only a server that runs and answers is
-/// reachable from Instances. The rule of a server stays when the active list names it now, when the snapshot records
-/// it pending, or when its create runs ([`begin_create`]): a create that finished or started during a long converge
-/// is not in the snapshot, and its create admits its own rule. Every other per-server rule goes: a server whose create
-/// failed (its port may belong to another host service) and a server the Gateway does not record.
-///
-/// The active list and the running creates are read, and the rules revoked, under the active list's lock, which a
-/// create takes once it holds its own lock and a create and a destroy take to record their outcome. So a create
-/// either shows as running or admits its rule after the revoke.
-pub fn converge_servers_ufw(
-    s: &Settings,
-    gateway: &str,
-    servers: &[(&str, u16, Recorded)],
-    active: &str,
-    ufw: &str,
-) -> Result<bool, String> {
-    let _lock = lock_active(active)?;
-    let live = read_active(active)?.unwrap_or_default();
-    let creating = creating(active)?;
-    let bridge = instances::bridge(s);
-    let rules: Vec<(String, Vec<String>)> = servers
-        .iter()
-        .filter(|(slug, _, _)| live.contains(*slug))
-        .map(|&(slug, port, _)| ufw_rule_for(s, gateway, slug, port))
-        .collect();
-    let keep: BTreeSet<&str> = live
-        .iter()
-        .chain(&creating)
-        .map(String::as_str)
-        .chain(
-            servers
-                .iter()
-                .filter(|(_, _, recorded)| *recorded == Recorded::Pending)
-                .map(|(slug, _, _)| *slug),
-        )
-        .collect();
-    let mut changed = instances::revoke_prefix_except(&bridge, SERVER_UFW_TAG_PREFIX, &keep, ufw)?;
-    if !rules.is_empty() && instances::admit(&bridge, rules, ufw)? {
-        changed = true;
-    }
-    for &legacy in LEGACY_UFW_TAGS {
-        if instances::revoke(&bridge, legacy, ufw)? {
-            changed = true;
-        }
-    }
-    Ok(changed)
-}
-
-/// The active servers among `active` whose bridge rule ufw lacks, on a node whose Instance bridge exists and whose ufw
-/// is active; [`converge_servers_ufw`] adds them again. Empty where no rule is needed.
-pub fn servers_without_bridge_rule(
-    prefix: &str,
-    active: &BTreeSet<String>,
-    ufw: &str,
-) -> Result<BTreeSet<String>, String> {
-    let bridge = instances::bridge_for_prefix(prefix);
-    if active.is_empty() || super::access::bridge_gateway_for(&bridge)?.is_none() {
-        return Ok(BTreeSet::new());
-    }
-    missing_bridge_rules(&bridge, active, ufw)
-}
-
-/// The servers among `active` whose rule `<bridge>-database-server-<slug>` ufw lacks; empty when ufw is absent or
-/// inactive, as [`instances::admit`] then adds none.
-fn missing_bridge_rules(
-    bridge: &str,
-    active: &BTreeSet<String>,
-    ufw: &str,
-) -> Result<BTreeSet<String>, String> {
-    let Some(comments) = instances::active_comments(ufw)? else {
-        return Ok(BTreeSet::new());
-    };
-    Ok(active
-        .iter()
-        .filter(|slug| !comments.contains(&format!("{bridge}-{}", ufw_tag_for(slug))))
-        .cloned()
-        .collect())
-}
-
 /// The kernel setting that lets Docker publish a server on an address the node does not hold yet.
 const NONLOCAL_BIND: &str = "net.ipv4.ip_nonlocal_bind";
 
@@ -482,7 +349,7 @@ pub fn read_active(path: &str) -> Result<Option<BTreeSet<String>>, String> {
     }
 }
 
-/// Takes the lock of the active servers file `path`, which every change of the list and [`converge_servers_ufw`] hold.
+/// Takes the lock of the active servers file `path`, which every change of the list holds.
 fn lock_active(path: &str) -> Result<orbit_host::FileLock, String> {
     if let Some(folder) = Path::new(path).parent() {
         std::fs::create_dir_all(folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
@@ -509,56 +376,6 @@ pub fn update_active(path: &str, change: impl FnOnce(&mut BTreeSet<String>)) -> 
     let bytes = serde_json::to_vec(&active).map_err(|e| e.to_string())?;
     std::fs::write(&staged, bytes).map_err(|e| format!("write {staged}: {e}"))?;
     std::fs::rename(&staged, path).map_err(|e| format!("rename {staged}: {e}"))
-}
-
-/// The folder of the locks that running server creates hold, next to the active servers file `path`.
-fn creates_dir(path: &str) -> String {
-    format!("{path}.creating")
-}
-
-/// Marks a `database_server.create` of `slug` as running until the returned lock drops, so [`converge_servers_ufw`]
-/// keeps the bridge rule the create admits. The lock is a `flock`, so a create that dies leaves no mark.
-///
-/// The create takes its own lock first and then passes through the active list's lock: a converge that holds the
-/// active list's lock either sees the create's lock, or the create admits its rule only after the converge revoked.
-pub fn begin_create(path: &str, slug: &str) -> Result<orbit_host::FileLock, String> {
-    let dir = creates_dir(path);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create {dir}: {e}"))?;
-    let lock = orbit_host::lock_exclusive(
-        &orbit_host::NodeSystem::new(),
-        &format!("{dir}/{slug}.lock"),
-        orbit_host::LOCK_WAIT,
-    )
-    .map_err(|f| format!("{}: {}", f.code, f.detail))?;
-    drop(lock_active(path)?);
-    Ok(lock)
-}
-
-/// The servers whose create runs ([`begin_create`]): each lock in [`creates_dir`] that another holder keeps.
-fn creating(path: &str) -> Result<BTreeSet<String>, String> {
-    let dir = creates_dir(path);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(format!("read {dir}: {e}")),
-    };
-    let mut running = BTreeSet::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read {dir}: {e}"))?;
-        let name = entry.file_name();
-        let Some(slug) = name.to_str().and_then(|n| n.strip_suffix(".lock")) else {
-            continue;
-        };
-        let lock = format!("{dir}/{slug}.lock");
-        match orbit_host::lock_exclusive(&orbit_host::NodeSystem::new(), &lock, Duration::ZERO) {
-            Ok(_free) => {}
-            Err(f) if f.code == "host.lock_busy" => {
-                running.insert(slug.to_owned());
-            }
-            Err(f) => return Err(format!("{}: {}", f.code, f.detail)),
-        }
-    }
-    Ok(running)
 }
 
 /// What `node.converge` learns of each server the Gateway records on the node: its slug and whether the Gateway
@@ -1095,18 +912,12 @@ impl Drop for FirstStart {
     }
 }
 
-/// Removes every database server container owned by this node's database role and every
-/// per-server bridge ufw rule. With `purge`, removes every data volume labelled with the role
-/// and prefix too.
+/// Removes every database server container owned by this node's database role. With `purge`, removes
+/// every data volume labelled with the role and prefix too.
 pub fn remove_all(prefix: &str, purge: bool) -> Result<bool, String> {
-    let mut ufw_changed = instances::revoke_prefix(
-        &instances::bridge_for_prefix(prefix),
-        SERVER_UFW_TAG_PREFIX,
-        "ufw",
-    )?;
     // Without Docker there is no server to remove.
     if !Path::new("/var/run/docker.sock").exists() {
-        return Ok(ufw_changed);
+        return Ok(false);
     }
     let labels = role_labels(prefix);
     let mut changes = 0_u32;
@@ -1151,10 +962,7 @@ pub fn remove_all(prefix: &str, purge: bool) -> Result<bool, String> {
             .map_err(docker)?;
         }
     }
-    if changes > 0 {
-        ufw_changed = true;
-    }
-    Ok(ufw_changed)
+    Ok(changes > 0)
 }
 
 /// Waits until the engine itself answers its protocol at `address`. A TCP connect alone is not
@@ -1234,30 +1042,13 @@ fn answers_valkey(address: &SocketAddr) -> bool {
         && (line.starts_with("+PONG") || line.starts_with("-NOAUTH"))
 }
 
-/// Removes every server container of the role and its bridge ufw rules. Data volumes stay unless
-/// `purge`.
+/// Removes every server container of the role. Data volumes stay unless `purge`.
 pub fn uninstall(s: &Settings, purge: bool) -> Vec<Step> {
-    let bridge = instances::bridge(s);
     vec![
         Step::DatabaseRemove {
             prefix: s.prefix.clone(),
             purge,
         },
-        Step::BridgeFirewall(instances::BridgeFirewall {
-            bridge: bridge.clone(),
-            tag: "database",
-            state: instances::BridgeFirewallState::Absent,
-        }),
-        Step::BridgeFirewall(instances::BridgeFirewall {
-            bridge: bridge.clone(),
-            tag: "database-mysql",
-            state: instances::BridgeFirewallState::Absent,
-        }),
-        Step::BridgeFirewall(instances::BridgeFirewall {
-            bridge,
-            tag: "database-valkey",
-            state: instances::BridgeFirewallState::Absent,
-        }),
         Step::Remove {
             path: docker_dropin(s),
         },
@@ -1439,268 +1230,6 @@ mod tests {
         let vk = server(&s, Driver::Redis, "main-vk", 6379);
         assert_eq!(vk.container, "orbit-omega-db-main-vk");
         assert!(vk.image.starts_with("valkey/valkey@sha256:"));
-    }
-
-    /// A fake `ufw` in `dir` that keeps its rules in `dir/rules`, one `ufw allow ... comment '<c>'` line each, and
-    /// answers as an active ufw.
-    fn fake_ufw(dir: &Path) -> String {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let ufw_path = dir.join("ufw");
-        let script = format!(
-            r#"#!/bin/sh
-d={}
-touch "$d/rules"
-case "$*" in
-status) echo 'Status: active' ;;
-"show added") cat "$d/rules" ;;
-"status numbered")
-  echo 'Status: active'
-  n=0
-  while IFS= read -r l; do
-    n=$((n+1))
-    c=${{l##*comment \'}}
-    echo "[ $n] x ALLOW IN y # ${{c%\'}}"
-  done < "$d/rules" ;;
-"--force delete "[0-9]*) sed -i "${{3}}d" "$d/rules" ;;
-allow*)
-  out=ufw
-  while [ $# -gt 0 ]; do
-    if [ "$1" = "comment" ]; then out="$out comment '$2'"; shift 2; else out="$out $1"; shift; fi
-  done
-  echo "$out" >> "$d/rules" ;;
-esac
-"#,
-            dir.display()
-        );
-        std::fs::write(&ufw_path, script).unwrap();
-        std::fs::set_permissions(&ufw_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        ufw_path.to_str().unwrap().to_owned()
-    }
-
-    /// Only a server the node runs is reachable from Instances: a failed server's port may belong to another host
-    /// service. A pending server whose create still runs keeps what its create admitted.
-    #[test]
-    fn converge_opens_the_bridge_only_for_active_servers() {
-        let dir = tempfile::tempdir().unwrap();
-        let ufw = fake_ufw(dir.path());
-        let s = settings("orbit");
-        let rules_file = dir.path().join("rules");
-        // A failed server's rule from its create, a creating server's rule, and one of a server the Gateway forgot.
-        std::fs::write(
-            &rules_file,
-            "\
-ufw allow in on orbitinst0 to 10.253.0.1 port 5433 proto tcp comment 'orbitinst0-database-server-broken'
-ufw allow in on orbitinst0 to 10.253.0.1 port 5434 proto tcp comment 'orbitinst0-database-server-creating'
-ufw allow in on orbitinst0 to 10.253.0.1 port 5435 proto tcp comment 'orbitinst0-database-server-gone'
-ufw allow in on orbitinst0 to 10.253.0.1 port 8443 proto tcp comment 'orbitinst0-websocket'
-",
-        )
-        .unwrap();
-        let active = dir.path().join("database-servers.json");
-        let active = active.to_str().unwrap();
-        update_active(active, |a| {
-            a.insert("main".into());
-        })
-        .unwrap();
-        assert!(
-            converge_servers_ufw(
-                &s,
-                "10.253.0.1",
-                &[
-                    ("main", 5432, Recorded::Active),
-                    ("broken", 5433, Recorded::Inactive),
-                    ("creating", 5434, Recorded::Pending),
-                    ("idle", 5436, Recorded::Pending),
-                ],
-                active,
-                &ufw,
-            )
-            .unwrap()
-        );
-        let rules = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(
-            rules.contains("port 5432 proto tcp comment 'orbitinst0-database-server-main'"),
-            "{rules}"
-        );
-        assert!(!rules.contains("database-server-broken"), "{rules}");
-        assert!(!rules.contains("database-server-gone"), "{rules}");
-        assert!(
-            rules.contains("comment 'orbitinst0-database-server-creating'"),
-            "{rules}"
-        );
-        assert!(!rules.contains("database-server-idle"), "{rules}");
-        assert!(rules.contains("comment 'orbitinst0-websocket'"), "{rules}");
-    }
-
-    /// A long `node.converge` read the Gateway's servers at its start. A create that finished since is active but not
-    /// in that snapshot, and a create that runs now has opened its rule: both rules stay. A failed server's rule goes.
-    #[test]
-    fn converge_keeps_the_rules_of_creates_that_finished_or_run_during_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let ufw = fake_ufw(dir.path());
-        let s = settings("orbit");
-        let rules_file = dir.path().join("rules");
-        std::fs::write(
-            &rules_file,
-            "\
-ufw allow in on orbitinst0 to 10.253.0.1 port 5432 proto tcp comment 'orbitinst0-database-server-main'
-ufw allow in on orbitinst0 to 10.253.0.1 port 5433 proto tcp comment 'orbitinst0-database-server-broken'
-ufw allow in on orbitinst0 to 10.253.0.1 port 5434 proto tcp comment 'orbitinst0-database-server-finished'
-ufw allow in on orbitinst0 to 10.253.0.1 port 5435 proto tcp comment 'orbitinst0-database-server-running'
-",
-        )
-        .unwrap();
-        let active = dir.path().join("database-servers.json");
-        let active = active.to_str().unwrap();
-        update_active(active, |a| {
-            a.insert("main".into());
-        })
-        .unwrap();
-        let snapshot = [
-            ("main", 5432, Recorded::Active),
-            ("broken", 5433, Recorded::Inactive),
-        ];
-
-        // `finished` became active after the snapshot; `running` is still being created.
-        drop(begin_create(active, "finished").unwrap());
-        update_active(active, |a| {
-            a.insert("finished".into());
-        })
-        .unwrap();
-        let running = begin_create(active, "running").unwrap();
-
-        converge_servers_ufw(&s, "10.253.0.1", &snapshot, active, &ufw).unwrap();
-        let rules = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(
-            rules.contains("comment 'orbitinst0-database-server-main'"),
-            "{rules}"
-        );
-        assert!(
-            rules.contains("comment 'orbitinst0-database-server-finished'"),
-            "{rules}"
-        );
-        assert!(
-            rules.contains("comment 'orbitinst0-database-server-running'"),
-            "{rules}"
-        );
-        assert!(!rules.contains("database-server-broken"), "{rules}");
-
-        // The create of `running` fails and ends without recording it active: the next converge closes its rule.
-        drop(running);
-        converge_servers_ufw(&s, "10.253.0.1", &snapshot, active, &ufw).unwrap();
-        let rules = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(!rules.contains("database-server-running"), "{rules}");
-        assert!(
-            rules.contains("comment 'orbitinst0-database-server-finished'"),
-            "{rules}"
-        );
-    }
-
-    /// An active server whose bridge rule is gone is named, so drift makes `node.converge` add it again.
-    #[test]
-    fn an_active_server_without_its_bridge_rule_is_named() {
-        let dir = tempfile::tempdir().unwrap();
-        let ufw = fake_ufw(dir.path());
-        std::fs::write(
-            dir.path().join("rules"),
-            "ufw allow in on orbitinst0 to 10.253.0.1 port 5432 proto tcp comment 'orbitinst0-database-server-main'\n",
-        )
-        .unwrap();
-        assert_eq!(
-            missing_bridge_rules("orbitinst0", &slugs(&["main", "vk"]), &ufw),
-            Ok(slugs(&["vk"]))
-        );
-        assert_eq!(
-            missing_bridge_rules("orbitinst0", &slugs(&["main"]), &ufw),
-            Ok(BTreeSet::new())
-        );
-    }
-
-    #[test]
-    fn per_server_ufw_rules_do_not_overwrite_each_other_and_migrate_legacy_driver_rules() {
-        let dir = tempfile::tempdir().unwrap();
-        let ufw = fake_ufw(dir.path());
-        let ufw = ufw.as_str();
-
-        let s = settings("orbit");
-        let rules_file = dir.path().join("rules");
-
-        // Seed legacy driver-only rules (5432 for pgsql, 3306 for mysql, 6379 for valkey)
-        // plus an unrelated websocket rule that must stay intact.
-        std::fs::write(
-            &rules_file,
-            "\
-ufw allow in on orbitinst0 to 10.253.0.1 port 8443 proto tcp comment 'orbitinst0-websocket'
-ufw allow in on orbitinst0 to 10.253.0.1 port 5432 proto tcp comment 'orbitinst0-database'
-ufw allow in on orbitinst0 to 10.253.0.1 port 3306 proto tcp comment 'orbitinst0-database-mysql'
-ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0-database-valkey'
-",
-        )
-        .unwrap();
-
-        // Two PostgreSQL servers on different ports keep both rules without overwriting each other.
-        assert!(admit_server_ufw(&s, "10.253.0.1", "pg-a", Driver::Pgsql, 5432, ufw).unwrap());
-        assert!(admit_server_ufw(&s, "10.253.0.1", "pg-b", Driver::Pgsql, 5433, ufw).unwrap());
-        // A server literally named "mysql" does not collide with the legacy "database-mysql" tag.
-        assert!(admit_server_ufw(&s, "10.253.0.1", "mysql", Driver::Mysql, 3307, ufw).unwrap());
-
-        let after_admit = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(
-            after_admit.contains("port 5432 proto tcp comment 'orbitinst0-database-server-pg-a'")
-        );
-        assert!(
-            after_admit.contains("port 5433 proto tcp comment 'orbitinst0-database-server-pg-b'")
-        );
-        assert!(
-            after_admit.contains("port 3307 proto tcp comment 'orbitinst0-database-server-mysql'")
-        );
-        // Matching-port legacy pgsql rule (5432) migrated away; non-matching-port mysql (3306) stayed until converge.
-        assert!(!after_admit.contains("comment 'orbitinst0-database'\n"));
-        assert!(after_admit.contains("comment 'orbitinst0-database-mysql'\n"));
-
-        // Converge keeps all active servers (including custom ports) and migrates remaining legacy driver rules.
-        let all_active = dir.path().join("database-servers.json");
-        let all_active = all_active.to_str().unwrap();
-        update_active(all_active, |a| {
-            a.extend(["pg-a", "pg-b", "mysql"].map(String::from))
-        })
-        .unwrap();
-        assert!(
-            converge_servers_ufw(
-                &s,
-                "10.253.0.1",
-                &[
-                    ("pg-a", 5432, Recorded::Active),
-                    ("pg-b", 5433, Recorded::Active),
-                    ("mysql", 3307, Recorded::Active),
-                ],
-                all_active,
-                ufw,
-            )
-            .unwrap()
-        );
-        let after_converge = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(after_converge.contains("comment 'orbitinst0-database-server-pg-a'"));
-        assert!(after_converge.contains("comment 'orbitinst0-database-server-pg-b'"));
-        assert!(after_converge.contains("comment 'orbitinst0-database-server-mysql'"));
-        assert!(!after_converge.contains("comment 'orbitinst0-database'\n"));
-        assert!(!after_converge.contains("comment 'orbitinst0-database-mysql'\n"));
-        assert!(!after_converge.contains("comment 'orbitinst0-database-valkey'\n"));
-        assert!(after_converge.contains("comment 'orbitinst0-websocket'"));
-
-        // Destroying pg-b removes only pg-b's rule.
-        assert!(revoke_server_ufw(&s, "pg-b", ufw).unwrap());
-        let after_destroy = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(after_destroy.contains("comment 'orbitinst0-database-server-pg-a'"));
-        assert!(!after_destroy.contains("comment 'orbitinst0-database-server-pg-b'"));
-        assert!(after_destroy.contains("comment 'orbitinst0-database-server-mysql'"));
-
-        // Role uninstall prefix revoke clears all remaining database-server-* rules without touching websocket.
-        assert!(instances::revoke_prefix("orbitinst0", SERVER_UFW_TAG_PREFIX, ufw).unwrap());
-        let after_uninstall = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(!after_uninstall.contains("database-server-"));
-        assert!(after_uninstall.contains("comment 'orbitinst0-websocket'"));
     }
 
     #[test]
@@ -2065,37 +1594,13 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
     fn removal_keeps_data_unless_purged() {
         let s = settings("orbit");
         let kept = uninstall(&s, false);
-        assert_eq!(kept.len(), 6);
+        assert_eq!(kept.len(), 3);
         assert_eq!(
             kept[0],
             Step::DatabaseRemove {
                 prefix: "orbit".into(),
                 purge: false
             }
-        );
-        assert_eq!(
-            kept[1],
-            Step::BridgeFirewall(instances::BridgeFirewall {
-                bridge: "orbitinst0".into(),
-                tag: "database",
-                state: instances::BridgeFirewallState::Absent,
-            })
-        );
-        assert_eq!(
-            kept[2],
-            Step::BridgeFirewall(instances::BridgeFirewall {
-                bridge: "orbitinst0".into(),
-                tag: "database-mysql",
-                state: instances::BridgeFirewallState::Absent,
-            })
-        );
-        assert_eq!(
-            kept[3],
-            Step::BridgeFirewall(instances::BridgeFirewall {
-                bridge: "orbitinst0".into(),
-                tag: "database-valkey",
-                state: instances::BridgeFirewallState::Absent,
-            })
         );
         assert_eq!(
             uninstall(&s, true)[0],

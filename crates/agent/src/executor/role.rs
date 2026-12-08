@@ -162,6 +162,7 @@ pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
         &roles::install(role, &s),
         &mut roles::Run::default(),
     )?;
+    super::firewall::sync(&s)?;
     Ok(report(role, "installed", steps))
 }
 
@@ -234,6 +235,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     } else {
         None
     };
+    super::firewall::sync(s)?;
     let mut out = report(role, "removed", steps);
     if let Some(vpn) = vpn {
         out["vpn"] = vpn;

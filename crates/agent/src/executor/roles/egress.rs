@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::{Owned, Settings, Step, check, instances, runner, script};
+use super::{Owned, Settings, Step, check, runner, script};
 
 const MASK_SCRIPT: &str = include_str!("../../../../../node/scripts/squid-mask.sh");
 
@@ -423,22 +423,6 @@ pub fn render_proxy_unit(cfg: &Config) -> String {
     )
 }
 
-/// The UFW rule admitting containers on `bridge` to Squid at `<gateway>:<port>` (comment
-/// `<bridge>-egress`, removed by the container host's removal when the bridge goes).
-pub fn ufw_rule(bridge: &str, gateway: &str, port: u16) -> (&'static str, Vec<String>) {
-    let port = port.to_string();
-    (
-        "egress",
-        [
-            "allow", "in", "on", bridge, "proto", "tcp", "from", "any", "to", gateway, "port",
-            &port,
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect(),
-    )
-}
-
 /// File changes written during one [`converge`] call before reconciling the egress units.
 #[derive(Debug, Default, Clone, Copy)]
 struct FileChanges {
@@ -531,8 +515,8 @@ where
     Ok(changed)
 }
 
-/// Converges the nftables table, Squid configuration, both systemd units, and the bridge UFW
-/// rule, then verifies that Squid is listening on `<gateway>:<port>` and both units are active.
+/// Converges the nftables table, Squid configuration, and both systemd units, then verifies that
+/// Squid is listening on `<gateway>:<port>` and both units are active.
 ///
 /// `full` re-applies the ruleset even when the live table already carries the file's digest.
 pub fn converge(
@@ -632,10 +616,6 @@ pub fn converge(
         &clock,
         &mut ops,
     )?;
-
-    if instances::admit(bridge, vec![ufw_rule(bridge, gateway, cfg.port)], "ufw")? {
-        changed = true;
-    }
 
     wait_listener(gateway, cfg.port, Duration::from_secs(30))?;
     require_active(&cfg.table_unit, &cfg.unit, &cfg.table, &comment)?;

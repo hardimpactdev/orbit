@@ -12,9 +12,9 @@
 //!   double- or single-quoted) becomes `smtp`; any other mailer, a second `MAIL_MAILER`, or a line above it that Orbit
 //!   cannot read for certain leaves the file as written ([`mailer_line`]).
 //!
-//! Left out: Orbit's bridge and NIC ACL rules for the Mailpit address (Omega's containers have no ACLs; the node's ufw
-//! rule `<bridge>-mail` admits SMTP), and Orbit's staged `.env` publication that also kept ACLs and xattrs (the file is
-//! written through Incus with its owner and mode, as `instance.connection_environment` writes it).
+//! Left out: Orbit's staged `.env` publication that also kept ACLs and xattrs (the file is written through Incus with
+//! its owner and mode, as `instance.connection_environment` writes it). Incus NIC guard ACLs and Orbit's netlink
+//! firewall floor admit Mailpit SMTP on the Instance bridge.
 
 use std::path::{Component, Path, PathBuf};
 

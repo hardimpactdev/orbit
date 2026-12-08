@@ -62,10 +62,6 @@ pub struct Facts {
     /// ([`super::database::server_containers`]): whether each runs, by slug. Empty while no file names the active
     /// servers; `None` when the file or Docker could not be read.
     pub database_servers: BTreeMap<String, Option<BTreeMap<String, bool>>>,
-    /// The active database servers of each `DatabaseServersRunning` step's prefix whose Instance bridge ufw rule is
-    /// missing ([`super::database::servers_without_bridge_rule`]). `None` when the file, the bridge or ufw could not be
-    /// read.
-    pub database_rules_missing: BTreeMap<String, Option<BTreeSet<String>>>,
     /// The clocks when the units were read, to compare file times with start times.
     pub clock: Clock,
 }
@@ -164,14 +160,11 @@ impl Facts {
             })
             .collect();
         let mut database_servers = BTreeMap::new();
-        let mut database_rules_missing = BTreeMap::new();
         for (prefix, active) in database_prefixes {
-            let active = super::database::read_active(active).map(Option::unwrap_or_default);
-            let running = active
-                .as_ref()
-                .map_err(Clone::clone)
+            let running = super::database::read_active(active)
+                .map(Option::unwrap_or_default)
                 .and_then(|active| {
-                    super::database::server_containers(&super::database::Docker, prefix, active)
+                    super::database::server_containers(&super::database::Docker, prefix, &active)
                 })
                 .map_err(|error| tracing::warn!(%error, "read the database server containers"))
                 .ok()
@@ -181,20 +174,12 @@ impl Facts {
                         .map(|(slug, c)| (slug, c.running))
                         .collect()
                 });
-            let missing = active
-                .and_then(|active| {
-                    super::database::servers_without_bridge_rule(prefix, &active, "ufw")
-                })
-                .map_err(|error| tracing::warn!(%error, "read the database server bridge rules"))
-                .ok();
             database_servers.insert(prefix.to_owned(), running);
-            database_rules_missing.insert(prefix.to_owned(), missing);
         }
         Self {
             packages,
             units: read_units(&units.into_iter().collect::<Vec<_>>()),
             database_servers,
-            database_rules_missing,
             nft_tables,
             bridges,
             profiles,
@@ -367,27 +352,17 @@ pub fn drift(steps: &[Step], facts: &Facts) -> Vec<String> {
         .collect()
 }
 
-/// Each active database server under `prefix` whose container is down, as `database server <slug> container running`,
-/// and each whose Instance bridge rule is missing, as `database server <slug> bridge rule`; one item each when the
-/// active servers, Docker or ufw could not be read.
+/// Each active database server under `prefix` whose container is down, as `database server <slug> container running`;
+/// one item when the active servers or Docker could not be read.
 fn database_servers_drift(prefix: &str, facts: &Facts) -> Vec<String> {
-    let mut drifted = match facts.database_servers.get(prefix) {
+    match facts.database_servers.get(prefix) {
         Some(Some(servers)) => servers
             .iter()
             .filter(|(_, running)| !**running)
             .map(|(slug, _)| format!("database server {slug} container running"))
             .collect(),
         _ => vec!["database server containers".into()],
-    };
-    match facts.database_rules_missing.get(prefix) {
-        Some(Some(missing)) => drifted.extend(
-            missing
-                .iter()
-                .map(|slug| format!("database server {slug} bridge rule")),
-        ),
-        _ => drifted.push("database server bridge rules".into()),
     }
-    drifted
 }
 
 fn instance_host_drift(
@@ -560,7 +535,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
                     && fs::symlink_metadata(conf_dir).is_err()
             }
         },
-        // OS check, container hosts, image build, bridge firewall, database removal, scripts and waits
+        // OS check, container hosts, image build, database removal, scripts and waits
         // are not read: the plan digest of the last apply covers them.
         Step::OsRelease { .. }
         | Step::Fetch { .. }
@@ -570,20 +545,13 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         | Step::Script { .. }
         | Step::InstanceHost(_)
         | Step::InstanceImage(_)
-        | Step::BridgeFirewall(_)
         | Step::DatabaseRemove { .. }
         | Step::WaitHttp { .. } => true,
-        // Read once for all roles into [`Facts`]; [`drift`] names each server that is down or lacks its bridge rule.
-        Step::DatabaseServersRunning { prefix, .. } => {
-            facts
-                .database_servers
-                .get(prefix)
-                .is_some_and(|read| read.as_ref().is_some_and(|s| s.values().all(|r| *r)))
-                && facts
-                    .database_rules_missing
-                    .get(prefix)
-                    .is_some_and(|read| read.as_ref().is_some_and(BTreeSet::is_empty))
-        }
+        // Read once for all roles into [`Facts`]; [`drift`] names each server whose container is down.
+        Step::DatabaseServersRunning { prefix, .. } => facts
+            .database_servers
+            .get(prefix)
+            .is_some_and(|read| read.as_ref().is_some_and(|s| s.values().all(|r| *r))),
     }
 }
 
@@ -659,7 +627,6 @@ mod tests {
                 "orbit-omega".into(),
                 servers.map(|s| s.iter().map(|(slug, up)| ((*slug).into(), *up)).collect()),
             )]),
-            database_rules_missing: BTreeMap::from([("orbit-omega".into(), Some(BTreeSet::new()))]),
             ..Facts::default()
         };
         let steps = std::slice::from_ref(&step);
@@ -675,40 +642,6 @@ mod tests {
         );
         assert!(!in_place(&step, &facts(Some(&[("pg", false)]))));
         assert!(in_place(&step, &facts(Some(&[("pg", true)]))));
-    }
-
-    /// An active server whose Instance bridge rule is gone drifts the database role, so `node.converge` adds the rule
-    /// again; an unreadable ufw drifts it too.
-    #[test]
-    fn drift_names_each_active_database_server_without_its_bridge_rule() {
-        let step = Step::DatabaseServersRunning {
-            prefix: "orbit-omega".into(),
-            active: "/nonexistent/database-servers.json".into(),
-        };
-        let facts = |missing: Option<&[&str]>| Facts {
-            database_servers: BTreeMap::from([(
-                "orbit-omega".into(),
-                Some(BTreeMap::from([("pg".into(), true), ("vk".into(), true)])),
-            )]),
-            database_rules_missing: BTreeMap::from([(
-                "orbit-omega".into(),
-                missing.map(|m| m.iter().map(|slug| (*slug).to_owned()).collect()),
-            )]),
-            ..Facts::default()
-        };
-        let steps = std::slice::from_ref(&step);
-        assert!(drift(steps, &facts(Some(&[]))).is_empty());
-        assert!(in_place(&step, &facts(Some(&[]))));
-        assert_eq!(
-            drift(steps, &facts(Some(&["vk"]))),
-            vec!["database server vk bridge rule".to_owned()]
-        );
-        assert!(!in_place(&step, &facts(Some(&["vk"]))));
-        assert_eq!(
-            drift(steps, &facts(None)),
-            vec!["database server bridge rules".to_owned()]
-        );
-        assert!(!in_place(&step, &facts(None)));
     }
 
     #[test]

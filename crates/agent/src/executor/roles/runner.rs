@@ -52,14 +52,6 @@ pub(super) fn describe(step: &Step) -> String {
         Step::ReverbRelease(r) => format!("reverb release {} at {}", r.install, r.reference),
         Step::MailpitBind(b) => format!("mailpit settings {}", b.file.path),
         Step::Caddy(c) => c.describe(),
-        Step::BridgeFirewall(f) => match f.state {
-            super::instances::BridgeFirewallState::Present { port } => {
-                format!("bridge firewall allow {}-{} tcp/{port}", f.bridge, f.tag)
-            }
-            super::instances::BridgeFirewallState::Absent => {
-                format!("bridge firewall remove {}-{}", f.bridge, f.tag)
-            }
-        },
         Step::RemoveUnit { unit } => format!("remove unit {unit}"),
         Step::Remove { path } => format!("remove {path}"),
         Step::RemoveUser { name } => format!("remove user {name}"),
@@ -235,7 +227,7 @@ impl Run {
                 if !Path::new(orbit_incus::DEFAULT_SOCKET).exists() {
                     return Ok(false);
                 }
-                super::instances::host_remove(&orbit_incus::Local::default(), r, "ufw")
+                super::instances::host_remove(&orbit_incus::Local::default(), r)
             }
             Step::Script {
                 body, args, user, ..
@@ -291,12 +283,7 @@ impl Run {
                     None,
                 )?;
                 self.mark(&bind.file.path, changed);
-                let admitted = super::instances::admit(
-                    &bind.bridge,
-                    vec![super::mailpit::ufw_rule(bind, &gateway)],
-                    "ufw",
-                )?;
-                Ok(changed || admitted)
+                Ok(changed)
             }
             Step::Caddy(super::caddy::Publish::Service {
                 unit,
@@ -311,7 +298,6 @@ impl Run {
                 }
                 Ok(changed)
             }
-            Step::BridgeFirewall(rule) => super::instances::apply_bridge_firewall(rule, "ufw"),
             Step::RemoveUnit { unit } => self.remove_unit(unit),
             Step::Remove { path } => {
                 let changed = ensure(

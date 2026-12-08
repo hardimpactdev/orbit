@@ -11,7 +11,7 @@
 //! 3. Pre-flight account and sudoers path safety checks (refusing symlinks or unsafe paths before
 //!    touching packages or DNS).
 //! 4. Install Orbit's base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`,
-//!    `openssh-client`, `sudo`, `ufw`, `wireguard`) under the role lock and WireGuard peer lock,
+//!    `openssh-client`, `sudo`, `wireguard`) under the role lock and WireGuard peer lock,
 //!    narrowly suspending and unconditionally restoring owned route-all DNS when package sources
 //!    do not resolve.
 //! 5. Ensure the login user's `.ssh`, `.orbit`, `authorized_keys`, and prefixed sudoers rule
@@ -40,7 +40,8 @@ use serde_json::{Value, json};
 
 use super::Context;
 
-/// Orbit's base apt packages (`NodeBootstrapPackageCatalog::forNode`).
+/// Orbit's base apt packages (`NodeBootstrapPackageCatalog::forNode`, without `ufw`: Orbit enforces firewall
+/// policy directly via netlink nftables in `orbit-firewall`).
 pub const BASE_PACKAGES: &[&str] = &[
     "ca-certificates",
     "curl",
@@ -48,7 +49,6 @@ pub const BASE_PACKAGES: &[&str] = &[
     "libnss-resolve",
     "openssh-client",
     "sudo",
-    "ufw",
     "wireguard",
 ];
 
