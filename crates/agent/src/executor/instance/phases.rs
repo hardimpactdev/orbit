@@ -321,6 +321,9 @@ pub struct DeployPlan<'a> {
     /// The commit to deploy; none deploys the branch head.
     pub commit: Option<&'a str>,
     pub steps: &'a [Step],
+    /// The Instance has attached databases: they leave the container for the seed retake and come back before the
+    /// units start again, as on a create.
+    pub attachments: bool,
 }
 
 /// `instance.deploy` of a Project's default: start, fetch, probe; then checkout, setup steps, Processes, start, check
@@ -388,7 +391,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Stri
     let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
     // Before the seed: a deploy whose units fail never replaces the seed (Orbit's chart checks after it).
     phases.run("check", || m.check(&commit).map(Outcome::Done))?;
-    let seed = phases.run("seed", || seed(m, &commit, true, false))?;
+    let seed = phases.run("seed", || seed(m, &commit, true, plan.attachments))?;
     Ok(json!({
         "deployed": true,
         "commit": commit,
@@ -1155,6 +1158,7 @@ mod tests {
             branch: "main",
             commit: None,
             steps,
+            attachments: false,
         }
     }
 
@@ -1209,6 +1213,31 @@ mod tests {
         let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
         assert!(at("snapshot_rename:next-c2:seed-c2") < at("snapshot_delete:seed-c1"));
         assert!(at("check") < at("snapshot_create:next-c2"));
+    }
+
+    /// A database attached after the create (`instance:database:add`) is in the container when a deploy retakes the
+    /// seed: it leaves for the snapshot and comes back before the units start again.
+    #[test]
+    fn a_deploy_retakes_the_seed_without_the_attached_databases() {
+        let steps = steps();
+        let mut m = fresh();
+        deployed(&mut m, &steps);
+        m.attached = true;
+        m.snapshots_attached.clear();
+        m.origin = "c2".into();
+        let plan = DeployPlan {
+            attachments: true,
+            ..deploy_plan(&steps)
+        };
+        deploy(&mut m, &plan).unwrap();
+        assert_eq!(m.snapshots, ["seed-c2"]);
+        assert_eq!(m.snapshots_attached, [false]);
+        assert!(m.attached && m.units_active);
+        let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
+        assert!(at("stop_units") < at("detach"));
+        assert!(at("detach") < at("snapshot_create:next-c2"));
+        assert!(at("snapshot_create:next-c2") < at("attach"));
+        assert!(at("attach") < at("resume_units"));
     }
 
     #[test]

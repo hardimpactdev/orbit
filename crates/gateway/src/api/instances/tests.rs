@@ -1431,6 +1431,133 @@ async fn create_instance_attaches_requested_databases_and_validates_inputs(app: 
         .await;
 }
 
+fn deploying_app() -> Application {
+    crate::app::testing_with(|s| {
+        with_agent(s, |kind, _params| {
+            Ok(match kind {
+                orbit_proto::action::INSTANCE_CREATE => json!({
+                    "container": "instance-1",
+                    "address": "10.253.0.20",
+                    "branch": "main",
+                    "commit": "0123456789abcdef0123456789abcdef01234567",
+                    "conn": {"environment_id": "env-1"},
+                    "seed": {"snapshot": "seed-0123456"},
+                    "started": [],
+                    "timings": {}
+                }),
+                orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT => {
+                    json!({"environment": {"status": "changed"}, "access": {"changed": true}})
+                }
+                orbit_proto::action::INSTANCE_DEPLOY => json!({
+                    "deployed": true,
+                    "commit": "89abcdef0123456789abcdef0123456789abcdef",
+                    "seed": {"snapshot": "seed-89abcdef"},
+                    "started": [],
+                }),
+                _ => json!({}),
+            })
+        });
+    })
+}
+
+/// A database attached after the create (`instance:database:add`) reaches the default's deploy order with its stored
+/// values and the container's access, so the node takes it out for the seed it retakes: seed-<commit> holds no live
+/// credential. Before any attachment the deploy sends none.
+#[laravel::test(app = deploying_app)]
+async fn a_deploy_after_database_add_seeds_without_the_credentials(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes().await;
+    db::set_role("db", "database", "active", Utc::now())
+        .await
+        .unwrap();
+    for node in ["dev", "db"] {
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        db::record_heartbeat(node, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+    }
+    project(&s, "shop", "laravel-app").await;
+    let server = db::databases::upsert_server("pg", "pgsql", "db", "18", 5432, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    db::databases::set_server_active(server, "10.44.0.6", None, Utc::now())
+        .await
+        .unwrap();
+    let main = db::databases::insert_database(
+        &db::databases::NewDatabase {
+            slug: "shop-main",
+            driver: "pgsql",
+            server_id: server,
+            database: "shop_main",
+            locale: None,
+            username: "shop_main",
+            password: "main-db-secret",
+            acl_rules: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::databases::set_database_status(main, "active", Utc::now())
+        .await
+        .unwrap();
+    let (st, res) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "default"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let id = done["result"]["instance_id"].as_i64().unwrap();
+    let deploy = async || {
+        let (st, res) = call(&s, Method::POST, &format!("{I}/{id}/deploy"), None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == orbit_proto::action::INSTANCE_DEPLOY)
+            .expect("instance.deploy ran")
+            .params
+    };
+    assert!(deploy().await["attachments"].is_null());
+
+    let (st, res) = call(
+        &s,
+        Method::PUT,
+        &format!("{I}/{id}/database-connections/shop-main"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    let params = deploy().await;
+    let keys: Vec<(&str, &str)> = params["attachments"]["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|kv| (kv["key"].as_str().unwrap(), kv["value"].as_str().unwrap()))
+        .collect();
+    assert!(
+        keys.contains(&("DB_PASSWORD", "main-db-secret")),
+        "{keys:?}"
+    );
+    assert!(keys.contains(&("DB_USERNAME", "shop_main")), "{keys:?}");
+    assert_eq!(
+        params["attachments"]["access"]["endpoints"],
+        json!([{"address": "10.44.0.6", "port": 5432}])
+    );
+}
+
 /// A create without databases sends no attachments, so the node neither attaches nor detaches around the seed.
 #[laravel::test(app = attach_on_create_app)]
 async fn create_without_databases_sends_no_attachments(app: Application) {

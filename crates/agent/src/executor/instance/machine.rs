@@ -107,6 +107,10 @@ struct DeployParams {
     web: Option<Web>,
     #[serde(default)]
     processes: Vec<Value>,
+    /// The databases attached to the Instance now; none attaches nothing. They stay out of the seed the deploy
+    /// retakes. Secrets.
+    #[serde(default)]
+    attachments: Option<super::attach::Attachments>,
 }
 
 fn check_url(url: &str) -> Result<(), String> {
@@ -223,6 +227,9 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
     check_url(&p.repository_url)?;
     check_steps(&p.steps)?;
     check_web(p.web.as_ref())?;
+    if let Some(a) = &p.attachments {
+        a.check()?;
+    }
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
     m.token = p.source_token;
     m.branch = Some(p.branch.clone());
@@ -237,7 +244,9 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
         branch: &p.branch,
         commit: p.commit.as_deref(),
         steps: &p.steps,
+        attachments: p.attachments.is_some(),
     };
+    m.attachments = p.attachments;
     let mut out = phases::deploy(&mut m, &plan)?;
     out["container"] = json!(m.name);
     Ok(out)
@@ -1604,6 +1613,7 @@ mod tests {
             branch: "main",
             commit: Some(&fx.c2),
             steps: &[],
+            attachments: false,
         };
         let err = phases::deploy(&mut m, &plan).expect_err("dirty unstaged");
         assert!(err.starts_with("probe: deployment.checkout_dirty"), "{err}");
@@ -1688,6 +1698,7 @@ mod tests {
                     branch: "main",
                     commit: Some(&commit),
                     steps: &[],
+                    attachments: false,
                 };
                 let out = phases::deploy(&mut m, &plan).expect("deploy");
                 events.lock().expect("events").push(label_exit);
@@ -1785,6 +1796,7 @@ mod tests {
                 branch: "main",
                 commit: Some(&fx.side),
                 steps: &[],
+                attachments: false,
             },
         )
         .expect_err("side commit not on first-parent");

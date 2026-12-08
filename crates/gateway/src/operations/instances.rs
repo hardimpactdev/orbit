@@ -791,6 +791,28 @@ async fn plan_attachments(
     Ok(out)
 }
 
+/// The databases attached to a default now, as its deploy sends them: their keys in `.env` with the values stored on
+/// the Instance, and the container's whole access. The node takes them out for the seed it retakes, so seed-<commit>
+/// holds no live credential, and gives them back before the units start. Null for none. Secrets.
+async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, String> {
+    let targets = ddb::targets(i.id).await.map_err(db_err)?;
+    if targets.is_empty() {
+        return Ok(Value::Null);
+    }
+    let environment: Vec<Value> = targets
+        .iter()
+        .flat_map(|t| attach::database_keys(&t.prefix))
+        .filter_map(|key| {
+            let value = i.environment.get(&key)?;
+            Some(json!({"key": key, "value": render_value(value)}))
+        })
+        .collect();
+    let access = attach::current_access(i, &state.domain_suffix)
+        .await
+        .map_err(db_err)?;
+    Ok(json!({"environment": environment, "access": access}))
+}
+
 /// What `instance.create` sends for the Instance's Conn Server: the node address and port reserved at admission, the
 /// server's label `<instance>.<project slug>` and the workspace project's title.
 async fn conn_params(i: &Instance, p: &Project) -> Result<Value, String> {
@@ -956,6 +978,7 @@ async fn deploy_default(
                 "steps": steps,
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records, plan.dev.as_ref()),
+                "attachments": deploy_attachments(state, &i).await?,
             });
             let answer = async {
                 let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
