@@ -23,6 +23,9 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   https://gateway.example/api/v1/tools/1/update
 ```
 
+
+The update cycles and checks only the Processes that run the Tool's program and are running: active, meant to run, and on an `active`, awake Instance (or a node). A stopped Process is never started. If a listed Process's container is gone or stopped, the update is refused before anything changes. See [Processes that use a Tool](/concepts/tools#processes-that-use-a-tool).
+
 ## Request body
 
 The body is optional. A field you leave out keeps its stored value, so an empty body runs the update again with the current intent. Unknown fields are refused (`422 validation_failed`).
