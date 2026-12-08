@@ -49,9 +49,9 @@ sequenceDiagram
     Note over A: Check readiness<br/>HEAD · FrankenPHP · PHP extensions · 3x exact 200
     %%> What it does:
     %%> - `ready`: verifies `HEAD` equals the retained commit, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, confirms the pinned bridge IPv4, and probes three consecutive exact `200` replies on `/up` or `/` per active Route within 60 s (`deployment.not_ready`; skips `public/storage` link check)
-    Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload
+    Note over A: Switch Routes and hand over work<br/>upstream file · live link · no reload
     %%> What it does:
-    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and `live` link, validates and reloads Caddy, stops the current live's units and disables its autostart, and enables the rollback container's FrankenPHP, production Process units, and `boot.autostart=true`
+    %%> - `switch`: replaces `/var/lib/orbit/production/{id}/upstream`, which Caddy reads on each request, so it reloads nothing and drops no request; then updates the `live` link, stops the current live's units and disables its autostart, and enables the rollback container's FrankenPHP, production Process units, and `boot.autostart=true`
     opt Not built yet (production rollback switch)
       %% not built yet: Schedule handover on switch and guest-loopback SQL listeners
       Note over A: Schedule handover · guest-loopback SQL listeners<br/>not built yet

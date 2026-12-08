@@ -32,8 +32,6 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 - Automatic idle sleep sweep, Conn-triggered sleep, task liveness guard (and last read of T3 threads), container schedule timer quiescing, and production Instance sleep are kept in the flow as not built yet.
 </Accordion>
 
-If the sleep must publish the web proxy again and another Route publication is running on the node, the Operation fails with `route.publication_held`; run `instance:sleep` again.
-
 ## Error codes
 
 | Status | Code | Meaning |

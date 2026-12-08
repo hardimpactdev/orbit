@@ -35,7 +35,7 @@ When `offline` is `false`, Orbit removes every role on the node except `gateway`
 
 - **Removed before the agent stops (every role except `gateway` and `vpn`)**: each role is deleted from the node's record as soon as its removal succeeds.
   - `app-dev` and `app-prod`: Mailpit (`orbit-mailpit.service`, its config, binary, database, and user), the Incus project (`orbit-instances` or `orbit-releases`), any Orbit-owned storage pool, the container bridge (`orbitinst0`, plus its coexistence rules on shared hosts with active `ufw`), and the shared runtime folder (`/opt/orbit-runtime`, `/var/cache/orbit/runtime-parts`) once no remaining role uses them.
-  - `websocket`: Reverb (`orbit-websocket.service`, its Caddy sites, registry files, releases, config, and TLS files) and the shared runtime folder once no remaining role uses it.
+  - `websocket`: Reverb (`orbit-websocket.service`, its registry endpoint and listener in Caddy, registry files, releases, config, and TLS files) and the shared runtime folder once no remaining role uses it.
   - `database`: The managed PostgreSQL container. Its data volume and password stay unless purged earlier with `node:role:remove`.
   - `ingress` and other Caddy-using roles: `orbit-caddy.service`, `/etc/orbit/caddy`, `/opt/orbit/caddy`, `/var/lib/orbit/caddy`, `/var/cache/orbit/caddy`, and the `orbit-caddy` user once the last Caddy role is removed.
 - **If a role removal refuses or fails**: The Operation stops and the node record stays. Roles already removed stay deleted; every role not yet removed is marked `failed`. The node claim is released and `orbit-agent` keeps running, so `node:remove` can be called again.

@@ -16,14 +16,14 @@ sequenceDiagram
   %%> Request:
   %%> - `POST /api/v1/routes` with `domain`, optional `publication` (`private` or `public`), and either `instance_id` (Instance app Route) or `node` + `upstream` (custom proxy)
   %%> - MCP: `tools/call route-create`
-  %% deviation: refuses concurrent Route changes on a held node (409 route.publication_held) instead of queueing waiting Operations; web_root is refused because FrankenPHP serves the Instance's own root
+  %% deviation: holds only its own Route and Instance (409 operation.target_busy on a held Route) instead of queueing waiting Operations; web_root is refused because FrankenPHP serves the Instance's own root
   %% not built yet: process_id and ingress_node_id Route target shapes (currently return 422 validation.failed)
-  Note over GW: Validate, check guards, reserve domain<br/>Route: pending · hold check
+  Note over GW: Validate, check guards, reserve domain<br/>Route: pending · Route hold
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid domain (at least two labels, no wildcards), suffix, and target shape with no unknown or unsupported fields (`422 validation.failed`, `422 route.upstream_invalid`)
   %%> - domain is not a reserved platform hostname (`409 route.domain_conflict`); target Instance or serving node exists (`404 not_found`); Instance is `active` (`409 route.target_inactive`) and serves web pages (`409 route.target_conflict`)
-  %%> - serving node holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), domain is free or belongs to an identical `failed` Route (`409 route.domain_conflict` on an existing non-failed or different-kind Route; `409 route.retry_conflict` on a `failed` Route with conflicting target, node, or publication), and an app Route's Instance has no other Route (`409 route.target_conflict`); database errors return `500` (`internal`)
+  %%> - serving node holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`), no other Operation holds the target Instance or the `failed` Route created again (`409 operation.target_busy`), domain is free or belongs to an identical `failed` Route (`409 route.domain_conflict` on an existing non-failed or different-kind Route; `409 route.retry_conflict` on a `failed` Route with conflicting target, node, or publication), and an app Route's Instance has no other Route (`409 route.target_conflict`); database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Failure:
@@ -40,17 +40,17 @@ sequenceDiagram
     %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, and cfgmgmt; private sites take certificates from the node CA under the Fleet Root CA, which the Gateway issues per node and sends sealed, and public sites use ACME, instead of per-site CSR signing (operation:direct:certificate-sign)
     GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - loads every `active` Route plus this `pending` Route on the serving node (resolving development app Routes to port 8080 and production Routes to `upstream.caddy`) and publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout)
-    A->>N: Stage, validate, swap, reload<br/>full node Route set
+    %%> - loads every `active` Route plus this `pending` Route on the serving node (resolving development app Routes to port 8080 and production Routes to the Instance's live release), names the Routes other running Operations hold in `keep`, and publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout)
+    A->>N: POST /load<br/>whole configuration on admin.sock
     %%> What it does:
-    %%> - pulls the order from the node consumer, acquires the web proxy lock, renders one site file per Route, validates the full staged configuration, atomically swaps changed files, and reloads the web proxy
+    %%> - pulls the order from the node consumer and loads the node's whole Caddy configuration through the admin socket, keeping the Routes in `keep` and each production Instance's live release
     opt TLS probe, edge firewall, and private DNS (not built yet)
       %% not built yet: TLS SNI probe before marking active, LAN/edge firewall rules for public or cluster Routes, and private DNS publication on VPN node for domains outside the Gateway suffix
       A->>N: Probe TLS · open edge · publish private DNS<br/>not built yet
     end
     alt web proxy converge succeeds
-      N-->>A: Web proxy reloaded
-      A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · sites · changed · removed · reloaded · skipped
+      N-->>A: Configuration applied
+      A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · applied · sites
       opt Route serves an Instance
         Note over GW: Record Instance domain and APP_URL
         GW->>A: Write APP_URL<br/>instance.sync_environment (development) · instance.release_environment (production live release)
@@ -67,13 +67,13 @@ sequenceDiagram
       end
       Note over GW: Mark Route active<br/>status: succeeded
       %%> Result:
-      %%> - marks the Route `active` in SQLite and marks `route.create` as `succeeded` (or fails `route.target_not_ready` if this Route was skipped)
+      %%> - marks the Route `active` in SQLite and marks `route.create` as `succeeded`
     else a step fails
-      N--xA: Validation or reload failed
+      N--xA: Caddy refused the configuration
       A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       Note over GW: Mark Route failed<br/>status: failed
       %%> Result:
-      %%> - marks the Route `failed` in SQLite and marks `route.create` as `failed`; validation failure leaves live sites untouched
+      %%> - marks the Route `failed` in SQLite and marks `route.create` as `failed`; Caddy keeps serving its previous configuration
     end
     loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

@@ -16,14 +16,14 @@ sequenceDiagram
   %%> Request:
   %%> - `PUT /api/v1/routes/{route}/target` with required `instance_id`
   %%> - MCP: `tools/call route-target-set`
-  %% deviation: refuses held nodes (409 route.publication_held) instead of queueing waiting Operations; supports single Instance target on the Route's serving node
-  Note over GW: Guard, check hold and target<br/>targets unchanged
+  %% deviation: refuses a held Route (409 operation.target_busy) instead of queueing waiting Operations; supports single Instance target on the Route's serving node
+  Note over GW: Guard, check Route hold and target<br/>targets unchanged
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid `instance_id` with no unknown fields (`422 validation.failed`), and Route, Instance, and serving node exist (`404 not_found`)
   %%> - Route is `active` (`409 route.target_conflict`; remove a `failed` Route with `route:destroy`)
   %%> - Route serves an Instance (not a custom proxy), any different prior Instance on the Route is not `active` (`409 route.target_conflict`), target Instance belongs to the same Project (`409 route.target_app_conflict`), is `active` (`409 route.target_inactive`), serves web pages, runs on the Route's node and has no other Route (`409 route.target_conflict`)
-  %%> - serving node holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`) and is not held by another Route change (`409 route.publication_held`); database errors return `500` (`internal`)
+  %%> - serving node holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`); no other Operation holds the Route, the new Instance or the previous Instance (`409 operation.target_busy`); database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Failure:
@@ -41,10 +41,10 @@ sequenceDiagram
       %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, and CSR signing
       GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout) with the Route pointed at the new Instance's container address on port 8080 (or its production `upstream.caddy`)
-      A->>N: Stage, validate, swap, reload<br/>cut over traffic
+      %%> - publishes a sealed JetStream order (`route.caddy_converge`, 30 s timeout) with the Route pointed at the new Instance's container address on port 8080 (or its production live release)
+      A->>N: PATCH /id/route-&lt;id&gt;<br/>cut over traffic on admin.sock
       %%> What it does:
-      %%> - renders the site for the new Instance, validates the full node configuration, swaps it in, and reloads the web proxy without removing the domain
+      %%> - only the Route's target changes, so the agent patches that Route's handlers through the admin socket without removing the domain
       opt production pool and private DNS move (not built yet)
         %% not built yet: multi-target production pool staging, per-target TLS SNI probe, Router pool switch, detached target retirement, and private DNS move on VPN node for domains outside the Gateway suffix
         A->>N: Stage pool · probe TLS · switch Router · move private DNS<br/>not built yet
@@ -56,7 +56,7 @@ sequenceDiagram
         GW->>A: Write APP_URL<br/>instance.sync_environment (development) · instance.release_environment (production live release)
         A->>N: Write APP_URL to the new Instance's .env
         %%> Result:
-        %%> - updates `routes.instance_id`, records the Route's `domain` and `APP_URL=https://{domain}` on the new Instance, writes `APP_URL` to its `.env` (`app_url_written`), and marks `route.target_set` as `succeeded` with `changed: true` (or fails `route.target_not_ready` if the new target's `upstream.caddy` was missing)
+        %%> - updates `routes.instance_id`, records the Route's `domain` and `APP_URL=https://{domain}` on the new Instance, writes `APP_URL` to its `.env` (`app_url_written`), and marks `route.target_set` as `succeeded` with `changed: true`
         %%> - if writing `APP_URL` fails (`route.app_url_failed`), restores the previous Route target and the new Instance's previous `domain` and `APP_URL`, and re-converges Caddy via `&lt;op&gt;.route.caddy-converge.rollback`, then writes the restored `APP_URL` back to `.env`, or removes the line the forward write added when the Instance stored none
         opt an active, awake development Instance
           GW->>A: instance.dev_env order<br/>domain · dev_servers

@@ -27,7 +27,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused)
   %%> - candidate exists (`404 not_found`) and is an `active` development Instance of a web-serving Project (`409 instance.candidate_unavailable`), and no other Operation holds it (`409 instance.lifecycle_busy`); while the clone runs, it holds the candidate against other Operations
-  %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), `name` (`409 instance.exists`) and `domain` (`409 route.domain_conflict`) are free, and no Route publication runs on the node (`409 route.publication_held`)
+  %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), `name` (`409 instance.exists`) and `domain` (`409 route.domain_conflict`) are free
   %%> Records:
   %%> - encrypted production `.env` (`APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL`, and a new `APP_KEY` for Laravel apps) and any Project schedules that name `production` (timers disabled until the first release)
   alt valid request
@@ -50,26 +50,26 @@ sequenceDiagram
     %%> Checks in Gateway:
     %%> - refuses uncommitted changes (`instance.clone_source_dirty`), detached HEAD (`instance.clone_source_detached`), or no commit (`instance.clone_source_empty`)
     G->>D: Record candidate branch and commit<br/>starting_commit
-    G->>N: Create storage volume and upstream file<br/>instance.create (flavor: production) · orbit.agent.{node}.orders
+    G->>N: Create storage volume and folder<br/>instance.create (flavor: production) · orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes `instance.create` (`<op>.instance.create.0`) with `flavor: "production"` on NATS JetStream (90 min timeout)
     N->>A: Deliver order<br/>journal check first
-    Note over A: Prepare release storage<br/>custom volume · upstream.caddy (503)
+    Note over A: Prepare release storage<br/>custom volume · Instance folder
     %%> What it does:
     %%> - ensures the empty Incus filesystem custom volume `instance-{id}-shared` on the releases pool
-    %%> - creates `/var/lib/orbit/production/{id}/` and writes `upstream.caddy` with `respond "Orbit Route unavailable" 503` so the Route site can import it before the first release
+    %%> - creates `/var/lib/orbit/production/{id}/`; the Instance's Routes answer 503 `Orbit Route unavailable` until the first release
     opt Not built yet (Orbit clone options)
       %% not built yet: --branch override and --sqlite-source-path copy on instance:clone
       Note over G,A: --branch · SQLite copy<br/>not built yet
     end
-    A-->>N: Publish receipt<br/>volume · upstream
+    A-->>N: Publish receipt<br/>volume · folder
     %%> What it does:
     %%> - journals the result, publishes the receipt on `orbit.agent.{node}.receipts`, then acknowledges the order
     N-->>G: Deliver receipt
     G->>N: Publish the Route<br/>route.caddy_converge · orbit.agent.{node}.orders
     %%> What it does:
-    %%> - renders the node's Caddy sites (`<op>.route.caddy-converge.0`) so the production Route imports `/var/lib/orbit/production/{id}/upstream.caddy` with TLS per the Route rules
-    N->>A: Converge web server sites
+    %%> - sends the node's Routes (`<op>.route.caddy-converge.0`); the agent loads Caddy's whole configuration through its admin socket, and the production Route answers 503 until the first release, with TLS per the Route rules
+    N->>A: Converge the node's Caddy
     A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
     N-->>G: Deliver receipt
     alt all orders pass

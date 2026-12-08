@@ -1982,7 +1982,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.placement_conflict`, `instance.removal_conflict`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node when the Instance gets a Route (`route.publication_held`).",
+            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.placement_conflict`, `instance.removal_conflict`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2077,7 +2077,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`instance.clone_in_progress` while a running clone uses the Instance as its candidate, `operation.target_busy`, `instance.default_has_copies`, or `operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node while the Instance has a Route (`route.publication_held`).",
+            "description": "Conflict (`instance.clone_in_progress` while a running clone uses the Instance as its candidate, `operation.target_busy`, `instance.default_has_copies`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2176,7 +2176,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.deploy` Operation. On a Project's `default` development Instance: starts the container, fetches and probes the branch, checks out the commit, runs dev deploy steps whose inputs changed (honoring best-effort steps), converges Processes, checks health, and retakes the seed through `next-<commit>` (a failed deploy keeps the previous seed; copies of the default are refused while it runs). On a production Instance: checks RAM and pool capacity, builds in the preparation container (running `before_activation` deploy steps, honoring best-effort steps), seals and clones a candidate, checks readiness (three exact 200 answers per Route), switches `upstream.caddy` under the routing lock, checks the public site, runs `after_activation` deploy steps in the new live release, drains and stops the previous live as `old`, and reads back the serving release.",
+        "description": "Starts an `instance.deploy` Operation. On a Project's `default` development Instance: starts the container, fetches and probes the branch, checks out the commit, runs dev deploy steps whose inputs changed (honoring best-effort steps), converges Processes, checks health, and retakes the seed through `next-<commit>` (a failed deploy keeps the previous seed; copies of the default are refused while it runs). On a production Instance: checks RAM and pool capacity, builds in the preparation container (running `before_activation` deploy steps, honoring best-effort steps), seals and clones a candidate, checks readiness (three exact 200 answers per Route), switches traffic by replacing the file Caddy reads the live release's address from (no reload), checks the public site, runs `after_activation` deploy steps in the new live release, drains and stops the previous live as `old`, and reads back the serving release.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -3847,7 +3847,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.publication_held`, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3876,7 +3876,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.caddy_converge` Operation (web proxy converge) to render and reload every `pending` and `active` Route served by a node.",
+        "description": "Starts a `route.caddy_converge` Operation (web proxy converge) that applies every `active` Route served by a node to its Caddy through the admin socket, leaving the Routes another running Operation holds as the node serves them.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -3922,7 +3922,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.executor_unavailable`, `route.publication_held`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.executor_unavailable` or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4028,7 +4028,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict`, `route.publication_held`, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the Route's Instance, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_conflict`, `route.executor_unavailable`, `operation.target_busy` when the Route is already being removed or another Operation holds the Route or its Instance, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4106,7 +4106,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), another Route change runs on it (`route.publication_held`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route's Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`).",
+            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4177,7 +4177,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict` including detaching an active prior Instance, `route.target_app_conflict`, `route.target_inactive`, `route.publication_held`, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the new or the current Instance, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_conflict` including detaching an active prior Instance, `route.target_app_conflict`, `route.target_inactive`, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the Route, the new Instance or the current Instance, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -10366,7 +10366,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Records a production Instance of the candidate's Project on an `app-prod` node, with its own encrypted `.env` and its Route, and starts an `instance.clone` Operation. The Operation reads the candidate's workspace (branch, commit, clean tree), creates the custom shared volume and `upstream.caddy` (answering 503 until the first release) on the node, and publishes the Route. It makes no container: the first `instance:deploy` builds the first release at the commit the clone took.",
+        "description": "Records a production Instance of the candidate's Project on an `app-prod` node, with its own encrypted `.env` and its Route, and starts an `instance.clone` Operation. The Operation reads the candidate's workspace (branch, commit, clean tree), creates the custom shared volume on the node, and publishes the Route, which answers 503 until the first release. It makes no container: the first `instance:deploy` builds the first release at the commit the clone took.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -10431,7 +10431,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The candidate is not an active development Instance of a Project that serves web pages (`instance.candidate_unavailable`), another Operation holds the candidate (`instance.lifecycle_busy`), the node has no active app-prod role (`instance.host_unavailable`), the Project already has a production Instance on the node (`instance.production_exists`), the name is taken (`instance.exists`), another Route serves the domain (`route.domain_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node (`route.publication_held`).",
+            "description": "The candidate is not an active development Instance of a Project that serves web pages (`instance.candidate_unavailable`), another Operation holds the candidate (`instance.lifecycle_busy`), the node has no active app-prod role (`instance.host_unavailable`), the Project already has a production Instance on the node (`instance.production_exists`), the name is taken (`instance.exists`), another Route serves the domain (`route.domain_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -10453,7 +10453,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.rollback` Operation: starts the stopped `old` release with the current `.env` and production Project processes, regenerates Laravel cached configuration when present, passes the private readiness checks (three exact 200 replies), switches the Route under the routing lock, verifies the public site, and drains and stops the rolled-away live as the new `old`. Runs no build steps, no capacity check, and never restores database data.",
+        "description": "Starts an `instance.rollback` Operation: starts the stopped `old` release with the current `.env` and production Project processes, regenerates Laravel cached configuration when present, passes the private readiness checks (three exact 200 replies), switches the Route without a Caddy reload, verifies the public site, and drains and stops the rolled-away live as the new `old`. Runs no build steps, no capacity check, and never restores database data.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -11870,7 +11870,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no confirmed listener (`websocket.registry_pending`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`); or another Route publication or withdrawal is running on the source or destination node (`route.publication_held`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no confirmed listener (`websocket.registry_pending`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -11958,7 +11958,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is busy (`instance.lifecycle_busy`), is a production Instance (`instance.production_refused`), is not active (`instance.rename_inactive`), does not have the requested branch checked out (`instance.branch_not_checked_out`), has no Route domain to replace (`instance.rename_unsupported`), its Route is not `active` (`route.target_conflict`), another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the Route's node cannot change now (`route.executor_unavailable`, `route.publication_held`), another Operation holds the Instance (`operation.target_busy`), or the `Idempotency-Key` belongs to another domain change (`operation.idempotency_conflict`).",
+            "description": "The Instance is busy (`instance.lifecycle_busy`), is a production Instance (`instance.production_refused`), is not active (`instance.rename_inactive`), does not have the requested branch checked out (`instance.branch_not_checked_out`), has no Route domain to replace (`instance.rename_unsupported`), its Route is not `active` (`route.target_conflict`), another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the Route's node cannot change now (`route.executor_unavailable`), another Operation holds the Instance or its Route (`operation.target_busy`), or the `Idempotency-Key` belongs to another domain change (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

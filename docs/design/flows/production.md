@@ -10,8 +10,9 @@ A production Instance runs in release containers on an app-prod node, in the Inc
 | `old` | `instance-<id>-<sha12>` | Previous live, stopped, kept for rollback |
 
 Persistent data lives on the custom volume `instance-<id>-shared` at `/srv/shared`. On the node,
-`/var/lib/orbit/production/<id>/` holds `live` (link to the serving container), `upstream.caddy` (bridge address, port 8080,
-imported by the Instance's Caddy site), `.release/inventory.json` (`live`, `old`) and `.release/operation.json` (the open
+`/var/lib/orbit/production/<id>/` holds `live` (link to the serving container), `upstream` (the live release's bridge
+address and port 8080, which the Instance's Caddy routes dial as `{file.<path>}` and Caddy reads per request; absent before
+the first release, when the routes answer 503 `Orbit Route unavailable`), `.release/inventory.json` (`live`, `old`) and `.release/operation.json` (the open
 release's journal).
 
 Orbit's three charts are copied below. Orbit's `deploy-production.mmd` and `rollback-production.mmd` are short (one arrow per
@@ -50,11 +51,11 @@ sequenceDiagram
   %%> decided: candidate source check as Orbit; SQLite copy as Orbit
   G-->>C: 202 Accepted
   G->>B: Create storage volume
-  B->>A: incus.volume.ensure (new: empty fs volume) · file.ensure(at volume) folders · file.ensure upstream.caddy (503)
-  %%> creates instance-<id>-shared with each shared path as a folder; writes the upstream file with a 503 answer, so the site can import it before the first release
+  B->>A: incus.volume.ensure (new: empty fs volume) · file.ensure(at volume) folders · Instance folder
+  %%> creates instance-<id>-shared with each shared path as a folder and the Instance's folder; its routes answer 503 until the first release
   G->>B: Publish the Route
   B->>A: route.caddy_converge
-  %%> deviation: Omega renders the Node's whole site set; the Instance's site imports upstream.caddy. TLS as Orbit's Route family does it (decided)
+  %%> deviation: the agent loads the node's whole Caddy JSON configuration through admin.sock; the Instance's routes answer 503 until the first release. TLS as Orbit's Route family does it (decided)
   alt all orders pass
     Note over G: Instance active · no release
   else an order fails
@@ -102,7 +103,7 @@ sequenceDiagram
     %%> three consecutive exact 200 on /up through the bridge address with each Route's Host, 5 s each, 60 s total; no PCOV or PHP Data Bridge
   end
   G->>B: Switch Instance Routes<br/>hand over Processes and Schedules
-  B->>A: config.apply (routing lock: upstream.caddy + guarded live link, caddy validate, reload; restore on failure)
+  B->>A: Caddy switch under the agent's admin mutex · replace the upstream file (first release patches the routes) · then the live link · restore on failure
   B->>A: incus.config.ensure B autostart false · systemd.unit.ensure(at) stop B timers, then B Processes · enable and start A units · A autostart true
   %%> deviation: the switch is several orders under one Gateway fence, as gateway-rust's rollback plan does, not one phase-script call; a failure after publication runs restore orders
   G->>B: Verify the public release
@@ -164,7 +165,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 
 | Phase | Orders | Check | Reports | Repeat |
 | --- | --- | --- | --- | --- |
-| Volume (create) | `incus.volume.ensure` **(new: empty fs volume)**; `file.ensure` folders; `file.ensure` `upstream.caddy` | Volume and folders exist | Volume name | Yes |
+| Volume (create) | `incus.volume.ensure` **(new: empty fs volume)**; `file.ensure` folders; Instance folder | Volume and folders exist | Volume and folder | Yes |
 | Capacity | `release.capacity.read` **(new)**: MemAvailable, swap, pool free, cgroup memory of preparation and live | Figures readable | Figures; the Gateway decides | Yes (read) |
 | Journal | `file.ensure` `.release/operation.json` with the operation, commit and plan digest | Another operation's journal refuses `deployment.selection_invalid` | — | Yes |
 | Prepare | `incus.instance.ensure` (create from image **(new source)** or wake: `wake`); `incus.device.ensure` volume and runtime; git bundle and checkout (at); `dotenv.ensure` (at); `file.ensure` (at) links, FrankenPHP config, units | `HEAD` equals the commit; units present, disabled | Units | Yes |
@@ -173,7 +174,7 @@ Names are Orbit's primitives on main (`apps/agent`) or in gateway-rust's rollbac
 | Candidate | `incus.instance.ensure` from `built-<op>` (`--stateless`, autostart false); `incus.snapshot.ensure` absent; `release.digest.read` | Digest equals artifact | Name | Yes |
 | Park | `sleep` (power), or `incus.instance.ensure` stopped on a swapless node | Frozen with swap, or stopped | Outcome | Yes |
 | Ready | `incus.instance.read`; `git.worktree.read` (at); `file.read` (at); `systemd.unit.ensure` (at); `php.extensions.read` **(new)**; `incus.instance.read` address; `http.probe` (Host header, exact 200) ×3 | As in the chart | Address | Yes |
-| Switch | `config.apply` (routing lock, guarded link, Caddy validator and reload, rollback on failure); `incus.config.ensure`; `systemd.unit.ensure` (at) per unit | Reload passed; units in their states | Switched | Yes |
+| Switch | Caddy switch under the admin mutex (replace the `upstream` file Caddy reads per request, no reload; the first release patches the routes), guarded link, rollback on failure; `incus.config.ensure`; `systemd.unit.ensure` (at) per unit | Switch applied; units in their states | Switched | Yes |
 | Public | `http.probe` per Route; `systemd.unit.read` (at); `config.apply` inventory | 200 per Route | Verified | Yes |
 | After steps | `instance.run_step` in live | Exit 0 when required | Exit code | Yes per step |
 | Drain and retire | `systemd.unit.ensure` (at) web stop; `tcp.send_queue.read` **(new)**, resent while queued, 600 s bound; `incus.instance.ensure` stopped; `incus.instance.ensure` absent for the earlier old | Previous stopped | Retired | Yes |
@@ -235,7 +236,8 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
    withdrawn.
 2. **Upstream file against Omega's whole-site render.** Decided: as Orbit. The per-Instance `upstream.caddy` stays the
    switch's own file; the Route render only adds its `import` line. The Gateway never renders the upstream address into the
-   site.
+   site. Superseded 2026-12-08 by the Caddy admin socket: the switch replaces `<id>/upstream`, which the routes dial as
+   `{file.<path>}`, and the Gateway still never sends the release's address.
 3. **TLS for the production site.** Decided: as Orbit's Route family does it.
 
 ## Built code compared
@@ -243,12 +245,11 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
 `origin/main` (`crates/agent/src/executor/instance/release/`, `crates/gateway/src/operations/{production.rs,auto_deploy.rs}`,
 `crates/gateway/src/api/instances/{production.rs,deploy_steps.rs,deployments.rs,deployment_source.rs,environment.rs}`):
 
-- **Matches:** `instance:clone` from a candidate (source check, volume, 503 `upstream.caddy`, Route); `instance:deploy`
+- **Matches:** `instance:clone` from a candidate (source check, volume, Route answering 503 until the first release); `instance:deploy`
   with capacity check (the agent reads figures, the Gateway runs Orbit's arithmetic), branch-head resolution in the
   Gateway when `commit` is omitted on later deploys (`crate::source::head`), build with `before_activation` deploy steps,
   seal, clone with digest check, attachment access (`access` hosts lines, ACLs, and trust store), readiness (3× exact 200
-  with each Route's `Host`), switch under the routing lock with `upstream.caddy` as the switch's own file (the Route
-  render only imports it), handover of Processes, public check, switch back, `after_activation` deploy steps in live
+  with each Route's `Host`), switch through the `upstream` file Caddy reads per request (no reload), handover of Processes, public check, switch back, `after_activation` deploy steps in live
   (tracked in `started_steps` so an interrupted step never runs twice), drain (600 s bound) and retire, `release_unused`
   after every Operation, and readback after every deploy and rollback; `instance:rollback` over the same switch,
   `config:cache` refresh, checks, and retire (pausing automatic deployment and blocking the rolled-away commit);

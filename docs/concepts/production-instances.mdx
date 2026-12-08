@@ -56,7 +56,7 @@ Between deploys, a production Instance keeps up to three containers on its `app-
 On the `app-prod` node, Orbit stores per-Instance release state under `/var/lib/orbit/production/<id>/`:
 
 - `live`: symlink naming the serving release container (`instance-<id>-<sha12>`).
-- `upstream.caddy`: the proxy target file (`reverse_proxy http://<address>:8080`, or `respond "Orbit Route unavailable" 503` before the first release). The release switch owns this file; the Route's Caddy site only imports it.
+- `upstream`: the live release's address (`<address>:8080`). The Instance's Routes dial the address in this file, which Caddy reads on each request. The release switch owns this file. Before the first release there is no file, and the Routes answer HTTP `503` with `Orbit Route unavailable`.
 - `.release/inventory.json`: the current `live` and `old` commit IDs.
 - `.release/operation.json`: the active Operation's phase journal, used to resume after a node or Gateway stop and to recover an abandoned run on the next Operation.
 - `.release/<container>.json`: each serving release's artifact digest, unit list, and build size.
@@ -69,8 +69,8 @@ A production Instance starts from an active development candidate through [`inst
 
 1. The Gateway validates the candidate (active development Instance of a web-serving Project), node, name (not `default`), and domain, records the Instance (`kind: "production"`) with its production `.env` (`APP_ENV=production`, `APP_DEBUG=false`, `APP_URL`, and a new `APP_KEY` for Laravel apps), and reserves its [Route](/concepts/routes).
 2. `orbit-agent` on the candidate node reads `/srv/workspace` read-only and confirms a clean working tree on a branch with a commit.
-3. `orbit-agent` on the `app-prod` node creates the custom filesystem volume `instance-<id>-shared` and writes `upstream.caddy` with a `503 Orbit Route unavailable` answer.
-4. The Route goes live importing `upstream.caddy`.
+3. `orbit-agent` on the `app-prod` node creates the custom filesystem volume `instance-<id>-shared` and the Instance's folder under `/var/lib/orbit/production/`.
+4. The Route goes live and answers HTTP `503` with `Orbit Route unavailable` until the first release.
 
 No release container exists yet. The first [`instance:deploy`](/api/instance/deploy) builds the commit that `instance:clone` recorded.
 
@@ -83,7 +83,7 @@ No release container exists yet. The first [`instance:deploy`](/api/instance/dep
    Every time preparation is woken, the agent checks its role configuration and the shared volume again, so a preparation container that was only partly created repairs itself.
 3. **Seal, clone, and stop preparation:** The agent sets `user.orbit.release.*` keys on preparation, snapshots `built-<operation>`, clones the candidate `instance-<id>-<sha12>` with `boot.autostart=false`, starts it, deletes `built-<operation>`, and restores the attachments' `/etc/hosts` lines. Preparation then stops.
 4. **Readiness:** The agent confirms `HEAD` equals `commit`, verifies `public/storage` resolves, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the candidate's bridge IPv4 on `eth0`, and probes three consecutive exact HTTP `200` replies on `/up` (Laravel) or `/` for every active Route `Host` within 60 seconds (5 seconds per request). The readiness and public checks read only the status, so a page of any size passes.
-5. **Switch and handover:** Under the node's routing lock, the agent writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, disables `boot.autostart` and stops the previous live's Process units and Schedule timers, and enables and starts the candidate's FrankenPHP, production Project processes, enabled Schedule timers, and `boot.autostart=true`. Any failure reverts `upstream.caddy`, `live`, and the previous live's units and timers.
+5. **Switch and handover:** The agent points the Instance's Routes at the candidate, then updates the `live` link. A switch between releases replaces the `upstream` file and reloads nothing, so no request is dropped; the first release changes the Routes from their `503` answer in one `PATCH` through Caddy's admin socket. The agent then disables `boot.autostart` and stops the previous live's Process units and Schedule timers, and enables and starts the candidate's FrankenPHP, production Project processes, enabled Schedule timers, and `boot.autostart=true`. Any failure reverts the Routes' address, `live`, and the previous live's units and timers.
 6. **Public check and after-activation steps:** Every active Route must answer `200` over HTTPS through Caddy, and every desired unit must be active. The agent writes `<container>.json` and `inventory.json` (`live` and `old`), then runs `after_activation` deploy steps in the new live container (a failed required step fails the Operation while the new live keeps serving, and a step interrupted by a crash is never run twice). A public check failure switches back to the previous live.
 7. **Drain and retire:** Once verified, the previous live stops its web server, which finishes its in-flight requests before it exits, and stops as `old`. The release before it is deleted.
 8. **Cleanup and readback:** On any failure before verification, `release_unused` restores the previous live (if switched; the failed candidate keeps serving until Caddy points back at the previous release; only then is it stopped and drained, so no request fails during the switch back), discards the candidate and `built-<operation>`, and stops preparation. The Gateway then always runs `instance.release_read` and records the observed `live`, `old`, `address`, `artifact`, and Process records in one transaction: when the new release serves (including a failure after verification), planned Processes become `active` with their new specs and removed Project processes are deleted; when the previous release still serves, existing Process records stay as they were and only new `creating` rows inserted for the release are deleted.
@@ -96,7 +96,7 @@ Every phase records its completion in `.release/operation.json`, so an interrupt
 
 1. Starts the stopped `old` container after verifying its artifact matches its saved record.
 2. Applies current attachment access, writes the current `.env`, regenerates Laravel's cached configuration (`php artisan config:cache`) when `bootstrap/cache/config.php` is present, and installs current production Project process units disabled.
-3. Runs the readiness check (skipping the `public/storage` link check), switches Routes under the routing lock, checks the public site, and drains and stops the rolled-away live as the new `old`.
+3. Runs the readiness check (skipping the `public/storage` link check), switches Routes, checks the public site, and drains and stops the rolled-away live as the new `old`.
 
 Rollback pauses automatic deploys and blocks the rolled-away commit from automatic redeploy. A second rollback goes forward again. Rollback runs no deploy steps, runs no capacity check, and never restores database data. A failure before verification keeps the current live serving and drains and stops `old` again.
 

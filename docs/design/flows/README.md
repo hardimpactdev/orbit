@@ -52,7 +52,7 @@ Original 2026-12-07 scope notes (operations & user-facing features to include pe
 | deploy-default | Automatic deploys | Manual `instance:deploy` first; Orbit's per-minute policy in slice 4 |
 | deploy-default | Clones during a deploy | Keep Orbit's refusal (`instance.default_seed_in_flight`) |
 | production | `instance:create` or `instance:clone` | As Orbit: `instance:clone` from a candidate, in the production slice |
-| production | Upstream file and Omega's site render | Keep `upstream.caddy` as the switch's file; the Route render only imports it |
+| production | Upstream file and Omega's site render | Kept `upstream.caddy` as the switch's file (the Route render only imported it); since 2026-12-08 the switch replaces `<id>/upstream`, which the route dials as `{file.<path>}` through the Caddy admin socket |
 | production | TLS for the production site | As Orbit's Route family |
 | database | Server made by the role or by `database:server:create` | As Orbit: role installs Docker, the command runs the server |
 | database | Where the server listens | Node's private address and the bridge gateway, container ACL rule on attach; replaces the proxy device |

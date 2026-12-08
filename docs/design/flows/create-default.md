@@ -130,7 +130,7 @@ Names are Orbit's agent primitives on main (`apps/agent`), where one exists. **(
 | 8 | `dotenv.ensure` (at) | `/srv/workspace/.env`, rendered keys, owner | Merge the keys | Keys present | Change count | Yes |
 | 9…n | `instance.run_step` **(new)** | Container, user `agent`, `HOME`, workdir, command, timeout, `required` | Run one deploy step | Exit 0 when required | Exit code, seconds | The step decides; Orbit's are installs and migrations. Journaled per (Operation, step) so a resent order answers the stored result |
 | n+1 | `file.ensure` (at) for each unit and env file; `systemd.manager.ensure` (at) **(at is new)**; `systemd.unit.ensure` (at) per unit | Unit texts, env files (root, 0600), desired states | FrankenPHP and Process units, daemon-reload, enable and start | Each running unit `active`, port 8080 answers (`http.probe` with `at`) | States | Yes |
-| opt | `route.caddy_converge` | Every site the node serves | Route family | Caddy validates and reloads | — | Yes |
+| opt | `route.caddy_converge` | Every site the node serves, and `keep` | Route family | Caddy applies it through `admin.sock` (`PATCH /id/route-<id>` or `POST /load`) | `applied`, `sites` | Yes |
 | last | `systemd.unit.ensure` (at) stop; `file.ensure` (at) seed files and manifest; `incus.snapshot.ensure` `next-<commit>`; `incus.snapshot.rename` **(new)**; `incus.snapshot.ensure` absent for older seeds; `systemd.unit.ensure` (at) start | Container, commit, units | The seed take | `seed-<commit>` exists; units active | Seed name | Yes. Orbit's docs say a rename is the caller's step; here the Gateway sends it only after `next-` exists |
 
 Orders 1–4 and 5 start at once (Orbit's "first orders"). Order 6 waits for 4 and 5. The Route waits for the Processes; the seed

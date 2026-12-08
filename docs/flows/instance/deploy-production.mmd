@@ -69,10 +69,10 @@ sequenceDiagram
     Note over A: Check candidate readiness<br/>HEAD · links · FrankenPHP · PHP extensions · 3x exact 200
     %%> What it does:
     %%> - `ready`: verifies `HEAD` equals `commit`, checks `public/storage`, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the bridge IPv4 on `eth0`, and probes three consecutive exact `200` replies on `/up` (Laravel) or `/` for every active Route `Host` within 60 s (`deployment.not_ready`)
-    Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload
+    Note over A: Switch Routes and hand over work<br/>upstream file · live link · no reload
     %%> What it does:
-    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, clears `boot.autostart`, disables the previous live's Schedule timers and stops its Processes, and enables and starts the candidate's FrankenPHP, running Processes, enabled Schedule timers, and `boot.autostart=true` (an in-flight Schedule run finishes on its own)
-    %%> - any failure during switch reverts `upstream.caddy`, `live`, and the previous live's units (`deployment.switch_failed`)
+    %%> - `switch`: replaces `/var/lib/orbit/production/{id}/upstream`, which Caddy reads on each request, so a switch between releases reloads nothing and drops no request (the first release patches the Routes from their 503 answer through the admin socket); then updates the `live` link, clears `boot.autostart`, disables the previous live's Schedule timers and stops its Processes, and enables and starts the candidate's FrankenPHP, running Processes, enabled Schedule timers, and `boot.autostart=true` (an in-flight Schedule run finishes on its own)
+    %%> - any failure during switch reverts the upstream, `live`, and the previous live's units (`deployment.switch_failed`)
     opt Not built yet (production switch)
       %% not built yet: guest-loopback SQL listeners
       Note over A: guest-loopback SQL listeners<br/>not built yet

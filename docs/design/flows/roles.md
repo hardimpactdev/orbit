@@ -56,7 +56,7 @@ sequenceDiagram
   end
   G->>B: Publish role sites
   B->>M: route.caddy_converge
-  %%> invalid Caddy configuration refuses the reload
+  %%> Caddy refuses an invalid configuration through admin.sock and keeps serving its previous one
   G->>B: Open the firewall
   B->>A: ufw.ensure_rule per rule
   %%> specific allows before isolation denies and broader peer trust; unrelated rules stay
@@ -79,7 +79,7 @@ sequenceDiagram
 | --- | --- | --- |
 | all | `package.ensure` per pinned package; `account.ensure` `orbit-*` accounts; `file.ensure` runtime folder link | Packages at their pins |
 | `gateway` | `file.ensure` NATS config and units; `systemd.unit.ensure` `nats-server`, `orbit-gateway` | Units active; NATS answers |
-| `app-dev` | Incus: `package.ensure` (pinned Incus); `incus.pool.read`, then pool create **(new: `incus.pool.ensure`)**: btrfs dir on a nested node, a new dataset of the chosen zpool on a real node; `incus.network.ensure` bridge; `incus.project.ensure` `orbit-instances` (`omega-instances` on Beast); `incus.profile.ensure` default profile (root disk, port isolation, runtime folder read-only); `incus.acl.ensure` common NIC ACL; stock image build **(new: `incus.image.ensure`, the image-prepare script runs in a build container)**; `file.ensure` + `systemd.unit.ensure` egress proxy; `file.ensure` ZFS ARC cap (real node). Caddy: `file.ensure` binary, Caddyfile; `config.apply` with the Caddy validator; `systemd.unit.ensure` | Pool, project, profile, image alias present; Caddy validates and runs |
+| `app-dev` | Incus: `package.ensure` (pinned Incus); `incus.pool.read`, then pool create **(new: `incus.pool.ensure`)**: btrfs dir on a nested node, a new dataset of the chosen zpool on a real node; `incus.network.ensure` bridge; `incus.project.ensure` `orbit-instances` (`omega-instances` on Beast); `incus.profile.ensure` default profile (root disk, port isolation, runtime folder read-only); `incus.acl.ensure` common NIC ACL; stock image build **(new: `incus.image.ensure`, the image-prepare script runs in a build container)**; `file.ensure` + `systemd.unit.ensure` egress proxy; `file.ensure` ZFS ARC cap (real node). Caddy: `file.ensure` binary, base JSON config; `systemd.unit.ensure` (`caddy run --resume`); whole-config load through `admin.sock` | Pool, project, profile, image alias present; Caddy runs and applies the configuration |
 | `app-prod` | As app-dev with the release pool and project `orbit-releases`, the production runtime folder without dev tools, the power helper for preparation sleep | Same |
 | `database` | `package.ensure` Docker; `systemd.unit.ensure` docker | Docker answers |
 | `websocket` | `git.fetch` orbit-reverb at its pin into a release folder; `file.ensure` current link, env, unit; `systemd.unit.ensure`; `http.probe` local listener (30 s) | Listener opens after loading a fresh snapshot |

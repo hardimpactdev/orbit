@@ -27,7 +27,7 @@ sequenceDiagram
     %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
     %%> - Instance is not the candidate of a running `instance.clone` (`409 instance.clone_in_progress`)
     %%> - Instance exists (`404 not_found`), is not `creating`, `destroying`, or held by a running lifecycle/attach Operation (`409 operation.target_busy`, after waiting up to 30 s for Process changes)
-    %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`); if the Instance has a `pending`, `active`, or `removing` Route, no other Route publication runs on the node (`409 route.publication_held`)
+    %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
     opt Not built yet (Orbit destroy admission and cleanup)
       %% not built yet: --force guard, Conn unsaved-work acknowledgement, and cancelling/waiting behind a running create
       %% not built yet: owned database drops, inner volumes, and CI runner holds on destroy
@@ -90,5 +90,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, `409 instance.default_has_copies`, `409 route.publication_held`, `409 operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, `409 instance.default_has_copies`, `409 operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
   end

@@ -13,7 +13,7 @@ description: "Withdraw a Route from the web proxy and delete it."
   - An empty body means the defaults, also with `Content-Type: application/json`.
   - `force`: optional boolean (default `false`). When `true` and the serving node is unavailable (`route.executor_unavailable`), skips node contact and deletes the Route record immediately; the node drops the site on its next web proxy converge. Unknown fields are rejected.
 - **Execution**:
-  1. Checks that the Route exists, that if the Route is `active` its Instance is not `active` (an active Instance keeps its active Route, even with `force`; [`instance:destroy`](/api/instance/destroy) withdraws it, while a `pending` or `failed` Route of an active Instance can be destroyed), that the Route is not already `removing`, and that the serving node exists, is not held by another running Route Operation (`409 route.publication_held`), and is online (a presence put within the last 15 seconds) with an active `app-dev`, `app-prod`, `websocket`, or `ingress` role (unless `force` is `true` on an unavailable node).
+  1. Checks that the Route exists, that if the Route is `active` its Instance is not `active` (an active Instance keeps its active Route, even with `force`; [`instance:destroy`](/api/instance/destroy) withdraws it, while a `pending` or `failed` Route of an active Instance can be destroyed), that the Route is not already `removing` and no other Operation holds it (`409 operation.target_busy`), and that the serving node exists and is online (a presence put within the last 15 seconds) with an active `app-dev`, `app-prod`, `websocket`, or `ingress` role (unless `force` is `true` on an unavailable node).
   2. Saves the Route's previous status, marks it `removing`, starts a `route.destroy` Operation, and returns HTTP `202 Accepted`.
   3. When contacting the node, publishes a sealed web proxy converge (`route.caddy_converge`, order ID `<operation>.route.caddy-converge.0`) order over NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) omitting `removing` Routes and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
   4. On success (or when forced without node contact), deletes the Route record and marks the Operation `succeeded`. On failure, restores the Route's previous status and marks the Operation `failed`.
@@ -26,7 +26,7 @@ description: "Withdraw a Route from the web proxy and delete it."
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp, Ansible, `cfgmgmt`, and PHP-FPM pool convergence (FrankenPHP runs inside each Instance container) with a web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
-- Renamed `--offline` to `force` (skipping node contact on an unavailable node and deleting the record immediately without recording per-node residue), refuses held nodes (`409 route.publication_held`) instead of queueing, and added the admission refusal branch.
+- Renamed `--offline` to `force` (skipping node contact on an unavailable node and deleting the record immediately without recording per-node residue), refuses a Route that another Operation holds (`409 operation.target_busy`) instead of queueing, and added the admission refusal branch.
 - Kept private DNS removal with the 31-second DNS grace wait and unused LAN firewall rule removal in the chart as not built yet.
 </Accordion>
 
@@ -37,8 +37,7 @@ description: "Withdraw a Route from the web proxy and delete it."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Route has this ID, or its serving node does not exist. |
 | `409` | `route.target_conflict` | An `active` Route serves an `active` Instance. Destroy the Instance instead; it withdraws its Routes. |
-| `409` | `route.publication_held` | The Route is already being removed, or another Route change already runs on the serving node. |
-| `409` | `operation.target_busy` | Another Operation (a deploy, rollback, `env:sync`, a Process change, or another lifecycle change) holds the Route's Instance. |
+| `409` | `operation.target_busy` | The Route is already being removed, another Route Operation holds the Route, or another Operation (a deploy, rollback, `env:sync`, a Process change, or another lifecycle change) holds the Route's Instance. |
 | `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role while `force` is `false`. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `route.destroy` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `force` is not a boolean, the JSON body is invalid or has unknown fields, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |

@@ -11,7 +11,7 @@ Each Route owns one unique domain in your fleet and carries a kind, publication 
 
 | Kind | Serves | Status |
 | --- | --- | --- |
-| `app` | An Instance (forwarded to FrankenPHP on port `8080`, or via `upstream.caddy` for a production Instance). Created automatically for web-serving Projects when an Instance has a domain. | Built (single target; multi-target production pools are being built) |
+| `app` | An Instance (forwarded to FrankenPHP on port `8080`, or to the live release of a production Instance). Created automatically for web-serving Projects when an Instance has a domain. | Built (single target; multi-target production pools are being built) |
 | `custom_proxy` | An explicit upstream URL or node service without creating a Project. | Built for explicit upstream URLs (node Process and public Process hostnames are being built) |
 | `analytics_tracking` | Tracking script and event paths for one Instance. | Being built |
 
@@ -41,27 +41,32 @@ Use [`route:target:set`](/api/route/target-set) (`route.target_set` Operation) t
 
 - Only an `active` Route changes target. A `pending` or `failed` Route is not on the web proxy, so it is refused; remove a `failed` Route with [`route:destroy`](/api/route/destroy).
 - Switching a Route away from a different `active` Instance is refused (`409 route.target_conflict`): an active Instance keeps its Route until it is no longer active. On a permitted target change, Orbit updates the new target Instance's recorded `domain` and `APP_URL` and writes `APP_URL` to its `.env` (rolling back the Route, the new target's records, and the web proxy if writing `APP_URL` fails).
-- If a target fails validation or the proxy configuration does not validate, the existing Route stays intact so live traffic is not disrupted.
-- During [production deploys](/concepts/production-instances#deploy-flow), traffic switches through the Instance's `upstream.caddy` file imported by its Route, without re-converging the node's full Route catalog.
+- If a target fails validation or Caddy refuses the new configuration, the existing Route stays intact so live traffic is not disrupted.
+- During [production deploys](/concepts/production-instances#deploy-flow), traffic switches without a converge of the node's Routes: the Route reads the live release's address from a file on each request, and the switch replaces that file.
 
 ## Keeping the web proxy in step
 
-The Gateway is the single source of truth for every Route on a node. Orbit does not patch individual proxy files by hand or rely on incremental edits that can drift over time.
+The Gateway is the single source of truth for every Route on a node. Each node runs its own Caddy (`orbit-caddy`), and `orbit-agent` changes it only through Caddy's admin socket (`/run/orbit-caddy/admin.sock`). The agent keeps what Caddy serves in its own state file and builds Caddy's whole configuration from it, so the configuration never drifts from what the Gateway sent.
 
 Whenever a Route is created, updated ([`route:update`](/api/route/update)), retargeted, or removed—or when you call [`route:converge`](/api/route/converge) (`POST /api/v1/routes/converge`)—Orbit runs a full web proxy convergence (`route.caddy_converge`) on the serving node:
 
 1. **Record desired state.** The Gateway validates the Route change and commits the updated Route set.
 2. **Send full state to the agent.** The Gateway sends the node's complete set of Routes to `orbit-agent`.
-3. **Render and validate.** The agent's executor writes one site file per Route and validates the entire proxy configuration before touching the live proxy.
-4. **Swap and reload.** Once validation passes, the agent atomically swaps the configuration in place and reloads the web proxy.
+3. **Apply through the admin socket.** When the only change is a Route's target, the agent sends Caddy one `PATCH` for that Route. Any other change (a new or removed Route, a new domain, another publication) loads the node's whole configuration at once. Caddy checks a configuration before it applies it. The agent runs one change at a time.
 
-A converge publishes `active` Routes, plus the `pending` Route its own Operation makes live. While `instance:create` or `instance:clone` runs, its `pending` Route stays out of every other converge on the node. A production Route whose Instance has no `upstream.caddy` on the node yet is skipped, and the node's other Routes are served. A create or clone that fails marks its Routes `failed`, also when the node is offline; the next converge leaves them out.
+A converge publishes `active` Routes, plus the `pending` Route its own Operation makes live. While `instance:create` or `instance:clone` runs, its `pending` Route stays out of every other converge on the node. A production Route whose Instance has no release yet is served too: it answers HTTP `503` with `Orbit Route unavailable` until the first release. A create or clone that fails marks its Routes `failed`, also when the node is offline; the next converge leaves them out.
+
+Every change keeps what only the node knows: each production Instance's live release. Caddy saves each configuration it applies and starts from the last one (`caddy run --resume`), so after a reboot it serves the same Routes before the agent runs.
 
 Route upstreams always live on the node or inside the fleet, so the web proxy connects to them directly and never sends upstream requests through the node's egress proxy (such as the proxy set via [`node:add`](/api/node/add) `instance_proxy` or host proxy environment variables). The same holds for a sleeping Instance's wake request to the Gateway and for a Cluster Router's requests to member nodes.
 
-If rendering or validation fails, the live proxy keeps serving its previous valid configuration and the [Operation](/concepts/operations) reports the error. Running convergence again produces the exact same configuration.
+If Caddy refuses a configuration, it keeps serving its previous one and the [Operation](/concepts/operations) reports the error. Running convergence again produces the exact same configuration.
 
-Only one Route publication runs on a node at a time. Route changes, Instance creates, copies, transfers and destroys that publish Routes answer `409 route.publication_held` while another publication runs there. A deploy or a Process change holds the node only during its own web proxy converge, not for its whole run, so it never blocks other Route work on the node for long. When another publication holds the node, it waits up to 30 seconds for it, then converges only if Caddy still serves another dev server than the Instance runs; after that it fails with `route.publication_held`.
+### Route Operations on the same node
+
+A Route Operation (`route.create`, `route.update`, `route.target_set` or `route.destroy`) holds only its own Route while it runs. Another Operation on the same Route answers `409 operation.target_busy`. Operations on other Routes of the same node run side by side with it, and so do Operations on other Instances there, such as `instance:create`, `instance:destroy`, `instance:transfer`, `instance:clone`, `instance:deploy` and `instance:sleep`.
+
+Each converge names the Routes that another running Operation holds in `keep`. The node leaves those Routes as it serves them, and their own Operation publishes or withdraws them. Sends to one node run one at a time: a converge waits while another send to the same node runs, so the node applies the site sets in the order the Gateway computed them. This wait is short and never refuses the Operation.
 
 A Route change also holds the Instances it touches, since it rewrites their domain, `APP_URL`, `.env` and dev-server units. `route:create`, `route:update`, `route:target:set`, `route:destroy` and a domain `instance:rename` answer `409 operation.target_busy` while a deploy, rollback, `env:sync`, Process change or another Operation holds the target Instance (or, for `route:target:set`, the Route's current Instance). While the Route change runs, it holds its Instances the same way (`route:target:set` holds both the new and the previous Instance): a deploy, rollback or other Instance change is refused or waits.
 
@@ -82,7 +87,8 @@ A Cluster can have one **Router**: a member node whose web proxy serves the Clus
 ## Why it works this way
 
 - **Routes own domains, not Instances.** A Route can serve a zero-downtime production release swap or point at an explicit upstream without coupling the domain to one container.
-- **Whole-file convergence avoids drift.** Rendering the node's complete desired Route set, validating it before swapping, and reloading atomically keeps every node consistent with the Gateway.
+- **Whole-configuration convergence avoids drift.** The agent builds Caddy's complete configuration from the Gateway's Route set, and Caddy applies it in one step or not at all, which keeps every node consistent with the Gateway.
+- **Release switches drop no request.** A production release switch replaces the file Caddy reads the live address from and reloads nothing. A configuration reload can close connections that Caddy accepted but had not read yet.
 - **Direct local and fleet upstreams.** Because Route upstreams live on the node or inside the fleet, bypassing the node's egress proxy prevents container bridge addresses from failing with proxy errors.
 - **Separate Ingress, Router, and workload.** Separating public TLS (`ingress`), backend routing (`router`), and app serving (`app-prod`) keeps public DNS and certificates stable across workload deploys and moves.
 
