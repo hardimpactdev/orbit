@@ -42,7 +42,7 @@ cases:
           method: notifications/initialized
           id: null
           expect:
-            status: [202, 204]
+            status: 202
             request: none
     expect:
       - unchanged: {since: act, what: [operations]}
@@ -54,7 +54,8 @@ cases:
     summary: POST /mcp tools/list exposes the Gateway route table with valid schemas and core tools.
     act:
       - mcp_list:
-          has: [gateway-status, node-list, project-list, instance-list, operation-show]
+          has: [gateway-status, node-list, project-list, instance-list, operation-show, node-access-add, realtime-auth, env-update, conn-environment-session, project-source, instance-setup]
+          none: [github-app-adopt, seed-archive-create]
           min_count: 10
           schema_valid: true
     expect:
@@ -159,17 +160,17 @@ cases:
           arguments: {}
           rpc_error:
             - {path: code, equals: -32602}
-          expect: {status: [200, 400], request: none}
+          expect: {status: 400, request: none}
       - mcp:
           method: orbit/nonexistent_method
           rpc_error:
             - {path: code, equals: -32601}
-          expect: {status: [200, 400, 404], request: none}
+          expect: {status: 404, request: none}
       - mcp:
           raw_body: "{not-valid-json"
           rpc_error:
             - {path: code, equals: -32700}
-          expect: {status: [200, 400], request: none}
+          expect: {status: 400, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

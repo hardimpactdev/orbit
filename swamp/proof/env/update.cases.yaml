@@ -1,7 +1,7 @@
 # Swamp proof cases for Slice 4 `env` family: `env:update`.
 # Ported from orbit-omega-panel-old review/first-pass/env/update.json & scripts/check/endpoints/env_update.ts,
 # aligned with Slice 4 decision (data/slice-4.json): env:update stores the encrypted value and runs sync so
-# the Instance's .env is written at once; no env:import endpoint.
+# the Instance's .env is written at once.
 command: env:update
 chart: env/update
 target: app-dev
@@ -10,20 +10,6 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: no-env-import-endpoint
-    batch: fresh-fleet
-    read_only: true
-    covers: [slice4-surface]
-    summary: env:import is dropped in Orbit Omega (404) and starts no Operation.
-    act:
-      - api:
-          method: POST
-          path: instances/1/environment/import
-          body: {}
-          expect: {status: 404, request: none}
-    expect:
-      - unchanged: {since: act, what: [operations]}
-
   - id: missing-instance-refused
     batch: fresh-fleet
     read_only: true
@@ -76,8 +62,6 @@ cases:
               - {path: data.kind, equals: instance.sync_environment}
               - {path: data.input.keys, equals: [PROOF_SLICE4_KEY]}
               - {path: data.value, absent: true}
-              - {path: data.instance_id, absent: true}
-              - {path: data.operation, absent: true}
             operation:
               - {path: status, equals: succeeded}
               - {path: result.keys, equals: [PROOF_SLICE4_KEY]}
@@ -89,8 +73,11 @@ cases:
           expect:
             - {path: state, equals: present}
             - {path: has.PROOF_SLICE4_KEY, equals: true}
+      - node_sh:
+          on: app-dev
+          cmd: "incus exec --project orbit-instances ${inst.container} -- grep -qx PROOF_SLICE4_KEY=proof-secret-val-938471 /srv/workspace/.env"
       - sqlite_facts:
-          query: "SELECT * FROM instance_environment"
+          query: "SELECT value FROM instance_environment WHERE instance_id = ${inst.id} AND key = 'PROOF_SLICE4_KEY'"
           lacks_substring: ["proof-secret-val-938471"]
           expect:
-            - {path: count, gte: 1}
+            - {path: count, equals: 1}

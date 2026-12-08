@@ -1,6 +1,4 @@
-# Swamp proof cases for Slice 4 `project` family: `project.detect`.
-# Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/project/ &
-# apps/gateway-rust/src/families/conn_tasks/project/detect/).
+# project.detect is the Operation behind project:source, with its positive coverage in source.cases.yaml.
 command: project:detect
 chart: project/detect
 target: gateway
@@ -9,42 +7,17 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: detect-laravel-repository
-    batch: enrolled-nodes
-    pending: "POST /api/v1/projects/detect does not exist; project.detect runs through POST /api/v1/projects/{project}/source, proven by project:source source-detects-and-persists-nothing"
-    covers: [main, project.detect, laravel-app]
-    timeout: 300
-    summary: >-
-      project.detect inspects a repository with composer.json (laravel/framework) and public/index.php and reports
-      type=laravel-app and root=public.
+  - id: source-requires-repository
+    batch: fresh-fleet
+    covers: [refused, project.detect]
+    summary: A generic Project cannot start a source read because it has no repository.
     setup:
-      - git_repo_fixture:
-          as: repo
-          on: app-dev
-          branch: main
-          files:
-            composer.json: '{"name": "proof/laravel-demo", "require": {"laravel/framework": "^12.0"}}'
-            artisan: "#!/usr/bin/env php\n<?php\n"
-            public/index.php: "<?php echo 'ok';\n"
+      - project_fixture: {as: proj, type: generic}
     act:
       - api:
           method: POST
-          path: projects/detect
-          body:
-            repository_url: "${repo.url}"
-            node: app-dev
-          expect:
-            status: [200, 202]
-            operation:
-              - {path: kind, equals: project.detect}
-              - {path: status, equals: succeeded}
-              - {path: result.type, equals: laravel-app}
-              - {path: result.root, equals: public}
+          path: "projects/${proj.slug}/source"
+          body: {node: app-dev}
+          expect: {status: 409, code: project.repository_required, request: none}
     expect:
-      - api:
-          method: GET
-          path: gateway/status
-          expect:
-            status: 200
-            json:
-              - {path: data.database_ok, equals: true}
+      - unchanged: {since: act, what: [operations]}

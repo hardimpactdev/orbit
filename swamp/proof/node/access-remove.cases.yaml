@@ -30,16 +30,16 @@ cases:
       - api:
           method: PUT
           path: nodes/app-dev/access/app-prod
-          expect: {status: [200, 201]}
+          expect: {status: 200}
     act:
       - api:
           method: DELETE
           path: nodes/app-dev/access/app-prod
-          expect: {status: [200, 204], request: none}
+          expect: {status: 200, request: none, json: [{path: data.already_absent, equals: false}]}
       - api:
           method: DELETE
           path: nodes/app-dev/access/app-prod
-          expect: {status: [200, 204], request: none}
+          expect: {status: 200, request: none, json: [{path: data.already_absent, equals: true}]}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -51,12 +51,12 @@ cases:
       - api:
           method: PUT
           path: nodes/app-dev/access/app-prod
-          expect: {status: [200, 201]}
+          expect: {status: 200}
     act:
       - api:
           method: DELETE
           path: nodes/app-dev/access/app-prod
-          expect: {status: [200, 204], request: none}
+          expect: {status: 200, request: none}
     expect:
       - api:
           method: GET

@@ -4,7 +4,7 @@
 command: node:access:add
 chart: node/access-add
 target: gateway
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 1
 
@@ -23,18 +23,18 @@ cases:
       - unchanged: {since: act, what: [operations]}
 
   - id: access-add-and-idempotent-repeat
-    batch: enrolled-nodes
+    batch: no-grant
     covers: [main, idempotent]
     summary: PUT /api/v1/nodes/{serving}/access/{consumer} grants access and a repeat is idempotent with no Operation.
     act:
       - api:
           method: PUT
           path: nodes/app-dev/access/app-prod
-          expect: {status: [200, 201], request: none}
+          expect: {status: 200, request: none, json: [{path: data.already_exists, equals: false}]}
       - api:
           method: PUT
           path: nodes/app-dev/access/app-prod
-          expect: {status: 200, request: none}
+          expect: {status: 200, request: none, json: [{path: data.already_exists, equals: true}]}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -42,6 +42,9 @@ cases:
     batch: no-grant
     covers: [enforcement, peer-identity]
     summary: Without a grant app-prod cannot read app-dev; after node:access:add app-prod reads app-dev cleanly.
+    setup:
+      - api: {method: DELETE, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+      - api: {method: DELETE, path: nodes/gateway/access/app-prod, expect: {status: 200, request: none}}
     stages:
       - act:
           - api:
@@ -55,7 +58,7 @@ cases:
           - api:
               method: PUT
               path: nodes/app-dev/access/app-prod
-              expect: {status: [200, 201], request: none}
+              expect: {status: 200, request: none, json: [{path: data.already_exists, equals: false}]}
         expect:
           - api:
               method: GET

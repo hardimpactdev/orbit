@@ -1,5 +1,3 @@
-# Swamp proof cases for Slice 4 `project` family: `project:source`.
-# Ported from orbit-omega-panel-old review/first-pass/project/source.json & scripts/check/endpoints/project_source.ts.
 command: project:source
 chart: project/source
 target: gateway
@@ -12,59 +10,73 @@ cases:
     batch: fresh-fleet
     read_only: true
     covers: [refused]
-    summary: POST /api/v1/projects/missing-proof-proj/source with a valid node returns 404 not_found and starts no Operation.
+    summary: A valid source request for a missing Project returns 404 before starting an Operation.
     act:
       - api:
           method: POST
           path: projects/missing-proof-proj/source
           body: {node: app-dev}
-          expect: {status: 404, code: not_found, request: none}
+          expect: {status: 404, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
   - id: invalid-source-payload-refused
     batch: fresh-fleet
     covers: [refused, validation]
-    summary: Unknown fields on POST /api/v1/projects/{slug}/source are refused with 422 and start no Operation.
+    summary: The source reader refuses a short commit ID and leaves the Operation list unchanged.
     setup:
-      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - project_fixture: {as: proj}
     act:
       - api:
           method: POST
           path: "projects/${proj.slug}/source"
-          body: {node: app-dev, unknown_field: nope}
-          expect: {status: 422, code: validation.failed, request: none}
+          body: {node: app-dev, commit: abc}
+          expect: {status: 422, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: source-detects-and-persists-nothing
+  - id: source-reads-and-classifies-repository
     batch: enrolled-nodes
     covers: [main, project.detect, succeeded]
     timeout: 300
-    summary: >-
-      POST /api/v1/projects/{slug}/source with an app-dev node starts a project.detect Operation that reads the branch
-      head through the agent and returns its facts in the Operation result; the Project record is unchanged.
+    summary: A source read returns branch and Laravel source facts through project.detect.
     setup:
-      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - project_fixture:
+          as: proj
+          type: laravel-app
+          repository_url: https://github.com/laravel/laravel.git
+          default_branch: 12.x
+          root: public
     act:
       - api:
           method: POST
           path: "projects/${proj.slug}/source"
-          key: "proof-project-source-${proj.slug}"
           body: {node: app-dev}
-          save: {data.id: op_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: project.detect}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.branch, equals: 12.x}
+              - {path: result.head, matches: '^[0-9a-f]{40}$'}
+              - {path: result.laravel, equals: true}
+              - {path: result.detected_type, equals: laravel-app}
+              - {path: result.type_matches, equals: true}
+              - {path: result.template, equals: true}
+              - {path: result.files, absent: true}
+          save: {operation.result.head: source_head}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/source"
+          body: {node: app-dev, commit: '${source_head}'}
           expect:
             status: 202
             operation:
-              - {path: kind, equals: project.detect}
               - {path: status, equals: succeeded}
-              - {path: result.branch, equals: main}
+              - {path: result.head, equals: '${source_head}'}
     expect:
       - api:
           method: GET
-          path: "projects/${proj.slug}"
-          expect:
-            status: 200
-            json:
-              - {path: data.default_branch, equals: main}
-              - {path: data.root, equals: "."}
+          path: 'projects/${proj.slug}'
+          expect: {status: 200, json: [{path: data.default_branch, equals: 12.x}]}

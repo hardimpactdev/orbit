@@ -55,7 +55,7 @@ cases:
           expect:
             status: 202
             json:
-              - {path: data.kind, in: [instance.run_steps, instance.setup]}
+              - {path: data.kind, equals: instance.setup}
             operation:
               - {path: status, equals: succeeded}
     expect:
@@ -103,3 +103,75 @@ cases:
             json:
               - {path: data.database_ok, equals: true}
               - {path: data.nats_connected, equals: true}
+
+  - id: default-adopts-uploaded-seed
+    batch: enrolled-nodes
+    covers: [seed-archive, adoption, succeeded]
+    timeout: 1500
+    summary: A new default imports an uploaded Incus seed, keeps its .env, and runs its destination Project setup.
+    setup:
+      - project_fixture:
+          as: source
+          setup_steps:
+            - {name: write-archive-marker, command: "printf 'PROOF_ARCHIVE=kept\\n' > .env; touch .proof-archive-marker"}
+      - instance_fixture: {as: source_inst, project: '${source.slug}'}
+      - api:
+          method: GET
+          path: 'instances/${source_inst.id}'
+          expect: {status: 200, json: [{path: data.seed.snapshot, matches: '^seed-'}]}
+          save: {data.seed.snapshot: source_snapshot}
+      - api: {method: PUT, path: nodes/gateway/access/app-dev, expect: {status: 200}}
+      - seed_archive_fixture: {as: archive, container: '${source_inst.container}', snapshot: '${source_snapshot}'}
+      - project_fixture:
+          as: dest
+          setup_steps:
+            - {name: check-adoption, command: "test -f .proof-archive-marker && grep -qx PROOF_ARCHIVE=kept .env && touch .proof-adoption-setup"}
+    act:
+      - api:
+          method: POST
+          path: instances
+          body: {project: '${dest.slug}', node: app-dev, name: default, seed_archive: '${archive}'}
+          operation_seconds: 900
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          save: {data.input.instance_id: adopted_id}
+    expect:
+      - api:
+          method: GET
+          path: 'instances/${adopted_id}'
+          expect:
+            status: 200
+            json:
+              - {path: data.status, equals: active}
+              - {path: data.seed.snapshot, matches: '^seed-'}
+          save: {data.container: adopted_container}
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            incus exec --project orbit-instances ${adopted_container} -- sh -ec
+            'cd /srv/workspace; test -f .proof-archive-marker; test -f .proof-adoption-setup; grep -qx PROOF_ARCHIVE=kept .env'
+
+  - id: phpactor-index-inherited-from-warm-default-seed
+    batch: enrolled-nodes
+    covers: [phpactor, seed-inheritance]
+    timeout: 1200
+    summary: The default warms its Phpactor index, and a new branch Instance inherits that index from its seed.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: default_inst, project: '${proj.slug}'}
+      - instance_fixture: {as: copy, project: '${proj.slug}', name: proof-phpactor, branch: main}
+    act:
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            incus exec --project orbit-instances ${default_inst.container} -- sh -ec
+            'set -- /home/agent/.cache/phpactor/index/*/.orbit-fingerprint;
+            test "$#" -eq 1; test -s "$1"; cat "$1"'
+          save_stdout: default_fingerprint
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            incus exec --project orbit-instances ${copy.container} -- sh -ec
+            'set -- /home/agent/.cache/phpactor/index/*/.orbit-fingerprint;
+            test "$#" -eq 1; test -s "$1"; cat "$1"'
+          contains: ['${default_fingerprint}']

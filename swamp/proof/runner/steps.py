@@ -501,7 +501,7 @@ def env_file(run, args):
         'sed -n "s/^[[:space:]]*\\(export[[:space:]]\\+\\)\\?\\([A-Za-z_][A-Za-z0-9_]*\\)[[:space:]]*=.*/\\2/p" -- "$1" | sort'
     )
     if args.get('container'):
-        cmd = shlex.join(['incus', 'exec', str(args['container']), '--', 'sh', '-c', script, 'sh', str(args['path'])])
+        cmd = shlex.join(['incus', 'exec', '--project', 'orbit-instances', str(args['container']), '--', 'sh', '-c', script, 'sh', str(args['path'])])
     else:
         cmd = shlex.join(['sh', '-c', script, 'sh', str(args['path'])])
     done = run.fleet.sh(node, cmd)
@@ -740,7 +740,7 @@ def http_stub(run, args):
     'instance_fixture',
     ('setup',),
     {'as', 'project'},
-    {'node', 'name', 'timeout'},
+    {'node', 'name', 'timeout', 'branch', 'seed_archive'},
     lock='global',
     binds=lambda args: (f"{args['as']}.id", f"{args['as']}.container", f"{args['as']}.address", f"{args['as']}.name"),
 )
@@ -750,13 +750,12 @@ def instance_fixture(run, args):
     name = str(args.get('name', 'default'))
     project = str(args['project'])
     timeout = int(args.get('timeout', 600))
-    reply = run.fleet.api({
-        'method': 'POST',
-        'path': '/api/v1/instances',
-        'body': {'project': project, 'node': node, 'name': name},
-        'follow': 'data.id',
-        'seconds': timeout,
-    }, timeout=30)
+    body = {'project': project, 'node': node, 'name': name}
+    body.update({key: args[key] for key in ('branch', 'seed_archive') if key in args})
+    request = {'method': 'POST', 'path': '/api/v1/instances', 'body': body,
+               'follow': 'data.id', 'seconds': timeout}
+    reply = run.fleet.api(request, timeout=30)
+    record_evidence(run, 'instance-fixture', request, reply)
     if reply['status'] != 202:
         return [f"instance_fixture {project}/{name}: HTTP {reply['status']} {redacted(reply.get('body'))}"]
     op = reply.get('operation') or {}
@@ -795,3 +794,4 @@ def cleanup(run):
 
 # Register family-specific step modules (following Orbit's swamp/proof/runner/step_ops/).
 import step_ops.production  # noqa: E402, F401
+import step_ops.slice4  # noqa: E402, F401

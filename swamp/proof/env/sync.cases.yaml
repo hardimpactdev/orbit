@@ -38,15 +38,15 @@ cases:
           method: PUT
           path: "instances/${inst.id}/environment/PROOF_ONE"
           body: {value: one}
-          expect: {status: [200, 202]}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
       - api:
           method: PUT
           path: "instances/${inst.id}/environment/PROOF_TWO"
           body: {value: two}
-          expect: {status: [200, 202]}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
       - node_sh:
           on: app-dev
-          cmd: "incus exec ${inst.container} -- rm -f /srv/workspace/.env"
+          cmd: "incus exec --project orbit-instances ${inst.container} -- rm -f /srv/workspace/.env"
     act:
       - api:
           method: POST
@@ -92,34 +92,63 @@ cases:
           method: PUT
           path: "instances/${inst.id}/environment/PROOF_MANAGED"
           body: {value: managed}
-          expect: {status: [200, 202]}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
       - node_sh:
           on: app-dev
-          cmd: "incus exec ${inst.container} -- sh -c 'printf \"UNMANAGED_LOCAL=1\\n\" >> /srv/workspace/.env'"
+          cmd: "incus exec --project orbit-instances ${inst.container} -- sh -c 'printf \"UNMANAGED_LOCAL=1\\n\" >> /srv/workspace/.env'"
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "instances/${inst.id}/environment/sync"
+              body: {force: false}
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+        expect:
+          - env_file:
+              container: "${inst.container}"
+              path: /srv/workspace/.env
+              expect:
+                - {path: has.PROOF_MANAGED, equals: true}
+                - {path: has.UNMANAGED_LOCAL, equals: true}
+      - act:
+          - api:
+              method: POST
+              path: "instances/${inst.id}/environment/sync"
+              body: {force: true}
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+        expect:
+          - env_file:
+              container: "${inst.container}"
+              path: /srv/workspace/.env
+              expect:
+                - {path: has.PROOF_MANAGED, equals: true}
+                - {path: has.UNMANAGED_LOCAL, absent: true}
+
+  - id: sleeping-instance-refuses-update-and-sync
+    batch: enrolled-nodes
+    covers: [refused, sleeping]
+    timeout: 600
+    summary: Both environment commands refuse a sleeping Instance with 409 and leave it asleep.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/sleep"
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
     act:
       - api:
-          method: POST
-          path: "instances/${inst.id}/environment/sync"
-          body: {force: false}
-          expect:
-            status: 202
-            operation:
-              - {path: status, equals: succeeded}
-              - {path: result.environment.removed, equals: []}
+          method: PUT
+          path: "instances/${inst.id}/environment/PROOF_SLEEPING"
+          body: {value: proof}
+          expect: {status: 409, code: process.target_inactive, request: none}
       - api:
           method: POST
           path: "instances/${inst.id}/environment/sync"
-          body: {force: true}
-          expect:
-            status: 202
-            operation:
-              - {path: status, equals: succeeded}
-              - {path: result.force, equals: true}
+          expect: {status: 409, code: process.target_inactive, request: none}
     expect:
-      - env_file:
-          on: app-dev
-          container: "${inst.container}"
-          path: /srv/workspace/.env
-          expect:
-            - {path: has.PROOF_MANAGED, equals: true}
-            - {path: has.UNMANAGED_LOCAL, absent: true}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect: {status: 200, json: [{path: data.power, equals: asleep}]}
+      - unchanged: {since: act, what: [operations]}

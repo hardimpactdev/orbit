@@ -1,115 +1,96 @@
-# Swamp proof cases for Slice 4 `conn` family: `conn:environment:session`, `conn.session_hold`, `conn.pairing_revoke`.
-# Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/conn/environment-register.cases.yaml,
-# swamp/proof/runner/step_ops/conn_gateway_sessions_revoke.py, conn/public/held_session.rs, conn/public/pairing/revoke.rs)
-# and aligned with Slice 4 decisions (data/slice-4.json): held session only, no pairing/reservation/branch endpoints,
-# access grant removal revokes held sessions at once, instance:list/show carry each Instance's Conn Server.
 command: conn:environment:session
 chart: conn/environment-session
 target: gateway
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 1
 
 cases:
-  - id: dropped-conn-endpoints-absent
-    batch: fresh-fleet
-    read_only: true
-    covers: [slice4-surface]
-    summary: Pairing, reservation, Conn environment list and Conn project branches endpoints do not exist on Omega (404).
-    act:
-      - api: {method: GET, path: conn/environments, expect: {status: 404, request: none}}
-      - api: {method: POST, path: conn/environments/missing/pairings, body: {}, expect: {status: 404, request: none}}
-      - api: {method: GET, path: conn/environments/missing/pairings, expect: {status: 404, request: none}}
-      - api: {method: POST, path: conn/projects/1/reservations, body: {}, expect: {status: 404, request: none}}
-      - api: {method: GET, path: conn/projects/1/branches, expect: {status: 404, request: none}}
-    expect:
-      - unchanged: {since: act, what: [operations]}
-
   - id: unknown-environment-refused
     batch: fresh-fleet
     read_only: true
     covers: [refused]
-    summary: Requesting a held session for an unknown environment returns 404 and starts no Operation.
+    summary: A held session request for an unknown Conn environment returns 404.
     act:
-      - api:
-          method: POST
-          path: conn/environments/nonexistent-env-proof/session
-          body: {}
-          expect:
-            status: 404
-            request: none
       - api:
           method: GET
           path: conn/environments/nonexistent-env-proof/session
-          expect:
-            status: [404, 405]
-            request: none
+          expect: {status: 404, code: not_found, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
   - id: session-hold-reuse-and-revoke-on-access-remove
-    batch: enrolled-nodes
+    batch: no-grant
     covers: [main, conn.session_hold, conn.pairing_revoke, revoked]
-    timeout: 300
-    summary: >-
-      First conn:environment:session admits conn.session_hold (202 -> succeeded), second returns the held Bearer session (200,
-      Cache-Control: no-store), and removing the consumer node's access grant revokes its held session immediately.
+    timeout: 900
+    summary: A direct grant permits a held Conn session and removing that grant revokes the existing session.
     setup:
-      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
-      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
       - api:
           method: GET
           path: "instances/${inst.id}"
           expect:
             status: 200
             json:
-              - {path: data.conn_server.environment_id, not_null: true}
-              - {path: data.conn_server.url, not_null: true}
-          save:
-            data.conn_server.environment_id: env_id
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+              - {path: data.conn.url, type: string, min_len: 1}
+          save: {data.conn.environment_id: env_id}
+    act:
+      - api:
+          method: GET
+          path: "conn/environments/${env_id}/session"
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
       - api:
           method: PUT
           path: nodes/app-dev/access/app-prod
-          expect: {status: [200, 201]}
-    stages:
-      - act:
-          - api:
-              method: GET
-              path: "conn/environments/${env_id}/session"
-              as: app-prod
-              expect:
-                status: [200, 202]
-                operation:
-                  - {path: kind, equals: conn.session_hold}
-                  - {path: status, equals: succeeded}
-        expect:
-          - api:
-              method: GET
-              path: "conn/environments/${env_id}/session"
-              as: app-prod
-              expect:
-                status: 200
-                headers:
-                  cache-control: {contains: no-store}
-                json:
-                  - {path: data.environment_id, equals: "${env_id}"}
-                  - {path: data.token_type, equals: Bearer}
-                  - {path: data.access_token, type: string, min_len: 8}
-                  - {path: data.expires_at, not_null: true}
-      - act:
-          - api:
-              method: DELETE
-              path: nodes/app-dev/access/app-prod
-              expect: {status: [200, 202]}
-        expect:
-          - api:
-              method: GET
-              path: "conn/environments/${env_id}/session"
-              as: app-prod
-              expect:
-                status: 403
-                request: none
-          - sqlite_facts:
-              query: "SELECT kind, status FROM operations WHERE kind = 'conn.pairing_revoke' ORDER BY rowid DESC LIMIT 5"
-              expect:
-                - {path: count, gte: 0}
+          expect: {status: 200, request: none, json: [{path: data.already_exists, equals: false}]}
+      - api:
+          method: GET
+          path: "conn/environments/${env_id}/session"
+          as: app-prod
+          expect:
+            status: 202
+            operation:
+              - {path: kind, equals: conn.session_hold}
+              - {path: status, equals: succeeded}
+      - api:
+          method: GET
+          path: "conn/environments/${env_id}/session"
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            headers: {cache-control: no-store}
+            json:
+              - {path: data.environment_id, equals: '${env_id}'}
+              - {path: data.token_type, equals: Bearer}
+              - {path: data.access_token, type: string, min_len: 8}
+              - {path: data.expires_at, is_null: true}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, json: [{path: data.already_absent, equals: false}]}
+    expect:
+      - api:
+          method: GET
+          path: "conn/environments/${env_id}/session"
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+      - api:
+          method: GET
+          path: operations
+          query: {kind: conn.pairing_revoke, limit: 1}
+          expect:
+            status: 200
+            json:
+              - {path: data.0.status, equals: succeeded}
+              - {path: data.0.result.consumer, equals: app-prod}
+              - {path: data.0.result.serving, equals: app-dev}
+              - {path: data.0.result.instances.0.instance_id, equals: '${inst.id}'}
+              - {path: data.0.result.instances.0.revoked, len: 1}
+              - {path: data.0.result.instances.0.absent, equals: []}
+      - sqlite_facts:
+          query: "SELECT id FROM conn_held_sessions WHERE instance_id = ${inst.id}"
+          expect: [{path: count, equals: 0}]

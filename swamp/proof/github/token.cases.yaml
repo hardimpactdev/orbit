@@ -12,15 +12,18 @@ parallel: 1
 cases:
   - id: unconfigured-app-refused-cleanly
     batch: fresh-fleet
-    read_only: true
     covers: [refused, unconfigured]
-    summary: On a clean Gateway with no GitHub App key configured, GET /api/v1/github/token returns 503 cleanly with no Operation.
+    summary: On a clean Gateway with no GitHub App key configured, GET /api/v1/github/token?project=… returns 503 cleanly with no Operation.
+    setup:
+      - project_fixture: {as: proj}
     act:
       - api:
           method: GET
           path: github/token
+          query: {project: '${proj.slug}'}
           expect:
-            status: [503, 409, 422]
+            status: 503
+            code: github_token.unconfigured
             request: none
             json:
               - {path: error.code, not_null: true}
@@ -38,6 +41,7 @@ cases:
           method: GET
           path: github/token
           as: app-prod
+          query: {project: missing-proof-project}
           expect:
             status: 403
             code: node_access.required
@@ -46,3 +50,19 @@ cases:
               - {path: data.token, absent: true}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: installed-app-mints-repository-scoped-token
+    batch: fresh-fleet
+    covers: [main, repository-scope]
+    summary: Check the token scope for an installed GitHub App.
+    pending: Live proof requires a real GitHub App installed on a repository.
+    act: []
+    expect: []
+
+  - id: private-repository-credential-helper
+    batch: enrolled-nodes
+    covers: [credential-helper, on-demand]
+    summary: Fetch a private repository from a dev Instance using its on-demand credential helper.
+    pending: Live proof requires a private repository and a GitHub App with access to it.
+    act: []
+    expect: []
