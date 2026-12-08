@@ -15,18 +15,21 @@
 //! The node reaches the server through the proxy device, over plain HTTP on its own address. No token goes into a command
 //! line, a file or an error.
 
-use std::io::{Read as _, Write as _};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
 
+use orbit_incus::{DeviceRequest, FileOwner, FilePath, Local, LocalCommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::incus::{self, exec, push_file, push_node_file};
-use super::{as_agent, container_name, parse, project, pull_file};
-use crate::executor::Context;
+use super::incus::{self, exec, incus_error};
+use super::{AGENT_UID, WORKSPACE, container_name, parse, project};
 use crate::executor::roles::{self, pins};
+use crate::executor::{Context, instance_lock};
 
 /// The server's port inside the container, on loopback only.
 pub const PORT: u16 = 3773;
@@ -36,7 +39,16 @@ pub(crate) const UNIT: &str = "conn-server.service";
 const UNIT_PATH: &str = "/etc/systemd/system/conn-server.service";
 const ROOT: &str = "/opt/conn-server";
 const BINARY: &str = "/opt/conn-server/current/conn-server";
+const USER: &str = "agent";
 const HOME: &str = "/home/agent";
+const ENVIRONMENT_PATH: &str = "/.well-known/t3/environment";
+/// Limit concurrent compiler processes under the 8 GiB development Instance ceiling.
+const CARGO_BUILD_JOBS: u8 = 2;
+const ROOT_FILE: FileOwner = FileOwner {
+    uid: 0,
+    gid: 0,
+    mode: 0o644,
+};
 /// The scopes of the session that revokes others: the server asks `access:write` for a revoke.
 const REVOKER_SCOPES: [&str; 2] = ["access:read", "access:write"];
 /// The longest answer read from the server.
@@ -95,9 +107,13 @@ impl Conn {
         SocketAddrV4::new(self.listen, self.port)
     }
 
-    fn device(&self) -> Value {
-        json!({"type": "proxy", "bind": "host", "listen": format!("tcp:{}", self.address()),
-            "connect": format!("tcp:127.0.0.1:{PORT}")})
+    fn device(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("type".into(), "proxy".into()),
+            ("bind".into(), "host".into()),
+            ("listen".into(), format!("tcp:{}", self.address())),
+            ("connect".into(), format!("tcp:127.0.0.1:{PORT}")),
+        ])
     }
 }
 
@@ -122,11 +138,15 @@ fn session_id(id: &str) -> bool {
 /// The unit that runs the server as `agent`.
 pub fn unit(id: u64, conn: &Conn) -> String {
     format!(
-        "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter=network.target\n\n\
-         [Service]\nUser=agent\nEnvironment=HOME={HOME}\nWorkingDirectory={workspace}\n\
+        "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter=network.target user@{AGENT_UID}.service\n\
+         Requires=user@{AGENT_UID}.service\n\n\
+         [Service]\nUser={USER}\nEnvironment=HOME={HOME}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{AGENT_UID}\n\
+         Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={CARGO_BUILD_JOBS}\n\
+         WorkingDirectory={WORKSPACE}\nOOMPolicy=continue\n\
          ExecStart={BINARY} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
+         ExecStartPost=/usr/bin/curl -q --fail --silent --show-error --output /dev/null --max-time 2 --retry 9 \
+         --retry-connrefused --retry-max-time 55 http://127.0.0.1:{PORT}{ENVIRONMENT_PATH}\nTimeoutStartSec=60\n\
          Restart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
-        workspace = super::WORKSPACE,
         state = state_dir(id),
         label = conn.label,
     )
@@ -134,32 +154,75 @@ pub fn unit(id: u64, conn: &Conn) -> String {
 
 /// Before a copy's first start: its own unit and proxy port in place of its seed's.
 pub fn prepare_copy(project: &str, name: &str, id: u64, conn: &Conn) -> Result<(), String> {
-    push_file(
-        project,
-        name,
-        UNIT_PATH,
-        0,
-        0,
-        "0644",
-        unit(id, conn).as_bytes(),
-    )?;
+    write_unit(&Local::default(), project, name, &unit(id, conn))?;
     publish(project, name, conn)
 }
 
 /// The proxy device `conn` at `conn`'s node address and port: a copy's or a moved container's own.
 pub fn publish(project: &str, name: &str, conn: &Conn) -> Result<(), String> {
-    let config: std::collections::BTreeMap<String, String> =
-        serde_json::from_value(conn.device()).map_err(|e| e.to_string())?;
-    orbit_incus::device_ensure(&orbit_incus::DeviceRequest {
+    orbit_incus::device_ensure(&DeviceRequest {
         project: project.into(),
         instance: name.into(),
         device: DEVICE.into(),
-        config: Some(config),
+        config: Some(conn.device()),
         timeout_ms: 30_000,
-        ..orbit_incus::DeviceRequest::default()
+        ..DeviceRequest::default()
     })
     .map(drop)
-    .map_err(incus::incus_error)
+    .map_err(incus_error)
+}
+
+fn write_unit(client: &Local, project: &str, name: &str, wanted: &str) -> Result<bool, String> {
+    let path = FilePath::new(project, name, UNIT_PATH).map_err(incus_error)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut existing = Vec::new();
+    let owner = client
+        .get_file(path, &mut existing, deadline)
+        .map_err(incus_error)?;
+    if owner == Some(ROOT_FILE) && existing == wanted.as_bytes() {
+        return Ok(false);
+    }
+    put_file(
+        client,
+        path,
+        ROOT_FILE,
+        wanted.len() as u64,
+        wanted.as_bytes(),
+        30,
+    )?;
+    Ok(true)
+}
+
+fn put_file(
+    client: &Local,
+    path: FilePath<'_>,
+    owner: FileOwner,
+    size: u64,
+    source: impl Read,
+    secs: u64,
+) -> Result<(), String> {
+    client
+        .put_file(
+            path,
+            owner,
+            size,
+            source,
+            Instant::now() + Duration::from_secs(secs),
+        )
+        .map_err(incus_error)
+}
+
+/// Provision the user manager before Conn starts so agents can run in transient scopes.
+fn start_service(
+    changed: bool,
+    mut run: impl FnMut(u64, &[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    run(30, &["loginctl", "enable-linger", USER])?;
+    run(30, &["systemctl", "daemon-reload"])?;
+    run(30, &["systemctl", "enable", "--quiet", UNIT])?;
+    let verb = if changed { "restart" } else { "start" };
+    run(65, &["systemctl", verb, UNIT])?;
+    Ok(())
 }
 
 /// The `conn` phase: the server installed, running and published, and the workspace its project. `source` is the default
@@ -172,35 +235,34 @@ pub fn start(
     source: Option<u64>,
     conn: &Conn,
 ) -> Result<Value, String> {
-    install(ctx, project, name)?;
-    let wanted = unit(id, conn);
-    let changed = pull_file(project, name, UNIT_PATH)?.as_deref() != Some(wanted.as_str());
-    if changed {
-        push_file(project, name, UNIT_PATH, 0, 0, "0644", wanted.as_bytes())?;
-    }
-    exec(project, name, 30, &["systemctl", "daemon-reload"])?;
-    exec(project, name, 30, &["systemctl", "enable", "--quiet", UNIT])?;
-    let verb = if changed { "restart" } else { "start" };
-    exec(project, name, 60, &["systemctl", verb, UNIT])?;
+    let client = Local::default();
+    install(ctx, &client, project, name)?;
+    let changed = write_unit(&client, project, name, &unit(id, conn))?;
+    start_service(changed, |secs, argv| exec(project, name, secs, argv))?;
     publish(project, name, conn)?;
-    let environment = ready(conn.address(), Duration::from_secs(60))?;
+    let environment = environment_id(conn.address())?;
     if let Some(src) = source.filter(|s| *s != id) {
         exec(project, name, 60, &["rm", "-rf", "--", &state_dir(src)])?;
         exec(project, name, 30, &["rm", "-f", "--", &project_mark(src)])?;
     }
-    if pull_file(project, name, &project_mark(id))?.is_none() {
+    let mark_path = project_mark(id);
+    let mark = FilePath::new(project, name, &mark_path).map_err(incus_error)?;
+    if client
+        .stat_file(mark, Instant::now() + Duration::from_secs(30))
+        .map_err(incus_error)?
+        .is_none()
+    {
         let state = state_dir(id);
-        as_agent(
+        agent_command(
+            &client,
             project,
             name,
-            HOME,
             60,
-            &[],
             &[
                 BINARY,
                 "project",
                 "add",
-                super::WORKSPACE,
+                WORKSPACE,
                 "--title",
                 &conn.title,
                 "--base-dir",
@@ -208,31 +270,30 @@ pub fn start(
             ],
         )
         .map_err(|e| format!("conn.project_failed: {e}"))?;
-        push_file(
-            project,
-            name,
-            &project_mark(id),
-            super::AGENT_UID,
-            super::AGENT_UID,
-            "0600",
-            b"1\n",
-        )?;
+        let owner = FileOwner {
+            uid: AGENT_UID,
+            gid: AGENT_UID,
+            mode: 0o600,
+        };
+        put_file(&client, mark, owner, 2, &b"1\n"[..], 30)?;
     }
     Ok(json!({"environment_id": environment, "version": pins::CONN_SERVER_VERSION}))
 }
 
 /// The pinned server in the container: unpacked once per version from the node's cached release, `current` pointing at
 /// it.
-fn install(ctx: &Context, project: &str, name: &str) -> Result<(), String> {
+fn install(ctx: &Context, client: &Local, project: &str, name: &str) -> Result<(), String> {
+    const STAGE: &str = "/opt/conn-server/.stage";
+    const ARCHIVE: &str = "/opt/conn-server/.stage/release.tar.gz";
     let version = pins::CONN_SERVER_VERSION;
-    let present = exec(
-        project,
-        name,
-        15,
-        &["test", "-x", &format!("{ROOT}/{version}/conn-server")],
-    )
-    .is_ok();
-    if !present {
+    let release = format!("{ROOT}/{version}");
+    let binary = format!("{release}/conn-server");
+    let path = FilePath::new(project, name, &binary).map_err(incus_error)?;
+    if client
+        .stat_file(path, Instant::now() + Duration::from_secs(15))
+        .map_err(incus_error)?
+        .is_none()
+    {
         let cached = format!(
             "{}/conn-server/{}.tar.gz",
             ctx.roles.cache(),
@@ -240,71 +301,78 @@ fn install(ctx: &Context, project: &str, name: &str) -> Result<(), String> {
         );
         roles::runner::run(&[roles::fetch(&pins::CONN_SERVER, cached.clone())])
             .map_err(|e| format!("conn.server_unavailable: {e}"))?;
-        push_node_file(
-            project,
-            name,
-            &cached,
-            "/tmp/conn-server.tar.gz",
-            (0, 0, "0600"),
+        let file = File::open(&cached).map_err(|e| format!("open Conn release: {e}"))?;
+        let size = file
+            .metadata()
+            .map_err(|e| format!("stat Conn release: {e}"))?
+            .len();
+        exec(project, name, 30, &["rm", "-rf", "--", STAGE])?;
+        exec(project, name, 15, &["mkdir", "-p", "--", STAGE])?;
+        let archive = FilePath::new(project, name, ARCHIVE).map_err(incus_error)?;
+        put_file(
+            client,
+            archive,
+            FileOwner {
+                mode: 0o600,
+                ..ROOT_FILE
+            },
+            size,
+            file,
+            180,
         )?;
         exec(
             project,
             name,
             180,
             &[
-                "sh",
-                "-ec",
-                "rm -rf \"$1/.stage\"; mkdir -p \"$1/.stage\"; \
-                tar -xzf /tmp/conn-server.tar.gz -C \"$1/.stage\" --strip-components=1 --no-same-owner; \
-                rm -f /tmp/conn-server.tar.gz; chmod -R go-w \"$1/.stage\"; mv -T \"$1/.stage\" \"$1/$2\"",
-                "sh",
-                ROOT,
-                version,
+                "tar",
+                "-xzf",
+                ARCHIVE,
+                "-C",
+                STAGE,
+                "--strip-components=1",
+                "--no-same-owner",
             ],
         )?;
+        client
+            .delete_file(archive, Instant::now() + Duration::from_secs(15))
+            .map_err(incus_error)?;
+        exec(project, name, 15, &["chmod", "-R", "go-w", STAGE])?;
+        exec(project, name, 15, &["mv", "-T", STAGE, &release])?;
     }
     exec(
         project,
         name,
         15,
+        &["ln", "-sfn", version, "/opt/conn-server/current.new"],
+    )?;
+    exec(
+        project,
+        name,
+        15,
         &[
-            "sh",
-            "-ec",
-            "ln -sfn \"$2\" \"$1/current.new\"; mv -T \"$1/current.new\" \"$1/current\"",
-            "sh",
-            ROOT,
-            version,
+            "mv",
+            "-T",
+            "/opt/conn-server/current.new",
+            "/opt/conn-server/current",
         ],
     )?;
     Ok(())
 }
 
-/// Waits until the server answers its environment document through the proxy; answers its environment id.
-fn ready(at: SocketAddrV4, within: Duration) -> Result<String, String> {
-    let deadline = Instant::now() + within;
-    loop {
-        let answer = http(at, "GET", "/.well-known/t3/environment", None, None);
-        if let Ok((200, body)) = &answer {
-            let doc: Value =
-                serde_json::from_str(body).map_err(|e| format!("conn.unready: {e}"))?;
-            return doc["environmentId"]
-                .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 128)
-                .map(str::to_owned)
-                .ok_or_else(|| "conn.unready: the server named no environment".into());
-        }
-        if Instant::now() >= deadline {
-            let why = match answer {
-                Ok((status, _)) => format!("status {status}"),
-                Err(e) => e,
-            };
-            return Err(format!(
-                "conn.unready: the server did not answer within {}s: {why}",
-                within.as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(500));
+/// Reads the environment document through the proxy after systemd has started the service.
+fn environment_id(at: SocketAddrV4) -> Result<String, String> {
+    let (status, body) =
+        http(at, "GET", ENVIRONMENT_PATH, None, None).map_err(|e| format!("conn.unready: {e}"))?;
+    if status != 200 {
+        return Err(format!("conn.unready: the server answered {status}"));
     }
+    let doc: Value = serde_json::from_str(&body).map_err(|e| format!("conn.unready: {e}"))?;
+    doc["environmentId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .map(str::to_owned)
+        .ok_or_else(|| "conn.unready: the server named no environment".into())
 }
 
 /// One HTTP/1.0 request to the server through its proxy; answers the status and the body. A bearer goes only into the
@@ -383,22 +451,50 @@ fn parse_answer(raw: &[u8]) -> Result<(u16, String), String> {
     }
 }
 
-/// The server's CLI as `agent` on the Instance's state folder. Its answer may hold a token: it stays in memory.
+/// Runs Conn as its service user without recording its output in Incus logs.
+fn agent_command(
+    client: &Local,
+    project: &str,
+    name: &str,
+    secs: u64,
+    args: &[&str],
+) -> Result<Zeroizing<String>, String> {
+    let argv: Vec<String> = ["/usr/bin/env", "HOME=/home/agent", "USER=agent"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let output = client
+        .exec(
+            project,
+            name,
+            &LocalCommand {
+                argv: &argv,
+                uid: AGENT_UID,
+                gid: AGENT_UID,
+                cwd: HOME,
+                stdin: None,
+                max_output: MAX_ANSWER as usize,
+            },
+            Instant::now() + Duration::from_secs(secs),
+        )
+        .map_err(|error| format!("conn-server exec: {}", error.code))?;
+    let stdout = Zeroizing::new(output.stdout);
+    let _stderr = Zeroizing::new(output.stderr);
+    if output.code != 0 {
+        return Err(format!("conn-server exited with {}", output.code));
+    }
+    let answer = std::str::from_utf8(&stdout).map_err(|_| "conn-server returned invalid UTF-8")?;
+    Ok(Zeroizing::new(answer.to_owned()))
+}
+
+/// Runs the server's CLI on the Instance's own state folder.
 fn cli(project: &str, name: &str, id: u64, args: &[&str]) -> Result<Zeroizing<String>, String> {
     let state = state_dir(id);
     let mut argv = vec![BINARY];
     argv.extend_from_slice(args);
     argv.extend(["--base-dir", state.as_str()]);
-    as_agent(project, name, HOME, 30, &[], &argv)
-        .map(Zeroizing::new)
-        // The CLI writes no token to standard error; the label names only the call.
-        .map_err(|e| {
-            format!(
-                "conn-server {}: {}",
-                args.iter().take(3).copied().collect::<Vec<_>>().join(" "),
-                e
-            )
-        })
+    agent_command(&Local::default(), project, name, 30, &argv)
 }
 
 /// The container, refused unless it runs: a frozen or stopped Instance serves no session.
@@ -477,6 +573,7 @@ pub fn session_issue(ctx: &Context, params: &Value) -> Result<Value, String> {
     if !subject(&p.subject) || !text(&p.label) || !orbit_proto::seal::contributory(&p.seal_to) {
         return Err("params: subject, label or seal_to is not valid".into());
     }
+    let _instance = instance_lock::hold(p.instance_id);
     let (project, name) = running(ctx, p.instance_id)?.ok_or_else(|| {
         format!(
             "conn.environment_missing: instance {} has no container",
@@ -527,6 +624,7 @@ pub fn session_revoke(ctx: &Context, params: &Value) -> Result<Value, String> {
     if p.subjects.is_empty() || p.subjects.len() > 256 || !p.subjects.iter().all(|s| subject(s)) {
         return Err("params.subjects must be 1 to 256 session subjects".into());
     }
+    let _instance = instance_lock::hold(p.instance_id);
     let Some((project, name)) = running(ctx, p.instance_id)? else {
         return Ok(json!({"revoked": [], "absent": p.subjects}));
     };
@@ -655,15 +753,61 @@ mod tests {
     #[test]
     fn the_unit_orders_after_network_target_without_network_online() {
         let u = unit(12, &conn());
-        assert!(u.contains("After=network.target\n"), "{u}");
+        assert!(
+            u.contains("After=network.target user@2750.service\n"),
+            "{u}"
+        );
         assert!(!u.contains("network-online.target"), "{u}");
+    }
+
+    #[test]
+    fn the_unit_sets_up_agent_scopes_and_bounds_build_concurrency() {
+        let u = unit(12, &conn());
+        for line in [
+            "Requires=user@2750.service",
+            "OOMPolicy=continue",
+            "Environment=XDG_RUNTIME_DIR=/run/user/2750",
+            "Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true",
+            "Environment=CARGO_BUILD_JOBS=2",
+        ] {
+            assert!(
+                u.lines().any(|entry| entry == line),
+                "missing {line} in {u}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_start_enables_lingering_for_the_conn_user_first() {
+        for (changed, verb) in [(true, "restart"), (false, "start")] {
+            let mut commands = Vec::new();
+            start_service(changed, |_, argv| {
+                commands.push(argv.join(" "));
+                Ok(String::new())
+            })
+            .unwrap();
+            assert_eq!(
+                commands,
+                [
+                    "loginctl enable-linger agent".to_owned(),
+                    "systemctl daemon-reload".to_owned(),
+                    "systemctl enable --quiet conn-server.service".to_owned(),
+                    format!("systemctl {verb} conn-server.service"),
+                ]
+            );
+        }
     }
 
     #[test]
     fn the_proxy_publishes_the_loopback_port_on_the_reserved_node_port() {
         assert_eq!(
             conn().device(),
-            json!({"type": "proxy", "bind": "host", "listen": "tcp:10.44.0.10:4801", "connect": "tcp:127.0.0.1:3773"})
+            BTreeMap::from([
+                ("type".into(), "proxy".into()),
+                ("bind".into(), "host".into()),
+                ("listen".into(), "tcp:10.44.0.10:4801".into()),
+                ("connect".into(), "tcp:127.0.0.1:3773".into()),
+            ])
         );
     }
 
@@ -770,10 +914,10 @@ mod tests {
     }
 
     #[test]
-    fn ready_reads_the_environment_id() {
+    fn the_proxy_answers_with_the_environment_id() {
         let (at, _) = serve(
             "HTTP/1.1 200 OK\r\ncontent-length: 34\r\n\r\n{\"environmentId\":\"env-1\",\"a\":true}",
         );
-        assert_eq!(ready(at, Duration::from_secs(5)), Ok("env-1".into()));
+        assert_eq!(environment_id(at), Ok("env-1".into()));
     }
 }
