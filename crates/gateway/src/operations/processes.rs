@@ -660,12 +660,25 @@ pub async fn sync_dev_server_environment(
     instance_id: i64,
     step_prefix: &str,
 ) -> Result<usize, String> {
-    let Some(i) = idb::get(instance_id).await.map_err(db_err)? else {
-        return Ok(0);
-    };
-    if i.is_production() || i.status != idb::status::ACTIVE || i.power != idb::power::AWAKE {
+    match idb::get(instance_id).await.map_err(db_err)? {
+        Some(i) if i.power == idb::power::AWAKE => render_stale_units(state, &i, step_prefix).await,
+        _ => Ok(0),
+    }
+}
+
+/// Renders again each active unit of development Instance `i` that was rendered for another projection, whatever
+/// power the Instance has recorded: every wake path calls it once the container runs and before it records the
+/// Instance `awake`, so a failed render leaves the Instance recorded asleep and its next visit wakes and renders again.
+/// Each unit renders as the step `<step_prefix>-<process id>`.
+pub async fn render_stale_units(
+    state: &AppState,
+    i: &idb::Instance,
+    step_prefix: &str,
+) -> Result<usize, String> {
+    if i.is_production() || i.status != idb::status::ACTIVE {
         return Ok(0);
     }
+    let instance_id = i.id;
     let Some(dev) = dev_projection(instance_id).await? else {
         return Ok(0);
     };

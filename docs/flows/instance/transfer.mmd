@@ -51,6 +51,9 @@ sequenceDiagram
     GW->>D: instance.wake order<br/><op>.instance.wake.0 · wait up to 120 s
     D-->>GW: Receipt · ready
     Note over GW: Move records<br/>Instance · Processes · Routes to destination
+    opt units rendered for another domain
+      GW->>D: process.create order per stale unit<br/><op>.forward-dev-env-<process> · start
+    end
     GW->>D: route.caddy_converge<br/><op>.route.caddy-converge.0 · publish on destination
     D-->>GW: Receipt
     GW->>S: route.caddy_converge<br/><op>.route.caddy-converge.1 · withdraw on source
@@ -72,6 +75,9 @@ sequenceDiagram
       %%> What it does:
       %%> - wakes a frozen source or boots a stopped one through the power path
       GW->>S: instance.wake order<br/><op>.instance.wake.1 · wait until source serves
+      opt units rendered for another domain
+        GW->>S: process.create order per stale unit<br/><op>.rollback-dev-env-<process> · start
+      end
       Note over GW: Record power: awake
       Note over GW: Operation failed<br/>Instance stays on source
     else only cleanup failed

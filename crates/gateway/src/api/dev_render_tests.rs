@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::route_publication_tests::dev_instance_with_route;
 use crate::api::tests::{TestState, call, finished, state};
 use crate::bus::fake::{Agent, Run};
-use crate::db;
+use crate::db::{self, instances as idb};
 
 /// An active Process `name` of Instance `i` on node `prod` that runs `command`; its unit has no recorded projection,
 /// as every unit rendered before projections were recorded.
@@ -101,5 +101,190 @@ fn a_stale_restart_always_restarts() {
         let runs = process_runs(&agent);
         assert_eq!(kinds(runs.clone())[3..], [action::PROCESS_RESTART]);
         assert_eq!(runs[3].params["process_id"], queue);
+    }));
+}
+
+/// An agent that answers every order; an import of a transfer named `fail-*` fails, so the transfer rolls back.
+fn wake_answer(kind: &str, params: &Value) -> Result<Value, String> {
+    let transfer = params["transfer"].as_str().unwrap_or_default();
+    Ok(match kind {
+        action::PROCESS_CREATE => json!({"changed": true, "state": "active"}),
+        action::INSTANCE_TRANSFER_EXPORT => {
+            json!({"transfer": transfer, "sha256": "a".repeat(64), "bytes": 1024})
+        }
+        action::INSTANCE_TRANSFER_IMPORT if transfer.starts_with("fail") => {
+            return Err("instance.transfer_archive_mismatch: not the one sent".into());
+        }
+        action::INSTANCE_TRANSFER_IMPORT => {
+            json!({"container": "instance-1", "address": "10.253.1.20"})
+        }
+        action::INSTANCE_TRANSFER_RESTORE => {
+            json!({"container": "instance-1", "address": "10.253.0.30"})
+        }
+        action::INSTANCE_CONNECTION_ENVIRONMENT => json!({
+            "environment": {"status": "changed"},
+            "access": {"changed": true},
+            "restarted": [],
+        }),
+        _ => json!({}),
+    })
+}
+
+/// Each `process.create` the agent ran since `from`, as `<node>:<process id>:<ORBIT_DEV_SERVER_HOST>`.
+fn renders(agent: &Agent, from: usize) -> Vec<String> {
+    agent.runs()[from..]
+        .iter()
+        .filter(|r| r.kind == action::PROCESS_CREATE)
+        .map(|r| {
+            format!(
+                "{}:{}:{}",
+                r.node,
+                r.params["process_id"],
+                r.params["environment"]["ORBIT_DEV_SERVER_HOST"]
+                    .as_str()
+                    .unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+/// Runs a transfer of Instance `i` from `prod` to `b` named `transfer` to its end.
+async fn run_transfer(s: &TestState, i: i64, transfer: &str) -> db::Status {
+    use crate::operations::{
+        self,
+        transfer::{Plan, TRANSFER},
+    };
+    let plan = Plan {
+        instance_id: i,
+        source: "prod".into(),
+        destination: "b".into(),
+        transfer: transfer.into(),
+        container: "c1".into(),
+        address: "10.253.0.30".into(),
+        conn_from: None,
+        conn_to: None,
+    };
+    let op = operations::record("prod", TRANSFER, plan.input())
+        .await
+        .unwrap();
+    operations::run(s, op.clone(), move |st| {
+        operations::transfer::transfer(st, plan)
+    });
+    crate::api::instances::tests::settle(s, &json!({"id": op.id.to_string()})).await;
+    db::get_operation(op.id).await.unwrap().unwrap().status
+}
+
+/// Every path that wakes a development Instance renders its stale units again before it records the Instance awake:
+/// `ensure_awake` (setup, rename with a branch, deploy and a clone's candidate), a transfer on the destination, and a
+/// rolled-back transfer on the source.
+#[test]
+fn every_wake_path_renders_stale_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(wake_answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, _) = dev_instance_with_route(&agent).await;
+        let now = Utc::now();
+        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
+            .await
+            .unwrap();
+        db::insert_node("b", "10.0.0.8", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::set_role("b", "app-dev", "active", now).await.unwrap();
+        db::record_seal_key("b", &agent.seal_key("b"))
+            .await
+            .unwrap();
+        db::record_heartbeat("b", "0.1.0", now).await.unwrap();
+        let queue =
+            active_process(i, "queue", json!(["/usr/bin/php", "artisan", "queue:work"])).await;
+        let stale = async || {
+            db::processes::set_rendered_projection(queue, None)
+                .await
+                .unwrap();
+            idb::set_power(i, idb::power::ASLEEP, Utc::now())
+                .await
+                .unwrap();
+            agent.runs().len()
+        };
+        let power = async || idb::get(i).await.unwrap().unwrap().power;
+
+        let from = stale().await;
+        let asleep = idb::get(i).await.unwrap().unwrap();
+        crate::operations::power::ensure_awake(&s, &asleep, Some("setup-wake"))
+            .await
+            .unwrap();
+        assert_eq!(renders(&agent, from), [format!("prod:{queue}:shop.orbit")]);
+        assert_eq!(power().await, idb::power::AWAKE);
+
+        let from = stale().await;
+        assert_eq!(run_transfer(&s, i, "fail-0001").await, db::Status::Failed);
+        assert_eq!(
+            renders(&agent, from),
+            [format!("prod:{queue}:shop.orbit")],
+            "a rolled-back transfer renders on the source"
+        );
+        assert_eq!(power().await, idb::power::AWAKE);
+
+        let from = stale().await;
+        assert_eq!(
+            run_transfer(&s, i, "move-0001").await,
+            db::Status::Succeeded
+        );
+        assert_eq!(
+            renders(&agent, from),
+            [format!("b:{queue}:shop.orbit")],
+            "a transfer renders on the destination"
+        );
+        assert_eq!(power().await, idb::power::AWAKE);
+    }));
+}
+
+/// A render that fails after the container woke leaves the Instance recorded asleep, so the next visit wakes it and
+/// renders again instead of reaching the stale unit.
+#[test]
+fn a_failed_render_leaves_the_instance_asleep() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, _| match kind {
+        action::PROCESS_CREATE => Err("process.start_failed: the unit did not start".into()),
+        _ => Ok(json!({})),
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, _) = dev_instance_with_route(&agent).await;
+        active_process(i, "queue", json!(["/usr/bin/php", "artisan", "queue:work"])).await;
+        idb::set_power(i, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{i}/wake"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(
+            idb::get(i).await.unwrap().unwrap().power,
+            idb::power::ASLEEP
+        );
+
+        let asleep = idb::get(i).await.unwrap().unwrap();
+        crate::operations::power::ensure_awake(&s, &asleep, Some("deploy-wake"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            idb::get(i).await.unwrap().unwrap().power,
+            idb::power::ASLEEP
+        );
     }));
 }

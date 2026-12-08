@@ -166,7 +166,8 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
 }
 
 /// instance.wake: resumes or boots the container and waits for the web. Then each Process unit rendered for another
-/// projection (the Instance's domain changed while it slept) renders again.
+/// projection (the Instance's domain changed while it slept) renders again, and only then is the Instance recorded
+/// `awake`: a failed render keeps it asleep, so the next visit wakes it and renders again.
 pub async fn wake(state: AppState, id: i64) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
@@ -177,17 +178,18 @@ pub async fn wake(state: AppState, id: i64) -> JobResult {
         wake_params(&i, READY_SECONDS).await?,
     )
     .await?;
+    super::processes::render_stale_units(&state, &i, "wake-dev-env").await?;
     idb::set_power(id, power::AWAKE, Utc::now())
         .await
         .map_err(db_err)?;
-    super::processes::sync_dev_server_environment(&state, id, "wake-dev-env").await?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))
 }
 
 /// Wakes a sleeping development Instance through the power path before an action that needs its container running
 /// (`deploy`, `setup`, `clone`, `rename`, or `destroy` with teardown steps) and updates its recorded `power` to
 /// `awake`. Sends `web: false` because the caller needs the container awake rather than an HTTP app readiness probe.
-/// When `step` is named, the wake uses a deterministic step id within the current Operation.
+/// When `step` is named, the wake uses a deterministic step id within the current Operation. As [`wake`], it renders
+/// stale Process units again before it records the Instance `awake`.
 pub async fn ensure_awake(
     state: &AppState,
     i: &Instance,
@@ -202,6 +204,8 @@ pub async fn ensure_awake(
         Some(step) => send_step(state, &i.node, action::INSTANCE_WAKE, step, params).await?,
         None => send_action(state, &i.node, action::INSTANCE_WAKE, params).await?,
     };
+    let prefix = step.map_or_else(|| "wake-dev-env".to_owned(), |s| format!("{s}-dev-env"));
+    super::processes::render_stale_units(state, i, &prefix).await?;
     idb::set_power(i.id, power::AWAKE, Utc::now())
         .await
         .map_err(db_err)

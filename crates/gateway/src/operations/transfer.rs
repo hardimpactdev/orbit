@@ -6,14 +6,14 @@
 //! 3. `instance.connection_environment` on the destination: re-renders `.env` and network access (ACL, `/etc/hosts`,
 //!    CA trust) for the destination node (`php:NativeInstanceTransferIntent.php:33-52`).
 //! 4. `instance.wake` on the destination: waits until the Instance serves.
-//! 5. The records move (Instance, stored `.env`, Processes, Routes); `route.caddy_converge` on the destination, then
-//!    on the source.
+//! 5. The records move (Instance, stored `.env`, Processes, Routes); each Process unit rendered for another
+//!    projection renders again on the destination; `route.caddy_converge` on the destination, then on the source.
 //! 6. `instance.destroy` on the source.
 //!
 //! A failure in steps 1 to 5 moves the records back, renders both nodes' Routes again, deletes the destination's
 //! container when the import made one, and runs `instance.transfer_restore` on the source, which wakes or starts the
-//! container again through the node's power path; then the Gateway waits until it serves and records the Instance
-//! `awake`. Every forward step, the rollback start, and every rollback step are
+//! container again through the node's power path; then the Gateway waits until it serves, renders stale Process units
+//! again, and records the Instance `awake`. Every forward step, the rollback start, and every rollback step are
 //! recorded in `operation_steps` with distinct step keys (`forward.*`, `rollback.*`) and distinct order steps, so a
 //! Gateway restart mid-rollback always finishes the rollback and never replays the forward path.
 
@@ -271,6 +271,10 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             })?;
         record_step(STEP_MOVE_CONN, &json!({})).await?;
     }
+    // The imported units were rendered on the source: render each stale one again on the destination before a visit
+    // reaches it. A unit rendered once is current, so a resumed job renders nothing twice.
+    let moved = load(plan.instance_id).await?;
+    super::processes::render_stale_units(state, &moved, "forward-dev-env").await?;
     if load_step(STEP_CONVERGE_DEST).await?.is_none() {
         crate::api::routes::converge_step(state, &plan.destination, &[], None, "forward-dest")
             .await
@@ -391,7 +395,10 @@ async fn roll_back(
         .await?;
         record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
     }
-    // The source container runs again, also when the Instance slept before the transfer: record what it is now.
+    // The source container runs again, also when the Instance slept before the transfer: render its stale units, then
+    // record what it is now.
+    let restored = load(plan.instance_id).await?;
+    super::processes::render_stale_units(state, &restored, "rollback-dev-env").await?;
     idb::set_power(plan.instance_id, idb::power::AWAKE, Utc::now())
         .await
         .map_err(db_err)
