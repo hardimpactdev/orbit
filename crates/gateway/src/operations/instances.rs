@@ -1417,6 +1417,20 @@ mod tests {
             .find(|r| r.name == "vite")
             .expect("copy gets vite preset");
         let vite_env = &vite_rec.spec["environment"];
+        assert_eq!(
+            vite_rec.spec["command"],
+            json!([
+                "/srv/workspace/node_modules/.bin/vite",
+                "--host=0.0.0.0",
+                "--port=5173",
+                "--strictPort",
+                "--base=/__orbit/vite/"
+            ])
+        );
+        assert_eq!(
+            vite_env["DEV_SERVER_ORIGIN"],
+            "https://feature.shop.orbit/__orbit/vite"
+        );
         assert_eq!(vite_env["VITE_APP_URL"], "https://feature.shop.orbit");
         assert_eq!(
             vite_env["ORBIT_DEV_SERVER_ORIGIN"],
@@ -1424,12 +1438,11 @@ mod tests {
         );
         assert_eq!(vite_env["ORBIT_DEV_SERVER_HOST"], "feature.shop.orbit");
         assert_eq!(vite_env["ORBIT_DEV_SERVER_PATH"], "/__orbit/vite");
+        assert_eq!(vite_env["ORBIT_DEV_SERVER_PORT"], "5173");
         assert_eq!(
             vite_env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
             "feature.shop.orbit"
         );
-        assert!(vite_env.get("DEV_SERVER_ORIGIN").is_none());
-        assert!(vite_env.get("ORBIT_DEV_SERVER_PORT").is_none());
 
         // An earlier `vite` copy on a default Instance is scheduled for removal on next deploy.
         let stale_vite = crate::db::processes::insert_process(

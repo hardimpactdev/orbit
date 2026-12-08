@@ -2015,6 +2015,10 @@ fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
             env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
             "feat-b.shop.orbit"
         );
+        assert_eq!(
+            env["DEV_SERVER_ORIGIN"],
+            "https://feat-b.shop.orbit/__orbit/vite"
+        );
         assert_eq!(env["VITE_APP_URL"], "https://feat-b.shop.orbit");
         assert_eq!(env["ORBIT_DEV_SERVER_HOST"], "feat-b.shop.orbit");
         assert_eq!(
@@ -2026,7 +2030,11 @@ fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
             .into_iter()
             .filter(|r| r.kind == action::PROCESS_CREATE)
             .collect();
-        assert_eq!(creates.len(), 1, "rename must restart the dev-server preset");
+        assert_eq!(
+            creates.len(),
+            1,
+            "rename must restart the dev-server preset"
+        );
         assert_eq!(creates[0].params["process_id"], vite_id);
         assert_eq!(creates[0].params["start"], true);
         assert_eq!(

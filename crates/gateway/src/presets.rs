@@ -4,7 +4,8 @@
 //! (`SystemdProcessRenderer::environmentProjection` / `development_unit.rs`).
 //!
 //! - `vite`: the Project's own `node_modules/.bin/vite` in the application folder, on the fixed
-//!   container port 5173. Excluded from default Instances (Orbit's `servesVite`).
+//!   container port 5173 under `--base=/__orbit/vite/`. Excluded from default Instances (Orbit's
+//!   `servesVite`).
 //! - `vp-dev`: `vp dev` on the same port under `/__orbit/vite/`. The agent resolves the bare `vp`
 //!   to the runtime folder's `current/bin/vp`. Runs on both default and copy Instances. A Project
 //!   process may keep a vp-dev preset it has, but a new one may name only `vite`.
@@ -113,19 +114,21 @@ pub fn dev_server_origin(domain: &str) -> String {
 /// Projects Orbit's development-server environment onto a development Instance Process's
 /// `environment` map (`SystemdProcessRenderer::environmentProjection` and `development_unit.rs`):
 ///
+/// - Strips Orbit-reserved keys (`PATH`, `NODE_USE_SYSTEM_CA`, `VITE_DEV_SERVER_CERT`,
+///   `VITE_DEV_SERVER_KEY`, `ORBIT_DEV_SERVER_*`, `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`).
 /// - When `route_domain` is present:
-///   - `vp-dev`: sets `DEV_SERVER_ORIGIN=https://<domain>/__orbit/vite` unless the Process already
-///     sets `DEV_SERVER_ORIGIN` (own value wins, even empty).
-///   - `vite`: sets `VITE_APP_URL=https://<domain>` unless the Process already sets `VITE_APP_URL`.
+///   - Dev-server presets (`vp-dev` and `vite`): sets `DEV_SERVER_ORIGIN=https://<domain>/__orbit/vite`
+///     unless the Process already sets `DEV_SERVER_ORIGIN` (own value wins, even empty).
+///   - `vite`: also sets `VITE_APP_URL=https://<domain>` unless the Process already sets `VITE_APP_URL`.
 ///   - All development Processes: sets reserved `ORBIT_DEV_SERVER_ORIGIN`, `ORBIT_DEV_SERVER_HOST`,
 ///     and `ORBIT_DEV_SERVER_PATH`.
 ///   - Presets (`vite` and `vp-dev`): sets `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` to the unique
 ///     comma-separated Route domains (`route_domain` first, then `allowed_hosts`).
-///   - When `has_vp_dev` and not the `vite` preset: sets `ORBIT_DEV_SERVER_PORT=5173`.
-/// - When `route_domain` is absent: `vp-dev` still receives `ORBIT_DEV_SERVER_PORT=5173`.
+///   - When `has_dev_server`: sets `ORBIT_DEV_SERVER_PORT=5173`.
+/// - When `route_domain` is absent: presets still receive `ORBIT_DEV_SERVER_PORT=5173`.
 pub fn project_environment(
     preset: Option<&str>,
-    has_vp_dev: bool,
+    has_dev_server: bool,
     route_domain: Option<&str>,
     allowed_hosts: &[String],
     env: &mut Map<String, Value>,
@@ -136,7 +139,7 @@ pub fn project_environment(
         env.remove(key);
     }
     let Some(domain) = route_domain.filter(|d| !d.is_empty()) else {
-        if preset == Some(VP_DEV) {
+        if preset.is_some() {
             env.insert(
                 ORBIT_DEV_SERVER_PORT.into(),
                 json!(CONTAINER_PORT.to_string()),
@@ -145,7 +148,7 @@ pub fn project_environment(
         return;
     };
     let origin = dev_server_origin(domain);
-    if preset == Some(VP_DEV) && !env.contains_key(DEV_SERVER_ORIGIN) {
+    if preset.is_some() && !env.contains_key(DEV_SERVER_ORIGIN) {
         env.insert(DEV_SERVER_ORIGIN.into(), json!(origin));
     }
     if preset == Some(VITE) && !env.contains_key(VITE_APP_URL) {
@@ -163,7 +166,7 @@ pub fn project_environment(
         }
         env.insert(VITE_ALLOWED_HOSTS.into(), json!(hosts.join(",")));
     }
-    if has_vp_dev && preset != Some(VITE) {
+    if has_dev_server {
         env.insert(
             ORBIT_DEV_SERVER_PORT.into(),
             json!(CONTAINER_PORT.to_string()),
@@ -174,17 +177,18 @@ pub fn project_environment(
 /// The command a Project process with `preset` must have, or `None` for an unknown preset.
 pub fn definition_command(preset: &str) -> Option<Value> {
     match preset {
-        VITE => Some(vite_argv("vite")),
+        VITE => Some(vite_definition_argv()),
         VP_DEV => Some(vp_dev_argv(PORT_PLACEHOLDER)),
         _ => None,
     }
 }
 
 /// The command an Instance's Process with `preset` runs, for the application folder in its
-/// container, or `None` for an unknown preset.
+/// container, or `None` for an unknown preset. Both `vite` and `vp-dev` run with
+/// `--base=/__orbit/vite/` so Caddy's `/__orbit/vite/*` proxy reaches them directly.
 pub fn container_command(preset: &str, application: &str) -> Option<Value> {
     match preset {
-        VITE => Some(vite_argv(&format!(
+        VITE => Some(vite_container_argv(&format!(
             "{}/node_modules/.bin/vite",
             application.trim_end_matches('/')
         ))),
@@ -193,12 +197,22 @@ pub fn container_command(preset: &str, application: &str) -> Option<Value> {
     }
 }
 
-fn vite_argv(executable: &str) -> Value {
+fn vite_definition_argv() -> Value {
+    json!([
+        "vite",
+        "--host=0.0.0.0",
+        format!("--port={CONTAINER_PORT}"),
+        "--strictPort"
+    ])
+}
+
+fn vite_container_argv(executable: &str) -> Value {
     json!([
         executable,
         "--host=0.0.0.0",
         format!("--port={CONTAINER_PORT}"),
-        "--strictPort"
+        "--strictPort",
+        format!("--base={DEV_SERVER_PATH}/")
     ])
 }
 
@@ -229,7 +243,8 @@ mod tests {
                 "/srv/workspace/node_modules/.bin/vite",
                 "--host=0.0.0.0",
                 "--port=5173",
-                "--strictPort"
+                "--strictPort",
+                "--base=/__orbit/vite/"
             ])
         );
     }
@@ -305,14 +320,20 @@ mod tests {
         let mut own_vite = Map::from_iter([(VITE_APP_URL.into(), json!("https://custom.test"))]);
         project_environment(Some(VITE), true, Some("a.orbit"), &[], &mut own_vite);
         assert_eq!(own_vite[VITE_APP_URL], "https://custom.test");
-        assert!(own_vite.get(ORBIT_DEV_SERVER_PORT).is_none());
-        assert!(own_vite.get(DEV_SERVER_ORIGIN).is_none());
+        assert_eq!(own_vite[DEV_SERVER_ORIGIN], "https://a.orbit/__orbit/vite");
+        assert_eq!(own_vite[ORBIT_DEV_SERVER_PORT], "5173");
 
-        // Without a Route domain, vp-dev still gets ORBIT_DEV_SERVER_PORT.
+        // Without a Route domain, both vp-dev and vite still get ORBIT_DEV_SERVER_PORT.
         let mut no_route = Map::new();
         project_environment(Some(VP_DEV), true, None, &[], &mut no_route);
         assert_eq!(
             no_route,
+            Map::from_iter([(ORBIT_DEV_SERVER_PORT.into(), json!("5173"))])
+        );
+        let mut no_route_vite = Map::new();
+        project_environment(Some(VITE), true, None, &[], &mut no_route_vite);
+        assert_eq!(
+            no_route_vite,
             Map::from_iter([(ORBIT_DEV_SERVER_PORT.into(), json!("5173"))])
         );
     }

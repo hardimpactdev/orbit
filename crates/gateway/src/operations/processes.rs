@@ -423,16 +423,12 @@ pub async fn sync_dev_server_environment(
     let all = pdb::list_processes(&Owner::Instance(instance_id), None, usize::MAX >> 1)
         .await
         .map_err(db_err)?;
-    let has_preset = all
-        .iter()
-        .any(|p| presets::preset_of(&p.spec).is_some());
+    let has_preset = all.iter().any(|p| presets::preset_of(&p.spec).is_some());
     if !has_preset {
         return Ok(0);
     }
     let (route_domain, route_domains) = super::instances::instance_route_domains(&i).await?;
-    let has_vp_dev = all
-        .iter()
-        .any(|p| presets::preset_of(&p.spec) == Some(presets::VP_DEV));
+    let has_dev_server = true;
     let live = i.status == idb::status::ACTIVE && i.power == idb::power::AWAKE;
     let mut updated = 0usize;
     for p in &all {
@@ -450,13 +446,17 @@ pub async fn sync_dev_server_environment(
             Some(pp_id) => db::projects::find_project_process(i.project_id, pp_id)
                 .await
                 .map_err(db_err)?
-                .and_then(|d| d.spec.get("environment").and_then(Value::as_object).cloned()),
+                .and_then(|d| {
+                    d.spec
+                        .get("environment")
+                        .and_then(Value::as_object)
+                        .cloned()
+                }),
             None => None,
         };
-        if preset == presets::VP_DEV
-            && !definition_env
-                .as_ref()
-                .is_some_and(|e| e.contains_key(presets::DEV_SERVER_ORIGIN))
+        if !definition_env
+            .as_ref()
+            .is_some_and(|e| e.contains_key(presets::DEV_SERVER_ORIGIN))
         {
             env.remove(presets::DEV_SERVER_ORIGIN);
         }
@@ -469,7 +469,7 @@ pub async fn sync_dev_server_environment(
         }
         presets::project_environment(
             Some(preset),
-            has_vp_dev,
+            has_dev_server,
             route_domain.as_deref(),
             &route_domains,
             &mut env,
@@ -639,9 +639,7 @@ pub fn plan(
             }
         }
     }
-    let has_vp_dev = matching
-        .iter()
-        .any(|d| presets::preset_of(&d.spec) == Some(presets::VP_DEV));
+    let has_dev_server = !dev_presets.is_empty();
     matching
         .into_iter()
         .map(|d| {
@@ -664,7 +662,7 @@ pub fn plan(
                     .unwrap_or_default();
                 presets::project_environment(
                     presets::preset_of(&d.spec),
-                    has_vp_dev,
+                    has_dev_server,
                     route_domain,
                     route_domains,
                     &mut env,
@@ -1157,7 +1155,7 @@ mod tests {
                                "--strictPort", "--base=/__orbit/vite/"]}),
         );
         let planned_vite = plan(
-            &[vite.clone()],
+            std::slice::from_ref(&vite),
             InstanceRole::Copy,
             "/srv/workspace",
             Some("shop.orbit"),
@@ -1167,20 +1165,22 @@ mod tests {
         assert_eq!(
             Value::Object(planned_vite[0].spec.clone()),
             json!({"command": ["/srv/workspace/node_modules/.bin/vite", "--host=0.0.0.0",
-                               "--port=5173", "--strictPort"],
+                               "--port=5173", "--strictPort", "--base=/__orbit/vite/"],
                    "preset": "vite",
                    "preset_version": 1,
                    "environment": {
+                       "DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
                        "VITE_APP_URL": "https://shop.orbit",
                        "ORBIT_DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
                        "ORBIT_DEV_SERVER_HOST": "shop.orbit",
                        "ORBIT_DEV_SERVER_PATH": "/__orbit/vite",
+                       "ORBIT_DEV_SERVER_PORT": "5173",
                        "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS": "shop.orbit"
                    },
                    "working_directory": "/srv/workspace"})
         );
         let planned_vp = plan(
-            &[vp.clone()],
+            std::slice::from_ref(&vp),
             InstanceRole::Copy,
             "/srv/workspace",
             Some("shop.orbit"),

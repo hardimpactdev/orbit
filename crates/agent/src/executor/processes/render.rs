@@ -394,10 +394,7 @@ mod tests {
         s.restart_policy = "always".into();
         s.command = vec!["/opt/rt/current/bin/vp".into(), "dev".into()];
         s.environment_file = None;
-        s.unset_environment = vec![
-            "VITE_DEV_SERVER_CERT".into(),
-            "VITE_DEV_SERVER_KEY".into(),
-        ];
+        s.unset_environment = vec!["VITE_DEV_SERVER_CERT".into(), "VITE_DEV_SERVER_KEY".into()];
         s.placement = Placement::Container {
             home: "/var/www".into(),
             path: "/opt/rt/current/bin:/usr/bin:/bin".into(),
