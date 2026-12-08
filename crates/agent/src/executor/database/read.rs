@@ -171,8 +171,10 @@ fn statement(driver: Driver, params: &Value) -> Result<(Mode, String, String), S
             if table.is_some() {
                 return Err("a query takes no table".into());
             }
-            let sql = sql::validate(sql.unwrap_or_default(), false).map_err(|r| r.to_string())?;
-            let sql = sql.trim_end_matches(';').trim_end();
+            let sql =
+                sql::validate(driver, sql.unwrap_or_default(), false).map_err(|r| r.to_string())?;
+            let sql = sql.trim_end();
+            let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end();
             Ok((mode, sql.to_owned(), String::new()))
         }
         Mode::Tables | Mode::Schema if sql.is_some() || table.is_some() => {
@@ -253,36 +255,90 @@ fn row_values(row: &PgRow) -> Result<Vec<Option<String>>, String> {
         .collect()
 }
 
-async fn read_rows(connection: &mut PgConnection, statement: &str) -> Result<Rows, String> {
+/// Strict single-statement guard used when MySQL rejects `COM_STMT_PREPARE` with error 1295
+/// (`ER_UNSUPPORTED_PS`, e.g. `SHOW`/`CREATE TABLE`): strips at most one trailing `;` and refuses
+/// any remaining `;` anywhere in the text (ported from Orbit `sql_write.rs:576-581`).
+fn strict_single_statement(sql: &str) -> Result<&str, String> {
+    let trimmed = sql.trim_end();
+    let text = trimmed.strip_suffix(';').unwrap_or(trimmed);
+    if text.contains(';') {
+        return Err(
+            "database.sql_multiple_statements: Database inspection accepts one SQL statement."
+                .into(),
+        );
+    }
+    Ok(text)
+}
+
+fn is_mysql_unsupported_prepare(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|db| db.try_downcast_ref::<MySqlDatabaseError>())
+        .is_some_and(|my| my.number() == 1295)
+}
+
+async fn read_rows(
+    connection: &mut PgConnection,
+    statement: &str,
+    mode: Mode,
+) -> Result<Rows, String> {
     execute(connection, "BEGIN READ ONLY").await?;
-    let mut rows = Rows::default();
-    {
-        let mut stream = sqlx::raw_sql(AssertSqlSafe(statement.to_owned())).fetch(&mut *connection);
-        while let Some(row) = stream.try_next().await.map_err(|_| query_failed())? {
-            if rows.columns.is_empty() {
-                rows.columns = row_columns(&row);
-            }
-            if !rows.push(row_values(&row)?) {
-                break;
-            }
-        }
-    }
-    if rows.rows.is_empty() {
-        // An empty result still names its columns: describe the statement without running it. A statement the
-        // server cannot prepare (SHOW, for one) keeps none.
-        if let Ok(prepared) = (&mut *connection)
-            .prepare(AssertSqlSafe(statement.to_owned()).into_sql_str())
-            .await
+    let outcome = async {
+        // For caller-supplied SQL (`Mode::Query`), enforce single-statement execution via
+        // PostgreSQL's extended-protocol Parse before running simple-protocol text fetch.
+        let prepared_columns = if mode == Mode::Query {
+            let prepared = (&mut *connection)
+                .prepare(AssertSqlSafe(statement.to_owned()).into_sql_str())
+                .await
+                .map_err(|_| query_failed())?;
+            Some(
+                prepared
+                    .columns()
+                    .iter()
+                    .map(|column| column.name().to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let mut rows = Rows::default();
         {
-            rows.columns = prepared
-                .columns()
-                .iter()
-                .map(|column| column.name().to_owned())
-                .collect();
+            let mut stream =
+                sqlx::raw_sql(AssertSqlSafe(statement.to_owned())).fetch(&mut *connection);
+            while let Some(row) = stream.try_next().await.map_err(|_| query_failed())? {
+                if rows.columns.is_empty() {
+                    rows.columns = row_columns(&row);
+                }
+                if !rows.push(row_values(&row)?) {
+                    break;
+                }
+            }
         }
+        if rows.rows.is_empty() {
+            if let Some(cols) = prepared_columns {
+                rows.columns = cols;
+            } else if let Ok(prepared) = (&mut *connection)
+                .prepare(AssertSqlSafe(statement.to_owned()).into_sql_str())
+                .await
+            {
+                rows.columns = prepared
+                    .columns()
+                    .iter()
+                    .map(|column| column.name().to_owned())
+                    .collect();
+            }
+        }
+        Ok(rows)
     }
-    execute(connection, "ROLLBACK").await?;
-    Ok(rows)
+    .await;
+    let rollback = execute(connection, "ROLLBACK").await;
+    match outcome {
+        Ok(rows) => {
+            rollback?;
+            Ok(rows)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn execute_my(connection: &mut MySqlConnection, sql: &'static str) -> Result<(), String> {
@@ -303,38 +359,70 @@ fn my_values(row: &MySqlRow) -> Result<Vec<Option<String>>, String> {
         .collect()
 }
 
-async fn read_rows_my(connection: &mut MySqlConnection, statement: &str) -> Result<Rows, String> {
+async fn read_rows_my(
+    connection: &mut MySqlConnection,
+    statement: &str,
+    mode: Mode,
+) -> Result<Rows, String> {
     execute_my(connection, "SET SESSION max_execution_time = 25000").await?;
     execute_my(connection, "START TRANSACTION READ ONLY").await?;
-    let mut rows = Rows::default();
-    {
-        let mut stream = sqlx::raw_sql(AssertSqlSafe(statement.to_owned())).fetch(&mut *connection);
-        while let Some(row) = stream.try_next().await.map_err(|_| query_failed())? {
-            if rows.columns.is_empty() {
-                rows.columns = row
-                    .columns()
-                    .iter()
-                    .map(|column| column.name().to_owned())
-                    .collect();
+    let outcome = async {
+        // For caller-supplied SQL (`Mode::Query`), enforce single-statement execution via MySQL
+        // `COM_STMT_PREPARE`, falling back on error 1295 (`ER_UNSUPPORTED_PS`) only under a strict
+        // `;` ban (Orbit `sql_write.rs:565-585`).
+        let (run_sql, prepared_columns) = if mode == Mode::Query {
+            match (&mut *connection)
+                .prepare(AssertSqlSafe(statement.to_owned()).into_sql_str())
+                .await
+            {
+                Ok(prepared) => {
+                    let cols = prepared
+                        .columns()
+                        .iter()
+                        .map(|column| column.name().to_owned())
+                        .collect::<Vec<_>>();
+                    (statement.to_owned(), Some(cols))
+                }
+                Err(error) if is_mysql_unsupported_prepare(&error) => {
+                    (strict_single_statement(statement)?.to_owned(), None)
+                }
+                Err(_) => return Err(query_failed()),
             }
-            if !rows.push(my_values(&row)?) {
-                break;
+        } else {
+            (statement.to_owned(), None)
+        };
+        let mut rows = Rows::default();
+        {
+            let mut stream = sqlx::raw_sql(AssertSqlSafe(run_sql)).fetch(&mut *connection);
+            while let Some(row) = stream.try_next().await.map_err(|_| query_failed())? {
+                if rows.columns.is_empty() {
+                    rows.columns = row
+                        .columns()
+                        .iter()
+                        .map(|column| column.name().to_owned())
+                        .collect();
+                }
+                if !rows.push(my_values(&row)?) {
+                    break;
+                }
             }
         }
+        if rows.rows.is_empty()
+            && let Some(cols) = prepared_columns
+        {
+            rows.columns = cols;
+        }
+        Ok(rows)
     }
-    if rows.rows.is_empty()
-        && let Ok(prepared) = (&mut *connection)
-            .prepare(AssertSqlSafe(statement.to_owned()).into_sql_str())
-            .await
-    {
-        rows.columns = prepared
-            .columns()
-            .iter()
-            .map(|column| column.name().to_owned())
-            .collect();
+    .await;
+    let rollback = execute_my(connection, "ROLLBACK").await;
+    match outcome {
+        Ok(rows) => {
+            rollback?;
+            Ok(rows)
+        }
+        Err(err) => Err(err),
     }
-    execute_my(connection, "ROLLBACK").await?;
-    Ok(rows)
 }
 
 pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
@@ -352,7 +440,7 @@ pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
             );
             session::block_on(async {
                 let mut connection = session::pg_connect(&options).await?;
-                let rows = read_rows(&mut connection, &statement).await;
+                let rows = read_rows(&mut connection, &statement, mode).await;
                 let _ = connection.close().await;
                 rows
             })??
@@ -367,7 +455,7 @@ pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
             );
             session::block_on(async {
                 let mut connection = session::my_connect(&options).await?;
-                let rows = read_rows_my(&mut connection, &statement).await;
+                let rows = read_rows_my(&mut connection, &statement, mode).await;
                 let _ = connection.close().await;
                 rows
             })??
@@ -533,12 +621,39 @@ fn write_error(error: &sqlx::Error) -> String {
     }
 }
 
+/// Runs one write statement on MySQL via `COM_STMT_PREPARE` (single-statement protocol). When
+/// MySQL explicitly rejects `PREPARE` with error 1295 (`ER_UNSUPPORTED_PS`, e.g. `CREATE TABLE`),
+/// falls back to the text protocol only after [`strict_single_statement`] confirms no `;` appears
+/// anywhere in the statement (ported from Orbit `sql_write.rs:561-594`).
+async fn mysql_write_statement(
+    connection: &mut MySqlConnection,
+    sql: &str,
+) -> Result<u64, String> {
+    let result = match (&mut *connection)
+        .prepare(AssertSqlSafe(sql.to_owned()).into_sql_str())
+        .await
+    {
+        Ok(statement) => statement.query().execute(&mut *connection).await,
+        Err(error) if is_mysql_unsupported_prepare(&error) => {
+            let text = strict_single_statement(sql)?;
+            sqlx::raw_sql(AssertSqlSafe(text.to_owned()))
+                .execute(&mut *connection)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    result
+        .map(|done| done.rows_affected())
+        .map_err(|error| write_error(&error))
+}
+
 /// `database.write`: one statement as the connection's login; the result is the affected row count, never rows.
 pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
     let login = login(ctx, params)?;
-    let sql = sql::validate(params["sql"].as_str().unwrap_or_default(), true)
+    let sql = sql::validate(login.driver, params["sql"].as_str().unwrap_or_default(), true)
         .map_err(|r| r.to_string())?;
-    let sql = sql.trim_end_matches(';').trim_end().to_owned();
+    let sql = sql.trim_end();
+    let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end().to_owned();
     let count = match login.driver {
         Driver::Pgsql => {
             let options = session::pg_options(
@@ -551,7 +666,9 @@ pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
             );
             session::block_on(async {
                 let mut connection = session::pg_connect(&options).await?;
-                let done = sqlx::raw_sql(AssertSqlSafe(sql))
+                // Extended protocol Parse enforces a single statement (Orbit `sql_write.rs:228-238`).
+                let done = sqlx::query(AssertSqlSafe(sql))
+                    .persistent(false)
                     .execute(&mut connection)
                     .await
                     .map(|result| result.rows_affected())
@@ -579,11 +696,7 @@ pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
                 .await
                 .map_err(|_| query_failed());
                 let done = match setup {
-                    Ok(_) => sqlx::raw_sql(AssertSqlSafe(sql))
-                        .execute(&mut connection)
-                        .await
-                        .map(|result| result.rows_affected())
-                        .map_err(|error| write_error(&error)),
+                    Ok(_) => mysql_write_statement(&mut connection, &sql).await,
                     Err(e) => Err(e),
                 };
                 let _ = connection.close().await;
@@ -893,5 +1006,28 @@ mod tests {
             write(&ctx, &p).unwrap_err(),
             "database.sql_multiple_statements: Database inspection accepts one SQL statement."
         );
+        // MySQL executable comment & backslash-escape stacking refused before login.
+        let mut my = base();
+        my["driver"] = json!("mysql");
+        for stacked in [
+            "INSERT INTO t VALUES (1) /*! ; DROP TABLE t */",
+            r"INSERT INTO t VALUES ('a\''); DROP TABLE t",
+        ] {
+            my["sql"] = json!(stacked);
+            assert_eq!(
+                write(&ctx, &my).unwrap_err(),
+                "database.sql_multiple_statements: Database inspection accepts one SQL statement.",
+                "{stacked}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_single_statement_strips_one_trailing_semicolon_and_forbids_any_other() {
+        assert_eq!(strict_single_statement("SHOW TABLES"), Ok("SHOW TABLES"));
+        assert_eq!(strict_single_statement("SHOW TABLES;  "), Ok("SHOW TABLES"));
+        assert!(strict_single_statement("SHOW TABLES;;").is_err());
+        assert!(strict_single_statement("CREATE TABLE t (a TEXT DEFAULT 'x;y')").is_err());
+        assert!(strict_single_statement("SHOW TABLES /*! ; DROP TABLE t */").is_err());
     }
 }

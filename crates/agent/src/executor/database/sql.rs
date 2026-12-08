@@ -1,13 +1,16 @@
-//! The checks a caller's SQL passes before `database.read` or `database.write` runs it, in Orbit's order
-//! (`DatabaseRead::assertReadable` in PHP; `sql_validation.rs` and `public_sql.rs::validate_sql` in the old Rust
-//! Gateway on `feat/gateway-rust-migration`). Ported for PostgreSQL only, with the `regex` crate in place of PCRE2.
+//! The checks a caller's SQL passes before `database.read` or `database.write` runs it, in Orbit's
+//! order (`DatabaseRead::assertReadable` in PHP; `sql_validation.rs` and `public_sql.rs::validate_sql`
+//! in Orbit).
 //!
-//! A read runs inside a READ ONLY transaction too; these checks keep a read to the listed verbs and functions, so a
-//! function with side effects never runs on the read path.
+//! Reads also run inside a `READ ONLY` transaction and enforce single-statement execution at the
+//! protocol level (PostgreSQL extended protocol / MySQL `PREPARE` with a strict `;` ban on
+//! `ER_UNSUPPORTED_PS`), and writes enforce the same protocol-level single-statement guarantee.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
+
+use super::super::roles::database::Driver;
 
 /// The longest statement a read or write takes.
 pub const SQL_MAX: usize = 16_384;
@@ -62,17 +65,18 @@ fn trim(sql: &str) -> &str {
     sql.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b'])
 }
 
-/// Checks a caller's SQL in Orbit's order and answers it trimmed: present and at most [`SQL_MAX`] bytes, one statement,
-/// a write only with `write`, and a read only with the read verbs and functions.
-pub fn validate(sql: &str, write: bool) -> Result<&str, Refused> {
+/// Checks a caller's SQL in Orbit's order and answers it trimmed: present, NUL-free, at most
+/// [`SQL_MAX`] bytes, one statement, a write only with `write`, and a read only with the read
+/// verbs and functions.
+pub fn validate(driver: Driver, sql: &str, write: bool) -> Result<&str, Refused> {
     let sql = trim(sql);
-    if sql.is_empty() || sql.len() > SQL_MAX {
+    if sql.is_empty() || sql.len() > SQL_MAX || sql.contains('\0') {
         return Err(Refused {
             code: "validation.failed",
             message: "SQL statement is required and must be at most 16384 characters.",
         });
     }
-    let (multiple, mutating) = classify(sql);
+    let (multiple, mutating) = classify(driver, sql);
     if multiple {
         return Err(Refused {
             code: "database.sql_multiple_statements",
@@ -85,7 +89,7 @@ pub fn validate(sql: &str, write: bool) -> Result<&str, Refused> {
             message: "Write SQL requires the write flag.",
         });
     }
-    if !write && !readable(sql) {
+    if !write && !readable(driver, sql) {
         return Err(Refused {
             code: "database.query_refused",
             message: "The read calls a statement, verb or function that a read may not use.",
@@ -94,35 +98,273 @@ pub fn validate(sql: &str, write: bool) -> Result<&str, Refused> {
     Ok(sql)
 }
 
-/// Whether the SQL holds more than one statement, and whether its verb writes.
-fn classify(sql: &str) -> (bool, bool) {
-    static BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
-    static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"--[^\n]*").unwrap());
+/// Matches a PostgreSQL dollar-quote delimiter `$tag$` starting at `bytes[start] == b'$'`.
+/// Returns the end index (exclusive) of the opening delimiter.
+fn pg_dollar_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'$') {
+        return Some(i + 1);
+    }
+    if !bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'$' {
+            return Some(i + 1);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Quote- and dialect-aware scan: separates real statement text (with string literals and
+/// non-executable comments replaced by spaces) and detects any non-trailing `;` outside quotes.
+///
+/// - Tracks single/double quotes (and backticks on MySQL, dollar-quotes on PostgreSQL) BEFORE
+///   recognizing comments, so strings like `'a--b'` or `'a/*b'` are never corrupted.
+/// - Handles backslash escapes inside strings on MySQL (and `E'...'` on PostgreSQL).
+/// - Scans inside MySQL executable comments (`/*! ... */` and `/*!50000 ... */`) instead of
+///   stripping them, so stacked statements hidden inside executable comments are detected.
+/// - Handles nested `/* /* */ */` block comments on PostgreSQL and `#` line comments on MySQL.
+fn classify(driver: Driver, sql: &str) -> (bool, bool) {
     static CTE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?i)\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE|GRANT|REVOKE)\b",
         )
         .unwrap()
     });
-    let text = LINE
-        .replace_all(&BLOCK.replace_all(sql, " "), " ")
-        .into_owned();
-    let statements = text.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b', ';']);
-    let mut single = false;
-    let mut double = false;
+
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut stripped = String::with_capacity(len);
+    let mut seen_semicolon = false;
     let mut multiple = false;
-    for (index, c) in statements.bytes().enumerate() {
-        match c {
-            b'\'' if !double => single = !single,
-            b'"' if !single => double = !double,
-            b';' if !single && !double && !trim(&statements[index + 1..]).is_empty() => {
-                multiple = true;
-                break;
-            }
-            _ => {}
+    let mut in_mysql_exec_comment = false;
+    let mut prev_ident_byte = false;
+
+    while i < len {
+        let b = bytes[i];
+
+        // End of MySQL executable comment (`*/`) when scanning inside `/*!...*/`.
+        if in_mysql_exec_comment && b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+            in_mysql_exec_comment = false;
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 2;
+            continue;
         }
+
+        // Line comment `-- ...`
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // MySQL `#` line comment
+        if driver == Driver::Mysql && b == b'#' {
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment `/* ... */`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            if driver == Driver::Mysql && bytes.get(i + 2) == Some(&b'!') {
+                // MySQL executable comment: `/*!` or `/*!50000` — skip the opener & version digits
+                // and keep scanning the executable SQL inside.
+                in_mysql_exec_comment = true;
+                stripped.push(' ');
+                prev_ident_byte = false;
+                i += 3;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if driver == Driver::Pgsql && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // PostgreSQL C-style escape string `E'...'` / `e'...'`
+        if driver == Driver::Pgsql
+            && !prev_ident_byte
+            && matches!(b, b'E' | b'e')
+            && bytes.get(i + 1) == Some(&b'\'')
+        {
+            if seen_semicolon {
+                multiple = true;
+            }
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 2;
+            while i < len {
+                match bytes[i] {
+                    b'\\' => i = (i + 2).min(len),
+                    b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
+                    b'\'' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+
+        // Single-quoted string `'...'`
+        if b == b'\'' {
+            if seen_semicolon {
+                multiple = true;
+            }
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 1;
+            while i < len {
+                match bytes[i] {
+                    b'\\' if driver == Driver::Mysql => i = (i + 2).min(len),
+                    b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
+                    b'\'' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+
+        // Double-quoted identifier (PG) or string/identifier (MySQL) `"..."`
+        if b == b'"' {
+            if seen_semicolon {
+                multiple = true;
+            }
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 1;
+            while i < len {
+                match bytes[i] {
+                    b'\\' if driver == Driver::Mysql => i = (i + 2).min(len),
+                    b'"' if bytes.get(i + 1) == Some(&b'"') => i += 2,
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+
+        // MySQL backtick-quoted identifier `` `...` ``
+        if driver == Driver::Mysql && b == b'`' {
+            if seen_semicolon {
+                multiple = true;
+            }
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'`' {
+                    if bytes.get(i + 1) == Some(&b'`') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // PostgreSQL dollar-quoted string `$tag$...$tag$`
+        if driver == Driver::Pgsql
+            && b == b'$'
+            && let Some(tag_end) = pg_dollar_tag_end(bytes, i)
+        {
+            if seen_semicolon {
+                multiple = true;
+            }
+            stripped.push(' ');
+            prev_ident_byte = false;
+            let tag = &bytes[i..tag_end];
+            i = tag_end;
+            while i < len {
+                if bytes[i..].starts_with(tag) {
+                    i += tag.len();
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Statement separator outside quotes and comments
+        if b == b';' {
+            if seen_semicolon {
+                multiple = true;
+            }
+            seen_semicolon = true;
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            stripped.push(' ');
+            prev_ident_byte = false;
+            i += 1;
+            continue;
+        }
+
+        if seen_semicolon {
+            multiple = true;
+        }
+        // Advance one UTF-8 char cleanly.
+        let ch = sql[i..].chars().next().expect("valid UTF-8 offset");
+        stripped.push(ch);
+        prev_ident_byte = ch.is_ascii_alphanumeric() || ch == '_';
+        i += ch.len_utf8();
     }
-    let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+
+    let text = stripped.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let verb: String = text.chars().take_while(char::is_ascii_alphabetic).collect();
     let write = match verb.to_ascii_uppercase().as_str() {
         "" => true,
@@ -132,9 +374,10 @@ fn classify(sql: &str) -> (bool, bool) {
     (multiple, write)
 }
 
-/// Orbit's read allowlist: a read starts with a read verb, names no write word outside quotes, calls only listed
-/// functions (or `pg_catalog.` ones), holds no comment, backslash, NUL or `$` and ends at its only semicolon.
-fn readable(sql: &str) -> bool {
+/// Orbit's read allowlist: a read starts with a read verb, names no write word outside quotes,
+/// calls only listed functions (or `pg_catalog.` ones on PostgreSQL), holds no comment, backslash,
+/// NUL or `$` and ends at its only semicolon.
+fn readable(driver: Driver, sql: &str) -> bool {
     if sql.contains(['\\', '\0']) {
         return false;
     }
@@ -191,7 +434,7 @@ fn readable(sql: &str) -> bool {
         allowed
             && (index == 0
                 || at(index - 1) != Some(".")
-                || (index >= 2 && at(index - 2) == Some("pg_catalog")))
+                || (driver == Driver::Pgsql && index >= 2 && at(index - 2) == Some("pg_catalog")))
     })
 }
 
@@ -201,50 +444,147 @@ mod tests {
 
     #[test]
     fn checks_statement_boundaries_and_write_classes() {
-        assert_eq!(classify(" -- heading\nSELECT 'a;b';"), (false, false));
-        assert_eq!(classify("SELECT 1; SELECT 2"), (true, false));
         assert_eq!(
-            classify("WITH data AS (DELETE FROM sample RETURNING id) SELECT id FROM data"),
+            classify(Driver::Pgsql, " -- heading\nSELECT 'a;b';"),
+            (false, false)
+        );
+        assert_eq!(classify(Driver::Pgsql, "SELECT 1; SELECT 2"), (true, false));
+        assert_eq!(
+            classify(
+                Driver::Pgsql,
+                "WITH data AS (DELETE FROM sample RETURNING id) SELECT id FROM data"
+            ),
             (false, true)
         );
-        assert_eq!(classify("UPDATE t SET a = 1"), (false, true));
+        assert_eq!(
+            classify(Driver::Pgsql, "UPDATE t SET a = 1"),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn classify_preserves_quotes_and_blocks_stacked_escapes_and_executable_comments() {
+        // Valid writes containing comment markers and semicolons inside quotes must pass.
+        for driver in [Driver::Pgsql, Driver::Mysql] {
+            assert_eq!(
+                validate(driver, "INSERT INTO t VALUES ('a--b', 'c;d')", true),
+                Ok("INSERT INTO t VALUES ('a--b', 'c;d')"),
+                "driver {driver:?}"
+            );
+            assert_eq!(
+                validate(driver, "INSERT INTO t VALUES ('a/*b', 'c;d*/')", true),
+                Ok("INSERT INTO t VALUES ('a/*b', 'c;d*/')"),
+                "driver {driver:?}"
+            );
+            assert_eq!(
+                validate(driver, "UPDATE t SET x = 'one--two;three' WHERE id = 1;", true),
+                Ok("UPDATE t SET x = 'one--two;three' WHERE id = 1;"),
+                "driver {driver:?}"
+            );
+        }
+
+        // MySQL executable comments hiding stacked statements must be refused.
+        for stacked in [
+            "INSERT INTO t VALUES (1) /*! ; DROP TABLE t */",
+            "INSERT INTO t VALUES (1) /*!50000 ; DROP TABLE t */",
+            r"INSERT INTO t VALUES ('a\''); DROP TABLE t",
+            "INSERT INTO t VALUES (1) # comment\n; DROP TABLE t",
+            "INSERT INTO t VALUES (1);;",
+        ] {
+            assert_eq!(
+                validate(Driver::Mysql, stacked, true).unwrap_err().code,
+                "database.sql_multiple_statements",
+                "mysql stacked SQL not refused: {stacked}"
+            );
+        }
+
+        // PostgreSQL escape strings, standard strings ending with backslash, and nested comments.
+        for stacked in [
+            r"INSERT INTO t VALUES (E'a\''); DROP TABLE t",
+            r"INSERT INTO t VALUES ('a\'); DROP TABLE t",
+            "/* outer /* inner */ */ INSERT INTO t VALUES (1); DROP TABLE t",
+            "INSERT INTO t VALUES ($$a;b$$); DROP TABLE t",
+        ] {
+            assert_eq!(
+                validate(Driver::Pgsql, stacked, true).unwrap_err().code,
+                "database.sql_multiple_statements",
+                "pgsql stacked SQL not refused: {stacked}"
+            );
+        }
+        assert_eq!(
+            validate(Driver::Pgsql, "INSERT INTO t VALUES ($$a;b--c$$)", true),
+            Ok("INSERT INTO t VALUES ($$a;b--c$$)")
+        );
     }
 
     #[test]
     fn enforces_the_read_function_and_verb_allowlists() {
-        assert!(readable("SELECT pg_catalog.pg_typeof(1), 'two;three'"));
-        assert!(readable("SELECT count(*) FROM \"sample\""));
-        assert!(!readable("SELECT custom_function(1)"));
-        assert!(!readable("SELECT public.pg_typeof(1)"));
-        assert!(!readable("SELECT 1 /* comment */"));
-        assert!(!readable("SELECT 1 INTO temp_table"));
-        assert!(!readable("SELECT $$x$$"));
-        assert!(!readable("SELECT pg_sleep(10)"));
-        assert!(!readable("SELECT set_config('a', 'b', false)"));
+        assert!(readable(
+            Driver::Pgsql,
+            "SELECT pg_catalog.pg_typeof(1), 'two;three'"
+        ));
+        assert!(!readable(Driver::Mysql, "SELECT pg_catalog.pg_typeof(1)"));
+        assert!(readable(Driver::Pgsql, "SELECT count(*) FROM \"sample\""));
+        assert!(readable(Driver::Mysql, "SELECT count(*) FROM `sample`"));
+        assert!(!readable(Driver::Pgsql, "SELECT custom_function(1)"));
+        assert!(!readable(Driver::Pgsql, "SELECT public.pg_typeof(1)"));
+        assert!(!readable(Driver::Pgsql, "SELECT 1 /* comment */"));
+        assert!(!readable(Driver::Pgsql, "SELECT 1 INTO temp_table"));
+        assert!(!readable(Driver::Pgsql, "SELECT $$x$$"));
+        assert!(!readable(Driver::Pgsql, "SELECT pg_sleep(10)"));
+        assert!(!readable(
+            Driver::Pgsql,
+            "SELECT set_config('a', 'b', false)"
+        ));
     }
 
     #[test]
     fn validate_follows_orbits_order() {
-        assert_eq!(validate("  SELECT 1;\n", false), Ok("SELECT 1;"));
-        assert_eq!(validate("", false).unwrap_err().code, "validation.failed");
         assert_eq!(
-            validate(&format!("SELECT '{}'", "x".repeat(SQL_MAX)), false)
+            validate(Driver::Pgsql, "  SELECT 1;\n", false),
+            Ok("SELECT 1;")
+        );
+        assert_eq!(
+            validate(Driver::Pgsql, "", false).unwrap_err().code,
+            "validation.failed"
+        );
+        assert_eq!(
+            validate(Driver::Pgsql, "SELECT 'a\0b'", true)
                 .unwrap_err()
                 .code,
             "validation.failed"
         );
         assert_eq!(
-            validate("SELECT 1; DELETE FROM t", true).unwrap_err().code,
+            validate(
+                Driver::Pgsql,
+                &format!("SELECT '{}'", "x".repeat(SQL_MAX)),
+                false
+            )
+            .unwrap_err()
+            .code,
+            "validation.failed"
+        );
+        assert_eq!(
+            validate(Driver::Pgsql, "SELECT 1; DELETE FROM t", true)
+                .unwrap_err()
+                .code,
             "database.sql_multiple_statements"
         );
         assert_eq!(
-            validate("DELETE FROM t", false).unwrap_err().code,
+            validate(Driver::Pgsql, "DELETE FROM t", false)
+                .unwrap_err()
+                .code,
             "database.write_required"
         );
         assert_eq!(
-            validate("SELECT lo_unlink(1)", false).unwrap_err().code,
+            validate(Driver::Pgsql, "SELECT lo_unlink(1)", false)
+                .unwrap_err()
+                .code,
             "database.query_refused"
         );
-        assert_eq!(validate("DELETE FROM t", true), Ok("DELETE FROM t"));
+        assert_eq!(
+            validate(Driver::Pgsql, "DELETE FROM t", true),
+            Ok("DELETE FROM t")
+        );
     }
 }
