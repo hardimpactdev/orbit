@@ -28,6 +28,55 @@ const ENTRIES: &[(&str, FileKind, &str)] = &[
     ("ctrl-alt-del.target", FileKind::Symlink, "symlink"),
 ];
 
+fn fixture_backup(with_credentials: bool) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut add = |name, uid, kind, contents: &[u8]| {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_uid(uid);
+        header.set_gid(uid);
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o640);
+        header.set_cksum();
+        tar.append_data(&mut header, name, contents).unwrap();
+    };
+    add(
+        "backup/index.yaml",
+        0,
+        tar::EntryType::Regular,
+        b"instance backup metadata",
+    );
+    if with_credentials {
+        add(
+            "backup/container/credentials",
+            17094848,
+            tar::EntryType::Directory,
+            b"",
+        );
+        add(
+            "backup/container/credentials/old",
+            17094848,
+            tar::EntryType::Regular,
+            b"obsolete",
+        );
+    }
+    tar.append_pax_extensions([("SCHILY.xattr.user.test", &b"keep"[..])])
+        .unwrap();
+    let mut header = tar::Header::new_ustar();
+    header.set_uid(2750);
+    header.set_gid(33);
+    header.set_mode(0o640);
+    header.set_size(7);
+    header.set_cksum();
+    tar.append_data(
+        &mut header,
+        "backup/container/rootfs/srv/workspace/.env",
+        &b"APP=dev"[..],
+    )
+    .unwrap();
+    tar.into_inner().unwrap()
+}
+
 #[test]
 fn old_unit_selection_preserves_image_links_and_unrelated_dropins() {
     let entries: Vec<_> = ENTRIES
@@ -148,8 +197,8 @@ async fn serve(State(incus): State<Incus>, request: Request) -> Response {
         ("GET", "") => (
             [(header::ETAG, "\"revision\"")],
             sync(json!({
-                "profiles":[],"config":{"user.note":"kept"},
-                "devices":{"root":root,"eth0":{"type":"nic"},"runtime":{"type":"disk","path":"/opt/orbit-runtime"}}
+                "profiles":[],"config":{"user.note":"kept", "systemd.credential.old":"obsolete", "systemd.credential-binary.old":"b2xk"},
+                "devices":{"root":{"type":"disk","path":"/","pool":"orbit-tasks","size":"40GiB"}}
             })),
         ).into_response(),
         ("PUT", "") => {
@@ -181,13 +230,13 @@ async fn serve(State(incus): State<Incus>, request: Request) -> Response {
             assert_eq!(request.version, Version::HTTP_11);
             assert_eq!(request.headers[header::ACCEPT], "application/octet-stream");
             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({
-                "instance_only":true,"compression_algorithm":"zstd","optimized_storage":false
+                "instance_only":true,"compression_algorithm":"none","optimized_storage":false
             }));
             calls.changes.push("archive".into());
             if incus.failure == Failure::Archive {
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             } else {
-                let body = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"archive ")), Ok(Bytes::from_static(b"bytes"))]);
+                let body = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(fixture_backup(true)))]);
                 ([(header::CONTENT_TYPE, "application/octet-stream")], Body::from_stream(body)).into_response()
             }
         }
@@ -233,7 +282,8 @@ async fn export_copies_only_selected_adopted_seeds_and_cleans_the_staging_copy()
     export(&archives, &path, vec![]).await.unwrap();
     server.abort();
     let archive = archives.join("dlf.tar.zst");
-    assert_eq!(std::fs::read(&archive).unwrap(), b"archive bytes");
+    let restored_tar = zstd::stream::decode_all(std::fs::File::open(&archive).unwrap()).unwrap();
+    assert_eq!(restored_tar, fixture_backup(false));
     assert_eq!(
         std::fs::metadata(archive).unwrap().permissions().mode() & 0o777,
         0o600

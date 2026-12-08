@@ -49,6 +49,8 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 orbit-incus = { path = "../incus" }
+tar = "0.4"
+zstd = "0.13"
 
 [dev-dependencies]
 async-nats = { workspace = true, features = ["websockets"] }

@@ -89,6 +89,29 @@ fn refuses_a_same_pool_copy_or_dependent_volume_before_creating_staging() {
 }
 
 #[test]
+fn clears_the_quota_when_the_staging_root_is_the_only_device() {
+    let fake = Fake::new();
+    let staging = "/1.0/instances/copy?project=staging";
+    fake.insert(
+        staging,
+        json!({"profiles":[],"config":{},"devices":{
+            "container-root":{"type":"disk","path":"/","pool":"new-pool","size":"40GiB"}
+        }}),
+    );
+    Local::at(&fake.socket())
+        .retain_root_disk("staging", "copy", deadline())
+        .expect("clear the source quota on staging");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].method, "PUT");
+    assert_eq!(calls[1].target, staging);
+    assert_eq!(
+        calls[1].body["devices"],
+        json!({"container-root":{"type":"disk","path":"/","pool":"new-pool"}})
+    );
+}
+
+#[test]
 fn lists_snapshot_names_without_reading_individual_snapshots() {
     let fake = Fake::new();
     let client = Local::at(&fake.socket());

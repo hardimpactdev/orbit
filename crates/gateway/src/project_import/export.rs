@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use super::{Mode, Plan, ProjectPlan, archive_path, plan::OLD_INCUS_PROJECT};
 
+mod archive;
+
 const STAGING_PROJECT: &str = "default";
 const STAGING_POOL: &str = "orbit-tasks";
 const SYSTEMD: &str = "/etc/systemd/system";
@@ -78,7 +80,7 @@ impl Backend for Local {
     }
 
     fn export_instance(&self, staging: &Staging, output: &mut File) -> Result<()> {
-        Ok(self.export_instance_zstd(
+        Ok(self.export_instance_tar(
             STAGING_PROJECT,
             &staging.0,
             output,
@@ -129,9 +131,8 @@ fn export_one(backend: &impl Backend, entry: &ProjectPlan, archives: &Path) -> R
         instance: format!("instance-{id}"),
         snapshot: snapshot.to_owned(),
     };
-    let mut backup =
-        tempfile::NamedTempFile::new_in(archives).context("open private temporary archive")?;
-    let export = stage_and_export(backend, &source, &staging, backup.as_file_mut());
+    let mut raw = tempfile::tempfile_in(archives).context("open private staging archive")?;
+    let export = stage_and_export(backend, &source, &staging, &mut raw);
     let cleanup = backend
         .delete_staging(&staging)
         .context("delete staging container");
@@ -140,11 +141,10 @@ fn export_one(backend: &impl Backend, entry: &ProjectPlan, archives: &Path) -> R
         (Err(error), Err(cleanup)) => return Err(error.context(format!("{cleanup:#}"))),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
     };
+    let mut backup =
+        tempfile::NamedTempFile::new_in(archives).context("open private temporary archive")?;
+    archive::write(&mut raw, backup.as_file_mut()).context("pack portable seed archive")?;
     backup.as_file().sync_all()?;
-    ensure!(
-        backup.as_file().metadata()?.len() > 0,
-        "Incus exported an empty archive"
-    );
     backup
         .persist(archive_path(archives, &entry.slug))
         .map_err(|error| error.error)?;

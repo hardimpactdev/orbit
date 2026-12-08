@@ -266,6 +266,31 @@ impl Local {
         writer: &mut impl Write,
         deadline: Instant,
     ) -> Result<(), Failure> {
+        self.export_instance(project, instance, writer, deadline, "zstd")
+    }
+
+    /// Streams an uncompressed, portable backup, excluding snapshots.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid target, an incomplete backup stream, a failed writer, or an expired deadline.
+    pub fn export_instance_tar(
+        &self,
+        project: &str,
+        instance: &str,
+        writer: &mut impl Write,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        self.export_instance(project, instance, writer, deadline, "none")
+    }
+
+    fn export_instance(
+        &self,
+        project: &str,
+        instance: &str,
+        writer: &mut impl Write,
+        deadline: Instant,
+        compression: &str,
+    ) -> Result<(), Failure> {
         names(project, instance)?;
         let url = format!(
             "/1.0/instances/{instance}/backups?project={}",
@@ -274,7 +299,7 @@ impl Local {
         let body = json!({
             "instance_only": true,
             "optimized_storage": false,
-            "compression_algorithm": "zstd",
+            "compression_algorithm": compression,
         })
         .to_string();
         transfer("POST", &url, || {

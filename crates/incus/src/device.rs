@@ -47,7 +47,7 @@ pub(crate) fn root_disk(devices: DeviceMap) -> Result<(String, BTreeMap<String, 
 }
 
 impl Local {
-    /// Removes every local device except the root disk from a profile-free instance.
+    /// Keeps only the root disk, without its quota, and clears host credentials on a profile-free instance.
     ///
     /// # Errors
     /// Returns an error for a missing instance, profiles, dependent disks, a missing root disk,
@@ -87,12 +87,19 @@ impl Local {
             serde_json::from_value(current.get_mut("devices").ok_or_else(malformed)?.take())
                 .map_err(|_| malformed())?;
         let count = devices.len();
-        let root = root_disk(devices)?;
-        if count == 1 {
+        let (key, mut root) = root_disk(devices)?;
+        let had_quota = root.remove("size").is_some();
+        let config = current["config"].as_object_mut().ok_or_else(malformed)?;
+        let config_count = config.len();
+        config.retain(|key, _| {
+            !key.starts_with("systemd.credential.")
+                && !key.starts_with("systemd.credential-binary.")
+        });
+        if count == 1 && !had_quota && config_count == config.len() {
             return Ok(());
         }
         let tag = tag.ok_or_else(malformed)?;
-        current["devices"] = json!(BTreeMap::from([root]));
+        current["devices"] = json!(BTreeMap::from([(key, root)]));
         let body = Value::Object(writable(&current));
         server.change("PUT", &url, Some(&body), Some(&tag))
     }
