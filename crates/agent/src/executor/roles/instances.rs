@@ -1527,10 +1527,17 @@ esac
         let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
         std::fs::remove_file(dir.join("log")).ok();
         assert!(!log.contains(" comment "), "{log}");
-        // Another rule of the node's stays when the bridge goes.
+        // Another rule of the node's stays when the bridge goes, while per-server database rules
+        // whose slugs contain digits are removed with the rest of the bridge rules.
         let rules = dir.join("rules");
         let mut kept = std::fs::read_to_string(&rules).unwrap();
         kept.insert_str(0, "ufw allow 22/tcp comment 'orbit:ssh'\n");
+        kept.push_str(
+            "ufw allow in on omegainst0 to 10.253.9.1 port 5432 proto tcp comment 'omegainst0-database-server-pg-18'\n",
+        );
+        kept.push_str(
+            "ufw allow in on omegainst0 to 10.253.9.1 port 3306 proto tcp comment 'omegainst0-database-server-mysql84'\n",
+        );
         std::fs::write(&rules, &kept).unwrap();
         std::fs::write(dir.join("bridge-gone"), "").unwrap();
         let args = |folder: &str| {

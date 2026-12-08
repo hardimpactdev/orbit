@@ -50,7 +50,7 @@ if incus network show "$bridge" >/dev/null 2>&1 && incus network show "$bridge" 
 fi
 if ! incus network show "$bridge" >/dev/null 2>&1 && command -v ufw >/dev/null 2>&1; then
 	# Highest number first, so the numbers left still match.
-	for n in $(ufw status numbered | sed -n "s/^\[ *\([0-9]*\)\].* # $bridge-[a-z-]*\$/\1/p" | sort -rn); do
+	for n in $(ufw status numbered | sed -n "s/^\[ *\([0-9]*\)\].* # $bridge-[a-z0-9-]*\$/\1/p" | sort -rn); do
 		ufw --force delete "$n" >/dev/null
 		changed=changed
 	done
