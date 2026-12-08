@@ -21,6 +21,8 @@ use super::{
     plan::{self, Snapshots},
 };
 
+mod completion;
+
 const COMMIT: &str = "3299c4da37b3b40b0bda289a2a8b5f8087c36a7e";
 const OLD_ROOT: &str =
     "/var/lib/incus/storage-pools/orbit-instances/containers/orbit-instances_instance-";
@@ -802,7 +804,7 @@ async fn real_apply_follows_operation_events_and_fetches_the_final_http_result()
         ("GET", "/api/v1/realtime") => get(json!({"url":nats_url,"subject":"orbit.events.>"})),
         ("POST", "/api/v1/realtime/auth") => {
             assert!(call.authorization.is_none());
-            get(json!({"token":"operation-grant"}))
+            get(json!({"token":"operation-grant","expires_at": chrono::Utc::now().timestamp() + 900}))
         }
         ("GET", path) if path == format!("/api/v1/operations/{OP}") => {
             if reads.fetch_add(1, Ordering::SeqCst) == 0 {

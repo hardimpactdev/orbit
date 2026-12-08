@@ -16,6 +16,7 @@ fn client() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(60))
 }
 
+#[derive(Clone)]
 pub(super) struct Http {
     client: Client,
     base: Url,
