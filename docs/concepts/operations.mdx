@@ -57,7 +57,7 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 | 10 minutes | `database_user.create` |
 | 15 minutes | `database_server.create` |
 | 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |
-| 30 minutes | `node.setup`, `role.add`, `role.remove`, `node.converge`, `tool.*`, `caddy.adopt`, `caddy.adopt_restore`, `instance.create`, `instance.setup`, `project.source`, `instance.destroy`, `instance.rollback`, `instance.transfer_restore`, `process.install_instance_definitions` |
+| 30 minutes | `node.setup`, `role.add`, `role.remove`, `node.converge`, `tool.*`, `instance.create`, `instance.setup`, `project.source`, `instance.destroy`, `instance.rollback`, `instance.transfer_restore`, `process.install_instance_definitions` |
 | 90 minutes | `instance.deploy` |
 | 2 hours | `instance.transfer_export`, `instance.transfer_import` |
 
@@ -142,7 +142,7 @@ Credentials are redacted wherever command output can carry them. Normal data res
 
 - **Errors and command output are redacted.** A failed Operation's `error`, the failed-step error fields in a [`node:converge`](/api/node/converge) or Tool converge result, and every command output tail are redacted on the node before the agent journals them or sends the receipt, and again by the Gateway before it stores or logs them.
 - **Command output is cleaned before it is cut.** When a command fails, its whole output is redacted first: colour codes are stripped and private keys are removed, even without their `BEGIN` line. Only then is it cut to the short tail that goes into `error`.
-- **Data results are kept as they are.** Results that are data, such as [`database:query`](/api/database/query) rows or the site text of an adopted Caddy, come back exactly as stored, so a value that only looks like a token is not changed. `database:query` still removes the connection password and secret patterns from its rows.
+- **Data results are kept as they are.** Results that are data, such as [`database:query`](/api/database/query) rows, come back exactly as stored, so a value that only looks like a token is not changed. `database:query` still removes the connection password and secret patterns from its rows.
 - **What is redacted.** Tokens, `Authorization` and `Bearer` values, GitHub tokens, credentials in URLs, `KEY=value` secrets, JWTs and PEM private keys become `[REDACTED]`.
 
 `Operation.input` never stores passwords, keys, or tokens, and both `operation:show` and `202 Accepted` strip internal execution fields and redact secret patterns from text values before returning `input`. One shared key sanitizer also protects recorded Activity properties and action inputs: it redacts values whose key names a secret word (such as password, secret, token, key, credential, cookie, or session), redacts every value inside `environment` maps, flags invalid property names, and keeps explicit public keys (such as `public_key` and `host_key_fingerprint`) and numeric metrics intact. When a resumed job builds its order parameters:
@@ -187,12 +187,11 @@ Built Operation kinds below resume automatically when the Gateway starts again:
 
 ### Kinds that fail as interrupted
 
-These 6 built Operation kinds do not resume after Gateway downtime and are marked `failed` (`interrupted:`):
+These 3 built Operation kinds do not resume after Gateway downtime and are marked `failed` (`interrupted:`):
 
 | Family | Operation kinds | Why it does not resume |
 | --- | --- | --- |
 | Databases | `database.read`, `database.write`, `database.import` | **By design.** The Gateway never stores caller SQL or dump input; run the query or import again. |
-| Adopted Caddy | `caddy.adopt`, `caddy.site_update`, `caddy.restore` | **Not wired to resume yet.** Run the Caddy request again. |
 
 `database.update` and protected-port `firewall.allow` repeats complete synchronously during admission and are recorded already `succeeded`, so they are never in `running` state.
 

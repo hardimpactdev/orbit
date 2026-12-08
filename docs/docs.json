@@ -134,10 +134,6 @@
               "api/node/role-add",
               "api/node/role-remove",
               "api/node/role-relocate",
-              "api/node/caddy-show",
-              "api/node/caddy-adopt",
-              "api/node/caddy-site-update",
-              "api/node/caddy-restore",
               "api/node/action",
               "api/node/access-add",
               "api/node/access-remove"
