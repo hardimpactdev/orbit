@@ -441,6 +441,31 @@ fn validate_server(b: &ServerBody) -> ApiResult<(&'static str, &'static str, i64
     Ok((driver, expected_tag, port))
 }
 
+/// Holds `server_id` for one database Operation (`409 operation.target_busy`), matching Orbit's
+/// `database_server:{id}` fence.
+pub(super) fn claim_server(state: &AppState, server_id: i64) -> ApiResult<crate::converge::Claim> {
+    let key = format!("database_server:{server_id}");
+    state.database_server_locks.claim(&[key]).map_err(|_| {
+        ApiError::conflict(
+            "operation.target_busy",
+            "Another Operation owns this target.",
+        )
+    })
+}
+
+/// Refuses a database Operation when SQLite already records a running Operation on `server_id`
+/// (`409 operation.target_busy`). Call inside the admission transaction together with
+/// [`claim_server`] and [`operations::record`].
+pub(super) async fn ensure_no_running_server_op(server_id: i64) -> ApiResult<()> {
+    if ddb::has_running_server_operation(server_id).await? {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            "Another Operation owns this target.",
+        ));
+    }
+    Ok(())
+}
+
 async fn server_create(
     state: Inject<AppState>,
     body: Result<Json<ServerBody>, JsonRejection>,
@@ -448,40 +473,51 @@ async fn server_create(
     let Json(body) = body?;
     let (driver, tag, port) = validate_server(&body)?;
     let address = private_address(&database_node(&state, &body.node).await?)?;
-    let id = ddb::upsert_server(&body.slug, driver, &body.node, tag, port, Utc::now())
-        .await?
-        .map_err(|taken| match taken {
-            ServerTaken::Slug => ApiError::conflict(
-                "database.server_slug_conflict",
-                format!(
-                    "Database server [{}] already exists, or differs in Node, driver, tag or port.",
-                    body.slug
+    let password = admin_password()?;
+    let (op, claim) = super::transaction(async || {
+        let id = ddb::upsert_server_in_tx(&body.slug, driver, &body.node, tag, port, Utc::now())
+            .await?
+            .map_err(|taken| match taken {
+                ServerTaken::Slug => ApiError::conflict(
+                    "database.server_slug_conflict",
+                    format!(
+                        "Database server [{}] already exists, or differs in Node, driver, tag or port.",
+                        body.slug
+                    ),
                 ),
-            ),
-            ServerTaken::ServerPort(other) => ApiError::conflict(
-                "database.server_port_in_use",
-                format!(
-                    "Database server [{other}] on Node [{}] already publishes port {port}.",
-                    body.node
+                ServerTaken::ServerPort(other) => ApiError::conflict(
+                    "database.server_port_in_use",
+                    format!(
+                        "Database server [{other}] on Node [{}] already publishes port {port}.",
+                        body.node
+                    ),
                 ),
-            ),
-            ServerTaken::Port(process) => ApiError::conflict(
-                "database.server_port_in_use",
-                format!(
-                    "Process [{process}] on Node [{}] already publishes port {port}.",
-                    body.node
+                ServerTaken::Port(process) => ApiError::conflict(
+                    "database.server_port_in_use",
+                    format!(
+                        "Process [{process}] on Node [{}] already publishes port {port}.",
+                        body.node
+                    ),
                 ),
-            ),
-        })?;
-    // A retry keeps the password the first start made the data with.
-    ddb::root_password(id, &admin_password()?).await?;
-    let input = json!({"slug": body.slug, "node": body.node, "driver": driver, "tag": tag,
-        "port": port, "address": address.to_string()});
-    let op = operations::start(&state, &body.node, kind::SERVER_CREATE, input, {
-        let (node, address) = (body.node.clone(), address.to_string());
-        move |s| server_create_job(s, node, body.slug, address)
+            })?;
+        let claim = claim_server(&state, id)?;
+        ensure_no_running_server_op(id).await?;
+        // A retry keeps the password the first start made the data with.
+        ddb::root_password(id, &password).await?;
+        let input = json!({"server_id": id, "slug": body.slug, "node": body.node, "driver": driver, "tag": tag,
+            "port": port, "address": address.to_string()});
+        let op = operations::record(&body.node, kind::SERVER_CREATE, input).await?;
+        Ok((op, claim))
     })
     .await?;
+    operations::run(&state, op.clone(), {
+        let (node, address) = (body.node.clone(), address.to_string());
+        move |s| async move {
+            let res = server_create_job(s, node, body.slug, address).await;
+            drop(claim);
+            res
+        }
+    });
     Ok(accepted(op))
 }
 
@@ -517,7 +553,7 @@ fn generated_password() -> ApiResult<String> {
 pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
     let (s, node) = (state.clone(), op.node.clone());
     let text = |key: &str| op.input[key].as_str().map(str::to_owned);
-    Some(match op.kind.as_str() {
+    let job: Job = match op.kind.as_str() {
         kind::SERVER_CREATE => {
             Box::pin(server_create_job(s, node, text("slug")?, text("address")?))
         }
@@ -586,12 +622,28 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
             },
         )),
         _ => return None,
-    })
+    };
+    let server_id = op.input["server_id"].as_i64()?;
+    let claim = state
+        .database_server_locks
+        .claim(&[format!("database_server:{server_id}")])
+        .ok()?;
+    Some(Box::pin(async move {
+        let res = job.await;
+        drop(claim);
+        res
+    }))
 }
 
-/// Formats recorded Valkey ACL users on `server_id` for the agent's sealed action payload.
-async fn valkey_users_param(server_id: i64, exclude_id: Option<i64>) -> Result<Vec<Value>, String> {
-    let users = ddb::valkey_acl_users(server_id, exclude_id)
+/// Formats recorded Valkey ACL users on `server_id` for the agent's sealed action payload: only
+/// `active` connections, plus `include_id` (for `database.create`), excluding `exclude_id` (for
+/// `database.destroy`).
+async fn valkey_users_param(
+    server_id: i64,
+    include_id: Option<i64>,
+    exclude_id: Option<i64>,
+) -> Result<Vec<Value>, String> {
+    let users = ddb::valkey_acl_users(server_id, include_id, exclude_id)
         .await
         .map_err(db_err)?;
     Ok(users
@@ -621,7 +673,7 @@ async fn server_create_job(
         "address": address, "password": password.as_str()});
     if server.driver == "redis" {
         params["default_open"] = json!(server.default_open);
-        params["users"] = json!(valkey_users_param(server.id, None).await?);
+        params["users"] = json!(valkey_users_param(server.id, None, None).await?);
     }
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_CREATE, params).await;
     let now = Utc::now();
@@ -730,18 +782,35 @@ async fn server_update(
         ));
     }
     database_node(&state, &server.node).await?;
-    if ddb::has_passwordless_connection(server.id).await? {
-        return Err(ApiError::conflict(
-            "database.server_in_use",
-            "A connection still has no password. Move its clients first.",
-        ));
-    }
-    let input = json!({"slug": server.slug, "node": server.node, "driver": server.driver});
-    let op = operations::start(&state, &server.node, kind::SERVER_CLOSE, input, {
-        let node = server.node.clone();
-        move |s| server_close_job(s, node, server.slug)
+    let (op, claim) = super::transaction(async || {
+        let server = find_server(&slug).await?;
+        if server.status != "active" {
+            return Err(ApiError::conflict(
+                "database.server_inactive",
+                format!("database server {} is {}", server.slug, server.status),
+            ));
+        }
+        if ddb::has_passwordless_connection(server.id).await? {
+            return Err(ApiError::conflict(
+                "database.server_in_use",
+                "A connection still has no password. Move its clients first.",
+            ));
+        }
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        let input = json!({"server_id": server.id, "slug": server.slug, "node": server.node, "driver": server.driver});
+        let op = operations::record(&server.node, kind::SERVER_CLOSE, input).await?;
+        Ok((op, claim))
     })
     .await?;
+    operations::run(&state, op.clone(), {
+        let node = server.node.clone();
+        move |s| async move {
+            let res = server_close_job(s, node, server.slug).await;
+            drop(claim);
+            res
+        }
+    });
     Ok(accepted(op))
 }
 
@@ -758,7 +827,7 @@ async fn server_close_job(state: AppState, node: String, slug: String) -> JobRes
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {} has no admin password", server.slug))?;
-    let users = valkey_users_param(server.id, None).await?;
+    let users = valkey_users_param(server.id, None, None).await?;
     let params = json!({
         "slug": server.slug,
         "address": address,
@@ -778,27 +847,37 @@ async fn server_close_job(state: AppState, node: String, slug: String) -> JobRes
 async fn server_destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
     let server = find_server(&slug).await?;
     database_node(&state, &server.node).await?;
-    let previous = ddb::begin_server_removal(server.id, Utc::now())
-        .await?
-        .map_err(|refused| match refused {
-            ServerRemovalRefused::InUse => ApiError::conflict(
-                "database.server_in_use",
-                format!(
-                    "database server {slug} still holds databases; destroy their connections first"
+    let (previous, op, claim) = super::transaction(async || {
+        let previous = ddb::begin_server_removal_in_tx(server.id, Utc::now())
+            .await?
+            .map_err(|refused| match refused {
+                ServerRemovalRefused::InUse => ApiError::conflict(
+                    "database.server_in_use",
+                    format!(
+                        "database server {slug} still holds databases; destroy their connections first"
+                    ),
                 ),
-            ),
-            ServerRemovalRefused::Busy(status) => ApiError::conflict(
-                "database.server_busy",
-                format!("database server {slug} is {status}"),
-            ),
-        })?;
-    let input = json!({"slug": server.slug, "node": server.node, "driver": server.driver,
-        "previous": previous});
-    let op = operations::start(&state, &server.node, kind::SERVER_DESTROY, input, {
-        let node = server.node.clone();
-        move |s| server_destroy_job(s, node, server.slug, previous)
+                ServerRemovalRefused::Busy(status) => ApiError::conflict(
+                    "database.server_busy",
+                    format!("database server {slug} is {status}"),
+                ),
+            })?;
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        let input = json!({"server_id": server.id, "slug": server.slug, "node": server.node, "driver": server.driver,
+            "previous": previous});
+        let op = operations::record(&server.node, kind::SERVER_DESTROY, input).await?;
+        Ok((previous, op, claim))
     })
     .await?;
+    operations::run(&state, op.clone(), {
+        let node = server.node.clone();
+        move |s| async move {
+            let res = server_destroy_job(s, node, server.slug, previous).await;
+            drop(claim);
+            res
+        }
+    });
     Ok(accepted(op))
 }
 
@@ -995,25 +1074,43 @@ async fn create(
                     && existing.test_processes == test_processes
                     && existing.locale == body.locale
                 {
-                    let input = json!({
-                        "slug": existing.slug,
-                        "server": server.slug,
-                        "driver": server.driver,
-                        "database": existing.database,
-                        "username": existing.username,
-                        "locale": existing.locale,
-                        "owner_instance_id": existing.owner_instance_id,
-                        "test_database": existing.test_database,
-                        "test_processes": existing.test_processes,
-                        "adopt_owner": true,
-                        "repair": true,
-                    });
-                    let slug = existing.slug.clone();
-                    let op = operations::start(&state, &server.node, kind::CREATE, input, {
-                        let node = server.node.clone();
-                        move |s| create_job(s, node, slug, true)
+                    let (op, claim) = super::transaction(async || {
+                        let current = find_server(&server.slug).await?;
+                        if current.status != "active" {
+                            return Err(ApiError::conflict(
+                                "database.server_inactive",
+                                format!("database server {} is {}", current.slug, current.status),
+                            ));
+                        }
+                        let claim = claim_server(&state, server.id)?;
+                        ensure_no_running_server_op(server.id).await?;
+                        let input = json!({
+                            "server_id": server.id,
+                            "slug": existing.slug,
+                            "server": server.slug,
+                            "driver": server.driver,
+                            "database": existing.database,
+                            "username": existing.username,
+                            "locale": existing.locale,
+                            "owner_instance_id": existing.owner_instance_id,
+                            "test_database": existing.test_database,
+                            "test_processes": existing.test_processes,
+                            "adopt_owner": true,
+                            "repair": true,
+                        });
+                        let op = operations::record(&server.node, kind::CREATE, input).await?;
+                        Ok((op, claim))
                     })
                     .await?;
+                    let slug = existing.slug.clone();
+                    operations::run(&state, op.clone(), {
+                        let node = server.node.clone();
+                        move |s| async move {
+                            let res = create_job(s, node, slug, true).await;
+                            drop(claim);
+                            res
+                        }
+                    });
                     return Ok(accepted(op));
                 }
                 let (username, password) = if let Some((inst, proj)) = &owner_instance {
@@ -1154,51 +1251,69 @@ async fn create(
                 shared_owner,
             })
     });
-    ddb::insert_database_with_pool(
-        &NewDatabase {
-            slug: &body.slug,
-            driver: &server.driver,
-            server_id: server.id,
-            database: &database,
-            locale: body.locale.as_deref(),
-            username: &username,
-            password: &password,
-            acl_rules: acl_rules.as_deref(),
-        },
-        pool_spec.as_ref(),
-        Utc::now(),
-    )
-    .await?
-    .map_err(|taken| match taken {
-        DatabaseTaken::Slug => ApiError::conflict(
-            "database.slug_conflict",
-            format!("database {} already exists", body.slug),
-        ),
-        DatabaseTaken::Name => ApiError::conflict(
-            "database.name_conflict",
-            format!(
-                "server {} already has a database or login named {database}",
-                server.slug
+    let (op, claim) = super::transaction(async || {
+        let current = find_server(&server.slug).await?;
+        if current.status != "active" {
+            return Err(ApiError::conflict(
+                "database.server_inactive",
+                format!("database server {} is {}", current.slug, current.status),
+            ));
+        }
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        ddb::insert_database_with_pool_in_tx(
+            &NewDatabase {
+                slug: &body.slug,
+                driver: &server.driver,
+                server_id: server.id,
+                database: &database,
+                locale: body.locale.as_deref(),
+                username: &username,
+                password: &password,
+                acl_rules: acl_rules.as_deref(),
+            },
+            pool_spec.as_ref(),
+            Utc::now(),
+        )
+        .await?
+        .map_err(|taken| match taken {
+            DatabaseTaken::Slug => ApiError::conflict(
+                "database.slug_conflict",
+                format!("database {} already exists", body.slug),
             ),
-        ),
-    })?;
-    let input = json!({
-        "slug": body.slug,
-        "server": server.slug,
-        "driver": server.driver,
-        "database": database,
-        "username": username,
-        "locale": body.locale,
-        "owner_instance_id": owner_instance.as_ref().map(|(i, _)| i.id),
-        "test_database": test_database,
-        "test_processes": test_processes,
-        "adopt_owner": shared_owner,
-    });
-    let op = operations::start(&state, &server.node, kind::CREATE, input, {
-        let node = server.node.clone();
-        move |s| create_job(s, node, body.slug, shared_owner)
+            DatabaseTaken::Name => ApiError::conflict(
+                "database.name_conflict",
+                format!(
+                    "server {} already has a database or login named {database}",
+                    server.slug
+                ),
+            ),
+        })?;
+        let input = json!({
+            "server_id": server.id,
+            "slug": body.slug,
+            "server": server.slug,
+            "driver": server.driver,
+            "database": database,
+            "username": username,
+            "locale": body.locale,
+            "owner_instance_id": owner_instance.as_ref().map(|(i, _)| i.id),
+            "test_database": test_database,
+            "test_processes": test_processes,
+            "adopt_owner": shared_owner,
+        });
+        let op = operations::record(&server.node, kind::CREATE, input).await?;
+        Ok((op, claim))
     })
     .await?;
+    operations::run(&state, op.clone(), {
+        let node = server.node.clone();
+        move |s| async move {
+            let res = create_job(s, node, body.slug, shared_owner).await;
+            drop(claim);
+            res
+        }
+    });
     Ok(accepted(op))
 }
 
@@ -1209,7 +1324,7 @@ async fn create_job(state: AppState, node: String, slug: String, adopt_owner: bo
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
     let params = if d.driver == "redis" {
-        let users = valkey_users_param(server.id, None).await?;
+        let users = valkey_users_param(server.id, Some(d.id), None).await?;
         json!({
             "driver": "redis",
             "server_slug": server.slug,
@@ -1355,37 +1470,53 @@ async fn register(
         ));
     }
     database_node(&state, &server.node).await?;
-    ddb::check_registration_free(
-        server.id,
-        &server.driver,
-        &body.slug,
-        &body.database,
-        &body.username,
-    )
-    .await?
-    .map_err(|taken| match taken {
-        DatabaseTaken::Slug => ApiError::conflict(
-            "database.slug_conflict",
-            format!("database {} already exists", body.slug),
-        ),
-        DatabaseTaken::Name => ApiError::conflict(
-            "database.name_conflict",
-            format!(
-                "server {} already records a database or login named {} or {}",
-                server.slug, body.database, body.username
-            ),
-        ),
-    })?;
     let attempt = uuid::Uuid::new_v4().simple().to_string();
-    let input = json!({
-        "slug": body.slug,
-        "server": server.slug,
-        "driver": server.driver,
-        "database": body.database,
-        "username": body.username,
-        "attempt": attempt,
-    });
     let secret_payload = json!({"password": body.password});
+    let (op, claim) = super::transaction(async || {
+        let current = find_server(&server.slug).await?;
+        if current.status != "active" {
+            return Err(ApiError::conflict(
+                "database.server_inactive",
+                format!("database server {} is {}", current.slug, current.status),
+            ));
+        }
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        ddb::check_registration_free(
+            server.id,
+            &server.driver,
+            &body.slug,
+            &body.database,
+            &body.username,
+        )
+        .await?
+        .map_err(|taken| match taken {
+            DatabaseTaken::Slug => ApiError::conflict(
+                "database.slug_conflict",
+                format!("database {} already exists", body.slug),
+            ),
+            DatabaseTaken::Name => ApiError::conflict(
+                "database.name_conflict",
+                format!(
+                    "server {} already records a database or login named {} or {}",
+                    server.slug, body.database, body.username
+                ),
+            ),
+        })?;
+        let input = json!({
+            "server_id": server.id,
+            "slug": body.slug,
+            "server": server.slug,
+            "driver": server.driver,
+            "database": body.database,
+            "username": body.username,
+            "attempt": attempt,
+        });
+        let op = operations::record(&server.node, kind::REGISTER, input).await?;
+        db::put_operation_secret(op.id, &secret_payload).await?;
+        Ok((op, claim))
+    })
+    .await?;
     let spec = RegisterSpec {
         slug: body.slug,
         server: server.slug,
@@ -1394,15 +1525,12 @@ async fn register(
         attempt,
     };
     let node = server.node.clone();
-    let op = operations::start_with_secret(
-        &state,
-        &server.node,
-        kind::REGISTER,
-        input,
-        &secret_payload,
-        move |s, op| register_job(s, op, node, spec),
-    )
-    .await?;
+    let op_id = op.id;
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = register_job(s, op_id, node, spec).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 
@@ -1544,6 +1672,7 @@ async fn update(
     let server = ddb::get_server_by_id(d.server_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
+    ensure_no_running_server_op(server.id).await?;
     let current = |key: &str| match key {
         "driver" => json!(d.driver),
         "node" => json!(server.node),
@@ -1606,14 +1735,14 @@ async fn settled(state: &AppState, d: &Database) -> ApiResult<Server> {
     let server = ddb::get_server_by_id(d.server_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
+    ensure_no_running_server_op(server.id).await?;
     database_node(state, &server.node).await?;
     Ok(server)
 }
 
 async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
     let d = find(&slug).await?;
-    let attached = ddb::instance_attachments(d.id).await?;
-    if attached > 0 {
+    if ddb::instance_attachments(d.id).await? > 0 {
         return Err(ApiError::conflict(
             "database.connection_attached",
             format!("database {slug} is attached to an Instance; detach it first"),
@@ -1628,21 +1757,54 @@ async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult
         ));
     }
     let server = settled(&state, &d).await?;
-    let logins = logins(&d).await?;
-    ddb::set_database_status(d.id, "removing", Utc::now()).await?;
-    let input = json!({
-        "slug": d.slug,
-        "server": server.slug,
-        "database": d.database,
-        "databases": ddb::all_database_names(&d),
-        "users": logins,
-        "previous": d.status,
-    });
-    let op = operations::start(&state, &server.node, kind::DESTROY, input, {
-        let node = server.node.clone();
-        move |s| destroy_job(s, node, d.slug, d.status)
+    let (op, claim, previous) = super::transaction(async || {
+        let d = find(&slug).await?;
+        if matches!(d.status.as_str(), "pending" | "removing") || import::busy(&d) {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                format!("database {} is {}", d.slug, d.status),
+            ));
+        }
+        let attached = ddb::instance_attachments(d.id).await?;
+        if attached > 0 {
+            return Err(ApiError::conflict(
+                "database.connection_attached",
+                format!("database {slug} is attached to an Instance; detach it first"),
+            ));
+        }
+        if ddb::active_test_lease_count(d.id, Utc::now()).await? > 0 {
+            return Err(ApiError::conflict(
+                "database.test_pool_leased",
+                format!(
+                    "database {slug} has active test database leases; release or clean them up first"
+                ),
+            ));
+        }
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        let logins = logins(&d).await?;
+        ddb::set_database_status(d.id, "removing", Utc::now()).await?;
+        let input = json!({
+            "server_id": server.id,
+            "slug": d.slug,
+            "server": server.slug,
+            "database": d.database,
+            "databases": ddb::all_database_names(&d),
+            "users": logins,
+            "previous": d.status,
+        });
+        let op = operations::record(&server.node, kind::DESTROY, input).await?;
+        Ok((op, claim, d.status))
     })
     .await?;
+    operations::run(&state, op.clone(), {
+        let node = server.node.clone();
+        move |s| async move {
+            let res = destroy_job(s, node, d.slug, previous).await;
+            drop(claim);
+            res
+        }
+    });
     Ok(accepted(op))
 }
 
@@ -1665,7 +1827,7 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
     let params = if d.driver == "redis" {
-        let remaining = valkey_users_param(server.id, Some(d.id)).await?;
+        let remaining = valkey_users_param(server.id, None, Some(d.id)).await?;
         json!({
             "driver": "redis",
             "server_slug": server.slug,
@@ -1790,35 +1952,51 @@ async fn user_create(
         ));
     }
     let server = settled(&state, &d).await?;
-    if ddb::username_elsewhere(server.id, d.id, &body.username).await? {
-        return Err(ApiError::conflict(
-            "database.name_conflict",
-            format!(
-                "login {} belongs to another database or is this database's owner",
-                body.username
-            ),
-        ));
-    }
     let read_only = body.read_only();
-    let known = ddb::list_users(d.id)
-        .await?
-        .iter()
-        .any(|u| u.username == body.username);
-    let attempt = if known {
-        None
-    } else {
-        ddb::last_failed_user_attempt(&slug, &body.username).await?
-    }
-    .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-    let input = json!({
-        "database": slug,
-        "username": body.username,
-        "read_only": read_only,
-        "replication": body.replication,
-        "attempt": attempt,
-    });
     // No record holds the password until the node made the login: the Operation keeps it, encrypted.
     let payload = json!({"password": body.password});
+    let (op, claim, attempt) = super::transaction(async || {
+        let d = find(&slug).await?;
+        if d.status != "active" || import::busy(&d) {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                format!("database {slug} is {}", d.status),
+            ));
+        }
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        if ddb::username_elsewhere(server.id, d.id, &body.username).await? {
+            return Err(ApiError::conflict(
+                "database.name_conflict",
+                format!(
+                    "login {} belongs to another database or is this database's owner",
+                    body.username
+                ),
+            ));
+        }
+        let known = ddb::list_users(d.id)
+            .await?
+            .iter()
+            .any(|u| u.username == body.username);
+        let attempt = if known {
+            None
+        } else {
+            ddb::last_failed_user_attempt(&slug, &body.username).await?
+        }
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let input = json!({
+            "server_id": server.id,
+            "database": slug,
+            "username": body.username,
+            "read_only": read_only,
+            "replication": body.replication,
+            "attempt": attempt,
+        });
+        let op = operations::record(&server.node, kind::USER_CREATE, input).await?;
+        db::put_operation_secret(op.id, &payload).await?;
+        Ok((op, claim, attempt))
+    })
+    .await?;
     let user = NewUser {
         username: body.username,
         read_only,
@@ -1826,15 +2004,12 @@ async fn user_create(
         attempt,
     };
     let node = server.node.clone();
-    let op = operations::start_with_secret(
-        &state,
-        &server.node,
-        kind::USER_CREATE,
-        input,
-        &payload,
-        move |s, op| user_create_job(s, op, node, slug, user),
-    )
-    .await?;
+    let op_id = op.id;
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = user_create_job(s, op_id, node, slug, user).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 
@@ -2434,10 +2609,19 @@ mod tests {
         assert!(!res.to_string().contains("user-secret"));
     }
 
-    #[laravel::test(app = crate::app::testing)]
+    #[laravel::test(app = ok_db_agent_app)]
     async fn mysql_and_valkey_servers_coexist_and_follow_engine_rules(app: Application) {
         let s = state(&app).await;
-        database_node_record(true).await;
+        let agent = s.bus.agent().unwrap();
+        let now = Utc::now();
+        db::insert_node("db", "10.0.0.7", &["database".into()], now)
+            .await
+            .unwrap();
+        db::set_role("db", "database", "active", now).await.unwrap();
+        db::record_heartbeat("db", "0.1.0", now).await.unwrap();
+        db::record_seal_key("db", &agent.seal_key("db"))
+            .await
+            .unwrap();
 
         // Create PostgreSQL, MySQL and Valkey servers on the same node on default ports.
         for (slug, driver, tag, port) in [
@@ -2456,6 +2640,7 @@ mod tests {
             assert_eq!(res["data"]["input"]["driver"], driver);
             assert_eq!(res["data"]["input"]["tag"], tag);
             assert_eq!(res["data"]["input"]["port"], port);
+            crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         }
 
         // Another server on the same node and port is refused with database.server_port_in_use.
@@ -2508,6 +2693,7 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["input"]["driver"], "mysql");
         assert_eq!(res["data"]["input"]["database"], "orders_app");
+        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         let my_db = ddb::get_database("orders-app").await.unwrap().unwrap();
         ddb::set_database_status(my_db.id, "active", Utc::now())
             .await
@@ -2543,6 +2729,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "database_user.create");
+        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
 
         // Valkey database create: requires patterns and allow, refuses default/invalid rules, builds ACL rules.
         for bad in [
@@ -2588,6 +2775,7 @@ mod tests {
         assert_eq!(res["data"]["input"]["driver"], "redis");
         assert_eq!(res["data"]["input"]["database"], "2");
         assert_eq!(res["data"]["input"]["username"], "app-cache");
+        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         let vk_db = ddb::get_database("app-cache").await.unwrap().unwrap();
         assert_eq!(
             vk_db.acl_rules.as_deref(),
@@ -2620,6 +2808,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "database_server.close");
+        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
 
         // Closing a Valkey server that has a passwordless connection is refused with database.server_in_use.
         let vk_srv = ddb::get_server("vk").await.unwrap().unwrap();
@@ -3350,5 +3539,234 @@ mod tests {
         assert_eq!(run3.params["known_user"], true);
         assert_eq!(run3.params["recorded_read_only"], true);
         assert_eq!(run3.params["read_only"], false);
+    }
+
+    #[laravel::test(app = ok_db_agent_app)]
+    async fn valkey_acl_users_publishes_only_active_plus_current_create_and_excludes_pending(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap();
+        let _pg = active_agent_pg_server(&agent).await;
+
+        let vk = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::root_password(vk, "vk-root-pw").await.unwrap();
+        ddb::set_server_active(vk, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+        ddb::set_server_default_open(vk, true, Utc::now())
+            .await
+            .unwrap();
+
+        let rules = "on ~app:* resetchannels -@all +@read -@admin -@dangerous -function -script";
+        let active_id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "vk-active",
+                driver: "redis",
+                server_id: vk,
+                database: "0",
+                locale: None,
+                username: "vk-active",
+                password: "pw-active",
+                acl_rules: Some(rules),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(active_id, "active", Utc::now())
+            .await
+            .unwrap();
+
+        let pending_id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "vk-pending",
+                driver: "redis",
+                server_id: vk,
+                database: "0",
+                locale: None,
+                username: "vk-pending",
+                password: "pw-pending",
+                acl_rules: Some(rules),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let failed_id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "vk-failed",
+                driver: "redis",
+                server_id: vk,
+                database: "0",
+                locale: None,
+                username: "vk-failed",
+                password: "pw-failed",
+                acl_rules: Some(rules),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(failed_id, "failed", Utc::now())
+            .await
+            .unwrap();
+
+        // Active-only snapshot excludes pending and failed connections.
+        let names = |rows: Vec<(String, _, _)>| -> Vec<String> {
+            rows.into_iter().map(|(u, _, _)| u).collect()
+        };
+        assert_eq!(
+            names(ddb::valkey_acl_users(vk, None, None).await.unwrap()),
+            vec!["vk-active"]
+        );
+        // Including the pending connection being created publishes it alongside active users.
+        assert_eq!(
+            names(
+                ddb::valkey_acl_users(vk, Some(pending_id), None)
+                    .await
+                    .unwrap()
+            ),
+            vec!["vk-active", "vk-pending"]
+        );
+        // Excluding the active connection being destroyed removes it without leaking pending users.
+        assert!(
+            ddb::valkey_acl_users(vk, None, Some(active_id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Server close sends only active users, never the pending one.
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/database-servers/vk",
+            Some(json!({"require_password": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let run = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::DATABASE_SERVER_CLOSE)
+            .unwrap();
+        let sent_users: Vec<&str> = run.params["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["username"].as_str().unwrap())
+            .collect();
+        assert_eq!(sent_users, vec!["vk-active"]);
+    }
+
+    #[laravel::test(app = ok_db_agent_app)]
+    async fn database_server_fence_blocks_concurrent_ops_on_same_server_and_allows_other_servers(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap();
+        let _pg = active_agent_pg_server(&agent).await;
+
+        let vk = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::root_password(vk, "vk-root-pw").await.unwrap();
+        ddb::set_server_active(vk, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+        ddb::set_server_default_open(vk, true, Utc::now())
+            .await
+            .unwrap();
+
+        // Hold agent receipts so the first Valkey create stays running.
+        agent.hold(true);
+        let (status, create_res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({
+                "slug": "vk-one",
+                "server": "vk",
+                "patterns": ["one:*"],
+                "allow": ["read", "write"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{create_res}");
+        let create_op = create_res["data"]["id"].as_str().unwrap().to_owned();
+
+        // Concurrent PATCH require_password=true on the same Valkey server must be refused.
+        let (status, close_busy) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/database-servers/vk",
+            Some(json!({"require_password": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{close_busy}");
+        assert_eq!(close_busy["error"]["code"], "operation.target_busy");
+
+        // Another concurrent create on the same Valkey server must be refused and leave no row.
+        let (status, second_busy) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({
+                "slug": "vk-two",
+                "server": "vk",
+                "patterns": ["two:*"],
+                "allow": ["read"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{second_busy}");
+        assert_eq!(second_busy["error"]["code"], "operation.target_busy");
+        assert!(ddb::get_database("vk-two").await.unwrap().is_none());
+
+        // A different server on the same node is NOT fenced by vk's lock.
+        let (status, pg_res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({"slug": "shop-one", "server": "pg"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{pg_res}");
+        let pg_op = pg_res["data"]["id"].as_str().unwrap().to_owned();
+
+        // Release the agent; both in-flight ops succeed and release their fences.
+        s.bus.release_held();
+        assert_eq!(
+            crate::api::tests::finished(&s, &create_op).await["status"],
+            "succeeded"
+        );
+        assert_eq!(
+            crate::api::tests::finished(&s, &pg_op).await["status"],
+            "succeeded"
+        );
+
+        // Now PATCH require_password=true succeeds cleanly without clobbering vk-one.
+        let (status, close_res) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/database-servers/vk",
+            Some(json!({"require_password": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{close_res}");
+        let done = crate::api::tests::finished(&s, close_res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(!ddb::get_server("vk").await.unwrap().unwrap().default_open);
     }
 }

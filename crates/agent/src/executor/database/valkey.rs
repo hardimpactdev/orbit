@@ -660,10 +660,24 @@ pub fn parse_server_version(info: &str) -> Option<String> {
     None
 }
 
+/// Serializes `/data/users.acl` writes and `ACL LOAD` for one Valkey server on this node; holds
+/// until the returned guard drops.
+fn lock_acl(state_dir: &str, slug: &str, wait: Duration) -> Result<orbit_host::FileLock, String> {
+    std::fs::create_dir_all(state_dir).map_err(|e| format!("create {state_dir}: {e}"))?;
+    let path = format!("{state_dir}/valkey-{slug}.lock");
+    orbit_host::lock_exclusive(&orbit_host::NodeSystem::new(), &path, wait)
+        .map_err(|f| format!("{}: {}", f.code, f.detail))
+}
+
 /// Runs a Valkey server for `database_server.create`, reconciling `/data/users.acl` before and
 /// after startup, verifying passwordless probe (`NOAUTH` when closed) and admin `AUTH` + `PING`,
 /// and reading back the server version.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "valkey server creation inputs map directly to action params"
+)]
 pub fn server_create(
+    state_dir: &str,
     server: &database::Server,
     binds: &[Ipv4Addr],
     address: Ipv4Addr,
@@ -672,6 +686,7 @@ pub fn server_create(
     default_open: bool,
     users: &[AclUser],
 ) -> Result<(bool, String), String> {
+    let _lock = lock_acl(state_dir, &server.slug, orbit_host::LOCK_WAIT)?;
     let at = SocketAddr::from((address, server.port));
     let acl_text = render_acl(password, default_open, users)?;
     let changed = database::run_valkey_server(
@@ -753,6 +768,7 @@ pub fn server_close(ctx: &Context, params: &Value) -> Result<Value, String> {
     let users = parse_users(params)?;
     let server = database::server(&ctx.roles, Driver::Redis, slug, port);
     let at = SocketAddr::from((address, port));
+    let _lock = lock_acl(&ctx.roles.state, slug, orbit_host::LOCK_WAIT)?;
 
     // When closing an open default user, prove no other default client is connected first.
     reconcile_live(&server, at, password, false, &users, default_open)?;
@@ -831,6 +847,7 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
 
     let server = database::server(&ctx.roles, Driver::Redis, server_slug, port);
     let at = SocketAddr::from((address, port));
+    let _lock = lock_acl(&ctx.roles.state, server_slug, orbit_host::LOCK_WAIT)?;
 
     // Check database index against server's configured `databases` count when given.
     if let Some(index) = db_index {
@@ -911,6 +928,7 @@ pub fn user_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
 
     let server = database::server(&ctx.roles, Driver::Redis, server_slug, port);
     let at = SocketAddr::from((address, port));
+    let _lock = lock_acl(&ctx.roles.state, server_slug, orbit_host::LOCK_WAIT)?;
     reconcile_live(&server, at, root_password, default_open, &users, false)?;
 
     let mut admin = if default_open {
@@ -1047,5 +1065,20 @@ mod tests {
             client.command(&["ACL", "LIST"]).unwrap(),
             Resp::Array(vec![Resp::Text("user default on".into()), Resp::Nil])
         );
+    }
+
+    #[test]
+    fn acl_lock_serializes_same_server_and_allows_distinct_servers() {
+        let dir = std::env::temp_dir().join(format!("orbit-valkey-lock-{}", uuid::Uuid::new_v4()));
+        let dir_str = dir.to_str().unwrap();
+        let held = lock_acl(dir_str, "vk-a", Duration::ZERO).expect("first lock succeeds");
+        let busy = lock_acl(dir_str, "vk-a", Duration::ZERO).expect_err("second lock busy");
+        assert!(busy.starts_with("host.lock_busy:"), "{busy}");
+        let other = lock_acl(dir_str, "vk-b", Duration::ZERO).expect("distinct slug allowed");
+        drop(other);
+        drop(held);
+        let reacquired = lock_acl(dir_str, "vk-a", Duration::ZERO).expect("lock released on drop");
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -356,6 +356,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
             let default_open = bool_param(params, "default_open")?;
             let users = valkey::parse_users(params)?;
             valkey::server_create(
+                &ctx.roles.state,
                 &server,
                 &binds,
                 address,

@@ -17,7 +17,7 @@ use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{find, kind, settled};
+use super::{claim_server, ensure_no_running_server_op, find, kind, settled};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted},
@@ -86,19 +86,25 @@ pub(super) async fn tables(
     let (d, server) = ready(&state, &slug).await?;
     let mut params = login(&d, &server)?;
     params["mode"] = json!(mode);
-    let node = server.node;
-    let input = json!({"slug": d.slug, "database": d.database, "mode": mode});
-    let op =
-        operations::start(
-            &state,
-            &node.clone(),
-            kind::READ,
-            input,
-            move |s| async move {
-                operations::send_action(&s, &node, action::DATABASE_READ, params).await
-            },
-        )
-        .await?;
+    let node = server.node.clone();
+    let (op, claim) = crate::api::transaction(async || {
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        let input = json!({
+            "server_id": server.id,
+            "slug": d.slug,
+            "database": d.database,
+            "mode": mode,
+        });
+        let op = operations::record(&node, kind::READ, input).await?;
+        Ok((op, claim))
+    })
+    .await?;
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = operations::send_action(&s, &node, action::DATABASE_READ, params).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 
@@ -136,18 +142,31 @@ pub(super) async fn query(
     let (d, server) = ready(&state, &slug).await?;
     let mut params = login(&d, &server)?;
     params["sql"] = json!(body.sql);
-    let node = server.node;
+    let node = server.node.clone();
     let (op_kind, action) = if write {
         (kind::WRITE, action::DATABASE_WRITE)
     } else {
         params["mode"] = json!("query");
         (kind::READ, action::DATABASE_READ)
     };
-    let input = json!({"slug": d.slug, "database": d.database, "mode": if write { "write" } else { "query" }});
-    let op = operations::start(&state, &node.clone(), op_kind, input, move |s| async move {
-        operations::send_action(&s, &node, action, params).await
+    let (op, claim) = crate::api::transaction(async || {
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        let input = json!({
+            "server_id": server.id,
+            "slug": d.slug,
+            "database": d.database,
+            "mode": if write { "write" } else { "query" },
+        });
+        let op = operations::record(&node, op_kind, input).await?;
+        Ok((op, claim))
     })
     .await?;
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = operations::send_action(&s, &node, action, params).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 
@@ -235,6 +254,7 @@ pub(super) mod tests {
             assert_eq!(res["data"]["kind"], "database.read");
             assert_eq!(res["data"]["node"], "db");
             assert_eq!(res["data"]["input"]["mode"], mode);
+            crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         }
         crate::api::tests::assert_operations_hold_none_of(&["shop-secret"]).await;
         // The agent dials the address the server publishes on; without one there is nothing to reach.
@@ -279,6 +299,7 @@ pub(super) mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["kind"], "database.read");
         assert_eq!(res["data"]["input"]["mode"], "query");
+        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         for flag in [json!(true), json!(1), json!("1")] {
             let (status, res) = call(
                 &s,
@@ -289,6 +310,7 @@ pub(super) mod tests {
             .await;
             assert_eq!(status, StatusCode::ACCEPTED, "{res}");
             assert_eq!(res["data"]["kind"], "database.write");
+            crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         }
         crate::api::tests::assert_operations_hold_none_of(&["secret_table", "shop-secret"]).await;
         // A database that is not active takes no SQL.

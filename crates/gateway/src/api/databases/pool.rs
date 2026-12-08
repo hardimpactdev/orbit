@@ -23,7 +23,9 @@ use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{db_err, find, kind, load, server_admin, settled};
+use super::{
+    claim_server, db_err, ensure_no_running_server_op, find, kind, load, server_admin, settled,
+};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted, data},
@@ -217,19 +219,30 @@ pub(super) async fn release(
     let d = find(&slug).await?;
     require_pool(&d)?;
     let server = settled(&state, &d).await?;
-    let lease = ddb::get_test_lease(d.id, id).await?.ok_or_else(not_found)?;
-    let input = json!({
-        "slug": d.slug,
-        "lease_id": lease.id,
-        "slot": lease.slot,
-        "database": lease.database_name,
-    });
-    let node = server.node.clone();
-    let op = operations::start(&state, &server.node, kind::TEST_POOL_RELEASE, input, {
-        let slug = d.slug.clone();
-        move |s| release_job(s, node, slug, lease.id, lease.database_name)
+    let (lease, op, claim) = crate::api::transaction(async || {
+        let lease = ddb::get_test_lease(d.id, id).await?.ok_or_else(not_found)?;
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        let input = json!({
+            "server_id": server.id,
+            "slug": d.slug,
+            "lease_id": lease.id,
+            "slot": lease.slot,
+            "database": lease.database_name,
+        });
+        let op = operations::record(&server.node, kind::TEST_POOL_RELEASE, input).await?;
+        Ok((lease, op, claim))
     })
     .await?;
+    let node = server.node.clone();
+    operations::run(&state, op.clone(), {
+        let slug = d.slug.clone();
+        move |s| async move {
+            let res = release_job(s, node, slug, lease.id, lease.database_name).await;
+            drop(claim);
+            res
+        }
+    });
     Ok(accepted(op))
 }
 
@@ -285,26 +298,37 @@ pub(super) async fn cleanup(
     let d = find(&slug).await?;
     require_pool(&d)?;
     let server = settled(&state, &d).await?;
-    let now = Utc::now();
-    let targets = if body.force {
-        ddb::list_test_leases(d.id).await?
-    } else {
-        ddb::list_expired_test_leases(d.id, now).await?
-    };
-    let lease_ids: Vec<i64> = targets.iter().map(|l| l.id).collect();
-    let databases: Vec<String> = targets.iter().map(|l| l.database_name.clone()).collect();
-    let input = json!({
-        "slug": d.slug,
-        "force": body.force,
-        "lease_ids": lease_ids,
-        "databases": databases,
-    });
-    let node = server.node.clone();
-    let op = operations::start(&state, &server.node, kind::TEST_POOL_CLEANUP, input, {
-        let slug = d.slug.clone();
-        move |s| cleanup_job(s, node, slug, lease_ids, databases)
+    let (lease_ids, databases, op, claim) = crate::api::transaction(async || {
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        let now = Utc::now();
+        let targets = if body.force {
+            ddb::list_test_leases(d.id).await?
+        } else {
+            ddb::list_expired_test_leases(d.id, now).await?
+        };
+        let lease_ids: Vec<i64> = targets.iter().map(|l| l.id).collect();
+        let databases: Vec<String> = targets.iter().map(|l| l.database_name.clone()).collect();
+        let input = json!({
+            "server_id": server.id,
+            "slug": d.slug,
+            "force": body.force,
+            "lease_ids": lease_ids,
+            "databases": databases,
+        });
+        let op = operations::record(&server.node, kind::TEST_POOL_CLEANUP, input).await?;
+        Ok((lease_ids, databases, op, claim))
     })
     .await?;
+    let node = server.node.clone();
+    operations::run(&state, op.clone(), {
+        let slug = d.slug.clone();
+        move |s| async move {
+            let res = cleanup_job(s, node, slug, lease_ids, databases).await;
+            drop(claim);
+            res
+        }
+    });
     Ok(accepted(op))
 }
 

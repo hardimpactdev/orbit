@@ -102,6 +102,7 @@ async fn port_owner(node: &str, port: i64) -> Result<Option<String>> {
 
 /// Records a pending server, or resets a failed one with the same slug, node, driver, tag and port
 /// for a retry.
+#[cfg(test)]
 pub async fn upsert_server(
     slug: &str,
     driver: &str,
@@ -111,41 +112,36 @@ pub async fn upsert_server(
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<i64, ServerTaken>> {
     laravel::db::transaction(async |_| {
-        if let Some(s) = get_server(slug).await? {
-            if s.status != "failed"
-                || s.node != node
-                || s.driver != driver
-                || s.tag != tag
-                || s.port != port
-            {
-                return Ok(Err(ServerTaken::Slug));
-            }
-            if let Some(other) = sql(
-                "SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 AND id <> ?3 LIMIT 1",
-            )?
-            .bind(node)
-            .bind(port)
-            .bind(s.id)
-            .select_one()
-            .await?
-            {
-                return Ok(Err(ServerTaken::ServerPort(other.try_get(0)?)));
-            }
-            if let Some(owner) = port_owner(node, port).await? {
-                return Ok(Err(ServerTaken::Port(owner)));
-            }
-            sql("UPDATE database_servers SET status = 'pending', updated_at = ?2 WHERE id = ?1")?
-                .bind(s.id)
-                .bind(ts(now))
-                .update()
-                .await?;
-            return Ok(Ok(s.id));
+        upsert_server_in_tx(slug, driver, node, tag, port, now).await
+    })
+    .await
+}
+
+/// Inserts a new pending server or re-arms a `failed` one with matching identity. Caller holds
+/// the surrounding transaction.
+pub async fn upsert_server_in_tx(
+    slug: &str,
+    driver: &str,
+    node: &str,
+    tag: &str,
+    port: i64,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<i64, ServerTaken>> {
+    if let Some(s) = get_server(slug).await? {
+        if s.status != "failed"
+            || s.node != node
+            || s.driver != driver
+            || s.tag != tag
+            || s.port != port
+        {
+            return Ok(Err(ServerTaken::Slug));
         }
         if let Some(other) = sql(
-            "SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 LIMIT 1",
+            "SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 AND id <> ?3 LIMIT 1",
         )?
         .bind(node)
         .bind(port)
+        .bind(s.id)
         .select_one()
         .await?
         {
@@ -154,20 +150,37 @@ pub async fn upsert_server(
         if let Some(owner) = port_owner(node, port).await? {
             return Ok(Err(ServerTaken::Port(owner)));
         }
-        let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, default_open, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6) RETURNING id")?
-            .bind(slug)
-            .bind(driver)
-            .bind(node)
-            .bind(tag)
-            .bind(port)
+        sql("UPDATE database_servers SET status = 'pending', updated_at = ?2 WHERE id = ?1")?
+            .bind(s.id)
             .bind(ts(now))
-            .insert_returning_id()
+            .update()
+            .await?;
+        return Ok(Ok(s.id));
+    }
+    if let Some(other) =
+        sql("SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 LIMIT 1")?
+            .bind(node)
+            .bind(port)
+            .select_one()
             .await?
-            .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
-        Ok(Ok(id))
-    })
-    .await
+    {
+        return Ok(Err(ServerTaken::ServerPort(other.try_get(0)?)));
+    }
+    if let Some(owner) = port_owner(node, port).await? {
+        return Ok(Err(ServerTaken::Port(owner)));
+    }
+    let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, default_open, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6) RETURNING id")?
+        .bind(slug)
+        .bind(driver)
+        .bind(node)
+        .bind(tag)
+        .bind(port)
+        .bind(ts(now))
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+    Ok(Ok(id))
 }
 
 pub async fn get_server(slug: &str) -> Result<Option<Server>> {
@@ -273,24 +286,30 @@ pub enum ServerRemovalRefused {
 }
 
 /// Marks a server `removing` when no database lives on it and it is not changing. Answers the status it had.
+#[cfg(test)]
 pub async fn begin_server_removal(
     id: i64,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<String, ServerRemovalRefused>> {
-    laravel::db::transaction(async |_| {
-        let Some(server) = get_server_by_id(id).await? else {
-            return Err(laravel::Error::msg(format!("database server {id} is gone")));
-        };
-        if count_databases(id).await? > 0 {
-            return Ok(Err(ServerRemovalRefused::InUse));
-        }
-        if matches!(server.status.as_str(), "pending" | "removing") {
-            return Ok(Err(ServerRemovalRefused::Busy(server.status)));
-        }
-        set_server_status(id, "removing", None, now).await?;
-        Ok(Ok(server.status))
-    })
-    .await
+    laravel::db::transaction(async |_| begin_server_removal_in_tx(id, now).await).await
+}
+
+/// Marks a server `removing` inside the caller's transaction.
+pub async fn begin_server_removal_in_tx(
+    id: i64,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<String, ServerRemovalRefused>> {
+    let Some(server) = get_server_by_id(id).await? else {
+        return Err(laravel::Error::msg(format!("database server {id} is gone")));
+    };
+    if count_databases(id).await? > 0 {
+        return Ok(Err(ServerRemovalRefused::InUse));
+    }
+    if matches!(server.status.as_str(), "pending" | "removing") {
+        return Ok(Err(ServerRemovalRefused::Busy(server.status)));
+    }
+    set_server_status(id, "removing", None, now).await?;
+    Ok(Ok(server.status))
 }
 
 pub async fn delete_server(id: i64) -> Result<()> {
@@ -473,64 +492,71 @@ pub async fn insert_database(
     insert_database_with_pool(d, None, now).await
 }
 
+#[cfg(test)]
 pub async fn insert_database_with_pool(
     d: &NewDatabase<'_>,
     pool: Option<&PoolSpec<'_>>,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<i64, DatabaseTaken>> {
-    laravel::db::transaction(async |_| {
-        if get_database(d.slug).await?.is_some() {
-            return Ok(Err(DatabaseTaken::Slug));
-        }
-        let name_taken = if d.driver == "redis" {
-            sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND username = ?2)")?
-                .bind(d.server_id)
-                .bind(d.username)
-                .scalar()
-                .await?
-                .ok_or_else(|| laravel::Error::msg("query returned no row"))?
-        } else {
-            let check_username = !pool.is_some_and(|p| p.shared_owner);
-            sql_name_conflicts(
-                d.server_id,
-                d.driver,
-                d.database,
-                pool.map(|p| p.test_database),
-                pool.map(|p| p.test_processes),
-                d.username,
-                check_username,
-            )
+    laravel::db::transaction(async |_| insert_database_with_pool_in_tx(d, pool, now).await).await
+}
+
+/// Inserts a new pending database (and optional test pool spec) inside the caller's transaction.
+pub async fn insert_database_with_pool_in_tx(
+    d: &NewDatabase<'_>,
+    pool: Option<&PoolSpec<'_>>,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<i64, DatabaseTaken>> {
+    if get_database(d.slug).await?.is_some() {
+        return Ok(Err(DatabaseTaken::Slug));
+    }
+    let name_taken = if d.driver == "redis" {
+        sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND username = ?2)")?
+            .bind(d.server_id)
+            .bind(d.username)
+            .scalar()
             .await?
-        };
-        if name_taken {
-            return Ok(Err(DatabaseTaken::Name));
-        }
-        let id = sql(
-            "INSERT INTO database_connections
-                (slug, driver, server_id, owner_instance_id, database, locale, username, password,
-                 status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12, ?13)
-             RETURNING id",
-        )?
-        .bind(d.slug)
-        .bind(d.driver)
-        .bind(d.server_id)
-        .bind(pool.map(|p| p.owner_instance_id))
-        .bind(d.database)
-        .bind(d.locale)
-        .bind(d.username)
-        .bind(&encrypt(d.password.to_owned()).await?)
-        .bind(ts(now))
-        .bind(uuid::Uuid::new_v4().simple().to_string())
-        .bind(d.acl_rules)
-        .bind(pool.map(|p| p.test_database))
-        .bind(pool.map(|p| p.test_processes))
-        .insert_returning_id()
+            .ok_or_else(|| laravel::Error::msg("query returned no row"))?
+    } else {
+        let check_username = !pool.is_some_and(|p| p.shared_owner);
+        sql_name_conflicts(
+            d.server_id,
+            d.driver,
+            d.database,
+            pool.map(|p| p.test_database),
+            pool.map(|p| p.test_processes),
+            d.username,
+            check_username,
+        )
         .await?
-        .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
-        Ok(Ok(id))
-    })
-    .await
+    };
+    if name_taken {
+        return Ok(Err(DatabaseTaken::Name));
+    }
+    let id = sql(
+        "INSERT INTO database_connections
+            (slug, driver, server_id, owner_instance_id, database, locale, username, password,
+             status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12, ?13)
+         RETURNING id",
+    )?
+    .bind(d.slug)
+    .bind(d.driver)
+    .bind(d.server_id)
+    .bind(pool.map(|p| p.owner_instance_id))
+    .bind(d.database)
+    .bind(d.locale)
+    .bind(d.username)
+    .bind(&encrypt(d.password.to_owned()).await?)
+    .bind(ts(now))
+    .bind(uuid::Uuid::new_v4().simple().to_string())
+    .bind(d.acl_rules)
+    .bind(pool.map(|p| p.test_database))
+    .bind(pool.map(|p| p.test_processes))
+    .insert_returning_id()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+    Ok(Ok(id))
 }
 
 /// Checks at admission that `slug`, `database` and `username` are free on `server_id` for a
@@ -669,19 +695,24 @@ pub async fn list_databases(
     .collect()
 }
 
-/// Recorded Valkey ACL users on `server_id` (pending or active, excluding `exclude_id`), ordered by
-/// username for deterministic `users.acl` publication.
+/// Recorded Valkey ACL users on `server_id`: only `active` connections plus an optional
+/// `include_id` (the connection the current `database.create` Operation is publishing), excluding
+/// an optional `exclude_id` (the connection being destroyed), ordered by username for deterministic
+/// `users.acl` publication. Never publishes unrelated `pending` connections.
 pub async fn valkey_acl_users(
     server_id: i64,
+    include_id: Option<i64>,
     exclude_id: Option<i64>,
 ) -> Result<Vec<(String, Encrypted<String>, String)>> {
     sql(
         "SELECT username, password, acl_rules FROM database_connections
          WHERE server_id = ?1 AND driver = 'redis' AND acl_rules IS NOT NULL
-           AND status IN ('pending', 'active') AND (?2 IS NULL OR id <> ?2)
+           AND (status = 'active' OR (?2 IS NOT NULL AND id = ?2))
+           AND (?3 IS NULL OR id <> ?3)
          ORDER BY username",
     )?
     .bind(server_id)
+    .bind(include_id)
     .bind(exclude_id)
     .select()
     .await?
@@ -694,6 +725,34 @@ pub async fn valkey_acl_users(
         ))
     })
     .collect()
+}
+
+/// Whether SQLite already records a running database Operation owning `server_id` (the durable
+/// half of Orbit's `database_server:{id}` fence).
+pub async fn has_running_server_operation(server_id: i64) -> Result<bool> {
+    sql("SELECT EXISTS (
+             SELECT 1 FROM operations
+             WHERE status = 'running'
+               AND json_extract(params, '$.server_id') = ?1
+               AND kind IN (
+                   'database_server.create',
+                   'database_server.close',
+                   'database_server.destroy',
+                   'database.create',
+                   'database.register',
+                   'database.destroy',
+                   'database.user_create',
+                   'database.test_pool_release',
+                   'database.test_pool_cleanup',
+                   'database.read',
+                   'database.write',
+                   'database.import'
+               )
+         )")?
+    .bind(server_id)
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
 /// Whether any connection on `server_id` holds an empty password (refusing `database:server:update`
@@ -1217,11 +1276,25 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_ne!(c1, c2);
-        let acl_users = valkey_acl_users(vk_id, None).await.unwrap();
+        // Pending connections are never published unless explicitly included as the current create.
+        assert!(
+            valkey_acl_users(vk_id, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let only_c1 = valkey_acl_users(vk_id, Some(c1), None).await.unwrap();
+        assert_eq!(only_c1.len(), 1);
+        assert_eq!(only_c1[0].0, "cache-a");
+        set_database_status(c1, "active", now).await.unwrap();
+        set_database_status(c2, "active", now).await.unwrap();
+        let acl_users = valkey_acl_users(vk_id, None, None).await.unwrap();
         assert_eq!(acl_users.len(), 2);
         assert_eq!(acl_users[0].0, "cache-a");
         assert_eq!(acl_users[1].0, "cache-b");
-        assert_eq!(valkey_acl_users(vk_id, Some(c1)).await.unwrap().len(), 1);
+        let after_drop = valkey_acl_users(vk_id, None, Some(c1)).await.unwrap();
+        assert_eq!(after_drop.len(), 1);
+        assert_eq!(after_drop[0].0, "cache-b");
     }
 
     #[laravel::test(app = crate::app::testing)]

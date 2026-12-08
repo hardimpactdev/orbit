@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, ReadBuf};
 
-use super::{find, kind, settled};
+use super::{claim_server, ensure_no_running_server_op, find, kind, settled};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted},
@@ -229,6 +229,7 @@ pub(super) async fn import(
         ));
     }
     let mut params = super::sql::login(&d, &server)?;
+    ensure_no_running_server_op(server.id).await?;
     let hold = Hold::take(&d).ok_or_else(|| {
         ApiError::conflict(
             "operation.target_busy",
@@ -260,14 +261,30 @@ pub(super) async fn import(
     params["import"] = json!(import);
     params["dump"] = dump.clone();
     let input = json!({
+        "server_id": server.id,
         "slug": d.slug, "server": server.slug, "database": d.database, "import": import, "dump": dump,
     });
     let node = server.node.clone();
-    let started = operations::start(&state, &server.node, kind::IMPORT, input, move |s| {
-        job(s, node, hold, store, object, import, params)
+    let (op, claim) = match crate::api::transaction(async || {
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        let op = operations::record(&server.node, kind::IMPORT, input).await?;
+        Ok((op, claim))
     })
-    .await;
-    Ok(accepted(started?))
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = store.delete(&object).await;
+            return Err(err);
+        }
+    };
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = job(s, node, hold, store, object, import, params).await;
+        drop(claim);
+        res
+    });
+    Ok(accepted(op))
 }
 
 fn upload_failed() -> ApiError {
