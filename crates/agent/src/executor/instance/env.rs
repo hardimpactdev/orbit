@@ -504,4 +504,36 @@ mod tests {
             ])
         );
     }
+
+    #[test]
+    fn dropping_valkey_database_without_guarding_it_keeps_zero_valued_keys() {
+        let base = "REDIS_DATABASE=0\nREDIS_USERNAME=valkey_user_1\nREDIS_PASSWORD=valkey-secret-1\nTELESCOPE_ENABLED=0\nCACHE_TTL=0\nLEAK=valkey-secret-1\n";
+        let rendered = "APP_URL=https://clone.test\n";
+        let (text, keys) = merge(
+            base,
+            rendered,
+            Some(&names(
+                &["APP_URL"],
+                &["REDIS_DATABASE", "REDIS_USERNAME", "REDIS_PASSWORD"],
+                &["REDIS_USERNAME", "REDIS_PASSWORD"],
+            )),
+        );
+        assert_eq!(
+            text,
+            "TELESCOPE_ENABLED=0\nCACHE_TTL=0\nAPP_URL=https://clone.test\n"
+        );
+        assert_eq!(
+            keys.copied,
+            vec!["CACHE_TTL".to_owned(), "TELESCOPE_ENABLED".to_owned()]
+        );
+        assert_eq!(
+            keys.dropped,
+            vec![
+                "LEAK".to_owned(),
+                "REDIS_DATABASE".to_owned(),
+                "REDIS_PASSWORD".to_owned(),
+                "REDIS_USERNAME".to_owned(),
+            ]
+        );
+    }
 }

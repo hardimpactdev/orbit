@@ -130,12 +130,19 @@ pub fn render_value(v: &Value) -> String {
     }
 }
 
+/// One of a default's database attachments, as a copy's `.env` merge needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceAttachment {
+    pub prefix: String,
+    pub driver: String,
+}
+
 /// What a copy's `.env` merge needs from its default: its domain and what it attaches.
 #[derive(Debug, Default)]
 pub struct SeedSource {
     pub domain: Option<String>,
-    /// The key prefixes of the default's attached databases.
-    pub prefixes: Vec<String>,
+    /// The default's attached databases (prefix and driver).
+    pub attachments: Vec<SourceAttachment>,
     /// Whether the default attaches a websocket app.
     pub websocket: bool,
 }
@@ -144,30 +151,37 @@ impl SeedSource {
     pub async fn read(default: &Instance) -> crate::db::Result<Self> {
         Ok(Self {
             domain: default.domain.clone(),
-            prefixes: crate::db::databases::targets(default.id)
+            attachments: crate::db::databases::targets(default.id)
                 .await?
                 .into_iter()
-                .map(|t| t.prefix)
+                .map(|t| SourceAttachment {
+                    prefix: t.prefix,
+                    driver: t.database.driver,
+                })
                 .collect(),
             websocket: crate::db::websockets::target(default.id).await?.is_some(),
         })
     }
 
     /// Orbit's seed merge lists (`gw:families/instance/alias_intents/attachments.rs`, `seed_merge`): a copy drops every
-    /// key of its default's attachments, and the values of their credentials may not reach it under any key. Omega has no
-    /// shared attachments and only PostgreSQL, so every attachment counts and its database name is guarded too.
+    /// key of its default's attachments, and the values of their credentials may not reach it under any key. Valkey
+    /// (`driver == "redis"`) uses a numeric database index such as `"0"`, so its `DATABASE` key is dropped but not
+    /// guarded; otherwise every `"0"`-valued key in `.env` would be stripped from copies.
     pub fn drop_and_guard(&self) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut drop = BTreeSet::new();
         let mut guard = BTreeSet::new();
-        for prefix in &self.prefixes {
-            let key = |suffix: &str| format!("{prefix}_{suffix}");
+        for attachment in &self.attachments {
+            let key = |suffix: &str| format!("{}_{suffix}", attachment.prefix);
             drop.extend(
                 attach::DATABASE_SUFFIXES
                     .iter()
                     .chain(&["URL"])
                     .map(|s| key(s)),
             );
-            guard.extend(["USERNAME", "PASSWORD", "DATABASE"].map(key));
+            guard.extend(["USERNAME", "PASSWORD"].map(key));
+            if attachment.driver != "redis" {
+                guard.insert(key("DATABASE"));
+            }
         }
         if self.websocket {
             drop.extend(attach::REVERB_KEYS.map(str::to_owned));
@@ -1134,7 +1148,16 @@ mod tests {
     fn a_copy_drops_and_guards_its_defaults_attachment_keys() {
         let source = SeedSource {
             domain: None,
-            prefixes: vec!["DB".into(), "REPORTING".into()],
+            attachments: vec![
+                SourceAttachment {
+                    prefix: "DB".into(),
+                    driver: "pgsql".into(),
+                },
+                SourceAttachment {
+                    prefix: "REPORTING".into(),
+                    driver: "mysql".into(),
+                },
+            ],
             websocket: true,
         };
         let (drop, guard) = source.drop_and_guard();
@@ -1164,6 +1187,88 @@ mod tests {
                 "REPORTING_PASSWORD",
                 "REPORTING_USERNAME",
                 "REVERB_APP_SECRET"
+            ]
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn valkey_attachment_drops_database_key_without_guarding_it(app: laravel::Application) {
+        let _s = crate::api::tests::state(&app).await;
+        let now = Utc::now();
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        let pid = crate::db::instances::tests::project("shop").await;
+        let default = idb::insert(
+            &idb::NewInstance {
+                project_id: pid,
+                node: "n1".into(),
+                name: "default".into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: Some("shop.orbit".into()),
+                source_instance_id: None,
+                environment: Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let pg_server = ddb::upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let vk_server = ddb::upsert_server("vk", "redis", "n1", "8.1", 6379, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let pg = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "shop-pg",
+                driver: "pgsql",
+                server_id: pg_server,
+                database: "shop_pg",
+                locale: None,
+                username: "shop_pg_user",
+                password: "pg-secret-password",
+                acl_rules: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let vk = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "shop-vk",
+                driver: "redis",
+                server_id: vk_server,
+                database: "0",
+                locale: None,
+                username: "shop_vk_user",
+                password: "vk-secret-password",
+                acl_rules: Some("on ~shop:* +@all"),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_target(default.id, "DB", pg, now).await.unwrap();
+        ddb::set_target(default.id, "REDIS", vk, now).await.unwrap();
+
+        let source = SeedSource::read(&default).await.unwrap();
+        let (drop, guard) = source.drop_and_guard();
+        assert!(drop.contains("REDIS_DATABASE"));
+        assert!(drop.contains("REDIS_HOST"));
+        assert!(drop.contains("REDIS_PORT"));
+        assert!(drop.contains("DB_DATABASE"));
+        assert_eq!(
+            guard.into_iter().collect::<Vec<_>>(),
+            [
+                "DB_DATABASE",
+                "DB_PASSWORD",
+                "DB_USERNAME",
+                "REDIS_PASSWORD",
+                "REDIS_USERNAME",
             ]
         );
     }
