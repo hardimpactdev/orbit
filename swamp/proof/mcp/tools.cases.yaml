@@ -54,8 +54,8 @@ cases:
     summary: POST /mcp tools/list exposes the Gateway route table with valid schemas and core tools.
     act:
       - mcp_list:
-          has: [gateway-status, node-list, project-list, instance-list, operation-show, node-access-add, realtime-auth, env-update, conn-environment-session, project-source, instance-setup]
-          none: [github-app-adopt, seed-archive-create]
+          has: [gateway-status, node-list, project-list, instance-list, operation-show, node-access-add, realtime-show, env-update, project-source, instance-setup]
+          none: [github-app-adopt, github-token, seed-archive-create, realtime-auth, conn-environment-session, node-credentials]
           min_count: 10
           schema_valid: true
     expect:
@@ -153,10 +153,16 @@ cases:
     batch: fresh-fleet
     read_only: true
     covers: [refused, errors]
-    summary: Unknown tool (-32602), unknown method (-32601) and malformed JSON (-32700) answer JSON-RPC errors.
+    summary: Unknown and HTTP-only tools (-32602), unknown methods (-32601), and malformed JSON (-32700) answer JSON-RPC errors.
     act:
       - mcp:
           tool: does-not-exist-tool
+          arguments: {}
+          rpc_error:
+            - {path: code, equals: -32602}
+          expect: {status: 400, request: none}
+      - mcp:
+          tool: realtime-auth
           arguments: {}
           rpc_error:
             - {path: code, equals: -32602}
