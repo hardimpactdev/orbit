@@ -170,14 +170,25 @@ async fn instance_free(instance_id: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// Checks that Instance `id` is active and awake so its container can run Process actions
-/// (Orbit's `ProcessTargetResolver::ensureActiveInstance`). A sleeping (frozen) development
-/// Instance or an Instance not in `active` status refuses with `409 process.target_inactive`.
-async fn require_active_instance(id: i64) -> ApiResult<()> {
+/// How strictly a Process action checks its Instance, after Orbit's `ProcessTargetResolver`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetUse {
+    /// create, update, start, stop and restart (`forAdmission`): the Instance must be `active`
+    /// and awake.
+    Admission,
+    /// logs (`forInspection`) and destroy (`forRemoval`): any lifecycle status, so a `failed`
+    /// Instance can still show and remove its Processes; the container must still be awake.
+    Inspection,
+}
+
+/// Checks that Instance `id` can take a Process action of `use_`. A sleeping (frozen) development
+/// Instance always refuses, and for [`TargetUse::Admission`] an Instance not in `active` status
+/// refuses too, both with `409 process.target_inactive`.
+async fn require_target_instance(id: i64, use_: TargetUse) -> ApiResult<()> {
     let instance = db::instances::target_state(id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("instance {id} not found")))?;
-    if instance.status != db::instances::status::ACTIVE {
+    if use_ == TargetUse::Admission && instance.status != db::instances::status::ACTIVE {
         return Err(ApiError::conflict(
             "process.target_inactive",
             format!("instance {id} is {}, not active", instance.status),
@@ -512,7 +523,7 @@ async fn create(
         let node = owner_node(&body.owner).await?;
         if let Owner::Instance(i) = body.owner {
             instance_free(i).await?;
-            require_active_instance(i).await?;
+            require_target_instance(i, TargetUse::Admission).await?;
             let app = operations::instances::application_of(i)
                 .await?
                 .ok_or_else(|| ApiError::not_found(format!("instance {i} not found")))?;
@@ -764,7 +775,7 @@ async fn update(
         let p = find(id).await?;
         if let Some(i) = p.instance_id {
             instance_free(i).await?;
-            require_active_instance(i).await?;
+            require_target_instance(i, TargetUse::Admission).await?;
         }
         // Ported from Orbit's UpdateProcessAction::record (line 74-76): preset Processes keep
         // their preset command and routing identity and cannot be modified through process:update.
@@ -872,6 +883,7 @@ async fn begin(
     state: &AppState,
     raw: &str,
     kind: &str,
+    use_: TargetUse,
     check: impl FnOnce(&Process) -> ApiResult<()>,
 ) -> ApiResult<(Process, db::Operation)> {
     let id = process_id(raw)?;
@@ -890,7 +902,7 @@ async fn begin(
         }
         if let Some(i) = p.instance_id {
             instance_free(i).await?;
-            require_active_instance(i).await?;
+            require_target_instance(i, use_).await?;
         }
         let op = operations::record(
             &p.node,
@@ -909,7 +921,7 @@ async fn control(
     kind: &'static str,
     agent: &'static str,
 ) -> ApiResult<Response> {
-    let (p, op) = begin(&state, &raw, kind, |_| Ok(())).await?;
+    let (p, op) = begin(&state, &raw, kind, TargetUse::Admission, |_| Ok(())).await?;
     operations::run(&state, op.clone(), move |s| jobs::control(s, p.id, agent));
     Ok(accepted(op))
 }
@@ -954,8 +966,12 @@ async fn destroy(
             })?),
         }
     };
-    let (p, op) = begin(&state, &raw, kind::PROCESS_DESTROY, |p| {
-        match (p.instance_id, confirm) {
+    let (p, op) = begin(
+        &state,
+        &raw,
+        kind::PROCESS_DESTROY,
+        TargetUse::Inspection,
+        |p| match (p.instance_id, confirm) {
             (Some(_), None) => Err(ApiError::validation(
                 "instance_id",
                 "is required to destroy an Instance's Process",
@@ -969,8 +985,8 @@ async fn destroy(
                 format!("process {} belongs to node {}", p.id, p.node),
             )),
             _ => Ok(()),
-        }
-    })
+        },
+    )
     .await?;
     operations::run(&state, op.clone(), move |s| jobs::destroy(s, p.id));
     Ok(accepted(op))
@@ -1012,7 +1028,7 @@ async fn logs(
         ));
     }
     if let Some(i) = p.instance_id {
-        require_active_instance(i).await?;
+        require_target_instance(i, TargetUse::Inspection).await?;
     }
     super::require_named_node_online(&state, &p.node, "node.unavailable").await?;
     let instance = match p.instance_id {

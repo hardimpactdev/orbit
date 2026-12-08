@@ -963,6 +963,60 @@ async fn sleeping_or_inactive_instance_refuses_process_actions_with_target_inact
     assert_eq!(done["status"], "succeeded", "{done}");
 }
 
+/// Orbit's `forInspection` and `forRemoval`: a `failed` Instance whose container still runs (for
+/// example a crash-looping queue worker failed its create) still shows its Process logs and
+/// removes its Processes, while every change that admits work refuses.
+#[laravel::test(app = with_online_agent)]
+async fn a_failed_instance_still_reads_logs_and_destroys_its_processes(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    with_instance().await;
+    let mut create_body = body();
+    create_body["target_type"] = json!("instance");
+    create_body["target_id"] = json!(5);
+    create_body["name"] = json!("queue");
+    create_body["command"] = json!(["php", "artisan", "queue:work"]);
+    let (status, res) = call(&s, Method::POST, P, Some(create_body.clone())).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let pid = res["data"]["input"]["process"].as_i64().unwrap();
+    wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    db::sql("UPDATE instances SET status = 'failed' WHERE id = 5")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+
+    for (method, uri, payload) in [
+        (Method::POST, format!("{P}/{pid}/start"), None),
+        (
+            Method::PATCH,
+            format!("{P}/{pid}"),
+            Some(json!({"command": ["php", "artisan", "horizon"]})),
+        ),
+    ] {
+        let (status, res) = call(&s, method.clone(), &uri, payload).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}: {res}");
+        assert_eq!(
+            code(&res),
+            "process.target_inactive",
+            "{method} {uri}: {res}"
+        );
+    }
+
+    let (status, res) = call(&s, Method::GET, &format!("{P}/{pid}/logs"), None).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let (status, res) = call(
+        &s,
+        Method::DELETE,
+        &format!("{P}/{pid}"),
+        Some(json!({"instance_id": 5})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
 #[laravel::test(app = with_online_agent)]
 async fn update_takes_the_tool_a_systemd_process_runs(app: Application) {
     let s = with_node(&app).await;

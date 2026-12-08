@@ -3493,7 +3493,7 @@
             }
           },
           "409": {
-            "description": "`follow=true` on an Instance's Process (`process.target_unsupported`), a production Instance's Process before its first release (`process.target_unavailable`), or a sleeping or non-active Instance (`process.target_inactive`).",
+            "description": "`follow=true` on an Instance's Process (`process.target_unsupported`), a production Instance's Process before its first release (`process.target_unavailable`), or a sleeping Instance (`process.target_inactive`; a `failed` Instance still shows its logs).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3603,7 +3603,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy`, `process.target_inactive`, `process.operation_busy`, `process.instance_mismatch`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`operation.target_busy`, `process.target_inactive` when the owning Instance is asleep, `process.operation_busy`, `process.instance_mismatch`, or `operation.idempotency_conflict`). A `failed` Instance still removes its Processes.",
             "content": {
               "application/json": {
                 "schema": {
