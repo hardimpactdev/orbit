@@ -584,8 +584,6 @@ async fn restart_on_deploy_opt_out_reaches_production_env_sync(app: Application)
         &defs,
         crate::operations::processes::InstanceRole::Production,
         "/srv/workspace",
-        None,
-        &[],
     )
     .unwrap();
     assert_eq!(planned.len(), 1);

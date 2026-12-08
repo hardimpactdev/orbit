@@ -758,7 +758,7 @@ async fn create_records_a_docker_process_with_orbits_fields(app: Application) {
         Some(&json!({"command": ["/bin/true"], "timeout_seconds": 15}))
     );
     assert!(
-        crate::operations::processes::create_params(&checked, true)
+        crate::operations::processes::create_params(&checked, true, None)
             .get("health_check")
             .is_none(),
         "agent CreateInput rejects unknown fields"
@@ -1371,4 +1371,45 @@ async fn process_update_refuses_preset_processes(app: Application) {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(code(&res), "process.container_port_conflict");
+
+    // A development Process next to the dev server whose spec holds the reserved
+    // ORBIT_DEV_SERVER_PORT binds nothing: Orbit renders that key itself, so an update is no conflict.
+    let worker = db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "n1".into(),
+            instance_id: Some(5),
+            project_process_id: None,
+            name: "queue".into(),
+            runtime: "systemd".into(),
+            spec: json!({
+                "command": ["/usr/bin/php", "artisan", "queue:work"],
+                "environment": {"ORBIT_DEV_SERVER_PORT": "5173"},
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    db::processes::set_state(
+        worker.id,
+        "active",
+        Some("running"),
+        Some("active"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/{}", worker.id),
+        Some(json!({"restart_policy": "always"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    wait(&s, res["data"]["id"].as_str().unwrap()).await;
 }

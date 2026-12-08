@@ -2135,9 +2135,9 @@ fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
             .unwrap();
         let vite_id = plan.records[0].id;
         let before = db::processes::get_process(vite_id).await.unwrap().unwrap();
-        assert_eq!(
-            before.spec["environment"]["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
-            "feat-a.shop.orbit"
+        assert!(
+            before.spec.get("environment").is_none(),
+            "the stored spec keeps no projected key"
         );
 
         // Rename the copy Instance from `feat-a.shop.orbit` to `feat-b.shop.orbit`.
@@ -2152,11 +2152,17 @@ fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
         let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
 
-        // The Process spec in SQLite and the agent PROCESS_CREATE order must both carry
-        // `feat-b.shop.orbit` (no stale `feat-a.shop.orbit`), omit environment_file, and unset
-        // VITE_DEV_SERVER_CERT/KEY.
+        // The agent's PROCESS_CREATE order renders `feat-b.shop.orbit` (no stale `feat-a.shop.orbit`), omits
+        // environment_file, and unsets VITE_DEV_SERVER_CERT/KEY; the stored spec is unchanged.
         let after = db::processes::get_process(vite_id).await.unwrap().unwrap();
-        let env = &after.spec["environment"];
+        assert_eq!(after.spec, before.spec);
+        let rendered = agent
+            .runs()
+            .into_iter()
+            .find(|r| r.kind == action::PROCESS_CREATE)
+            .expect("a PROCESS_CREATE order")
+            .params;
+        let env = &rendered["environment"];
         assert_eq!(
             env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
             "feat-b.shop.orbit"

@@ -526,7 +526,9 @@ async fn create_phases(
                     .await?
                     .map(|t| t.token);
             let conn = conn_params(&i, &p).await?;
-            let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
+            let target = process_target(&i, &p).await?;
+            let plan = jobs::plan_instance_processes(&target).await?;
+            let dev = jobs::DevProjection::planned(&target, &plan.records);
             let params = json!({
                 "instance_id": i.id,
                 "instance_name": i.name,
@@ -538,7 +540,7 @@ async fn create_phases(
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
                 "steps": steps,
                 "web": web(&i, &p),
-                "processes": jobs::instance_params(&plan.records),
+                "processes": jobs::instance_params(&plan.records, Some(&dev)),
                 "seed": i.is_default(),
                 "seed_archive": seed_archive,
                 "conn": conn,
@@ -889,7 +891,9 @@ async fn deploy_default(
                 crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
                     .await?
                     .map(|t| t.token);
-            let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
+            let target = process_target(&i, &p).await?;
+            let plan = jobs::plan_instance_processes(&target).await?;
+            let dev = jobs::DevProjection::planned(&target, &plan.records);
             let params = json!({
                 "instance_id": i.id,
                 "instance_name": i.name,
@@ -900,7 +904,7 @@ async fn deploy_default(
                 "application": application(&i, &p),
                 "steps": steps,
                 "web": web(&i, &p),
-                "processes": jobs::instance_params(&plan.records),
+                "processes": jobs::instance_params(&plan.records, Some(&dev)),
             });
             let answer = async {
                 let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
@@ -1471,12 +1475,20 @@ mod tests {
         }
 
         // Default Instance: skips `vite`, runs `vp-dev` with dev-server env projection.
-        let def_plan = jobs::plan_instance_processes(&process_target(&def_inst, &p).await.unwrap())
-            .await
-            .unwrap();
+        let def_target = process_target(&def_inst, &p).await.unwrap();
+        let def_plan = jobs::plan_instance_processes(&def_target).await.unwrap();
         let def_names: Vec<&str> = def_plan.records.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(def_names, vec!["vp-dev"]);
-        let vp_env = &def_plan.records[0].spec["environment"];
+        // The stored spec keeps no projected key; the unit renders them.
+        assert!(def_plan.records[0].spec.get("environment").is_none());
+        let rendered = jobs::instance_params(
+            &def_plan.records,
+            Some(&jobs::DevProjection::planned(
+                &def_target,
+                &def_plan.records,
+            )),
+        );
+        let vp_env = &rendered[0]["environment"];
         assert_eq!(
             vp_env["DEV_SERVER_ORIGIN"],
             "https://shop.orbit/__orbit/vite"
@@ -1517,16 +1529,22 @@ mod tests {
 
         // Removing `vp-dev` leaves only `vite`: copy gets `vite` with VITE_APP_URL and allowed hosts.
         pdb::delete_project_process("pp-vp").await.unwrap();
-        let copy_plan =
-            jobs::plan_instance_processes(&process_target(&copy_inst, &p).await.unwrap())
-                .await
-                .unwrap();
+        let copy_target = process_target(&copy_inst, &p).await.unwrap();
+        let copy_plan = jobs::plan_instance_processes(&copy_target).await.unwrap();
         let vite_rec = copy_plan
             .records
             .iter()
             .find(|r| r.name == "vite")
             .expect("copy gets vite preset");
-        let vite_env = &vite_rec.spec["environment"];
+        let rendered = jobs::create_params(
+            vite_rec,
+            true,
+            Some(&jobs::DevProjection::planned(
+                &copy_target,
+                &copy_plan.records,
+            )),
+        );
+        let vite_env = &rendered["environment"];
         assert_eq!(
             vite_rec.spec["command"],
             json!([

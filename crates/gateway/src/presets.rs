@@ -81,14 +81,14 @@ pub fn dev_server_port(spec: &Map<String, Value>) -> Option<u16> {
         .filter(|&port| in_dev_port_band(port))
 }
 
-/// Whether a Process spec binds `port` through its `PORT` / `ORBIT_DEV_SERVER_PORT` environment
-/// variables or a `--port=<port>` / `--port <port>` command argument (ported from Orbit's
-/// `ContainerProcesses::devServer` and `gw:route_publication/container_site.rs`).
+/// Whether a Process spec binds `port` through its `PORT` environment variable or a `--port=<port>` /
+/// `--port <port>` command argument (ported from Orbit's `ContainerProcesses::devServer` and
+/// `gw:route_publication/container_site.rs`). A stored `ORBIT_DEV_SERVER_PORT` binds nothing: it is reserved, so
+/// [`project_environment`] drops it and sets Orbit's own value when the unit renders.
 pub fn uses_container_port(spec: &Map<String, Value>, port: u16) -> bool {
     let port_text = port.to_string();
     if let Some(env) = spec.get("environment").and_then(Value::as_object)
-        && (env.get("PORT").and_then(Value::as_str) == Some(port_text.as_str())
-            || env.get(ORBIT_DEV_SERVER_PORT).and_then(Value::as_str) == Some(port_text.as_str()))
+        && env.get("PORT").and_then(Value::as_str) == Some(port_text.as_str())
     {
         return true;
     }
@@ -104,6 +104,13 @@ pub fn uses_container_port(spec: &Map<String, Value>, port: u16) -> bool {
         || args
             .windows(2)
             .any(|pair| pair == ["--port", port_text.as_str()])
+}
+
+/// Removes Orbit's reserved keys from a user-provided environment (`SystemdProcessRenderer::isReservedEnvironmentName`).
+pub fn strip_reserved(env: &mut Map<String, Value>) {
+    for key in RESERVED_ENVIRONMENT_KEYS {
+        env.remove(key);
+    }
 }
 
 /// `https://<domain>/__orbit/vite` (`DevelopmentServerEndpoint::origin`).
@@ -135,9 +142,7 @@ pub fn project_environment(
 ) {
     // Strip Orbit-reserved keys first so user-supplied values (such as VITE_DEV_SERVER_CERT/KEY,
     // PATH, NODE_USE_SYSTEM_CA, or stale ORBIT_DEV_SERVER_*) never leak into the unit.
-    for key in RESERVED_ENVIRONMENT_KEYS {
-        env.remove(key);
-    }
+    strip_reserved(env);
     let Some(domain) = route_domain.filter(|d| !d.is_empty()) else {
         if preset.is_some() {
             env.insert(
