@@ -44,26 +44,39 @@ for arg in "$@"; do
   prev=$arg
 done
 
+# Resolve the login user's real home so workers running with an isolated temp HOME still share
+# the host's sccache binary, warm sccache cache, and ~/omega-builds -> ~/cargo-target mapping.
+real_home="${HOME:-}"
+if command -v getent >/dev/null 2>&1; then
+  passwd_home=$(getent passwd "$(id -u)" 2>/dev/null | awk -F: 'NR==1 {print $6}' || true)
+  [ -n "$passwd_home" ] && real_home="$passwd_home"
+fi
+
 # When invoked inside ~/omega-builds/<task> without an explicit target dir, route into ~/cargo-target/<task>.
-if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -n "${HOME:-}" ]; then
-  case "${PWD%/}" in
-    "${HOME%/}/omega-builds/"*)
-      rel=${PWD#"${HOME%/}/omega-builds/"}
-      task=${rel%%/*}
-      if [ -n "$task" ]; then
-        export CARGO_TARGET_DIR="${MIG_CARGO_TARGET_ROOT:-$HOME/cargo-target}/$task"
-      fi
-      ;;
-  esac
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  for base_home in "${HOME:-}" "$real_home"; do
+    [ -n "$base_home" ] || continue
+    case "${PWD%/}" in
+      "${base_home%/}/omega-builds/"*)
+        rel=${PWD#"${base_home%/}/omega-builds/"}
+        task=${rel%%/*}
+        if [ -n "$task" ]; then
+          export CARGO_TARGET_DIR="${MIG_CARGO_TARGET_ROOT:-$base_home/cargo-target}/$task"
+          break
+        fi
+        ;;
+    esac
+  done
 fi
 
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 if [ -z "${RUSTC_WRAPPER:-}" ]; then
   sccache_bin=$(command -v sccache 2>/dev/null || true)
   [ -n "$sccache_bin" ] || { [ -x "${HOME:-}/.local/bin/sccache" ] && sccache_bin="$HOME/.local/bin/sccache"; }
+  [ -n "$sccache_bin" ] || { [ -x "${real_home:-}/.local/bin/sccache" ] && sccache_bin="$real_home/.local/bin/sccache"; }
   if [ -n "$sccache_bin" ]; then
     export RUSTC_WRAPPER="$sccache_bin"
-    export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}"
+    export SCCACHE_DIR="${SCCACHE_DIR:-$real_home/.cache/sccache}"
     export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-30G}"
   fi
 fi
