@@ -8,6 +8,7 @@ Gateway -> NATS -> agent).
 import json
 import os
 import shlex
+import subprocess
 import time
 
 import fleet as fleet_module
@@ -525,63 +526,51 @@ def prod_release_facts(run, args):
     return failures
 
 
-CAPACITY_FAULT_FILE = '/dev/shm/proof-capacity-fault'
-GIB = 1024 ** 3
-# A release container's memory limit is 8 GiB; what live holds stays well under it.
-CAPACITY_FAULT_LIVE_MAX = 6 * GIB
+class GuestMemoryLimit:
+    def __init__(self, config, original):
+        self.config = config
+        self.original = original
+        self.restored = False
+
+    def finish(self, timeout):
+        if self.restored:
+            return
+        args = ('set', f'limits.memory={self.original}') if self.original else ('unset', 'limits.memory')
+        result = self.config(*args, timeout=timeout)
+        if result.returncode:
+            raise steps.Infra(f'restore guest memory limit: {result.stderr.strip()}')
+        self.restored = True
 
 
-def capacity_fault_bytes(mem_available):
-    """What the live release and app-prod itself hold so a deploy needs more memory than the node has left.
-
-    A deploy needs twice what live holds plus 1 GiB (h). Live holds h; app-prod holds y beside it, so what is left is
-    available - h - y. With y = available - 3h + 1 GiB, that is 2h - 1 GiB, 2 GiB short of the need.
-    """
-    live = min(CAPACITY_FAULT_LIVE_MAX, mem_available // 4)
-    node = max(0, mem_available - 3 * live + GIB)
-    return live, node
-
-
-def _fill(path, size):
-    return ['dd', 'if=/dev/zero', f'of={path}', 'bs=1M', f'count={size // 1024 ** 2}', 'status=none']
-
-
-@registry.step(
-    'prod_capacity_fault',
-    ('setup', 'act', 'expect'),
-    {'instance_id', 'live_commit'},
-    {'on', 'action'},
-    lock='global',
-    names_node=True,
-)
+@registry.step('prod_capacity_fault', ('setup', 'act'), set(), {'on', 'action'}, lock='global', names_node=True)
 def prod_capacity_fault(run, args):
-    """Make the live release and app-prod really hold memory (tmpfs files in /dev/shm), or free it again.
-
-    The Gateway's capacity check counts what release containers hold and what the node has available, not configured
-    limits, so the fault is real resident memory, sized from app-prod's MemAvailable.
-    """
-    node = str(args.get('on', 'app-prod'))
-    inst_id = str(args['instance_id'])
-    cname = f"instance-{inst_id}-{_short(args['live_commit'])}"
-    in_live = ['incus', 'exec', '--project', RELEASES_PROJECT, cname, '--']
-    remove = (shlex.join(in_live + ['rm', '-f', CAPACITY_FAULT_FILE]) + ' 2>/dev/null; '
-              + shlex.join(['rm', '-f', CAPACITY_FAULT_FILE]))
-    if str(args.get('action', 'plant')) == 'restore':
-        done = run.fleet.sh(node, remove, timeout=60)
-        if done.returncode != 0:
-            return [f'prod_capacity_fault restore {cname}: {done.stderr.strip()[-200:]}']
+    """Lower the guest headroom below the deploy reserve without allocating memory on the host."""
+    node = args.get('on', 'app-prod')
+    guest = run.fleet.nodes[node]['instance']
+    if args.get('action') == 'restore':
+        limit = next(proc for proc in reversed(run.background) if isinstance(proc, GuestMemoryLimit))
+        limit.finish(30)
         return []
-    done = run.fleet.sh(node, "awk '/^MemAvailable:/ { print $2 * 1024 }' /proc/meminfo", timeout=30)
-    try:
-        live, held = capacity_fault_bytes(int(done.stdout.strip()))
-    except ValueError:
-        return [f'prod_capacity_fault {node}: cannot read MemAvailable: {done.stderr.strip()[-200:]}']
-    run.background.append(fleet_module.Background(run.fleet, node, remove))
-    for where, argv, size in (('live', in_live + _fill(CAPACITY_FAULT_FILE, live), live),
-                              (node, _fill(CAPACITY_FAULT_FILE, held), held)):
-        done = run.fleet.sh(node, shlex.join(argv), timeout=600)
-        if done.returncode != 0:
-            return [f'prod_capacity_fault plant {where} {size // 1024 ** 2} MiB (exit {done.returncode}): {done.stderr.strip()[-200:]}']
+
+    def config(action, setting, timeout=30):
+        return subprocess.run(run.fleet._incus_cmd('config', action, guest, setting),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+
+    existing = config('get', 'limits.memory')
+    if existing.returncode:
+        return [f'prod_capacity_fault {node}: {existing.stderr.strip()}']
+    changed = config('set', 'limits.memory=1GiB')
+    if changed.returncode:
+        return [f'prod_capacity_fault {node}: {changed.stderr.strip()}']
+    run.background.append(GuestMemoryLimit(config, existing.stdout.strip()))
+    measured = run.fleet.sh(node, "awk '/^MemAvailable:/ {print $2}' /proc/meminfo")
+    if measured.returncode or not measured.stdout.strip().isdigit():
+        return [f'prod_capacity_fault {node}: could not read MemAvailable']
+    available_kib = int(measured.stdout)
+    run.calls += 1
+    run.evidence_text(f'capacity-fault-{run.calls}.json', json.dumps({'node': node, 'available_kib': available_kib}))
+    if available_kib >= 1024 * 1024:
+        return [f'prod_capacity_fault {node}: {available_kib} KiB available after applying a 1 GiB limit']
     return []
 
 

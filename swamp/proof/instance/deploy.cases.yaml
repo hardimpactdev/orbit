@@ -177,10 +177,7 @@ cases:
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
-      - prod_capacity_fault:
-          on: app-prod
-          instance_id: "${prod_id}"
-          live_commit: "${cand.commit0}"
+      - prod_capacity_fault: {on: app-prod}
     act:
       - api:
           method: POST
@@ -192,11 +189,7 @@ cases:
             operation:
               - {path: status, equals: failed}
               - {path: error, contains: deployment.node_capacity}
-      - prod_capacity_fault:
-          on: app-prod
-          instance_id: "${prod_id}"
-          live_commit: "${cand.commit0}"
-          action: restore
+      - prod_capacity_fault: {on: app-prod, action: restore}
     expect:
       - prod_route_probe:
           on: app-prod

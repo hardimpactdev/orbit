@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 RUNNER_DIR = Path(__file__).resolve().parents[1]
 PROOF_ROOT = RUNNER_DIR.parent
@@ -195,14 +196,25 @@ class ProductionStepsTest(unittest.TestCase):
 
 
 class CapacityFaultTest(unittest.TestCase):
-    def test_held_memory_makes_a_deploy_need_more_than_is_left(self):
-        from step_ops import production
-        gib = 1024 ** 3
-        for available in (4 * gib, 25 * gib, 60 * gib):
-            live, node = production.capacity_fault_bytes(available)
-            self.assertGreater(2 * live + gib, available - live - node)
-            self.assertLessEqual(live, production.CAPACITY_FAULT_LIVE_MAX)
-            self.assertGreater(available - live - node, 0)
+    def test_capacity_fault_lowers_and_restores_the_guest_limit(self):
+        fleet = fleet_module.Fleet(FakeFleet().nodes)
+        loaded = spec_module.load(PROOF_ROOT / 'instance' / 'deploy.cases.yaml', PROOF_ROOT / 'batches.yaml')
+        config_replies = [
+            subprocess.CompletedProcess([], 0, '28GiB\n', ''),
+            subprocess.CompletedProcess([], 0, '', ''),
+            subprocess.CompletedProcess([], 0, '', ''),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(fleet, 'sh', return_value=subprocess.CompletedProcess([], 0, '500000\n', '')), \
+             patch.object(production.subprocess, 'run', side_effect=config_replies) as config:
+            run = runner.Run(fleet, loaded, Path(tmp) / 'ev')
+            self.assertEqual(production.prod_capacity_fault(run, {'on': 'app-prod'}), [])
+            self.assertEqual(production.prod_capacity_fault(run, {'on': 'app-prod', 'action': 'restore'}), [])
+        self.assertEqual([call.args[0][-2:] for call in config.call_args_list], [
+            ['app-prod', 'limits.memory'],
+            ['app-prod', 'limits.memory=1GiB'],
+            ['app-prod', 'limits.memory=28GiB'],
+        ])
 
 if __name__ == '__main__':
     unittest.main()
