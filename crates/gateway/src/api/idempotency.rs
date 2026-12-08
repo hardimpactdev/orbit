@@ -138,6 +138,16 @@ const fn secret_endpoint(
 
 /// Every Operation-starting endpoint under `/api/v1`. Verified against `docs/openapi.json` by test.
 pub(crate) const ENDPOINTS: &[Endpoint] = &[
+    endpoint(
+        "POST",
+        "/api/v1/gateway/releases",
+        crate::gateway_release::KIND,
+    ),
+    endpoint(
+        "POST",
+        "/api/v1/gateway/releases/{}/rollback",
+        crate::gateway_release::KIND,
+    ),
     // Nodes & roles & converge & Caddy & firewall
     endpoint("POST", "/api/v1/nodes", "node.add"),
     endpoint("DELETE", "/api/v1/nodes/{}", "node.remove"),
@@ -678,7 +688,16 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
     match idb::find(&caller, scope, &key).await {
         Ok(Some(existing)) => {
             if matches_record(&existing, &fingerprint, secret_verifier.as_deref()) {
-                return match replay_operation(existing.operation_id).await {
+                let replay = if scope == crate::gateway_release::KIND {
+                    let request_id = http
+                        .extensions()
+                        .get::<super::audit::RequestId>()
+                        .expect("audit middleware assigned the request ID");
+                    super::gateway_releases::replay(existing.operation_id, request_id).await
+                } else {
+                    replay_operation(existing.operation_id).await
+                };
+                return match replay {
                     Ok(res) => laravel::http::Response::from_http(res),
                     Err(err) => err.into_response(),
                 };
@@ -704,9 +723,8 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
             .await
             .unwrap_or_default();
         if let Ok(body_json) = serde_json::from_slice::<Value>(&resp_bytes)
-            && let Some(op_id) = body_json["data"]["id"]
-                .as_str()
-                .and_then(|s| s.parse::<Uuid>().ok())
+            && let Some(op_id) =
+                super::accepted_operation_id(&body_json).and_then(|s| s.parse::<Uuid>().ok())
         {
             let record = idb::NewRecord {
                 caller: &caller,

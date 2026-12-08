@@ -1,6 +1,6 @@
 //! What a Gateway restart does to an Operation it does not resume.
 //!
-//! Only the five long jobs resume ([`super::DURABLE`]). Every other Operation is short: it runs in its task, holds any
+//! Only durable jobs resume ([`super::DURABLE`]). Every other Operation is short: it runs in its task, holds any
 //! secret only there, and a restart ends it `failed` with [`ERROR`], so its caller runs it again. Its records then take
 //! the state its own failure path writes, so nothing stays `pending` or `removing` and a retry is admitted: a role
 //! turns `failed`, a removal gives back the status the record had, a Tool or Schedule records the failed step.

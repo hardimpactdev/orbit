@@ -675,6 +675,7 @@ mod tests {
             "ALTER TABLE websocket_nodes ADD COLUMN certificate TEXT NOT NULL DEFAULT ''".to_owned(),
             "DROP TABLE fleet_ca".to_owned(),
             "DROP TABLE node_pki".to_owned(),
+            "DROP TABLE gateway_releases".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE probe_project_settings".to_owned(),
             "DROP TABLE probe_secrets".to_owned(),

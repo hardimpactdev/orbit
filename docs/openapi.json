@@ -19,7 +19,328 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "The Gateway is serving HTTP."
+            "description": "The Gateway is serving HTTP. The body reports status and the serving build version."
+          }
+        }
+      }
+    },
+    "/api/v1/gateway/releases": {
+      "get": {
+        "operationId": "gateway-release-list",
+        "summary": "List Gateway releases",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Lists the 50 newest Gateway release records in descending record order, including queued and running releases.",
+        "responses": {
+          "200": {
+            "description": "Gateway release records.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/GatewayRelease"
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "request_id"
+                      ],
+                      "properties": {
+                        "request_id": {
+                          "type": "string",
+                          "format": "uuid"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "post": {
+        "operationId": "gateway-release-deploy",
+        "summary": "Deploy a Gateway release",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Starts a gateway.release Operation for a full commit SHA. The managed Gateway reads the binary and expected SHA-256 from the host's staged artifacts, takes a SQLite backup, and switches in a transient systemd unit. An unsuccessful boot automatically switches back to the previous binary.",
+        "responses": {
+          "202": {
+            "description": "The queued release record with the gateway.release Operation ID in phases.run. With Idempotency-Key, a retry returns the existing record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/GatewayRelease"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "request_id"
+                      ],
+                      "properties": {
+                        "request_id": {
+                          "type": "string",
+                          "format": "uuid"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "A release is in progress (gateway.release_in_progress), the Gateway does not run from a managed release (gateway.release_not_adopted), the requested release is already current (gateway.release_already_current), or the rollback target or requested backup is unavailable (gateway.release_not_prepared).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid commit (gateway.release_commit_invalid) or invalid request body (validation.failed).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "commit": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  },
+                  "reconcile": {
+                    "type": "boolean",
+                    "const": false,
+                    "default": false,
+                    "description": "Native Gateway releases accept false."
+                  }
+                },
+                "required": [
+                  "commit"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/gateway/releases/{release}": {
+      "get": {
+        "operationId": "gateway-release-show",
+        "summary": "Show a Gateway release",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Returns the release record by numeric record ID or the newest record whose commit matches the given SHA prefix.",
+        "responses": {
+          "200": {
+            "description": "Gateway release.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/GatewayRelease"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "request_id"
+                      ],
+                      "properties": {
+                        "request_id": {
+                          "type": "string",
+                          "format": "uuid"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No matching release (gateway.release_not_found).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid release selector (gateway.release_id_invalid).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "release",
+            "in": "path",
+            "required": true,
+            "description": "A numeric record ID or 7 to 40 hexadecimal digits of the commit.",
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:[1-9][0-9]{0,5}|[0-9a-fA-F]{7,40})$"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/gateway/releases/{release}/rollback": {
+      "post": {
+        "operationId": "gateway-release-rollback",
+        "summary": "Roll back the Gateway",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Starts a gateway.release Operation to the previous kept release. The default retains the live database. Request restore_database to restore the previous release's backup, using the same APP_KEY and NATS seed.",
+        "responses": {
+          "202": {
+            "description": "The queued release record with the gateway.release Operation ID in phases.run. With Idempotency-Key, a retry returns the existing record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/GatewayRelease"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "request_id"
+                      ],
+                      "properties": {
+                        "request_id": {
+                          "type": "string",
+                          "format": "uuid"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "A release is in progress (gateway.release_in_progress), the Gateway does not run from a managed release (gateway.release_not_adopted), the requested release is already current (gateway.release_already_current), or the rollback target or requested backup is unavailable (gateway.release_not_prepared).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid release ID (gateway.release_id_invalid) or invalid request body (validation.failed).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "release",
+            "in": "path",
+            "required": true,
+            "description": "Twelve lowercase hexadecimal digits of the previous release.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{12}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "restore_database": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Explicitly restore the kept backup of the previous release."
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -12900,6 +13221,149 @@
           }
         }
       },
+      "GatewayRelease": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "release": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{12}$"
+          },
+          "sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "requested": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string",
+            "enum": [
+              "deploy",
+              "rollback"
+            ]
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "verified",
+              "switched_back",
+              "failed"
+            ]
+          },
+          "finished": {
+            "type": "boolean"
+          },
+          "migrations_ran": {
+            "type": "boolean",
+            "description": "Indicates a separate release migration phase. The native Gateway applies expand-only migrations during startup."
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "cleanup_paused": {
+            "type": "boolean"
+          },
+          "snapshot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous": {
+            "type": "string"
+          },
+          "phases": {
+            "type": "object",
+            "required": [
+              "run"
+            ],
+            "properties": {
+              "run": {
+                "type": "object",
+                "required": [
+                  "operation_id",
+                  "status"
+                ],
+                "properties": {
+                  "operation_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "ID of the durable gateway.release Operation."
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "queued",
+                      "running",
+                      "succeeded",
+                      "failed"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "type": "integer"
+          },
+          "alert": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "release",
+          "sha",
+          "requested",
+          "trigger",
+          "force",
+          "outcome",
+          "finished",
+          "migrations_ran",
+          "retryable",
+          "cleanup_paused",
+          "snapshot",
+          "previous",
+          "phases",
+          "error_code",
+          "message",
+          "duration_ms",
+          "alert",
+          "created_at",
+          "updated_at"
+        ]
+      },
       "GatewayStatus": {
         "type": "object",
         "required": [
@@ -12913,7 +13377,7 @@
         "properties": {
           "version": {
             "type": "string",
-            "description": "Gateway package version.",
+            "description": "Full build commit for a managed release, or the package version for a development build.",
             "example": "0.1.0"
           },
           "started_at": {

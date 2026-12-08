@@ -499,10 +499,49 @@ fn spawn_job(operation: Uuid, job: impl Future<Output = ()> + Send + 'static) {
 }
 
 async fn finish(op: &mut Operation, outcome: JobResult) {
+    if op.kind == crate::gateway_release::KIND {
+        if let Err(err) = finish_gateway_release(op, outcome).await {
+            tracing::error!(%err, id = %op.id, "store Gateway release outcome");
+        }
+        return;
+    }
     conclude(op, outcome);
     if let Err(err) = db::finish_operation(op).await {
         tracing::error!(%err, id = %op.id, "store operation outcome");
     }
+}
+
+/// The release and its Operation settle together, including the swap outcome when it failed.
+async fn finish_gateway_release(op: &mut Operation, outcome: JobResult) -> db::Result<()> {
+    use crate::gateway_release::{Outcome, ResultRecord, records};
+
+    let result: ResultRecord = match outcome {
+        Ok(value) => {
+            serde_json::from_value(value).map_err(|err| laravel::Error::msg(err.to_string()))?
+        }
+        Err(err) => ResultRecord::failed("gateway.release_failed", err),
+    };
+    let value = json!(result);
+    if result.outcome == Outcome::Verified {
+        conclude(op, Ok(value));
+    } else {
+        let code = result
+            .error_code
+            .as_deref()
+            .unwrap_or("gateway.release_failed");
+        let message = result
+            .message
+            .as_deref()
+            .unwrap_or("Gateway release failed.");
+        conclude(op, Err(format!("{code}: {message}")));
+        op.result = Some(value);
+    }
+    let finished = op.finished_at.unwrap_or_else(Utc::now);
+    db::transaction(async |_| {
+        records::finish(op.id, &result, finished).await?;
+        db::finish_operation_in_tx(op).await
+    })
+    .await
 }
 
 /// Ends `op` with its job's outcome and logs it. Failure text and the named command-output fields in
@@ -535,16 +574,16 @@ fn conclude(op: &mut Operation, outcome: JobResult) {
     tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, status = op.status.as_str(), error = ?op.error, "operation finished");
 }
 
-/// The Operation kinds a Gateway restart resumes: the long jobs. Each rebuilds its job from its input, its recorded
-/// steps and the records, the secrets it needs included (encrypted columns, fresh tokens), and sends its orders again
-/// under the ids they had, so the agent answers what already ran from its journal. Every other kind is short: a restart
-/// ends it `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 5] = [
+/// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
+/// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
+/// Every other kind ends at restart as `failed` ([`interrupt`]).
+pub const DURABLE: [&str; 6] = [
     kind::NODE_ADD,
     instances::CREATE,
     instances::DEPLOY,
     transfer::TRANSFER,
     kind::NODE_CONVERGE,
+    crate::gateway_release::KIND,
 ];
 
 /// The job of a running durable Operation ([`DURABLE`]), rebuilt from what the Operation stored. None for a short
@@ -599,6 +638,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             Box::pin(async move { transfer::transfer(s, plan).await })
         }
         kind::NODE_CONVERGE => return converge::resume(state, op),
+        crate::gateway_release::KIND => crate::gateway_release::job(s.release, op.id),
         _ => return None,
     })
 }

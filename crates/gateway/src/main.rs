@@ -10,6 +10,7 @@ mod db;
 mod extension_host;
 mod extensions;
 mod firewall;
+mod gateway_release;
 mod github;
 mod import;
 mod locks;
@@ -60,6 +61,7 @@ pub struct Config {
     pub hibernation: operations::idle::Settings,
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
+    release_keep: usize,
 }
 
 /// The name and WireGuard address configured for the host that serves the Gateway.
@@ -172,6 +174,11 @@ impl Config {
             realtime_url.as_deref(),
             wireguard_port,
         )?;
+        let release_keep = var("ORBIT_GATEWAY_RELEASE_KEEP", "3")
+            .parse::<usize>()
+            .ok()
+            .filter(|&keep| keep >= 2)
+            .context("ORBIT_GATEWAY_RELEASE_KEEP must be an integer of at least 2")?;
         Ok(Self {
             bootstrap: bootstrap::Settings {
                 agent_nats_url,
@@ -196,6 +203,7 @@ impl Config {
             realtime_url,
             hibernation: operations::idle::Settings::from_env(|name| std::env::var(name).ok())?,
             github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
+            release_keep,
         })
     }
 
@@ -286,6 +294,7 @@ pub struct AppState {
     pub events: realtime::Outbox,
     /// Configured ports used by the deny guard and managed list.
     pub firewall_ports: firewall::GatewayPorts,
+    pub(crate) release: gateway_release::Settings,
 }
 
 impl AppState {
@@ -325,6 +334,11 @@ impl AppState {
             github_api: config.github_api.as_str().into(),
             events: realtime::Outbox::default(),
             firewall_ports: config.firewall_ports,
+            release: gateway_release::Settings::from_config(
+                &config.db_path,
+                &config.listen,
+                config.release_keep,
+            )?,
         })
     }
 }
@@ -369,11 +383,21 @@ impl AppState {
             github_api: github::DEFAULT_API.into(),
             events: realtime::Outbox::default(),
             firewall_ports: firewall::GatewayPorts::default(),
+            release: gateway_release::Settings::from_config("unused.db", "127.0.0.1:8080", 3)
+                .unwrap(),
         }
     }
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(gateway_release::SWAP_ARG))
+    {
+        return match std::env::args_os().nth(2) {
+            Some(plan) => gateway_release::run_helper(std::path::Path::new(&plan)),
+            None => ExitCode::FAILURE,
+        };
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("import")) {
         return project_import::run();
     }

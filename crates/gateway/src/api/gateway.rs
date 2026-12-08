@@ -43,7 +43,7 @@ async fn status(state: Inject<AppState>) -> ApiResult {
     };
     let nats_connected = state.nats.connection_state() == async_nats::connection::State::Connected;
     Ok(data(json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::gateway_release::VERSION,
         "started_at": state.started_at,
         "uptime_secs": (now - state.started_at).num_seconds(),
         "nats_connected": nats_connected,

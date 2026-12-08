@@ -8,6 +8,7 @@ pub(crate) mod databases;
 pub(crate) mod extensions;
 mod firewall_rules;
 mod gateway;
+mod gateway_releases;
 pub(crate) mod github;
 mod github_token;
 pub(crate) mod idempotency;
@@ -84,7 +85,10 @@ pub fn routes(route: &mut Router) {
     let mut operations = Vec::new();
     let mut api = Api::new(route, &mut operations, "");
     api.get("gateway:health", "/health", async || {
-        Json(json!({"status": "ok"}))
+        Json(crate::gateway_release::Health {
+            status: "ok".into(),
+            version: crate::gateway_release::VERSION.into(),
+        })
     });
     api.http_only("gateway:health");
     // The GitHub callbacks verify their own state or webhook signature.
@@ -102,6 +106,7 @@ pub fn routes(route: &mut Router) {
             activity::routes(route);
             realtime::routes(route);
             gateway::routes(route);
+            gateway_releases::routes(route);
             github::routes(route);
             github_token::routes(route);
             nodes::routes(route);
@@ -370,6 +375,13 @@ pub fn data<T: serde::Serialize>(value: T) -> Json<serde_json::Value> {
 /// Wraps a page as `{"data": [...], "meta": {"next_cursor": ...}}`.
 pub fn page<T: serde::Serialize>(items: T, next_cursor: Option<String>) -> Json<serde_json::Value> {
     Json(json!({ "data": items, "meta": {"next_cursor": next_cursor} }))
+}
+
+/// Release admissions return a release record whose run phase links the Operation.
+fn accepted_operation_id(body: &serde_json::Value) -> Option<&str> {
+    body["data"]["id"]
+        .as_str()
+        .or_else(|| body["data"]["phases"]["run"]["operation_id"].as_str())
 }
 
 /// The answer to a start: 202 with the Operation.

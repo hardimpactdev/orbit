@@ -1,0 +1,294 @@
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Extension, Path, rejection::JsonRejection},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use laravel::container::Inject;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{ApiError, ApiResult, audit::RequestId, optional_json};
+use crate::{
+    AppState, access,
+    gateway_release::{
+        self as release, Outcome, is_hex,
+        records::{self, Record, Trigger},
+        release_id,
+    },
+    operations,
+};
+
+pub(super) fn routes(route: &mut super::Api<'_>) {
+    route.get("gateway:release:list", "/gateway/releases", list);
+    route.get("gateway:release:show", "/gateway/releases/{release}", show);
+    route.post("gateway:release:deploy", "/gateway/releases", deploy);
+    route.post(
+        "gateway:release:rollback",
+        "/gateway/releases/{release}/rollback",
+        rollback,
+    );
+}
+
+fn view(rec: Record) -> Value {
+    let finished = rec.outcome.finished();
+    json!({
+        "id": rec.id,
+        "release": release_id(&rec.sha),
+        "sha": rec.sha,
+        "requested": match rec.trigger {
+            Trigger::Deploy => rec.sha.as_str(),
+            Trigger::Rollback => release_id(&rec.sha),
+        },
+        "trigger": rec.trigger,
+        "force": rec.trigger == Trigger::Rollback,
+        "outcome": rec.outcome,
+        "finished": finished,
+        "migrations_ran": false,
+        "retryable": finished && rec.outcome != Outcome::Verified,
+        "cleanup_paused": false,
+        "snapshot": rec.snapshot,
+        "previous": release_id(&rec.previous),
+        "phases": {"run": {
+            "operation_id": rec.operation_id,
+            "status": match rec.outcome {
+                Outcome::Queued => "queued",
+                Outcome::Running => "running",
+                Outcome::Verified => "succeeded",
+                Outcome::SwitchedBack | Outcome::Failed => "failed",
+            }
+        }},
+        "error_code": rec.error_code,
+        "message": rec.message,
+        "duration_ms": (rec.updated_at - rec.created_at).num_milliseconds(),
+        "alert": null,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+    })
+}
+
+fn response(data: Value, request_id: &RequestId, status: StatusCode) -> Response {
+    (
+        status,
+        Json(json!({"data": data, "meta": {"request_id": request_id.0}})),
+    )
+        .into_response()
+}
+
+pub(super) async fn replay(id: Uuid, request_id: &RequestId) -> ApiResult<Response> {
+    let rec = records::by_operation(id).await?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Stored Gateway release is missing.",
+        )
+    })?;
+    Ok(response(view(rec), request_id, StatusCode::ACCEPTED))
+}
+
+async fn list(Extension(request_id): Extension<RequestId>) -> ApiResult<Response> {
+    let items = records::list().await?.into_iter().map(view).collect();
+    Ok(response(Value::Array(items), &request_id, StatusCode::OK))
+}
+
+async fn show(
+    Path(selector): Path<String>,
+    Extension(request_id): Extension<RequestId>,
+) -> ApiResult<Response> {
+    let selector = selector.trim().to_ascii_lowercase();
+    let rec = if selector.len() <= 6
+        && matches!(selector.as_bytes().first(), Some(b'1'..=b'9'))
+        && selector.bytes().all(|b| b.is_ascii_digit())
+    {
+        // At most six ASCII digits.
+        records::by_id(selector.parse().expect("a six-digit positive record ID")).await?
+    } else if (7..=40).contains(&selector.len()) && is_hex(&selector, selector.len()) {
+        records::by_sha(&selector).await?
+    } else {
+        return Err(invalid_id(
+            "Name a release by its record ID or by a hex SHA of 7 to 40 characters.",
+        ));
+    };
+    let rec = rec.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "gateway.release_not_found",
+            "No release record matches the selector.",
+        )
+    })?;
+    Ok(response(view(rec), &request_id, StatusCode::OK))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Deploy {
+    #[serde(default)]
+    commit: String,
+    #[serde(default)]
+    reconcile: bool,
+}
+
+async fn deploy(
+    state: Inject<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    body: Result<Json<Deploy>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(body) = body?;
+    if !is_hex(&body.commit, 40) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "gateway.release_commit_invalid",
+            "The commit must be a full 40-character lowercase Git SHA.",
+        ));
+    }
+    if body.reconcile {
+        return Err(ApiError::validation(
+            "reconcile",
+            "Native Gateway releases do not use workflow reconciliation.",
+        ));
+    }
+    start(&state, &request_id, Request::Deploy(body.commit)).await
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rollback {
+    #[serde(default)]
+    restore_database: bool,
+}
+
+async fn rollback(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+    Extension(request_id): Extension<RequestId>,
+    bytes: Bytes,
+) -> ApiResult<Response> {
+    if !is_hex(&id, 12) {
+        return Err(invalid_id(
+            "Name a retained release by its 12-character release ID.",
+        ));
+    }
+    // Older clients send an empty JSON array for a command without inputs.
+    let body: Rollback = if std::str::from_utf8(&bytes).is_ok_and(|text| text.trim() == "[]") {
+        Rollback::default()
+    } else {
+        optional_json(&bytes)?
+    };
+    start(&state, &request_id, Request::Rollback(id, body)).await
+}
+
+enum Request {
+    Deploy(String),
+    Rollback(String, Rollback),
+}
+
+async fn start(state: &AppState, request_id: &RequestId, request: Request) -> ApiResult<Response> {
+    let (op, record) = super::transaction(async || {
+        if records::active().await? {
+            return Err(ApiError::conflict(
+                "gateway.release_in_progress",
+                "Another Gateway release is queued or running.",
+            ));
+        }
+        let current = state.release.current().map_err(|err| {
+            tracing::debug!(%err, "Gateway release layout unavailable");
+            not_adopted()
+        })?;
+        let serving = access::gateway_node(state).await?.ok_or_else(not_adopted)?;
+        let (target, trigger, restore_from) = match request {
+            Request::Deploy(commit) => {
+                if commit == current.commit {
+                    return Err(already_current());
+                }
+                (commit, Trigger::Deploy, None)
+            }
+            Request::Rollback(id, body) => {
+                if id == release_id(&current.commit) {
+                    return Err(already_current());
+                }
+                let last = records::verified(&current.commit)
+                    .await?
+                    .ok_or_else(not_prepared)?;
+                if id != release_id(&last.previous) {
+                    return Err(not_prepared());
+                }
+                let target = state.release.version(&id).map_err(|_| not_prepared())?;
+                if target.commit != last.previous {
+                    return Err(not_prepared());
+                }
+                let snapshot = if body.restore_database {
+                    Some(
+                        last.snapshot
+                            .filter(|p| p.is_dir())
+                            .ok_or_else(not_prepared)?,
+                    )
+                } else {
+                    None
+                };
+                (target.commit, Trigger::Rollback, snapshot)
+            }
+        };
+        Ok(records::admit(
+            &serving,
+            records::Admission {
+                commit: &target,
+                trigger,
+                previous: &current.commit,
+                restore_from,
+            },
+        )
+        .await?)
+    })
+    .await?;
+    let mut response = response(view(record), request_id, StatusCode::ACCEPTED);
+    response.extensions_mut().insert(Admitted {
+        state: state.clone(),
+        operation: op,
+    });
+    Ok(response)
+}
+
+/// Starts after the outer middleware has saved the accepted record's activity and replay key.
+#[derive(Clone)]
+pub(super) struct Admitted {
+    state: AppState,
+    operation: crate::db::Operation,
+}
+
+impl Admitted {
+    pub fn start(self) {
+        let job = release::job(self.state.release.clone(), self.operation.id);
+        operations::run(&self.state, self.operation, |_| job);
+    }
+}
+
+fn invalid_id(message: &'static str) -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "gateway.release_id_invalid",
+        message,
+    )
+}
+
+fn not_adopted() -> ApiError {
+    ApiError::conflict(
+        "gateway.release_not_adopted",
+        "The Gateway is not running from a managed release.",
+    )
+}
+
+fn not_prepared() -> ApiError {
+    ApiError::conflict(
+        "gateway.release_not_prepared",
+        "The requested release is not the previous kept release, or its requested backup is unavailable.",
+    )
+}
+
+fn already_current() -> ApiError {
+    ApiError::conflict(
+        "gateway.release_already_current",
+        "The release is already current.",
+    )
+}

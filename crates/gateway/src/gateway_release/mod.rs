@@ -1,0 +1,259 @@
+//! Native Gateway releases. The SQLite record admits one Operation, and the old binary's
+//! transient unit owns the switch until it publishes a durable result.
+
+mod backup;
+mod install;
+pub(crate) mod records;
+mod swap;
+
+use std::fs;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result, ensure};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::operations::{Job, db_err};
+
+pub(crate) use install::{Version, is_hex, release_id};
+
+pub(crate) const KIND: &str = "gateway.release";
+pub(crate) const SWAP_ARG: &str = swap::ARG;
+pub(crate) use swap::main as run_helper;
+
+pub(crate) const VERSION: &str = match option_env!("ORBIT_GATEWAY_BUILD_COMMIT") {
+    Some(commit) => commit,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Health {
+    pub status: String,
+    pub version: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct Settings {
+    root: PathBuf,
+    database: PathBuf,
+    health_url: String,
+    keep: usize,
+}
+
+impl Settings {
+    pub fn from_config(db: &str, listen: &str, keep: usize) -> Result<Self> {
+        let (host, port) = crate::app::listen_address(listen)?;
+        let host = match host.as_str() {
+            "0.0.0.0" => "127.0.0.1".into(),
+            "::" => "[::1]".into(),
+            host if host.contains(':') => format!("[{host}]"),
+            _ => host,
+        };
+        Ok(Self {
+            root: "/opt/orbit-gateway".into(),
+            database: std::path::absolute(db)?,
+            health_url: format!("http://{host}:{port}/health"),
+            keep,
+        })
+    }
+
+    pub fn current(&self) -> Result<Version> {
+        ensure!(
+            cfg!(target_os = "linux"),
+            "Gateway releases require Linux systemd"
+        );
+        let current = install::current(&self.root)?;
+        let binary = install::binary(&self.root, &current.commit).canonicalize()?;
+        ensure!(
+            current.commit == VERSION && std::env::current_exe()?.canonicalize()? == binary,
+            "the Gateway is not running from the selected release"
+        );
+        Ok(current)
+    }
+
+    pub fn version(&self, id: &str) -> Result<Version> {
+        install::read_version(&self.root, id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    Queued,
+    Running,
+    Verified,
+    SwitchedBack,
+    Failed,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Verified => "verified",
+            Self::SwitchedBack => "switched_back",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(outcome: &str) -> Option<Self> {
+        [
+            Self::Queued,
+            Self::Running,
+            Self::Verified,
+            Self::SwitchedBack,
+            Self::Failed,
+        ]
+        .into_iter()
+        .find(|value| value.as_str() == outcome)
+    }
+
+    pub fn finished(self) -> bool {
+        !matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+/// Persisted by the helper, then copied to the Operation and the release record together.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ResultRecord {
+    pub outcome: Outcome,
+    pub error_code: Option<String>,
+    pub message: Option<String>,
+    pub snapshot: Option<PathBuf>,
+}
+
+impl ResultRecord {
+    fn verified(snapshot: PathBuf) -> Self {
+        Self {
+            outcome: Outcome::Verified,
+            error_code: None,
+            message: None,
+            snapshot: Some(snapshot),
+        }
+    }
+
+    fn error(outcome: Outcome, code: &str, message: String, snapshot: Option<PathBuf>) -> Self {
+        Self {
+            outcome,
+            error_code: Some(code.to_owned()),
+            message: Some(orbit_redact::redact_credentials(&message)),
+            snapshot,
+        }
+    }
+
+    pub fn failed(code: &str, message: String) -> Self {
+        Self::error(Outcome::Failed, code, message, None)
+    }
+}
+
+async fn prepare(settings: &Settings, rec: &records::Record) -> Result<swap::Plan> {
+    ensure!(
+        is_hex(&rec.sha, 40) && is_hex(&rec.previous, 40),
+        "invalid recorded release commit"
+    );
+    let root = settings.root.clone();
+    let sha = rec.sha.clone();
+    let trigger = rec.trigger;
+    tokio::task::spawn_blocking(move || match trigger {
+        records::Trigger::Deploy => install::stage(&root, &sha),
+        records::Trigger::Rollback => {
+            let version = install::read_version(&root, release_id(&sha))?;
+            ensure!(version.commit == sha, "the rollback version changed");
+            install::verify(&install::binary(&root, &sha), &version.sha256)
+        }
+    })
+    .await??;
+
+    let snapshot = settings
+        .root
+        .join(release_id(&rec.previous))
+        .join("backups")
+        .join(rec.operation_id.to_string());
+    backup::snapshot(&snapshot)
+        .await
+        .context("back up the Gateway database")?;
+    if let Some(source) = &rec.restore_from {
+        backup::check_restore(source, &snapshot).context("check the previous release backup")?;
+    }
+    let plan = swap::Plan {
+        operation: rec.operation_id,
+        root: settings.root.clone(),
+        previous: rec.previous.clone(),
+        target: rec.sha.clone(),
+        snapshot,
+        restore_from: rec.restore_from.clone(),
+        database: settings.database.canonicalize()?,
+        health_url: settings.health_url.clone(),
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(swap::journal(&settings.root, rec.operation_id))?;
+    install::write_json(&swap::plan_path(&settings.root, rec.operation_id), &plan)?;
+    Ok(plan)
+}
+
+async fn release(settings: &Settings, rec: &records::Record) -> ResultRecord {
+    let path = swap::plan_path(&settings.root, rec.operation_id);
+    let plan = match install::read_json(&path) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => match prepare(settings, rec).await {
+            Ok(plan) => plan,
+            Err(err) => {
+                return ResultRecord::failed("gateway.release_prepare_failed", format!("{err:#}"));
+            }
+        },
+        Err(err) => {
+            return ResultRecord::failed("gateway.release_journal_invalid", format!("{err:#}"));
+        }
+    };
+    let result = match swap::dispatch(&plan).await {
+        Ok(result) => result,
+        Err(err) => ResultRecord::error(
+            Outcome::Failed,
+            "gateway.release_swap_failed",
+            format!("{err:#}"),
+            Some(plan.snapshot.clone()),
+        ),
+    };
+    if let Err(err) = retain(settings, rec, result.outcome).await {
+        tracing::warn!(operation = %rec.operation_id, %err, "could not prune Gateway releases");
+    }
+    result
+}
+
+async fn retain(settings: &Settings, rec: &records::Record, outcome: Outcome) -> Result<()> {
+    let way_back;
+    let pinned = match outcome {
+        Outcome::Verified => [rec.sha.as_str(), rec.previous.as_str()],
+        Outcome::SwitchedBack => {
+            way_back = records::verified(&rec.previous)
+                .await
+                .map_err(|err| anyhow::anyhow!("{err}"))?
+                .map(|last| last.previous);
+            [
+                rec.previous.as_str(),
+                way_back.as_deref().unwrap_or(&rec.previous),
+            ]
+        }
+        _ => return Ok(()),
+    };
+    let installed = records::retained_order()
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    install::prune(&settings.root, pinned, &installed, settings.keep)
+}
+
+pub(crate) fn job(settings: Settings, id: Uuid) -> Job {
+    Box::pin(async move {
+        let rec = records::by_operation(id)
+            .await
+            .map_err(db_err)?
+            .ok_or("Gateway release record is missing")?;
+        records::mark_running(id).await.map_err(db_err)?;
+        let result = release(&settings, &rec).await;
+        serde_json::to_value(result).map_err(|err| err.to_string())
+    })
+}

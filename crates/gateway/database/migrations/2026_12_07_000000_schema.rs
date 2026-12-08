@@ -648,6 +648,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     ensure_node_access(tx).await?;
     ensure_conn_held_sessions(tx).await?;
     ensure_operation_error_code(tx).await?;
+    ensure_gateway_releases(tx).await?;
     ensure_audit_scrub(tx).await
 }
 
@@ -668,6 +669,36 @@ async fn ensure_operation_error_code(tx: &mut AnyTransaction<'_>) -> laravel::Re
         .bind(orbit_proto::ACTION_FAILED)
         .statement()
         .await?;
+    Ok(())
+}
+
+/// Adds the release journal to fresh and already migrated Gateways.
+async fn ensure_gateway_releases(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.query(
+        "CREATE TABLE IF NOT EXISTS gateway_releases (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            operation_id TEXT NOT NULL UNIQUE REFERENCES operations (id),
+            sha TEXT NOT NULL CHECK (length(sha) = 40 AND sha NOT GLOB '*[^0-9a-f]*'),
+            trigger TEXT NOT NULL CHECK (trigger IN ('deploy', 'rollback')),
+            previous TEXT NOT NULL CHECK (length(previous) = 40 AND previous NOT GLOB '*[^0-9a-f]*'),
+            restore_from TEXT,
+            outcome TEXT NOT NULL DEFAULT 'queued'
+                CHECK (outcome IN ('queued', 'running', 'verified', 'switched_back', 'failed')),
+            snapshot TEXT,
+            error_code TEXT,
+            message TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .statement()
+    .await?;
+    tx.query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS gateway_release_active ON gateway_releases (1)
+         WHERE outcome IN ('queued', 'running')",
+    )
+    .statement()
+    .await?;
     Ok(())
 }
 

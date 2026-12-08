@@ -17,6 +17,9 @@ use crate::db::{self, activities::NewActivity};
 use super::ApiError;
 
 /// The header that carries a request's id, both ways.
+#[derive(Clone)]
+pub(super) struct RequestId(pub String);
+
 pub const REQUEST_ID_HEADER: &str = "x-orbit-request-id";
 
 /// A request body larger than this is not read into the row's properties.
@@ -296,7 +299,7 @@ impl Call<'_> {
             return Ok(());
         }
         let operation_id = if status == StatusCode::ACCEPTED {
-            body["data"]["id"].as_str().map(str::to_owned)
+            super::accepted_operation_id(body).map(str::to_owned)
         } else {
             None
         };
@@ -344,6 +347,7 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
         .current_route()
         .map(|r| (r.uri().to_owned(), r.params().to_vec()));
     let mut http = request.into_http();
+    http.extensions_mut().insert(RequestId(request_id.clone()));
     let method = http.method().clone();
     let path = http.uri().path().to_owned();
     let command = route
@@ -420,6 +424,12 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     }
     .record(status, &body)
     .await;
+    if let Some(release) = response
+        .extensions_mut()
+        .remove::<super::gateway_releases::Admitted>()
+    {
+        release.start();
+    }
     laravel::http::Response::from_http(response)
 }
 
