@@ -5,8 +5,9 @@ records each change. It runs as a Conn right panel (`conn-panel.json`, id `orbit
 It only reads; it starts nothing.
 
 ```
-browser / Conn panel ── GET /api/v1/* ──> server.ts ── + bearer ──> Gateway API
-                    └── ws /realtime ───> server.ts ── CONNECT + token ──> Gateway NATS (WebSocket or plain port)
+browser / Conn panel ── GET /api/v1/* ───────────> server.ts ── WireGuard peer ──> Gateway API
+                    ├── POST /api/v1/realtime/auth -> server.ts ── WireGuard peer ──> Gateway API (15 min grant)
+                    └── ws /realtime ────────────> server.ts ── CONNECT + grant ───> Gateway NATS (WebSocket)
 ```
 
 The HUD reads the lists of `dev/hud-api.md`, then subscribes once to `<prefix>.events.>` and replaces each record
@@ -18,23 +19,24 @@ The page's place (section and open record) lives in the URL hash. A tab click, a
 back button and browser back/forward all move it the same way, so the highlighted tab is always the section shown.
 The highlight moves at once, and the tab strip scrolls the active tab into view.
 
-`server.ts` holds the Gateway's token. It forwards only `GET` and `HEAD` under `/api/`, and adds the token to the
-page's NATS `CONNECT` on `/realtime`, so the page never holds a secret. The Gateway's NATS auth callout gives that
-connection subscribe-only access to record events.
+`server.ts` runs on a node the Gateway recognizes by its WireGuard peer address. It forwards only `GET` and `HEAD`
+under `/api/` plus same-origin `POST /api/v1/realtime/auth` requests (which mint a 15-minute peer-bound NATS WebSocket
+grant), and relays `/realtime` WebSocket frames to the NATS WebSocket listener. The Gateway's NATS auth callout gives
+that connection subscribe-only access to record events until the grant expires.
 
 ## Run it
 
 ```sh
 bun install
 bun run build
-ORBIT_GATEWAY_URL=https://<gateway>:8080 ORBIT_TOKEN=... bun run serve     # http://127.0.0.1:5207
+ORBIT_GATEWAY_URL=https://<gateway>:8080 bun run serve     # http://127.0.0.1:5207
 ```
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ORBIT_GATEWAY_URL` | required | The Gateway's API origin. |
-| `ORBIT_TOKEN` | required | The Gateway's API bearer token. Put it in the environment, never in an argument. |
-| `ORBIT_HUD_NATS_URL` | the Gateway's `realtime:show` `url` | Where the relay connects: a `ws://` or `wss://` NATS WebSocket listener, or `nats://host:port`, the plain NATS port, as a native client does. |
+| `ORBIT_GATEWAY_URL` | required | The Gateway's API origin. Run the HUD server on a host admitted by WireGuard peer address. |
+| `ORBIT_HUD_ORIGIN` | request origin | The HUD's public origin when a reverse proxy changes the request scheme or host (used to check same-origin `POST /api/v1/realtime/auth` calls). |
+| `ORBIT_HUD_NATS_URL` | the Gateway's `realtime:show` `url` | Where the relay connects: a `ws://` or `wss://` NATS WebSocket listener. |
 | `HOST`, `PORT` | `127.0.0.1`, `5207` | Where the server listens. |
 
 The relay needs a NATS to reach: the Gateway's `ORBIT_REALTIME_URL` with a NATS WebSocket listener (see

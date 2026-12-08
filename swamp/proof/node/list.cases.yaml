@@ -1,6 +1,6 @@
 # Swamp proof cases for Slice 1 `node` family: `node:list`.
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/node/list.cases.yaml.
-# Adapted to Orbit Omega: node names (not numeric ids), NATS/seal keys, bearer token auth (drops PHP CLI & grant matrix quirks).
+# Adapted to Orbit Omega: node names (not numeric ids), NATS/seal keys, WireGuard peer auth (drops PHP CLI & grant matrix quirks).
 command: node:list
 chart: node/list
 target: gateway

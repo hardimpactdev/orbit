@@ -1,6 +1,7 @@
 # Orbit HUD: the live read API
 
-The contract Orbit HUD builds on. Every call takes `Authorization: Bearer <ORBIT_TOKEN>`. Answers are
+The contract Orbit HUD builds on. The Gateway identifies callers by their WireGuard peer address and node access grants
+(no bearer token). Answers are
 `{"data": ...}`; lists add `"meta": {"next_cursor": ...}` (pass it back as `cursor`; `null` on the last page).
 Errors are `{"error": {"code", "message", "details?"}}` (`validation.failed` includes per-field `details`). The full schemas are in `docs/openapi.json`.
 
@@ -29,14 +30,17 @@ Activity lists changes and failures; a successful read appears only with `includ
 {"data": {"url": "wss://gateway.omega:4223", "subject": "omega.events.>", "events": ["node.created", "..."]}}
 ```
 
-Connect to `url` with NATS (nats.ws in a browser), the API bearer token as the NATS `token`, and subscribe to
-`subject`. The connection may subscribe only to that subject and publish nothing; a wrong token is refused. The
-user expires after one hour and reconnects through the same check. `url` is `null` until the Gateway has
-`ORBIT_REALTIME_URL`.
+Mint a 15-minute peer-bound NATS WebSocket grant with `POST /api/v1/realtime/auth` (returns
+`{"data": {"token": "...", "expires_at": <unix seconds>}}` with `Cache-Control: no-store`), then connect to `url` with
+NATS (`nats.ws` in a browser), pass that grant as `token`, and subscribe to `subject`. The connection may subscribe
+only to that subject and publish nothing; an invalid, expired, or wrong-peer grant is refused. When the grant expires
+after 15 minutes, mint a fresh grant through `POST /api/v1/realtime/auth` and reconnect. `url` is `null` until the
+Gateway has `ORBIT_REALTIME_URL`.
 
 ```js
 import { connect } from "nats.ws";
-const nc = await connect({ servers: url, token: bearer });
+const { data: { token } } = await fetch("/api/v1/realtime/auth", { method: "POST" }).then((r) => r.json());
+const nc = await connect({ servers: url, token });
 for await (const m of nc.subscribe(subject)) apply(JSON.parse(new TextDecoder().decode(m.data)));
 ```
 
@@ -77,4 +81,4 @@ websocket { listen: "0.0.0.0:4223", tls { cert_file: "...", key_file: "..." } }
 ```
 
 Use `no_tls: true` instead of `tls` only on a LAN test setup. Then set `ORBIT_REALTIME_URL=wss://<host>:4223` on the
-Gateway. A native client may use the plain NATS port with the same token.
+Gateway. Realtime grants are admitted only on the NATS WebSocket listener, not on the plain NATS port.

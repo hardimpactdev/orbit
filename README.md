@@ -27,7 +27,8 @@ umask 077
 cat > .local/gateway.env <<EOF
 APP_KEY=base64:$(head -c 32 /dev/urandom | base64)
 ORBIT_NATS_SEED=base64:$(head -c 32 /dev/urandom | base64)
-ORBIT_TOKEN=devtoken
+ORBIT_SERVING_NODE=local
+ORBIT_SERVING_ADDRESS=127.0.0.1
 ORBIT_DB=.local/orbit.db
 ORBIT_LISTEN=127.0.0.1:8080
 EOF
@@ -45,7 +46,8 @@ Configuration comes from environment variables:
 | --- | --- | --- |
 | `ORBIT_NATS_URL` | Gateway, agent | `nats://127.0.0.1:4222` |
 | `ORBIT_SUBJECT_PREFIX` | Gateway, agent (must match) | `orbit` |
-| `ORBIT_TOKEN` | Gateway | required |
+| `ORBIT_SERVING_NODE` | Gateway | none; node name of the Gateway's serving host (set together with `ORBIT_SERVING_ADDRESS` to record it with control-plane authority) |
+| `ORBIT_SERVING_ADDRESS` | Gateway | none; WireGuard address of the Gateway's serving host (set together with `ORBIT_SERVING_NODE`) |
 | `ORBIT_NATS_SEED` | Gateway | required; `base64:` and 32 random bytes. The Gateway's NATS user and the auth callout's issuer come from it (see "NATS authentication and sealed orders") |
 | `APP_KEY` | Gateway | required; encrypts every stored secret (see "Gateway database") |
 | `APP_PREVIOUS_KEYS` | Gateway | none; old keys during a rotation, comma-separated |
@@ -77,8 +79,8 @@ node:add bootstraps the node over one short SSH session that installs and starts
 The node needs SSH as `ssh_user` (default `root`, as on a fresh server) by that key. Pin its host key with the fingerprint that `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the node:
 
 ```sh
-A='Authorization: Bearer devtoken'; J='Content-Type: application/json'; B=localhost:8080/api/v1
-curl -H "$A" -H "$J" -d '{"name":"app-dev","host":"10.0.0.12","ssh_host_fingerprint":"SHA256:...","roles":["app-dev"]}' $B/nodes
+J='Content-Type: application/json'; B=http://127.0.0.1:8080/api/v1
+curl -H "$J" -d '{"name":"app-dev","host":"10.0.0.12","ssh_host_fingerprint":"SHA256:...","roles":["app-dev"]}' $B/nodes
 ```
 
 | Input | Default | Meaning |
@@ -127,33 +129,33 @@ node:add puts the first version there. The agent Tool (`tool.update`) puts each 
 Calls that start work answer 202 with an Operation. Poll it with `GET $B/operations/<id>` until `poll_after_seconds` is null. Then:
 
 ```sh
-curl -H "$A" $B/gateway/status
-curl -H "$A" $B/nodes                      # ?limit=&cursor= (meta.next_cursor)
-curl -H "$A" $B/nodes/local
-curl -H "$A" -H "$J" -d '{"role":"database"}' $B/nodes/local/roles
-curl -H "$A" $B/nodes/local/roles
-curl -X DELETE -H "$A" $B/nodes/local/roles/database
-curl -H "$A" $B/operations                 # ?node=&kind=&status=&limit=&cursor=
-curl -X POST -H "$A" $B/nodes/local/converge                     # only what differs; {"full":true} runs all
-curl -X POST -H "$A" $B/nodes/converge                           # every node at once; {"nodes":[...]} for some
-curl -H "$A" -H "$J" -d '{"kind":"ping"}' $B/nodes/local/actions   # debugging
-curl -X POST -H "$A" $B/nodes/local/credentials   # a new nkey seed; forgets the seal key
-curl -X PATCH -H "$A" -H "$J" -d '{"platform":"macos"}' $B/nodes/local          # also name, wireguard_public_key
-curl -H "$A" -H "$J" -d '{"force":true}' $B/nodes/local/roles/websocket/relocate
-curl -H "$A" -H "$J" -d '{"action":"deny","port":"5432","source":"203.0.113.9"}' $B/nodes/local/firewall-rules
-curl -H "$A" "$B/firewall-rules?node=local&live=true"   # rules with drift
-curl -X DELETE -H "$A" $B/nodes/local/firewall-rules/1
-curl -X DELETE -H "$A" $B/nodes/local
+curl $B/gateway/status
+curl $B/nodes                      # ?limit=&cursor= (meta.next_cursor)
+curl $B/nodes/local
+curl -H "$J" -d '{"role":"database"}' $B/nodes/local/roles
+curl $B/nodes/local/roles
+curl -X DELETE $B/nodes/local/roles/database
+curl $B/operations                 # ?node=&kind=&status=&limit=&cursor=
+curl -X POST $B/nodes/local/converge                     # only what differs; {"full":true} runs all
+curl -X POST $B/nodes/converge                           # every node at once; {"nodes":[...]} for some
+curl -H "$J" -d '{"kind":"ping"}' $B/nodes/local/actions   # debugging
+curl -X POST $B/nodes/local/credentials   # a new nkey seed; forgets the seal key
+curl -X PATCH -H "$J" -d '{"platform":"macos"}' $B/nodes/local          # also name, wireguard_public_key
+curl -H "$J" -d '{"force":true}' $B/nodes/local/roles/websocket/relocate
+curl -H "$J" -d '{"action":"deny","port":"5432","source":"203.0.113.9"}' $B/nodes/local/firewall-rules
+curl "$B/firewall-rules?node=local&live=true"   # rules with drift
+curl -X DELETE $B/nodes/local/firewall-rules/1
+curl -X DELETE $B/nodes/local
 ```
 
 Processes are systemd units on a node, created and controlled through Operations:
 
 ```sh
-curl -H "$A" -H "$J" -d '{"target_type":"node","target_id":"local","name":"ticker","runtime":"systemd","command":["/bin/sh","-c","while :; do date; sleep 1; done"]}' $B/processes
-curl -H "$A" "$B/processes?target_type=node&target_id=local"
-curl -X POST -H "$A" $B/processes/1/restart   # also start, stop
-curl -H "$A" "$B/processes/1/logs?lines=20"
-curl -X DELETE -H "$A" $B/processes/1
+curl -H "$J" -d '{"target_type":"node","target_id":"local","name":"ticker","runtime":"systemd","command":["/bin/sh","-c","while :; do date; sleep 1; done"]}' $B/processes
+curl "$B/processes?target_type=node&target_id=local"
+curl -X POST $B/processes/1/restart   # also start, stop
+curl "$B/processes/1/logs?lines=20"
+curl -X DELETE $B/processes/1
 ```
 
 With `"target_type":"instance","target_id":<id>` the unit runs inside that Instance's container as `www-data`. `instance:create` records one Process per development Project process and starts it; `process:*` then acts on each one alone.
@@ -178,14 +180,14 @@ the earlier rusqlite migrations once, before any real data existed.
 
 The Gateway never stores a password or other secret as plain text. Database passwords, database user passwords,
 WebSocket app secrets, Instance `.env` values and Process and Project process specs (they hold environment values) are
-laravel-rust `Encrypted<T>` columns: AES-256-CBC with a MAC, encrypted with `APP_KEY`, in Laravel's format. A token the
-Gateway only checks is not stored at all (`ORBIT_TOKEN` lives in the environment); a stored token would be kept as a
-SHA-256 hash. Operations never hold a secret: their input, result and error leave passwords and `.env` values out.
+laravel-rust `Encrypted<T>` columns: AES-256-CBC with a MAC, encrypted with `APP_KEY`, in Laravel's format. HTTP API
+and MCP callers are identified by their WireGuard peer address and node access grants rather than a static API token;
+any stored token would be kept as a SHA-256 hash. Operations never hold a secret: their input, result and error leave passwords and `.env` values out.
 A secret that a running Operation needs and no record holds yet (a new database user's password, a rotated app's previous secret) sits in `operation_secrets`, encrypted the same way, until the Operation ends, as Orbit's execution
 intent keeps it.
 
 - **Where it lives.** `APP_KEY` is `base64:` followed by 32 random bytes, generated once
-  (`echo "base64:$(head -c 32 /dev/urandom | base64)"`). It sits in the Gateway's environment file next to `ORBIT_TOKEN`
+  (`echo "base64:$(head -c 32 /dev/urandom | base64)"`). It sits in the Gateway's environment file next to `ORBIT_NATS_SEED`
   (`/etc/orbit/gateway.env`, root, mode 0600), with a protected copy wherever the Gateway's other keys are kept. Never
   print it or put it in a command line.
 - **Losing it loses every secret.** Without the key no stored password, app secret or `.env` value can be read again, and
@@ -200,7 +202,7 @@ intent keeps it.
 
 Ported from Orbit's ADR 0271 auth callout, with per-node nkeys in place of the WireGuard address:
 
-- **Admission.** `nats.conf` lists only the Gateway's nkey user and hands every other connection to the Gateway's auth callout (`crates/gateway/src/nats_auth.rs`). The callout admits a plain NATS client only when it signs the server's nonce with the nkey node add issued to a node that still exists, and answers with a user JWT valid for one hour. Anonymous clients, unknown keys, WebSocket and leaf connections are refused. Node add issues the node's key and installs the seed over its SSH session; `POST /nodes/{node}/credentials` issues a new one and answers its seed once. The Gateway stores only the public key (`nodes.nats_key`).
+- **Admission.** `nats.conf` lists only the Gateway's nkey user and hands every other connection to the Gateway's auth callout (`crates/gateway/src/nats_auth.rs`). The callout admits a plain NATS client only when it signs the server's nonce with the nkey node add issued to a node that still exists, and answers with a user JWT valid for one hour. It admits a WebSocket client only when it presents a 15-minute peer-bound grant from `POST /api/v1/realtime/auth`, with subscribe-only access to `<prefix>.events.>`. Anonymous clients, unknown keys, and leaf connections are refused. Node add issues the node's key and installs the seed over its SSH session; `POST /nodes/{node}/credentials` issues a new one and answers its seed once. The Gateway stores only the public key (`nodes.nats_key`).
 - **Permissions.** A node's user may publish only `$JS.API.CONSUMER.INFO` and `MSG.NEXT` of its own `node-<node>` consumer, `$JS.ACK` of that consumer (acks and progress), its own `receipts`, `progress` and `logs.<node>.>` subjects, and raw puts of its own key in the presence and node state buckets (`$KV.<prefix>_presence.<node>`, `$KV.<prefix>_node_state.<node>`; no JetStream API on those buckets, no rollup, no per-message TTL). It may also publish into its own object out-bucket (`$O.<prefix>-out-<node>.>`) and ask the object relay (`<prefix>.agent.<node>.object`). It may subscribe only to its own inbox `_INBOX.<node>.>` (the agent sets that inbox prefix). Only the Gateway publishes orders. Websocket nodes also subscribe to `$KV.<prefix>_websocket_apps.>` and request snapshots on `<prefix>.agent.<node>.websocket_apps`. The app payloads are sealed to the websocket nodes, and snapshot replies go only to the requesting node’s inbox.
 - **Objects.** Transfer exports, seed archives and database dumps move through two object store buckets per node, which only the Gateway makes (`crates/gateway/src/objects.rs`, `crates/proto/src/object.rs`). A node writes into `<prefix>-out-<node>` and has no JetStream read API on any bucket: the server sends a read's answer to whatever reply subject a request names, so reading its own stored bytes would let a node publish them on any subject. The Gateway checks the metadata of a node's object (its bucket and name, no link) and copies it into the receiving node's `<prefix>-in-<node>`; the node reads that through the Gateway's relay, which answers only on `_INBOX.<node>.>`.
 - **Sealed orders.** An order carries `id`, `kind`, `expires_at` and `sealed`: its params as a libsodium sealed box to the node's X25519 seal key, bound to the id, kind, node and expiry (`crates/proto/src/seal.rs`). The agent makes the key on first start (`<state>/seal.key`, mode 0600) and sends the public half in every heartbeat; the Gateway records the first one and never changes it (`nodes.seal_key`). New credentials clear it, so the next heartbeat records the node's current key. An order whose box does not open is refused and never runs.
