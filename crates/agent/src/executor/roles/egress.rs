@@ -8,7 +8,7 @@
 //! Squid package or `egress.nft` table is needed.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -154,23 +154,26 @@ pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
 }
 
 /// Legacy Squid/table unit and config paths strictly scoped to `prefix` (never touching any other
-/// installation's prefix on a shared host).
+/// installation's prefix on a shared host). Host paths sit under `root`, which is `/` in
+/// production and a temporary directory in tests.
 struct LegacyPaths {
     proxy_unit: String,
     table_unit: String,
-    squid_config: String,
-    squid_config_new: String,
-    egress_dir: String,
+    unit_dir: PathBuf,
+    squid_config: PathBuf,
+    squid_config_new: PathBuf,
+    egress_dir: PathBuf,
 }
 
 impl LegacyPaths {
-    fn for_prefix(prefix: &str) -> Self {
+    fn under(root: &Path, prefix: &str) -> Self {
         Self {
             proxy_unit: format!("{prefix}-instance-egress.service"),
             table_unit: format!("{prefix}-instance-egress-table.service"),
-            squid_config: format!("/etc/squid/{prefix}-instance-egress.conf"),
-            squid_config_new: format!("/etc/squid/{prefix}-instance-egress.conf.new"),
-            egress_dir: format!("/etc/{prefix}/instance-egress"),
+            unit_dir: root.join("etc/systemd/system"),
+            squid_config: root.join(format!("etc/squid/{prefix}-instance-egress.conf")),
+            squid_config_new: root.join(format!("etc/squid/{prefix}-instance-egress.conf.new")),
+            egress_dir: root.join(format!("etc/{prefix}/instance-egress")),
         }
     }
 }
@@ -182,8 +185,7 @@ fn cleanup_legacy(prefix: &str) -> Result<bool, String> {
     let system = orbit_host::NodeSystem::new();
     let host_err = |f: orbit_host::Failure| format!("{}: {}", f.code, f.detail);
     cleanup_legacy_with(
-        prefix,
-        Path::new("/etc/systemd/system"),
+        &LegacyPaths::under(Path::new("/"), prefix),
         |unit| {
             orbit_host::unit_ensure(
                 &system,
@@ -205,20 +207,18 @@ fn cleanup_legacy(prefix: &str) -> Result<bool, String> {
 }
 
 fn cleanup_legacy_with(
-    prefix: &str,
-    unit_dir: &Path,
+    legacy: &LegacyPaths,
     mut stop_unit: impl FnMut(&str) -> Result<(), String>,
     mut daemon_reload: impl FnMut() -> Result<(), String>,
     mut remove_path: impl FnMut(&str) -> Result<bool, String>,
 ) -> Result<bool, String> {
-    let legacy = LegacyPaths::for_prefix(prefix);
     let mut changed = false;
     let mut unit_removed = false;
 
     // Stop the proxy unit first (frees <gateway>:3128), then the table unit (its ExecStop cleans
     // up the legacy nftables table before we delete its unit file).
     for unit_name in [&legacy.proxy_unit, &legacy.table_unit] {
-        let path = unit_dir.join(unit_name);
+        let path = legacy.unit_dir.join(unit_name);
         if path.exists() {
             stop_unit(unit_name)?;
             if remove_path(&path.to_string_lossy())? {
@@ -235,7 +235,7 @@ fn cleanup_legacy_with(
         &legacy.squid_config_new,
         &legacy.egress_dir,
     ] {
-        if Path::new(path).exists() && remove_path(path)? {
+        if path.exists() && remove_path(&path.to_string_lossy())? {
             changed = true;
         }
     }
@@ -428,30 +428,38 @@ mod tests {
 
     #[test]
     fn cleanup_legacy_stops_only_own_prefix_squid_and_table_units() {
-        let dir =
+        let root =
             std::env::temp_dir().join(format!("orbit-legacy-egress-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = LegacyPaths::under(&root, "orbit-omega");
+        let other = LegacyPaths::under(&root, "orbit");
+        std::fs::create_dir_all(&legacy.unit_dir).unwrap();
+        std::fs::create_dir_all(root.join("etc/squid")).unwrap();
+        std::fs::create_dir_all(&legacy.egress_dir).unwrap();
+        std::fs::create_dir_all(&other.egress_dir).unwrap();
 
-        // Both our prefix's legacy units AND another prefix's Squid unit (e.g. old Orbit on Beast).
-        std::fs::write(
-            dir.join("orbit-omega-instance-egress.service"),
-            b"legacy squid",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("orbit-omega-instance-egress-table.service"),
-            b"legacy table",
-        )
-        .unwrap();
-        std::fs::write(dir.join("orbit-instance-egress.service"), b"other orbit").unwrap();
+        // Both our prefix's legacy units and files AND another prefix's (e.g. old Orbit on Beast).
+        let unit_dir = &legacy.unit_dir;
+        std::fs::write(unit_dir.join(&legacy.proxy_unit), b"legacy squid").unwrap();
+        std::fs::write(unit_dir.join(&legacy.table_unit), b"legacy table").unwrap();
+        std::fs::write(unit_dir.join(&other.proxy_unit), b"other orbit").unwrap();
+        std::fs::write(&legacy.squid_config, b"own squid").unwrap();
+        std::fs::write(&other.squid_config, b"other squid").unwrap();
+        std::fs::write(legacy.egress_dir.join("egress.nft"), b"own").unwrap();
 
+        let remove = |p: &str| {
+            let path = Path::new(p);
+            if path.is_dir() {
+                std::fs::remove_dir_all(path).unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+        };
         let mut stopped = Vec::new();
         let mut removed = Vec::new();
         let mut reloads = 0;
 
         let changed = cleanup_legacy_with(
-            "orbit-omega",
-            &dir,
+            &legacy,
             |u| {
                 stopped.push(u.to_owned());
                 Ok(())
@@ -462,7 +470,7 @@ mod tests {
             },
             |p| {
                 removed.push(p.to_owned());
-                let _ = std::fs::remove_file(p);
+                remove(p);
                 Ok(true)
             },
         )
@@ -478,42 +486,63 @@ mod tests {
             ]
         );
         assert_eq!(reloads, 1);
-        assert!(
-            !dir.join("orbit-omega-instance-egress.service").exists(),
-            "own legacy squid unit removed"
+        let lossy = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(
+            removed,
+            vec![
+                lossy(&unit_dir.join(&legacy.proxy_unit)),
+                lossy(&unit_dir.join(&legacy.table_unit)),
+                lossy(&legacy.squid_config),
+                lossy(&legacy.egress_dir),
+            ]
         );
         assert!(
-            !dir.join("orbit-omega-instance-egress-table.service")
-                .exists(),
-            "own legacy table unit removed"
+            removed.iter().all(|p| Path::new(p).starts_with(&root)),
+            "only paths under the injected root: {removed:?}"
         );
-        // CRITICAL: another prefix's Squid unit must NEVER be touched!
+        // CRITICAL: another prefix's Squid unit and files must NEVER be touched!
+        assert!(unit_dir.join(&other.proxy_unit).exists());
+        assert!(other.squid_config.exists());
+        assert!(other.egress_dir.exists());
         assert!(
-            dir.join("orbit-instance-egress.service").exists(),
-            "other prefix's unit untouched"
-        );
-        assert!(
-            !stopped.iter().any(|u| u == "orbit-instance-egress.service"),
+            !stopped.contains(&other.proxy_unit),
             "other prefix's unit never stopped"
         );
 
         // Second run is a no-op.
         let mut second_reloads = 0;
         let second = cleanup_legacy_with(
-            "orbit-omega",
-            &dir,
+            &legacy,
             |_| panic!("should not stop anything"),
             || {
                 second_reloads += 1;
                 Ok(())
             },
-            |_| panic!("should not remove anything"),
+            |p| panic!("should not remove {p}"),
         )
         .unwrap();
         assert!(!second);
         assert_eq!(second_reloads, 0);
 
-        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn legacy_paths_are_absolute_host_paths_under_root() {
+        let legacy = LegacyPaths::under(Path::new("/"), "orbit-omega");
+        assert_eq!(legacy.unit_dir, Path::new("/etc/systemd/system"));
+        assert_eq!(
+            legacy.squid_config,
+            Path::new("/etc/squid/orbit-omega-instance-egress.conf")
+        );
+        assert_eq!(
+            legacy.squid_config_new,
+            Path::new("/etc/squid/orbit-omega-instance-egress.conf.new")
+        );
+        assert_eq!(
+            legacy.egress_dir,
+            Path::new("/etc/orbit-omega/instance-egress")
+        );
     }
 
     #[test]
