@@ -38,10 +38,14 @@ const MIME: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+function forbiddenOrigin(): Response {
+  return Response.json({ error: { code: "hud.origin_forbidden", message: "Same-origin request required" } }, { status: 403 });
+}
+
 async function proxyApi(req: Request, url: URL): Promise<Response> {
   const mint = req.method === "POST" && url.pathname === "/api/v1/realtime/auth";
   if (mint && !allowRealtimeAuth(req, PUBLIC_ORIGIN)) {
-    return Response.json({ error: { code: "hud.origin_forbidden", message: "Same-origin request required" } }, { status: 403 });
+    return forbiddenOrigin();
   }
   if (!mint && req.method !== "GET" && req.method !== "HEAD") {
     return Response.json({ error: { code: "hud.read_only", message: "Orbit HUD only reads" } }, { status: 405 });
@@ -83,6 +87,7 @@ const server = Bun.serve<RelayData>({
   async fetch(req, srv) {
     const url = new URL(req.url);
     if (url.pathname === "/realtime") {
+      if (!allowRealtimeAuth(req, PUBLIC_ORIGIN)) return forbiddenOrigin();
       const data: RelayData = { upstream: null };
       if (srv.upgrade(req, { data })) return undefined;
       return new Response("WebSocket upgrade expected", { status: 426 });

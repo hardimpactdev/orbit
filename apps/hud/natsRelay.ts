@@ -1,4 +1,4 @@
-/** Only the HUD page's own origin may ask its server to mint a realtime grant. */
+/** Only the HUD page's own origin may mint a realtime grant or open the relay. */
 export function allowRealtimeAuth(request: Request, publicOrigin?: string): boolean {
   const origin = request.headers.get("origin");
   const site = request.headers.get("sec-fetch-site");
