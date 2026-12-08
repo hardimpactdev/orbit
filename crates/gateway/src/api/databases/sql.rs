@@ -404,6 +404,25 @@ pub(super) mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
         assert_eq!(res["error"]["code"], "database.query_refused");
+        let (status, list) = call(
+            &s,
+            Method::GET,
+            "/api/v1/activities?target_type=node&target_id=db&command=database:query",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let rows = list["data"].as_array().unwrap();
+        for outcome in ["succeeded", "failed"] {
+            assert!(
+                rows.iter().any(|row| row["status"] == outcome
+                    && row["target_type"] == "database_connection"
+                    && row["target_id"] == "shop"
+                    && row["target_node"] == "db"
+                    && row["operation_id"].is_null()),
+                "{outcome}: {list}"
+            );
+        }
         // A write is a database.write Operation.
         for flag in [json!(true), json!(1), json!("1")] {
             let (status, res) = call(

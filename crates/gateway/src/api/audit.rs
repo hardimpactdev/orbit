@@ -263,6 +263,24 @@ async fn target_node(kind: &str, id: &str) -> db::Result<Option<String>> {
         "route" => "SELECT node FROM routes WHERE CAST(id AS TEXT) = ?1",
         "firewall_rule" => "SELECT node FROM firewall_rules WHERE CAST(id AS TEXT) = ?1",
         "operation" => "SELECT node FROM operations WHERE id = ?1",
+        "tool" => {
+            let Ok(id) = id.parse::<i64>() else {
+                return Ok(None);
+            };
+            return db::sql("SELECT node FROM tools WHERE id = ?1")?
+                .bind(id)
+                .scalar::<String>()
+                .await;
+        }
+        "database_server" => "SELECT node FROM database_servers WHERE slug = ?1",
+        "database_connection" => {
+            "SELECT s.node FROM database_connections AS c
+             JOIN database_servers AS s ON s.id = c.server_id WHERE c.slug = ?1"
+        }
+        "schedule" => {
+            "SELECT i.node FROM schedules AS s
+             JOIN instances AS i ON i.id = s.instance_id WHERE s.id = ?1"
+        }
         _ => return Ok(None),
     };
     db::sql(query)?.bind(id).scalar::<String>().await

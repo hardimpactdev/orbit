@@ -587,6 +587,95 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn activity_node_filter_matches_tools_schedules_and_database_servers(app: Application) {
+        use crate::db;
+
+        let s = state(&app).await;
+        let now = Utc::now();
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        db::databases::upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+            .await
+            .unwrap()
+            .unwrap();
+        for insert in [
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+                 VALUES (1, 'app', 'app', 'app', 'internal', 'none', ?1, ?1)",
+            "INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+                 VALUES (1, 1, 'n1', 'dev', 'running', ?1, ?1)",
+            "INSERT INTO tools (id, node, manager, package, status, created_at, updated_at)
+                 VALUES (101, 'n1', 'apt', 'jq', 'installed', ?1, ?1)",
+        ] {
+            db::sql(insert).unwrap().bind(db::ts(now)).update().await.unwrap();
+        }
+        db::schedules::save(&db::schedules::Schedule {
+            id: "schedule-1".into(),
+            instance_id: 1,
+            project_schedule_id: None,
+            name: "backup".into(),
+            calendar: "daily".into(),
+            command: "true".into(),
+            timeout_seconds: 60,
+            desired_timer_state: "disabled".into(),
+            status: "active".into(),
+            failed_step: None,
+            error_code: None,
+            created_at: now,
+            updated_at: now,
+            last_run: Default::default(),
+        })
+        .await
+        .unwrap();
+
+        for (method, path, input, http_status, command, kind, id, status) in [
+            (
+                Method::PATCH,
+                "/api/v1/database-servers/pg",
+                Some(json!({"require_password": true})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "database:server:update",
+                "database_server",
+                "pg",
+                "failed",
+            ),
+            (
+                Method::GET,
+                "/api/v1/schedules/schedule-1",
+                None,
+                StatusCode::OK,
+                "schedule:show",
+                "schedule",
+                "schedule-1",
+                "succeeded",
+            ),
+            (
+                Method::GET,
+                "/api/v1/tools/101",
+                None,
+                StatusCode::OK,
+                "tool:show",
+                "tool",
+                "101",
+                "succeeded",
+            ),
+        ] {
+            let (response_status, response) = call(&s, method, path, input).await;
+            assert_eq!(response_status, http_status, "{path}: {response}");
+            let result = activities(
+                &s,
+                &format!("?target_type=node&target_id=n1&include_reads=true&command={command}"),
+            )
+            .await;
+            let rows = result["data"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{command}: {result}");
+            assert_eq!(rows[0]["status"], status);
+            assert_eq!(rows[0]["target_type"], kind);
+            assert_eq!(rows[0]["target_id"], id);
+            assert_eq!(rows[0]["target_node"], "n1");
+            assert!(rows[0]["operation_id"].is_null());
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn mcp_and_http_share_audit_fields_and_read_sampling(app: Application) {
         let s = state(&app).await;
         let mcp = |name, arguments| {

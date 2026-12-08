@@ -21,7 +21,7 @@ If the Gateway fails to read a request body it collects for Activity, it returns
 | --- | --- |
 | `since` | Include rows at or after this time. Use RFC 3339 with an offset or `Z`, or a date or date-time in UTC. |
 | `target_type` | Match `node`, `instance`, `process`, `route`, `project`, `operation`, `database_connection`, `database_server`, `websocket_app`, `schedule`, `tool`, or `firewall_rule`. |
-| `target_id` | Narrow `target_type` to one ID. With `target_type=node`, also match the row's `target_node`. |
+| `target_id` | Narrow `target_type` to one ID. With `target_type=node`, also match the row's `target_node`. This includes calls targeting a database server, database connection, schedule, or tool on that node. |
 | `caller_node` | Match the calling node's name. |
 | `command` | Match an exact command, such as `firewall-rule:destroy`. |
 | `status` | Match `running`, `succeeded`, or `failed`. |
