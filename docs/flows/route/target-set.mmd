@@ -57,7 +57,7 @@ sequenceDiagram
         A->>N: Write APP_URL to the new Instance's .env
         %%> Result:
         %%> - updates `routes.instance_id`, records the Route's `domain` and `APP_URL=https://{domain}` on the new Instance, writes `APP_URL` to its `.env` (`app_url_written`), and marks `route.target_set` as `succeeded` with `changed: true` (or fails `route.target_not_ready` if the new target's `upstream.caddy` was missing)
-        %%> - if writing `APP_URL` fails (`route.app_url_failed`), restores the previous Route target and the new Instance's previous `domain` and `APP_URL`, and re-converges Caddy via `&lt;op&gt;.route.caddy-converge.rollback`
+        %%> - if writing `APP_URL` fails (`route.app_url_failed`), restores the previous Route target and the new Instance's previous `domain` and `APP_URL`, and re-converges Caddy via `&lt;op&gt;.route.caddy-converge.rollback`, then writes the restored `APP_URL` back to `.env`, or removes the line the forward write added when the Instance stored none
       else a step fails
         N--xA: Converge failed
         A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts

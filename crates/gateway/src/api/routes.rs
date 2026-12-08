@@ -654,7 +654,7 @@ async fn finish_create_rollback(state: &AppState, route: &Route, rollback: &Valu
         operations::record_step(STEP_ROLLBACK_CONVERGE, &json!({})).await?;
     }
     match route.instance_id {
-        Some(instance_id) => Err(rollback_app_url(state, instance_id, error).await?),
+        Some(instance_id) => Err(rollback_app_url(state, instance_id, &route.domain, error).await?),
         None => Err(error),
     }
 }
@@ -952,7 +952,7 @@ async fn update_job(
     };
     let app_url = route.instance_id.filter(|_| domain != route.domain);
     if let Some(rollback) = operations::load_step(STEP_ROLLBACK_START).await? {
-        return finish_update_rollback(&state, &route, own, app_url, &rollback).await;
+        return finish_update_rollback(&state, &route, &domain, own, app_url, &rollback).await;
     }
     if operations::load_step(STEP_RECORD).await?.is_none() {
         record_route_update(route.id, own, app_url, &domain, &publication).await?;
@@ -968,7 +968,8 @@ async fn update_job(
             Err(e) => {
                 let rollback = json!({"error": e, "converge": false});
                 operations::record_step(STEP_ROLLBACK_START, &rollback).await?;
-                return finish_update_rollback(&state, &route, own, app_url, &rollback).await;
+                return finish_update_rollback(&state, &route, &domain, own, app_url, &rollback)
+                    .await;
             }
         },
     };
@@ -986,7 +987,10 @@ async fn update_job(
                         "converge": true,
                     });
                     operations::record_step(STEP_ROLLBACK_START, &rollback).await?;
-                    return finish_update_rollback(&state, &route, own, app_url, &rollback).await;
+                    return finish_update_rollback(
+                        &state, &route, &domain, own, app_url, &rollback,
+                    )
+                    .await;
                 }
             },
         },
@@ -1027,6 +1031,7 @@ async fn record_route_update(
 async fn finish_update_rollback(
     state: &AppState,
     route: &Route,
+    withdrawn: &str,
     own: Option<i64>,
     app_url: Option<i64>,
     rollback: &Value,
@@ -1056,7 +1061,7 @@ async fn finish_update_rollback(
     }
     // Only a failed APP_URL write (after Caddy converged) can have reached the Instance's `.env` and units.
     match app_url.filter(|_| revert_caddy) {
-        Some(instance_id) => Err(rollback_app_url(state, instance_id, error).await?),
+        Some(instance_id) => Err(rollback_app_url(state, instance_id, withdrawn, error).await?),
         None => Err(error),
     }
 }
@@ -1272,7 +1277,8 @@ async fn target_job(
         .map_err(db_err)?
         .ok_or_else(|| format!("route {id} was removed"))?;
     if let Some(rollback) = operations::load_step(STEP_ROLLBACK_START).await? {
-        return finish_target_rollback(&state, &node, id, instance_id, &rollback).await;
+        return finish_target_rollback(&state, &node, &route.domain, id, instance_id, &rollback)
+            .await;
     }
     let caddy = match operations::load_step(STEP_CONVERGE).await? {
         Some(done) => done,
@@ -1311,7 +1317,15 @@ async fn target_job(
             Err(e) => {
                 let rollback = json!({"error": format!("route.app_url_failed: {e}")});
                 operations::record_step(STEP_ROLLBACK_START, &rollback).await?;
-                return finish_target_rollback(&state, &node, id, instance_id, &rollback).await;
+                return finish_target_rollback(
+                    &state,
+                    &node,
+                    &route.domain,
+                    id,
+                    instance_id,
+                    &rollback,
+                )
+                .await;
             }
         },
     };
@@ -1326,6 +1340,7 @@ async fn target_job(
 async fn finish_target_rollback(
     state: &AppState,
     node: &str,
+    withdrawn: &str,
     id: i64,
     instance_id: i64,
     rollback: &Value,
@@ -1367,7 +1382,7 @@ async fn finish_target_rollback(
         }
         operations::record_step(STEP_ROLLBACK_CONVERGE, &json!({})).await?;
     }
-    Err(rollback_app_url(state, instance_id, error).await?)
+    Err(rollback_app_url(state, instance_id, withdrawn, error).await?)
 }
 
 /// The last rollback step after a failed APP_URL write: the forward write may already have put the withdrawn domain in
@@ -1378,6 +1393,7 @@ async fn finish_target_rollback(
 async fn rollback_app_url(
     state: &AppState,
     instance_id: i64,
+    withdrawn: &str,
     error: String,
 ) -> Result<String, String> {
     if operations::load_step(STEP_ROLLBACK_APP_URL)
@@ -1386,7 +1402,7 @@ async fn rollback_app_url(
     {
         return Ok(error);
     }
-    let error = match restore_app_url(state, instance_id).await {
+    let error = match restore_app_url(state, instance_id, withdrawn).await {
         Ok(()) => error,
         Err(again) => format!("{error}; writing the previous APP_URL back failed too: {again}"),
     };
@@ -1396,8 +1412,10 @@ async fn rollback_app_url(
 
 /// Writes Instance `id`'s restored `APP_URL` to its `.env` and renders again its units rendered for another domain, as
 /// [`write_app_url`] does forward. An Instance with nothing to write to now (not active, asleep, no live release) gets
-/// them on its next deploy, `env:sync` or wake; a development Instance that stores no `APP_URL` has no line to write.
-async fn restore_app_url(state: &AppState, id: i64) -> Result<(), String> {
+/// them on its next deploy, `env:sync` or wake. A development Instance that stores no `APP_URL` loses the line the
+/// forward write put there for the `withdrawn` domain; a production release's `.env` is rendered whole from the store,
+/// so it has no `APP_URL` line either.
+async fn restore_app_url(state: &AppState, id: i64, withdrawn: &str) -> Result<(), String> {
     use crate::db::instances as idb;
     let Some(i) = idb::get(id).await.map_err(db_err)? else {
         return Ok(());
@@ -1414,6 +1432,10 @@ async fn restore_app_url(state: &AppState, id: i64) -> Result<(), String> {
     if i.environment.contains_key("APP_URL") {
         let keys = vec!["APP_URL".to_owned()];
         operations::environment::write_step(state, id, keys, "rollback-app-url").await?;
+    } else {
+        let line = operations::instances::render_value(&json!(format!("https://{withdrawn}")));
+        let lines = [("APP_URL".to_owned(), line)];
+        operations::environment::remove_step(state, id, &lines, "rollback-app-url").await?;
     }
     operations::processes::sync_dev_server_environment(state, id, "rollback-dev-server-env")
         .await?;

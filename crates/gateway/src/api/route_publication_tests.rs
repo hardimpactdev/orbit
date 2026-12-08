@@ -621,6 +621,168 @@ fn a_route_rollback_writes_the_restored_app_url_back() {
     }));
 }
 
+/// A dev Instance created without a domain stores no `APP_URL`. When its route:create fails after the `.env` write, the
+/// rollback removes the line the forward write put there, so `.env` keeps no withdrawn domain.
+#[test]
+fn a_route_rollback_without_a_previous_app_url_removes_the_line() {
+    fn failing_render(kind: &str, params: &Value) -> Result<Value, String> {
+        match kind {
+            action::PROCESS_CREATE
+                if params["environment"]["ORBIT_DEV_SERVER_HOST"] == "new.shop.orbit" =>
+            {
+                Err("process.start_failed: vp dev exited".into())
+            }
+            _ => Ok(json!({})),
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(failing_render);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let i = dev_instance_without_route(&agent).await;
+        let vp = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "prod".into(),
+                instance_id: Some(i),
+                project_process_id: None,
+                name: "vp-dev".into(),
+                runtime: "systemd".into(),
+                spec:
+                    json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
+                                         "--base=/__orbit/vite/"],
+                             "preset": "vp-dev", "preset_version": 1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: "running".into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db::processes::set_state(vp.id, "active", None, Some("active"), Utc::now())
+            .await
+            .unwrap();
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "new.shop.orbit", "instance_id": i})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(done.to_string().contains("route.app_url_failed"), "{done}");
+        assert!(!done.to_string().contains("failed too"), "{done}");
+        let inst = idb::get(i).await.unwrap().unwrap();
+        assert_eq!(inst.environment.get("APP_URL"), None);
+
+        let writes: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::INSTANCE_SYNC_ENVIRONMENT)
+            .map(|r| r.params)
+            .collect();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!(
+            writes[0]["set"],
+            json!([{"key": "APP_URL", "value": "https://new.shop.orbit"}])
+        );
+        assert_eq!(writes[1]["set"], json!([]));
+        assert_eq!(
+            writes[1]["remove"],
+            json!([{
+                "key": "APP_URL",
+                "fingerprint": crate::operations::attach::fingerprint("APP_URL", "https://new.shop.orbit"),
+            }])
+        );
+    }));
+}
+
+/// A production Instance that stores no `APP_URL`: the rollback renders its live release's `.env` whole from the
+/// restored store, so the withdrawn domain's line goes with it.
+#[test]
+fn a_production_route_rollback_without_a_previous_app_url_renders_no_line() {
+    fn failing_release_env(kind: &str, params: &Value) -> Result<Value, String> {
+        match kind {
+            action::INSTANCE_RELEASE_ENVIRONMENT
+                if params["environment"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("APP_URL=https://shop.example.com")) =>
+            {
+                Err("instance.release_environment_failed: disk full".into())
+            }
+            _ => Ok(json!({})),
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(failing_release_env);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let now = Utc::now();
+        db::insert_node("prod", "10.0.0.7", &[], now).await.unwrap();
+        db::set_role("prod", "app-prod", "active", now)
+            .await
+            .unwrap();
+        db::record_seal_key("prod", &agent.seal_key("prod"))
+            .await
+            .unwrap();
+        db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+        let i = crate::api::instances::tests::instance_on("prod", "shop", "laravel-app", "active")
+            .await;
+        idb::set_production(i, i, "main", "abc1234", now)
+            .await
+            .unwrap();
+        idb::set_release(
+            i,
+            &idb::Release {
+                container: Some("orbit-shop"),
+                address: Some("10.253.0.40"),
+                live: Some("20261208000000"),
+                old: None,
+                artifact: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        idb::put_environment(i, "APP_KEY", &json!("base64:k"))
+            .await
+            .unwrap();
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "shop.example.com", "publication": "public", "instance_id": i})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(done.to_string().contains("route.app_url_failed"), "{done}");
+        assert!(!done.to_string().contains("failed too"), "{done}");
+
+        let renders: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::INSTANCE_RELEASE_ENVIRONMENT)
+            .map(|r| r.params["environment"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(renders.len(), 2, "{renders:?}");
+        assert!(!renders[1].contains("APP_URL"), "{}", renders[1]);
+        assert!(renders[1].contains("APP_KEY=base64:k"));
+    }));
+}
+
 /// N parallel route:create calls on one node admit exactly one at a time, refuse the rest with
 /// 409 `route.publication_held`, and once all finish every active Route is in the final published
 /// Caddy site set.
@@ -1521,6 +1683,7 @@ fn target_set_rolls_back_when_app_url_write_fails() {
         assert_eq!(inst.domain, None);
         assert_eq!(inst.environment.get("APP_URL"), None);
 
+        // The new target stored no APP_URL: the rollback removes the line the forward write added.
         let kinds: Vec<_> = agent.runs().iter().map(|run| run.kind.clone()).collect();
         assert_eq!(
             kinds,
@@ -1528,8 +1691,10 @@ fn target_set_rolls_back_when_app_url_write_fails() {
                 action::ROUTE_CADDY_CONVERGE,
                 action::INSTANCE_SYNC_ENVIRONMENT,
                 action::ROUTE_CADDY_CONVERGE,
+                action::INSTANCE_SYNC_ENVIRONMENT,
             ]
         );
+        assert_eq!(agent.runs()[3].params["remove"][0]["key"], "APP_URL");
     }));
 }
 
@@ -1647,6 +1812,8 @@ fn route_create_rolls_back_when_app_url_write_fails() {
         assert_eq!(inst.domain, None);
         assert_eq!(inst.environment.get("APP_URL"), None);
 
+        // The forward write may have reached `.env`, so the rollback removes its line (and fails the same way here).
+        assert!(done.to_string().contains("failed too"), "{done}");
         let kinds: Vec<_> = agent.runs().iter().map(|run| run.kind.clone()).collect();
         assert_eq!(
             kinds,
@@ -1654,6 +1821,7 @@ fn route_create_rolls_back_when_app_url_write_fails() {
                 action::ROUTE_CADDY_CONVERGE,
                 action::INSTANCE_SYNC_ENVIRONMENT,
                 action::ROUTE_CADDY_CONVERGE,
+                action::INSTANCE_SYNC_ENVIRONMENT,
             ]
         );
     }));

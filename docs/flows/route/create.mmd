@@ -57,7 +57,7 @@ sequenceDiagram
         A->>N: Write APP_URL to the Instance's .env
         %%> What it does:
         %%> - records `instances.domain` and `APP_URL=https://{domain}` in SQLite, then writes `APP_URL` to `.env` (`app_url_written: false` when asleep, inactive, or without a live release)
-        %%> - if writing `APP_URL` fails (`route.app_url_failed`), marks the Route `failed`, restores the Instance's previous `domain` and `APP_URL`, and withdraws the Route via `&lt;op&gt;.route.caddy-converge.rollback`
+        %%> - if writing `APP_URL` fails (`route.app_url_failed`), marks the Route `failed`, restores the Instance's previous `domain` and `APP_URL`, and withdraws the Route via `&lt;op&gt;.route.caddy-converge.rollback`, then writes the restored `APP_URL` back to `.env`, or removes the line the forward write added when the Instance stored none
       end
       Note over GW: Mark Route active<br/>status: succeeded
       %%> Result:

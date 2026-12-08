@@ -7,6 +7,9 @@
 //!
 //! With `replace` (`env:sync --force`, as in Orbit) the file holds exactly the given keys afterwards: every other line
 //! goes, and the answer names the keys that went.
+//!
+//! `remove` names lines Orbit wrote that must go (a Route rollback withdrawing an `APP_URL` the Instance never stored),
+//! each by its key and the SHA-256 of `KEY=value` as written, so no value travels for it. A line someone changed stays.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,7 +17,9 @@ use serde_json::{Value, json};
 use super::attach::refresh;
 use super::incus::{self, Owner, push_file};
 use super::{AGENT_UID, APP_GID, Context, container_name, in_workspace, parse, project};
-use orbit_host::{DotenvPair as Pair, DotenvReport as Report, dotenv_check, dotenv_edit};
+use orbit_host::{
+    DotenvPair as Pair, DotenvReport as Report, DotenvWritten as Written, dotenv_check, dotenv_edit,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +29,9 @@ struct Params {
     application: String,
     /// Keys to write, each value as its line holds it after `=`. Secrets.
     set: Vec<Pair>,
+    /// Lines Orbit wrote that must go, by key and fingerprint.
+    #[serde(default)]
+    remove: Vec<Written>,
     /// Write exactly `set`, dropping every other line.
     #[serde(default)]
     replace: bool,
@@ -83,12 +91,16 @@ fn replaced(existing: Option<(Vec<u8>, Owner)>, set: &[Pair]) -> Edit {
 
 /// The file after the edit, with its owner, or `None` when every byte already matches; and what happened to each key.
 /// `existing` is the file as read, `None` when there is none.
-fn plan(existing: Option<(Vec<u8>, Owner)>, set: &[Pair]) -> Result<Edit, String> {
+fn plan(
+    existing: Option<(Vec<u8>, Owner)>,
+    set: &[Pair],
+    remove: &[Written],
+) -> Result<Edit, String> {
     let (bytes, owner, made) = match existing {
         Some((bytes, owner)) => (bytes, owner, false),
         None => (Vec::new(), new_owner(), true),
     };
-    let (changed, report) = dotenv_edit(&bytes, set, &[])?;
+    let (changed, report) = dotenv_edit(&bytes, set, remove)?;
     let changed = match changed {
         Some(mut out) => {
             if made && !out.ends_with(b"\n") {
@@ -108,10 +120,13 @@ pub fn sync_environment(ctx: &Context, params: &Value) -> Result<Value, String> 
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
     }
-    if p.set.is_empty() {
+    if p.set.is_empty() && p.remove.is_empty() {
         return Err("params.set names no key".into());
     }
-    dotenv_check(&p.set, &[])?;
+    if p.replace && !p.remove.is_empty() {
+        return Err("params.remove does not go with replace".into());
+    }
+    dotenv_check(&p.set, &p.remove)?;
     let s = &ctx.roles;
     let project = project(s);
     let name = container_name(p.instance_id);
@@ -128,7 +143,8 @@ pub fn sync_environment(ctx: &Context, params: &Value) -> Result<Value, String> 
     let (changed, report) = if p.replace {
         replaced(existing, &p.set)
     } else {
-        plan(existing, &p.set).map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?
+        plan(existing, &p.set, &p.remove)
+            .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?
     };
     let mut restarted = Vec::new();
     let status = if let Some((content, owner)) = &changed {
@@ -172,11 +188,46 @@ mod tests {
 
     const FILE: &str = "# app\nAPP_NAME=Shop\nAPP_KEY=base64:old\n\nMINE=\"hand written\" # keep\r\nAPP_DEBUG=true\n";
 
+    fn written(key: &str, line: &str) -> Written {
+        use sha2::{Digest as _, Sha256};
+        Written {
+            key: key.into(),
+            fingerprint: format!("{:x}", Sha256::digest(line.as_bytes())),
+        }
+    }
+
+    #[test]
+    fn remove_drops_the_line_orbit_wrote_and_keeps_a_changed_one() {
+        let file = format!("{FILE}APP_URL=https://new.shop.orbit\n");
+        let (out, report) = plan(
+            Some((file.into_bytes(), owner())),
+            &[],
+            &[written("APP_URL", "APP_URL=https://new.shop.orbit")],
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out.unwrap().0).unwrap(), FILE);
+        assert_eq!(report.removed, ["APP_URL"]);
+
+        let edited = format!("{FILE}APP_URL=https://mine.test\n");
+        let (out, report) = plan(
+            Some((edited.into_bytes(), owner())),
+            &[],
+            &[written("APP_URL", "APP_URL=https://new.shop.orbit")],
+        )
+        .unwrap();
+        assert!(out.is_none());
+        assert_eq!(report.kept, ["APP_URL"]);
+
+        let (out, _) = plan(None, &[], &[written("APP_URL", "APP_URL=x")]).unwrap();
+        assert!(out.is_none(), "a missing file stays missing");
+    }
+
     #[test]
     fn one_key_changes_only_its_line() {
         let (out, report) = plan(
             Some((FILE.as_bytes().to_vec(), owner())),
             &[pair("APP_KEY", "base64:new")],
+            &[],
         )
         .unwrap();
         let (bytes, kept) = out.unwrap();
@@ -197,6 +248,7 @@ mod tests {
         let (out, report) = plan(
             Some((FILE.as_bytes().to_vec(), owner())),
             &[pair("NEW_KEY", "\"a b\"")],
+            &[],
         )
         .unwrap();
         let text = String::from_utf8(out.unwrap().0).unwrap();
@@ -213,6 +265,7 @@ mod tests {
                 pair("APP_KEY", "base64:new"),
                 pair("APP_ENV", "development"),
             ],
+            &[],
         )
         .unwrap();
         let text = String::from_utf8(out.unwrap().0).unwrap();
@@ -229,6 +282,7 @@ mod tests {
         let (out, report) = plan(
             Some((FILE.as_bytes().to_vec(), owner())),
             &[pair("APP_NAME", "Shop")],
+            &[],
         )
         .unwrap();
         assert!(out.is_none());
@@ -237,7 +291,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_is_made_as_the_create_makes_it() {
-        let (out, report) = plan(None, &[pair("B", "2"), pair("A", "1")]).unwrap();
+        let (out, report) = plan(None, &[pair("B", "2"), pair("A", "1")], &[]).unwrap();
         let (bytes, made) = out.unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap(), "A=1\nB=2\n");
         assert_eq!(
@@ -250,11 +304,21 @@ mod tests {
     #[test]
     fn a_reference_stays_and_errors_name_no_value() {
         let file = b"DB_URL=${DB_HOST}/x\n".to_vec();
-        let (out, report) = plan(Some((file, owner())), &[pair("DB_URL", "s3cret-value")]).unwrap();
+        let (out, report) = plan(
+            Some((file, owner())),
+            &[pair("DB_URL", "s3cret-value")],
+            &[],
+        )
+        .unwrap();
         assert!(out.is_none());
         assert_eq!(report.kept, ["DB_URL"]);
         let multiline = b"KEY=\"one\ntwo\"\n".to_vec();
-        let err = plan(Some((multiline, owner())), &[pair("KEY", "s3cret-value")]).unwrap_err();
+        let err = plan(
+            Some((multiline, owner())),
+            &[pair("KEY", "s3cret-value")],
+            &[],
+        )
+        .unwrap_err();
         assert!(!err.contains("s3cret"), "{err}");
     }
 
@@ -294,7 +358,7 @@ mod tests {
         );
         assert!(
             ctx_free(json!({"instance_id": 1, "application": "/srv/workspace",
-            "set": [], "remove": []}))
+            "set": [], "other": []}))
             .is_err()
         );
     }

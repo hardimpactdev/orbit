@@ -99,7 +99,15 @@ pub async fn job(
     keys: Vec<String>,
     force: bool,
 ) -> JobResult {
-    write(&state, instance_id, command, keys, force, None, &Map::new()).await
+    write(
+        &state,
+        instance_id,
+        command,
+        Edit::stored(keys),
+        force,
+        None,
+    )
+    .await
 }
 
 /// The secret `env:update` keeps for its Operation: the values it writes, by key.
@@ -116,16 +124,12 @@ pub async fn update(state: AppState, instance_id: i64, operation: Uuid) -> JobRe
         .cloned()
         .ok_or_else(|| format!("operation {operation} holds no environment values"))?;
     let keys: Vec<String> = set.keys().cloned().collect();
-    let out = write(
-        &state,
-        instance_id,
-        "update".into(),
+    let edit = Edit {
         keys,
-        false,
-        None,
-        &set,
-    )
-    .await?;
+        pending: &set,
+        remove: &[],
+    };
+    let out = write(&state, instance_id, "update".into(), edit, false, None).await?;
     laravel::db::transaction(async |_| {
         for (key, value) in &set {
             idb::put_environment(instance_id, key, value).await?;
@@ -145,28 +149,67 @@ pub async fn write_step(
     keys: Vec<String>,
     step: &str,
 ) -> JobResult {
-    write(
-        state,
-        instance_id,
-        "update".into(),
-        keys,
-        false,
-        Some(step),
-        &Map::new(),
-    )
-    .await
+    let edit = Edit::stored(keys);
+    write(state, instance_id, "update".into(), edit, false, Some(step)).await
 }
 
-/// Writes `keys` from the store, with `pending` values over the stored ones.
+/// Removes from the Instance's `.env` each line `(key, value)` that Orbit wrote as `KEY=value` (`value` rendered as its
+/// line holds it), sent as the job's named step `step`. A line someone changed since stays. The key must no longer be
+/// stored: a stored key is written, not removed.
+pub async fn remove_step(
+    state: &AppState,
+    instance_id: i64,
+    lines: &[(String, String)],
+    step: &str,
+) -> JobResult {
+    let remove: Vec<Value> = lines
+        .iter()
+        .map(|(k, v)| json!({"key": k, "fingerprint": super::attach::fingerprint(k, v)}))
+        .collect();
+    let edit = Edit {
+        keys: Vec::new(),
+        pending: &Map::new(),
+        remove: &remove,
+    };
+    write(state, instance_id, "update".into(), edit, false, Some(step)).await
+}
+
+/// What one write changes in `.env`.
+struct Edit<'a> {
+    /// Keys to write from the store, with `pending` values over the stored ones.
+    keys: Vec<String>,
+    /// Values not stored yet. Secrets.
+    pending: &'a Map<String, Value>,
+    /// Lines Orbit wrote that must go, as the node's `remove` entries (key and fingerprint).
+    remove: &'a [Value],
+}
+
+impl Edit<'static> {
+    /// Writes `keys` as the store holds them.
+    fn stored(keys: Vec<String>) -> Self {
+        static NONE: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+        Edit {
+            keys,
+            pending: &NONE,
+            remove: &[],
+        }
+    }
+}
+
+/// Writes `edit` into the Instance's `.env` on its node.
 async fn write(
     state: &AppState,
     instance_id: i64,
     command: String,
-    keys: Vec<String>,
+    edit: Edit<'_>,
     force: bool,
     step: Option<&str>,
-    pending: &Map<String, Value>,
 ) -> JobResult {
+    let Edit {
+        keys,
+        pending,
+        remove,
+    } = edit;
     let i = idb::get(instance_id)
         .await
         .map_err(db_err)?
@@ -184,18 +227,21 @@ async fn write(
     let mut environment = i.environment.clone();
     environment.extend(pending.clone());
     let set = lines(&environment, &keys);
-    if set.is_empty() {
+    if set.is_empty() && remove.is_empty() {
         return Err(format!(
             "env.configuration_missing: instance {instance_id} stores none of the keys to write"
         ));
     }
     let written: Vec<&str> = set.iter().filter_map(|l| l["key"].as_str()).collect();
-    let params = json!({
+    let mut params = json!({
         "instance_id": instance_id,
         "application": super::instances::application(&i, &project),
         "set": set,
         "replace": force,
     });
+    if !remove.is_empty() {
+        params["remove"] = json!(remove);
+    }
     let out = match step {
         Some(step) => {
             send_step(
