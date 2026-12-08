@@ -93,7 +93,11 @@ APP_URL=https://shop.orbit
 ORBIT_DEV_SERVER_ORIGIN=https://shop.orbit/__orbit/vite
 ```
 
-Every Process unit of a development Instance reads it last, so these two values win over the Process's own environment and the app's `.env`. Point Vite's `server.origin` at `ORBIT_DEV_SERVER_ORIGIN`, so the asset tags Laravel renders load through the Instance's own domain.
+Every Process unit of a development Instance reads it last, so these two values win over the Process's own environment and the app's `.env`. Set Vite's `server.origin` to the origin of `ORBIT_DEV_SERVER_ORIGIN` (`https://shop.orbit`; the preset's `--base` adds `/__orbit/vite`), so the asset URLs Vite and Laravel render load through the Instance's own domain:
+
+```js
+export default { server: { origin: new URL(process.env.ORBIT_DEV_SERVER_ORIGIN).origin } }
+```
 
 The container's FrankenPHP proxies `/__orbit/vite` and every path below it to `127.0.0.1:5173`, with `Host: localhost:5173`, so Vite accepts every request whatever domain the Route has and needs no allowed-hosts setting. Every other path goes to PHP. A development Instance without a web root (a frontend app) sends every path to its dev server.
 
