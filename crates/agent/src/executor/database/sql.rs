@@ -456,10 +456,7 @@ mod tests {
             ),
             (false, true)
         );
-        assert_eq!(
-            classify(Driver::Pgsql, "UPDATE t SET a = 1"),
-            (false, true)
-        );
+        assert_eq!(classify(Driver::Pgsql, "UPDATE t SET a = 1"), (false, true));
     }
 
     #[test]
@@ -477,7 +474,11 @@ mod tests {
                 "driver {driver:?}"
             );
             assert_eq!(
-                validate(driver, "UPDATE t SET x = 'one--two;three' WHERE id = 1;", true),
+                validate(
+                    driver,
+                    "UPDATE t SET x = 'one--two;three' WHERE id = 1;",
+                    true
+                ),
                 Ok("UPDATE t SET x = 'one--two;three' WHERE id = 1;"),
                 "driver {driver:?}"
             );

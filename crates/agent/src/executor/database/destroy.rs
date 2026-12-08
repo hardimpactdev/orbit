@@ -766,7 +766,9 @@ async fn my_blocked(
     let count: i64 = sqlx::query_scalar(AssertSqlSafe(sql))
         .fetch_one(conn)
         .await
-        .map_err(|_| "database.query_failed: failed to inspect MySQL destroy blockers".to_owned())?;
+        .map_err(|_| {
+            "database.query_failed: failed to inspect MySQL destroy blockers".to_owned()
+        })?;
     Ok(count > 0)
 }
 

@@ -625,10 +625,7 @@ fn write_error(error: &sqlx::Error) -> String {
 /// MySQL explicitly rejects `PREPARE` with error 1295 (`ER_UNSUPPORTED_PS`, e.g. `CREATE TABLE`),
 /// falls back to the text protocol only after [`strict_single_statement`] confirms no `;` appears
 /// anywhere in the statement (ported from Orbit `sql_write.rs:561-594`).
-async fn mysql_write_statement(
-    connection: &mut MySqlConnection,
-    sql: &str,
-) -> Result<u64, String> {
+async fn mysql_write_statement(connection: &mut MySqlConnection, sql: &str) -> Result<u64, String> {
     let result = match (&mut *connection)
         .prepare(AssertSqlSafe(sql.to_owned()).into_sql_str())
         .await
@@ -650,8 +647,12 @@ async fn mysql_write_statement(
 /// `database.write`: one statement as the connection's login; the result is the affected row count, never rows.
 pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
     let login = login(ctx, params)?;
-    let sql = sql::validate(login.driver, params["sql"].as_str().unwrap_or_default(), true)
-        .map_err(|r| r.to_string())?;
+    let sql = sql::validate(
+        login.driver,
+        params["sql"].as_str().unwrap_or_default(),
+        true,
+    )
+    .map_err(|r| r.to_string())?;
     let sql = sql.trim_end();
     let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end().to_owned();
     let count = match login.driver {

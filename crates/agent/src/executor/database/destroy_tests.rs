@@ -603,9 +603,13 @@ mod pg {
         let both = mysql_blockers_sql(&["shop", "shop_test"], &["shop_owner", "reader"]);
         assert!(both.contains("performance_schema.metadata_locks"));
         assert!(both.contains("locks.OBJECT_SCHEMA IN ('shop','shop_test')"));
-        assert!(both.contains("threads.PROCESSLIST_ID IS NULL OR threads.PROCESSLIST_ID <> CONNECTION_ID()"));
+        assert!(both.contains(
+            "threads.PROCESSLIST_ID IS NULL OR threads.PROCESSLIST_ID <> CONNECTION_ID()"
+        ));
         assert!(both.contains("information_schema.PROCESSLIST WHERE DB IN ('shop','shop_test')"));
-        assert!(both.contains("information_schema.PROCESSLIST WHERE USER IN ('shop_owner','reader')"));
+        assert!(
+            both.contains("information_schema.PROCESSLIST WHERE USER IN ('shop_owner','reader')")
+        );
         assert!(both.contains("information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA IN ('shop','shop_test') AND TABLE_SCHEMA NOT IN ('shop','shop_test')"));
         for (table, col) in [
             ("VIEWS", "TABLE_SCHEMA"),
