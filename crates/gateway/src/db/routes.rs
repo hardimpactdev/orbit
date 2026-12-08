@@ -186,7 +186,7 @@ pub struct InstanceTarget {
     pub domain: Option<String>,
     /// FrankenPHP's port in the container; none for a Project that serves no web pages.
     pub web_port: Option<u16>,
-    /// A production Instance: its site imports the upstream file its release switch writes.
+    /// A production Instance's Route follows the upstream set through Caddy's admin socket.
     pub production: bool,
 }
 

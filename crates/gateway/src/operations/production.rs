@@ -1,10 +1,9 @@
 //! Production Instance Operations. A production Instance runs in release containers on an app-prod node (Orbit's
 //! ADR 0263); the node carries out each whole action and the Gateway records what it reads back.
 //!
-//! - `instance.clone`: Orbit's `instance:clone CANDIDATE NODE NAME`. The candidate's workspace is read (branch, commit,
-//!   clean tree); the node makes the Instance's shared volume and its upstream file with a 503 answer
-//!   (`instance.create`, `"flavor": "production"`); then its Route goes live and imports that file. No container yet:
-//!   the first deploy's candidate is the first release.
+//! - `instance.clone`: reads the candidate's branch, commit and workspace status. The node creates the shared volume
+//!   and release folder, then the Gateway publishes the Route. Caddy answers 503 until the first deploy sets the
+//!   upstream through its admin socket.
 //! - `instance.deploy`: the capacity check (the node reads its free memory, pool space and what its release containers
 //!   really hold; the Gateway works out and reserves what the release needs, so parallel deploys on one node cannot
 //!   overcommit it), then the whole release (`instance.deploy`, `"flavor": "production"`), then the readback.
@@ -55,7 +54,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 const STEP_ROLLBACK_START: &str = "rollback.start";
 
-/// instance.clone: checks the candidate, then makes the volume and upstream file and publishes the Route.
+/// `instance.clone`: checks the candidate, prepares the shared volume and release folder, and publishes the Route.
 pub async fn clone(state: AppState, id: i64) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_failed_provision_rollback(&state, id, &rollback).await;

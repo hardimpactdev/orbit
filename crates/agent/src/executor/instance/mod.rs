@@ -156,7 +156,7 @@ fn production(params: &Value) -> bool {
 }
 
 /// `instance.create`: a development Instance's container ([`machine::create`]), or a production Instance's shared volume
-/// and upstream file ([`release::create`]).
+/// and release folder ([`release::create`]).
 pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     if production(params) {
         release::create(ctx, params)

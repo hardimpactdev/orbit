@@ -1321,7 +1321,7 @@ impl Releases for Node<'_> {
             "deployment.not_ready: the release loads PCOV or the PHP Data Bridge".to_owned()
         })?;
         let ip = address(&self.project, &name)?;
-        // Caddy and the upstream file name this address: the bridge keeps it across reboots (Orbit's reservation).
+        // The release switch sends this address to Caddy. Reserve it on the bridge so it survives a reboot.
         pin_address(None, &self.project, &name, &ip)?;
         self.probe(&ip)?;
         Ok(ip)

@@ -674,7 +674,7 @@ fn release_unused(
     save(m, j)
 }
 
-/// Orbit's `readback`: what serves, checked against the link and the upstream file.
+/// Reports the live release after checking its link and the upstream read through Caddy's admin socket.
 pub fn readback(m: &mut impl Releases) -> Result<Value, String> {
     let inventory = m.inventory()?;
     check_selection(m, inventory.live.as_deref())?;

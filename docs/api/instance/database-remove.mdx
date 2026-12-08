@@ -42,7 +42,7 @@ description: "Detach a database connection from an Instance and remove its keys 
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running. |
 | `409` | `process.target_inactive` | The development Instance is asleep. The change does not wake it: run [`instance:wake`](/api/instance/wake) first. |
-| `409` | `websocket.runtime_unavailable` | The Instance also attaches a WebSocket app, but no websocket node has a listener for the app's last change yet. Run [`websocket:sync`](/api/websocket/sync). |
+| `409` | `websocket.runtime_unavailable` | The Instance also has a WebSocket app, and Orbit has no listener recorded on a node with an active `websocket` role. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.database_remove` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `prefix` is invalid, the body holds an unknown field, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
