@@ -40,7 +40,8 @@ pub(super) async fn start(state: Inject<AppState>, Path(id): Path<String>) -> Ap
         let p = project_of(&i).await?;
         let steps = idb::setup_steps(p.id).await?;
         let op = operations::record(&i.node, SETUP, json!({"instance_id": i.id})).await?;
-        let admitted = serde_json::to_value(steps).map_err(|e| laravel::Error::msg(e.to_string()))?;
+        let admitted =
+            serde_json::to_value(steps).map_err(|e| laravel::Error::msg(e.to_string()))?;
         Ok((op, i.id, admitted))
     })
     .await?;

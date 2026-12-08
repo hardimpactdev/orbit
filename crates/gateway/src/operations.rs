@@ -1683,7 +1683,10 @@ mod resume_tests {
             ("database.create", json!({"server_id": 1, "slug": "shop"})),
             ("database.read", json!({"slug": "shop", "database": "shop"})),
             ("route.create", json!({"route_id": 1})),
-            ("websocket.app_rotate", json!({"name": "chat", "nodes": ["n1"]})),
+            (
+                "websocket.app_rotate",
+                json!({"name": "chat", "nodes": ["n1"]}),
+            ),
             (
                 "instance.database_add",
                 json!({"instance_id": 4, "slug": "shop", "prefix": "DB"}),

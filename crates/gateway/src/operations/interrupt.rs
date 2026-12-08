@@ -183,8 +183,7 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                     )
                 })
             {
-                sdb::set_state(id, sdb::status::FAILED, Some((CODE, "interrupted")), now)
-                    .await?;
+                sdb::set_state(id, sdb::status::FAILED, Some((CODE, "interrupted")), now).await?;
             }
         }
         firewall::ALLOW | firewall::DENY | firewall::REMOVE => {
