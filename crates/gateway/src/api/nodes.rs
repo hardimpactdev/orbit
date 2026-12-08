@@ -36,6 +36,7 @@ pub fn routes(route: &mut super::Api<'_>) {
     );
     route.post("node:action", "/nodes/{node}/actions", run_action);
     route.post("node:credentials", "/nodes/{node}/credentials", credentials);
+    route.http_only("node:credentials");
 }
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item

@@ -49,6 +49,10 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
         "/instances/{instance}/deploy-steps/{step}",
         destroy,
     );
+    route.http_only("instance:deploy-step:list");
+    route.http_only("instance:deploy-step:create");
+    route.http_only("instance:deploy-step:update");
+    route.http_only("instance:deploy-step:destroy");
 }
 
 /// A production Instance that is cloning or active, with a branch: Orbit's "source-resolved or active".

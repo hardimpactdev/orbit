@@ -40,6 +40,7 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.get("schedule:list", "/schedules", list);
     route.post("schedule:create", "/schedules", create);
     route.get("schedule:show", "/schedules/{schedule}", show);
+    route.http_only("schedule:show");
     route.delete("schedule:destroy", "/schedules/{schedule}", destroy);
     route.post(
         "schedule:activate",

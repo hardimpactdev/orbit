@@ -50,6 +50,10 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
         "/projects/{project}/dev-deploy-steps/{step}",
         destroy,
     );
+    route.http_only("project:dev-deploy-step:list");
+    route.http_only("project:dev-deploy-step:create");
+    route.http_only("project:dev-deploy-step:update");
+    route.http_only("project:dev-deploy-step:destroy");
 }
 
 fn check_command(c: &str) -> Result<(), ApiError> {

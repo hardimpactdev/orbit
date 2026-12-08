@@ -17,6 +17,7 @@ use crate::access::Caller;
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("realtime:show", "/realtime", show);
     route.post("realtime:auth", "/realtime/auth", authenticate);
+    route.http_only("realtime:auth");
 }
 
 async fn show(state: Inject<AppState>) -> ApiResult {
@@ -58,6 +59,68 @@ mod tests {
     use laravel::testing::MakesHttpRequests;
 
     use crate::api::tests::{call, state};
+
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn secret_responses_are_http_only(app: Application) {
+        crate::api::tests::record_serving().await;
+        let response = app
+            .post("/mcp")
+            .json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply: serde_json::Value = serde_json::from_str(&response.text()).unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        let operations = crate::api::catalogue();
+        // Credentials and the encrypted commands these routes disclose in full.
+        for name in [
+            "realtime:auth",
+            "github:token",
+            "github:app:register",
+            "node:credentials",
+            "conn:environment:session",
+            "schedule:show",
+            "project:schedule:create",
+            "project:schedule:show",
+            "project:schedule:update",
+            "project:schedule:destroy",
+            "project:dev-deploy-step:list",
+            "project:dev-deploy-step:create",
+            "project:dev-deploy-step:update",
+            "project:dev-deploy-step:destroy",
+            "instance:setup-step:list",
+            "instance:setup-step:create",
+            "instance:setup-step:update",
+            "instance:setup-step:destroy",
+            "instance:teardown-step:list",
+            "instance:teardown-step:create",
+            "instance:teardown-step:update",
+            "instance:teardown-step:destroy",
+            "instance:deploy-step:list",
+            "instance:deploy-step:create",
+            "instance:deploy-step:update",
+            "instance:deploy-step:destroy",
+        ] {
+            let route = operations.iter().find(|op| op.name == name).unwrap();
+            assert!(!route.tool, "{name} must be HTTP only");
+            let tool_name = crate::mcp::tool_name(route);
+            assert!(
+                tools.iter().all(|tool| tool["name"] != tool_name),
+                "{name} is listed as an MCP tool"
+            );
+        }
+        assert!(tools.iter().any(|tool| tool["name"] == "realtime-show"));
+
+        let denied = app
+            .post("/mcp")
+            .json(serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "realtime-auth", "arguments": {}}
+            }))
+            .await;
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let error: serde_json::Value = serde_json::from_str(&denied.text()).unwrap();
+        assert_eq!(error["error"]["code"], -32602);
+    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn realtime_names_the_subject_and_event_types(app: Application) {

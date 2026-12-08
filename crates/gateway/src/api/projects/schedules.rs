@@ -54,6 +54,10 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
         "/projects/{project}/schedules/{schedule}",
         destroy,
     );
+    route.http_only("project:schedule:create");
+    route.http_only("project:schedule:show");
+    route.http_only("project:schedule:update");
+    route.http_only("project:schedule:destroy");
 }
 
 #[derive(Debug, Deserialize)]

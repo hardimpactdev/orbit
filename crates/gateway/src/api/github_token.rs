@@ -25,6 +25,7 @@ use crate::github::{self, Access, GitHubError};
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("github:token", "/github/token", token);
+    route.http_only("github:token");
 }
 
 /// Cached grants count toward the same hourly limit as new grants.

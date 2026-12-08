@@ -33,6 +33,7 @@ pub fn routes(route: &mut super::Api<'_>) {
         "/conn/environments/{environment}/session",
         session,
     );
+    route.http_only("conn:environment:session");
 }
 
 async fn session(

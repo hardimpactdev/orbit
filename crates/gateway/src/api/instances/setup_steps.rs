@@ -51,6 +51,10 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
         "/projects/{project}/setup-steps/{step}",
         destroy,
     );
+    route.http_only("instance:setup-step:list");
+    route.http_only("instance:setup-step:create");
+    route.http_only("instance:setup-step:update");
+    route.http_only("instance:setup-step:destroy");
 }
 
 /// A step of an ordered, named list: setup, teardown and dev deploy steps.
