@@ -816,3 +816,222 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
     }));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pre_role_settings_node_keeps_custom_ports_through_migration_firewall_and_converge() {
+    use crate::api::tests::{call, finished, state};
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_proto::action;
+    use std::sync::Arc;
+
+    let dir =
+        std::env::temp_dir().join(format!("orbit-settings-backfill-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|kind, params| {
+        Ok(match kind {
+            action::NODE_CONVERGE => {
+                let mut roles = serde_json::Map::new();
+                for role in params["roles"].as_array().into_iter().flatten() {
+                    if let Some(name) = role.as_str() {
+                        roles.insert(name.into(), json!({"status": "converged"}));
+                    }
+                }
+                let reported_digest =
+                    serde_json::from_value::<orbit_proto::RoleSettings>(params["settings"].clone())
+                        .map(|rs| rs.digest())
+                        .unwrap_or_else(|_| orbit_proto::RoleSettings::default().digest());
+                json!({
+                    "roles": roles,
+                    "state": {
+                        "node": "sabre",
+                        "observed_at": Utc::now(),
+                        "roles": {
+                            "app-dev": {"planned": "p1", "applied": "p1", "drift": []}
+                        },
+                        "tools": {},
+                        "settings": "s1",
+                        "reserved": {},
+                        "role_settings": reported_digest,
+                    }
+                })
+            }
+            _ => json!({}),
+        })
+    });
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        let now = Utc::now();
+
+        // Roll the DB back to pre-2026_12_08_000000_backfill_node_role_settings (state right after
+        // 2026_12_07_980000_node_role_settings), then insert two nodes enrolled the old way:
+        // - `sabre`: custom http_port 8480, https_port 8443, settings '{}'
+        // - `plain`: default http_port 80, https_port 443, settings '{}'
+        db::sql("ALTER TABLE nodes DROP COLUMN settings_backfilled")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        db::sql("DELETE FROM migrations WHERE migration = '2026_12_08_000000_backfill_node_role_settings'")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        for (name, host, http, https) in [
+            ("sabre", "10.44.0.10", 8480_u16, 8443_u16),
+            ("plain", "10.44.0.12", 80_u16, 443_u16),
+        ] {
+            db::sql("INSERT INTO nodes (name, host, settings, created_at) VALUES (?1, ?2, '{}', ?3)")
+                .unwrap()
+                .bind(name)
+                .bind(host)
+                .bind(now.format("%F %T%.f%:z").to_string())
+                .statement()
+                .await
+                .unwrap();
+            db::set_role(name, "app-dev", "active", now).await.unwrap();
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+            db::record_heartbeat(name, "0.1.0", now).await.unwrap();
+            let mut add_op = crate::operations::record(
+                name,
+                crate::operations::kind::NODE_ADD,
+                json!({
+                    "name": name,
+                    "host": host,
+                    "ssh_port": 22,
+                    "ssh_user": "nckrtl",
+                    "ssh_key": "gateway",
+                    "ssh_host_fingerprint": "SHA256:test",
+                    "login_user": "nckrtl",
+                    "http_port": http,
+                    "https_port": https,
+                    "harden_ssh": false,
+                    "roles": ["app-dev"]
+                }),
+            )
+            .await
+            .unwrap();
+            add_op.status = db::Status::Succeeded;
+            add_op.finished_at = Some(now);
+            db::finish_operation(&add_op).await.unwrap();
+        }
+
+        // Upgrade migration backfills sabre to 8480/8443 and leaves plain's default ports omitted.
+        crate::app::migrate().await.unwrap();
+
+        let sabre = db::get_node("sabre").await.unwrap().unwrap();
+        assert_eq!(sabre.settings.caddy_http_port, Some(8480));
+        assert_eq!(sabre.settings.caddy_https_port, Some(8443));
+        let plain = db::get_node("plain").await.unwrap().unwrap();
+        assert_eq!(plain.settings, orbit_proto::RoleSettings::default());
+
+        // Startup backfill also catches any node missed by the migration (settings_backfilled = 0)
+        // and fills all non-default owned fields from node.add while omitting defaults.
+        db::sql("INSERT INTO nodes (name, host, settings, settings_backfilled, created_at) VALUES ('shark', '10.44.0.11', '{}', 0, ?1)")
+            .unwrap()
+            .bind(now.format("%F %T%.f%:z").to_string())
+            .statement()
+            .await
+            .unwrap();
+        let mut shark_op = crate::operations::record(
+            "shark",
+            crate::operations::kind::NODE_ADD,
+            json!({
+                "name": "shark",
+                "host": "10.44.0.11",
+                "ssh_port": 22,
+                "http_port": 8480,
+                "https_port": 8443,
+                "settings": {
+                    "instance_project": "omega-instances",
+                    "zfs_parent_dataset": "data",
+                    "mailpit_smtp_port": 1125,
+                    "mailpit_ui_port": 8025
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        shark_op.status = db::Status::Succeeded;
+        shark_op.finished_at = Some(now);
+        db::finish_operation(&shark_op).await.unwrap();
+        assert_eq!(db::node_settings::backfill_role_settings().await.unwrap(), 1);
+        assert_eq!(db::node_settings::backfill_role_settings().await.unwrap(), 0);
+        let shark = db::get_node("shark").await.unwrap().unwrap();
+        assert_eq!(shark.settings.caddy_http_port, Some(8480));
+        assert_eq!(shark.settings.caddy_https_port, Some(8443));
+        assert_eq!(
+            shark.settings.instance_project.as_deref(),
+            Some("omega-instances")
+        );
+        assert_eq!(shark.settings.zfs_parent_dataset.as_deref(), Some("data"));
+        assert_eq!(shark.settings.mailpit_smtp_port, Some(1125));
+        assert_eq!(
+            shark.settings.mailpit_ui_port, None,
+            "default mailpit_ui_port (8025) must be omitted"
+        );
+
+        // Firewall protects 8480/8443 on sabre, NOT 80/443.
+        for port in ["8480", "8443"] {
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/sabre/firewall-rules",
+                Some(json!({"action": "deny", "port": port})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{port}: {res}");
+            assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+        }
+        for port in ["80", "443"] {
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/sabre/firewall-rules",
+                Some(json!({"action": "deny", "port": port})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{port}: {res}");
+            finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        }
+
+        // Converge sends 8480/8443, never '{}'.
+        let (status, body) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/sabre/converge",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let converge_run = agent
+            .runs()
+            .into_iter()
+            .find(|r| r.kind == action::NODE_CONVERGE)
+            .expect("node.converge order must be sent");
+        assert_eq!(
+            converge_run.params["settings"],
+            json!({"caddy_http_port": 8480, "caddy_https_port": 8443})
+        );
+
+        // Explicitly clearing settings via PATCH must NOT be undone by a later startup backfill.
+        let (status, res) = patch(
+            &state,
+            "sabre",
+            json!({"settings": {"caddy_http_port": null, "caddy_https_port": null}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(db::node_settings::backfill_role_settings().await.unwrap(), 0);
+        let sabre = db::get_node("sabre").await.unwrap().unwrap();
+        assert_eq!(sabre.settings, orbit_proto::RoleSettings::default());
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}

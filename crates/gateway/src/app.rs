@@ -152,6 +152,13 @@ pub fn serve(config: Config) -> ApplicationBuilder {
         .booted(async |app| {
             check_key()?;
             migrate().await?;
+            let backfilled = crate::db::node_settings::backfill_role_settings().await?;
+            if backfilled > 0 {
+                tracing::info!(
+                    nodes = backfilled,
+                    "backfilled node role settings from node.add"
+                );
+            }
             let rotated = crate::db::secrets::reencrypt().await?;
             if rotated > 0 {
                 tracing::info!(

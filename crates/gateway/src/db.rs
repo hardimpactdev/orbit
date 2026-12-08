@@ -168,7 +168,7 @@ pub async fn insert_node_with_settings(
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     laravel::db::transaction(async |_| {
         let added = sql(
-            "INSERT INTO nodes (name, host, settings, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            "INSERT INTO nodes (name, host, settings, settings_backfilled, created_at) VALUES (?1, ?2, ?3, 1, ?4) ON CONFLICT DO NOTHING",
         )?
         .bind(name)
         .bind(host)
@@ -211,7 +211,7 @@ pub async fn reenroll_node_with_settings(
     let settings_json = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     laravel::db::transaction(async |_| {
-        sql("UPDATE nodes SET host = ?2, nats_key = NULL, settings = ?3 WHERE name = ?1")?
+        sql("UPDATE nodes SET host = ?2, nats_key = NULL, settings = ?3, settings_backfilled = 1 WHERE name = ?1")?
             .bind(name)
             .bind(host)
             .bind(&settings_json)

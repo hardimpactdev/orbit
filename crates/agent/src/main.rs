@@ -120,6 +120,18 @@ async fn serve() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     config.validate()?;
     let started_at: DateTime<Utc> = Utc::now();
+    let agent_env = std::path::PathBuf::from(format!("{}/agent.env", config.roles.etc()));
+    if executor::role::seed_role_settings_if_missing(&config.roles, &agent_env, |key| {
+        std::env::var(key).ok()
+    })
+    .map_err(anyhow::Error::msg)
+    .context("seed role-settings.json from agent.env")?
+    {
+        tracing::info!(
+            path = %config.roles.role_settings_path(),
+            "seeded role-settings.json from agent.env"
+        );
+    }
     let seal = std::sync::Arc::new(credentials::seal_key(&credentials::seal_key_path(
         &config.roles.state,
     ))?);

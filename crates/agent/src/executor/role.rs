@@ -47,6 +47,109 @@ pub(crate) fn resolve_settings(
     Ok(base.with_role_settings(&rs))
 }
 
+/// Parses `KEY=VALUE` lines from a systemd `EnvironmentFile` (such as `/etc/<prefix>/agent.env`).
+/// Blank lines and `#` comments are skipped; matching surrounding single or double quotes around
+/// `VALUE` are stripped.
+pub fn parse_env_file(contents: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = value.trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value);
+        map.insert(key.to_owned(), unquoted.to_owned());
+    }
+    map
+}
+
+/// Builds [`orbit_proto::RoleSettings`] from legacy `ORBIT_*` environment values so an agent
+/// upgraded on a node without `<state>/role-settings.json` preserves its `agent.env` overrides.
+/// Fields equal to Orbit's defaults are omitted.
+pub fn role_settings_from_env<F>(get: F) -> Result<orbit_proto::RoleSettings, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    use orbit_proto::role_settings::{
+        DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
+        DEFAULT_MAILPIT_UI_PORT,
+    };
+    let opt = |name: &str| get(name).filter(|v| !v.is_empty());
+    let port = |name: &str, default: u16| -> Result<Option<u16>, String> {
+        let Some(raw) = opt(name) else {
+            return Ok(None);
+        };
+        let parsed = raw
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("{name} must be a port number"))?;
+        Ok((parsed != default).then_some(parsed))
+    };
+    let zfs_arc_max = match opt("ORBIT_ZFS_ARC_MAX") {
+        Some(raw) => Some(
+            raw.parse::<u64>()
+                .map_err(|_| "ORBIT_ZFS_ARC_MAX must be a byte count".to_owned())?,
+        ),
+        None => None,
+    };
+    let rs = orbit_proto::RoleSettings {
+        caddy_http_port: port("ORBIT_HTTP_PORT", DEFAULT_CADDY_HTTP_PORT)?,
+        caddy_https_port: port("ORBIT_HTTPS_PORT", DEFAULT_CADDY_HTTPS_PORT)?,
+        instance_project: opt("ORBIT_INSTANCE_PROJECT"),
+        instance_pool: opt("ORBIT_INSTANCE_POOL"),
+        zfs_parent_dataset: opt("ORBIT_ZFS_PARENT_DATASET"),
+        zfs_arc_max,
+        mailpit_smtp_port: port("ORBIT_MAILPIT_SMTP_PORT", DEFAULT_MAILPIT_SMTP_PORT)?,
+        mailpit_ui_port: port("ORBIT_MAILPIT_UI_PORT", DEFAULT_MAILPIT_UI_PORT)?,
+    };
+    rs.validate()
+        .map_err(|e| format!("invalid role settings in agent.env: {e}"))?;
+    Ok(rs)
+}
+
+/// Seeds `<state>/role-settings.json` once from `ORBIT_*` values (process environment overlaid on
+/// `agent_env_path`) when `role-settings.json` does not yet exist. If `role-settings.json`
+/// already exists, leaves it untouched and returns `Ok(false)`.
+pub fn seed_role_settings_if_missing(
+    roles: &Settings,
+    agent_env_path: &Path,
+    process_env: impl Fn(&str) -> Option<String>,
+) -> Result<bool, String> {
+    let _lock = lock(roles)?;
+    let path = roles.role_settings_path();
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat {path}: {e}")),
+    }
+    let file_env = match fs::read_to_string(agent_env_path) {
+        Ok(contents) => parse_env_file(&contents),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::collections::BTreeMap::new(),
+        Err(e) => return Err(format!("read {}: {e}", agent_env_path.display())),
+    };
+    let rs = role_settings_from_env(|key| {
+        process_env(key)
+            .filter(|v| !v.is_empty())
+            .or_else(|| file_env.get(key).cloned())
+            .filter(|v| !v.is_empty())
+    })?;
+    roles.save_role_settings(&rs)?;
+    Ok(true)
+}
+
 /// Params `{"role": ..., "settings"?: {...}}`. Installs and starts what the role needs.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
@@ -416,5 +519,70 @@ mod tests {
         assert_eq!(converged.zfs_parent_dataset.as_deref(), Some("fast"));
 
         fs::remove_dir_all(&beast.state).unwrap();
+    }
+
+    #[test]
+    fn seed_role_settings_from_agent_env_once_preserves_custom_ports_across_restart() {
+        let dir = std::env::temp_dir().join(format!("orbit-seed-env-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut base = roles::tests::settings("orbit-omega");
+        base.state = dir.join("state").to_string_lossy().into_owned();
+        let agent_env = dir.join("agent.env");
+        fs::write(
+            &agent_env,
+            "ORBIT_NODE=sabre\nORBIT_HTTP_PORT=8480\nORBIT_HTTPS_PORT=8443\nORBIT_MAILPIT_SMTP_PORT=1025\n",
+        )
+        .unwrap();
+
+        // First startup on a pre-7cefb86 node without role-settings.json seeds it from agent.env,
+        // omitting default values (mailpit_smtp_port 1025).
+        assert!(seed_role_settings_if_missing(&base, &agent_env, |_| None).unwrap());
+        let expected = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(8443),
+            ..Default::default()
+        };
+        let eff = base.effective();
+        assert_eq!(eff.http_port, 8480);
+        assert_eq!(eff.https_port, 8443);
+        assert_eq!(eff.mailpit_smtp_port, 1025);
+        assert_eq!(eff.role_settings, Some(expected.clone()));
+        assert_eq!(eff.role_settings_digest(), expected.digest());
+        // Caddyfile rendered from effective() keeps 8480/8443, never 80/443.
+        let caddyfile = roles::caddy::caddyfile(&eff);
+        assert!(caddyfile.contains("http_port 8480"), "{caddyfile}");
+        assert!(caddyfile.contains("https_port 8443"), "{caddyfile}");
+
+        // Second startup sees role-settings.json already present and does nothing.
+        assert!(!seed_role_settings_if_missing(&base, &agent_env, |_| None).unwrap());
+
+        // Once Gateway clears settings to '{}' on converge, a subsequent agent restart must NOT
+        // re-seed 8480/8443 from the old agent.env.
+        resolve_settings(&base, Some(orbit_proto::RoleSettings::default())).unwrap();
+        assert_eq!(base.effective().http_port, 80);
+        assert_eq!(base.effective().https_port, 443);
+        assert!(
+            !seed_role_settings_if_missing(&base, &agent_env, |k| match k {
+                "ORBIT_HTTP_PORT" => Some("8480".into()),
+                "ORBIT_HTTPS_PORT" => Some("8443".into()),
+                _ => None,
+            })
+            .unwrap()
+        );
+        assert_eq!(base.effective().http_port, 80);
+        assert_eq!(base.effective().https_port, 443);
+
+        // When agent.env only has default ports (80/443), role-settings.json is seeded as '{}'.
+        let mut plain = roles::tests::settings("orbit");
+        plain.state = dir.join("plain-state").to_string_lossy().into_owned();
+        let plain_env = dir.join("plain.env");
+        fs::write(&plain_env, "ORBIT_HTTP_PORT=80\nORBIT_HTTPS_PORT=443\n").unwrap();
+        assert!(seed_role_settings_if_missing(&plain, &plain_env, |_| None).unwrap());
+        assert_eq!(
+            plain.effective().role_settings,
+            Some(orbit_proto::RoleSettings::default())
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
