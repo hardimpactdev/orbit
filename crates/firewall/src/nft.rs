@@ -29,18 +29,12 @@ pub const MSG_GETTABLE: u16 = 1;
 pub const MSG_DELTABLE: u16 = 2;
 /// `NFT_MSG_NEWCHAIN`.
 pub const MSG_NEWCHAIN: u16 = 3;
-/// `NFT_MSG_GETCHAIN`.
-pub const MSG_GETCHAIN: u16 = 4;
 /// `NFT_MSG_NEWRULE`.
 pub const MSG_NEWRULE: u16 = 6;
 /// `NFT_MSG_GETRULE`.
 pub const MSG_GETRULE: u16 = 7;
-/// `NFT_MSG_NEWSET`.
-pub const MSG_NEWSET: u16 = 9;
-/// `NFT_MSG_GETSETELEM`.
-pub const MSG_GETSETELEM: u16 = 13;
 
-// NFTA_TABLE_*, NFTA_CHAIN_*, NFTA_HOOK_*, NFTA_RULE_*, NFTA_SET_*, NFTA_SET_DESC_*, NFTA_SET_ELEM_*, NFTA_LIST_ELEM,
+// NFTA_TABLE_*, NFTA_CHAIN_*, NFTA_HOOK_*, NFTA_RULE_*, NFTA_LIST_ELEM,
 // NFTA_EXPR_*, NFTA_DATA_*, NFTA_VERDICT_*.
 const TABLE_NAME: u16 = 1;
 const TABLE_USERDATA: u16 = 6;
@@ -56,30 +50,12 @@ const RULE_CHAIN: u16 = 2;
 const RULE_HANDLE: u16 = 3;
 const RULE_EXPRESSIONS: u16 = 4;
 const RULE_USERDATA: u16 = 7;
-const SET_TABLE: u16 = 1;
-const SET_NAME: u16 = 2;
-const SET_FLAGS: u16 = 3;
-const SET_KEY_TYPE: u16 = 4;
-const SET_KEY_LEN: u16 = 5;
-const SET_DESC: u16 = 9;
-const SET_ID: u16 = 10;
-const SET_TIMEOUT: u16 = 11;
-const SET_DESC_SIZE: u16 = 1;
-const SET_DESC_CONCAT: u16 = 2;
-const SET_FIELD_LEN: u16 = 1;
-const ELEM_LIST_TABLE: u16 = 1;
-const ELEM_LIST_SET: u16 = 2;
-const ELEM_LIST_ELEMENTS: u16 = 3;
-const ELEM_KEY: u16 = 1;
 const LIST_ELEM: u16 = 1;
 const EXPR_NAME: u16 = 1;
 const EXPR_DATA: u16 = 2;
 const DATA_VALUE: u16 = 1;
 const DATA_VERDICT: u16 = 2;
 const VERDICT_CODE: u16 = 1;
-const VERDICT_CHAIN: u16 = 2;
-/// `NFT_SET_TIMEOUT | NFT_SET_EVAL | NFT_SET_CONCAT`: a dynamic set whose elements age out, keyed by a concatenation.
-const SET_DYNAMIC: u32 = 0x10 | 0x20 | 0x80;
 
 /// `NFT_REG_VERDICT`.
 pub const REG_VERDICT: u32 = 0;
@@ -168,8 +144,6 @@ pub enum Verdict {
     Accept,
     /// `NF_DROP`.
     Drop,
-    /// `NFT_GOTO` to a regular chain.
-    Goto(String),
 }
 
 /// One expression of a rule, as Orbit's rules use them.
@@ -223,38 +197,8 @@ pub enum Expr {
     },
     /// `counter`: packets and bytes.
     Counter,
-    /// `immediate`: load a value into a data register.
-    Immediate {
-        /// The destination register.
-        dreg: u32,
-        /// The value.
-        data: Vec<u8>,
-    },
     /// `immediate` into the verdict register.
     Verdict(Verdict),
-    /// `dynset`: add the key in `sreg_key` to a dynamic set.
-    Dynset {
-        /// The set's name.
-        set: String,
-        /// The set's id in the same batch.
-        set_id: u32,
-        /// The register that holds the key.
-        sreg_key: u32,
-    },
-    /// `limit`: packets per unit, with a burst; over the limit the rule ends.
-    Limit {
-        /// Packets per unit.
-        rate: u64,
-        /// The unit in seconds.
-        unit_seconds: u64,
-        /// The burst in packets.
-        burst: u32,
-    },
-    /// `log` with a prefix, to the kernel log.
-    Log {
-        /// The prefix.
-        prefix: String,
-    },
     /// An expression this crate does not write, read back by its name.
     Other(String),
 }
@@ -278,31 +222,6 @@ pub struct Chain {
     pub base: Option<(Hook, i32, bool)>,
 }
 
-/// One dynamic set keyed by a concatenation of fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Set {
-    /// The name.
-    pub name: String,
-    /// The id that rules in the same batch refer to.
-    pub id: u32,
-    /// The concatenated key's type, `nft`'s `TYPE_*` ids joined 6 bits each, for `nft list` only.
-    pub key_type: u32,
-    /// Each field's length in bytes, before the 4-byte padding.
-    pub fields: Vec<u32>,
-    /// The most elements it holds.
-    pub size: u32,
-    /// How long an element lives.
-    pub timeout_ms: u64,
-}
-
-impl Set {
-    /// The key's length: each field padded to 4 bytes.
-    #[must_use]
-    pub fn key_len(&self) -> u32 {
-        self.fields.iter().map(|len| len.div_ceil(4) * 4).sum()
-    }
-}
-
 /// One rule: its chain, its comment and its expressions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
@@ -314,7 +233,7 @@ pub struct Rule {
     pub exprs: Vec<Expr>,
 }
 
-/// A whole table: its name, its comment (which carries the policy's identity), chains, sets and rules in order.
+/// A whole table: its name, its comment (which carries the policy's identity), chains and rules in order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ruleset {
     /// The table's name in the `inet` family.
@@ -323,8 +242,6 @@ pub struct Ruleset {
     pub comment: String,
     /// Chains, in creation order.
     pub chains: Vec<Chain>,
-    /// Sets.
-    pub sets: Vec<Set>,
     /// Rules, in order within each chain.
     pub rules: Vec<Rule>,
 }
@@ -378,10 +295,7 @@ fn expr(w: &mut Writer, e: &Expr) {
         Expr::Bitwise { .. } => "bitwise",
         Expr::Ct { .. } => "ct",
         Expr::Counter => "counter",
-        Expr::Immediate { .. } | Expr::Verdict(_) => "immediate",
-        Expr::Dynset { .. } => "dynset",
-        Expr::Limit { .. } => "limit",
-        Expr::Log { .. } => "log",
+        Expr::Verdict(_) => "immediate",
         Expr::Other(name) => name.as_str(),
     };
     w.string(EXPR_NAME, name);
@@ -439,11 +353,6 @@ fn expr(w: &mut Writer, e: &Expr) {
             w.be64(1, 0);
             w.be64(2, 0);
         }
-        // NFTA_IMMEDIATE_DREG 1, DATA 2.
-        Expr::Immediate { dreg, data: value } => {
-            w.be32(1, *dreg);
-            data(w, 2, value);
-        }
         Expr::Verdict(verdict) => {
             w.be32(1, REG_VERDICT);
             w.open(2);
@@ -451,39 +360,10 @@ fn expr(w: &mut Writer, e: &Expr) {
             match verdict {
                 Verdict::Accept => w.be32(VERDICT_CODE, 1),
                 Verdict::Drop => w.be32(VERDICT_CODE, 0),
-                Verdict::Goto(chain) => {
-                    // NFT_GOTO is -4.
-                    w.be32(VERDICT_CODE, u32::from_ne_bytes((-4i32).to_ne_bytes()));
-                    w.string(VERDICT_CHAIN, chain);
-                }
             }
             w.close();
             w.close();
         }
-        // NFTA_DYNSET_SET_NAME 1, SET_ID 2, OP 3 (NFT_DYNSET_OP_ADD 0), SREG_KEY 4.
-        Expr::Dynset {
-            set,
-            set_id,
-            sreg_key,
-        } => {
-            w.string(1, set);
-            w.be32(2, *set_id);
-            w.be32(3, 0);
-            w.be32(4, *sreg_key);
-        }
-        // NFTA_LIMIT_RATE 1, UNIT 2, BURST 3, TYPE 4 (NFT_LIMIT_PKTS 0).
-        Expr::Limit {
-            rate,
-            unit_seconds,
-            burst,
-        } => {
-            w.be64(1, *rate);
-            w.be64(2, *unit_seconds);
-            w.be32(3, *burst);
-            w.be32(4, 0);
-        }
-        // NFTA_LOG_PREFIX 2.
-        Expr::Log { prefix } => w.string(2, prefix),
         Expr::Other(_) => {}
     }
     w.close();
@@ -491,7 +371,7 @@ fn expr(w: &mut Writer, e: &Expr) {
 }
 
 /// The one transaction that replaces the table: begin, add the table (a no-op when it exists), delete it, add it again
-/// with its comment, its sets, chains and rules, end. The kernel applies all of it or none of it, and no packet sees a
+/// with its comment, its chains and rules, end. The kernel applies all of it or none of it, and no packet sees a
 /// half-built table. With `ruleset: None` the batch only deletes `table` (add first, so a missing table is no error).
 #[must_use]
 pub fn replace_batch(table: &str, ruleset: Option<&Ruleset>, first_seq: u32) -> (Vec<u8>, u32) {
@@ -527,32 +407,6 @@ pub fn replace_batch(table: &str, ruleset: Option<&Ruleset>, first_seq: u32) -> 
             next(),
             Some(&ruleset.comment),
         );
-        for set in &ruleset.sets {
-            w.begin(
-                SUBSYS | MSG_NEWSET,
-                nl::F_REQUEST | nl::F_ACK | nl::F_CREATE,
-                next(),
-                &nfgen(FAMILY_INET, 0),
-            );
-            w.string(SET_TABLE, table);
-            w.string(SET_NAME, &set.name);
-            w.be32(SET_FLAGS, SET_DYNAMIC);
-            w.be32(SET_KEY_TYPE, set.key_type);
-            w.be32(SET_KEY_LEN, set.key_len());
-            w.open(SET_DESC);
-            w.be32(SET_DESC_SIZE, set.size);
-            w.open(SET_DESC_CONCAT);
-            for len in &set.fields {
-                w.open(LIST_ELEM);
-                w.be32(SET_FIELD_LEN, *len);
-                w.close();
-            }
-            w.close();
-            w.close();
-            w.be32(SET_ID, set.id);
-            w.be64(SET_TIMEOUT, set.timeout_ms);
-            w.end();
-        }
         for chain in &ruleset.chains {
             w.begin(
                 SUBSYS | MSG_NEWCHAIN,
@@ -598,13 +452,7 @@ pub fn replace_batch(table: &str, ruleset: Option<&Ruleset>, first_seq: u32) -> 
 
 /// A dump request for one message type in one family, with the table named when the kind filters by it.
 #[must_use]
-pub fn dump_request(
-    kind: u16,
-    family: u8,
-    seq: u32,
-    table: Option<&str>,
-    set: Option<&str>,
-) -> Vec<u8> {
+pub fn dump_request(kind: u16, family: u8, seq: u32, table: Option<&str>) -> Vec<u8> {
     let mut w = Writer::new();
     w.begin(
         SUBSYS | kind,
@@ -613,18 +461,7 @@ pub fn dump_request(
         &nfgen(family, 0),
     );
     if let Some(table) = table {
-        // NFTA_RULE_TABLE and NFTA_SET_ELEM_LIST_TABLE are both 1.
-        w.string(
-            if kind == MSG_GETSETELEM {
-                ELEM_LIST_TABLE
-            } else {
-                RULE_TABLE
-            },
-            table,
-        );
-    }
-    if let Some(set) = set {
-        w.string(ELEM_LIST_SET, set);
+        w.string(RULE_TABLE, table);
     }
     w.end();
     w.finish()
@@ -641,13 +478,6 @@ pub enum Dumped {
         /// The comment, when it has one.
         comment: Option<String>,
     },
-    /// A chain: its table and name.
-    Chain {
-        /// The table.
-        table: String,
-        /// The name.
-        name: String,
-    },
     /// A rule: its chain, handle, comment, the packets of its first counter, and its expressions as far as this crate
     /// reads them back.
     Rule {
@@ -662,8 +492,6 @@ pub enum Dumped {
         /// The expressions, in order.
         exprs: Vec<Expr>,
     },
-    /// The keys of a set's elements.
-    Elements(Vec<Vec<u8>>),
 }
 
 /// The value of a nested `NFTA_DATA_VALUE`.
@@ -750,20 +578,9 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
             match nl::find(&verdict, VERDICT_CODE).and_then(nl::be32) {
                 Some(1) => Expr::Verdict(Verdict::Accept),
                 Some(0) => Expr::Verdict(Verdict::Drop),
-                Some(code) if code == u32::from_ne_bytes((-4i32).to_ne_bytes()) => {
-                    Expr::Verdict(Verdict::Goto(
-                        nl::find(&verdict, VERDICT_CHAIN)
-                            .and_then(nl::string)
-                            .unwrap_or_default(),
-                    ))
-                }
                 _ => Expr::Other("immediate".to_owned()),
             }
         }
-        "immediate" => Expr::Immediate {
-            dreg: num(1),
-            data: data_value(data, 2)?,
-        },
         other => Expr::Other(other.to_owned()),
     })
 }
@@ -784,10 +601,6 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
         MSG_NEWTABLE => Some(Dumped::Table {
             name: text(TABLE_NAME),
             comment: nl::find(&attrs, TABLE_USERDATA).and_then(comment_of),
-        }),
-        MSG_NEWCHAIN => Some(Dumped::Chain {
-            table: text(CHAIN_TABLE),
-            name: text(CHAIN_NAME),
         }),
         MSG_NEWRULE => {
             let mut packets = None;
@@ -814,21 +627,6 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
                 packets,
                 exprs,
             })
-        }
-        k if k == MSG_GETSETELEM - 1 => {
-            // NFT_MSG_NEWSETELEM (12) answers a GETSETELEM dump.
-            let mut keys = Vec::new();
-            if let Some(list) = nl::find(&attrs, ELEM_LIST_ELEMENTS) {
-                for (_, element) in nl::attrs(list)? {
-                    let fields = nl::attrs(element)?;
-                    if let Some(key) = nl::find(&fields, ELEM_KEY)
-                        && let Some(value) = nl::find(&nl::attrs(key)?, DATA_VALUE)
-                    {
-                        keys.push(value.to_vec());
-                    }
-                }
-            }
-            Some(Dumped::Elements(keys))
         }
         _ => None,
     })
@@ -859,7 +657,6 @@ mod tests {
                 name: "input".into(),
                 base: Some((Hook::INPUT, 0, true)),
             }],
-            sets: vec![],
             rules: vec![Rule {
                 chain: "input".into(),
                 comment: "r".into(),
@@ -922,16 +719,19 @@ mod tests {
     }
 
     #[test]
-    fn a_set_key_pads_each_field_to_four_bytes() {
-        let set = Set {
-            name: "s".into(),
-            id: 1,
-            key_type: 0,
-            fields: vec![16, 4, 1, 2],
-            size: 1,
-            timeout_ms: 1,
-        };
-        assert_eq!(set.key_len(), 28);
+    fn retired_immediate_verdict_is_an_unknown_expression() {
+        let mut attrs = Writer::new();
+        attrs.open(2);
+        attrs.open(DATA_VERDICT);
+        attrs.be32(VERDICT_CODE, u32::from_ne_bytes((-4i32).to_ne_bytes()));
+        attrs.close();
+        attrs.close();
+        let data = attrs.finish();
+        let data = nl::attrs(&data).unwrap();
+        assert_eq!(
+            decode("immediate", &data).unwrap(),
+            Expr::Other("immediate".into())
+        );
     }
 
     #[test]

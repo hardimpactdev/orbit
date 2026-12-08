@@ -26,18 +26,13 @@ fn the_rule_shape_is_checked_field_by_field() {
     // Accepted.
     assert!(ok(
         Hook::INPUT,
-        rule(
-            json!({"iifname": "orbit", "saddr": "10.45.0.0/24", "protocol": "tcp", "dport": "6000:6100"})
-        )
+        rule(json!({"saddr": "10.45.0.0/24", "protocol": "tcp", "dport": "6000:6100"}))
     ));
-    assert!(ok(
-        Hook::INPUT,
-        rule(json!({"saddr": "fd00::/8", "daddr": "fd00::1"}))
-    ));
+    assert!(ok(Hook::INPUT, rule(json!({"saddr": "fd00::/8"}))));
     assert!(ok(Hook::INPUT, rule(json!({"saddr": "0.0.0.0/0"}))));
     assert!(ok(
         Hook::FORWARD,
-        rule(json!({"oifname": "br-*", "not_iifname": ["docker0", "br-*"]}))
+        rule(json!({"not_iifname": ["docker0", "br-*"]}))
     ));
     assert!(ok(
         Hook::FORWARD,
@@ -50,9 +45,8 @@ fn the_rule_shape_is_checked_field_by_field() {
         rule(json!({"comment": ""})),
         rule(json!({"comment": "has \"quote\""})),
         rule(json!({"comment": "x".repeat(97)})),
-        rule(json!({"iifname": "much-too-long-name"})),
-        rule(json!({"iifname": "bad name"})),
-        rule(json!({"oifname": "eth0"})),
+        rule(json!({"not_iifname": ["much-too-long-name"]})),
+        rule(json!({"not_iifname": ["bad name"]})),
         rule(json!({"dport": "22"})),
         rule(json!({"protocol": "tcp", "dport": "0"})),
         rule(json!({"protocol": "tcp", "dport": "022"})),
@@ -62,11 +56,8 @@ fn the_rule_shape_is_checked_field_by_field() {
         rule(json!({"saddr": "10.45.0.1/24"})),
         rule(json!({"saddr": "10.45.0.0/"})),
         rule(json!({"saddr": "10.45.0.0/0"})),
-        rule(json!({"saddr": "10.0.0.1", "daddr": "fd00::1"})),
         rule(json!({"original": {"protocol": "tcp", "dport": "80"}})),
         rule(json!({"unknown": 1})),
-        rule(json!({"family": "ip6", "saddr": "10.0.0.0/8"})),
-        rule(json!({"family": "inet"})),
     ] {
         let shown = bad.to_string();
         assert!(!ok(Hook::INPUT, bad), "{shown}");
@@ -139,7 +130,6 @@ fn the_floor_comes_first_and_the_chains_accept_by_policy() {
             },
         ]
     );
-    assert_eq!(rs.sets, vec![]);
     assert_eq!(
         comments(&rs, "input"),
         [
@@ -165,15 +155,11 @@ fn the_floor_comes_first_and_the_chains_accept_by_policy() {
 #[test]
 fn a_rule_renders_its_matches_in_a_fixed_order() {
     let r = parsed(rule(json!({
-        "action": "drop", "iifname": "eth0", "not_iifname": ["br-*"], "saddr": "203.0.113.0/24", "protocol": "udp", "sport": "53", "dport": "1000:2000",
+        "action": "drop", "not_iifname": ["br-*"], "saddr": "203.0.113.0/24", "protocol": "udp", "dport": "1000:2000",
     })));
-    let mut eth0 = vec![0u8; 16];
-    eth0[..4].copy_from_slice(b"eth0");
     assert_eq!(
         matches(&r),
         vec![
-            meta(MetaKey::IIFNAME),
-            cmp(CmpOp::EQ, eth0),
             meta(MetaKey::IIFNAME),
             cmp(CmpOp::NEQ, b"br-".to_vec()),
             meta(MetaKey::NFPROTO),
@@ -192,13 +178,6 @@ fn a_rule_renders_its_matches_in_a_fixed_order() {
             cmp(CmpOp::EQ, vec![203, 0, 113, 0]),
             meta(MetaKey::L4PROTO),
             cmp(CmpOp::EQ, [17]),
-            Expr::Payload {
-                dreg: R,
-                base: Base::TRANSPORT,
-                offset: 0,
-                len: 2
-            },
-            cmp(CmpOp::EQ, 53u16.to_be_bytes()),
             Expr::Payload {
                 dreg: R,
                 base: Base::TRANSPORT,
@@ -232,24 +211,6 @@ fn a_whole_family_source_matches_every_address_of_that_family() {
             },
             cmp(CmpOp::EQ, vec![0; 16]),
         ]
-    );
-}
-
-#[test]
-fn a_family_without_addresses_matches_that_family_only() {
-    let r = parsed(rule(
-        json!({"family": "ip", "iifname": "orbitinst0", "protocol": "udp", "dport": "67"}),
-    ));
-    let e = matches(&r);
-    assert_eq!(&e[2..4], &[meta(MetaKey::NFPROTO), cmp(CmpOp::EQ, [2])]);
-    let with_address = parsed(rule(json!({"family": "ip", "saddr": "10.0.0.0/8"})));
-    assert_eq!(
-        matches(&with_address)
-            .iter()
-            .filter(|x| **x == meta(MetaKey::NFPROTO))
-            .count(),
-        1,
-        "no second family match"
     );
 }
 
@@ -300,7 +261,7 @@ fn the_hash_is_the_rules_identity() {
 #[test]
 fn a_rule_reads_back_as_the_live_shape_it_was_written_from() {
     let written = parsed(rule(json!({
-        "action": "drop", "iifname": "eth0", "saddr": "203.0.113.0/24", "daddr": "10.45.0.2", "protocol": "udp", "sport": "53", "dport": "1000:2000",
+        "action": "drop", "saddr": "203.0.113.0/24", "protocol": "udp", "dport": "1000:2000",
     })));
     let mut exprs = matches(&written);
     exprs.push(Expr::Counter);
@@ -311,18 +272,17 @@ fn a_rule_reads_back_as_the_live_shape_it_was_written_from() {
             action: "deny".into(),
             protocol: "udp".into(),
             port: "1000:2000".into(),
-            destination: "10.45.0.2".into(),
-            source_port: "53".into(),
+            destination: "any".into(),
+            source_port: "any".into(),
             source: "203.0.113.0/24".into(),
             direction: "in".into(),
-            in_interface: Some("eth0".into()),
+            in_interface: None,
             out_interface: None,
             family: Some("v4".into()),
             comment: "orbit:rule-9".into(),
         })
     );
-    let any = parsed(rule(json!({"oifname": "br-*"})));
-    let mut exprs = matches(&any);
+    let mut exprs = Vec::from(ifname(MetaKey::OIFNAME, "br-*", CmpOp::EQ));
     exprs.push(Expr::Verdict(V::Accept));
     let live = describe("forward", "orbit:x", &exprs).unwrap();
     assert_eq!(
@@ -543,4 +503,25 @@ fn host_policy_validation_rejects_bad_interfaces_and_empty_ssh() {
         render_with_policy("orbit_firewall", &[], &[], &zero_port),
         Err(INVALID)
     );
+}
+
+#[test]
+fn rejects_retired_operator_rule_fields() {
+    for (field, value) in [
+        ("family", serde_json::json!("ip")),
+        ("iifname", serde_json::json!("eth0")),
+        ("oifname", serde_json::json!("eth0")),
+        ("not_oifname", serde_json::json!(["eth0"])),
+        ("daddr", serde_json::json!("192.0.2.1")),
+        ("sport", serde_json::json!("5432")),
+    ] {
+        let mut rule = serde_json::json!({"comment": "unmanaged", "action": "drop"});
+        rule[field] = value;
+        let error = serde_json::from_value::<Rule>(rule).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unknown field `{field}`"))
+        );
+    }
 }

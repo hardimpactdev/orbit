@@ -13,8 +13,6 @@ pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
 /// `NLM_F_REQUEST`.
 pub const F_REQUEST: u16 = 0x1;
-/// `NLM_F_MULTI`.
-pub const F_MULTI: u16 = 0x2;
 /// `NLM_F_ACK`.
 pub const F_ACK: u16 = 0x4;
 /// `NLM_F_DUMP` (`NLM_F_ROOT | NLM_F_MATCH`).

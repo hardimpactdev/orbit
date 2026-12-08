@@ -44,34 +44,6 @@ impl Family {
     }
 }
 
-/// A rule's family on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum IpFamily {
-    /// IPv4.
-    #[serde(rename = "ip")]
-    Ip,
-    /// IPv6.
-    #[serde(rename = "ip6")]
-    Ip6,
-}
-
-impl IpFamily {
-    const fn family(self) -> Family {
-        match self {
-            Self::Ip => Family::Four,
-            Self::Ip6 => Family::Six,
-        }
-    }
-}
-
-/// Which address of a packet a match reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Source,
-    Destination,
-}
-
 /// A refusal's stable code.
 pub type Refusal = &'static str;
 const INVALID: Refusal = "firewall.input_invalid";
@@ -128,33 +100,15 @@ pub struct Rule {
     pub comment: String,
     /// Accept or drop.
     pub action: Action,
-    /// `ip` or `ip6`: the rule matches only that family. Addresses imply it; this names it for a rule without one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub family: Option<IpFamily>,
-    /// The input interface; a trailing `*` matches a prefix.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iifname: Option<String>,
-    /// The output interface (forward only); a trailing `*` matches a prefix.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oifname: Option<String>,
     /// Input interfaces the rule does not match, such as Docker's bridges for hairpin traffic.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_iifname: Vec<String>,
-    /// Output interfaces the rule does not match.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub not_oifname: Vec<String>,
     /// The source address or CIDR.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saddr: Option<String>,
-    /// The destination address or CIDR.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daddr: Option<String>,
     /// TCP or UDP; needed for ports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
-    /// The source port or range.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sport: Option<String>,
     /// The destination port or range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dport: Option<String>,
@@ -171,15 +125,9 @@ impl Rule {
         Self {
             comment: comment.into(),
             action,
-            family: None,
-            iifname: None,
-            oifname: None,
             not_iifname: Vec::new(),
-            not_oifname: Vec::new(),
             saddr: None,
-            daddr: None,
             protocol: None,
-            sport: None,
             dport: None,
             original: None,
         }
@@ -191,33 +139,22 @@ impl Rule {
     ///
     /// `firewall.input_invalid` for anything outside the shape.
     pub fn check(&self, hook: Hook) -> Result<(), Refusal> {
-        let forward = hook == Hook::FORWARD;
-        let mut names = self.not_iifname.iter().chain(&self.not_oifname);
-        let ports = [&self.sport, &self.dport];
         let bad = !comment(&self.comment)
-            || self.iifname.as_deref().is_some_and(|n| !interface(n))
-            || self.oifname.as_deref().is_some_and(|n| !interface(n))
-            || (!forward
-                && (self.oifname.is_some()
-                    || !self.not_oifname.is_empty()
-                    || self.original.is_some()))
-            || self.not_iifname.len() + self.not_oifname.len() > 8
-            || names.any(|n| !interface(n))
-            || ports
-                .iter()
-                .any(|p| p.as_deref().is_some_and(|p| port_range(p).is_none()))
-            || (self.protocol.is_none() && (self.sport.is_some() || self.dport.is_some()));
+            || (hook != Hook::FORWARD && self.original.is_some())
+            || self.not_iifname.len() > 8
+            || self.not_iifname.iter().any(|name| !interface(name))
+            || self
+                .dport
+                .as_deref()
+                .is_some_and(|port| self.protocol.is_none() || port_range(port).is_none());
         if bad {
             return Err(INVALID);
         }
-        let mut family = self.family.map(IpFamily::family);
-        for address in [&self.saddr, &self.daddr].into_iter().flatten() {
-            let (ip, _) = cidr(address).ok_or(INVALID)?;
-            if family.is_some_and(|f| f != Family::of(ip)) {
-                return Err(INVALID);
-            }
-            family = Some(Family::of(ip));
-        }
+        let family = self
+            .saddr
+            .as_deref()
+            .map(|addr| cidr(addr).map(|(ip, _)| Family::of(ip)).ok_or(INVALID))
+            .transpose()?;
         if let Some(original) = &self.original {
             port_range(&original.dport).ok_or(INVALID)?;
             if let Some(saddr) = &original.saddr {
@@ -482,19 +419,18 @@ fn range(first: &[u8], last: &[u8]) -> Vec<Expr> {
     }
 }
 
-/// `ip saddr`/`ip6 saddr` (or daddr) within a CIDR.
-fn address(text: &str, side: Side) -> Vec<Expr> {
-    let source = side == Side::Source;
+/// `ip saddr`/`ip6 saddr` within a CIDR.
+fn address(text: &str) -> Vec<Expr> {
     let (ip, bits) = cidr(text).expect("checked");
     let (offset, len, net, mask): (u32, u32, Vec<u8>, Vec<u8>) = match ip {
         IpAddr::V4(v4) => (
-            if source { 12 } else { 16 },
+            12,
             4,
             v4.octets().to_vec(),
             mask32(bits).to_be_bytes().to_vec(),
         ),
         IpAddr::V6(v6) => (
-            if source { 8 } else { 24 },
+            8,
             16,
             v6.octets().to_vec(),
             mask128(bits).to_be_bytes().to_vec(),
@@ -619,38 +555,17 @@ fn original(o: &Original) -> Vec<Expr> {
 /// The matches of one rule, without its counter and verdict.
 fn matches(rule: &Rule) -> Vec<Expr> {
     let mut out = Vec::new();
-    if let Some(name) = &rule.iifname {
-        out.extend(ifname(MetaKey::IIFNAME, name, CmpOp::EQ));
-    }
     for name in &rule.not_iifname {
         out.extend(ifname(MetaKey::IIFNAME, name, CmpOp::NEQ));
-    }
-    if let Some(name) = &rule.oifname {
-        out.extend(ifname(MetaKey::OIFNAME, name, CmpOp::EQ));
-    }
-    for name in &rule.not_oifname {
-        out.extend(ifname(MetaKey::OIFNAME, name, CmpOp::NEQ));
     }
     if let Some(original) = &rule.original {
         out.extend(self::original(original));
     }
-    if let Some(family) = rule
-        .family
-        .filter(|_| rule.saddr.is_none() && rule.daddr.is_none())
-    {
-        out.extend(nfproto(family.family()));
-    }
     if let Some(saddr) = &rule.saddr {
-        out.extend(address(saddr, Side::Source));
-    }
-    if let Some(daddr) = &rule.daddr {
-        out.extend(address(daddr, Side::Destination));
+        out.extend(address(saddr));
     }
     if let Some(protocol) = rule.protocol {
         out.extend(l4(protocol.number()));
-        if let Some(sport) = &rule.sport {
-            out.extend(port(sport, 0));
-        }
         if let Some(dport) = &rule.dport {
             out.extend(port(dport, 2));
         }
@@ -731,7 +646,7 @@ pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, A
     dhcp.extend(port("67", 0));
     dhcp.extend(port("68", 2));
     out.push(accept("dhcp", dhcp));
-    let mut dhcp6 = address("fe80::/10", Side::Source);
+    let mut dhcp6 = address("fe80::/10");
     dhcp6.extend(l4(17));
     dhcp6.extend(port("547", 0));
     dhcp6.extend(port("546", 2));
@@ -1127,7 +1042,7 @@ pub fn describe(chain: &str, comment: &str, exprs: &[Expr]) -> Option<LiveRule> 
                 _ => {}
             },
             Expr::Verdict(Verdict::Accept) => rule.action = "allow".into(),
-            Expr::Verdict(Verdict::Drop | Verdict::Goto(_)) => rule.action = "deny".into(),
+            Expr::Verdict(Verdict::Drop) => rule.action = "deny".into(),
             _ => {}
         }
     }

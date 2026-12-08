@@ -71,7 +71,7 @@ impl NodeNetfilter {
         let socket = Socket::open(NETLINK_NETFILTER).map_err(|e| read_failed(&e))?;
         let s = seq(1);
         socket
-            .send(&nft::dump_request(kind, family, s, table, None))
+            .send(&nft::dump_request(kind, family, s, table))
             .map_err(|e| read_failed(&e))?;
         let mut out = Vec::new();
         let mut recv = vec![0u8; 1 << 17];
