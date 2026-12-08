@@ -222,9 +222,9 @@ fn wake_container(
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
-    locked(power, &id, || {
-        let project = project(&ctx.roles);
-        let name = container_name(instance_id);
+    let project = project(&ctx.roles);
+    let name = container_name(instance_id);
+    let result = locked(power, &id, || {
         let env = wake
             .env
             .cloned()
@@ -298,7 +298,15 @@ fn wake_container(
                 Err(error)
             }
         }
-    })
+    });
+    if result.is_ok()
+        && wake.visitors == Visitors::Release
+        && let Err(error) =
+            super::github::converge_existing(&ctx.roles.prefix, &project, &name, true)
+    {
+        tracing::warn!(instance_id, %error, "converge GitHub credentials after wake");
+    }
+    result
 }
 
 /// How one wake runs.

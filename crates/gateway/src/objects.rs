@@ -249,25 +249,35 @@ async fn drop_object(store: &ObjectStore, name: &str) {
 
 /// The node's publish-scoped Core NATS relay for object chunks and GitHub credentials.
 pub async fn serve_node_requests(state: AppState) -> anyhow::Result<()> {
+    let requests = node_requests(&state.nats, &state.subject_prefix).await?;
     relay(
         state.nats,
-        state.subject_prefix.as_ref(),
+        &state.subject_prefix,
         Some(&state.github_api),
+        requests,
     )
     .await
 }
 
-#[cfg(test)]
-pub async fn serve(nats: async_nats::Client, prefix: String) -> anyhow::Result<()> {
-    relay(nats, &prefix, None).await
+pub(crate) async fn node_requests(
+    nats: &async_nats::Client,
+    prefix: &str,
+) -> anyhow::Result<async_nats::Subscriber> {
+    Ok(nats.subscribe(subject::object_read_all(prefix)).await?)
 }
 
-async fn relay(
+#[cfg(test)]
+pub async fn serve(nats: async_nats::Client, prefix: String) -> anyhow::Result<()> {
+    let requests = node_requests(&nats, &prefix).await?;
+    relay(nats, &prefix, None, requests).await
+}
+
+pub(crate) async fn relay(
     nats: async_nats::Client,
     prefix: &str,
     github_api: Option<&str>,
+    requests: async_nats::Subscriber,
 ) -> anyhow::Result<()> {
-    let requests = nats.subscribe(subject::object_read_all(prefix)).await?;
     requests
         .for_each_concurrent(RELAY_CONCURRENCY, |msg| {
             let nats = nats.clone();

@@ -260,6 +260,6 @@ pub async fn instance_repository(node: &str, instance_id: i64) -> Result<Option<
     .bind(node)
     .select_one()
     .await?
-    .map(|row| row.try_get(0).map_err(Into::into))
+    .map(|row| row.try_get(0))
     .transpose()
 }

@@ -1113,8 +1113,31 @@ fn converge_existing_instances(
     );
     record_address_problems(&host.address_problems, &host.project, &pins)?;
     let changed = no_dns?;
+    let credentials = converge_existing_containers(
+        items,
+        &host.project,
+        "GitHub credentials",
+        |name, running| {
+            let Some(id) = name
+                .strip_prefix("instance-")
+                .and_then(|id| id.parse().ok())
+            else {
+                return Ok(false);
+            };
+            if name != crate::executor::instance::container_name(id) {
+                return Ok(false);
+            }
+            let _instance = super::super::instance_lock::hold(id);
+            crate::executor::instance::github::converge_existing(
+                &host.egress.prefix,
+                &host.project,
+                name,
+                running,
+            )
+        },
+    )?;
     Ok((
-        changed || pins.pinned,
+        changed || credentials || pins.pinned,
         pins.problems.into_values().collect(),
     ))
 }
@@ -1276,14 +1299,20 @@ fn converge_container_no_dns(
     Ok(changed)
 }
 
-fn converge_existing_instances_no_dns<FNoDns>(
+fn converge_existing_instances_no_dns(
     items: &[serde_json::Value],
     project: &str,
-    mut apply_no_dns: FNoDns,
-) -> Result<bool, String>
-where
-    FNoDns: FnMut(&str, bool) -> Result<bool, String>,
-{
+    apply: impl FnMut(&str, bool) -> Result<bool, String>,
+) -> Result<bool, String> {
+    converge_existing_containers(items, project, "no-dns/wait-online", apply)
+}
+
+fn converge_existing_containers(
+    items: &[serde_json::Value],
+    project: &str,
+    setting: &str,
+    mut apply: impl FnMut(&str, bool) -> Result<bool, String>,
+) -> Result<bool, String> {
     let mut changed = false;
     let mut failures = Vec::new();
     for item in items {
@@ -1296,11 +1325,11 @@ where
             continue;
         }
         let running = item.get("status").and_then(serde_json::Value::as_str) == Some("Running");
-        match apply_no_dns(name, running) {
+        match apply(name, running) {
             Ok(true) => changed = true,
             Ok(false) => {}
             Err(err) => {
-                failures.push(format!("{project}/{name}: no-dns/wait-online: {err}"));
+                failures.push(format!("{project}/{name}: {setting}: {err}"));
             }
         }
     }

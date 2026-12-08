@@ -24,16 +24,18 @@ const STATE_API: &str = "/1.0/instances/instance-42/state?project=orbit-test-ins
 const GIT_SCRIPT: &str = "%2Fusr%2Flocal%2Flibexec%2Forbit-test-git-credential";
 const GH_SCRIPT: &str = "%2Fusr%2Flocal%2Fbin%2Fgh";
 const OLD_TOKEN: &str = "%2Fvar%2Flib%2Forbit-test%2Fgithub%2Ftoken";
+const EXEC_API: &str = "/1.0/instances/instance-42/exec?project=orbit-test-instances";
+const EXEC_LOGS: &str = "/1.0/instances/instance-42/logs/exec-output/exec_abcd";
 const OLD_PROFILE: &str = "%2Fetc%2Fprofile.d%2F90-orbit-test-github.sh";
 
 #[derive(Default)]
-struct Guest {
+struct GuestState {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     frozen: AtomicBool,
 }
 
-fn guest_api(socket: &Path) -> Arc<Guest> {
-    let guest = Arc::new(Guest::default());
+fn guest_api(socket: &Path) -> Arc<GuestState> {
+    let guest = Arc::new(GuestState::default());
     guest.files.lock().unwrap().extend([
         (OLD_TOKEN.to_owned(), b"ghs_retired".to_vec()),
         (
@@ -42,6 +44,7 @@ fn guest_api(socket: &Path) -> Arc<Guest> {
         ),
     ]);
     let listener = UnixListener::bind(socket).unwrap();
+    let sandbox = socket.parent().unwrap().to_path_buf();
     let state = Arc::clone(&guest);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -80,6 +83,8 @@ fn guest_api(socket: &Path) -> Arc<Guest> {
                     _ => panic!("unexpected power action"),
                 }
                 ("200 OK", "", r#"{"type":"sync","metadata":{}}"#)
+            } else if let Some(response) = exec_reply(&sandbox, target, method, &body) {
+                ("200 OK", "", response)
             } else {
                 let path = target.split_once("&path=").unwrap().1;
                 let mut files = state.files.lock().unwrap();
@@ -112,6 +117,48 @@ fn guest_api(socket: &Path) -> Arc<Guest> {
         }
     });
     guest
+}
+
+fn exec_reply(worktree: &Path, target: &str, method: &str, body: &[u8]) -> Option<&'static str> {
+    if target == EXEC_API && method == "POST" {
+        let req: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(req["cwd"], WORKSPACE);
+        assert_eq!(req["user"], AGENT_UID);
+        assert_eq!(req["group"], AGENT_UID);
+        let mut args = req["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap());
+        assert_eq!(args.next(), Some("/usr/bin/git"));
+        git(worktree, &args.collect::<Vec<_>>());
+        return Some(r#"{"type":"async","operation":"/1.0/operations/abcd"}"#);
+    }
+    if method == "GET" && target.starts_with("/1.0/operations/abcd/wait?") {
+        return Some(concat!(
+            r#"{"type":"sync","metadata":{"status_code":200,"metadata":{"return":0,"output":{"1":"#,
+            r#""/1.0/instances/instance-42/logs/exec-output/exec_abcd.stdout","2":"#,
+            r#""/1.0/instances/instance-42/logs/exec-output/exec_abcd.stderr"}}}}"#,
+        ));
+    }
+    if target.starts_with(EXEC_LOGS) {
+        return match method {
+            "GET" => Some(""),
+            "DELETE" => Some(r#"{"type":"sync","metadata":{}}"#),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn git(worktree: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(worktree)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {:?}", output.stderr);
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 async fn get(script: &Path, operation: &str, path: &str) -> std::process::Output {
@@ -239,6 +286,23 @@ async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
 }
 
 #[test]
+fn existing_stopped_containers_lose_the_old_credentials_without_exec() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("incus.sock");
+    let guest = guest_api(&socket);
+    let local = Local::at(socket.to_str().unwrap());
+    let migrate = || {
+        migrate_clients(&local, PREFIX, PROJECT, INSTANCE, false, || {
+            panic!("a stopped Instance cannot run commands");
+        })
+    };
+    assert!(migrate().unwrap());
+    assert!(guest.files.lock().unwrap().is_empty());
+    assert!(!migrate().unwrap());
+    drop(std::os::unix::net::UnixStream::connect(&socket).unwrap());
+}
+
+#[test]
 fn the_typed_incus_device_mounts_only_the_socket_directory_read_only() {
     let incus = Fake::new();
     incus.insert(INSTANCE_API, json!({"devices": {"eth0": {"type": "nic"}}}));
@@ -264,19 +328,14 @@ fn the_typed_incus_device_mounts_only_the_socket_directory_read_only() {
 #[test]
 fn origin_is_set_for_both_fetch_and_push_and_repaired_on_repeat() {
     let tmp = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        let command = std::process::Command::new("git")
-            .current_dir(tmp.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            command.status.success(),
-            "git {args:?}: {:?}",
-            command.stderr
-        );
-        String::from_utf8(command.stdout).unwrap().trim().to_owned()
+    let socket = tmp.path().join("incus.sock");
+    let _api = guest_api(&socket);
+    let guest = Guest {
+        project: PROJECT,
+        name: INSTANCE,
+        incus: Inner::node(socket.to_str()).unwrap(),
     };
+    let git = |args: &[&str]| git(tmp.path(), args);
     git(&["init", "--quiet"]);
     git(&["remote", "add", "origin", "https://github.com/a/copy.git"]);
     git(&[
@@ -290,13 +349,7 @@ fn origin_is_set_for_both_fetch_and_push_and_repaired_on_repeat() {
         "https://github.com/a/shop.git",
         "https://github.com/a/moved.git",
     ] {
-        configure_origin(url, |args| {
-            let mut command = vec!["config", "--local"];
-            command.extend_from_slice(args);
-            git(&command);
-            Ok(())
-        })
-        .unwrap();
+        guest.configure_origin(url).unwrap();
         assert_eq!(git(&["remote", "get-url", "origin"]), url);
         assert_eq!(git(&["remote", "get-url", "--push", "origin"]), url);
         assert_eq!(
@@ -304,4 +357,5 @@ fn origin_is_set_for_both_fetch_and_push_and_repaired_on_repeat() {
             "+refs/heads/*:refs/remotes/origin/*"
         );
     }
+    drop(std::os::unix::net::UnixStream::connect(&socket).unwrap());
 }

@@ -166,6 +166,64 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn an_authenticated_agent_gets_a_sealed_reply_over_core_nats(_app: Application) {
+        use nkeys::KeyPair;
+
+        use orbit_proto::{github_credentials as wire, subject};
+
+        let dev_key = KeyPair::new_user();
+        let other_key = KeyPair::new_user();
+        let Some(live) =
+            crate::nats_auth::tests::Live::start(&[("dev", &dev_key), ("other", &other_key)]).await
+        else {
+            return;
+        };
+        let key = dev_node().await;
+        let shop = instance_on("dev", "shop", "laravel-app", "active").await;
+        let github = FakeGitHub::start();
+        store_app(TEST_KEY).await;
+
+        let gateway = live.gateway.clone();
+        let requests = crate::objects::node_requests(&gateway, "omega")
+            .await
+            .unwrap();
+        gateway.flush().await.unwrap();
+        let api = github.api.clone();
+        let relay = laravel::task::spawn(async move {
+            crate::objects::relay(gateway, "omega", Some(&api), requests).await
+        });
+
+        let dev = live.node("dev", &dev_key).await;
+        let other = live.node("other", &other_key).await;
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(wire::REQUEST_HEADER, wire::VERSION);
+        let body = serde_json::to_vec(&request(shop, Some("a/shop.git"))).unwrap();
+        let denied = other
+            .request_with_headers(
+                subject::object_read("omega", "other"),
+                headers.clone(),
+                body.clone().into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&denied.payload).unwrap(),
+            Reply::Denied
+        ));
+        let answer = dev
+            .request_with_headers(subject::object_read("omega", "dev"), headers, body.into())
+            .await
+            .unwrap();
+        let Reply::SealedToken(sealed) = serde_json::from_slice(&answer.payload).unwrap() else {
+            panic!("the authenticated node should receive a sealed token");
+        };
+        assert_eq!(key.open_sealed(&sealed).unwrap(), b"ghs_test_1");
+        assert_eq!(github.mints().len(), 1);
+        assert!(live.violations().is_empty());
+        relay.abort();
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn github_credentials_hit_the_cache_and_refresh_after_sleep(_app: Application) {
         let key = dev_node().await;
         let shop = instance_on("dev", "shop", "laravel-app", "active").await;

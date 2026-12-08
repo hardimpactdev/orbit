@@ -87,11 +87,16 @@ fn mount(prefix: &str, project: &str, name: &str, socket: Option<String>) -> Res
     .map_err(incus_error)
 }
 
+fn has_device(project: &str, name: &str) -> Result<bool, String> {
+    Ok(super::incus::read(project, name)?
+        .ok_or_else(|| format!("container {name} not found"))?
+        .expanded_devices
+        .contains_key(DEVICE_NAME))
+}
+
 /// Remaps an imported Instance's configured socket device before boot on this node.
 pub(super) fn rebind(prefix: &str, project: &str, name: &str) -> Result<(), String> {
-    let container =
-        super::incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
-    if container.expanded_devices.contains_key(DEVICE_NAME) {
+    if has_device(project, name)? {
         mount(prefix, project, name, None)?;
     }
     Ok(())
@@ -103,17 +108,57 @@ pub(super) fn remove_pushed_credentials(
     prefix: &str,
     project: &str,
     name: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut removed = false;
     for old in [
         format!("/var/lib/{prefix}/github/token"),
         format!("/etc/profile.d/90-{prefix}-github.sh"),
     ] {
         let path = FilePath::new(project, name, &old).map_err(incus_error)?;
-        client
+        removed |= client
             .delete_file(path, Instant::now() + WAIT)
             .map_err(incus_error)?;
     }
-    Ok(())
+    Ok(removed)
+}
+
+/// Converges an existing development container during node converge or wake, without booting it.
+pub(crate) fn converge_existing(
+    prefix: &str,
+    project: &str,
+    name: &str,
+    running: bool,
+) -> Result<bool, String> {
+    if has_device(project, name)? {
+        return Ok(false);
+    }
+    let files = Local::default();
+    migrate_clients(&files, prefix, project, name, running, || {
+        Guest::new(project, name)?.install_clients(&files, prefix)
+    })
+}
+
+fn migrate_clients(
+    files: &Local,
+    prefix: &str,
+    project: &str,
+    name: &str,
+    running: bool,
+    install: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let removed = remove_pushed_credentials(files, prefix, project, name)?;
+    let checkout = format!("{WORKSPACE}/.git/config");
+    let checkout = FilePath::new(project, name, &checkout).map_err(incus_error)?;
+    if running
+        && files
+            .stat_file(checkout, Instant::now() + WAIT)
+            .map_err(incus_error)?
+            .is_some()
+    {
+        install()?;
+        return Ok(true);
+    }
+    Ok(removed)
 }
 
 fn write_helpers(
@@ -163,103 +208,139 @@ fn write_helpers(
     Ok(helper_path)
 }
 
-fn configure_origin(
-    url: &str,
-    mut git: impl FnMut(&[&str]) -> Result<(), String>,
-) -> Result<(), String> {
-    git(&["--replace-all", "remote.origin.url", url])?;
-    git(&["--replace-all", "remote.origin.pushurl", url])?;
-    git(&[
-        "--replace-all",
-        "remote.origin.fetch",
-        "+refs/heads/*:refs/remotes/origin/*",
-    ])
-}
-
 /// Installs the guest entry points and updates origin for create, resumed create and deploy.
 pub(super) fn converge(prefix: &str, project: &str, name: &str, url: &str) -> Result<(), String> {
     let files = Local::default();
     remove_pushed_credentials(&files, prefix, project, name)?;
-    let incus = Inner::node(None).map_err(incus_error)?;
-    let workspace = Session {
-        cwd: Some(WORKSPACE),
-        uid: Some(AGENT_UID),
-        gid: Some(AGENT_UID),
-        ..Session::default()
-    };
-    let run = |session: &Session<'_>, argv: &[&str], timeout: Duration| {
+    let guest = Guest::new(project, name)?;
+    guest.install_clients(&files, prefix)?;
+    guest.configure_origin(url)
+}
+
+struct Guest<'a> {
+    project: &'a str,
+    name: &'a str,
+    incus: Inner,
+}
+
+impl<'a> Guest<'a> {
+    fn new(project: &'a str, name: &'a str) -> Result<Self, String> {
+        Ok(Self {
+            project,
+            name,
+            incus: Inner::node(None).map_err(incus_error)?,
+        })
+    }
+
+    fn run(
+        &self,
+        session: &Session<'_>,
+        argv: &[&str],
+        timeout: Duration,
+    ) -> Result<orbit_incus::Executed, String> {
         let argv = argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>();
-        incus
-            .exec_as(project, name, &argv, session, Instant::now() + timeout)
+        self.incus
+            .exec_as(
+                self.project,
+                self.name,
+                &argv,
+                session,
+                Instant::now() + timeout,
+            )
             .map_err(incus_error)
-    };
-    let root = Session::default();
-    let packages = run(
-        &root,
-        &[
-            "/usr/bin/dpkg-query",
-            "-W",
-            "-f=${db:Status-Status}\\n",
-            "curl",
-            "gh",
-        ],
-        WAIT,
-    )?;
-    if packages.code != 0 || packages.stdout != b"installed\ninstalled\n" {
-        let apt = Session {
-            environment: &[
-                ("DEBIAN_FRONTEND", "noninteractive"),
-                ("NEEDRESTART_MODE", "l"),
-            ],
-            ..root
+    }
+
+    fn configure_origin(&self, url: &str) -> Result<(), String> {
+        let workspace = Session {
+            cwd: Some(WORKSPACE),
+            uid: Some(AGENT_UID),
+            gid: Some(AGENT_UID),
+            ..Session::default()
         };
-        let timeout = Duration::from_secs(300);
-        let update = run(&apt, &["/usr/bin/apt-get", "-q", "update"], timeout)?;
-        if update.code != 0 {
-            return Err("github.credentials: cannot read the container's package index".into());
+        for (key, value) in [
+            ("remote.origin.url", url),
+            ("remote.origin.pushurl", url),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+        ] {
+            let command = [
+                "/usr/bin/git",
+                "config",
+                "--local",
+                "--replace-all",
+                key,
+                value,
+            ];
+            if self.run(&workspace, &command, WAIT)?.code != 0 {
+                return Err(format!("github.credentials: cannot configure {key}"));
+            }
         }
-        let install = run(
-            &apt,
+        Ok(())
+    }
+
+    fn install_clients(&self, files: &Local, prefix: &str) -> Result<(), String> {
+        let root = Session::default();
+        let packages = self.run(
+            &root,
             &[
-                "/usr/bin/apt-get",
-                "-qy",
-                "install",
-                "--no-install-recommends",
-                "--no-remove",
+                "/usr/bin/dpkg-query",
+                "-W",
+                "-f=${db:Status-Status}\\n",
                 "curl",
                 "gh",
             ],
-            timeout,
+            WAIT,
         )?;
-        if install.code != 0 {
-            return Err("github.credentials: cannot install curl and gh in the container".into());
+        if packages.code != 0 || packages.stdout != b"installed\ninstalled\n" {
+            let apt = Session {
+                environment: &[
+                    ("DEBIAN_FRONTEND", "noninteractive"),
+                    ("NEEDRESTART_MODE", "l"),
+                ],
+                ..root
+            };
+            let timeout = Duration::from_secs(300);
+            let update = self.run(&apt, &["/usr/bin/apt-get", "-q", "update"], timeout)?;
+            if update.code != 0 {
+                return Err("github.credentials: cannot read the container's package index".into());
+            }
+            let install = self.run(
+                &apt,
+                &[
+                    "/usr/bin/apt-get",
+                    "-qy",
+                    "install",
+                    "--no-install-recommends",
+                    "--no-remove",
+                    "curl",
+                    "gh",
+                ],
+                timeout,
+            )?;
+            if install.code != 0 {
+                return Err(
+                    "github.credentials: cannot install curl and gh in the container".into(),
+                );
+            }
         }
+        let helper_path = write_helpers(files, prefix, self.project, self.name)?;
+        for args in [
+            ["--replace-all", GIT_HELPER, ""],
+            ["--add", GIT_HELPER, helper_path.as_str()],
+            [
+                "--replace-all",
+                "credential.https://github.com.useHttpPath",
+                "true",
+            ],
+        ] {
+            let [option, key, value] = args;
+            let command = ["/usr/bin/git", "config", "--system", option, key, value];
+            if self.run(&root, &command, WAIT)?.code != 0 {
+                return Err(format!("github.credentials: cannot configure {key}"));
+            }
+        }
+        // The device also tells normal wake and converge that the guest entry points are ready.
+        mount(prefix, self.project, self.name, None)
     }
-    mount(prefix, project, name, None)?;
-    let helper_path = write_helpers(&files, prefix, project, name)?;
-    for args in [
-        ["--replace-all", GIT_HELPER, ""],
-        ["--add", GIT_HELPER, helper_path.as_str()],
-        [
-            "--replace-all",
-            "credential.https://github.com.useHttpPath",
-            "true",
-        ],
-    ] {
-        let [option, key, value] = args;
-        let command = ["/usr/bin/git", "config", "--system", option, key, value];
-        if run(&root, &command, WAIT)?.code != 0 {
-            return Err(format!("github.credentials: cannot configure {key}"));
-        }
-    }
-    configure_origin(url, |args| {
-        let mut command = ["/usr/bin/git", "config", "--local"].to_vec();
-        command.extend_from_slice(args);
-        if run(&workspace, &command, WAIT)?.code != 0 {
-            return Err(format!("github.credentials: cannot configure {}", args[1]));
-        }
-        Ok(())
-    })
 }
 
 #[cfg(test)]
