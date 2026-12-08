@@ -124,7 +124,8 @@ fn parse_sites(v: &Value) -> Result<Vec<RouterSite>, String> {
 /// A Router site (Orbit's `ordinary` site around `router_proxy`): the Gateway-signed certificate, the LAN ingress
 /// (`sources` and the node itself; every other visitor's connection is aborted), and an HTTPS proxy to the member
 /// Caddies with the Route's name and the Orbit root. Several upstreams are a round-robin pool that never replays a
-/// request and answers 503 when every member fails, as Orbit's production pool.
+/// request and answers 503 when every member fails, as Orbit's production pool. Members are fleet addresses, so the
+/// request never takes the egress proxy the node's environment may name (`network_proxy none`).
 pub fn render(site: &RouterSite, certificates: &str, root: &str, sources: &[String]) -> String {
     let host = match &site.forward_suffix {
         // Host labels count from the right; the wildcard is the label left of the site's own.
@@ -163,7 +164,8 @@ pub fn render(site: &RouterSite, certificates: &str, root: &str, sources: &[Stri
          header_up Host {host}{pool}\n        \
          transport http {{\n            \
          tls_server_name {host}\n            \
-         tls_trust_pool file {root}\n        \
+         tls_trust_pool file {root}\n            \
+         network_proxy none\n        \
          }}\n    \
          }}{unavailable}\n\
          }}\n",
@@ -378,7 +380,8 @@ mod tests {
              header_up Host shop.test\n        \
              transport http {\n            \
              tls_server_name shop.test\n            \
-             tls_trust_pool file /etc/orbit/caddy/certificates/orbit-root-ca.pem\n        \
+             tls_trust_pool file /etc/orbit/caddy/certificates/orbit-root-ca.pem\n            \
+             network_proxy none\n        \
              }\n    }\n}\n"
         );
     }

@@ -311,7 +311,8 @@ fn with_development_server(application: &str, vite_upstream: &str) -> String {
 }
 
 /// The wake handler around `proxy` (Orbit's `container_wake` and `activation`). Probes (`X-Orbit-Probe: 1`) and visits
-/// that find the Instance asleep are not logged; every other visit is, in a log Caddy keeps to 1 MiB.
+/// that find the Instance asleep are not logged; every other visit is, in a log Caddy keeps to 1 MiB. The activation
+/// request goes to the Gateway's fleet address, so like `proxy` it never takes the node's egress proxy.
 fn container_wake(wake: &Wake, hibernation: &str, proxy: &str) -> String {
     let id = wake.instance_id;
     let host = wake
@@ -339,6 +340,9 @@ fn container_wake(wake: &Wake, hibernation: &str, proxy: &str) -> String {
     route {{
         forward_auth @orbit_asleep {origin} {{
             uri {path}/{id}{host}
+            transport http {{
+                network_proxy none
+            }}
         }}
         {proxy}
     }}"#,
@@ -680,7 +684,8 @@ mod tests {
              roll_keep 1\n        }\n    }\n    @orbit_asleep {\n        not header X-Orbit-Probe 1\n        file {\n            \
              root /var/lib/orbit/caddy/hibernation\n            try_files /app-instance-7.asleep\n        }\n    }\n    \
              route {\n        forward_auth @orbit_asleep http://10.0.0.1:8080 {\n            \
-             uri /api/v1/runtime-activations/app-instance/7\n            header_up Host gateway.orbit\n        }\n        \
+             uri /api/v1/runtime-activations/app-instance/7\n            header_up Host gateway.orbit\n            \
+             transport http {\n                network_proxy none\n            }\n        }\n        \
              reverse_proxy http://10.0.3.7:8080 {\n            flush_interval -1\n            transport http {\n                \
              read_timeout 1h\n                response_header_timeout 1h\n                network_proxy none\n            }\n        }\n    }\n}\n"
         );
