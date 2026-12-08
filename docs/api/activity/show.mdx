@@ -7,7 +7,7 @@ description: "Show one Activity record in full, including redacted properties."
 
 Use `GET /api/v1/activities/42` or the MCP tool `activity-show` with `{"activity": 42}` to open a record from [activity:list](/api/activity/list). The Gateway checks the calling node's WireGuard identity and access before looking up the row.
 
-The response adds `request_id`, `caller_ip`, `exit_code`, and `properties` to the list row. `caller_node` is the authenticated node's name when the Gateway can identify it. `properties` holds the method, path, approved query filters, and approved input fields. For example, process creation keeps the name and runtime. SQL, shell commands, and environment values are omitted. If a command has no approved body fields, `input` is `null`. Failed calls retain the error code. Documented HTTP reads and their MCP equivalents can also retain a redacted error message.
+The response adds `request_id`, `caller_ip`, `exit_code`, and `properties` to the list row. `caller_node` is the authenticated node's name when the Gateway can identify it. `properties` holds the method, path, approved query filters, and approved input fields. For example, schedule creation keeps the target, name, calendar, start flag, and timeout. SQL, shell commands, and environment values are omitted. If a command has no approved body fields, `input` is `null`. Failed calls retain the error code. Documented HTTP reads and their MCP equivalents can also retain a redacted error message.
 
 An invalid or unknown HTTP path ID returns `404 not_found`. MCP returns `422 validation.failed` for a missing or invalid ID and `404 not_found` for an unknown positive integer. On either transport, failures are audited and successful lookups are omitted from Activity.
 

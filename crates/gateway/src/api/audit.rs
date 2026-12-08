@@ -80,41 +80,67 @@ pub(crate) fn request_id(sent: Option<&str>) -> String {
         .map_or_else(|| uuid::Uuid::new_v4().to_string(), |u| u.to_string())
 }
 
-/// The command's approved body fields. Each field is a scalar with a documented metadata purpose.
-fn input_fields(command: &str) -> &'static [&'static str] {
-    match command {
-        "node:add" | "node:update" => &["name", "platform"],
-        "node:action" => &["kind"],
-        "node:role:add" => &["role"],
-        "node:role:remove" => &["purge_data"],
-        "firewall-rule:create" => &["port", "protocol", "source", "action"],
-        "process:create" | "process:update" => {
-            &["target_type", "target_id", "name", "runtime", "start"]
-        }
-        "schedule:create" => &["target_type", "target_id", "name", "schedule", "enabled"],
-        "project:schedule:create" | "project:schedule:update" => &["name", "enabled"],
-        "instance:setup-step:create"
-        | "instance:setup-step:update"
-        | "instance:teardown-step:create"
-        | "instance:teardown-step:update"
-        | "project:dev-deploy-step:create"
-        | "project:dev-deploy-step:update"
-        | "instance:deploy:step:create"
-        | "instance:deploy:step:update" => {
-            &["name", "position", "phase", "required", "timeout_seconds"]
-        }
-        "database:create" | "database:user:create" => {
-            &["name", "database", "username", "read_only"]
-        }
-        "github:app:install" => &["name", "owner"],
-        // SQL, environment updates, arbitrary payloads, and new commands keep no input by default.
-        _ => &[],
-    }
-}
+/// Approved scalar request fields, shared by capture and scrubbing.
+const INPUT_FIELDS: &[(&str, &[&str])] = &[
+    ("node:add", &["name", "platform"]),
+    ("node:update", &["name", "platform"]),
+    ("node:action", &["kind"]),
+    ("node:role:add", &["role"]),
+    ("node:role:remove", &["purge_data"]),
+    (
+        "firewall-rule:create",
+        &["port", "protocol", "source", "action"],
+    ),
+    (
+        "process:create",
+        &["target_type", "target_id", "name", "runtime", "start"],
+    ),
+    ("process:update", &["runtime"]),
+    (
+        "schedule:create",
+        &[
+            "target_type",
+            "target_id",
+            "name",
+            "calendar",
+            "start",
+            "timeout_seconds",
+        ],
+    ),
+    ("project:schedule:create", &["name"]),
+    ("project:schedule:update", &["name"]),
+    ("instance:setup-step:create", &["name", "timeout_seconds"]),
+    ("instance:setup-step:update", &["timeout_seconds"]),
+    (
+        "instance:teardown-step:create",
+        &["name", "timeout_seconds"],
+    ),
+    ("instance:teardown-step:update", &["timeout_seconds"]),
+    (
+        "project:dev-deploy-step:create",
+        &["name", "required", "timeout_seconds"],
+    ),
+    (
+        "project:dev-deploy-step:update",
+        &["required", "timeout_seconds"],
+    ),
+    (
+        "instance:deploy-step:create",
+        &["name", "phase", "required", "timeout_seconds"],
+    ),
+    (
+        "instance:deploy-step:update",
+        &["phase", "required", "timeout_seconds"],
+    ),
+    ("database:create", &["slug", "server", "instance_id"]),
+    ("database:user:create", &["username", "read_only"]),
+    ("github:app:install", &["name", "owner"]),
+];
 
-fn query_fields(command: &str) -> &'static [&'static str] {
-    match command {
-        "activity:list" => &[
+const QUERY_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "activity:list",
+        &[
             "limit",
             "cursor",
             "since",
@@ -126,9 +152,27 @@ fn query_fields(command: &str) -> &'static [&'static str] {
             "request_id",
             "include_reads",
         ],
-        "operation:list" => &["limit", "cursor", "node", "kind", "status"],
-        _ => &[],
-    }
+    ),
+    (
+        "operation:list",
+        &["limit", "cursor", "node", "kind", "status"],
+    ),
+];
+
+fn input_fields(command: &str) -> &'static [&'static str] {
+    // SQL, environment updates, arbitrary payloads, and new commands keep no input by default.
+    approved_fields(INPUT_FIELDS, command)
+}
+
+fn query_fields(command: &str) -> &'static [&'static str] {
+    approved_fields(QUERY_FIELDS, command)
+}
+
+fn approved_fields(fields: &'static [(&str, &[&str])], command: &str) -> &'static [&'static str] {
+    fields
+        .iter()
+        .find(|(name, _)| *name == command)
+        .map_or(&[], |(_, fields)| fields)
 }
 
 fn selected_fields(value: &Value, fields: &[&str]) -> Map<String, Value> {
@@ -317,6 +361,7 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     let command = route.as_ref().and_then(|(uri, _)| command(&method, uri));
     let mut input = Value::Null;
     let mut query = Value::Null;
+    let mut body_error = None;
     if let Some(command) = command {
         if !query_fields(command).is_empty() {
             query = Query::<BTreeMap<String, String>>::try_from_uri(http.uri())
@@ -372,7 +417,6 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
         request_id: &request_id,
         command,
         method: &method,
-    let mut body_error = None;
         path: &path,
         caller_node,
         caller_ip,
@@ -391,6 +435,68 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_allowlists_only_name_known_commands() {
+        let unknown: Vec<_> = INPUT_FIELDS
+            .iter()
+            .chain(QUERY_FIELDS)
+            .filter(|(name, _)| !COMMANDS.iter().any(|(_, _, command)| command == name))
+            .map(|(name, _)| name)
+            .collect();
+        assert!(unknown.is_empty(), "unknown Activity commands: {unknown:?}");
+    }
+
+    fn openapi_ref<'a>(spec: &'a Value, value: &'a Value) -> &'a Value {
+        match value["$ref"].as_str() {
+            Some(reference) => spec.pointer(reference.strip_prefix('#').unwrap()).unwrap(),
+            None => value,
+        }
+    }
+
+    #[test]
+    fn activity_allowlists_only_name_documented_request_fields() {
+        let spec: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/openapi.json"
+        )))
+        .unwrap();
+        let mut missing = Vec::new();
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            for (method, operation) in item.as_object().unwrap() {
+                let Ok(method) = method.to_ascii_uppercase().parse::<Method>() else {
+                    continue;
+                };
+                let Some(command) = command(&method, path) else {
+                    continue;
+                };
+                let body = openapi_ref(&spec, &operation["requestBody"]);
+                let schema = openapi_ref(&spec, &body["content"]["application/json"]["schema"]);
+                for field in input_fields(command) {
+                    if schema["properties"].get(field).is_none() {
+                        missing.push(format!("{command} body field {field}"));
+                    }
+                }
+                let query = [&item["parameters"], &operation["parameters"]]
+                    .into_iter()
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .map(|param| openapi_ref(&spec, param))
+                    .filter(|param| param["in"] == "query")
+                    .filter_map(|param| param["name"].as_str())
+                    .collect::<Vec<_>>();
+                for field in query_fields(command) {
+                    if !query.contains(field) {
+                        missing.push(format!("{command} query field {field}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "undocumented Activity fields: {missing:?}"
+        );
+    }
 
     #[test]
     fn commands_come_from_the_docs_page_titles() {

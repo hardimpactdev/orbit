@@ -511,6 +511,40 @@ mod tests {
                     "environment": {"CUSTOM": "fixture-env"}, "unknown": "fixture-extra"}),
                 json!({"name": "worker"}),
             ),
+            (
+                "/api/v1/schedules",
+                Method::POST,
+                "schedule:create",
+                json!({"target_type": "instance", "target_id": 99, "name": "backup",
+                    "calendar": "daily", "start": false, "timeout_seconds": 60,
+                    "command": "fixture-command"}),
+                json!({"target_type": "instance", "target_id": 99, "name": "backup",
+                    "calendar": "daily", "start": false, "timeout_seconds": 60}),
+            ),
+            (
+                "/api/v1/database-connections",
+                Method::POST,
+                "database:create",
+                json!({"slug": "store", "server": "pg", "instance_id": 99,
+                    "database": {"password": "fixture-password"}}),
+                json!({"slug": "store", "server": "pg", "instance_id": 99}),
+            ),
+            (
+                "/api/v1/instances/99/deploy-steps",
+                Method::POST,
+                "instance:deploy-step:create",
+                json!({"name": "build", "phase": "before", "required": true,
+                    "timeout_seconds": 60, "command": "fixture-command"}),
+                json!({"name": "build", "phase": "before", "required": true, "timeout_seconds": 60}),
+            ),
+            (
+                "/api/v1/instances/99/deploy-steps/build",
+                Method::PATCH,
+                "instance:deploy-step:update",
+                json!({"phase": "after", "required": false,
+                    "timeout_seconds": 120, "command": "fixture-command"}),
+                json!({"phase": "after", "required": false, "timeout_seconds": 120}),
+            ),
         ] {
             call(&s, method, path, Some(input)).await;
             let row = crate::db::activities::list(

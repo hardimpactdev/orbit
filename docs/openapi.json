@@ -128,6 +128,12 @@
                     "description": "Unique node name: 1 to 63 ASCII letters, digits, `-`, or `_`.",
                     "example": "app-dev"
                   },
+                  "platform": {
+                    "type": "string",
+                    "enum": ["linux", "macos", "ipados"],
+                    "default": "linux",
+                    "description": "The node's operating system. A node with an agent runs Linux."
+                  },
                   "host": {
                     "type": "string",
                     "minLength": 1,
