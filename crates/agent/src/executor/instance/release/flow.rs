@@ -172,6 +172,8 @@ pub trait Releases {
     fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), String>;
     /// Enables and starts the running units and the web server, then sets autostart.
     fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String>;
+    /// Disables the web server without stopping it, so the candidate keeps serving until Caddy switches away.
+    fn disable_web(&mut self, sha: &str) -> Result<(), String>;
     /// Stops and disables the web server, so in-flight requests finish.
     fn stop_web(&mut self, sha: &str) -> Result<(), String>;
     fn public_probe(&mut self) -> Result<(), String>;
@@ -525,7 +527,9 @@ fn reverse(m: &mut impl Releases, j: &mut Journal) -> Result<(), String> {
     save(m, j)?;
     let names: Vec<String> = j.units.iter().map(|u| u.name.clone()).collect();
     m.stop_work(&j.sha, &names)?;
-    m.stop_web(&j.sha)?;
+    // Disable boot autostart without stopping FrankenPHP yet: Caddy still sends live traffic to the candidate until
+    // `route_switch` moves it back; `release_unused` stops and drains it afterwards (Orbit's `instance-release-phase.py`).
+    m.disable_web(&j.sha)?;
     m.set_autostart(&j.sha, false)?;
     if let Some(previous) = j.previous.clone() {
         m.resume(&previous)?;

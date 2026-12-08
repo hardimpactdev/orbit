@@ -9,6 +9,7 @@ struct Box_ {
     running: bool,
     autostart: bool,
     web: bool,
+    web_enabled: bool,
     units: BTreeMap<String, bool>,
     unstable: bool,
     artifact: String,
@@ -177,6 +178,7 @@ impl Releases for Fake {
         Ok(self.records[sha].units.clone())
     }
     fn resume(&mut self, sha: &str) -> Result<(), String> {
+        self.call(&format!("resume:{sha}"))?;
         self.release(sha).running = true;
         Ok(())
     }
@@ -224,6 +226,7 @@ impl Releases for Fake {
         Ok(())
     }
     fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), String> {
+        self.call(&format!("restore_work:{sha}"))?;
         for u in units {
             self.release(sha).units.insert(u.name.clone(), u.active);
         }
@@ -233,15 +236,23 @@ impl Releases for Fake {
         self.call(&format!("enable:{sha}"))?;
         let r = self.release(sha);
         r.web = true;
+        r.web_enabled = true;
         r.autostart = true;
         for u in units.iter().filter(|u| u.running) {
             r.units.insert(u.name.clone(), true);
         }
         Ok(())
     }
+    fn disable_web(&mut self, sha: &str) -> Result<(), String> {
+        self.call(&format!("disable_web:{sha}"))?;
+        self.release(sha).web_enabled = false;
+        Ok(())
+    }
     fn stop_web(&mut self, sha: &str) -> Result<(), String> {
         self.call(&format!("stop_web:{sha}"))?;
-        self.release(sha).web = false;
+        let r = self.release(sha);
+        r.web = false;
+        r.web_enabled = false;
         Ok(())
     }
     fn public_probe(&mut self) -> Result<(), String> {
@@ -854,4 +865,76 @@ fn an_unstable_restore_parks_the_retained_release_and_fails_with_restore_unstabl
         !m.releases["c1"].running && !m.releases["c1"].autostart,
         "retained release is parked even when restore is unstable"
     );
+}
+
+/// Switch-back disables the candidate's web unit without stopping it until Caddy moves back to the previous release,
+/// then stops and drains the candidate afterwards (preventing 502s during switch-back).
+#[test]
+fn switch_back_keeps_candidate_web_serving_until_after_route_switch() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.calls.clear();
+    m.fail_at = Some("public_probe".into());
+    let err = deploy(&mut m, "op2", "c2").unwrap_err();
+    assert!(err.starts_with("public: public_probe broke"), "{err}");
+    let at = |c: &str| {
+        m.calls
+            .iter()
+            .position(|x| x == c)
+            .unwrap_or_else(|| panic!("missing {c} in {:?}", m.calls))
+    };
+    assert!(
+        at("disable_web:c2") < at("route_switch:c1"),
+        "candidate web is disabled before route_switch: {:?}",
+        m.calls
+    );
+    assert!(
+        at("route_switch:c1") < at("stop_web:c2"),
+        "candidate web must stay running until after Caddy switches back: {:?}",
+        m.calls
+    );
+    assert!(at("stop_web:c2") < at("discard:c2"));
+}
+
+/// If restoring the previous release fails during switch-back before Caddy moves back, the candidate keeps
+/// serving live traffic instead of returning 502s.
+#[test]
+fn failed_restore_during_switch_back_leaves_candidate_web_serving() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.calls.clear();
+    // Fail public_ready via public_down and fail restore_work of c1 during switch-back before route_switch.
+    m.public_down = true;
+    m.fail_at = Some("restore_work:c1".into());
+    let err = deploy(&mut m, "op2", "c2").unwrap_err();
+    assert!(err.contains("restore_work:c1 broke"), "{err}");
+    assert_eq!(m.link.as_deref(), Some("c2"), "Caddy still points at c2");
+    let c2 = &m.releases["c2"];
+    assert!(
+        c2.web,
+        "candidate FrankenPHP must still serve while Caddy points at it"
+    );
+    assert!(!c2.web_enabled && !c2.autostart);
+    assert!(!m.did("stop_web:c2"));
+}
+
+/// A rollback switch-back also keeps the retained release serving until Caddy moves back, then drains and retires it.
+#[test]
+fn rollback_switch_back_drains_retained_release_only_after_route_switch() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    deploy(&mut m, "op2", "c2").unwrap();
+    m.calls.clear();
+    m.fail_at = Some("units_stable:c1".into());
+    let p = plan(&mut m, "op3", "c1", Action::Rollback);
+    run(&mut m, &p).unwrap_err();
+    let at = |c: &str| {
+        m.calls
+            .iter()
+            .position(|x| x == c)
+            .unwrap_or_else(|| panic!("missing {c} in {:?}", m.calls))
+    };
+    assert!(at("disable_web:c1") < at("route_switch:c2"));
+    assert!(at("route_switch:c2") < at("stop_web:c1"));
+    assert!(at("stop_web:c1") < at("retire:c1"));
 }

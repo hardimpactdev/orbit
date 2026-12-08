@@ -1469,6 +1469,15 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         self.set_autostart(sha, true)
     }
 
+    fn disable_web(&mut self, sha: &str) -> Result<(), String> {
+        let name = self.name(sha);
+        if self.status(&name)?.as_deref() != Some("Running") {
+            return Ok(());
+        }
+        let web = self.web_unit();
+        exec(&self.project, &name, 60, &disable_web_argv(&web)).map(drop)
+    }
+
     fn stop_web(&mut self, sha: &str) -> Result<(), String> {
         let name = self.name(sha);
         if self.status(&name)?.as_deref() != Some("Running") {
@@ -1623,6 +1632,11 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
             .cloned()
             .ok_or_else(|| "deployment.selection_invalid: the release has no artifact".into())
     }
+}
+
+/// `systemctl disable` without `--now`: prevents boot start while keeping FrankenPHP serving until Caddy switches away.
+fn disable_web_argv(web: &str) -> [&str; 4] {
+    ["systemctl", "disable", "--", web]
 }
 
 /// The web unit plus every running `.service` unit from `units`; timers and stopped units have no `NRestarts` pair.
@@ -1942,6 +1956,16 @@ mod tests {
             domain: domain.into(),
             publication: publication.into(),
         }
+    }
+
+    #[test]
+    fn disable_web_command_disables_without_stopping_frankenphp() {
+        let argv = disable_web_argv("orbit-frankenphp.service");
+        assert_eq!(
+            argv,
+            ["systemctl", "disable", "--", "orbit-frankenphp.service"]
+        );
+        assert!(!argv.contains(&"--now"));
     }
 
     #[test]
