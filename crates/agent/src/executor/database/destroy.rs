@@ -682,50 +682,92 @@ fn my_classify_extra(account: Option<&MyAccount>) -> State {
     }
 }
 
+/// A list of validated SQL identifiers as quoted string literals (ported from Orbit
+/// `sql_destroy.rs:348-350`).
+fn mysql_literals<'a>(names: impl IntoIterator<Item = std::borrow::Cow<'a, str>>) -> String {
+    names
+        .into_iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// MySQL's blocker query over validated identifiers; empty when there is nothing to check.
+/// Ported from Orbit `apps/agent/crates/host/src/sql_destroy.rs:353-395`:
+/// - `information_schema.PROCESSLIST` sessions on any dropped schema or by any dropped user;
+/// - `performance_schema.metadata_locks` held by another thread on any dropped schema;
+/// - `information_schema.KEY_COLUMN_USAGE` foreign keys outside the dropped schemas;
+/// - `information_schema.{VIEWS,ROUTINES,TRIGGERS,EVENTS}` outside the dropped schemas whose
+///   `DEFINER` is any dropped user (`<user>@%`).
+pub(super) fn mysql_blockers_sql(databases: &[&str], users: &[&str]) -> String {
+    use std::borrow::Cow;
+
+    let mut parts = Vec::new();
+    let names = mysql_literals(databases.iter().copied().map(Cow::Borrowed));
+    let outside = |column: &str| {
+        if databases.is_empty() {
+            String::new()
+        } else {
+            format!(" AND {column} NOT IN ({names})")
+        }
+    };
+    if !databases.is_empty() {
+        parts.push(format!(
+            "SELECT 1 FROM information_schema.PROCESSLIST WHERE DB IN ({names}) AND ID <> CONNECTION_ID()"
+        ));
+        parts.push(format!(
+            "SELECT 1 FROM performance_schema.metadata_locks locks \
+             LEFT JOIN performance_schema.threads threads ON threads.THREAD_ID = locks.OWNER_THREAD_ID \
+             WHERE locks.OBJECT_SCHEMA IN ({names}) \
+             AND (threads.PROCESSLIST_ID IS NULL OR threads.PROCESSLIST_ID <> CONNECTION_ID())"
+        ));
+        parts.push(format!(
+            "SELECT 1 FROM information_schema.KEY_COLUMN_USAGE \
+             WHERE REFERENCED_TABLE_SCHEMA IN ({names}){}",
+            outside("TABLE_SCHEMA")
+        ));
+    }
+    if !users.is_empty() {
+        let user_names = mysql_literals(users.iter().copied().map(Cow::Borrowed));
+        parts.push(format!(
+            "SELECT 1 FROM information_schema.PROCESSLIST WHERE USER IN ({user_names}) AND ID <> CONNECTION_ID()"
+        ));
+        let definers = mysql_literals(users.iter().map(|user| Cow::Owned(format!("{user}@%"))));
+        for (table, schema) in [
+            ("VIEWS", "TABLE_SCHEMA"),
+            ("ROUTINES", "ROUTINE_SCHEMA"),
+            ("TRIGGERS", "TRIGGER_SCHEMA"),
+            ("EVENTS", "EVENT_SCHEMA"),
+        ] {
+            parts.push(format!(
+                "SELECT 1 FROM information_schema.{table} WHERE DEFINER IN ({definers}){}",
+                outside(schema)
+            ));
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(
+        "SELECT COUNT(*) FROM ({}) blockers",
+        parts.join(" UNION ALL ")
+    )
+}
+
 async fn my_blocked(
     conn: &mut MySqlConnection,
     databases: &[&str],
     users: &[&str],
 ) -> Result<bool, String> {
-    for &db in databases {
-        let sessions: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
-             WHERE ID <> CONNECTION_ID() AND DB = ?",
-        )
-        .bind(db)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|_| "database.query_failed: failed to inspect MySQL sessions".to_owned())?;
-        if sessions != 0 {
-            return Ok(true);
-        }
-        let fks: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE \
-             WHERE REFERENCED_TABLE_SCHEMA = ? AND TABLE_SCHEMA <> ?",
-        )
-        .bind(db)
-        .bind(db)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|_| "database.query_failed: failed to inspect MySQL foreign keys".to_owned())?;
-        if fks != 0 {
-            return Ok(true);
-        }
+    let sql = mysql_blockers_sql(databases, users);
+    if sql.is_empty() {
+        return Ok(false);
     }
-    for user in users {
-        let sessions: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
-             WHERE ID <> CONNECTION_ID() AND USER = ?",
-        )
-        .bind(*user)
-        .fetch_one(&mut *conn)
+    let count: i64 = sqlx::query_scalar(AssertSqlSafe(sql))
+        .fetch_one(conn)
         .await
-        .map_err(|_| "database.query_failed: failed to inspect MySQL user sessions".to_owned())?;
-        if sessions != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        .map_err(|_| "database.query_failed: failed to inspect MySQL destroy blockers".to_owned())?;
+    Ok(count > 0)
 }
 
 async fn mysql_destroy_async(admin: &session::Admin, plan: &Plan<'_>) -> Result<Value, String> {

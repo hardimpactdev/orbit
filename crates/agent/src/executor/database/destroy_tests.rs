@@ -595,4 +595,37 @@ mod pg {
         assert_eq!(allows_connections(&t, name), "true");
         clean(&t, name, &[name]);
     }
+
+    #[test]
+    fn mysql_blockers_sql_includes_metadata_locks_and_cross_schema_definers() {
+        assert_eq!(mysql_blockers_sql(&[], &[]), "");
+
+        let both = mysql_blockers_sql(&["shop", "shop_test"], &["shop_owner", "reader"]);
+        assert!(both.contains("performance_schema.metadata_locks"));
+        assert!(both.contains("locks.OBJECT_SCHEMA IN ('shop','shop_test')"));
+        assert!(both.contains("threads.PROCESSLIST_ID IS NULL OR threads.PROCESSLIST_ID <> CONNECTION_ID()"));
+        assert!(both.contains("information_schema.PROCESSLIST WHERE DB IN ('shop','shop_test')"));
+        assert!(both.contains("information_schema.PROCESSLIST WHERE USER IN ('shop_owner','reader')"));
+        assert!(both.contains("information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA IN ('shop','shop_test') AND TABLE_SCHEMA NOT IN ('shop','shop_test')"));
+        for (table, col) in [
+            ("VIEWS", "TABLE_SCHEMA"),
+            ("ROUTINES", "ROUTINE_SCHEMA"),
+            ("TRIGGERS", "TRIGGER_SCHEMA"),
+            ("EVENTS", "EVENT_SCHEMA"),
+        ] {
+            let expected = format!(
+                "SELECT 1 FROM information_schema.{table} WHERE DEFINER IN ('shop_owner@%','reader@%') AND {col} NOT IN ('shop','shop_test')"
+            );
+            assert!(both.contains(&expected), "missing {expected} in {both}");
+        }
+
+        // Users-only check (after schemas dropped) has no NOT IN filter.
+        let users_only = mysql_blockers_sql(&[], &["reader"]);
+        assert!(!users_only.contains("metadata_locks"));
+        assert!(!users_only.contains("NOT IN"));
+        assert!(users_only.contains("information_schema.VIEWS WHERE DEFINER IN ('reader@%')"));
+        assert!(users_only.contains("information_schema.ROUTINES WHERE DEFINER IN ('reader@%')"));
+        assert!(users_only.contains("information_schema.TRIGGERS WHERE DEFINER IN ('reader@%')"));
+        assert!(users_only.contains("information_schema.EVENTS WHERE DEFINER IN ('reader@%')"));
+    }
 }
