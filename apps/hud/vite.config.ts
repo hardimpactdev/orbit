@@ -228,7 +228,7 @@ export default defineConfig({
     port: 5208,
     strictPort: true,
     proxy: {
-      "/api": { target: HUD_SERVER, changeOrigin: true },
+      "/api": { target: HUD_SERVER },
       "/realtime": { target: HUD_SERVER.replace(/^http/, "ws"), ws: true, changeOrigin: true },
     },
   },

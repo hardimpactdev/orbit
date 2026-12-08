@@ -1,6 +1,6 @@
 import type { HudNatsConnection } from "@/lib/realtime";
 
-/** A fake NATS connection whose status and messages the test pushes. */
+/** A fake NATS connection whose messages and closure the test controls. */
 export function fakeConnection() {
   type Q<T> = { items: T[]; wake: (() => void) | null; done: boolean };
   const queue = <T,>(): Q<T> => ({ items: [], wake: null, done: false });
@@ -18,7 +18,6 @@ export function fakeConnection() {
     q.wake?.();
   };
   const msgs = queue<{ data: Uint8Array }>();
-  const status = queue<{ type: string }>();
   let resolveClosed: (v: void | Error) => void = () => {};
   const closed = new Promise<void | Error>((r) => (resolveClosed = r));
   const subjects: string[] = [];
@@ -27,19 +26,17 @@ export function fakeConnection() {
       subjects.push(subject);
       return iter(msgs);
     },
-    status: () => iter(status),
     closed: () => closed,
     close: async () => {
-      msgs.done = status.done = true;
+      msgs.done = true;
       msgs.wake?.();
-      status.wake?.();
+      resolveClosed();
     },
   };
   return {
     conn,
     subjects,
     message: (v: unknown) => push(msgs, { data: new TextEncoder().encode(JSON.stringify(v)) }),
-    status: (type: string) => push(status, { type }),
     drop: (err?: Error) => resolveClosed(err),
   };
 }

@@ -138,6 +138,12 @@ export interface RealtimeConfig {
   events: string[];
 }
 
+export interface RealtimeGrant {
+  token: string;
+  /** Unix expiry in seconds. */
+  expires_at: number;
+}
+
 /** One record event, `{type, id, at, data}` on `<prefix>.events.<type>`. */
 export interface HudRealtimeEvent {
   type: string;

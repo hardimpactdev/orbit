@@ -1,5 +1,5 @@
-import { wsconnect, type NatsConnection } from "@nats-io/nats-core";
-import { fetchRealtimeConfig } from "@/lib/hudClient";
+import { wsconnect } from "@nats-io/nats-core";
+import { fetchRealtimeConfig, fetchRealtimeGrant } from "@/lib/hudClient";
 import type {
   HudRealtimeEvent,
   OrbitActivity,
@@ -9,6 +9,7 @@ import type {
   OrbitProcess,
   OrbitRoute,
   RealtimeConfig,
+  RealtimeGrant,
   RealtimeLiveness,
 } from "@/types";
 
@@ -130,7 +131,6 @@ export function relayUrl(href: string): string {
 /** The part of a NATS connection the controller uses; tests pass a fake. */
 export interface HudNatsConnection {
   subscribe(subject: string): AsyncIterable<{ data: Uint8Array }>;
-  status(): AsyncIterable<{ type: string }>;
   closed(): Promise<void | Error>;
   close(): Promise<void>;
 }
@@ -141,8 +141,10 @@ export interface RealtimeOptions {
   onSubscribed: (reconnected: boolean) => void;
   onEvent: (event: HudRealtimeEvent) => void;
   fetchConfig?: () => Promise<RealtimeConfig>;
-  connect?: (server: string) => Promise<HudNatsConnection>;
+  fetchGrant?: () => Promise<RealtimeGrant>;
+  connect?: (server: string, token: string) => Promise<HudNatsConnection>;
   server?: () => string;
+  now?: () => number;
   retryDelaysMs?: number[];
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -156,15 +158,15 @@ export interface RealtimeController {
 
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 const NOT_CONFIGURED_RETRY_MS = 30_000;
+const REFRESH_LEAD_MS = 60_000;
 
-function defaultConnect(server: string): Promise<HudNatsConnection> {
-  // No token here: the HUD server's relay adds the Gateway's bearer token to the NATS CONNECT.
+function defaultConnect(server: string, token: string): Promise<HudNatsConnection> {
   return wsconnect({
     servers: server,
     name: "orbit-hud",
-    maxReconnectAttempts: -1,
-    reconnectTimeWait: 2_000,
-  }) as Promise<NatsConnection> as Promise<HudNatsConnection>;
+    token,
+    reconnect: false, // Each new connection gets a fresh grant from the Gateway.
+  });
 }
 
 /**
@@ -173,17 +175,19 @@ function defaultConnect(server: string): Promise<HudNatsConnection> {
  */
 export function createRealtimeClient(options: RealtimeOptions): RealtimeController {
   const loadConfig = options.fetchConfig ?? fetchRealtimeConfig;
+  const mint = options.fetchGrant ?? fetchRealtimeGrant;
   const connect = options.connect ?? defaultConnect;
   const server = options.server ?? (() => relayUrl(window.location.href));
   const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
   const setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimer = options.clearTimer ?? ((h) => clearTimeout(h as ReturnType<typeof setTimeout>));
+  const now = options.now ?? Date.now;
 
   let stopped = true;
   let generation = 0;
   let attempts = 0;
   let everLive = false;
-  let retry: unknown = null;
+  let timer: unknown = null;
   let conn: HudNatsConnection | null = null;
 
   const closeConn = () => {
@@ -192,16 +196,24 @@ export function createRealtimeClient(options: RealtimeOptions): RealtimeControll
     if (c) void c.close().catch(() => {});
   };
 
-  const schedule = (status: RealtimeLiveness, detail: string | null, ms?: number) => {
-    if (stopped) return;
-    options.onStatus(status, detail);
-    if (retry !== null) clearTimer(retry);
-    const wait = ms ?? delays[Math.min(attempts, delays.length - 1)]!;
-    attempts++;
-    retry = setTimer(() => {
-      retry = null;
+  const cancelTimer = () => {
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+  };
+
+  const schedule = (wait: number) => {
+    cancelTimer();
+    timer = setTimer(() => {
+      timer = null;
       void run();
     }, wait);
+  };
+
+  const retry = (detail: string, ms?: number) => {
+    if (stopped) return;
+    schedule(ms ?? delays[Math.min(attempts, delays.length - 1)]!);
+    attempts++;
+    options.onStatus("polling", detail);
   };
 
   const run = async (): Promise<void> => {
@@ -215,19 +227,23 @@ export function createRealtimeClient(options: RealtimeOptions): RealtimeControll
       config = await loadConfig();
     } catch (err) {
       if (gen !== generation) return;
-      schedule("polling", err instanceof Error ? err.message : String(err));
+      retry(err instanceof Error ? err.message : String(err));
       return;
     }
     if (gen !== generation || stopped) return;
 
     let c: HudNatsConnection;
+    let expiresAt: number;
     try {
-      c = await connect(server());
-    } catch (err) {
+      const grant = await mint();
+      if (gen !== generation || stopped) return;
+      expiresAt = grant.expires_at * 1000;
+      if (expiresAt <= now()) throw new Error("Realtime grant already expired");
+      c = await connect(server(), grant.token);
+    } catch {
       if (gen !== generation) return;
-      // The HUD server's relay refuses when it has no NATS to reach (no ORBIT_REALTIME_URL, no ORBIT_HUD_NATS_URL).
-      const detail = config.url ? (err instanceof Error ? err.message : String(err)) : "Realtime is not set up";
-      schedule("polling", detail, config.url ? undefined : NOT_CONFIGURED_RETRY_MS);
+      retry(config.url ? "Realtime connection failed" : "Realtime is not set up",
+        config.url ? undefined : NOT_CONFIGURED_RETRY_MS);
       return;
     }
     if (gen !== generation || stopped) {
@@ -240,20 +256,9 @@ export function createRealtimeClient(options: RealtimeOptions): RealtimeControll
     const sub = c.subscribe(config.subject);
     const wasLive = everLive;
     everLive = true;
+    schedule(Math.max(0, expiresAt - now() - REFRESH_LEAD_MS));
     options.onStatus("live", config.subject);
     options.onSubscribed(wasLive);
-
-    void (async () => {
-      for await (const s of c.status()) {
-        if (gen !== generation) return;
-        if (s.type === "disconnect" || s.type === "reconnecting" || s.type === "staleConnection") {
-          options.onStatus("reconnecting", s.type);
-        } else if (s.type === "reconnect") {
-          options.onStatus("live", config.subject);
-          options.onSubscribed(true);
-        }
-      }
-    })().catch(() => {});
 
     void (async () => {
       for await (const m of sub) {
@@ -263,10 +268,10 @@ export function createRealtimeClient(options: RealtimeOptions): RealtimeControll
       }
     })().catch(() => {});
 
-    void c.closed().then((err) => {
+    void c.closed().then(() => {
       if (gen !== generation || stopped) return;
       conn = null;
-      schedule("polling", err instanceof Error ? err.message : "Connection closed");
+      retry("Connection closed");
     });
   };
 
@@ -279,16 +284,14 @@ export function createRealtimeClient(options: RealtimeOptions): RealtimeControll
     reconnectNow() {
       if (stopped) return;
       attempts = 0;
-      if (retry !== null) clearTimer(retry);
-      retry = null;
+      cancelTimer();
       void run();
     },
     stop() {
       if (stopped) return;
       stopped = true;
       generation++;
-      if (retry !== null) clearTimer(retry);
-      retry = null;
+      cancelTimer();
       closeConn();
     },
   };

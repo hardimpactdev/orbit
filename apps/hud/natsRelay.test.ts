@@ -1,41 +1,29 @@
 import { describe, expect, test } from "bun:test";
-import { ConnectInjector, relayUpstream } from "./natsRelay";
+import { allowRealtimeAuth, relayUpstream } from "./natsRelay";
 
-describe("ConnectInjector", () => {
-  test("adds the token to CONNECT and passes the rest through", () => {
-    const inj = new ConnectInjector("secret-token");
-    const out = inj.push('CONNECT {"verbose":false,"protocol":1,"name":"orbit-hud"}\r\nPING\r\n');
-    const [line, rest] = [out.slice(0, out.indexOf("\r\n")), out.slice(out.indexOf("\r\n") + 2)];
-    expect(JSON.parse(line.replace(/^CONNECT /, ""))).toEqual({
-      verbose: false,
-      protocol: 1,
-      name: "orbit-hud",
-      auth_token: "secret-token",
-    });
-    expect(rest).toBe("PING\r\n");
-    expect(inj.injected).toBe(true);
-    expect(inj.push("SUB orbit.events.> 1\r\n")).toBe("SUB orbit.events.> 1\r\n");
+describe("HUD realtime grant proxy", () => {
+  const request = (origin?: string, site?: string) => {
+    const headers = new Headers();
+    if (origin) headers.set("origin", origin);
+    if (site) headers.set("sec-fetch-site", site);
+    return new Request("http://hud.test/api/v1/realtime/auth", { method: "POST", headers });
+  };
+
+  test("accepts a same-origin POST and the configured public origin behind a proxy", () => {
+    expect(allowRealtimeAuth(request("http://hud.test", "same-origin"))).toBe(true);
+    expect(allowRealtimeAuth(request("https://hud.test", "same-origin"), "https://hud.test")).toBe(true);
   });
 
-  test("waits for the whole CONNECT line across frames", () => {
-    const inj = new ConnectInjector("t");
-    expect(inj.push('CONNECT {"verbose":')).toBe("");
-    expect(inj.push("false}\r\n")).toBe('CONNECT {"verbose":false,"auth_token":"t"}\r\n');
+  test("refuses a cross-site POST, a sibling origin and a missing Origin", () => {
+    expect(allowRealtimeAuth(request("https://other.test", "cross-site"))).toBe(false);
+    expect(allowRealtimeAuth(request("http://hud.test:5208"))).toBe(false);
+    expect(allowRealtimeAuth(request("http://hud.test", "cross-site"))).toBe(false);
+    expect(allowRealtimeAuth(request())).toBe(false);
   });
 
-  test("replaces credentials the page sent", () => {
-    const out = new ConnectInjector("t").push('CONNECT {"user":"x","pass":"y","auth_token":"z"}\r\n');
-    expect(out).toBe('CONNECT {"auth_token":"t"}\r\n');
+  test("only relays to a NATS WebSocket listener", () => {
+    expect(relayUpstream("wss://gateway:4223")).toBe("wss://gateway:4223/");
+    expect(relayUpstream("ws://gateway:4223")).toBe("ws://gateway:4223/");
+    expect(() => relayUpstream("nats://gateway")).toThrow("WebSocket");
   });
-
-  test("refuses anything but CONNECT first", () => {
-    expect(() => new ConnectInjector("t").push("PUB orbit.events.x 0\r\n\r\n")).toThrow("CONNECT");
-  });
-});
-
-test("relayUpstream takes a WebSocket listener or the plain NATS port", () => {
-  expect(relayUpstream("wss://gateway:4223")).toEqual({ kind: "ws", url: "wss://gateway:4223/" });
-  expect(relayUpstream("nats://10.0.0.11:4222")).toEqual({ kind: "tcp", host: "10.0.0.11", port: 4222 });
-  expect(relayUpstream("nats://gateway")).toEqual({ kind: "tcp", host: "gateway", port: 4222 });
-  expect(() => relayUpstream("tls://gateway:4222")).toThrow("unsupported");
 });

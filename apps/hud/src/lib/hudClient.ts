@@ -7,11 +7,11 @@ import type {
   OrbitProcess,
   OrbitRoute,
   RealtimeConfig,
+  RealtimeGrant,
 } from "@/types";
 
 /**
- * The Orbit Gateway's API, same origin under `/api/v1`. The HUD's server (server.ts) or the Vite dev proxy forwards
- * it to the Gateway and adds the bearer token, so the browser never holds a secret.
+ * The HUD's same-origin proxy forwards `/api/v1` to the Gateway over WireGuard.
  */
 export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -105,6 +105,26 @@ export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
 
 export function fetchRealtimeConfig(): Promise<RealtimeConfig> {
   return getOne<RealtimeConfig>("/realtime");
+}
+
+export async function fetchRealtimeGrant(): Promise<RealtimeGrant> {
+  const res = await fetcher("/api/v1/realtime/auth", {
+    method: "POST",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) throw new Error(`Realtime grant request failed (HTTP ${res.status})`);
+  try {
+    const body = await res.json() as Partial<Envelope<Partial<RealtimeGrant>>>;
+    const grant = body.data;
+    if (typeof grant?.token === "string" && grant.token && typeof grant.expires_at === "number" &&
+        Number.isSafeInteger(grant.expires_at)) {
+      return { token: grant.token, expires_at: grant.expires_at };
+    }
+  } catch {
+    // Keep the response body out of errors, including errors from JSON parsing.
+  }
+  throw new Error("Invalid realtime grant response");
 }
 
 export function fetchOperation(id: string): Promise<OrbitOperation> {

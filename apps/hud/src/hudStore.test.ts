@@ -113,21 +113,22 @@ describe("live events", () => {
   });
 
   test("a reconnect loads the lists again and polling stops while live", async () => {
+    const first = fakeConnection();
     const fake = fakeConnection();
+    const conns = [first.conn, fake.conn];
     const calls = gateway({ "/nodes": [node("gateway", true)] });
     useHudStore.getState().startRealtime({
       fetchConfig: async () => ({ url: "ws://gw:4223", subject: "orbit.events.>", events: [] }),
-      connect: async () => fake.conn,
+      fetchGrant: async () => ({ token: "grant", expires_at: Math.floor(Date.now() / 1000) + 900 }),
+      connect: async () => conns.shift()!,
+      retryDelaysMs: [0],
       server: () => "ws://hud/realtime",
     });
     await tick();
     expect(useHudStore.getState().realtimeStatus).toBe("live");
     expect(calls).toEqual([]);
 
-    fake.status("disconnect");
-    await tick();
-    expect(useHudStore.getState().realtimeStatus).toBe("reconnecting");
-    fake.status("reconnect");
+    first.drop();
     await tick();
     await tick();
     expect(useHudStore.getState().realtimeStatus).toBe("live");

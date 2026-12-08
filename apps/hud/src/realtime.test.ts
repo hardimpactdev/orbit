@@ -7,6 +7,7 @@ import {
   relayUrl,
   type FleetCollections,
 } from "@/lib/realtime";
+import { setFetcherForTest } from "@/lib/hudClient";
 import { fakeConnection } from "./fakeNats";
 import type { HudRealtimeEvent, OrbitNode, OrbitProcess, RealtimeLiveness } from "@/types";
 
@@ -125,94 +126,144 @@ test("relayUrl follows the page's scheme and path", () => {
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 describe("createRealtimeClient", () => {
-  test("subscribes to the subject, delivers events, and reloads after a reconnect", async () => {
-    const fake = fakeConnection();
-    const statuses: RealtimeLiveness[] = [];
+  const now = 1_000_000;
+  const config = { url: "ws://gw:4223", subject: "omega.events.>", events: [] };
+
+  function timers() {
+    const callbacks = new Map<number, () => void>();
+    return {
+      callbacks,
+      setTimer(fn: () => void, ms: number) {
+        callbacks.set(ms, fn);
+        return ms;
+      },
+      clearTimer(handle: unknown) {
+        callbacks.delete(handle as number);
+      },
+      fire(ms: number) {
+        const callback = callbacks.get(ms);
+        expect(callback).toBeDefined();
+        callbacks.delete(ms);
+        callback!();
+      },
+    };
+  }
+
+  test("mints on connect, subscribes, and renews one minute before expiry", async () => {
+    const first = fakeConnection();
+    const next = fakeConnection();
+    const sockets = [first.conn, next.conn];
+    const requests: Array<[string, string | undefined, RequestCache | undefined]> = [];
+    const connections: Array<[string, string]> = [];
     const subscribed: boolean[] = [];
     const events: HudRealtimeEvent[] = [];
-    const servers: string[] = [];
+    const clock = timers();
+    let time = now;
+    setFetcherForTest(async (path, init) => {
+      requests.push([path, init?.method, init?.cache]);
+      return Response.json({
+        data: { token: `grant-${requests.length}`, expires_at: time / 1000 + 900 },
+      });
+    });
     const client = createRealtimeClient({
-      fetchConfig: async () => ({ url: "ws://gw:4223", subject: "omega.events.>", events: [] }),
-      connect: async (server) => {
-        servers.push(server);
-        return fake.conn;
+      ...clock,
+      now: () => time,
+      fetchConfig: async () => config,
+      connect: async (server, token) => {
+        connections.push([server, token]);
+        return sockets.shift()!;
       },
       server: () => "ws://hud/realtime",
-      onStatus: (s) => statuses.push(s),
-      onSubscribed: (r) => subscribed.push(r),
-      onEvent: (e) => events.push(e),
+      onStatus: () => {},
+      onSubscribed: (reconnected) => subscribed.push(reconnected),
+      onEvent: (event) => events.push(event),
     });
-    client.start();
-    await tick();
-    expect(servers).toEqual(["ws://hud/realtime"]);
-    expect(fake.subjects).toEqual(["omega.events.>"]);
-    expect(statuses.at(-1)).toBe("live");
-    expect(subscribed).toEqual([false]);
+    try {
+      client.start();
+      await tick();
+      expect(requests).toEqual([["/api/v1/realtime/auth", "POST", "no-store"]]);
+      expect(connections).toEqual([["ws://hud/realtime", "grant-1"]]);
+      expect(first.subjects).toEqual(["omega.events.>"]);
+      first.message({ type: "process.updated", id: 42, at: "t", data: { id: 42 } });
+      await tick();
 
-    fake.message({ type: "process.updated", id: 42, at: "t", data: { id: 42 } });
-    await tick();
-    expect(events.map((e) => e.type)).toEqual(["process.updated"]);
-
-    fake.status("disconnect");
-    await tick();
-    expect(statuses.at(-1)).toBe("reconnecting");
-    fake.status("reconnect");
-    await tick();
-    expect(statuses.at(-1)).toBe("live");
-    expect(subscribed).toEqual([false, true]);
-    client.stop();
+      time += 840_000;
+      clock.fire(840_000);
+      await tick();
+      expect(requests).toHaveLength(2);
+      expect(connections.at(-1)).toEqual(["ws://hud/realtime", "grant-2"]);
+      expect(next.subjects).toEqual(["omega.events.>"]);
+      expect(subscribed).toEqual([false, true]);
+      next.message({ type: "process.updated", id: 43, at: "t", data: { id: 43 } });
+      await tick();
+      expect(events.map((event) => event.id)).toEqual([42, 43]);
+      expect([...clock.callbacks.keys()]).toEqual([840_000]);
+    } finally {
+      client.stop();
+      setFetcherForTest(null);
+    }
+    expect(clock.callbacks.size).toBe(0);
   });
 
   test("polls when the relay refuses, and retries every 30 s when the Gateway names no realtime URL", async () => {
-    const timers: number[] = [];
+    const clock = timers();
     const statuses: Array<[RealtimeLiveness, string | null | undefined]> = [];
     let connects = 0;
     const client = createRealtimeClient({
-      fetchConfig: async () => ({ url: null, subject: "orbit.events.>", events: [] }),
+      ...clock,
+      now: () => now,
+      fetchConfig: async () => ({ ...config, url: null }),
+      fetchGrant: async () => ({ token: "grant", expires_at: now / 1000 + 900 }),
       connect: async () => {
         connects++;
         throw new Error("CONNECTION_REFUSED");
       },
       server: () => "ws://hud/realtime",
-      onStatus: (s, d) => statuses.push([s, d]),
+      onStatus: (status, detail) => statuses.push([status, detail]),
       onSubscribed: () => {},
       onEvent: () => {},
-      setTimer: (_fn, ms) => timers.push(ms),
-      clearTimer: () => {},
     });
     client.start();
     await tick();
     expect(connects).toBe(1);
     expect(statuses.at(-1)).toEqual(["polling", "Realtime is not set up"]);
-    expect(timers).toEqual([30_000]);
+    expect([...clock.callbacks.keys()]).toEqual([30_000]);
     client.stop();
   });
 
-  test("a closed connection is retried with backoff and the next subscription reloads", async () => {
+  test("a closed connection cancels its renewal and mints a fresh grant after backoff", async () => {
     const first = fakeConnection();
-    const second = fakeConnection();
-    const conns = [first.conn, second.conn];
-    const pending: Array<() => void> = [];
+    const next = fakeConnection();
+    const sockets = [first.conn, next.conn];
+    const clock = timers();
     const subscribed: boolean[] = [];
+    const tokens: string[] = [];
+    let minted = 0;
     const client = createRealtimeClient({
-      fetchConfig: async () => ({ url: "ws://gw:4223", subject: "orbit.events.>", events: [] }),
-      connect: async () => conns.shift()!,
+      ...clock,
+      now: () => now,
+      fetchConfig: async () => config,
+      fetchGrant: async () => ({ token: `grant-${++minted}`, expires_at: now / 1000 + 900 }),
+      connect: async (_server, token) => {
+        tokens.push(token);
+        return sockets.shift()!;
+      },
       server: () => "ws://hud/realtime",
       onStatus: () => {},
-      onSubscribed: (r) => subscribed.push(r),
+      onSubscribed: (reconnected) => subscribed.push(reconnected),
       onEvent: () => {},
       retryDelaysMs: [5],
-      setTimer: (fn) => pending.push(fn),
-      clearTimer: () => {},
     });
     client.start();
     await tick();
     first.drop(new Error("Authorization Violation"));
     await tick();
-    expect(pending).toHaveLength(1);
-    pending.shift()!();
+    expect([...clock.callbacks.keys()]).toEqual([5]);
+    clock.fire(5);
     await tick();
+    expect(tokens).toEqual(["grant-1", "grant-2"]);
     expect(subscribed).toEqual([false, true]);
+    expect([...clock.callbacks.keys()]).toEqual([840_000]);
     client.stop();
   });
 });
