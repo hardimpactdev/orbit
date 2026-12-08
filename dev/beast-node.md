@@ -49,7 +49,7 @@ Run on Beast as `nckrtl` (only the `/opt/orbit-omega-agent` stage uses `sudo`):
      || printf 'ORBIT_SSH_KEY_DIR=%s/omega-standing/etc/ssh\n' "$HOME" >> "$HOME/omega-standing/etc/gateway.env"
    ```
 
-2. **Stage and update the standing Gateway** to `main` (includes migration `2026_12_07_980000_node_role_settings` and the `settings` API):
+2. **Stage and update the standing Gateway** to `main` (includes migrations `2026_12_07_980000_node_role_settings` and `2026_12_08_000000_backfill_node_role_settings`, which backfill Sabre and Shark's `8480`/`8443` Caddy ports from their stored `node.add` inputs before Beast is enrolled, plus the `settings` API):
 
    ```sh
    V=$(~/omega-standing/bin/stage)
@@ -221,7 +221,7 @@ curl -fsS -X POST http://10.44.0.7:8452/api/v1/nodes/beast/converge \
   -d '{}'
 ```
 
-`node:converge` detects bridge `raw.dnsmasq`, default profile `NO_PROXY`, and egress table/unit/config drift automatically, repairs the bridge and egress table in place, updates the default profile and existing Instances' `NO_PROXY`, and keeps Beast's owned `fast/omega-instances` ZFS pool intact.
+`node:converge` detects bridge `raw.dnsmasq`, default profile `NO_PROXY`, and egress table/unit/config drift automatically (including `NeedDaemonReload` and stale Squid configs even when files on disk already match), repairs the bridge and egress table/units in place, updates the default profile and existing Instances' `NO_PROXY` (leaving a container untouched and failing the converge on any ACL or `/etc/hosts` read error), and keeps Beast's owned `fast/omega-instances` ZFS pool intact.
 
 ## Rollback
 
@@ -234,4 +234,4 @@ curl -fsS -X DELETE http://10.44.0.7:8452/api/v1/nodes/beast/roles/app-dev \
   -d '{"force":true}'
 ```
 
-This removes the `omega-instances` project, `omega-instances` ZFS pool (`fast/omega-instances`), `orbitomegainst0` bridge and UFW rules, `orbit-omega-instances` guard ACL, `orbit-omega-instance-egress*` units/nftables table/config/user, `orbit-omega-caddy`, `orbit-omega-mailpit`, and `/etc/modprobe.d/orbit-omega-instances-zfs.conf`, leaving old Orbit untouched.
+This removes the `omega-instances` project, `omega-instances` ZFS pool (`fast/omega-instances`), `orbitomegainst0` bridge and all `orbitomegainst0-*` UFW rules (including per-server database rules whose slugs contain digits), `orbit-omega-instances` guard ACL, `orbit-omega-instance-egress*` units/nftables table/config/user, `orbit-omega-caddy`, `orbit-omega-mailpit`, and `/etc/modprobe.d/orbit-omega-instances-zfs.conf`, leaving old Orbit untouched.

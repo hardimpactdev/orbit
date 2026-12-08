@@ -246,3 +246,19 @@ Update past `ed9bcf9` with these in mind:
 4. **NATS authentication and sealed orders.** NATS refuses anonymous clients; the Gateway needs `ORBIT_NATS_SEED` and every
    agent `ORBIT_NATS_CREDENTIALS`. Orders carry their params sealed to each node's key, so a Gateway and agents from before this
    change cannot talk to each other. See "Move to NATS authentication and sealed orders" above.
+5. **Per-node `RoleSettings` (`7cefb86`, `702d40f`, `1a7b559`, `a886d4e`).** `nodes.settings` (delivered to
+   `/var/lib/orbit-omega/agent/role-settings.json`) now owns Caddy ports (`caddy_http_port`, `caddy_https_port`), Mailpit ports,
+   and Incus/ZFS settings. Sabre and Shark were enrolled at `758fe8b` with `http_port: 8480` and `https_port: 8443` in `node.add`
+   and `/etc/orbit-omega/agent.env` (no `role-settings.json`). Upgrade in this order so neither node reverts to `:80`/`:443`:
+   1. **Upgrade the standing Gateway first** to a commit at or after `a886d4e` (`V=$(~/omega-standing/bin/stage) && ~/omega-standing/bin/update "$V"`).
+      Migration `2026_12_08_000000_backfill_node_role_settings` (and startup backfill for any unbackfilled node) populates Sabre
+      and Shark's `nodes.settings` from their stored `node.add` inputs (`{"caddy_http_port":8480,"caddy_https_port":8443}`),
+      keeping firewall protection on `8480`/`8443` and delivering `8480`/`8443` on `node:converge`.
+   2. **Stage and restart the new `orbit-agent` on Sabre and Shark.** On first startup with `role-settings.json` absent, the
+      agent seeds `/var/lib/orbit-omega/agent/role-settings.json` once from the `ORBIT_*` variables in
+      `/etc/orbit-omega/agent.env` (omitting values equal to Orbit defaults), preserving `8480`/`8443` immediately across the
+      restart.
+   3. **Converge Sabre and Shark** (`POST /api/v1/nodes/sabre/converge`, `POST /api/v1/nodes/shark/converge`), then confirm
+      `GET /api/v1/nodes/sabre` and `GET /api/v1/nodes/shark` show `"settings":{"caddy_http_port":8480,"caddy_https_port":8443}`
+      and `"health":"healthy"`.
+   4. **Enroll Beast** following `dev/beast-node.md`.
