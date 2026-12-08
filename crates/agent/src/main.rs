@@ -316,7 +316,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use orbit_firewall::Failure;
-    use orbit_firewall::nft::Ruleset;
+    use orbit_firewall::nft::{Expr, Ruleset, Verdict as NftVerdict};
     use orbit_firewall::policy::HostPolicy;
     use orbit_firewall::rules::Verdict;
     use orbit_firewall::store::{Firewall, Live, LiveRule, Netfilter};
@@ -432,26 +432,27 @@ mod tests {
                 assert_eq!(fw.restore().unwrap(), Some(true));
             },
             || {
-                assert_eq!(
-                    kernel.tables.borrow().len(),
-                    1,
-                    "firewall must be restored before connecting to NATS"
-                );
+                assert_restored_deny(&kernel);
                 connect_nats(&config)
             },
         )
         .await;
 
         assert!(result.is_err(), "NATS connect should fail on closed port");
+        assert_restored_deny(&kernel);
+    }
+
+    fn assert_restored_deny(kernel: &FakeKernel) {
         let tables = kernel.tables.borrow();
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].table, "orbit_firewall");
         assert!(
-            tables[0]
-                .rules
-                .iter()
-                .any(|r| r.chain == "input" && r.comment == "orbit:rule-1"),
-            "deny rule must be in force despite NATS connect failure"
+            tables[0].rules.iter().any(|r| {
+                r.chain == "input"
+                    && r.comment == "orbit:rule-1"
+                    && r.exprs.last() == Some(&Expr::Verdict(NftVerdict::Drop))
+            }),
+            "the saved deny must drop packets in the input chain before and after the NATS connection attempt"
         );
     }
 }
