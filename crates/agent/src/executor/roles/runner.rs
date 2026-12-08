@@ -16,8 +16,6 @@ use serde_json::{Value, json};
 
 use super::{Owned, Step};
 
-pub const FETCH: &str = include_str!("../../../../../node/scripts/fetch.sh");
-
 /// Runs `steps` in order in a run of their own. Returns one `{"step", "changed"}` entry per step.
 pub fn run(steps: &[Step]) -> Result<Vec<Value>, String> {
     Run::default().steps(steps)
@@ -38,6 +36,10 @@ pub(super) fn describe(step: &Step) -> String {
             format!("database server containers under {prefix} running")
         }
         Step::Link { path, target } => format!("link {path} -> {target}"),
+        Step::Fetch { dest, .. } => format!("fetch {dest}"),
+        Step::IncusInstall { .. } => "incus install".into(),
+        Step::InstanceHostFree(r) => format!("instance host {} free", r.project),
+        Step::InstanceHostRemove(r) => format!("remove instance host {}", r.project),
         Step::Script { name, .. } => format!("script {name}"),
         Step::Service { unit, .. } => format!("service {unit}"),
         Step::InstanceHost(h) => format!("instance host {}", h.project),
@@ -208,6 +210,32 @@ impl Run {
                 let changed = link(path, target)?;
                 self.mark(path, changed);
                 Ok(changed)
+            }
+            Step::Fetch { url, sha256, dest } => {
+                let changed = fetch(url, sha256, Path::new(dest), orbit_host::egress_proxy())?;
+                self.mark(dest, changed);
+                Ok(changed)
+            }
+            Step::IncusInstall {
+                base,
+                client,
+                nested_conf,
+            } => {
+                let changed = super::instances::incus_install(base, client, nested_conf)?;
+                self.mark(nested_conf, changed);
+                Ok(changed)
+            }
+            Step::InstanceHostFree(r) => {
+                if Path::new(orbit_incus::DEFAULT_SOCKET).exists() {
+                    super::instances::host_free(&orbit_incus::Local::default(), r)?;
+                }
+                Ok(false)
+            }
+            Step::InstanceHostRemove(r) => {
+                if !Path::new(orbit_incus::DEFAULT_SOCKET).exists() {
+                    return Ok(false);
+                }
+                super::instances::host_remove(&orbit_incus::Local::default(), r, "ufw")
             }
             Step::Script {
                 body, args, user, ..
@@ -678,6 +706,53 @@ pub(super) fn run_script(body: &str, args: &[String], user: Option<&str>) -> Res
     script(body, args, user)
 }
 
+/// How long one pinned download may take.
+const FETCH_SECS: u32 = 900;
+
+/// Keeps `dest` when it already holds `sha256`, else downloads `url` beside it through `proxy` and renames it into place
+/// once its SHA-256 matches. The URL and the proxy reach curl in its configuration on standard input, never in its
+/// arguments, and curl runs with a cleared environment. Answers whether `dest` changed.
+fn fetch(url: &str, sha256: &str, dest: &Path, proxy: Option<String>) -> Result<bool, String> {
+    if crate::executor::agent_install::runtime::sha256_file(dest).is_ok_and(|found| found == sha256)
+    {
+        return Ok(false);
+    }
+    let folder = dest
+        .parent()
+        .ok_or_else(|| format!("{} has no folder", dest.display()))?;
+    fs::create_dir_all(folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
+    let part = std::path::PathBuf::from(format!("{}.part", dest.display()));
+    let config = format!(
+        "url = \"{url}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nretry = 3\nproto = \"=https\"\nproto-redir = \"=https\"\n{}",
+        part.display(),
+        orbit_host::curl_proxy(proxy.as_deref())
+    );
+    use orbit_host::System as _;
+    let exit = orbit_host::NodeSystem::new()
+        .exec(
+            FETCH_SECS,
+            &orbit_host::strings(&["/usr/bin/curl", "-q", "--config", "-"]),
+            Some(config.as_bytes()),
+        )
+        .map_err(|e| format!("curl: {e}"))?;
+    if !exit.success() {
+        let _ = fs::remove_file(&part);
+        return Err(format!(
+            "download of {url} failed (curl exit {:?}): {}",
+            exit.code,
+            orbit_redact::redact_tail(&exit.stderr(), 5)
+        ));
+    }
+    let found = crate::executor::agent_install::runtime::sha256_file(&part)
+        .map_err(|e| format!("read {}: {e}", part.display()))?;
+    if found != sha256 {
+        let _ = fs::remove_file(&part);
+        return Err(format!("checksum mismatch for {url}"));
+    }
+    fs::rename(&part, dest).map_err(|e| format!("rename {}: {e}", dest.display()))?;
+    Ok(true)
+}
+
 fn script(body: &str, args: &[String], user: Option<&str>) -> Result<bool, String> {
     let mut argv: Vec<&str> = Vec::new();
     if let Some(user) = user {
@@ -739,7 +814,7 @@ pub(super) fn command(argv: &[&str]) -> Result<String, String> {
 
 /// Runs a command and returns its stdout. On failure the error carries the program name and
 /// the tail of its stderr; arguments stay out of it.
-fn command_env(argv: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
+pub(super) fn command_env(argv: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
     let out = Command::new(argv[0])
         .args(&argv[1..])
         .envs(env.iter().copied())
@@ -796,6 +871,34 @@ mod tests {
         );
         assert_eq!(sysctl_live("kernel.ostype").as_deref(), Some("Linux"));
         assert_eq!(sysctl_live("kernel.no_such_setting"), None);
+    }
+
+    #[test]
+    fn a_fetch_keeps_a_file_that_holds_its_digest_and_runs_no_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("cache/a.deb");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"pinned").unwrap();
+        let digest = crate::executor::agent_install::runtime::sha256_file(&dest).unwrap();
+        // The URL is never read: the file already holds the pin.
+        assert_eq!(
+            fetch("https://invalid.invalid/a.deb", &digest, &dest, None),
+            Ok(false)
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"pinned");
+    }
+
+    #[test]
+    fn a_fetch_takes_only_https_and_leaves_nothing_behind_on_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.deb");
+        fs::write(&source, b"local").unwrap();
+        let dest = dir.path().join("cache/a.deb");
+        let url = format!("file://{}", source.display());
+        let err = fetch(&url, &"0".repeat(64), &dest, None).unwrap_err();
+        assert!(err.starts_with("download of "), "{err}");
+        assert!(!dest.exists());
+        assert!(!dir.path().join("cache/a.deb.part").exists());
     }
 
     #[test]

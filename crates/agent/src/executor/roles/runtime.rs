@@ -217,11 +217,7 @@ mod tests {
         let fetched: Vec<&str> = steps
             .iter()
             .filter_map(|st| match st {
-                Step::Script {
-                    name: "fetch",
-                    args,
-                    ..
-                } => args.first().map(String::as_str),
+                Step::Fetch { url, .. } => Some(url.as_str()),
                 _ => None,
             })
             .collect();

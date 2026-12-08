@@ -103,6 +103,46 @@ impl Local {
         }
     }
 
+    /// `GET <path>`: the metadata and `ETag` of a sync answer, `None` only when Incus answers HTTP 404.
+    ///
+    /// # Errors
+    ///
+    /// As [`Local::query_optional`].
+    pub fn query_tagged(
+        &self,
+        path: &str,
+        deadline: Instant,
+    ) -> Result<Option<(Value, Option<String>)>, Failure> {
+        self.query_optional(path, deadline)?;
+        self.server.until(deadline).get(path)
+    }
+
+    /// Sends one change (`PUT`, `POST` or `DELETE`) to `path`, under `if_match` when given (the `ETag` of the read it
+    /// replaces), and, when Incus runs it in the background, waits for its operation within `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// `incus.input_invalid` for a path outside `/1.0` or another method, `incus.api_failed` for an answer that is not a
+    /// success, `incus.operation_timeout` past the deadline.
+    pub fn change(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        if_match: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        if !matches!(method, "PUT" | "POST" | "DELETE")
+            || !path.starts_with("/1.0/")
+            || path.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#')
+        {
+            return Err(Failure::new("incus.input_invalid", "a change outside /1.0"));
+        }
+        self.server
+            .until(deadline)
+            .change(method, path, body, if_match)
+    }
+
     /// Runs `command` inside the instance `name` of `project` and answers how it ended, within `deadline`.
     ///
     /// # Errors

@@ -18,17 +18,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime, script};
+use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime};
 use crate::executor::instance::conn;
 use runtime::Flavor;
 
-const INSTALL: &str = include_str!("../../../../../node/scripts/incus-install.sh");
 const IMAGE: &str = include_str!("../../../../../node/scripts/instance-image.sh");
-const REMOVE: &str = include_str!("../../../../../node/scripts/instance-host-remove.sh");
-const CHECK: &str = include_str!("../../../../../node/scripts/instance-host-check.sh");
 const PREPARE: &str = include_str!("../../../../../node/instances/image-prepare.sh");
 
 /// The stock image the Instance image starts from (Orbit's `ubuntu-26.04-instance-stock`).
@@ -368,7 +366,11 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         fetch(&pins::INCUS_BASE_DEB, base.clone()),
         fetch(&pins::INCUS_CLIENT_DEB, client.clone()),
-        script("incus-install", INSTALL, vec![base, client, nested_conf(s)]),
+        Step::IncusInstall {
+            base,
+            client,
+            nested_conf: nested_conf(s),
+        },
         // The Incus btrfs driver needs the btrfs tools; a ZFS node has its own. Git keeps each Instance's mirror on the node.
         // Incus runs `zstd` to pack and unpack an Instance transfer's export.
         Step::Packages(vec!["btrfs-progs".into(), "git".into(), "zstd".into()]),
@@ -403,17 +405,106 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
 
 /// Removes the flavor's project once it holds no container, the bridge once no project uses it, and the pool and its
 /// folder when the role made them ([`pool_owner`]) and nothing uses the pool. An operator's pool and Incus stay.
-/// The step that refuses the container host's removal (`instance.host_busy`) while an Instance container or anything
-/// outside the project still uses it. It changes nothing; [`super::uninstall`] runs it before any part of a role goes.
-pub fn removal_check(s: &Settings, flavor: Flavor) -> Step {
-    script(
-        "instance-host-check",
-        CHECK,
-        vec![project(s, flavor), pool(s, flavor), pool_owner(s)],
-    )
+/// Whether this node runs inside a container (a nested node).
+fn in_container() -> bool {
+    std::process::Command::new("systemd-detect-virt")
+        .args(["--container", "--quiet"])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
-/// Removes the container host and its ZFS ARC modprobe file. The check runs again right before
+/// The drop-in [`nested_conf`] holds on a nested node: Incus without AppArmor, which cannot load a profile there.
+pub const NESTED_CONF: &str = "[Service]\nEnvironment=INCUS_SECURITY_APPARMOR=false\n";
+
+/// Installs Incus from the pinned `.deb` files `base` and `client` on a node without the daemon's package
+/// (`incus-base`); a node that has it keeps the Incus it runs, never upgraded or downgraded. A nested node first gets
+/// [`NESTED_CONF`] at `nested_conf`, before Incus first starts, and a running Incus restarts to take a new one. Answers
+/// whether anything changed.
+///
+/// # Errors
+///
+/// A write, `apt-get` or `systemctl` call that fails.
+pub fn incus_install(base: &str, client: &str, nested_conf: &str) -> Result<bool, String> {
+    let mut changed = false;
+    let mut dropin = false;
+    if in_container() && std::fs::read_to_string(nested_conf).ok().as_deref() != Some(NESTED_CONF) {
+        if let Some(folder) = Path::new(nested_conf).parent() {
+            std::fs::create_dir_all(folder)
+                .map_err(|e| format!("create {}: {e}", folder.display()))?;
+        }
+        runner::write_file(
+            &super::Owned::root(nested_conf, 0o644),
+            NESTED_CONF.as_bytes(),
+            None,
+        )?;
+        runner::manager()?;
+        dropin = true;
+        changed = true;
+    }
+    if !crate::observer::packages::installed().contains_key("incus-base") {
+        let env = [
+            ("DEBIAN_FRONTEND", "noninteractive"),
+            ("NEEDRESTART_MODE", "l"),
+        ];
+        runner::command_env(
+            &["apt-get", "-o", "DPkg::Lock::Timeout=300", "update", "-q"],
+            &env,
+        )?;
+        runner::command_env(
+            &[
+                "apt-get",
+                "-o",
+                "DPkg::Lock::Timeout=300",
+                "install",
+                "--yes",
+                "-q",
+                "--no-install-recommends",
+                "--no-remove",
+                "--",
+                base,
+                client,
+            ],
+            &env,
+        )?;
+        changed = true;
+    } else if dropin {
+        // An Incus that started before the drop-in takes it now.
+        runner::command(&["systemctl", "try-restart", "incus.service"])?;
+    }
+    Ok(changed)
+}
+
+/// What a container host's removal acts on: its project, bridge, the pool and the role's owner key on it, the folder a
+/// nested node's pool lives in, and the guard ACL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removal {
+    pub project: String,
+    pub bridge: String,
+    pub pool: String,
+    pub owner: String,
+    pub folder: String,
+    pub guard_acl: String,
+}
+
+fn removal(s: &Settings, flavor: Flavor) -> Removal {
+    Removal {
+        project: project(s, flavor),
+        bridge: bridge(s),
+        pool: pool(s, flavor),
+        owner: pool_owner(s),
+        folder: nested_pool_source(s, flavor),
+        guard_acl: access::guard_acl(s),
+    }
+}
+
+/// The step that refuses the container host's removal (`instance.host_busy`) while an Instance container or anything
+/// outside the project still uses it ([`host_free`]). It changes nothing; [`super::uninstall`] runs it before any part of
+/// a role goes.
+pub fn removal_check(s: &Settings, flavor: Flavor) -> Step {
+    Step::InstanceHostFree(Box::new(removal(s, flavor)))
+}
+
+/// Removes the container host and its ZFS ARC modprobe file ([`host_remove`]). The check runs again right before
 /// removal, so the host is still free when it goes.
 pub fn uninstall(s: &Settings, flavor: Flavor) -> Vec<Step> {
     vec![
@@ -421,19 +512,192 @@ pub fn uninstall(s: &Settings, flavor: Flavor) -> Vec<Step> {
         Step::Remove {
             path: zfs_arc_conf(s),
         },
-        script(
-            "instance-host-remove",
-            REMOVE,
-            vec![
-                project(s, flavor),
-                bridge(s),
-                pool(s, flavor),
-                pool_owner(s),
-                nested_pool_source(s, flavor),
-                access::guard_acl(s),
-            ],
-        ),
+        Step::InstanceHostRemove(Box::new(removal(s, flavor))),
     ]
+}
+
+/// How long a removal's Incus calls may take together.
+const REMOVAL_SECS: u64 = 300;
+
+/// Refuses with `instance.host_busy` while the project holds an Instance container, or while anything but the project's
+/// own images and profiles uses a pool that carries the role's owner key. It changes nothing.
+///
+/// # Errors
+///
+/// `instance.host_busy`, or an Incus read that fails.
+pub fn host_free(local: &orbit_incus::Local, r: &Removal) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(REMOVAL_SECS);
+    let read = |path: &str| {
+        local
+            .query_optional(path, deadline)
+            .map_err(crate::executor::instance::incus::incus_error)
+    };
+    if read(&format!("/1.0/projects/{}", r.project))?.is_some() {
+        let containers = read(&format!("/1.0/instances?project={}", r.project))?;
+        if containers
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return Err(format!(
+                "instance.host_busy: Incus project {} still holds Instance containers; destroy the Instances first",
+                r.project
+            ));
+        }
+    }
+    let Some(pool) = read(&format!("/1.0/storage-pools/{}", r.pool))? else {
+        return Ok(());
+    };
+    if pool["config"][&r.owner] != "true" {
+        return Ok(());
+    }
+    // The project's images and profiles go with the project; anything else keeps the pool.
+    let own = |user: &str| {
+        let Some((path, query)) = user.split_once('?') else {
+            return false;
+        };
+        query == format!("project={}", r.project)
+            && ["/1.0/images/", "/1.0/profiles/"].iter().any(|collection| {
+                path.strip_prefix(collection)
+                    .is_some_and(|name| !name.is_empty())
+            })
+    };
+    let other = pool["used_by"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|user| !own(user));
+    if other {
+        return Err(format!(
+            "instance.host_busy: Incus pool {} is still in use; remove what uses it first",
+            r.pool
+        ));
+    }
+    Ok(())
+}
+
+/// Removes the project (its images and default profile with it), the pool when it carries the role's owner key, the
+/// pool's folder `<folder>/pool` and `<folder>` unless the node mounts it, the guard ACL and the bridge once nothing uses
+/// them, and with the bridge every ufw rule commented `<bridge>-*`. An operator's pool, its folder and Incus stay. Incus
+/// itself refuses to delete a project or pool still in use. Answers whether anything changed.
+///
+/// # Errors
+///
+/// An Incus call or a folder removal that fails.
+pub fn host_remove(local: &orbit_incus::Local, r: &Removal, ufw: &str) -> Result<bool, String> {
+    let deadline = Instant::now() + Duration::from_secs(REMOVAL_SECS);
+    let read = |path: &str| {
+        local
+            .query_optional(path, deadline)
+            .map_err(crate::executor::instance::incus::incus_error)
+    };
+    let change = |method: &str, path: &str, body: Option<&Value>| {
+        local
+            .change(method, path, body, None, deadline)
+            .map_err(crate::executor::instance::incus::incus_error)
+    };
+    let mut changed = false;
+    if read(&format!("/1.0/projects/{}", r.project))?.is_some() {
+        let images = read(&format!("/1.0/images?project={}", r.project))?;
+        for image in images
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(fingerprint) = image
+                .as_str()
+                .and_then(|url| url.split('?').next())
+                .and_then(|path| path.strip_prefix("/1.0/images/"))
+                .filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_hexdigit()))
+            else {
+                return Err(format!("incus listed image {image} in {}", r.project));
+            };
+            change(
+                "DELETE",
+                &format!("/1.0/images/{fingerprint}?project={}", r.project),
+                None,
+            )?;
+        }
+        // The default profile cannot be deleted; emptying it, under the ETag of its read, lets the project go.
+        let profile = format!("/1.0/profiles/default?project={}", r.project);
+        if let Some((_, etag)) = local
+            .query_tagged(&profile, deadline)
+            .map_err(crate::executor::instance::incus::incus_error)?
+        {
+            local
+                .change(
+                    "PUT",
+                    &profile,
+                    Some(&json!({"config": {}, "devices": {}})),
+                    etag.as_deref(),
+                    deadline,
+                )
+                .map_err(crate::executor::instance::incus::incus_error)?;
+        }
+        change("DELETE", &format!("/1.0/projects/{}", r.project), None)?;
+        changed = true;
+    }
+    let pool_path = format!("/1.0/storage-pools/{}", r.pool);
+    if read(&pool_path)?.is_some_and(|pool| pool["config"][&r.owner] == "true") {
+        change("DELETE", &pool_path, None)?;
+        changed = true;
+    }
+    // Without the pool, its `<folder>/pool` goes, and the folder too unless it is a mount the node provides. A run that
+    // stopped after the pool went finishes here on the next one; a leftover `<folder>/pool` would block the next pool.
+    if read(&pool_path)?.is_none() {
+        let inner = Path::new(&r.folder).join("pool");
+        if inner.is_dir() {
+            std::fs::remove_dir(&inner).map_err(|e| format!("remove {}: {e}", inner.display()))?;
+            changed = true;
+        }
+        let folder = Path::new(&r.folder);
+        if folder.is_dir() && !mounted(folder)? {
+            std::fs::remove_dir(folder).map_err(|e| format!("remove {}: {e}", folder.display()))?;
+            changed = true;
+        }
+    }
+    let unused = |doc: &Value| doc["used_by"].as_array().is_some_and(Vec::is_empty);
+    if !r.guard_acl.is_empty() {
+        let acl = format!("/1.0/network-acls/{}?project=default", r.guard_acl);
+        if read(&acl)?.is_some_and(|doc| unused(&doc)) {
+            change("DELETE", &acl, None)?;
+            changed = true;
+        }
+    }
+    let network = format!("/1.0/networks/{}", r.bridge);
+    if read(&network)?.is_some_and(|doc| unused(&doc)) {
+        change("DELETE", &network, None)?;
+        changed = true;
+    }
+    if read(&network)?.is_none() && revoke_prefix(&r.bridge, "", ufw)? {
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Whether the node mounts something at `folder`, by `/proc/self/mountinfo`.
+fn mounted(folder: &Path) -> Result<bool, String> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
+    Ok(mount_point_in(&info, folder))
+}
+
+/// Whether `mountinfo` names `folder` as a mount point. The kernel writes a space, tab, newline or backslash in a path
+/// as its octal escape.
+fn mount_point_in(mountinfo: &str, folder: &Path) -> bool {
+    let unescape = |field: &str| {
+        field
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+    };
+    mountinfo
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .any(|point| Path::new(&unescape(point)) == folder)
 }
 
 /// The Incus side of a container host, as Orbit's `instance-host.yml`, `instance-egress.yml`,
@@ -670,10 +934,7 @@ pub fn converge(
     dev_addresses: Option<&BTreeMap<String, String>>,
 ) -> Result<(bool, Vec<String>), String> {
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
-    let nested = std::process::Command::new("systemd-detect-virt")
-        .args(["--container", "--quiet"])
-        .status()
-        .is_ok_and(|s| s.success());
+    let nested = in_container();
     let mut changes = 0;
 
     let (pool_changes, pool_now) =
@@ -1991,19 +2252,18 @@ esac
             "ufw allow in on omegainst0 to 10.253.9.1 port 3306 proto tcp comment 'omegainst0-database-server-mysql84'\n",
         );
         std::fs::write(&rules, &kept).unwrap();
-        std::fs::write(dir.join("bridge-gone"), "").unwrap();
-        let args = |folder: &str| {
-            [
-                project.clone(),
-                bridge.clone(),
-                pool(&s, f),
-                pool_owner(&s),
-                folder.to_owned(),
-            ]
+        // An Incus without the bridge: removal takes every `<bridge>-*` rule.
+        let incus = orbit_incus::fake::Fake::new();
+        let removal = Removal {
+            project: project.clone(),
+            bridge: bridge.clone(),
+            pool: pool(&s, f),
+            owner: pool_owner(&s),
+            folder: dir.join("no-folder").display().to_string(),
+            guard_acl: String::new(),
         };
-        let none = dir.join("no-folder").display().to_string();
-        let (out, _) = with_stubs(&dir, REMOVE, &args(&none).each_ref().map(String::as_str));
-        assert_eq!(out, "changed\n");
+        let local = orbit_incus::Local::at(&incus.socket());
+        assert_eq!(host_remove(&local, &removal, ufw), Ok(true));
         assert_eq!(
             std::fs::read_to_string(&rules).unwrap(),
             "ufw allow 22/tcp comment 'orbit:ssh'\n"
@@ -2223,155 +2483,193 @@ exit 0
         );
     }
 
-    #[test]
-    fn removal_deletes_only_the_pool_and_folder_the_role_made() {
-        let dir = std::env::temp_dir().join(format!("orbit-host-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("bridge-gone"), "").unwrap();
+    /// A fake Incus holding the development host's project and pool, and the removal that acts on them.
+    fn host_fixture(folder: &std::path::Path) -> (orbit_incus::fake::Fake, Removal) {
         let s = settings("omega");
         let f = Flavor::Development;
-        let folder = dir.join("instance-pool");
-        std::fs::create_dir_all(folder.join("pool")).unwrap();
-        let args = [
-            project(&s, f),
-            bridge(&s),
-            pool(&s, f),
-            pool_owner(&s),
-            folder.display().to_string(),
-        ];
-        let args = args.each_ref().map(String::as_str);
-        // An operator's pool (no owner key) stays, with its folder.
-        std::fs::write(dir.join("pool"), "used_by: []\n").unwrap();
-        let (out, log) = with_stubs(&dir, REMOVE, &args);
-        assert_eq!(out, "unchanged\n");
-        assert!(!log.contains("storage delete"), "{log}");
-        assert!(folder.exists());
-        // The role's own pool goes, and its folder with it.
-        std::fs::write(dir.join("pool-owned"), "").unwrap();
-        let (out, log) = with_stubs(&dir, REMOVE, &args);
-        assert_eq!(out, "changed\n");
-        assert!(
-            log.contains("incus storage delete omega-instances"),
-            "{log}"
-        );
-        assert!(!folder.exists());
-        // A second run has nothing left to do.
-        let (out, _) = with_stubs(&dir, REMOVE, &args);
-        assert_eq!(out, "unchanged\n");
-        // A folder the node mounts stays; the pool's folder inside it goes.
-        std::fs::create_dir_all(folder.join("pool")).unwrap();
-        std::fs::write(dir.join("mounted"), "").unwrap();
-        std::fs::write(dir.join("pool"), "used_by: []\n").unwrap();
-        let (out, _) = with_stubs(&dir, REMOVE, &args);
-        assert_eq!(out, "changed\n");
-        assert!(!folder.join("pool").exists());
-        assert!(folder.exists());
-        // A run that stopped after the pool went leaves `<folder>/pool`; the next run takes it.
-        std::fs::create_dir_all(folder.join("pool")).unwrap();
-        let (out, log) = with_stubs(&dir, REMOVE, &args);
-        assert_eq!(out, "changed\n");
-        assert!(!log.contains("storage delete"), "{log}");
-        assert!(!folder.join("pool").exists());
-        assert!(folder.exists());
-        std::fs::remove_dir_all(&dir).ok();
+        let removal = Removal {
+            project: project(&s, f),
+            bridge: bridge(&s),
+            pool: pool(&s, f),
+            owner: pool_owner(&s),
+            folder: folder.display().to_string(),
+            guard_acl: access::guard_acl(&s),
+        };
+        (orbit_incus::fake::Fake::new(), removal)
     }
 
-    /// Runs the removal check against a stub `incus`: `containers` is what `incus list` prints for the project, `used_by`
-    /// the pool's users (`None`: no pool), `owned` whether the pool carries the owner key. Answers success and stderr.
-    fn removal_check_with(
-        containers: &str,
-        used_by: Option<&[&str]>,
-        owned: bool,
-    ) -> (bool, String, String) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("orbit-check-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("containers"), containers).unwrap();
-        if let Some(used_by) = used_by {
-            let list: String = used_by.iter().map(|u| format!("- {u}\n")).collect();
-            std::fs::write(
-                dir.join("pool"),
-                format!(
-                    "config:\n  source: x\nname: omega-instances\nused_by:\n{list}status: Created\n"
-                ),
-            )
-            .unwrap();
-        }
-        if owned {
-            std::fs::write(dir.join("pool-owned"), "").unwrap();
-        }
-        let path = dir.join("incus");
-        std::fs::write(
-            &path,
-            format!(
-                r#"#!/bin/sh
-d={}
-echo "incus $*" >> "$d/log"
-case "$1 $2" in
-"project show") ;;
-"list --project") cat "$d/containers" ;;
-"storage show") [ -e "$d/pool" ] || exit 1; cat "$d/pool" ;;
-"storage get") [ -e "$d/pool-owned" ] && echo true ;;
-*) echo "unexpected: $*" >&2; exit 9 ;;
-esac
-"#,
-                dir.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let s = settings("omega");
-        let Step::Script { body, args, .. } = removal_check(&s, Flavor::Development) else {
-            panic!("a script step")
+    fn pool_doc(owner: &str, owned: bool, used_by: &[&str]) -> Value {
+        let config = if owned {
+            json!({owner: "true"})
+        } else {
+            json!({})
         };
-        let out = std::process::Command::new("sh")
-            .args(["-c", body, "sh"])
-            .args(&args)
-            .env(
-                "PATH",
-                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
-            )
-            .output()
-            .unwrap();
-        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(!log.contains("delete"), "the check changes nothing: {log}");
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
+        json!({"name": "omega-instances", "config": config, "used_by": used_by})
+    }
+
+    #[test]
+    fn removal_deletes_only_the_pool_and_folder_the_role_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("instance-pool");
+        std::fs::create_dir_all(folder.join("pool")).unwrap();
+        let ufw = dir.path().join("no-ufw").display().to_string();
+        let (incus, r) = host_fixture(&folder);
+        let local = orbit_incus::Local::at(&incus.socket());
+        let pool_path = format!("/1.0/storage-pools/{}", r.pool);
+        let deleted = |incus: &orbit_incus::fake::Fake| {
+            incus
+                .calls()
+                .into_iter()
+                .filter(|c| c.method == "DELETE")
+                .map(|c| c.target)
+                .collect::<Vec<_>>()
+        };
+        // An operator's pool (no owner key) stays, with its folder.
+        incus.insert(&pool_path, pool_doc(&r.owner, false, &[]));
+        assert_eq!(host_remove(&local, &r, &ufw), Ok(false));
+        assert!(deleted(&incus).is_empty());
+        assert!(folder.join("pool").exists());
+        // The role's own pool goes, and its folder with it.
+        incus.insert(&pool_path, pool_doc(&r.owner, true, &[]));
+        assert_eq!(host_remove(&local, &r, &ufw), Ok(true));
+        assert_eq!(deleted(&incus), std::slice::from_ref(&pool_path));
+        assert!(!folder.exists());
+        // A second run has nothing left to do.
+        assert_eq!(host_remove(&local, &r, &ufw), Ok(false));
+        // A run that stopped after the pool went leaves `<folder>/pool`; the next run takes it.
+        std::fs::create_dir_all(folder.join("pool")).unwrap();
+        assert_eq!(host_remove(&local, &r, &ufw), Ok(true));
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn removal_empties_and_deletes_the_project_then_the_unused_acl_and_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let ufw = dir.path().join("no-ufw").display().to_string();
+        let (incus, r) = host_fixture(&dir.path().join("none"));
+        let local = orbit_incus::Local::at(&incus.socket());
+        incus.insert(
+            &format!("/1.0/projects/{}", r.project),
+            json!({"name": r.project}),
+        );
+        incus.insert(
+            &format!("/1.0/images?project={}", r.project),
+            json!([format!("/1.0/images/f00d?project={}", r.project)]),
+        );
+        incus.insert(
+            &format!("/1.0/images/f00d?project={}", r.project),
+            json!({}),
+        );
+        incus.insert(
+            &format!("/1.0/profiles/default?project={}", r.project),
+            json!({"name": "default", "config": {"x": "y"}, "devices": {"eth0": {}}}),
+        );
+        incus.insert(
+            &format!("/1.0/network-acls/{}?project=default", r.guard_acl),
+            json!({"name": r.guard_acl, "used_by": []}),
+        );
+        incus.insert(
+            &format!("/1.0/networks/{}", r.bridge),
+            json!({"name": r.bridge, "used_by": []}),
+        );
+        assert_eq!(host_remove(&local, &r, &ufw), Ok(true));
+        let writes: Vec<(String, String)> = incus
+            .calls()
+            .into_iter()
+            .filter(|c| c.method != "GET")
+            .map(|c| (c.method, c.target))
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                (
+                    "DELETE".to_owned(),
+                    format!("/1.0/images/f00d?project={}", r.project)
+                ),
+                (
+                    "PUT".to_owned(),
+                    format!("/1.0/profiles/default?project={}", r.project)
+                ),
+                ("DELETE".to_owned(), format!("/1.0/projects/{}", r.project)),
+                (
+                    "DELETE".to_owned(),
+                    format!("/1.0/network-acls/{}?project=default", r.guard_acl)
+                ),
+                ("DELETE".to_owned(), format!("/1.0/networks/{}", r.bridge)),
+            ]
+        );
+        // A bridge another project still uses stays.
+        let (incus, r) = host_fixture(&dir.path().join("none"));
+        let local = orbit_incus::Local::at(&incus.socket());
+        incus.insert(
+            &format!("/1.0/networks/{}", r.bridge),
+            json!({"name": r.bridge, "used_by": ["/1.0/instances/web?project=default"]}),
+        );
+        assert_eq!(host_remove(&local, &r, &ufw), Ok(false));
+        assert!(incus.calls().iter().all(|c| c.method == "GET"));
     }
 
     #[test]
     fn the_removal_check_refuses_a_busy_host_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |containers: &[&str], used_by: Option<&[&str]>, owned: bool| {
+            let (incus, r) = host_fixture(dir.path());
+            incus.insert(
+                &format!("/1.0/projects/{}", r.project),
+                json!({"name": r.project}),
+            );
+            incus.insert(
+                &format!("/1.0/instances?project={}", r.project),
+                json!(containers),
+            );
+            if let Some(used_by) = used_by {
+                incus.insert(
+                    &format!("/1.0/storage-pools/{}", r.pool),
+                    pool_doc(&r.owner, owned, used_by),
+                );
+            }
+            let answer = host_free(&orbit_incus::Local::at(&incus.socket()), &r);
+            assert!(
+                incus.calls().iter().all(|c| c.method == "GET"),
+                "the check changes nothing"
+            );
+            answer
+        };
         let own = [
             "/1.0/images/f00d?project=omega-instances",
             "/1.0/profiles/default?project=omega-instances",
         ];
         // No container, and only the project's own images and profile on the role's pool.
-        assert_eq!(
-            removal_check_with("", Some(&own), true),
-            (true, "unchanged\n".into(), String::new())
-        );
+        assert_eq!(check(&[], Some(&own), true), Ok(()));
         // An Instance container refuses.
-        let (ok, _, err) = removal_check_with("dev-1\n", Some(&own), true);
-        assert!(!ok);
+        let err = check(
+            &["/1.0/instances/dev-1?project=omega-instances"],
+            Some(&own),
+            true,
+        )
+        .unwrap_err();
         assert!(
             err.starts_with("instance.host_busy: Incus project omega-instances"),
             "{err}"
         );
         // Anything outside the project on the role's own pool refuses.
         let other = [own[0], "/1.0/instances/web?project=default"];
-        let (ok, _, err) = removal_check_with("", Some(&other), true);
-        assert!(!ok);
+        let err = check(&[], Some(&other), true).unwrap_err();
         assert!(
             err.starts_with("instance.host_busy: Incus pool omega-instances"),
             "{err}"
         );
         // An operator's pool is never removed, so its users do not matter.
-        assert!(removal_check_with("", Some(&other), false).0);
-        assert!(removal_check_with("", None, false).0);
+        assert_eq!(check(&[], Some(&other), false), Ok(()));
+        assert_eq!(check(&[], None, false), Ok(()));
+    }
+
+    #[test]
+    fn a_mount_point_is_read_from_mountinfo_with_its_escapes() {
+        let info = "36 35 98:0 / /srv/instance\\040pool rw - btrfs /dev/sda rw\n37 35 98:0 / /mnt rw - ext4 /dev/sdb rw\n";
+        assert!(mount_point_in(info, Path::new("/srv/instance pool")));
+        assert!(mount_point_in(info, Path::new("/mnt")));
+        assert!(!mount_point_in(info, Path::new("/srv")));
     }
 
     #[test]
@@ -2385,7 +2683,13 @@ esac
                 _ => None,
             })
             .collect();
-        assert_eq!(names, ["fetch", "fetch", "incus-install", "squid-mask"]);
+        assert_eq!(names, ["squid-mask"]);
+        assert!(
+            steps
+                .iter()
+                .any(|st| matches!(st, Step::IncusInstall { nested_conf, .. }
+            if nested_conf == "/etc/systemd/system/incus.service.d/orbit-nested.conf"))
+        );
         assert!(steps.contains(&Step::Packages(vec![
             "btrfs-progs".into(),
             "git".into(),
@@ -2826,83 +3130,6 @@ esac
             Ok("10.253.15.0/24".to_owned())
         );
         assert!(network_cidr("10.253.2.1").is_err());
-    }
-
-    /// Runs the Incus install script with stub `systemd-detect-virt` (nested when `<dir>/nested` exists), `dpkg-query`
-    /// (Incus installed when `<dir>/installed` exists), `apt-get` and `systemctl`; answers its output and the calls.
-    fn install_incus(dir: &std::path::Path, conf: &str) -> (String, String) {
-        use std::os::unix::fs::PermissionsExt;
-        for (name, body) in [
-            ("systemd-detect-virt", r#"[ -e "$d/nested" ]"#),
-            (
-                "dpkg-query",
-                r#"[ -e "$d/installed" ] && printf installed; exit 0"#,
-            ),
-            (
-                "apt-get",
-                r#"echo "apt-get $*" >> "$d/log"; touch "$d/installed""#,
-            ),
-            ("systemctl", r#"echo "systemctl $*" >> "$d/log""#),
-        ] {
-            let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\nd={}\n{body}\n", dir.display())).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let out = std::process::Command::new("sh")
-            .args(["-c", INSTALL, "sh", "base.deb", "client.deb", conf])
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
-        std::fs::remove_file(dir.join("log")).ok();
-        (String::from_utf8_lossy(&out.stdout).trim().to_owned(), log)
-    }
-
-    #[test]
-    fn a_nested_node_runs_incus_without_apparmor() {
-        let dir = std::env::temp_dir().join(format!("orbit-incus-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let conf = dir.join("incus.service.d/orbit-omega-nested.conf");
-        let conf_path = conf.display().to_string();
-        assert_eq!(
-            nested_conf(&settings("orbit-omega")),
-            "/etc/systemd/system/incus.service.d/orbit-omega-nested.conf"
-        );
-        // A fresh nested node: the drop-in comes first, so Incus starts without AppArmor.
-        std::fs::write(dir.join("nested"), "").unwrap();
-        let (out, log) = install_incus(&dir, &conf_path);
-        assert_eq!(out, "changed");
-        assert_eq!(
-            std::fs::read_to_string(&conf).unwrap(),
-            "[Service]\nEnvironment=INCUS_SECURITY_APPARMOR=false\n"
-        );
-        let reload = log.find("systemctl daemon-reload").expect(&log);
-        assert!(reload < log.find(" install --yes").expect(&log), "{log}");
-        // A second run changes nothing.
-        assert_eq!(
-            install_incus(&dir, &conf_path),
-            ("unchanged".into(), String::new())
-        );
-        // An Incus installed before the drop-in restarts to take it.
-        std::fs::remove_file(&conf).unwrap();
-        let (out, log) = install_incus(&dir, &conf_path);
-        assert_eq!(out, "changed");
-        assert!(log.contains("systemctl try-restart incus.service"), "{log}");
-        assert!(!log.contains("apt-get"), "{log}");
-        // A node that is not nested keeps AppArmor.
-        std::fs::remove_file(dir.join("nested")).unwrap();
-        std::fs::remove_file(&conf).unwrap();
-        assert_eq!(
-            install_incus(&dir, &conf_path),
-            ("unchanged".into(), String::new())
-        );
-        assert!(!conf.exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -72,7 +72,7 @@ pub fn environment(bind: &Bind, gateway: &str) -> String {
 }
 
 /// The ufw rule that lets the node's containers reach SMTP on the bridge's address (comment `<bridge>-mail`, which
-/// `mailpit::uninstall` and `instance-host-remove.sh` remove).
+/// `mailpit::uninstall` and the container host's removal remove).
 pub fn ufw_rule(bind: &Bind, gateway: &str) -> (&'static str, Vec<String>) {
     instances::bridge_tcp_rule(&bind.bridge, gateway, "mail", bind.smtp_port)
 }

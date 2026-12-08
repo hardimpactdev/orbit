@@ -241,6 +241,24 @@ pub enum Step {
         key: String,
         value: String,
     },
+    /// One pinned artifact downloaded to `dest` through the node's egress proxy and checked against its SHA-256. A file
+    /// already at `dest` with that digest is kept ([`runner`]).
+    Fetch {
+        url: String,
+        sha256: String,
+        dest: String,
+    },
+    /// Incus from the pinned `.deb` files on a node without it, and on a nested node the drop-in that runs it without
+    /// AppArmor ([`instances::incus_install`]).
+    IncusInstall {
+        base: String,
+        client: String,
+        nested_conf: String,
+    },
+    /// Refuses a container host's removal while anything still uses it ([`instances::host_free`]).
+    InstanceHostFree(Box<instances::Removal>),
+    /// Removes a container host's project, pool, guard ACL and bridge ([`instances::host_remove`]).
+    InstanceHostRemove(Box<instances::Removal>),
     /// An embedded script from `node/scripts/`, run with `sh -c`. Its last output line is
     /// `changed` or `unchanged`. With `user`, it runs as that user.
     Script {
@@ -422,13 +440,9 @@ pub fn packages(role: &str, s: &Settings) -> std::collections::BTreeSet<String> 
                 .flat_map(|entry| entry.split('|'))
                 .map(str::to_owned)
                 .collect(),
-            Step::Script {
-                name: "fetch",
-                args,
-                ..
-            } => pins::DEB_PACKAGES
+            Step::Fetch { url, .. } => pins::DEB_PACKAGES
                 .iter()
-                .filter(|(artifact, _)| args.first().is_some_and(|url| url == artifact.url))
+                .filter(|(artifact, _)| url == artifact.url)
                 .map(|(_, package)| (*package).to_owned())
                 .collect(),
             _ => Vec::new(),
@@ -498,11 +512,11 @@ pub fn render(template: &str, values: &[(&str, &str)]) -> String {
 
 /// A step that downloads a pinned artifact into the cache.
 pub(crate) fn fetch(pin: &pins::Artifact, dest: String) -> Step {
-    script(
-        "fetch",
-        runner::FETCH,
-        vec![pin.url.into(), pin.sha256.into(), dest],
-    )
+    Step::Fetch {
+        url: pin.url.into(),
+        sha256: pin.sha256.into(),
+        dest,
+    }
 }
 
 fn script(name: &'static str, body: &'static str, args: Vec<String>) -> Step {
@@ -559,6 +573,15 @@ pub(crate) mod tests {
                 .collect(),
             // A service step starts a unit another step wrote (or a system unit such as docker).
             Step::Service { .. } => vec![],
+            // The cache belongs to every role of the node.
+            Step::Fetch { .. } => vec![],
+            Step::IncusInstall { nested_conf, .. } => vec![nested_conf.clone()],
+            Step::InstanceHostFree(r) | Step::InstanceHostRemove(r) => vec![
+                r.project.clone(),
+                r.pool.clone(),
+                r.folder.clone(),
+                r.guard_acl.clone(),
+            ],
             Step::InstanceHost(h) => vec![
                 h.project.clone(),
                 h.pool.clone(),
@@ -710,15 +733,7 @@ pub(crate) mod tests {
     #[test]
     fn a_removal_checks_every_refusal_before_any_part_goes() {
         let s = settings("orbit");
-        let is_check = |st: &Step| {
-            matches!(
-                st,
-                Step::Script {
-                    name: "instance-host-check",
-                    ..
-                }
-            )
-        };
+        let is_check = |st: &Step| matches!(st, Step::InstanceHostFree(_));
         for (role, remaining) in [
             ("app-dev", vec![]),
             ("app-dev", vec!["websocket".to_string()]),

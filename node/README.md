@@ -10,14 +10,10 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `systemd/caddy-websocket.conf` | websocket | the drop-in `<unit>.d/<prefix>-websocket.conf` of `<prefix>-caddy.service`: the registry token; `Wants=` and `After=incus.service`, so the socket-activated Incus joins the boot and Caddy starts behind the Instance bridge; and `Restart=on-failure` every 2 s with `StartLimitIntervalSec=0`, so Caddy keeps restarting until a late bridge address exists |
 | `systemd/mailpit.service` | app-dev | `<prefix>-mailpit.service`; SMTP binds the bridge's address, so it wants and starts after `incus.service`, and restarts every 2 s with no start limit until a late address exists |
 | `systemd/websocket.service` | websocket | `<prefix>-websocket.service` |
-| `scripts/fetch.sh` | all downloads | a pinned file in `/var/cache/<prefix>/`, checked by SHA-256 |
 | `scripts/caddy-binary.sh` | Caddy | `/opt/<prefix>/caddy/<version>/caddy`, from Caddy's pinned `.deb` |
 | `scripts/runtime-build.sh` | app-dev, app-prod, websocket | `/opt/<prefix>-runtime` and `/opt/<prefix>-production-runtime` |
 | `scripts/registry-cert.sh` | websocket | the registry endpoint's self-signed certificate in `/etc/<prefix>/websocket-registry/`; the key's group follows the serving Caddy |
-| `scripts/incus-install.sh` | app-dev, app-prod | Incus 7.0.2 (`incus-base`, `incus-client`) from Orbit's pinned packages, once |
 | `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project; the build container reads the package index through `ORBIT_INSTANCE_PROXY`, and its `/etc/machine-id` is emptied once it has stopped |
-| `scripts/instance-host-check.sh` | app-dev, app-prod removal | refuses (`instance.host_busy`) before any part goes: a container in the project, or a user outside it of the role's pool |
-| `scripts/instance-host-remove.sh` | app-dev, app-prod | removes the project, then the bridge once unused |
 | `instances/frankenphp.Caddyfile` | `instance.start` | `/etc/<prefix>/frankenphp.Caddyfile` in each Instance container |
 
 ## What each role installs
@@ -45,7 +41,7 @@ As Orbit's app-dev convergence prepares a Node:
 
 Each Instance is the container `instance-<id>`. When it attaches a server, it gets its own ACL `<prefix>-instance-<id>` with one `allow` rule per attached server, on its `eth0` beside the guard; it goes with its last attachment and with the container. A Project's default comes from the image and its `seed-<commit>` snapshot is the seed. Every other Instance copies the seed. The node keeps a bare mirror of each Instance's repository in `/var/lib/<prefix>/instance-repositories/<id>.git` and brings the branch into the container as a bundle.
 
-`role.remove` stops and removes what the role installed. Caddy and the runtime folders stay while another installed role uses them. The agent runs from its own folder, `/opt/<prefix>-agent` (README.md, "The agent folder"), which no role writes or removes; the agent records installed roles in `/var/lib/<prefix>/agent/roles/`. A pool that carries the role's `user.<prefix>.instance-host` key goes with the role's project, and so does its folder (a folder the node mounts stays, emptied); removal refuses with `instance.host_busy` while the project holds a container or something outside the project uses that pool. That check (`instance-host-check.sh`) runs before any part of the role goes, so a refused removal leaves Mailpit and its mail in place. A pool without the key stays. The PostgreSQL volume and password stay unless the action has `"purge": true`. Apt packages and the agent user stay.
+`role.remove` stops and removes what the role installed. Caddy and the runtime folders stay while another installed role uses them. The agent runs from its own folder, `/opt/<prefix>-agent` (README.md, "The agent folder"), which no role writes or removes; the agent records installed roles in `/var/lib/<prefix>/agent/roles/`. A pool that carries the role's `user.<prefix>.instance-host` key goes with the role's project, and so does its folder (a folder the node mounts stays, emptied); removal refuses with `instance.host_busy` while the project holds a container or something outside the project uses that pool. That check runs before any part of the role goes, so a refused removal leaves Mailpit and its mail in place. A pool without the key stays. The PostgreSQL volume and password stay unless the action has `"purge": true`. Apt packages and the agent user stay.
 
 ## Libraries the agent calls
 
@@ -70,7 +66,7 @@ Packages, users, the Instance image build, the container host's removal, the dow
 | `ORBIT_POSTGRES_PORT` | `5432` |
 | `ORBIT_MAILPIT_SMTP_PORT`, `ORBIT_MAILPIT_UI_PORT` | `1025`, `8025`: Mailpit's SMTP on the Instance bridge's address and its web UI on the node's loopback |
 | `ORBIT_INSTANCE_PROXY` | none: the HTTP proxy Instance containers and the image build container reach the internet through, such as `http://10.253.0.1:3128`. node:add writes it from its `instance_proxy` input. |
-| `HTTPS_PROXY` | none: the node's egress proxy, a plain `http://<host>:<port>` relay. Every download of the agent goes through it: Git fetches and release Tool and APT signing key downloads (Mailpit among them) get it explicitly, as they run with a cleared environment; role scripts such as `fetch.sh` inherit it. |
+| `HTTPS_PROXY` | none: the node's egress proxy, a plain `http://<host>:<port>` relay. Every download of the agent goes through it: Git fetches and release Tool and APT signing key downloads (Mailpit among them) get it explicitly, as they run with a cleared environment, and so do the roles' pinned downloads into `/var/cache/<prefix>/`, each checked by SHA-256 before it is used. |
 
 ## Production release actions
 

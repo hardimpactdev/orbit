@@ -579,6 +579,10 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         // OS check, container hosts, image build, bridge firewall, database removal, scripts and waits
         // are not read: the plan digest of the last apply covers them.
         Step::OsRelease { .. }
+        | Step::Fetch { .. }
+        | Step::IncusInstall { .. }
+        | Step::InstanceHostFree(_)
+        | Step::InstanceHostRemove(_)
         | Step::Script { .. }
         | Step::InstanceHost(_)
         | Step::InstanceImage(_)

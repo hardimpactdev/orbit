@@ -3588,7 +3588,7 @@ fn role_remove_partial_failure_marks_role_failed_and_clears_websocket_nodes() {
                 "script caddy-reload: sh exited with exit status: 1: caddy reload failed".into(),
             ),
             Some("app-dev") => {
-                Err("script instance-host-remove: incus storage delete failed".into())
+                Err("remove instance host orbit-instances: incus.api_failed: DELETE /1.0/storage-pools/orbit-instances".into())
             }
             Some("database") => Err("node db1 did not answer within 1800s".into()),
             other => Err(format!("unexpected role {other:?}")),
@@ -3744,7 +3744,7 @@ fn role_remove_refusal_before_change_keeps_previous_status_and_routing() {
         assert_eq!(kind, orbit_proto::action::ROLE_REMOVE);
         match params["role"].as_str() {
             Some("app-dev") => Err(
-                "script instance-host-check: sh exited with exit status: 1: instance.host_busy: Incus project orbit-instances still holds Instance containers; destroy the Instances first"
+                "instance host orbit-instances free: instance.host_busy: Incus project orbit-instances still holds Instance containers; destroy the Instances first"
                     .into(),
             ),
             Some("app-prod") => Err("order expired before the node ran it".into()),

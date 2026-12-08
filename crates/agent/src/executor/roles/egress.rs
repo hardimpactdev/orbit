@@ -642,7 +642,7 @@ pub fn render_proxy_unit(cfg: &Config) -> String {
 }
 
 /// The UFW rule admitting containers on `bridge` to Squid at `<gateway>:<port>` (comment
-/// `<bridge>-egress`, removed by `instance-host-remove.sh` when the bridge goes).
+/// `<bridge>-egress`, removed by the container host's removal when the bridge goes).
 pub fn ufw_rule(bridge: &str, gateway: &str, port: u16) -> (&'static str, Vec<String>) {
     let port = port.to_string();
     (

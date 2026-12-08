@@ -12,7 +12,7 @@ The agent side is built (`crates/agent`). The Gateway side below is the contract
 - User `<prefix>-mailpit`, data `/var/lib/<prefix>/mailpit`, unit `<prefix>-mailpit.service` (`node/systemd/mailpit.service`).
 - `/etc/<prefix>/mailpit.env`, written from the bridge's address when the role runs: `MP_SMTP_BIND_ADDR=<bridge address>:<ORBIT_MAILPIT_SMTP_PORT>`, `MP_UI_BIND_ADDR=127.0.0.1:<ORBIT_MAILPIT_UI_PORT>`, any SMTP login accepted. A change restarts the unit.
 - Containers reach SMTP through the guard ACL (`roles/access.rs`), which opens every node TCP port but PostgreSQL's and Reverb's; Mailpit's port must not be one of those.
-- With ufw active, rule `<bridge>-mail`: `allow in on <bridge> to <bridge address> port <smtp> proto tcp`. `instance-host-remove.sh` deletes it with the bridge.
+- With ufw active, rule `<bridge>-mail`: `allow in on <bridge> to <bridge address> port <smtp> proto tcp`. The container host's removal deletes it with the bridge.
 - `role.remove app-dev` removes the unit, settings, Tool and data before the container host.
 
 Agent settings: `ORBIT_MAILPIT_SMTP_PORT` (default `1025`), `ORBIT_MAILPIT_UI_PORT` (default `8025`). On Sabre, Shark and Beast, which run the old Orbit's own Mailpit, set both to free ports (for example `1125` and `8125`).
