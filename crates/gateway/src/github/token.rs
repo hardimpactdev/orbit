@@ -5,12 +5,17 @@
 //! Ported from the Rust Gateway's `github_app.rs` (`repository_token`, `read_token_permissions`), generalized from
 //! read-only grants to the write grants a workspace needs.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use laravel::http::client;
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
 use super::{Credentials, GitHubError, Repository, ok_json, request, send};
 use crate::db;
@@ -45,6 +50,40 @@ impl std::fmt::Debug for Token {
             .finish_non_exhaustive()
     }
 }
+
+/// Decision 10 caps reuse at 45 minutes from the mint.
+const CACHE_TTL: Duration = Duration::from_secs(45 * 60);
+/// Leave time for a caller to use a token before GitHub stops accepting it.
+const EXPIRY_MARGIN: TimeDelta = TimeDelta::minutes(5);
+
+#[derive(PartialEq, Eq, Hash)]
+struct CacheKey {
+    api: String,
+    app_id: i64,
+    installation_id: i64,
+    repository: String,
+    permissions: BTreeMap<String, String>,
+}
+
+struct CachedToken {
+    token: Token,
+    valid_until: Instant,
+}
+
+impl CachedToken {
+    fn usable(&self, now: Instant, utc: DateTime<Utc>) -> bool {
+        now < self.valid_until && self.token.expires_at - utc > EXPIRY_MARGIN
+    }
+}
+
+type TokenSlot = Arc<AsyncMutex<Option<CachedToken>>>;
+
+#[derive(Default)]
+struct TokenCache {
+    entries: Mutex<HashMap<CacheKey, TokenSlot>>,
+}
+
+static CACHE: LazyLock<TokenCache> = LazyLock::new(TokenCache::default);
 
 /// The permissions to ask for: `access`'s, plus `workflows: write` for a write token when the installation grants it.
 fn wanted(access: Access, installation: &Value) -> BTreeMap<String, String> {
@@ -94,13 +133,109 @@ pub async fn repository_token(
 ) -> Result<Token, GitHubError> {
     let credentials = Credentials::stored().await?;
     let jwt = credentials.jwt()?;
+    let (id, installation) = installation(api, repository, &jwt).await?;
+    mint(api, repository, &jwt, id, wanted(access, &installation)).await
+}
+
+/// Reuse or mint a repository-scoped token for an on-demand Gateway caller.
+///
+/// GitHub must confirm the current installation before a cached token can be returned.
+///
+/// # Errors
+///
+/// Returns an error if the App, installation or mint cannot supply a usable grant.
+pub(crate) async fn cached_repository_token(
+    api: &str,
+    repository: &Repository,
+    access: Access,
+) -> Result<Token, GitHubError> {
+    CACHE.token(api, repository, access).await
+}
+
+impl TokenCache {
+    async fn token(
+        &self,
+        api: &str,
+        repository: &Repository,
+        access: Access,
+    ) -> Result<Token, GitHubError> {
+        let credentials = Credentials::stored().await?;
+        let jwt = credentials.jwt()?;
+        let (installation_id, installation) = installation(api, repository, &jwt).await?;
+        if installation["suspended_at"].is_string() {
+            return Err(GitHubError::NotInstalled);
+        }
+        let permissions = wanted(access, &installation);
+        let granted = installation["permissions"]
+            .as_object()
+            .ok_or(GitHubError::Unavailable)?;
+        if permissions.iter().any(|(name, level)| {
+            let actual = granted.get(name).and_then(Value::as_str);
+            !matches!(
+                (actual, level.as_str()),
+                (Some("write"), "read" | "write") | (Some("read"), "read")
+            )
+        }) {
+            return Err(GitHubError::NotInstalled);
+        }
+        let key = CacheKey {
+            api: api.trim_end_matches('/').to_owned(),
+            app_id: credentials.app_id,
+            installation_id,
+            repository: format!("{}/{}", repository.owner, repository.name),
+            permissions: permissions.clone(),
+        };
+        let slot = self.slot(key);
+        let mut entry = slot.lock().await;
+        if let Some(cached) = entry
+            .as_ref()
+            .filter(|cached| cached.usable(Instant::now(), Utc::now()))
+        {
+            return Ok(cached.token.clone());
+        }
+        *entry = None;
+        let token = mint(api, repository, &jwt, installation_id, permissions).await?;
+        let remaining = (token.expires_at - Utc::now() - EXPIRY_MARGIN)
+            .to_std()
+            .ok()
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(GitHubError::Unavailable)?;
+        *entry = Some(CachedToken {
+            valid_until: Instant::now() + CACHE_TTL.min(remaining),
+            token: token.clone(),
+        });
+        Ok(token)
+    }
+
+    fn slot(&self, key: CacheKey) -> TokenSlot {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("GitHub token cache lock poisoned");
+        let (now, utc) = (Instant::now(), Utc::now());
+        // Keep in-flight slots so concurrent requests for the same grant share a mint.
+        entries.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot
+                    .try_lock()
+                    .is_ok_and(|entry| entry.as_ref().is_some_and(|entry| entry.usable(now, utc)))
+        });
+        Arc::clone(entries.entry(key).or_default())
+    }
+}
+
+async fn installation(
+    api: &str,
+    repository: &Repository,
+    jwt: &str,
+) -> Result<(i64, Value), GitHubError> {
     let response = send(
         request(
             client::reqwest::Method::GET,
             api,
             &format!("{}/installation", repository.path()),
         )
-        .token(&jwt),
+        .token(jwt),
     )
     .await?;
     if response.status() == 404 {
@@ -111,14 +246,23 @@ pub async fn repository_token(
         .as_i64()
         .filter(|id| *id > 0)
         .ok_or(GitHubError::Unavailable)?;
-    let wanted = wanted(access, &installation);
+    Ok((id, installation))
+}
+
+async fn mint(
+    api: &str,
+    repository: &Repository,
+    jwt: &str,
+    id: i64,
+    wanted: BTreeMap<String, String>,
+) -> Result<Token, GitHubError> {
     let response = send(
         request(
             client::reqwest::Method::POST,
             api,
             &format!("/app/installations/{id}/access_tokens"),
         )
-        .token(&jwt)
+        .token(jwt)
         .json(json!({"repositories": [repository.name], "permissions": wanted})),
     )
     .await?;
@@ -268,6 +412,10 @@ pub async fn refresh_once(state: &crate::AppState, held: &mut Held, now: DateTim
     }
     sent
 }
+
+#[cfg(test)]
+#[path = "token_cache_tests.rs"]
+pub(crate) mod cache_tests;
 
 #[cfg(test)]
 mod tests {

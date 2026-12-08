@@ -1,4 +1,6 @@
-//! `github:token`, the source tokens of Instance actions and the refresher, against recorded GitHub answers.
+//! `github:token`, source tokens and the refresher against fake GitHub responses.
+
+use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
@@ -8,26 +10,11 @@ use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, state};
-use crate::db::github as gdb;
-use crate::github::{Access, source_token};
-
-const TEST_KEY: &str = include_str!("../github/test_app_key.pem");
-
-async fn store_app() {
-    let identity = gdb::Identity {
-        app_id: 77,
-        slug: "orbit-acme".into(),
-        name: "Orbit Acme".into(),
-        owner: "acme".into(),
-        owner_type: gdb::OwnerType::Organization,
-        url: "https://github.com/apps/orbit-acme".into(),
-    };
-    assert!(
-        gdb::insert_app(&identity, TEST_KEY, None, Utc::now())
-            .await
-            .unwrap()
-    );
-}
+use crate::github::{
+    Access, source_token,
+    tests::TEST_KEY,
+    token::cache_tests::{FakeGitHub, store_app},
+};
 
 fn minted(permissions: Value) -> Value {
     let expires = Utc::now() + chrono::TimeDelta::minutes(59);
@@ -41,77 +28,46 @@ async fn project(s: &TestState, slug: &str, url: &str) {
     assert_eq!(status, StatusCode::CREATED, "{res}");
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn github_token_mints_a_read_token_for_the_project_repository_only(app: Application) {
-    let s = state(&app).await;
-    project(&s, "shop", "https://github.com/acme/shop.git").await;
-    let (status, body) = call(&s, Method::GET, "/api/v1/github/token?project=shop", None).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["error"]["code"], "github_token.unconfigured");
-
-    store_app().await;
-    let http = client::fake()
-        .with(
-            "api.github.com/repos/acme/shop/installation",
-            json!({"id": 5, "permissions": {"contents": "write", "workflows": "write"}}),
-        )
-        .with(
-            "api.github.com/app/installations/5/access_tokens",
-            minted(json!({"contents": "read", "pull_requests": "read", "metadata": "read"})),
-        )
-        .prevent_stray_requests();
-    let res = s
-        .app
-        .request(Method::GET, "/api/v1/github/token?project=shop")
-        .token("t")
-        .await;
-    assert_eq!(res.status(), StatusCode::OK, "{}", res.text());
-    assert_eq!(res.header("cache-control"), Some("no-store"));
-    let body: Value = serde_json::from_str(&res.text()).unwrap();
-    assert_eq!(body["data"]["token"], "ghs_minted");
-    assert_eq!(body["data"]["repository"], "acme/shop");
-    assert_eq!(
-        body["data"]["permissions"],
-        json!({"contents": "read", "pull_requests": "read"})
-    );
-    http.assert_sent(|r| {
-        r.url().ends_with("/app/installations/5/access_tokens")
-            && r.json::<Value>().unwrap()
-                == json!({"repositories": ["shop"], "permissions": {"contents": "read", "pull_requests": "read"}})
-            && r.header("authorization").is_some_and(|a| a.starts_with("Bearer ey"))
-    });
+fn with_github() -> Application {
+    crate::app::testing_with(|state| state.github_api = FakeGitHub::start().api.into())
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn github_token_refuses_a_wider_grant_a_missing_install_and_a_non_github_project(
-    app: Application,
-) {
+#[laravel::test(app = with_github)]
+async fn github_token_returns_no_store_for_new_and_cached_read_tokens(app: Application) {
     let s = state(&app).await;
-    project(&s, "shop", "https://github.com/acme/shop.git").await;
-    project(&s, "lab", "https://gitlab.com/acme/lab.git").await;
-    store_app().await;
-    {
-        let _http = client::fake()
-            .with(
-                "api.github.com/repos/acme/shop/installation",
-                json!({"id": 5}),
-            )
-            .with(
-                "api.github.com/app/installations/5/access_tokens",
-                minted(json!({"contents": "write", "pull_requests": "read"})),
-            );
-        let (status, body) = call(&s, Method::GET, "/api/v1/github/token?project=shop", None).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["error"]["code"], "github_token.unavailable");
-        assert!(!body.to_string().contains("ghs_minted"));
+    project(&s, "read-token", "https://github.com/acme/shop.git").await;
+    store_app(TEST_KEY).await;
+
+    for _ in 0..2 {
+        let res = s
+            .app
+            .request(Method::GET, "/api/v1/github/token?project=read-token")
+            .token("t")
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{}", res.text());
+        assert_eq!(res.header("cache-control"), Some("no-store"));
+        let body: Value = serde_json::from_str(&res.text()).unwrap();
+        assert_eq!(body["data"]["token"], "ghs_test_1");
+        assert_eq!(body["data"]["repository"], "acme/shop");
+        assert_eq!(
+            body["data"]["permissions"],
+            json!({"contents": "read", "pull_requests": "read"})
+        );
     }
-    let _http = client::fake().with(
-        "api.github.com/repos/acme/shop/installation",
-        client::response().status(404),
-    );
-    let (status, body) = call(&s, Method::GET, "/api/v1/github/token?project=shop", None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "source.github_app_denied");
+}
+
+#[laravel::test(app = with_github)]
+async fn github_token_refuses_denied_and_ineligible_repositories(app: Application) {
+    let s = state(&app).await;
+    store_app(TEST_KEY).await;
+    for name in ["not-installed", "mint-denied", "suspended"] {
+        project(&s, name, &format!("https://github.com/acme/{name}.git")).await;
+        let uri = format!("/api/v1/github/token?project={name}");
+        let (status, body) = call(&s, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {body}");
+        assert_eq!(body["error"]["code"], "source.github_app_denied");
+    }
+    project(&s, "lab", "https://gitlab.com/acme/lab.git").await;
     let (status, body) = call(&s, Method::GET, "/api/v1/github/token?project=lab", None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["error"]["code"], "github_token.repository_unavailable");
@@ -119,18 +75,83 @@ async fn github_token_refuses_a_wider_grant_a_missing_install_and_a_non_github_p
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-#[test]
-fn github_token_allows_twelve_calls_an_hour_per_project() {
-    let start = std::time::Instant::now();
-    for _ in 0..super::PER_HOUR {
-        assert_eq!(super::rate_limited("limit-test", start), None);
+#[laravel::test(app = with_github)]
+async fn github_token_refuses_unconfigured_and_unavailable_apps(app: Application) {
+    let s = state(&app).await;
+    project(&s, "config-test", "https://github.com/acme/shop.git").await;
+    let uri = "/api/v1/github/token?project=config-test";
+    let (status, body) = call(&s, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "github_token.unconfigured");
+
+    store_app(TEST_KEY).await;
+    let (status, _) = call(&s, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    crate::db::github::delete_app().await.unwrap();
+    let (status, body) = call(&s, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "github_token.unconfigured");
+
+    store_app("invalid test key").await;
+    let (status, body) = call(&s, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "github_token.unavailable");
+    assert!(!body.to_string().contains("invalid test key"));
+}
+
+#[laravel::test(app = with_github)]
+async fn github_token_refuses_a_github_failure_and_a_wider_grant(app: Application) {
+    let s = state(&app).await;
+    store_app(TEST_KEY).await;
+    for name in ["upstream-unavailable", "wider-grant"] {
+        project(&s, name, &format!("https://github.com/acme/{name}.git")).await;
+        let uri = format!("/api/v1/github/token?project={name}");
+        let (status, body) = call(&s, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}: {body}");
+        assert_eq!(body["error"]["code"], "github_token.unavailable");
+        assert!(!body.to_string().contains("ghs_test_"));
     }
-    let wait = super::rate_limited("limit-test", start).expect("the 13th call waits");
-    assert!((3599..=3600).contains(&wait), "{wait}");
-    // Another Project has its own hour; an hour later the first is free again.
-    assert_eq!(super::rate_limited("limit-other", start), None);
-    let later = start + std::time::Duration::from_secs(3601);
-    assert_eq!(super::rate_limited("limit-test", later), None);
+}
+
+#[laravel::test(app = with_github)]
+async fn github_token_limits_each_project_to_twelve_calls_including_cache_hits(app: Application) {
+    let s = state(&app).await;
+    store_app(TEST_KEY).await;
+    project(&s, "rate-test", "https://github.com/acme/shop.git").await;
+    project(&s, "rate-other", "https://github.com/acme/other.git").await;
+    let uri = "/api/v1/github/token?project=rate-test";
+    for call_number in 1..=12 {
+        let (status, body) = call(&s, Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::OK, "call {call_number}: {body}");
+        assert_eq!(body["data"]["token"], "ghs_test_1");
+    }
+    let res = s.app.request(Method::GET, uri).token("t").await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let wait = res.header("retry-after").unwrap().parse::<u64>().unwrap();
+    assert!((1..=3600).contains(&wait));
+    let body: Value = serde_json::from_str(&res.text()).unwrap();
+    assert_eq!(body["error"]["code"], "github_token.rate_limited");
+
+    let (status, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/github/token?project=rate-other",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[test]
+fn the_rate_limit_reopens_at_the_hour_boundary() {
+    let limit = super::RateLimit::default();
+    let start = Instant::now();
+    for _ in 0..12 {
+        assert_eq!(limit.wait("test", start), None);
+    }
+    let over_half_a_second = start + Duration::from_millis(3_599_499);
+    assert_eq!(limit.wait("test", over_half_a_second), Some(1));
+    assert_eq!(limit.wait("test", start + Duration::from_secs(3600)), None);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -154,7 +175,7 @@ async fn a_source_token_is_minted_only_where_the_app_covers_the_repository(app: 
             .unwrap()
             .is_none()
     );
-    store_app().await;
+    store_app(TEST_KEY).await;
     let _http = client::fake()
         .with(
             "api.github.com/repos/acme/shop/installation",
@@ -235,7 +256,7 @@ async fn the_refresher_keeps_a_fresh_write_token_in_each_running_dev_instance(ap
     // No App: nothing is minted or sent.
     assert_eq!(refresh_once(&s, &mut held, now).await, 0);
 
-    store_app().await;
+    store_app(TEST_KEY).await;
     let _http = client::fake()
         .with(
             "api.github.com/repos/a/shop/installation",

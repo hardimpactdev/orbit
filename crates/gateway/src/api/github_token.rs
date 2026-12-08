@@ -1,8 +1,14 @@
-//! `github:token`: a one-hour GitHub App token for one Project's github.com repository, with `contents: read` and
+//! `github:token`: a short-lived GitHub App token for one Project's github.com repository, with `contents: read` and
 //! `pull_requests: read`. Conn lists the Project's branches and open pull requests with it.
 //!
 //! Ported from Orbit's `InstanceGitHubTokenController` (its 12-an-hour limit and `Cache-Control: no-store`); the token
 //! covers the Project's own repository, where Orbit's covered one public repository for Composer.
+
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{Query, rejection::QueryRejection},
@@ -21,32 +27,35 @@ pub fn routes(route: &mut Router) {
     route.get("/github/token", token);
 }
 
-/// Orbit's limit: 12 tokens an hour, here per Project (one bearer token is one caller).
-pub(crate) const PER_HOUR: usize = 12;
+/// Cached grants count toward the same hourly limit as new grants.
+const PER_HOUR: usize = 12;
+const HOUR: Duration = Duration::from_secs(3600);
 
-type Calls = std::collections::HashMap<String, Vec<std::time::Instant>>;
+#[derive(Default)]
+struct RateLimit(Mutex<HashMap<String, Vec<Instant>>>);
 
-static MINTED: std::sync::LazyLock<std::sync::Mutex<Calls>> =
-    std::sync::LazyLock::new(Default::default);
+static LIMIT: LazyLock<RateLimit> = LazyLock::new(RateLimit::default);
 
-/// Counts one call for `key`; answers the seconds until the next call is allowed when the hour is full.
-fn rate_limited(key: &str, now: std::time::Instant) -> Option<u64> {
-    let hour = std::time::Duration::from_secs(3600);
-    let mut minted = MINTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let calls = minted.entry(key.to_owned()).or_default();
-    calls.retain(|t| now.duration_since(*t) < hour);
-    if calls.len() >= PER_HOUR {
-        let oldest = calls.iter().min().copied().unwrap_or(now);
-        return Some(
-            hour.saturating_sub(now.duration_since(oldest))
-                .as_secs()
-                .max(1),
-        );
+impl RateLimit {
+    /// Counts a permitted call or returns the remaining wait in whole seconds.
+    fn wait(&self, slug: &str, now: Instant) -> Option<u64> {
+        let mut projects = self
+            .0
+            .lock()
+            .expect("GitHub token rate limit lock poisoned");
+        projects.retain(|_, calls| {
+            calls.retain(|t| now.saturating_duration_since(*t) < HOUR);
+            !calls.is_empty()
+        });
+        let calls = projects.entry(slug.to_owned()).or_default();
+        if calls.len() >= PER_HOUR {
+            let oldest = calls.iter().min().copied().unwrap_or(now);
+            let wait = HOUR - now.saturating_duration_since(oldest);
+            return Some(wait.as_secs() + u64::from(wait.subsec_nanos() > 0));
+        }
+        calls.push(now);
+        None
     }
-    calls.push(now);
-    None
 }
 
 fn refused(e: GitHubError) -> ApiError {
@@ -92,12 +101,12 @@ async fn token(
             ),
         )
     })?;
-    if let Some(wait) = rate_limited(&p.slug, std::time::Instant::now()) {
+    if let Some(wait) = LIMIT.wait(&p.slug, Instant::now()) {
         let mut res = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "github_token.rate_limited",
             format!(
-                "more than {PER_HOUR} GitHub tokens in an hour for project {}",
+                "more than {PER_HOUR} GitHub token requests in an hour for project {}",
                 p.slug
             ),
         )
@@ -107,7 +116,7 @@ async fn token(
         }
         return Ok(res);
     }
-    let t = github::token::repository_token(&state.github_api, &repository, Access::Read)
+    let t = github::token::cached_repository_token(&state.github_api, &repository, Access::Read)
         .await
         .map_err(refused)?;
     Ok((
