@@ -3396,7 +3396,7 @@ mod tests {
     async fn failed_server_retry_refuses_changing_driver_or_port(app: Application) {
         let s = state(&app).await;
         let agent = s.bus.agent().unwrap().clone();
-        let _pg = active_agent_pg_server(&agent).await;
+        let _pg = active_agent_pg_server(agent).await;
 
         let failed_id = ddb::upsert_server("retry-pg", "pgsql", "db", "18", 5433, Utc::now())
             .await
@@ -3448,7 +3448,7 @@ mod tests {
     ) {
         let s = state(&app).await;
         let agent = s.bus.agent().unwrap().clone();
-        let _pg = active_agent_pg_server(&agent).await;
+        let _pg = active_agent_pg_server(agent).await;
 
         let my_server = ddb::upsert_server("my", "mysql", "db", "8.4", 3306, Utc::now())
             .await
@@ -3547,7 +3547,7 @@ mod tests {
     ) {
         let s = state(&app).await;
         let agent = s.bus.agent().unwrap();
-        let _pg = active_agent_pg_server(&agent).await;
+        let _pg = active_agent_pg_server(agent).await;
 
         let vk = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
             .await
@@ -3675,7 +3675,7 @@ mod tests {
     ) {
         let s = state(&app).await;
         let agent = s.bus.agent().unwrap();
-        let _pg = active_agent_pg_server(&agent).await;
+        let _pg = active_agent_pg_server(agent).await;
 
         let vk = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
             .await
