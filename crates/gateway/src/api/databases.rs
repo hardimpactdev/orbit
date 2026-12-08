@@ -861,12 +861,6 @@ async fn server_update(
                 format!("database server {} is {}", server.slug, server.status),
             ));
         }
-        if ddb::has_passwordless_connection(server.id).await? {
-            return Err(ApiError::conflict(
-                "database.server_in_use",
-                "A connection still has no password. Move its clients first.",
-            ));
-        }
         let claim = claim_server(&state, server.id)?;
         ensure_no_running_server_op(server.id).await?;
         let input = json!({"server_id": server.id, "slug": server.slug, "node": server.node, "driver": server.driver});
@@ -2937,24 +2931,13 @@ mod tests {
         assert_eq!(res["data"]["kind"], "database_server.close");
         crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
 
-        // Closing a Valkey server that has a passwordless connection is refused with database.server_in_use.
-        let vk_srv = ddb::get_server("vk").await.unwrap().unwrap();
-        ddb::insert_database(
-            &NewDatabase {
-                slug: "legacy-nopass",
-                driver: "redis",
-                server_id: vk_srv.id,
-                database: "0",
-                locale: None,
-                username: "legacy-nopass",
-                password: "",
-                acl_rules: None,
-            },
-            Utc::now(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        // Closing the default user uses the server's credentials without reading connection credentials.
+        db::sql("UPDATE database_connections SET password = 'invalid ciphertext' WHERE id = ?1")
+            .unwrap()
+            .bind(vk_db.id)
+            .update()
+            .await
+            .unwrap();
         let (status, res) = call(
             &s,
             Method::PATCH,
@@ -2962,8 +2945,9 @@ mod tests {
             Some(json!({"require_password": true})),
         )
         .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{res}");
-        assert_eq!(res["error"]["code"], "database.server_in_use");
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
     }
 
     fn ok_db_agent_app() -> Application {

@@ -88,7 +88,7 @@ pub const DATABASE_IMPORT_ACTION_TIMEOUT: Duration =
 pub const DATABASE_USER_ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// How long the Gateway waits for `database_server.destroy` and `database_server.close`: Docker
-/// removals or a restart, the server's readiness wait and the Valkey ACL checks.
+/// removals or Valkey ACL socket commands.
 pub const DATABASE_SERVER_CHANGE_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The part of a `database.create`, `database.register`, `database.test_clean` or
@@ -1263,15 +1263,15 @@ mod tests {
     /// The agent's worst case for a database action touching `names` databases and logins: the sum
     /// of the bounded waits on its longest path, each at its limit
     /// (`orbit_proto::database_limits`). Logins and statements are counted from the agent's
-    /// `executor/database*` code and rounded up; the Valkey path of create and destroy (ACL
-    /// socket I/O, a restart, the readiness wait and the ACL settle) is counted where it is longer.
+    /// `executor/database*` code and rounded up. Valkey changes use native ACL commands.
     fn database_worst_case(kind: &str, names: u32) -> Duration {
         use orbit_proto::database_limits as l;
         let sql = |connects: u32, statements: u32, limit: Duration| {
             l::CONNECT * connects + limit * statements
         };
-        let valkey_change =
-            l::VALKEY_IO * 14 + l::CONTAINER_COMMAND + l::SERVER_READY + l::VALKEY_ACL_SETTLE;
+        // Valkey user creation is the longest ACL change: two connects, two AUTHs, CONFIG GET,
+        // ACL SETUSER, ACL SAVE and, on save failure, ACL LOAD. Each command reads and writes.
+        let valkey_change = l::VALKEY_IO * 14;
         match kind {
             // Session setup, BEGIN, prepare, the statement and the rollback.
             rpc::kind::DATABASE_TABLES
@@ -1281,8 +1281,8 @@ mod tests {
             action::DATABASE_IMPORT => l::IMPORT_LOAD,
             // Admin login, wrong-password probe and the user's own login; role, grants, checks.
             action::DATABASE_USER_CREATE => sql(3, 16, l::ADMIN_STATEMENT),
-            // The container, the legacy PostgreSQL container's inspect and removal, the firewall.
-            action::DATABASE_SERVER_DESTROY => l::CONTAINER_REMOVE * 2 + l::CONTAINER_COMMAND * 2,
+            // One Docker deadline covers both the server and its init container.
+            action::DATABASE_SERVER_DESTROY => l::CONTAINER_REMOVE,
             action::DATABASE_SERVER_CLOSE => valkey_change,
             // Owner phase (logins, lock, role, verifier, commit, probe, owner login), then per
             // database its ownership check, create or drop, grants, its own login and checks.

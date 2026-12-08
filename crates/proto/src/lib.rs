@@ -233,8 +233,6 @@ pub mod database_limits {
     pub const SERVER_READY: Duration = Duration::from_secs(120);
     /// One Valkey socket read or write.
     pub const VALKEY_IO: Duration = Duration::from_secs(5);
-    /// Valkey's wait for reloaded ACL users to answer after a restart.
-    pub const VALKEY_ACL_SETTLE: Duration = Duration::from_secs(12);
     /// An import's hard limit from the load's start, its rollback and recount included.
     pub const IMPORT_LOAD: Duration = Duration::from_secs(3600);
 }

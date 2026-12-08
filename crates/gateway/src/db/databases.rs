@@ -723,13 +723,6 @@ pub async fn has_running_server_operation(server_id: i64, kinds: &[&str]) -> Res
     .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
-/// Whether any connection on `server_id` holds an empty password (refusing `database:server:update`
-/// from closing a Valkey server's `default` user).
-pub async fn has_passwordless_connection(server_id: i64) -> Result<bool> {
-    let connections = list_databases(Some(server_id), None, 10_000).await?;
-    Ok(connections.iter().any(|c| c.password.is_empty()))
-}
-
 pub async fn count_databases(server_id: i64) -> Result<i64> {
     sql("SELECT COUNT(*) FROM database_connections WHERE server_id = ?1")?
         .bind(server_id)

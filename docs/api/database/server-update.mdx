@@ -16,7 +16,7 @@ description: "Require a password for a database server's default user."
   1. Validates the JSON body before looking up the server.
   2. Resolves the database server by `slug` (`404 not_found` if unknown).
   3. This endpoint applies to Valkey (`redis`) servers. PostgreSQL and MySQL return `422 database.driver_unsupported`.
-  4. Verifies the Valkey server is `active` (`409 database.server_inactive`), its hosting node holds an active `database` role and is online (`409 database.node_role_missing`, `409 database.node_offline`), every connection recorded on the server has a password (`409 database.server_in_use`), and no other Operation owns the server (`409 operation.target_busy`).
+  4. Verifies the Valkey server is `active` (`409 database.server_inactive`), its hosting node holds an active `database` role and is online (`409 database.node_role_missing`, `409 database.node_offline`), and no other Operation owns the server (`409 operation.target_busy`).
   5. Orbit starts a `database_server.close` Operation and returns HTTP `202 Accepted`. The Node sets the default user's admin password hash with `ACL SETUSER`, persists it with `ACL SAVE`, and verifies that Valkey requires authentication. Managed Valkey servers require passwords from creation.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
@@ -36,11 +36,10 @@ description: "Require a password for a database server's default user."
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No database server has this slug, or its node does not exist. |
 | `409` | `database.server_inactive` | The Valkey server is not `active`. |
-| `409` | `database.server_in_use` | One or more connections on the Valkey server still have no password. |
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
 | `409` | `operation.target_busy` | Another Operation owns this database server. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database_server.close` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `require_password` is missing or not `true`, the body is not a JSON object, or the body contains an unknown field (per-field messages in `error.details`). |
-| `422` | `database.driver_unsupported` | The server driver does not support closing a passwordless default user (`pgsql` or `mysql`). |
+| `422` | `database.driver_unsupported` | The server driver is `pgsql` or `mysql`. |
 | `500` | `internal` | Internal database error. |

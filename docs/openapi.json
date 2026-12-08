@@ -4406,7 +4406,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Requires `{\"require_password\": true}`. Starts a `database_server.close` Operation (`202`) on an active Valkey (`redis`) server to close its passwordless default user. PostgreSQL (`pgsql`) and MySQL (`mysql`) servers return `422 database.driver_unsupported`.",
+        "description": "Requires `{\"require_password\": true}`. Starts a `database_server.close` Operation (`202`) on an active Valkey (`redis`) server to require authentication for its default user. PostgreSQL (`pgsql`) and MySQL (`mysql`) servers return `422 database.driver_unsupported`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseServerSlug"
@@ -4453,7 +4453,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.server_inactive`, `database.server_in_use`, `database.node_role_missing`, `database.node_offline`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
