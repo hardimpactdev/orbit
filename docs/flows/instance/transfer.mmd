@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:transfer
   %% kind: instance.transfer
   %% deviation: HTTP/MCP caller with {node} body replaces CLI downtime confirmation (--force) and WireGuard access grants
-  %% deviation: Incus container export/import over NATS JetStream object store (orbit-transfers) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
+  %% deviation: Incus container export/import through the nodes' own JetStream object store buckets (source out-bucket, Gateway copy, destination in-bucket read through the Gateway relay) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
   %% deviation: Whole-action orders over NATS JetStream (instance.transfer_export, instance.transfer_import, instance.wake, route.caddy_converge, instance.destroy, instance.transfer_restore) replace Swamp child workflows and CSR signing
   %% deviation: Accepts Idempotency-Key via HTTP header (409 operation.idempotency_conflict on mismatch) and answers 503 node.liveness_unknown when source or destination liveness cannot be judged
   %% not built yet: --name destination rename and --sqlite-source-path on transfer
@@ -41,11 +41,12 @@ sequenceDiagram
     %%> What it does:
     %%> - wakes a frozen container through the power path (power lock, memory restore, swap limits closed, marker removed), stops it (downtime starts), discards power state
     %%> - drops the address `eth0` reserves on the source's bridge: Incus refuses to import a NIC that reserves an address outside the destination's subnet or one in use there
-    %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) to JetStream object store `orbit-transfers`
+    %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) into its out-bucket `orbit-out-{source}`, publish only
     S-->>GW: Receipt · sha256 · bytes
+    Note over GW: Hand over the export<br/>check its metadata · copy to orbit-in-{dest} · drop the source copy
     GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
     %%> What it does:
-    %%> - reads object from `orbit-transfers`, verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
+    %%> - reads the export from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
     %%> - before the first start, writes the destination's bridge gateway and Mailpit port into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
     %%> - starts it through the power path and reserves the address the destination's bridge gives it
     %%> - when the import or a later step fails, removes the container and the ACL this import made

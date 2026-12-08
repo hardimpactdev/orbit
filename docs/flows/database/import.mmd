@@ -12,7 +12,7 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   %% deviation: plain orbit-gateway and JetStream database.import / database.import_read orders dialing server private address replace docker.container.read and database.dump.load.* — whole-action JetStream orders (ADR 0271)
   participant G as Gateway<br/>orbit-gateway
-  participant O as Object store<br/>{prefix}-database-dumps
+  participant O as Object store<br/>{prefix}-in-{node}
   participant A as Server node<br/>orbit-agent
   participant PG as Database server<br/>PostgreSQL · MySQL
   C->>G: database:import<br/>POST /api/v1/database-connections/{database}/import
@@ -35,7 +35,7 @@ sequenceDiagram
   else admitted
     G->>O: Stream body as {import}.sql[.gz]<br/>sniff gzip · count bytes · SHA-256
     %%> What it does:
-    %%> - streams chunks straight into JetStream object store `orbit-database-dumps` without buffering whole in memory or writing to disk
+    %%> - streams chunks straight into the server node's in-bucket `orbit-in-{node}` without buffering whole in memory or writing to disk
     alt upload or store fails
       G->>O: Delete partial object
       G--xC: Error reply<br/>400 · 413 · 503
@@ -53,11 +53,11 @@ sequenceDiagram
       %%> Checks:
       %%> - PostgreSQL: proves unprivileged database ownership, records `oid:postmaster_start` binding, and confirms zero relations outside system schemas (`database.not_empty`)
       %%> - MySQL (TLS required): proves `CURRENT_USER()` matches `'<owner>@%'`, `DATABASE()` matches, zero global privileges, roles or grants on the `mysql` schema, records `@@server_uuid`, `@@max_allowed_packet`, and `@@SESSION.sql_mode`, and confirms zero tables/views (`database.not_empty`)
-      %%> - opens the dump object in JetStream verifying its admitted size (`database.import_file_refused`)
+      %%> - opens the dump object through the Gateway's object relay (`orbit.agent.{node}.object`), which answers only on the node's own inbox; a missing object is `database.import_file_refused`
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>loading · or finished refusal
       loop every 2 s until finished or lost
         G->>A: Order database.import_read<br/>&lt;op&gt;.database.import-read.&lt;step&gt; on orbit.agent.{node}.orders
-        A->>O: Stream dump through statement splitter<br/>gunzip · verify size and SHA-256
+        A->>O: Stream dump through the Gateway relay into the statement splitter<br/>gunzip · verify size and SHA-256
         A->>PG: Load statements<br/>PG: 1 tx + COPY · MySQL: DELIMITER + sql_mode
         %%> Rules:
         %%> - 3,600 s hard limit including rollback/recount; never shells out to `psql` or `mysql`

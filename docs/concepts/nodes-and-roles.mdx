@@ -99,6 +99,8 @@ The Gateway and every agent meet on one NATS server, which admits no anonymous c
 - A node pulls and acknowledges only its own orders, and publishes only its own receipts, heartbeats and observations. It cannot read another node's orders or speak for another node.
 - A removed node, or a node whose credentials were replaced, is refused when its session ends, within an hour.
 
+Files that move between nodes (Instance transfer exports, seed archives and database dumps) go through two buckets per node that the Gateway makes. A node writes its exports into its own out-bucket and can only add to it. It reads what the Gateway put in its own in-bucket only by asking the Gateway, which answers on that node's private reply subject. A node has no NATS read access to any stored file, not even its own: NATS sends a read's answer wherever the request asks, so a node that could read stored bytes could send them to another node's subjects. No node can make, change or empty a bucket, or reach another node's files.
+
 Each order's params travel sealed to the node's seal key: an X25519 key pair the agent makes the first time it starts (`/var/lib/orbit/agent/seal.key`, root only). Its first heartbeat reports the public half and the Gateway records it once. Database passwords, websocket app secrets and every other param are never plain text on NATS, and a sealed order opens only for the node, kind, order and expiry it was made for. To replace a lost seal key, call [`node:credentials`](/api/node/credentials); the node's next heartbeat records its new key.
 
 ## Roles
