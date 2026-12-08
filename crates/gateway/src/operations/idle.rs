@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use orbit_proto::PowerState;
 use orbit_proto::rpc::{ActivityReply, InstanceActivity};
 
 use super::{instances as ops, power};
@@ -196,7 +197,7 @@ pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Vec<(i64, Decision)>
         };
         for mut i in list {
             let busy = ops::busy(i.id, &ops::busy_kinds()).await;
-            follow_node(&mut i, &reply, busy).await;
+            follow_node(state, &mut i, &reply, busy).await;
             let evidence = Evidence {
                 last_visit: reply.last_visit.get(&i.id.unsigned_abs()).copied(),
                 last_operation: db::last_instance_operation(i.id, power::SLEEP)
@@ -226,20 +227,20 @@ pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Vec<(i64, Decision)>
 
 /// Lets `i`'s recorded `power` follow its node's sleeping set while no Operation holds it: a visit woke it and its
 /// notice was lost, or the Gateway lost a sleep's answer.
-async fn follow_node(i: &mut Instance, reply: &ActivityReply, busy: bool) {
+async fn follow_node(state: &AppState, i: &mut Instance, reply: &ActivityReply, busy: bool) {
     if busy || i.status != idb::status::ACTIVE {
         return;
     }
     let sleeping = reply.sleeping.contains(&i.id.unsigned_abs());
-    let power = if sleeping {
-        idb::power::ASLEEP
+    let (observed, power) = if sleeping {
+        (PowerState::Asleep, idb::power::ASLEEP)
     } else {
-        idb::power::AWAKE
+        (PowerState::Awake, idb::power::AWAKE)
     };
     if i.power == power {
         return;
     }
-    match idb::set_power(i.id, power, Utc::now()).await {
+    match power::follow_node(state, i.id, &i.node, observed).await {
         Ok(()) => power.clone_into(&mut i.power),
         Err(err) => tracing::warn!(instance = i.id, %err, "idle check: record power"),
     }

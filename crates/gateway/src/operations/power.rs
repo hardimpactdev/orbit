@@ -6,7 +6,7 @@
 //! ([`crate::power_notices`]). Both actions are safe to repeat: the agent holds one lock per Instance.
 
 use chrono::Utc;
-use orbit_proto::action;
+use orbit_proto::{PowerState, action};
 use serde_json::{Value, json};
 
 use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
@@ -120,24 +120,28 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
         )
         .await;
         match woken {
-            Ok(_) => record_step(STEP_ROLLBACK_WAKE, &json!({})).await?,
+            Ok(_) => {
+                super::conn::revoke_pending(state, &i)
+                    .await
+                    .map_err(|revoke| {
+                        format!("{error}; Conn revocation after rollback failed: {revoke}")
+                    })?;
+                record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
+            }
             Err(w) => return Err(format!("{error}; the wake that followed failed too: {w}")),
         }
     }
     Err(error)
 }
 
-/// instance.wake: resumes or boots the container, writes its `instance.env`, then waits for the web. Only then is the
-/// Instance recorded `awake`: a failed wake keeps it asleep with its sites on the agent's `wake.sock`, so the next visit
-/// wakes it again.
+/// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. The Gateway
+/// records it awake after pending Conn revocations have completed.
 pub async fn wake(state: AppState, id: i64) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
     let params = wake_params(&i, READY_SECONDS, i.address.as_deref()).await?;
     let out = send_action(&state, &i.node, action::INSTANCE_WAKE, params).await?;
-    idb::set_power(id, power::AWAKE, Utc::now())
-        .await
-        .map_err(db_err)?;
+    record_awake(&state, &i).await?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))
 }
 
@@ -167,7 +171,45 @@ pub async fn ensure_awake(
         Some(step) => send_step(state, &i.node, action::INSTANCE_WAKE, step, params).await?,
         None => send_action(state, &i.node, action::INSTANCE_WAKE, params).await?,
     };
+    record_awake(state, i).await
+}
+
+/// Publish the awake state only once the node confirms every pending Conn revoke.
+pub(super) async fn record_awake(state: &AppState, i: &Instance) -> Result<(), String> {
+    super::conn::revoke_pending(state, i).await?;
     idb::set_power(i.id, power::AWAKE, Utc::now())
         .await
         .map_err(db_err)
+}
+
+/// Follow the current node's observation after serializing it with Instance Operations and Conn holds.
+pub(crate) async fn follow_node(
+    state: &AppState,
+    id: i64,
+    node: &str,
+    observed: PowerState,
+) -> Result<(), String> {
+    let _claim = state
+        .locks
+        .try_claim([super::instances::instance_key(id)])
+        .map_err(|_| format!("instance {id} is busy"))?;
+    let Some(i) = idb::get(id).await.map_err(db_err)? else {
+        return Ok(());
+    };
+    if i.node != node {
+        tracing::warn!(%node, instance = id, "a node that does not host the Instance reported its power");
+        return Ok(());
+    }
+    match observed {
+        PowerState::Awake if i.power == power::AWAKE => {
+            super::conn::revoke_pending(state, &i).await
+        }
+        PowerState::Awake => record_awake(state, &i).await,
+        PowerState::Asleep if i.power != power::ASLEEP => {
+            idb::set_power(id, power::ASLEEP, Utc::now())
+                .await
+                .map_err(db_err)
+        }
+        PowerState::Asleep => Ok(()),
+    }
 }

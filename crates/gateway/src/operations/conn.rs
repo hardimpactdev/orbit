@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use futures::future::join_all;
+use futures::{StreamExt as _, future::join_all, stream};
 use orbit_proto::{action, seal::SealKey};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -260,6 +260,66 @@ pub(crate) async fn revoke_transfer(
         )
         .await?;
     }
+    Ok(())
+}
+
+/// Retry every pending Conn revoke before the caller records the Instance awake.
+/// The caller holds the Instance so this cannot race a hold or transfer.
+pub(crate) async fn revoke_pending(
+    state: &AppState,
+    instance: &idb::Instance,
+) -> Result<(), String> {
+    let rows = cdb::transfer_revocations(instance.id)
+        .await
+        .map_err(db_err)?;
+    for batch in rows.chunks(256) {
+        let subjects: Vec<_> = batch.iter().map(|row| &row.subject).collect();
+        // A later wake or a resumed Operation can see a different batch of subjects.
+        // Use a fresh order ID so an earlier receipt cannot acknowledge those subjects.
+        super::send_order(
+            state,
+            &instance.node,
+            action::CONN_SESSION_REVOKE,
+            json!({"instance_id": instance.id, "subjects": subjects}),
+            Uuid::new_v4().to_string(),
+        )
+        .await?;
+        let ids: Vec<_> = batch.iter().map(|row| row.id).collect();
+        cdb::delete_held(&ids).await.map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// Recover pending revokes once after interrupted Operations have released their records.
+/// A stopped or frozen server leaves its subjects pending for its next wake.
+pub(crate) async fn retry_revocations_after_restart(state: &AppState) -> db::Result<()> {
+    let rows =
+        db::sql("SELECT DISTINCT instance_id FROM conn_held_sessions WHERE status = 'revoking'")?
+            .select()
+            .await?;
+    let ids = rows
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<Result<Vec<i64>, _>>()?;
+    stream::iter(ids)
+        .for_each_concurrent(8, |id| async move {
+            let _claim = state
+                .locks
+                .claim([instance_key(id)], None)
+                .await
+                .expect("an untimed Instance claim waits until free");
+            let result = async {
+                if let Some(instance) = idb::get(id).await.map_err(db_err)? {
+                    revoke_pending(state, &instance).await?;
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(instance = id, %error, "retry Conn revocations after restart");
+            }
+        })
+        .await;
     Ok(())
 }
 

@@ -482,8 +482,8 @@ async fn roll_back(
     // Restore answers once the container has an address; the Instance is back once it serves again. The source
     // container runs again, also when the Instance slept before the transfer: the wake writes its instance.env before
     // it releases visitors, then the Instance records what it is now.
+    let i = load(plan.instance_id).await?;
     if load_step(STEP_ROLLBACK_WAKE).await?.is_none() {
-        let i = load(plan.instance_id).await?;
         let params = power::wake_params(&i, power::READY_SECONDS * 4, i.address.as_deref()).await?;
         send_step(
             state,
@@ -495,9 +495,7 @@ async fn roll_back(
         .await?;
         record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
     }
-    idb::set_power(plan.instance_id, idb::power::AWAKE, Utc::now())
-        .await
-        .map_err(db_err)
+    power::record_awake(state, &i).await
 }
 
 async fn host(node: &str) -> Result<String, String> {

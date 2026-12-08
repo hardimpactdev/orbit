@@ -610,7 +610,7 @@ fn removal_revokes_reachable_sessions_when_another_instance_is_asleep() {
 }
 
 #[test]
-fn retry_revokes_the_session_of_an_interrupted_hold_before_issuing() {
+fn startup_revokes_the_session_of_an_interrupted_hold_without_a_new_request() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gateway.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
@@ -643,6 +643,13 @@ fn retry_revokes_the_session_of_an_interrupted_hold_before_issuing() {
         assert_eq!(done["error"], crate::operations::interrupt::ERROR);
         assert!(cdb::open(id, "sabre").await.unwrap().is_none());
 
+        ops::retry_revocations_after_restart(&s).await.unwrap();
+        assert!(cdb::revoking(id, "sabre").await.unwrap().is_empty());
+        assert_eq!(
+            of(&agent.runs(), action::CONN_SESSION_REVOKE),
+            [json!({"instance_id": id, "subjects": [subject]})]
+        );
+
         let (status, body, _) = get(&s, SABRE).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
@@ -658,6 +665,54 @@ fn retry_revokes_the_session_of_an_interrupted_hold_before_issuing() {
         assert_eq!(runs[2].kind, action::CONN_SESSION_ISSUE);
         assert_ne!(runs[2].params["subject"], subject);
     }));
+}
+
+#[test]
+fn a_visit_revokes_pending_conn_sessions_before_recording_the_instance_awake() {
+    with_agent(answer, async |s, agent| {
+        let id = fleet(&agent).await;
+        idb::set_power(id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let pending = cdb::insert_issuing(id, "sabre", "orbit-held-before-wake", Utc::now())
+            .await
+            .unwrap();
+        cdb::mark_held_revoking(pending, Utc::now()).await.unwrap();
+        agent.hold_kind(action::CONN_SESSION_REVOKE);
+        let mut notice = laravel::task::spawn({
+            let s = s.clone();
+            async move {
+                let subject = orbit_proto::subject::power(&s.subject_prefix, "sabre");
+                let payload = serde_json::to_vec(&orbit_proto::PowerNotice {
+                    instance_id: id.unsigned_abs(),
+                    power: orbit_proto::PowerState::Awake,
+                })
+                .unwrap();
+                crate::power_notices::answer(&s, &subject, &payload).await
+            }
+        });
+        tokio::select! {
+            () = agent.wait_for_held_receipt() => {}
+            answer = &mut notice => panic!("wake notice settled before revocation: {answer:?}"),
+        }
+        assert_eq!(
+            of(&agent.runs(), action::CONN_SESSION_REVOKE),
+            [json!({"instance_id": id, "subjects": ["orbit-held-before-wake"]})]
+        );
+        assert_eq!(
+            idb::get(id).await.unwrap().unwrap().power,
+            idb::power::ASLEEP
+        );
+        agent.hold(false);
+        s.bus.release_held();
+
+        assert!(notice.await.unwrap().ok);
+        assert_eq!(
+            idb::get(id).await.unwrap().unwrap().power,
+            idb::power::AWAKE
+        );
+        assert!(cdb::get_held(pending).await.unwrap().is_none());
+    });
 }
 
 #[test]
