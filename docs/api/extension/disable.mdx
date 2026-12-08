@@ -18,7 +18,7 @@ curl -s -X POST "$GATEWAY/api/v1/extensions/{extension}/disable"
 - **Dependents**: Checks every registered extension inside a database transaction. If any enabled extension depends on `{extension}`, returns HTTP `409` (`extension.required`) with `error.details` containing `extension` and `required_by`, leaving the switch on.
 - **Switch and disable hook**: Deletes the extension's row from `extension_switches` and then runs the extension's disable hook inside the same transaction. If the hook refuses, the transaction rolls back and the Gateway returns the hook's HTTP status and error code.
 - **Repeatable**: Disabling an extension that is already disabled succeeds and returns HTTP `200` with `data: { name, enabled: false }`.
-- **Not teardown**: Turning an extension off keeps its stored data and records. Background cleanup, secret redaction, and already-running Operations continue to work. Removing an extension's fleet resources is always its own explicit destroy call.
+- **Not teardown**: Turning an extension off keeps its stored data and records. Background cleanup, secret redaction, `APP_KEY` rotation, and already-running Operations continue to work. Removing an extension's fleet resources is always its own explicit destroy call.
 - **Effect on callers**: The extension's HTTP routes stay registered and answer `409 extension.disabled`; its MCP tools leave `tools/list` and answer a `409 extension.disabled` tool error when called directly. Node agents never check extension switches.
 - **Gateway only**: Contacts no nodes and starts no Operation.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `extension-disable` with required argument `extension` (string).

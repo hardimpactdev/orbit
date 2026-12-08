@@ -15,7 +15,7 @@ curl -s "$GATEWAY/api/v1/extensions"
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Order and shape**: Returns `data` as an array in registration order. Each entry carries `name` (the extension slug), `description`, `dependencies` (array of extension slugs), and `enabled` (boolean). No `meta` object is returned.
-- **Defaults**: A new install starts with every extension off (`enabled: false`). No extensions are registered in production yet, so `data` is `[]` until extensions ship.
+- **Defaults**: A new install starts with every extension off (`enabled: false`).
 - **Gateway only**: Reads the Gateway's `extension_switches` table directly. Contacts no nodes and starts no Operation.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as the read-only tool `extension-list` with no arguments.
 

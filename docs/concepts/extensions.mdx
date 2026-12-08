@@ -5,10 +5,6 @@ description: "Optional Gateway features controlled by one runtime switch, with d
 
 An **extension** is an optional Gateway feature controlled by a single runtime switch. The Gateway stores every switch and enforces it for every client over both the HTTP API and MCP.
 
-<Note>
-  No extensions ship in Orbit yet. The switch, registry, HTTP API, MCP tools, and code boundary are built and ready for the first extensions.
-</Note>
-
 ## The switch
 
 Each registered extension has one switch in the Gateway. Every new install starts with all extensions off.
@@ -47,8 +43,20 @@ The switch only exposes or hides a feature; it never alters schemas or destroys 
 **Disabling is not teardown:**
 
 - Turning an extension off keeps its stored data and records intact.
-- Background cleanup, secret redaction, and already-running [Operations](/concepts/operations) continue to work; only the feature's operations pause.
+- Background cleanup, secret redaction, `APP_KEY` key rotation, and already-running [Operations](/concepts/operations) continue to work; only the feature's operations pause.
 - Removing an extension's fleet resources or data is always its own explicit destroy call, never a side effect of `extension:disable`.
+
+## Key rotation while disabled
+
+An extension declares its encrypted columns through `Extension::encrypted_tables()` (covering both encrypted text and JSON columns) and `rotate_keys()`. When the Gateway rotates `APP_KEY`, it re-encrypts every registered extension's secrets inside the same database transaction—including extensions whose switch is currently off—so disabling an extension never leaves stale ciphertext behind.
+
+## Extension trait, typed Host, and workloads
+
+Every extension implements the unified `Extension` trait and talks to core through a typed `Host` interface:
+
+- **Trait hooks:** extensions declare schema `migrations()`, `Refusal.details`, enable checks, disable hooks, extension-owned `Project` settings with a `destroying_project` cleanup hook, and `encrypted_tables()` / `rotate_keys()`.
+- **Typed `Host`:** provides typed access to the Gateway database, NATS, nodes, Projects, Instances, Processes, Routes, Operations, Locks, WireGuard `Caller` identity, and post-commit live event publishing (`publish_live` through the realtime outbox).
+- **Workloads as Docker Processes:** extension workloads run as managed Docker [Processes](/concepts/processes), never as core node roles. The Gateway boundary test fails the build if core node roles list extension workload names.
 
 ## The Gateway is the only gate
 

@@ -8,7 +8,6 @@ sequenceDiagram
   %% deviation: accepts optional databases array (slug strings defaulting to prefix DB, or {slug, prefix}); the instance.create order attaches them before the setup steps and takes the seed without them
   %% deviation: admission returns 422 for unknown Project or node, 404 for missing database/server in databases, and 409 for eligibility conflicts
   %% not built yet: hostname files before first start
-  %% not built yet: Phpactor index build before taking the default seed
   %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -60,9 +59,8 @@ sequenceDiagram
     %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
     opt Not built yet (Orbit container steps)
       %% not built yet: hostname files before first start
-      %% not built yet: Phpactor index build before taking the default seed
       %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
-      Note over A: hostname · Phpactor index · mail<br/>not built yet
+      Note over A: hostname · mail<br/>not built yet
     end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress
