@@ -536,8 +536,9 @@ pub async fn insert_database_with_pool_in_tx(
     let id = sql(
         "INSERT INTO database_connections
             (slug, driver, server_id, owner_instance_id, database, locale, username, password,
-             status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12, ?13)
+             status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes,
+             owner_adopted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12, ?13, ?14)
          RETURNING id",
     )?
     .bind(d.slug)
@@ -553,6 +554,7 @@ pub async fn insert_database_with_pool_in_tx(
     .bind(d.acl_rules)
     .bind(pool.map(|p| p.test_database))
     .bind(pool.map(|p| p.test_processes))
+    .bind(pool.is_some_and(|p| p.shared_owner))
     .insert_returning_id()
     .await?
     .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
@@ -660,6 +662,40 @@ pub async fn owner_shared_elsewhere(
     .scalar()
     .await?
     .ok_or_else(|| laravel::Error::msg("query returned no row"))
+}
+
+/// Whether the database's create adopted its owner (an Instance's shared owner an earlier create proved) instead of
+/// making and tagging it. Only then may destroy treat an untagged owner as Orbit's.
+pub async fn owner_adopted(id: i64) -> Result<bool> {
+    Ok(
+        sql("SELECT owner_adopted FROM database_connections WHERE id = ?1")?
+            .bind(id)
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false),
+    )
+}
+
+/// Gives back the row a create reserved when the create ended before it changed anything on the server (Orbit's
+/// `releases_reservation`): the name belongs to someone else, so nothing of it is Orbit's to keep or destroy. A row an
+/// Instance attaches or that holds users stays. Answers whether the row went.
+pub async fn release_reserved(id: i64) -> Result<bool> {
+    laravel::db::transaction(async |_| {
+        let held: bool = sql(
+            "SELECT EXISTS (SELECT 1 FROM database_connection_targets WHERE database_connection_id = ?1)
+             OR EXISTS (SELECT 1 FROM database_users WHERE connection_id = ?1)",
+        )?
+        .bind(id)
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("query returned no row"))?;
+        if held {
+            return Ok(false);
+        }
+        delete_database(id).await?;
+        Ok(true)
+    })
+    .await
 }
 
 pub async fn get_database(slug: &str) -> Result<Option<Database>> {

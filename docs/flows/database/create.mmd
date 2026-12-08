@@ -108,6 +108,7 @@ sequenceDiagram
       Note over G: Mark database failed<br/>status: failed
       %%> Result:
       %%> - marks the `database_connections` row `failed` and marks `database.create` as `failed`
+      %%> - a fresh create refused with `database.name_conflict` changed nothing on the server: the Gateway deletes its `pending` row instead, so the foreign name is never recorded
     end
     loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}

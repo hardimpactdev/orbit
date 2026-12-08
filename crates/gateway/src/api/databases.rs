@@ -10,6 +10,8 @@
 //! `import`.
 
 pub(crate) mod import;
+#[cfg(test)]
+mod lifecycle_tests;
 mod pool;
 mod sql;
 
@@ -564,12 +566,7 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
             text("slug")?,
             text("previous")?,
         )),
-        kind::CREATE => Box::pin(create_job(
-            s,
-            node,
-            text("slug")?,
-            op.input["adopt_owner"].as_bool().unwrap_or(false),
-        )),
+        kind::CREATE => Box::pin(create_job(s, node, text("slug")?, CreateRun::of(&op.input))),
         kind::REGISTER => Box::pin(register_job(
             s,
             op.id,
@@ -1097,6 +1094,7 @@ async fn create(
                             "test_processes": existing.test_processes,
                             "adopt_owner": true,
                             "repair": true,
+                            "reserved": false,
                         });
                         let op = operations::record(&server.node, kind::CREATE, input).await?;
                         Ok((op, claim))
@@ -1106,7 +1104,11 @@ async fn create(
                     operations::run(&state, op.clone(), {
                         let node = server.node.clone();
                         move |s| async move {
-                            let res = create_job(s, node, slug, true).await;
+                            let run = CreateRun {
+                                adopt_owner: true,
+                                reserved: false,
+                            };
+                            let res = create_job(s, node, slug, run).await;
                             drop(claim);
                             res
                         }
@@ -1301,6 +1303,7 @@ async fn create(
             "test_database": test_database,
             "test_processes": test_processes,
             "adopt_owner": shared_owner,
+            "reserved": true,
         });
         let op = operations::record(&server.node, kind::CREATE, input).await?;
         Ok((op, claim))
@@ -1309,7 +1312,11 @@ async fn create(
     operations::run(&state, op.clone(), {
         let node = server.node.clone();
         move |s| async move {
-            let res = create_job(s, node, body.slug, shared_owner).await;
+            let run = CreateRun {
+                adopt_owner: shared_owner,
+                reserved: true,
+            };
+            let res = create_job(s, node, body.slug, run).await;
             drop(claim);
             res
         }
@@ -1317,10 +1324,34 @@ async fn create(
     Ok(accepted(op))
 }
 
+/// How one `database.create` run treats its record, from the Operation's input.
+#[derive(Clone, Copy, Debug)]
+struct CreateRun {
+    /// The owner login is an Instance's shared owner that an earlier, succeeded create proved.
+    adopt_owner: bool,
+    /// This run reserved the record (a fresh create, not a retry or repair). A `database.name_conflict` then gives the
+    /// record back: the agent refuses a foreign name before it changes anything.
+    reserved: bool,
+}
+
+impl CreateRun {
+    fn of(input: &Value) -> Self {
+        let flag = |key: &str| input[key].as_bool().unwrap_or(false);
+        Self {
+            adopt_owner: flag("adopt_owner"),
+            reserved: flag("reserved"),
+        }
+    }
+}
+
 /// The owner's password comes from the database's encrypted column and the server's admin password from the server's.
 /// SQL creates tag the owner login with the record's create attempt (or adopt a shared Instance owner) and create any
 /// recorded test database pool; Valkey creates reconcile the server's ACL file and live users.
-async fn create_job(state: AppState, node: String, slug: String, adopt_owner: bool) -> JobResult {
+///
+/// A fresh create refused with `database.name_conflict` deletes its record (Orbit's `releases_reservation`), so a
+/// foreign login or database never stays recorded as Orbit's.
+async fn create_job(state: AppState, node: String, slug: String, run: CreateRun) -> JobResult {
+    let adopt_owner = run.adopt_owner;
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
     let params = if d.driver == "redis" {
@@ -1362,6 +1393,13 @@ async fn create_job(state: AppState, node: String, slug: String, adopt_owner: bo
         })
     };
     let res = operations::send_action(&state, &node, action::DATABASE_CREATE, params).await;
+    if let Err(err) = &res
+        && run.reserved
+        && err.starts_with("database.name_conflict")
+        && ddb::release_reserved(d.id).await.map_err(db_err)?
+    {
+        return res;
+    }
     let status = if res.is_ok() { "active" } else { "failed" };
     ddb::set_database_status(d.id, status, Utc::now())
         .await
@@ -1821,7 +1859,8 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
 
 /// On failure the database gets back the status it had before. The node drops only what it proves Orbit made: the owner
 /// carrying the record's create tag (kept if another connection on the server shares it), the database and any recorded
-/// test pool that owner holds, and the recorded users. A database whose create succeeded is strict: any other holder of
+/// test pool that owner holds, and the recorded users. An untagged owner counts as Orbit's only while another record on
+/// the server shares it or this record's create adopted it, never just because an Instance owns the record. A database whose create succeeded is strict: any other holder of
 /// its names refuses the removal (`database.ownership_unproven`). One whose create failed keeps foreign names and goes.
 async fn destroy_job(state: AppState, node: String, slug: String, previous: String) -> JobResult {
     let d = load(&slug).await?;
@@ -1848,6 +1887,7 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
         let owner_shared = ddb::owner_shared_elsewhere(server.id, d.id, &d.username)
             .await
             .map_err(db_err)?;
+        let owner_adopted = ddb::owner_adopted(d.id).await.map_err(db_err)?;
         let databases = ddb::all_database_names(&d);
         let test_prefix = (d.driver == "mysql")
             .then_some(d.test_database.as_deref())
@@ -1861,7 +1901,7 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
             "databases": databases,
             "owner": d.username,
             "drop_owner": !owner_shared,
-            "adopt_owner": owner_shared || d.owner_instance_id.is_some(),
+            "adopt_owner": owner_shared || owner_adopted,
             "test_prefix": test_prefix,
             "users": users,
             "attempt": d.create_attempt,
@@ -2869,7 +2909,7 @@ mod tests {
         })
     }
 
-    async fn active_agent_pg_server(agent: &crate::bus::fake::Agent) -> i64 {
+    pub(super) async fn active_agent_pg_server(agent: &crate::bus::fake::Agent) -> i64 {
         let now = Utc::now();
         db::insert_node("db", "10.0.0.5", &["database".into()], now)
             .await

@@ -369,41 +369,14 @@ pub async fn create_async(
         if user_elsewhere(&mut conn, user).await? {
             return Err(super::create_conflict(database, user));
         }
-        let mut keep_open = false;
-        match read_owner(&mut conn, user).await? {
-            None => exec(&mut conn, create_user_sql(user, attempt, password)).await?,
-            Some(found) if adopt_owner && found.plain => {
-                if found.open {
-                    exec(
-                        &mut conn,
-                        format!(
-                            "ALTER USER '{user}'@'%' IDENTIFIED BY {}",
-                            literal(password)
-                        ),
-                    )
-                    .await?;
-                    keep_open = true;
-                } else {
-                    exec(&mut conn, alter_locked_sql(user, password)).await?;
-                }
-            }
-            Some(found) if found.tag.as_deref() == Some(attempt) && found.plain => {
-                if !(found.open && found.credential) {
-                    exec(&mut conn, alter_locked_sql(user, password)).await?;
-                }
-            }
-            Some(_) => return Err(super::create_conflict(database, user)),
+        // Every refusal of a foreign name comes before the first change, so a `database.name_conflict` leaves the
+        // server as it was and the Gateway gives the record back.
+        let owner = read_owner(&mut conn, user).await?;
+        if owner.as_ref().is_some_and(|found| {
+            !(found.plain && (adopt_owner || found.tag.as_deref() == Some(attempt)))
+        }) {
+            return Err(super::create_conflict(database, user));
         }
-        if !keep_open {
-            let locked = read_owner(&mut conn, user).await?;
-            if !locked.is_some_and(|a| {
-                a.credential && a.plain && (adopt_owner || a.tag.as_deref() == Some(attempt))
-            }) {
-                return Err("database.query_failed: MySQL owner credential did not install".into());
-            }
-            exec(&mut conn, format!("ALTER USER '{user}'@'%' ACCOUNT UNLOCK")).await?;
-        }
-
         for db in databases {
             if schema_exists(&mut conn, db).await? && !database_granted(&mut conn, user, db).await?
             {
@@ -425,6 +398,41 @@ pub async fn create_async(
                 }
             }
         }
+        let mut keep_open = false;
+        match owner {
+            None => exec(&mut conn, create_user_sql(user, attempt, password)).await?,
+            Some(found) if adopt_owner && found.plain => {
+                if found.open {
+                    exec(
+                        &mut conn,
+                        format!(
+                            "ALTER USER '{user}'@'%' IDENTIFIED BY {}",
+                            literal(password)
+                        ),
+                    )
+                    .await?;
+                    keep_open = true;
+                } else {
+                    exec(&mut conn, alter_locked_sql(user, password)).await?;
+                }
+            }
+            // Checked above: this attempt tagged the plain owner.
+            Some(found) => {
+                if !(found.open && found.credential) {
+                    exec(&mut conn, alter_locked_sql(user, password)).await?;
+                }
+            }
+        }
+        if !keep_open {
+            let locked = read_owner(&mut conn, user).await?;
+            if !locked.is_some_and(|a| {
+                a.credential && a.plain && (adopt_owner || a.tag.as_deref() == Some(attempt))
+            }) {
+                return Err("database.query_failed: MySQL owner credential did not install".into());
+            }
+            exec(&mut conn, format!("ALTER USER '{user}'@'%' ACCOUNT UNLOCK")).await?;
+        }
+
         for db in databases {
             exec(&mut conn, grant_owner_sql(user, db)).await?;
         }

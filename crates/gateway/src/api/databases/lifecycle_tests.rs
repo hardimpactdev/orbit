@@ -1,0 +1,133 @@
+//! Create, retry, repair and destroy of Instance-owned databases against a scripted agent: what the Gateway records
+//! and which ownership it lets the node assume.
+
+use axum::http::{Method, StatusCode};
+use laravel::Application;
+use serde_json::{Value, json};
+
+use super::{action, ddb};
+use crate::api::tests::{TestState, call, finished, state};
+
+/// Answers by database name: `taken` is someone else's (`database.name_conflict`), `broken` fails after the name
+/// check. Everything else succeeds.
+fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+    if kind == action::DATABASE_CREATE {
+        match params["database"].as_str() {
+            Some("taken") => {
+                return Err(
+                    "database.name_conflict: the server already holds a login or database named taken".into(),
+                );
+            }
+            Some("broken") => {
+                return Err("database.query_failed: the database statement failed".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(json!({}))
+}
+
+fn scripted_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(answer);
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+async fn pg_with_instance(s: &TestState) -> i64 {
+    let agent = s.bus.agent().unwrap().clone();
+    super::tests::active_agent_pg_server(&agent).await;
+    crate::api::instances::tests::instance_on("db", "shop", "laravel-app", "active").await
+}
+
+async fn create(s: &TestState, body: Value) -> Value {
+    let (status, res) = call(s, Method::POST, "/api/v1/database-connections", Some(body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(s, res["data"]["id"].as_str().unwrap()).await
+}
+
+async fn destroy(s: &TestState, slug: &str) -> Value {
+    let (status, res) = call(
+        s,
+        Method::DELETE,
+        &format!("/api/v1/database-connections/{slug}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(s, res["data"]["id"].as_str().unwrap()).await
+}
+
+fn last(s: &TestState, kind: &str) -> Value {
+    let agent = s.bus.agent().unwrap().clone();
+    agent
+        .runs()
+        .into_iter()
+        .rfind(|r| r.kind == kind)
+        .unwrap()
+        .params
+}
+
+/// A foreign name gives the reserved record back, and an Instance-owned record whose create did not adopt its owner
+/// never lets destroy take an untagged owner as Orbit's.
+#[laravel::test(app = scripted_app)]
+async fn instance_owned_failed_create_never_adopts_a_foreign_owner(app: Application) {
+    let s = state(&app).await;
+    let inst = pg_with_instance(&s).await;
+
+    // The server already holds `taken` (or its owner) and Orbit did not make it: the create fails and keeps nothing.
+    let done = create(
+        &s,
+        json!({"slug": "taken", "server": "pg", "instance_id": inst}),
+    )
+    .await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        ddb::get_database("taken").await.unwrap().is_none(),
+        "a refused foreign name leaves no record"
+    );
+
+    // A create that fails after the name check keeps its record; destroying it adopts nothing.
+    let done = create(
+        &s,
+        json!({"slug": "broken", "server": "pg", "instance_id": inst}),
+    )
+    .await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        ddb::get_database("broken").await.unwrap().unwrap().status,
+        "failed"
+    );
+    let done = destroy(&s, "broken").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let params = last(&s, action::DATABASE_DESTROY);
+    assert_eq!(params["adopt_owner"], false, "{params}");
+    assert_eq!(params["strict"], false, "{params}");
+
+    // A shared owner stays adopted for the record that adopted it, even after the first record is gone.
+    for slug in ["shop-main", "shop-billing"] {
+        let done = create(
+            &s,
+            json!({"slug": slug, "server": "pg", "instance_id": inst}),
+        )
+        .await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }
+    assert_eq!(last(&s, action::DATABASE_CREATE)["adopt_owner"], true);
+    let done = destroy(&s, "shop-main").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let params = last(&s, action::DATABASE_DESTROY);
+    assert_eq!(
+        (params["adopt_owner"].clone(), params["drop_owner"].clone()),
+        (json!(true), json!(false))
+    );
+    let done = destroy(&s, "shop-billing").await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let params = last(&s, action::DATABASE_DESTROY);
+    assert_eq!(
+        (params["adopt_owner"].clone(), params["drop_owner"].clone()),
+        (json!(true), json!(true))
+    );
+}
