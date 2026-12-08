@@ -1,6 +1,6 @@
 use std::{
-    io::{BufRead as _, BufReader, Read as _, Write as _},
-    os::unix::{fs::PermissionsExt as _, net::UnixListener},
+    io::{BufRead as _, BufReader, Read as _, Seek as _, Write as _},
+    os::unix::net::UnixListener,
     path::Path,
     process::Stdio,
     sync::{
@@ -11,7 +11,7 @@ use std::{
 
 use orbit_incus::fake::Fake;
 use serde_json::json;
-use tokio::{io::AsyncWriteExt as _, process::Command};
+use tokio::process::Command;
 
 use super::*;
 use crate::github_credentials::{Credential, serve_connection};
@@ -161,22 +161,22 @@ fn git(worktree: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-async fn get(script: &Path, operation: &str, path: &str) -> std::process::Output {
-    let mut child = Command::new(script)
-        .arg(operation)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let input = format!("protocol=https\nhost=github.com\npath={path}\n\n");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
+async fn git_credential(script: &str, operation: &str, path: &str) -> Vec<u8> {
+    // Store and erase can exit before reading stdin. Prepare the request before spawning.
+    let mut input = tempfile::tempfile().unwrap();
+    write!(input, "protocol=https\nhost=github.com\npath={path}\n\n").unwrap();
+    input.rewind().unwrap();
+    let output = Command::new("/bin/sh")
+        .args(["-c", script, "git-credential", operation])
+        .stdin(Stdio::from(input))
+        .output()
         .await
         .unwrap();
-    child.wait_with_output().await.unwrap()
+    assert!(
+        output.status.success(),
+        "git credential {operation}: {output:?}"
+    );
+    output.stdout
 }
 
 #[tokio::test]
@@ -214,31 +214,27 @@ async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
             }
         })
     };
-    let shim = tmp.path().join("real-gh");
-    std::fs::write(&shim, "#!/bin/sh\nprintf '%s\\n' \"$GH_TOKEN\" \"$@\"\n").unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let place = |file: &str, leaf: &str| {
-        let file = guest.files.lock().unwrap()[file].clone();
-        let content = String::from_utf8(file)
-            .unwrap()
-            .replace(
-                &format!("{GUEST_DIRECTORY}/{SOCKET_NAME}"),
-                network.to_str().unwrap(),
-            )
-            .replace("/usr/bin/gh", shim.to_str().unwrap());
-        let path = tmp.path().join(leaf);
-        std::fs::write(&path, content).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+    // Run the installed bodies with their declared interpreter. A parallel fork can
+    // inherit an open writer for a newly created script and make direct exec fail.
+    let script = |file: &str| {
+        let content = String::from_utf8(guest.files.lock().unwrap()[file].clone()).unwrap();
+        assert!(content.starts_with("#!/bin/sh\n"));
+        content.replace(
+            &format!("{GUEST_DIRECTORY}/{SOCKET_NAME}"),
+            network.to_str().unwrap(),
+        )
     };
-    let git = place(GIT_SCRIPT, "git-credential");
-    let gh = place(GH_SCRIPT, "gh");
+    let git = script(GIT_SCRIPT);
+    let gh = script(GH_SCRIPT).replace(
+        "/usr/bin/gh",
+        r#"/bin/sh -c 'printf "%s\n" "$GH_TOKEN" "$@"' gh"#,
+    );
     assert_eq!(
-        get(&git, "get", "a/shop.git").await.stdout,
+        git_credential(&git, "get", "a/shop.git").await,
         b"username=x-access-token\npassword=ghs_1\n\n"
     );
-    let run_gh = Command::new(&gh)
-        .args(["pr", "view", "a b"])
+    let run_gh = Command::new("/bin/sh")
+        .args(["-c", &gh, "gh", "pr", "view", "a b"])
         .env("GH_TOKEN", "stale")
         .output()
         .await
@@ -246,10 +242,10 @@ async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
     assert!(run_gh.status.success());
     assert_eq!(run_gh.stdout, b"ghs_2\npr\nview\na b\n");
     for action in ["store", "erase"] {
-        assert!(get(&git, action, "a/shop.git").await.stdout.is_empty());
+        assert!(git_credential(&git, action, "a/shop.git").await.is_empty());
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    for action in ["freeze", "unfreeze"] {
+    for (action, frozen) in [("freeze", true), ("unfreeze", false)] {
         local
             .change(
                 "PUT",
@@ -259,12 +255,13 @@ async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
                 Instant::now() + WAIT,
             )
             .unwrap();
+        assert_eq!(guest.frozen.load(Ordering::SeqCst), frozen);
     }
     assert_eq!(
-        get(&git, "get", "a/shop.git").await.stdout,
+        git_credential(&git, "get", "a/shop.git").await,
         b"username=x-access-token\npassword=ghs_3\n\n"
     );
-    assert!(get(&git, "get", "a/other.git").await.stdout.is_empty());
+    assert!(git_credential(&git, "get", "a/other.git").await.is_empty());
     assert_eq!(
         calls.load(Ordering::SeqCst),
         4,
