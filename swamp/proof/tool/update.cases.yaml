@@ -81,13 +81,13 @@ cases:
     batch: fresh-fleet
     read_only: true
     covers: [refused]
-    summary: Updating an invalid or nonexistent Tool id returns 422 validation_failed or 404 not_found.
+    summary: Updating an invalid or nonexistent Tool id returns 422 validation.failed or 404 not_found.
     act:
       - api:
           method: POST
           path: tools/not-an-id/update
           body: {}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: tools/999999/update

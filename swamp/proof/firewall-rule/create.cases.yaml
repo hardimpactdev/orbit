@@ -448,13 +448,13 @@ cases:
       - {name: empty-cidr-prefix, body: {action: allow, port: "8080", source: "10.0.0.1/"}}
       - {name: cidr-v6-out-of-range, body: {action: allow, port: "8080", source: "2001:db8::1/129"}}
       - {name: unknown-field, body: {action: allow, port: "8080", extra: true}}
-    summary: Invalid firewall-rule input returns 422 validation_failed and records no rule or Operation.
+    summary: Invalid firewall-rule input returns 422 validation.failed and records no rule or Operation.
     act:
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
           body: "${body}"
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

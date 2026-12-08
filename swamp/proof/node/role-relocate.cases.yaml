@@ -63,13 +63,13 @@ cases:
       - {name: unknown-body-field, node: app-prod, role: websocket, body: {role: websocket, force: true}}
       - {name: same-source-and-target, node: app-dev, role: websocket, body: {force: true, from: app-dev}}
       - {name: source-does-not-hold-role, node: app-dev, role: websocket, body: {force: true, from: app-prod}}
-    summary: Missing force, non-relocatable or unknown role, unknown body keys, or wrong source returns 422 validation_failed.
+    summary: Missing force, non-relocatable or unknown role, unknown body keys, or wrong source returns 422 validation.failed.
     act:
       - api:
           method: POST
           path: "nodes/${node}/roles/${role}/relocate"
           body: "${body}"
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

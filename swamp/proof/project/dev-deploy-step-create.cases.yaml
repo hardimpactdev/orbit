@@ -45,7 +45,7 @@ cases:
       - {name: parent-traversal-input, body: {name: s4, command: "true", inputs: ["../secret"]}}
       - {name: glob-input, body: {name: s5, command: "true", inputs: ["*.lock"]}}
       - {name: duplicate-inputs, body: {name: s6, command: "true", inputs: [composer.lock, composer.lock]}}
-    summary: Invalid step name, command, timeout, or inputs path returns 422 validation_failed with no Operation.
+    summary: Invalid step name, command, timeout, or inputs path returns 422 validation.failed with no Operation.
     setup:
       - project_fixture: {as: proj, type: generic}
     act:
@@ -53,7 +53,7 @@ cases:
           method: POST
           path: "projects/${proj.slug}/dev-deploy-steps"
           body: "${body}"
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

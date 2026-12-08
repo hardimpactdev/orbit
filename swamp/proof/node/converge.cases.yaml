@@ -154,13 +154,13 @@ cases:
       - {name: unassigned-role, body: {roles: [vpn]}}
       - {name: removed-base-option, body: {base: true}}
       - {name: removed-force-option, body: {force: true}}
-    summary: Unknown or unassigned roles and removed Orbit options (base, force) return 422 validation_failed with no Operation.
+    summary: Unknown or unassigned roles and removed Orbit options (base, force) return 422 validation.failed with no Operation.
     act:
       - api:
           method: POST
           path: nodes/app-dev/converge
           body: "${body}"
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

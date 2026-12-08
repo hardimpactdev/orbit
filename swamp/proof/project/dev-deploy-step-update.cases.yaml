@@ -41,7 +41,7 @@ cases:
   - id: empty-update-and-missing-step-refused
     batch: fresh-fleet
     covers: [refused, validation]
-    summary: An empty update body returns 422 validation_failed and an unknown step returns 404 development_deploy_step.not_found.
+    summary: An empty update body returns 422 validation.failed and an unknown step returns 404 development_deploy_step.not_found.
     setup:
       - project_fixture: {as: proj, type: generic}
       - api:
@@ -54,7 +54,7 @@ cases:
           method: PATCH
           path: "projects/${proj.slug}/dev-deploy-steps/build"
           body: {}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: PATCH
           path: "projects/${proj.slug}/dev-deploy-steps/no-such-step"

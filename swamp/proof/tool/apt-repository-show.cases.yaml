@@ -59,12 +59,12 @@ cases:
     batch: fresh-fleet
     read_only: true
     covers: [refused]
-    summary: Reading an invalid or nonexistent apt repository id returns 422 validation_failed or 404 not_found.
+    summary: Reading an invalid or nonexistent apt repository id returns 422 validation.failed or 404 not_found.
     act:
       - api:
           method: GET
           path: apt-repositories/not-an-id
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: GET
           path: apt-repositories/999999

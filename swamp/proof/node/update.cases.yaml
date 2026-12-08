@@ -62,13 +62,13 @@ cases:
       - {name: invalid-platform, body: {platform: windows}}
       - {name: invalid-wireguard-key, body: {wireguard_public_key: "not-a-valid-key"}}
       - {name: invalid-name, body: {name: "bad name!"}}
-    summary: Empty bodies, dropped Orbit fields, or invalid values return 422 validation_failed with no Operation.
+    summary: Empty bodies, dropped Orbit fields, or invalid values return 422 validation.failed with no Operation.
     act:
       - api:
           method: PATCH
           path: nodes/app-dev
           body: "${body}"
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

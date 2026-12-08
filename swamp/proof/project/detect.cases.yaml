@@ -11,6 +11,7 @@ parallel: 1
 cases:
   - id: detect-laravel-repository
     batch: enrolled-nodes
+    pending: "POST /api/v1/projects/detect does not exist; project.detect runs through POST /api/v1/projects/{project}/source (project:source), so this case needs a rewrite there"
     covers: [main, project.detect, laravel-app]
     timeout: 300
     summary: >-

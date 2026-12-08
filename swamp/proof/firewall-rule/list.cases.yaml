@@ -205,13 +205,13 @@ cases:
       - {name: live-without-node, query: {live: "true"}}
       - {name: invalid-live-flag, query: {node: app-dev, live: maybe}}
       - {name: invalid-managed-flag, query: {node: app-dev, managed: nope}}
-    summary: Invalid query flags or using managed/live without naming a node returns 422 validation_failed.
+    summary: Invalid query flags or using managed/live without naming a node returns 422 validation.failed.
     act:
       - api:
           method: GET
           path: firewall-rules
           query: "${query}"
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

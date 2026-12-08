@@ -66,13 +66,13 @@ cases:
     variants:
       - {name: zero, lines: "0"}
       - {name: above-max, lines: "1001"}
-    summary: Requesting schedule logs outside 1..=1000 lines returns 422 validation_failed with no Operation.
+    summary: Requesting schedule logs outside 1..=1000 lines returns 422 validation.failed with no Operation.
     act:
       - api:
           method: GET
           path: schedules/00000000-0000-4000-8000-000000000099/logs
           query: {lines: "${lines}"}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
