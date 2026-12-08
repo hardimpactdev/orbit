@@ -42,10 +42,11 @@ sequenceDiagram
     opt Container schedules (not built yet)
       GW->>A: Quiesce container timers
     end
-    GW->>A: Publish instance.sleep order<br/>orbit.agent.{node}.orders · <op>.instance.sleep.0 · route
+    GW->>A: Publish instance.sleep order<br/>orbit.agent.{node}.orders · <op>.instance.sleep.0 · route · address
     A->>I: Lock target · check wake route<br/>marker · freeze or stop · reclaim memory
     %%> What it does:
     %%> - `route` is true when an active app Route serves the Instance; only then it checks Caddy's loaded configuration for the wake handler (`instance.sleep_route_unready` if missing)
+    %%> - first reserves the recorded `address` on the container's `eth0`, so a container that sleep stops boots at the same address (`instance.address_changed` when it reserves another)
     %%> - writes the asleep marker, opens swap limits, freezes via Incus (or stops when memory does not fit in swap), records memory plan and reclaims into swap
     I-->>A: Report state and counters
     A-->>GW: Journal and send receipt<br/>orbit.agent.{node}.receipts

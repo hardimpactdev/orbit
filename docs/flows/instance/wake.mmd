@@ -34,7 +34,7 @@ sequenceDiagram
     A->>N: Lock target · restore pages · unfreeze<br/>or boot if stopped · probe web · drop marker
     %%> What it does:
     %%> - validates boot id, cgroup and Incus incarnation against the recorded plan, restores pages through the restore pool, unfreezes, and closes swap limits
-    %%> - if sleep stopped the container (`instance.container_stopped`), boots it first and finishes the wake
+    %%> - if sleep stopped the container (`instance.container_stopped`), boots it first and finishes the wake; a boot first reserves the recorded `address` on `eth0` and fails with `instance.address_changed` when the container comes up with another
     %%> - waits up to 30 s for FrankenPHP on web-serving Projects (`instance.web_unready`), then removes the asleep marker
     %%> Not built yet:
     %%> - `ldconfig -X`, `update-ca-certificates`, and waiting up to 30 s for T3 (`instance.t3_unready`)

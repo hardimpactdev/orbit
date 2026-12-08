@@ -46,7 +46,7 @@ sequenceDiagram
     %%> What it does:
     %%> - reads object from `orbit-transfers`, verifies SHA-256 and byte length, and imports the container
     %%> - before the first start, writes the destination's bridge gateway and Mailpit port into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
-    %%> - starts it through the power path
+    %%> - drops the address the container reserved on the source's bridge, starts it through the power path, and reserves the address the destination's bridge gives it
     D-->>GW: Receipt · container · address
     GW->>D: instance.wake order<br/><op>.instance.wake.0 · wait up to 120 s
     D-->>GW: Receipt · ready
