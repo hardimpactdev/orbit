@@ -176,6 +176,14 @@ pub(super) fn describe(entry: &ProjectPlan, suffix: &str, node: &str) -> Result<
 
 async fn apply_project(gateway: &Http, entry: &ProjectPlan, options: &Options<'_>) -> Result<()> {
     let slug = entry.slug.as_str();
+    if options.mode != ApplyMode::Dry {
+        let gaps = entry.redaction_gaps()?;
+        ensure!(
+            gaps.is_empty(),
+            "replace redacted process values in the plan before apply ({})",
+            gaps.join(", ")
+        );
+    }
     let mut project = entry.project.clone();
     let node_gap = if let Some(node) = &project.node
         && !exists(gateway, &["nodes", node]).await?

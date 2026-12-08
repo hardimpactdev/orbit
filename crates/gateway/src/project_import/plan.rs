@@ -168,7 +168,7 @@ pub(super) async fn build(source: &Http, seeds: &impl Snapshots, only: &[String]
         }
         let mut decision = decide(&project, default, &nodes, seeds).await?;
         let gaps = route_gaps(&mut decision, routes);
-        plan.projects.push(ProjectPlan {
+        let mut entry = ProjectPlan {
             slug: project.slug.clone(),
             project,
             setup_steps: setup.data,
@@ -176,7 +176,10 @@ pub(super) async fn build(source: &Http, seeds: &impl Snapshots, only: &[String]
             gaps: project_gaps(gaps, &processes, &decision),
             processes,
             default: decision,
-        });
+        };
+        let redaction_gaps = entry.redaction_gaps()?;
+        entry.gaps.extend(redaction_gaps);
+        plan.projects.push(entry);
     }
     plan.read_at = Utc::now();
     Ok(plan)

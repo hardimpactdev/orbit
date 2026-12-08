@@ -21,6 +21,8 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::api::projects::processes::{SpecWrite, redacted_spec_fields};
+
 #[derive(Deserialize, Serialize)]
 struct Plan {
     read_at: DateTime<Utc>,
@@ -75,6 +77,21 @@ struct ProjectPlan {
     processes: Vec<Process>,
     default: DefaultInstance,
     gaps: Vec<String>,
+}
+
+impl ProjectPlan {
+    fn redaction_gaps(&self) -> Result<Vec<String>> {
+        let mut gaps = Vec::new();
+        for process in &self.processes {
+            let spec = serde_json::to_value(&process.spec).context("encode process spec")?;
+            gaps.extend(
+                redacted_spec_fields(&spec, SpecWrite::Create)
+                    .into_iter()
+                    .map(|field| format!("process {}: source redacted {field}", process.name)),
+            );
+        }
+        Ok(gaps)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]

@@ -160,6 +160,17 @@ async fn plan_one(
     routes: Vec<Value>,
     processes: bool,
 ) -> Plan {
+    plan_one_with_environment(instance, generic, seeds, routes, processes, None).await
+}
+
+async fn plan_one_with_environment(
+    instance: Option<Value>,
+    generic: bool,
+    seeds: &FakeSnapshots,
+    routes: Vec<Value>,
+    processes: bool,
+    environment: Option<Value>,
+) -> Plan {
     let server = Server::start(move |call| {
         assert_eq!(call.method, Method::GET);
         match call.uri.as_str() {
@@ -177,8 +188,14 @@ async fn plan_one(
                 "timeout_seconds":300,"required":true,"inputs":["package.json"],"position":1}])),
             "/api/v1/projects/10/process-definitions" if processes => get(json!([{"name":"ssr"},{"name":"redis"}])),
             "/api/v1/projects/10/process-definitions" => get(json!([])),
-            "/api/v1/projects/10/process-definitions/ssr" => get(json!({"name":"ssr","environments":["development"],
-                "spec":{"runtime":"systemd","command":["node"]}})),
+            "/api/v1/projects/10/process-definitions/ssr" => {
+                let mut process = json!({"name":"ssr","environments":["development"],
+                    "spec":{"runtime":"systemd","command":["node"]}});
+                if let Some(environment) = &environment {
+                    process["spec"]["environment"] = environment.clone();
+                }
+                get(process)
+            }
             "/api/v1/projects/10/process-definitions/redis" => get(json!({"name":"redis","environments":["development"],
                 "spec":{"runtime":"docker","image":"redis"}})),
             uri => panic!("unexpected source request {uri}"),
@@ -576,6 +593,74 @@ fn record_reply(call: &Call) -> Response {
         }
         (method, uri) => panic!("unexpected destination request {method} {uri}"),
     }
+}
+
+async fn plan_with_redacted_environment() -> Plan {
+    plan_one_with_environment(
+        Some(old_instance()),
+        false,
+        &one_snapshot(),
+        vec![],
+        true,
+        Some(json!({"FIRST": "[REDACTED]", "SECOND": "[REDACTED]"})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn import_plan_records_a_gap_for_each_redacted_secret() {
+    let plan = plan_with_redacted_environment().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("plan.json");
+    plan::write(&plan, &path).unwrap();
+    let saved = Plan::open(&path).unwrap();
+    let gaps = &saved.projects[0].gaps;
+    for key in ["FIRST", "SECOND"] {
+        let gap = format!("process ssr: source redacted spec.environment.{key}");
+        assert!(
+            gaps.contains(&gap),
+            "missing environment gap for {key}: {gaps:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn import_apply_waits_for_redacted_secrets_before_posting() {
+    let mut plan = plan_with_redacted_environment().await;
+    let server = Server::start(record_reply).await;
+    let temp = tempfile::tempdir().unwrap();
+    let result = apply::run(
+        &server.http(),
+        &plan,
+        options(temp.path(), ApplyMode::Records),
+    )
+    .await;
+    assert!(
+        server.writes().is_empty(),
+        "apply posted an unresolved plan"
+    );
+    assert!(result.is_err(), "apply accepted an unresolved plan");
+
+    let environment = plan.projects[0].processes[0]
+        .spec
+        .environment
+        .as_mut()
+        .unwrap();
+    environment.insert("FIRST".into(), "test-first".into());
+    environment.insert("SECOND".into(), "test-second".into());
+    apply::run(
+        &server.http(),
+        &plan,
+        options(temp.path(), ApplyMode::Records),
+    )
+    .await
+    .unwrap();
+    let writes = server.writes();
+    assert_eq!(writes[2].0, "/api/v1/projects/dlf/processes");
+    assert_eq!(
+        writes[2].1["spec"]["environment"],
+        json!({"FIRST": "test-first", "SECOND": "test-second"})
+    );
 }
 
 fn assert_record_writes(writes: &[(String, Value)]) {
