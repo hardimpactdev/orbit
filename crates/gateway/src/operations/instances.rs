@@ -811,6 +811,7 @@ pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: St
 }
 
 /// Every Operation kind that holds an Instance while it runs: a deploy, rollback or another lifecycle change waits.
+/// A Route change holds the Instance it serves.
 pub fn holding_kinds() -> Vec<&'static str> {
     let mut kinds = vec![
         CREATE,
@@ -827,6 +828,7 @@ pub fn holding_kinds() -> Vec<&'static str> {
     ];
     kinds.extend(attach::kind::ALL);
     kinds.extend(super::schedules::ALL);
+    kinds.extend(crate::api::routes::HOLDING_KINDS);
     kinds
 }
 

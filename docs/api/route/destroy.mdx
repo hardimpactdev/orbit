@@ -38,6 +38,7 @@ description: "Withdraw a Route from the web proxy and delete it."
 | `404` | `not_found` | No Route has this ID, or its serving node does not exist. |
 | `409` | `route.target_conflict` | An `active` Route serves an `active` Instance. Destroy the Instance instead; it withdraws its Routes. |
 | `409` | `route.publication_held` | The Route is already being removed, or another Route change already runs on the serving node. |
+| `409` | `operation.target_busy` | Another Operation (a deploy, rollback, `env:sync`, a Process change, or another lifecycle change) holds the Route's Instance. |
 | `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role while `force` is `false`. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `route.destroy` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `force` is not a boolean, the JSON body is invalid or has unknown fields, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |

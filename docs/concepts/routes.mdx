@@ -63,6 +63,8 @@ If rendering or validation fails, the live proxy keeps serving its previous vali
 
 Only one Route publication runs on a node at a time. Route changes, Instance creates, copies, transfers and destroys that publish Routes answer `409 route.publication_held` while another publication runs there. A deploy or a Process destroy holds the node only during its own web proxy converge, not for its whole run, so it never blocks other Route work on the node for long.
 
+A Route change also holds the Instances it touches, since it rewrites their domain, `APP_URL`, `.env` and dev-server units. `route:create`, `route:update`, `route:target:set`, `route:destroy` and a domain `instance:rename` answer `409 operation.target_busy` while a deploy, rollback, `env:sync`, Process change or another Operation holds the target Instance (or, for `route:target:set`, the Route's current Instance). While the Route change runs, it holds its Instance the same way: a deploy, rollback or other Instance change is refused or waits.
+
 ## Serving a Cluster through its Router
 
 <Note>

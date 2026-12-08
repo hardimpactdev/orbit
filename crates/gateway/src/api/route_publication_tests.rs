@@ -1721,6 +1721,139 @@ async fn second_dev_instance(project_id: i64, name: &str, address: &str) -> i64 
     second.id
 }
 
+/// A Route change and an Operation on an Instance it touches hold each other: route:create, route:update, target:set
+/// (on the new and on the previous Instance) and route:destroy refuse while a deploy or another Instance Operation
+/// runs, and a deploy refuses while a Route change of its Instance runs.
+#[test]
+fn route_changes_and_instance_operations_hold_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (first, r) = dev_instance_with_route(&agent).await;
+        let project_id = idb::get(first).await.unwrap().unwrap().project_id;
+        let second = second_dev_instance(project_id, "replacement", "10.253.0.21").await;
+        let hold = async |kind: &str, instance: i64| {
+            crate::operations::record("prod", kind, json!({"instance_id": instance}))
+                .await
+                .unwrap()
+        };
+        let release = async |op: db::Operation| {
+            let mut done = op;
+            done.status = db::Status::Succeeded;
+            done.finished_at = Some(Utc::now());
+            db::finish_operation(&done).await.unwrap();
+        };
+        let refused = |status: StatusCode, res: &Value, what: &str| {
+            assert_eq!(status, StatusCode::CONFLICT, "{what}: {res}");
+            assert_eq!(res["error"]["code"], "operation.target_busy", "{what}");
+        };
+
+        // A deploy of the Instance runs: its Route keeps its domain.
+        let deploy = hold("instance.deploy", first).await;
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/routes/{r}"),
+            Some(json!({"domain": "store.orbit"})),
+        )
+        .await;
+        refused(status, &res, "route:update");
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{first}/rename"),
+            Some(json!({"domain": "store.orbit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        release(deploy).await;
+        assert_eq!(rdb::get(r).await.unwrap().unwrap().domain, "shop.orbit");
+
+        // route:create refuses a busy target Instance.
+        let busy = hold("env.sync", second).await;
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "other.orbit", "instance_id": second})),
+        )
+        .await;
+        refused(status, &res, "route:create");
+        assert!(rdb::by_domain("other.orbit").await.unwrap().is_none());
+
+        // target:set refuses a busy new target and a busy previous Instance.
+        idb::set_status(first, idb::status::FAILED, Utc::now())
+            .await
+            .unwrap();
+        let target = format!("/api/v1/routes/{r}/target");
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &target,
+            Some(json!({"instance_id": second})),
+        )
+        .await;
+        refused(status, &res, "target:set, new target busy");
+        release(busy).await;
+        let busy = hold("instance.sleep", first).await;
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &target,
+            Some(json!({"instance_id": second})),
+        )
+        .await;
+        refused(status, &res, "target:set, previous Instance busy");
+
+        // route:destroy refuses while its Instance is busy.
+        let (status, res) = call(&s, Method::DELETE, &format!("/api/v1/routes/{r}"), None).await;
+        refused(status, &res, "route:destroy");
+        release(busy).await;
+        assert_eq!(rdb::get(r).await.unwrap().unwrap().instance_id, Some(first));
+        assert!(agent.runs().is_empty(), "nothing reached the node");
+
+        // A Route change holds the Instance it serves: its Operation names the Instance, and a deploy refuses.
+        idb::set_status(first, idb::status::ACTIVE, Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/routes/{r}"),
+            Some(json!({"publication": "public"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["input"]["instance_id"], first);
+        finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        for kind in [
+            "route.create",
+            "route.update",
+            "route.target_set",
+            "route.destroy",
+        ] {
+            assert!(
+                crate::operations::instances::holding_kinds().contains(&kind),
+                "{kind}"
+            );
+            let route_op = hold(kind, first).await;
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/instances/{first}/deploy"),
+                None,
+            )
+            .await;
+            refused(status, &res, kind);
+            release(route_op).await;
+        }
+    }));
+}
+
 /// A permitted target_set updates the new target's domain and APP_URL and writes `.env`.
 #[test]
 fn target_set_updates_new_target_domain_and_app_url() {

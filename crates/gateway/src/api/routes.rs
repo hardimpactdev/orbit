@@ -287,6 +287,28 @@ pub(crate) async fn ensure_no_running_publication(node: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// The Route kinds that hold the Instance named by their input's `instance_id` while they run: a deploy, rollback or
+/// another Instance change waits for them or is refused, as each Route change rewrites the Instance's domain,
+/// `APP_URL`, `.env` and dev-server units, and converges its node's Caddy.
+pub(crate) const HOLDING_KINDS: [&str; 4] =
+    [kind::CREATE, kind::UPDATE, kind::TARGET_SET, kind::DESTROY];
+
+/// Refuses a Route change while another Operation holds one of `instances` (`409 operation.target_busy`), as Orbit
+/// admits each Route change under the lock of every Instance it touches. Call inside the admission transaction that
+/// records the Route Operation, so an Instance Operation and a Route change cannot both pass their checks.
+async fn ensure_instances_free(instances: &[i64]) -> ApiResult<()> {
+    let kinds = operations::instances::busy_kinds();
+    for &id in instances {
+        if crate::db::instances::busy(id, &kinds).await? {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                format!("instance {id} is busy with another Operation"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ---- create ----
 
 #[derive(Deserialize)]
@@ -417,6 +439,7 @@ async fn create(
         let claim = claim_publication(&state, std::slice::from_ref(&new.node))?;
         ensure_no_running_publication(&new.node).await?;
         if let Some(instance) = new.instance_id {
+            ensure_instances_free(&[instance]).await?;
             let target = rdb::instance_target(instance)
                 .await?
                 .ok_or_else(|| ApiError::not_found(format!("instance {instance} not found")))?;
@@ -750,10 +773,11 @@ async fn destroy(
         assert_detachable(&route).await?;
         let claim = claim_publication(&state, std::slice::from_ref(&route.node))?;
         ensure_no_running_publication(&route.node).await?;
+        ensure_instances_free(route.instance_id.as_slice()).await?;
         let previous = route.status.clone();
         rdb::set_status(route.id, "removing", Utc::now()).await?;
         let input = json!({"route_id": route.id, "domain": route.domain, "force": force,
-            "previous": previous, "contact": contact});
+            "previous": previous, "contact": contact, "instance_id": route.instance_id});
         let op = operations::record(&route.node, kind::DESTROY, input).await?;
         Ok((route, previous, op, claim))
     })
@@ -891,10 +915,12 @@ pub(crate) async fn start_update(
         require_active(&route)?;
         let claim = claim_publication(state, std::slice::from_ref(&route.node))?;
         ensure_no_running_publication(&route.node).await?;
+        ensure_instances_free(route.instance_id.as_slice()).await?;
         if rdb::domain_taken(&domain, Some(route.id)).await? {
             return Err(domain_conflict(&domain));
         }
         let input = json!({"route_id": route.id, "domain": domain, "publication": publication,
+            "instance_id": route.instance_id,
             "previous": {"domain": route.domain, "publication": route.publication}});
         let op = operations::record(&route.node, kind::UPDATE, input).await?;
         Ok((route, op, claim))
@@ -1174,8 +1200,12 @@ async fn target_set(
         check_target(&route, &target).await?;
         let claim = claim_publication(&state, std::slice::from_ref(&route.node))?;
         ensure_no_running_publication(&route.node).await?;
+        let mut touched = vec![target.id];
+        touched.extend(route.instance_id.filter(|&previous| previous != target.id));
+        ensure_instances_free(&touched).await?;
         let unchanged = route.instance_id == Some(target.id);
-        let input = json!({"route_id": route.id, "instance_id": target.id, "changed": !unchanged});
+        let input = json!({"route_id": route.id, "instance_id": target.id, "changed": !unchanged,
+            "previous_instance_id": route.instance_id});
         let op = operations::record(&route.node, kind::TARGET_SET, input).await?;
         Ok((route, target.id, unchanged, op, claim))
     })

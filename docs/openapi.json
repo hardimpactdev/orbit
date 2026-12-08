@@ -3913,7 +3913,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.publication_held`, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4114,7 +4114,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict`, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_conflict`, `route.publication_held`, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the Route's Instance, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4202,7 +4202,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), another Route change runs on it (`route.publication_held`), the Route is not `active` (`route.target_conflict`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`).",
+            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), another Route change runs on it (`route.publication_held`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route's Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4283,7 +4283,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict` including detaching an active prior Instance, `route.target_app_conflict`, `route.target_inactive`, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_conflict` including detaching an active prior Instance, `route.target_app_conflict`, `route.target_inactive`, `route.publication_held`, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the new or the current Instance, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12373,7 +12373,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is busy (`instance.lifecycle_busy`), is a production Instance (`instance.production_refused`), is not active (`instance.rename_inactive`), does not have the requested branch checked out (`instance.branch_not_checked_out`), has no Route domain to replace (`instance.rename_unsupported`), its Route is not `active` (`route.target_conflict`), another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the Route's node cannot change now (`route.executor_unavailable`, `route.publication_held`), or the `Idempotency-Key` belongs to another domain change (`operation.idempotency_conflict`).",
+            "description": "The Instance is busy (`instance.lifecycle_busy`), is a production Instance (`instance.production_refused`), is not active (`instance.rename_inactive`), does not have the requested branch checked out (`instance.branch_not_checked_out`), has no Route domain to replace (`instance.rename_unsupported`), its Route is not `active` (`route.target_conflict`), another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the Route's node cannot change now (`route.executor_unavailable`, `route.publication_held`), another Operation holds the Instance (`operation.target_busy`), or the `Idempotency-Key` belongs to another domain change (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

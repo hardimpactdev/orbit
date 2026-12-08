@@ -47,7 +47,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Instance matches this numeric ID. |
 | `409` | `instance.rollback_unsupported` | The Instance is not a production Instance. |
-| `409` | `operation.target_busy` | The Instance is not `active`, or another Operation holds it. |
+| `409` | `operation.target_busy` | The Instance is not `active`, or another Operation holds it (a Route change of the Instance's Route holds it too). |
 | `409` | `rollback.release_not_retained` | The Instance has no retained release. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.rollback` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |

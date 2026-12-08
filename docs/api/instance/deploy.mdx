@@ -73,7 +73,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `instance.deploy_unsupported` | The Instance is neither a Project's `default` nor a production Instance. |
-| `409` | `operation.target_busy` | The Instance is not `active`, or another Operation already holds it. |
+| `409` | `operation.target_busy` | The Instance is not `active`, or another Operation already holds it (a Route change of the Instance's Route holds it too). |
 | `409` | `project.repository_required` | The Project holds no repository. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.deploy` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `commit` is not a full lowercase hex commit, the JSON body is invalid, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |

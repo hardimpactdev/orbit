@@ -48,6 +48,7 @@ Send at least one field.
 | `409` | `route.domain_conflict` | Another Route serves the domain, or the domain is a reserved platform hostname. |
 | `409` | `route.executor_unavailable` | The node runs no Caddy or is offline. |
 | `409` | `route.publication_held` | Another Route change runs on the node. |
+| `409` | `operation.target_busy` | Another Operation (a deploy, rollback, `env:sync`, a Process change, or another lifecycle change) holds the Route's Instance. |
 | `409` | `route.target_conflict` | The Route is not `active`: it is `pending`, `failed` (remove it with [`route:destroy`](/api/route/destroy) or retry the identical [`route:create`](/api/route/create)), or being removed. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `route.update` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is empty, holds another field, a value is invalid, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
