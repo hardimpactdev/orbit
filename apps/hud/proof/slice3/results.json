@@ -1,0 +1,602 @@
+{
+  "startedAt": "2026-12-08T23:22:05.218Z",
+  "finishedAt": "2026-12-08T23:22:08.217Z",
+  "gateway": "http://10.44.0.7:8452",
+  "realtime": "ws://10.44.0.7:8453",
+  "totals": {
+    "pass": 49,
+    "fail": 1
+  },
+  "results": [
+    {
+      "name": "GET /nodes list",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "first": "beast",
+        "second": "mini"
+      }
+    },
+    {
+      "name": "GET /nodes/{name} show",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "key": "beast",
+        "detailFields": [
+          "drift"
+        ]
+      }
+    },
+    {
+      "name": "GET /instances list",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "first": 11,
+        "second": 14
+      }
+    },
+    {
+      "name": "GET /instances/{id} show",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "key": 11,
+        "detailFields": [
+          "container",
+          "power"
+        ]
+      }
+    },
+    {
+      "name": "GET /routes list",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "first": 7,
+        "second": 6
+      }
+    },
+    {
+      "name": "GET /routes/{id} show",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "key": 7,
+        "detailFields": [
+          "targets",
+          "upstream"
+        ]
+      }
+    },
+    {
+      "name": "GET /processes list",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "first": 1,
+        "second": 3
+      }
+    },
+    {
+      "name": "GET /processes/{id} show",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "key": 1,
+        "detailFields": [
+          "runtime_status"
+        ]
+      }
+    },
+    {
+      "name": "GET /operations list",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "first": "fa5b2699-8b49-478b-8d81-bb98245d21d6",
+        "second": "89e70823-8ee8-4a02-8c5b-dab9a0ff811b"
+      }
+    },
+    {
+      "name": "GET /operations/{id} show",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "key": "fa5b2699-8b49-478b-8d81-bb98245d21d6",
+        "detailFields": [
+          "progress",
+          "poll_after_seconds"
+        ]
+      }
+    },
+    {
+      "name": "GET /activities list and default page",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "rows": 25,
+        "newest": 717,
+        "oldest": 679
+      }
+    },
+    {
+      "name": "GET /activities filters",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "id": 728,
+        "requestId": "4d9b9822-84f5-4d1d-81c3-5492958f2619",
+        "filters": [
+          "target_type",
+          "target_id",
+          "caller_node",
+          "command",
+          "status",
+          "request_id",
+          "since"
+        ]
+      }
+    },
+    {
+      "name": "GET /activities opaque cursor pagination",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "first": 729,
+        "second": 728,
+        "lastCursor": null
+      }
+    },
+    {
+      "name": "GET /activities include_reads",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "sampledId": 719,
+        "included": 1,
+        "excluded": 0
+      }
+    },
+    {
+      "name": "GET /activities validation",
+      "status": "pass",
+      "evidence": {
+        "http": 422,
+        "code": "validation.failed",
+        "fields": [
+          "limit",
+          "cursor",
+          "since",
+          "target_type",
+          "target_id",
+          "command",
+          "status",
+          "request_id",
+          "include_reads"
+        ]
+      }
+    },
+    {
+      "name": "GET /activities/{id} show",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "id": 728,
+        "requestId": "4d9b9822-84f5-4d1d-81c3-5492958f2619",
+        "method": "GET",
+        "code": "not_found"
+      }
+    },
+    {
+      "name": "GET /activities/{id} missing and malformed",
+      "status": "pass",
+      "evidence": {
+        "http": 404,
+        "code": "not_found",
+        "cases": 2
+      }
+    },
+    {
+      "name": "POST /realtime/auth same origin",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "origin": "http://10.44.0.7:8452",
+        "cacheControl": "no-store",
+        "ttlSeconds": 900
+      }
+    },
+    {
+      "name": "POST /realtime/auth cross origin",
+      "status": "pass",
+      "evidence": {
+        "http": 403,
+        "code": "peer.origin_forbidden"
+      }
+    },
+    {
+      "name": "GET /realtime discovery",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "url": "ws://10.44.0.7:8453",
+        "subject": "omega.events.>",
+        "eventTypes": 15
+      }
+    },
+    {
+      "name": "NATS WebSocket delivers the correlated live Activity",
+      "status": "pass",
+      "evidence": {
+        "url": "ws://10.44.0.7:8453",
+        "subject": "omega.events.activity.created",
+        "id": 744,
+        "requestId": "5fbd2975-8a75-42d5-bd7c-4593c2163cd0",
+        "triggerHttp": 404,
+        "at": "2026-12-08T23:22:05.254Z"
+      }
+    },
+    {
+      "name": "Beast Gateway health and running revision",
+      "status": "pass",
+      "evidence": {
+        "http": 200,
+        "status": "ok",
+        "revision": "f902c71ef744df07b1b6cc227701cf7bbc092db0",
+        "version": "0.1.0",
+        "natsConnected": true
+      }
+    },
+    {
+      "name": "Beast nckrtl.omega Instance and Route are active",
+      "status": "pass",
+      "evidence": {
+        "instance": 11,
+        "project": "nckrtl",
+        "status": "active",
+        "power": "awake",
+        "incus": "Running",
+        "route": 1
+      }
+    },
+    {
+      "name": "Beast nckrtl-feature.omega Instance and Route are active",
+      "status": "pass",
+      "evidence": {
+        "instance": 14,
+        "project": "nckrtl",
+        "status": "active",
+        "power": "awake",
+        "incus": "Running",
+        "route": 2
+      }
+    },
+    {
+      "name": "Beast conn-radar.omega Instance and Route are active",
+      "status": "pass",
+      "evidence": {
+        "instance": 16,
+        "project": "conn-radar",
+        "status": "active",
+        "power": "awake",
+        "incus": "Running",
+        "route": 4
+      }
+    },
+    {
+      "name": "Beast feature.conn-radar.omega Instance and Route are active",
+      "status": "pass",
+      "evidence": {
+        "instance": 19,
+        "project": "conn-radar",
+        "status": "active",
+        "power": "awake",
+        "incus": "Running",
+        "route": 6
+      }
+    },
+    {
+      "name": "Beast treadmill-website.omega Instance and Route are active",
+      "status": "pass",
+      "evidence": {
+        "instance": 17,
+        "project": "treadmill-website",
+        "status": "active",
+        "power": "awake",
+        "incus": "Running",
+        "route": 5
+      }
+    },
+    {
+      "name": "Beast feature.treadmill-website.omega Instance and Route are active",
+      "status": "pass",
+      "evidence": {
+        "instance": 20,
+        "project": "treadmill-website",
+        "status": "active",
+        "power": "awake",
+        "incus": "Running",
+        "route": 7
+      }
+    },
+    {
+      "name": "Beast nckrtl.omega HTTPS, Vite client and HMR",
+      "status": "pass",
+      "evidence": {
+        "https": 200,
+        "health": 200,
+        "vite": 200,
+        "hmrPath": "/__orbit/vite/",
+        "subprotocol": "vite-hmr",
+        "message": "connected"
+      }
+    },
+    {
+      "name": "Beast nckrtl-feature.omega HTTPS, Vite client and HMR",
+      "status": "fail",
+      "error": "GET https://nckrtl-feature.omega/: ERR_TLS_CERT_ALTNAME_INVALID"
+    },
+    {
+      "name": "Beast conn-radar.omega HTTPS, Vite client and HMR",
+      "status": "pass",
+      "evidence": {
+        "https": 200,
+        "health": 200,
+        "vite": 200,
+        "hmrPath": "/__orbit/vite/hmr",
+        "subprotocol": "vite-hmr",
+        "message": "connected"
+      }
+    },
+    {
+      "name": "Beast feature.conn-radar.omega HTTPS, Vite client and HMR",
+      "status": "pass",
+      "evidence": {
+        "https": 200,
+        "health": 200,
+        "vite": 200,
+        "hmrPath": "/__orbit/vite/hmr",
+        "subprotocol": "vite-hmr",
+        "message": "connected"
+      }
+    },
+    {
+      "name": "Beast treadmill-website.omega HTTPS, Vite client and HMR",
+      "status": "pass",
+      "evidence": {
+        "https": 200,
+        "health": 200,
+        "vite": 200,
+        "hmrPath": "/__orbit/vite/hmr",
+        "subprotocol": "vite-hmr",
+        "message": "connected"
+      }
+    },
+    {
+      "name": "Beast feature.treadmill-website.omega HTTPS, Vite client and HMR",
+      "status": "pass",
+      "evidence": {
+        "https": 200,
+        "health": 200,
+        "vite": 200,
+        "hmrPath": "/__orbit/vite/hmr",
+        "subprotocol": "vite-hmr",
+        "message": "connected"
+      }
+    },
+    {
+      "name": "Beast nckrtl seed provenance and attachment-free copy",
+      "status": "pass",
+      "evidence": {
+        "primary": 11,
+        "copy": 14,
+        "snapshot": "seed-44716270904e6031dc226b9b9cca3a5be12ca162",
+        "inheritedManifest": true,
+        "attachmentKeys": 0,
+        "cachedConfig": false
+      }
+    },
+    {
+      "name": "Beast nckrtl managed PostgreSQL",
+      "status": "pass",
+      "evidence": {
+        "instance": 11,
+        "server": "beast-pg",
+        "connection": "nckrtl",
+        "database": "nckrtl",
+        "postgres": "18.7",
+        "transactionReadOnly": "on"
+      }
+    },
+    {
+      "name": "Beast nckrtl PostgreSQL schema and Laravel migration ledger",
+      "status": "pass",
+      "evidence": {
+        "database": "nckrtl",
+        "tables": [
+          "articles",
+          "cache",
+          "cache_locks",
+          "failed_jobs",
+          "job_batches",
+          "jobs",
+          "migrations",
+          "pages",
+          "passkeys",
+          "password_reset_tokens",
+          "sessions",
+          "users"
+        ],
+        "migrationsOnDisk": 12,
+        "applied": 13
+      }
+    },
+    {
+      "name": "Beast conn-radar seed provenance and attachment-free copy",
+      "status": "pass",
+      "evidence": {
+        "primary": 16,
+        "copy": 19,
+        "snapshot": "seed-b125bc66cc44911fda996a54d7fd641e91715a4f",
+        "inheritedManifest": true,
+        "attachmentKeys": 0,
+        "cachedConfig": false
+      }
+    },
+    {
+      "name": "Beast conn-radar managed PostgreSQL",
+      "status": "pass",
+      "evidence": {
+        "instance": 16,
+        "server": "beast-pg",
+        "connection": "conn-radar",
+        "database": "conn_radar",
+        "postgres": "18.7",
+        "transactionReadOnly": "on"
+      }
+    },
+    {
+      "name": "Beast conn-radar PostgreSQL schema and Laravel migration ledger",
+      "status": "pass",
+      "evidence": {
+        "database": "conn-radar",
+        "tables": [
+          "cache",
+          "cache_locks",
+          "failed_jobs",
+          "job_batches",
+          "jobs",
+          "migrations",
+          "password_reset_tokens",
+          "radar_features",
+          "radar_releases",
+          "radar_sources",
+          "sessions",
+          "users"
+        ],
+        "migrationsOnDisk": 4,
+        "applied": 4
+      }
+    },
+    {
+      "name": "Beast treadmill-website seed provenance and attachment-free copy",
+      "status": "pass",
+      "evidence": {
+        "primary": 17,
+        "copy": 20,
+        "snapshot": "seed-dc00d24fb10fd457b582eba7ec100c86453bddc7",
+        "inheritedManifest": true,
+        "attachmentKeys": 0,
+        "cachedConfig": false
+      }
+    },
+    {
+      "name": "Beast treadmill-website managed PostgreSQL",
+      "status": "pass",
+      "evidence": {
+        "instance": 17,
+        "server": "beast-pg",
+        "connection": "treadmill",
+        "database": "treadmill",
+        "postgres": "18.7",
+        "transactionReadOnly": "on"
+      }
+    },
+    {
+      "name": "Beast treadmill-website PostgreSQL schema and Laravel migration ledger",
+      "status": "pass",
+      "evidence": {
+        "database": "treadmill",
+        "tables": [
+          "cache",
+          "cache_locks",
+          "failed_jobs",
+          "job_batches",
+          "jobs",
+          "migrations"
+        ],
+        "migrationsOnDisk": 2,
+        "applied": 2
+      }
+    },
+    {
+      "name": "Beast nckrtl SQLite to PostgreSQL schema, migration names and retained page IDs",
+      "status": "pass",
+      "evidence": {
+        "tables": 12,
+        "matchingMigrations": 13,
+        "sqlitePageIds": 2,
+        "retainedPageIds": 2,
+        "postgresPageIds": 2
+      }
+    },
+    {
+      "name": "Beast nckrtl.omega orbit-omega-proxy egress",
+      "status": "pass",
+      "evidence": {
+        "instance": 11,
+        "proxy": "10.253.2.1:3128",
+        "publicConnect": 200,
+        "publicHttps": 200,
+        "privateConnect": 403
+      }
+    },
+    {
+      "name": "Beast nckrtl-feature.omega orbit-omega-proxy egress",
+      "status": "pass",
+      "evidence": {
+        "instance": 14,
+        "proxy": "10.253.2.1:3128",
+        "publicConnect": 200,
+        "publicHttps": 200,
+        "privateConnect": 403
+      }
+    },
+    {
+      "name": "Beast conn-radar.omega orbit-omega-proxy egress",
+      "status": "pass",
+      "evidence": {
+        "instance": 16,
+        "proxy": "10.253.2.1:3128",
+        "publicConnect": 200,
+        "publicHttps": 200,
+        "privateConnect": 403
+      }
+    },
+    {
+      "name": "Beast feature.conn-radar.omega orbit-omega-proxy egress",
+      "status": "pass",
+      "evidence": {
+        "instance": 19,
+        "proxy": "10.253.2.1:3128",
+        "publicConnect": 200,
+        "publicHttps": 200,
+        "privateConnect": 403
+      }
+    },
+    {
+      "name": "Beast treadmill-website.omega orbit-omega-proxy egress",
+      "status": "pass",
+      "evidence": {
+        "instance": 17,
+        "proxy": "10.253.2.1:3128",
+        "publicConnect": 200,
+        "publicHttps": 200,
+        "privateConnect": 403
+      }
+    },
+    {
+      "name": "Beast feature.treadmill-website.omega orbit-omega-proxy egress",
+      "status": "pass",
+      "evidence": {
+        "instance": 20,
+        "proxy": "10.253.2.1:3128",
+        "publicConnect": 200,
+        "publicHttps": 200,
+        "privateConnect": 403
+      }
+    }
+  ]
+}
