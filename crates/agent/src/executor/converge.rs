@@ -7,6 +7,8 @@
 //! restarts the services of a later role that run from it. The first
 //! failing role stops the run; later roles do not run. The answer carries each role's outcome
 //! and the node's fresh state, so the Gateway records it without waiting for the observer.
+//! A role outcome lists in `problems` what its steps met without failing, such as a development container app-dev
+//! could not pin; each also drifts the role, so the next converge tries again.
 //!
 //! `database_servers` is every database server the Gateway records on the node, with its status. The agent first makes
 //! its list of active servers match it ([`roles::database::sync_active`]); only those servers' containers are watched
@@ -115,18 +117,26 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
                     .filter(|st| st["changed"] == true)
                     .map(|st| &st["step"])
                     .collect();
-                json!({
+                let mut outcome = json!({
                     "status": "converged",
                     "steps": steps.len(),
                     "changed": changed,
                     "duration_ms": started.elapsed().as_millis() as u64,
+                });
+                let problems = run.take_problems();
+                if !problems.is_empty() {
+                    outcome["problems"] = json!(problems);
+                }
+                outcome
+            }
+            Err(error) => {
+                run.take_problems();
+                json!({
+                    "status": "failed",
+                    "error": orbit_redact::redact_credentials(&error),
+                    "duration_ms": started.elapsed().as_millis() as u64,
                 })
             }
-            Err(error) => json!({
-                "status": "failed",
-                "error": orbit_redact::redact_credentials(&error),
-                "duration_ms": started.elapsed().as_millis() as u64,
-            }),
         };
         let failed = outcome["status"] == "failed";
         outcomes.insert(name.clone(), outcome);

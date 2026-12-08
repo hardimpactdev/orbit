@@ -81,7 +81,7 @@ sequenceDiagram
         %%> - reads the node again and skips a role that matches by now, unless `full`
         %%> - runs the role's install steps; each step checks before it acts
         %%> - records the steps' digest in the role mark only after success
-        %%> - `app-dev` also gets each active development Instance's recorded address and reserves it on each running container whose `eth0` reserves none; a container on another address fails the role with `instance.address_changed`
+        %%> - `app-dev` also gets each active development Instance's recorded address and reserves it on each running container whose `eth0` reserves none; a container with no address yet is skipped; a container on another address is listed in the role's `problems` with `instance.address_changed` and drifts the role, without failing it
       end
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts

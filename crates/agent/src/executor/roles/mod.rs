@@ -117,6 +117,12 @@ impl Settings {
         format!("{}/conn-deferred", self.state)
     }
 
+    /// Where the agent records development containers whose address app-dev could not pin, one file per container
+    /// (`<project>/<container>`) holding the problem, until a converge pins it or the container is gone.
+    pub fn address_problems(&self) -> String {
+        format!("{}/address-unpinned", self.state)
+    }
+
     /// Where the agent persists Gateway-delivered [`orbit_proto::RoleSettings`] across restarts.
     pub fn role_settings_path(&self) -> String {
         format!("{}/role-settings.json", self.state)

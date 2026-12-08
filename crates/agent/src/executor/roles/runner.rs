@@ -81,6 +81,9 @@ pub struct Run {
     /// The address the Gateway records for each development container on the node, by container name, when
     /// `node.converge` carries them: the instance-host step pins a running container's unpinned NIC to it.
     dev_addresses: Option<BTreeMap<String, String>>,
+    /// Problems steps met that do not fail them, such as a development container app-dev could not pin, each naming
+    /// what it concerns. [`Run::take_problems`] hands them to the role's outcome.
+    problems: Vec<String>,
 }
 
 /// An `orbit-host` failure as a step error.
@@ -117,6 +120,11 @@ impl Run {
     pub fn with_dev_addresses(mut self, addresses: BTreeMap<String, String>) -> Self {
         self.dev_addresses = Some(addresses);
         self
+    }
+
+    /// The problems steps met since the last call, which did not fail them.
+    pub fn take_problems(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.problems)
     }
 
     /// Runs `steps` in order. Returns one `{"step", "changed"}` entry per step.
@@ -217,7 +225,10 @@ impl Run {
                 reload_when,
             } => self.service(unit, restart_when, reload_when),
             Step::InstanceHost(host) => {
-                super::instances::converge(host, self.full, self.dev_addresses.as_ref())
+                let (changed, problems) =
+                    super::instances::converge(host, self.full, self.dev_addresses.as_ref())?;
+                self.problems.extend(problems);
+                Ok(changed)
             }
             Step::InstanceImage(img) => super::instances::build_image(img),
             Step::DatabaseRemove { prefix, purge } => super::database::remove_all(prefix, *purge),

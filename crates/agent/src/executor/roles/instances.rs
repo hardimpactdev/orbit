@@ -393,6 +393,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         role_marks: s.role_marks(),
         postgres_port: s.postgres_port,
         conn_deferrals: s.conn_deferrals(),
+        address_problems: s.address_problems(),
     })));
     steps.push(Step::InstanceImage(Box::new(ImageBuild::from_settings(
         s, flavor,
@@ -476,6 +477,9 @@ pub struct Host {
     /// Where the agent records deferred Conn Server restarts ([`crate::executor::roles::Settings::conn_deferrals`]):
     /// the drift check reports each, and converge retries it.
     pub conn_deferrals: String,
+    /// Where the agent records development containers it could not pin ([`crate::executor::roles::Settings::address_problems`]):
+    /// the drift check names each, and converge retries it.
+    pub address_problems: String,
 }
 
 /// A role's ufw rule on the node's Instance bridge, commented `<bridge>-<tag>`.
@@ -658,12 +662,13 @@ pub fn converge_zfs_arc(
 /// `full` re-applies the egress ruleset even when the live table holds the file's digest.
 /// `dev_addresses` are the Gateway's recorded development container addresses by container name;
 /// with them, each running container whose NIC reserves no address is pinned
-/// ([`pin_running_addresses`]).
+/// ([`pin_running_addresses`]). Answers whether anything changed and each container left unpinned, as a problem that
+/// names it.
 pub fn converge(
     host: &Host,
     full: bool,
     dev_addresses: Option<&BTreeMap<String, String>>,
-) -> Result<bool, String> {
+) -> Result<(bool, Vec<String>), String> {
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let nested = std::process::Command::new("systemd-detect-virt")
         .args(["--container", "--quiet"])
@@ -743,10 +748,11 @@ pub fn converge(
     .map_err(incus)?;
     let proxy = egress::origin(gateway);
     changes += orbit_incus::profile_ensure(&profile(host, Some(&proxy), nested)).map_err(incus)?;
-    if converge_existing_instances(host, gateway, dev_addresses)? {
+    let (existing, problems) = converge_existing_instances(host, gateway, dev_addresses)?;
+    if existing {
         changes += 1;
     }
-    Ok(changes > 0)
+    Ok((changes > 0, problems))
 }
 
 /// Converges existing containers in `host.project`:
@@ -764,19 +770,20 @@ pub fn converge(
 /// failure never overwrites a container with a reduced `NO_PROXY` list.
 ///
 /// With `dev_addresses`, then pins each running development container's address on its NIC
-/// ([`pin_running_addresses`]). Its failures join the `NO_PROXY` ones in the converge error.
+/// ([`pin_running_addresses`]). A container it leaves unpinned does not fail the converge: it is answered as a problem,
+/// next to whether anything changed, and recorded as drift ([`record_address_problems`]).
 fn converge_existing_instances(
     host: &Host,
     gateway: &str,
     dev_addresses: Option<&BTreeMap<String, String>>,
-) -> Result<bool, String> {
+) -> Result<(bool, Vec<String>), String> {
     let incus_err = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let local = orbit_incus::Local::default();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let list_path = format!("/1.0/instances?project={}&recursion=1", host.project);
     let list = local.query(&list_path, deadline).map_err(incus_err)?;
     let Some(items) = list.as_array() else {
-        return Ok(false);
+        return Ok((false, Vec::new()));
     };
     let proxy = converge_existing_instances_with(
         items,
@@ -820,28 +827,34 @@ fn converge_existing_instances(
         |running| conn::forget_deferrals_except(&host.conn_deferrals, &host.project, running),
     );
     let Some(recorded) = dev_addresses else {
-        return proxy;
+        return proxy.map(|changed| (changed, Vec::new()));
     };
     use crate::executor::instance::incus;
-    let (pinned, pin_failures) = pin_running_addresses(
+    let pins = pin_running_addresses(
         items,
         &host.project,
         recorded,
         |name| incus::address(&host.project, name),
         |name, ip| incus::pin_address(None, &host.project, name, ip),
     );
-    match proxy {
-        Ok(changed) if pin_failures.is_empty() => Ok(changed || pinned),
-        Ok(_) => Err(format!(
-            "converge container address failed: {}",
-            pin_failures.join("; ")
-        )),
-        Err(err) if pin_failures.is_empty() => Err(err),
-        Err(err) => Err(format!(
-            "{err}; converge container address failed: {}",
-            pin_failures.join("; ")
-        )),
-    }
+    record_address_problems(&host.address_problems, &host.project, &pins)?;
+    let changed = proxy?;
+    Ok((
+        changed || pins.pinned,
+        pins.problems.into_values().collect(),
+    ))
+}
+
+/// What [`pin_running_addresses`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pins {
+    /// Whether any container was pinned.
+    pinned: bool,
+    /// The containers left unpinned, each with its problem, by name.
+    problems: BTreeMap<String, String>,
+    /// The containers that hold no address yet (booting or going to sleep): skipped, and their recorded problem
+    /// stays as it is until a later converge reads them.
+    skipped: BTreeSet<String>,
 }
 
 /// Pins the address of each running development container whose `eth0` reserves none (Orbit pins each container's
@@ -850,22 +863,24 @@ fn converge_existing_instances(
 ///
 /// `recorded` is the Gateway's recorded address by container name, the upstream Caddy routes to. A container it does
 /// not name, a stopped one, or one whose NIC already reserves an address is left as it is. The container's current
-/// address (`read_address`) is pinned (`pin`) only when it is the recorded one; when it holds another, nothing is
-/// pinned and the container is reported with `instance.address_changed`, since pinning would fix a lease Caddy does
-/// not route to. Answers whether any container was pinned, and the failures, each naming its container.
+/// address (`read_address`) is pinned (`pin`) only when it is the recorded one. A container that holds no address yet
+/// is booting or going to sleep: it is skipped, since its create, wake or sleep pins it. A container that holds another
+/// address is not pinned, since pinning would fix a lease Caddy does not route to: it is a problem
+/// (`instance.address_changed`), as is a read or pin that fails. A problem names its container and never fails the
+/// converge, as Orbit reports each container's converge problem in the result; [`record_address_problems`] keeps it as
+/// drift.
 fn pin_running_addresses<FRead, FPin>(
     items: &[serde_json::Value],
     project: &str,
     recorded: &BTreeMap<String, String>,
     mut read_address: FRead,
     mut pin: FPin,
-) -> (bool, Vec<String>)
+) -> Pins
 where
     FRead: FnMut(&str) -> Result<Option<String>, String>,
     FPin: FnMut(&str, &str) -> Result<Option<String>, String>,
 {
-    let mut pinned = false;
-    let mut failures = Vec::new();
+    let mut out = Pins::default();
     for item in items {
         let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
             continue;
@@ -880,24 +895,70 @@ where
         {
             continue;
         }
-        match read_address(name) {
+        let problem = match read_address(name) {
             Ok(Some(got)) if got == *want => match pin(name, want) {
-                Ok(None) => pinned = true,
-                Ok(Some(other)) => failures.push(format!(
+                Ok(None) => {
+                    out.pinned = true;
+                    continue;
+                }
+                Ok(Some(other)) => format!(
                     "{project}/{name}: instance.address_changed: eth0 reserves {other}, the Gateway records {want}"
-                )),
-                Err(err) => failures.push(format!("{project}/{name}: pin {want}: {err}")),
+                ),
+                Err(err) => format!("{project}/{name}: pin {want}: {err}"),
             },
-            Ok(Some(got)) => failures.push(format!(
+            Ok(Some(got)) => format!(
                 "{project}/{name}: instance.address_changed: the container holds {got}, the Gateway records {want}; not pinned"
-            )),
-            Ok(None) => failures.push(format!(
-                "{project}/{name}: instance.address_changed: the container holds no address, the Gateway records {want}; not pinned"
-            )),
-            Err(err) => failures.push(format!("{project}/{name}: read address: {err}")),
+            ),
+            Ok(None) => {
+                tracing::info!(%project, container = %name, "the container holds no address yet; its pin waits");
+                out.skipped.insert(name.to_owned());
+                continue;
+            }
+            Err(err) => format!("{project}/{name}: read address: {err}"),
+        };
+        tracing::warn!(%problem, "development container address not pinned");
+        out.problems.insert(name.to_owned(), problem);
+    }
+    out
+}
+
+/// Keeps the containers `pins` left unpinned under `<problems>/<project>/<container>`, each file holding its problem,
+/// so the drift check names each one and the next converge runs app-dev again. A container that is pinned now, stopped,
+/// gone or no longer recorded loses its record; a [skipped](Pins::skipped) one keeps what it has.
+fn record_address_problems(problems: &str, project: &str, pins: &Pins) -> Result<(), String> {
+    let folder = Path::new(problems).join(project);
+    for name in address_problems(problems, project).into_keys() {
+        if !pins.problems.contains_key(&name) && !pins.skipped.contains(&name) {
+            match std::fs::remove_file(folder.join(&name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("forget {}: {e}", folder.join(&name).display())),
+            }
         }
     }
-    (pinned, failures)
+    if pins.problems.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
+    for (name, problem) in &pins.problems {
+        let path = folder.join(name);
+        std::fs::write(&path, problem).map_err(|e| format!("record {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// The recorded address problems of `project`'s containers ([`record_address_problems`]), by container name.
+pub(crate) fn address_problems(problems: &str, project: &str) -> BTreeMap<String, String> {
+    std::fs::read_dir(Path::new(problems).join(project))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let problem = std::fs::read_to_string(entry.path()).ok()?;
+            Some((name, problem))
+        })
+        .collect()
 }
 
 /// Converges the container's no-DNS netplan/resolved files and `systemd-networkd-wait-online.service`
@@ -2378,6 +2439,7 @@ esac
             role_marks: s.role_marks(),
             postgres_port: s.postgres_port,
             conn_deferrals: s.conn_deferrals(),
+            address_problems: s.address_problems(),
         };
         let real = profile(&host, Some("http://10.253.0.1:3128"), false);
         // Every container sits behind the guard ACL with IPv4/MAC filtering and rejects what no rule allows.
@@ -2863,7 +2925,7 @@ esac
     fn converge_pins_a_running_unpinned_container_at_its_recorded_address() {
         let items = [container("instance-3", "Running", None)];
         let mut pins = Vec::new();
-        let (changed, failures) = pin_running_addresses(
+        let out = pin_running_addresses(
             &items,
             "orbit",
             &recorded(&[("instance-3", "10.253.0.30")]),
@@ -2873,8 +2935,8 @@ esac
                 Ok(None)
             },
         );
-        assert!(changed);
-        assert!(failures.is_empty(), "{failures:?}");
+        assert!(out.pinned);
+        assert!(out.problems.is_empty(), "{out:?}");
         assert_eq!(pins, [("instance-3".to_owned(), "10.253.0.30".to_owned())]);
     }
 
@@ -2886,7 +2948,7 @@ esac
             container("instance-5", "Frozen", None),
             container("instance-6", "Running", None),
         ];
-        let (changed, failures) = pin_running_addresses(
+        let out = pin_running_addresses(
             &items,
             "orbit",
             &recorded(&[
@@ -2897,8 +2959,7 @@ esac
             |name| panic!("read {name}"),
             |name, _| panic!("pin {name}"),
         );
-        assert!(!changed);
-        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(out, Pins::default());
     }
 
     #[test]
@@ -2908,7 +2969,7 @@ esac
             container("instance-4", "Running", None),
         ];
         let mut pins = Vec::new();
-        let (changed, failures) = pin_running_addresses(
+        let out = pin_running_addresses(
             &items,
             "orbit",
             &recorded(&[("instance-3", "10.253.0.30"), ("instance-4", "10.253.0.40")]),
@@ -2925,16 +2986,80 @@ esac
             },
         );
         // The other container is still pinned; the drifted one is reported by name, not pinned.
-        assert!(changed);
+        assert!(out.pinned);
         assert_eq!(pins, [("instance-4".to_owned(), "10.253.0.40".to_owned())]);
-        assert_eq!(failures.len(), 1, "{failures:?}");
-        assert!(failures[0].contains("orbit/instance-3"), "{}", failures[0]);
-        assert!(
-            failures[0].contains("instance.address_changed"),
-            "{}",
-            failures[0]
+        assert_eq!(out.problems.len(), 1, "{out:?}");
+        let problem = &out.problems["instance-3"];
+        assert!(problem.contains("orbit/instance-3"), "{problem}");
+        assert!(problem.contains("instance.address_changed"), "{problem}");
+        assert!(problem.contains("10.253.0.99") && problem.contains("10.253.0.30"));
+    }
+
+    /// A container that is booting or going to sleep holds no address yet: it is skipped, not a problem, and the
+    /// containers after it are still pinned.
+    #[test]
+    fn converge_skips_a_container_that_holds_no_address_yet() {
+        let items = [
+            container("instance-3", "Running", None),
+            container("instance-4", "Running", None),
+        ];
+        let mut pins = Vec::new();
+        let out = pin_running_addresses(
+            &items,
+            "orbit",
+            &recorded(&[("instance-3", "10.253.0.30"), ("instance-4", "10.253.0.40")]),
+            |name| Ok((name == "instance-4").then(|| "10.253.0.40".into())),
+            |name, ip| {
+                pins.push((name.to_owned(), ip.to_owned()));
+                Ok(None)
+            },
         );
-        assert!(failures[0].contains("10.253.0.99") && failures[0].contains("10.253.0.30"));
+        assert!(out.problems.is_empty(), "{out:?}");
+        assert_eq!(out.skipped, BTreeSet::from(["instance-3".to_owned()]));
+        assert_eq!(pins, [("instance-4".to_owned(), "10.253.0.40".to_owned())]);
+    }
+
+    /// An unpinned container stays recorded until a converge pins it or it is gone; a skipped one keeps its record.
+    #[test]
+    fn address_problems_are_recorded_until_the_container_is_pinned_or_gone() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit-address-problems-{}", std::process::id()));
+        let dir = dir.to_str().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        let mut pins = Pins::default();
+        pins.problems.insert(
+            "instance-3".into(),
+            "orbit/instance-3: instance.address_changed".into(),
+        );
+        pins.problems.insert(
+            "instance-4".into(),
+            "orbit/instance-4: read address: timeout".into(),
+        );
+        record_address_problems(dir, "orbit", &pins).unwrap();
+        assert_eq!(
+            address_problems(dir, "orbit")
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["instance-3", "instance-4"]
+        );
+
+        // instance-3 is booting now (skipped); instance-4 was pinned.
+        let pins = Pins {
+            skipped: BTreeSet::from(["instance-3".to_owned()]),
+            ..Pins::default()
+        };
+        record_address_problems(dir, "orbit", &pins).unwrap();
+        assert_eq!(
+            address_problems(dir, "orbit"),
+            BTreeMap::from([(
+                "instance-3".to_owned(),
+                "orbit/instance-3: instance.address_changed".to_owned()
+            )])
+        );
+
+        record_address_problems(dir, "orbit", &Pins::default()).unwrap();
+        assert!(address_problems(dir, "orbit").is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

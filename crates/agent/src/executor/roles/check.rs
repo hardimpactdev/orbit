@@ -58,6 +58,9 @@ pub struct Facts {
     /// Containers whose Conn Server restart a running session deferred, by project
     /// ([`crate::executor::instance::conn::record_deferral`]).
     pub conn_deferred: BTreeMap<String, BTreeSet<String>>,
+    /// Development containers app-dev could not pin, with the problem, by project and container
+    /// ([`super::instances::address_problems`]).
+    pub address_problems: BTreeMap<String, BTreeMap<String, String>>,
     /// The containers of the active database servers of each `DatabaseServersRunning` step's prefix
     /// ([`super::database::server_containers`]): whether each runs, by slug. Empty while no file names the active
     /// servers; `None` when the file or Docker could not be read.
@@ -121,6 +124,7 @@ impl Facts {
         let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
         let mut projects: BTreeSet<&str> = BTreeSet::new();
         let mut conn_deferred: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut address_problems: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut database_prefixes: BTreeMap<&str, &str> = BTreeMap::new();
         for step in plans.iter().flat_map(|steps| steps.iter()) {
             match step {
@@ -143,6 +147,10 @@ impl Facts {
                             &host.conn_deferrals,
                             &host.project,
                         ),
+                    );
+                    address_problems.insert(
+                        host.project.clone(),
+                        super::instances::address_problems(&host.address_problems, &host.project),
                     );
                 }
                 _ => {}
@@ -192,6 +200,7 @@ impl Facts {
             bridges,
             profiles,
             conn_deferred,
+            address_problems,
             clock: Clock::now(),
         }
     }
@@ -384,6 +393,15 @@ fn instance_host_drift(
     // A Conn Server still runs with an old `NO_PROXY`: the role is not in sync until a converge restarts it.
     for name in facts.conn_deferred.get(&host.project).into_iter().flatten() {
         drifted.push(format!("conn-server {name} NO_PROXY deferred"));
+    }
+    // A development container app-dev could not pin: the problem names it, and the next converge reads it again.
+    for problem in facts
+        .address_problems
+        .get(&host.project)
+        .into_iter()
+        .flat_map(BTreeMap::values)
+    {
+        drifted.push(format!("container address: {problem}"));
     }
     let bridge = facts.bridges.get(&host.bridge);
     let address = bridge.and_then(|b| b.address.as_deref());
@@ -1022,6 +1040,25 @@ mod tests {
         assert_eq!(
             instance_host_drift(&host, &deferred, &unit_dir_str, &user, &group),
             Vec::<String>::new()
+        );
+
+        // A development container app-dev could not pin drifts the role, naming the Instance's container.
+        let mut unpinned = healthy.clone();
+        unpinned.address_problems = [(
+            host.project.clone(),
+            [(
+                "instance-9".to_owned(),
+                format!("{}/instance-9: instance.address_changed", host.project),
+            )]
+            .into(),
+        )]
+        .into();
+        assert_eq!(
+            instance_host_drift(&host, &unpinned, &unit_dir_str, &user, &group),
+            vec![format!(
+                "container address: {}/instance-9: instance.address_changed",
+                host.project
+            )]
         );
 
         // 1. Deleted egress nft table shows as drift even while both units stay active.
