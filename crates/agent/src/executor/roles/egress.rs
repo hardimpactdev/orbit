@@ -418,8 +418,45 @@ pub fn render_squid(cfg: &Config, gateway: &str, cidr: &str) -> String {
 /// Renders the egress proxy's nftables table (`InstanceEgress::ruleset`).
 ///
 /// The table replaces itself atomically (`table ...; delete table ...; table ... { ... }`) so
-/// reloads never leave a window without rules.
+/// reloads never leave a window without rules. The table carries the digest of its own rules as
+/// its comment ([`ruleset_comment`]), so the live kernel table can be compared with the file: a
+/// file written by an interrupted converge differs from the live table until it is applied.
 pub fn render_ruleset(cfg: &Config, bridge: &str, gateway: &str) -> String {
+    let rules = render_rules(cfg, bridge, gateway);
+    let comment = ruleset_comment(&rules);
+    format!(
+        "# Managed by Orbit: the Instance egress proxy.\n\
+         table inet {table}\n\
+         delete table inet {table}\n\
+         table inet {table} {{\n\
+         \tcomment \"{comment}\"\n\
+         {rules}\
+         }}\n",
+        table = cfg.table,
+    )
+}
+
+/// The comment the egress table carries: `orbit-ruleset sha256:<hex>` of its rules.
+pub fn ruleset_comment(rules: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "orbit-ruleset sha256:{}",
+        check::hex(&Sha256::digest(rules.as_bytes()))
+    )
+}
+
+/// The Orbit `comment "..."` of a table, as `nft list table` prints it or a ruleset file sets it.
+pub fn table_comment(body: &str) -> Option<&str> {
+    body.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("comment \"")?
+            .strip_suffix('"')
+            .filter(|c| c.starts_with("orbit-ruleset "))
+    })
+}
+
+/// The sets and chains of the egress table, without the table frame.
+fn render_rules(cfg: &Config, bridge: &str, gateway: &str) -> String {
     let v4 = PRIVATE_V4.join(", ");
     let parent_rule = match &cfg.parent {
         None => String::new(),
@@ -432,11 +469,7 @@ pub fn render_ruleset(cfg: &Config, bridge: &str, gateway: &str) -> String {
         format!(r#"oifname {{ "orbit", "{}" }} counter reject"#, cfg.prefix)
     };
     format!(
-        "# Managed by Orbit: the Instance egress proxy.\n\
-         table inet {table}\n\
-         delete table inet {table}\n\
-         table inet {table} {{\n\
-         \tset private_v4 {{\n\
+        "\tset private_v4 {{\n\
          \t\ttype ipv4_addr\n\
          \t\tflags interval\n\
          \t\telements = {{ {v4} }}\n\
@@ -456,9 +489,7 @@ pub fn render_ruleset(cfg: &Config, bridge: &str, gateway: &str) -> String {
          \t\t{wg_rule}\n\
          \t\tip daddr @private_v4 counter reject\n\
          \t\tmeta nfproto ipv6 counter reject\n\
-         \t}}\n\
-         }}\n",
-        table = cfg.table,
+         \t}}\n",
         port = cfg.port,
         user = cfg.user,
     )
@@ -573,7 +604,7 @@ struct UnitActions<R, D, E, T, N, S> {
     read_unit: R,
     daemon_reload: D,
     unit_ensure: E,
-    table_present: T,
+    live_table: T,
     reload_table: N,
     restart_unit: S,
 }
@@ -583,12 +614,16 @@ struct UnitActions<R, D, E, T, N, S> {
 /// - reads both unit states BEFORE any `daemon-reload` (which clears `NeedDaemonReload`);
 /// - runs `daemon-reload` once if either unit file changed or either unit reports `need_reload`;
 /// - ensures the table unit is running (never restarting it, as stopping deletes the table) and
-///   re-applies the ruleset in place if the live kernel table is missing or the ruleset changed;
+///   re-applies the ruleset in place when the live kernel table is missing, carries another
+///   digest than `ruleset_comment` (a file written but never applied), or `full` asks for it;
 /// - ensures the proxy unit is running, restarting an already-running proxy whenever its config or
 ///   unit file changed in this call OR `check::stale` flags it (either `need_reload` or a unit or
 ///   config file newer than `started_us`).
+#[allow(clippy::too_many_arguments)]
 fn converge_units<R, D, E, T, N, S>(
     table_unit: &str,
+    ruleset_comment: &str,
+    full: bool,
     proxy_unit: &str,
     proxy_unit_path: &str,
     config_path: &str,
@@ -600,7 +635,7 @@ where
     R: FnMut(&str) -> Option<check::Unit>,
     D: FnMut() -> Result<(), String>,
     E: FnMut(&str) -> Result<bool, String>,
-    T: FnMut() -> bool,
+    T: FnMut() -> LiveTable,
     N: FnMut() -> Result<(), String>,
     S: FnMut(&str) -> Result<(), String>,
 {
@@ -618,13 +653,14 @@ where
     }
 
     // Never restart the table unit: stopping it deletes the table. Start it when stopped, and
-    // verify the live kernel table with `nft list table` (as Orbit's instance-host.yml does): if
-    // the table was deleted or flushed while the oneshot unit stayed active, or the ruleset file
-    // changed while the unit was already started, re-apply the ruleset atomically in place.
+    // compare the live kernel table with the file through `nft list table`: if the table was
+    // deleted or flushed while the oneshot unit stayed active, or it carries another ruleset
+    // digest than the file (a converge wrote the file and stopped before applying it), re-apply
+    // the ruleset atomically in place.
     let table_started = (ops.unit_ensure)(table_unit)?;
     changed |= table_started;
-    let table_live = (ops.table_present)();
-    if should_reload_table(files.ruleset, table_started, table_live) {
+    let live = (ops.live_table)();
+    if should_reload_table(full, table_started, &live, ruleset_comment) {
         (ops.reload_table)()?;
         changed = true;
     }
@@ -647,7 +683,15 @@ where
 
 /// Converges the nftables table, Squid configuration, both systemd units, and the bridge UFW
 /// rule, then verifies that Squid is listening on `<gateway>:<port>` and both units are active.
-pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result<bool, String> {
+///
+/// `full` re-applies the ruleset even when the live table already carries the file's digest.
+pub fn converge(
+    cfg: &Config,
+    bridge: &str,
+    gateway: &str,
+    cidr: &str,
+    full: bool,
+) -> Result<bool, String> {
     let mut changed = false;
     let system = orbit_host::NodeSystem::new();
     let host_err = |f: orbit_host::Failure| format!("{}: {}", f.code, f.detail);
@@ -667,6 +711,9 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
     }
 
     let ruleset = render_ruleset(cfg, bridge, gateway);
+    let comment = table_comment(&ruleset)
+        .ok_or("egress ruleset renders without its digest comment")?
+        .to_owned();
     let ruleset_changed = runner::write_file(
         &Owned::root(&cfg.ruleset_path, 0o644),
         ruleset.as_bytes(),
@@ -720,12 +767,14 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
             .map(|n| n > 0)
             .map_err(host_err)
         },
-        table_present: || table_present(&cfg.table),
+        live_table: || live_table(&cfg.table),
         reload_table: || runner::command(&[nft_bin(), "--file", &cfg.ruleset_path]).map(drop),
         restart_unit: |unit: &str| runner::command(&["systemctl", "restart", unit]).map(drop),
     };
     changed |= converge_units(
         &cfg.table_unit,
+        &comment,
+        full,
         &cfg.unit,
         &proxy_unit_path,
         &cfg.config_path,
@@ -739,7 +788,7 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
     }
 
     wait_listener(gateway, cfg.port, Duration::from_secs(30))?;
-    require_active(&cfg.table_unit, &cfg.unit, &cfg.table)?;
+    require_active(&cfg.table_unit, &cfg.unit, &cfg.table, &comment)?;
     Ok(changed)
 }
 
@@ -752,37 +801,57 @@ fn nft_bin() -> &'static str {
 }
 
 /// Whether `converge` must apply the ruleset file in place: whenever the live kernel table is
-/// missing (even if the oneshot `RemainAfterExit` unit stayed active), or when the ruleset file
-/// changed and the unit was already started.
+/// missing (even if the oneshot `RemainAfterExit` unit stayed active), carries another digest
+/// than the file, or `full` asks for it and the unit did not just load the file itself.
 pub(crate) fn should_reload_table(
-    ruleset_changed: bool,
+    full: bool,
     table_started: bool,
-    table_live: bool,
+    live: &LiveTable,
+    ruleset_comment: &str,
 ) -> bool {
-    !table_live || (ruleset_changed && !table_started)
+    !live.matches(ruleset_comment) || (full && !table_started)
 }
 
-/// Whether the live kernel holds the egress nftables `inet` table with its three chains
-/// (`input`, `output`, `squid_out`).
-pub fn table_present(table: &str) -> bool {
-    table_present_with(nft_bin(), table)
+/// What the live kernel holds of the egress nftables `inet` table.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LiveTable {
+    /// The table exists with its three chains (`input`, `output`, `squid_out`).
+    pub present: bool,
+    /// The table's Orbit ruleset digest comment ([`ruleset_comment`]), if any.
+    pub comment: Option<String>,
 }
 
-pub(crate) fn table_present_with(nft: &str, table: &str) -> bool {
+impl LiveTable {
+    /// Whether the table is in place and holds the ruleset with digest comment `want`.
+    pub fn matches(&self, want: &str) -> bool {
+        self.present && self.comment.as_deref() == Some(want)
+    }
+}
+
+/// Reads the live egress nftables `inet` table with `nft list table`.
+pub fn live_table(table: &str) -> LiveTable {
+    live_table_with(nft_bin(), table)
+}
+
+pub(crate) fn live_table_with(nft: &str, table: &str) -> LiveTable {
     let Ok(out) = Command::new(nft)
         .args(["list", "table", "inet", table])
         .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
     else {
-        return false;
+        return LiveTable::default();
     };
     if !out.status.success() {
-        return false;
+        return LiveTable::default();
     }
     let body = String::from_utf8_lossy(&out.stdout);
-    body.contains("chain input")
-        && body.contains("chain output")
-        && body.contains("chain squid_out")
+    LiveTable {
+        present: body.contains("chain input")
+            && body.contains("chain output")
+            && body.contains("chain squid_out"),
+        comment: table_comment(&body).map(str::to_owned),
+    }
 }
 
 /// Waits for `<gateway>:<port>` to appear in `ss -H -ltn4` (without connecting over `lo`, which
@@ -809,8 +878,20 @@ fn wait_listener(gateway: &str, port: u16, timeout: Duration) -> Result<(), Stri
     }
 }
 
-fn require_active(table_unit: &str, proxy_unit: &str, table: &str) -> Result<(), String> {
-    require_active_with("systemctl", nft_bin(), table_unit, proxy_unit, table)
+fn require_active(
+    table_unit: &str,
+    proxy_unit: &str,
+    table: &str,
+    ruleset_comment: &str,
+) -> Result<(), String> {
+    require_active_with(
+        "systemctl",
+        nft_bin(),
+        table_unit,
+        proxy_unit,
+        table,
+        ruleset_comment,
+    )
 }
 
 fn require_active_with(
@@ -819,6 +900,7 @@ fn require_active_with(
     table_unit: &str,
     proxy_unit: &str,
     table: &str,
+    ruleset_comment: &str,
 ) -> Result<(), String> {
     let out = Command::new(systemctl)
         .args(["is-active", table_unit, proxy_unit])
@@ -835,9 +917,15 @@ fn require_active_with(
             "instance.host_unavailable: the egress proxy or its nftables table is not running ({lines:?})"
         ));
     }
-    if !table_present_with(nft, table) {
+    let live = live_table_with(nft, table);
+    if !live.present {
         return Err(format!(
             "instance.host_unavailable: the egress nftables table inet {table} is missing"
+        ));
+    }
+    if !live.matches(ruleset_comment) {
+        return Err(format!(
+            "instance.host_unavailable: the egress nftables table inet {table} does not hold the ruleset file"
         ));
     }
     Ok(())
@@ -954,12 +1042,33 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         // Even when the ruleset file is unchanged and the RemainAfterExit unit is still active,
-        // a missing live table forces a reload.
-        assert!(should_reload_table(false, false, false));
-        assert!(should_reload_table(false, true, false));
-        assert!(should_reload_table(true, false, true));
-        assert!(!should_reload_table(false, false, true));
-        assert!(!should_reload_table(false, true, true));
+        // a missing live table, or one with another digest, forces a reload; `full` does too
+        // unless the unit just loaded the file itself.
+        let want = ruleset_comment("rules");
+        let applied = LiveTable {
+            present: true,
+            comment: Some(want.clone()),
+        };
+        let older = LiveTable {
+            present: true,
+            comment: Some(ruleset_comment("older rules")),
+        };
+        assert!(should_reload_table(
+            false,
+            false,
+            &LiveTable::default(),
+            &want
+        ));
+        assert!(should_reload_table(
+            false,
+            true,
+            &LiveTable::default(),
+            &want
+        ));
+        assert!(should_reload_table(false, false, &older, &want));
+        assert!(should_reload_table(true, false, &applied, &want));
+        assert!(!should_reload_table(true, true, &applied, &want));
+        assert!(!should_reload_table(false, false, &applied, &want));
 
         let dir = std::env::temp_dir().join(format!("orbit-egress-nft-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -975,23 +1084,25 @@ mod tests {
             "nft-flushed",
             "printf 'table inet orbit_omega_instance_egress {\\n}\\n'",
         );
-        let nft_present = write_stub(
-            "nft-present",
-            "printf 'table inet orbit_omega_instance_egress {\\n  chain input {}\\n  chain output {}\\n  chain squid_out {}\\n}\\n'",
-        );
+        let listing = |comment: &str| {
+            format!(
+                "printf 'table inet orbit_omega_instance_egress {{\\n\\tcomment \"{comment}\"\\n  chain input {{}}\\n  chain output {{}}\\n  chain squid_out {{}}\\n}}\\n'"
+            )
+        };
+        let nft_present = write_stub("nft-present", &listing(&want));
+        let nft_older = write_stub("nft-older", &listing(&ruleset_comment("older rules")));
 
-        assert!(!table_present_with(
-            &nft_missing,
-            "orbit_omega_instance_egress"
-        ));
-        assert!(!table_present_with(
-            &nft_flushed,
-            "orbit_omega_instance_egress"
-        ));
-        assert!(table_present_with(
-            &nft_present,
-            "orbit_omega_instance_egress"
-        ));
+        assert!(!live_table_with(&nft_missing, "orbit_omega_instance_egress").present);
+        assert!(!live_table_with(&nft_flushed, "orbit_omega_instance_egress").present);
+        assert!(live_table_with(&nft_present, "orbit_omega_instance_egress").present);
+        assert_eq!(
+            live_table_with(&nft_present, "orbit_omega_instance_egress"),
+            applied
+        );
+        assert_eq!(
+            live_table_with(&nft_older, "orbit_omega_instance_egress"),
+            older
+        );
 
         let err = require_active_with(
             &systemctl_ok,
@@ -999,6 +1110,7 @@ mod tests {
             "t.service",
             "p.service",
             "orbit_omega_instance_egress",
+            &want,
         )
         .unwrap_err();
         assert!(
@@ -1012,6 +1124,7 @@ mod tests {
             "t.service",
             "p.service",
             "orbit_omega_instance_egress",
+            &want,
         )
         .unwrap_err();
         assert!(
@@ -1026,9 +1139,20 @@ mod tests {
                 "t.service",
                 "p.service",
                 "orbit_omega_instance_egress",
+                &want,
             )
             .is_ok()
         );
+        let err = require_active_with(
+            &systemctl_ok,
+            &nft_older,
+            "t.service",
+            "p.service",
+            "orbit_omega_instance_egress",
+            &want,
+        )
+        .unwrap_err();
+        assert!(err.contains("does not hold the ruleset file"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1106,7 +1230,10 @@ mod tests {
                     Ok(())
                 },
                 unit_ensure: |_: &str| Ok(false),
-                table_present: || true,
+                live_table: || LiveTable {
+                    present: true,
+                    comment: Some(ruleset_comment("rules")),
+                },
                 reload_table: || {
                     log.borrow_mut().push("nft-reload".into());
                     Ok(())
@@ -1121,6 +1248,8 @@ mod tests {
             };
             let changed = converge_units(
                 table,
+                &ruleset_comment("rules"),
+                false,
                 proxy,
                 proxy_unit_path.to_str().unwrap(),
                 config_path.to_str().unwrap(),
@@ -1185,5 +1314,77 @@ mod tests {
         assert!(log.is_empty(), "{log:?}");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ruleset_file_carries_the_digest_of_its_rules_as_the_table_comment() {
+        let cfg = Config::from_settings(&settings("orbit-omega"));
+        let nft = render_ruleset(&cfg, "orbitomegainst0", "10.253.2.1");
+        let rules = render_rules(&cfg, "orbitomegainst0", "10.253.2.1");
+        let comment = table_comment(&nft).unwrap();
+        assert_eq!(comment, ruleset_comment(&rules));
+        assert!(comment.starts_with("orbit-ruleset sha256:"));
+        assert!(nft.contains(&format!(
+            "table inet orbit_omega_instance_egress {{\n\tcomment \"{comment}\"\n\tset private_v4"
+        )));
+        // Other rules give another digest.
+        let other = render_ruleset(&cfg, "orbitomegainst0", "10.253.9.1");
+        assert_ne!(table_comment(&other), Some(comment));
+    }
+
+    #[test]
+    fn a_ruleset_written_by_an_interrupted_converge_is_applied_by_the_next_one() {
+        use std::cell::RefCell;
+
+        let old = ruleset_comment("old rules");
+        let new = ruleset_comment("new rules");
+        // The kernel holds the old table; a converge wrote the new file and stopped before
+        // applying it, so the next converge sees the file unchanged.
+        let live = RefCell::new(LiveTable {
+            present: true,
+            comment: Some(old),
+        });
+        let reloads = RefCell::new(0);
+        let clock = check::Clock::now();
+        let run = |want: &str, full: bool| {
+            let mut ops = UnitActions {
+                read_unit: |_: &str| {
+                    Some(check::Unit {
+                        running: true,
+                        need_reload: false,
+                        started_us: 0,
+                    })
+                },
+                daemon_reload: || Ok(()),
+                unit_ensure: |_: &str| Ok(false),
+                live_table: || live.borrow().clone(),
+                reload_table: || {
+                    *reloads.borrow_mut() += 1;
+                    live.borrow_mut().comment = Some(want.to_owned());
+                    Ok(())
+                },
+                restart_unit: |_: &str| Ok(()),
+            };
+            converge_units(
+                "t.service",
+                want,
+                full,
+                "p.service",
+                "/nonexistent/p.service",
+                "/nonexistent/squid.conf",
+                FileChanges::default(),
+                &clock,
+                &mut ops,
+            )
+            .unwrap()
+        };
+
+        assert!(run(&new, false), "the unchanged file is applied");
+        assert_eq!(*reloads.borrow(), 1);
+        assert_eq!(live.borrow().comment.as_deref(), Some(new.as_str()));
+        assert!(!run(&new, false), "a second converge does nothing");
+        assert_eq!(*reloads.borrow(), 1);
+        assert!(run(&new, true), "full re-applies anyway");
+        assert_eq!(*reloads.borrow(), 2);
     }
 }

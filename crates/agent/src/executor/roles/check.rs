@@ -47,8 +47,9 @@ pub struct Facts {
     pub packages: BTreeSet<String>,
     /// The units every `Service` and `InstanceHost` egress step names, by `Id`.
     pub units: BTreeMap<String, Unit>,
-    /// Live egress nftables tables: table name -> whether the `inet` table and its chains exist.
-    pub nft_tables: BTreeMap<String, bool>,
+    /// Live egress nftables tables by name: whether the `inet` table and its chains exist, and
+    /// the ruleset digest it carries.
+    pub nft_tables: BTreeMap<String, super::egress::LiveTable>,
     /// Instance bridges read from Incus, by bridge name.
     pub bridges: BTreeMap<String, BridgeFact>,
     /// Project default profile configs read from Incus, by project name.
@@ -129,7 +130,7 @@ impl Facts {
         }
         let nft_tables = tables
             .into_iter()
-            .map(|table| (table.to_owned(), super::egress::table_present(table)))
+            .map(|table| (table.to_owned(), super::egress::live_table(table)))
             .collect();
         let bridges = bridge_names
             .into_iter()
@@ -329,7 +330,8 @@ fn instance_host_drift(
         _ => drifted.push(format!("bridge {}", host.bridge)),
     }
 
-    if facts.nft_tables.get(&host.egress.table) != Some(&true) {
+    let live = facts.nft_tables.get(&host.egress.table);
+    if !live.is_some_and(|t| t.present) {
         drifted.push(format!("egress table inet {}", host.egress.table));
     }
 
@@ -377,6 +379,13 @@ fn instance_host_drift(
         let want_nft = super::egress::render_ruleset(&host.egress, &host.bridge, gateway);
         if !check_file(&host.egress.ruleset_path, &want_nft) {
             drifted.push(format!("file {}", host.egress.ruleset_path));
+        }
+        // The live table must hold the rules the file holds: a converge that wrote the file and
+        // stopped before applying it leaves a live table with another digest.
+        if let Some(want) = super::egress::table_comment(&want_nft)
+            && live.is_some_and(|t| t.present && !t.matches(want))
+        {
+            drifted.push(format!("egress ruleset inet {}", host.egress.table));
         }
         let want_squid = super::egress::render_squid(&host.egress, gateway, &cidr);
         if !check_file(&host.egress.config_path, &want_squid) {
@@ -772,10 +781,12 @@ mod tests {
             &proxy_unit_file,
             &roles::egress::render_proxy_unit(&host.egress),
         );
-        write_0644(
-            Path::new(&host.egress.ruleset_path),
-            &roles::egress::render_ruleset(&host.egress, &host.bridge, "10.253.2.1"),
-        );
+        let ruleset = roles::egress::render_ruleset(&host.egress, &host.bridge, "10.253.2.1");
+        write_0644(Path::new(&host.egress.ruleset_path), &ruleset);
+        let applied = roles::egress::LiveTable {
+            present: true,
+            comment: roles::egress::table_comment(&ruleset).map(str::to_owned),
+        };
         write_0644(
             Path::new(&host.egress.config_path),
             &roles::egress::render_squid(&host.egress, "10.253.2.1", "10.253.2.0/24"),
@@ -789,7 +800,7 @@ mod tests {
                 (host.egress.unit.clone(), running(later)),
             ]
             .into(),
-            nft_tables: [(host.egress.table.clone(), true)].into(),
+            nft_tables: [(host.egress.table.clone(), applied)].into(),
             bridges: [(
                 host.bridge.clone(),
                 BridgeFact {
@@ -824,12 +835,28 @@ mod tests {
 
         // 1. Deleted egress nft table shows as drift even while both units stay active.
         let mut missing_table = healthy.clone();
-        missing_table
-            .nft_tables
-            .insert(host.egress.table.clone(), false);
+        missing_table.nft_tables.insert(
+            host.egress.table.clone(),
+            roles::egress::LiveTable::default(),
+        );
         assert_eq!(
             instance_host_drift(&host, &missing_table, &unit_dir_str, &user, &group),
             vec![format!("egress table inet {}", host.egress.table)]
+        );
+
+        // 1b. A live table holding older rules than the file (a converge wrote the file and
+        // stopped before applying it) shows as drift, though the file and both units are in place.
+        let mut old_rules = healthy.clone();
+        old_rules.nft_tables.insert(
+            host.egress.table.clone(),
+            roles::egress::LiveTable {
+                present: true,
+                comment: Some(roles::egress::ruleset_comment("older rules")),
+            },
+        );
+        assert_eq!(
+            instance_host_drift(&host, &old_rules, &unit_dir_str, &user, &group),
+            vec![format!("egress ruleset inet {}", host.egress.table)]
         );
 
         // 2. Stopped Squid shows as drift.

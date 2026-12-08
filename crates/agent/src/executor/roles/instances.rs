@@ -615,7 +615,8 @@ pub fn converge_zfs_arc(
 
 /// Converges the pool ([`pool_order`]), the ZFS ARC cap (on ZFS pools), the bridge, the egress
 /// proxy, the guard ACL, the project, and its default profile. Answers whether anything changed.
-pub fn converge(host: &Host) -> Result<bool, String> {
+/// `full` re-applies the egress ruleset even when the live table holds the file's digest.
+pub fn converge(host: &Host, full: bool) -> Result<bool, String> {
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let nested = std::process::Command::new("systemd-detect-virt")
         .args(["--container", "--quiet"])
@@ -680,7 +681,7 @@ pub fn converge(host: &Host) -> Result<bool, String> {
     if !extra.is_empty() && admit(&host.bridge, extra, "ufw")? {
         changes += 1;
     }
-    if egress::converge(&host.egress, &host.bridge, gateway, &cidr)? {
+    if egress::converge(&host.egress, &host.bridge, gateway, &cidr, full)? {
         changes += 1;
     }
     let gateway_ip = gateway

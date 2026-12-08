@@ -71,6 +71,8 @@ pub struct Run {
     apt_updated: bool,
     /// dpkg's installed packages, read once per run and again after an install.
     packages: Option<BTreeSet<String>>,
+    /// `node.converge` with `full`: steps that compare live state with a digest re-apply anyway.
+    full: bool,
 }
 
 /// An `orbit-host` failure as a step error.
@@ -95,6 +97,14 @@ fn owner(o: &Owned) -> Value {
 }
 
 impl Run {
+    /// A run for `node.converge`; `full` re-applies live state a digest says is in place.
+    pub fn new(full: bool) -> Self {
+        Self {
+            full,
+            ..Self::default()
+        }
+    }
+
     /// Runs `steps` in order. Returns one `{"step", "changed"}` entry per step.
     pub fn steps(&mut self, steps: &[Step]) -> Result<Vec<Value>, String> {
         let mut report = Vec::with_capacity(steps.len());
@@ -159,7 +169,7 @@ impl Run {
                 restart_when,
                 reload_when,
             } => self.service(unit, restart_when, reload_when),
-            Step::InstanceHost(host) => super::instances::converge(host),
+            Step::InstanceHost(host) => super::instances::converge(host, self.full),
             Step::InstanceImage(img) => super::instances::build_image(img),
             Step::DatabaseRemove { prefix, purge } => super::database::remove_all(prefix, *purge),
             Step::WaitHttp { url, secs } => wait_http(url, *secs).map(|()| false),
