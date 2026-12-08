@@ -142,6 +142,7 @@ impl Bus {
                     filter_subject: subject::orders(&self.prefix, node),
                     ack_policy: consumer::AckPolicy::Explicit,
                     ack_wait: ACK_WAIT,
+                    max_ack_pending: stream::ORDER_ACK_PENDING,
                     ..Default::default()
                 },
             )

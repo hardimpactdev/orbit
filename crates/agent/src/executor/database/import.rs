@@ -1,27 +1,21 @@
-//! `database.import`: one caller's PostgreSQL dump loaded into one empty managed database, as the database's owner,
-//! through sqlx. Ported from the old Orbit agent's `sql_load.rs` (`database.dump.load.start` and `.read`) on
-//! `feat/gateway-rust-migration`, without MySQL.
+//! `database.import`: one caller's PostgreSQL or MySQL dump loaded into one empty managed database, as the database's
+//! owner, through sqlx. Ported from the old Orbit agent's `sql_load.rs` on `feat/gateway-rust-migration`.
 //!
-//! Two actions, so that a long load never holds an action request:
-//!
-//! - `database.import` (short): checks the input, logs in as the owner, proves the database is the one Orbit recorded
-//!   and empty, opens the dump in the Gateway's JetStream object store, and only then answers `loading`. The load runs
-//!   on its own thread, keyed by the import key. A refusal before the load answers at once as a finished result.
-//! - `database.import_read`: answers `running`, `finished` with the result, or `lost` when no agent holds the load (the
-//!   agent restarted mid-load).
+//! One long order: the action checks the input, logs in as the owner, proves the database is the one Orbit recorded and
+//! empty, opens the dump through the Gateway's object relay, loads it and answers the result as the order's receipt. It
+//! runs on its own order task, which keeps the order alive with progress acknowledgements, so a load of up to an hour
+//! never holds up another order on the node. A refusal before the load answers with `database_state: unchanged`.
 //!
 //! The dump streams from the object store through the statement splitter into the session: no copy is held in memory
 //! or written to disk. Its size and SHA-256 must match what the Gateway admitted; a mismatch at the end fails the load
-//! before the commit. The load is one transaction with a hard limit of 3600 seconds, its rollback and recount included,
-//! so it always ends with a result. The result carries counts and an error code and line, never names, text or data.
+//! before the commit. The load is one transaction with a hard limit of [`LOAD_LIMIT`], its rollback and recount
+//! included, so it always ends with a result. The result carries counts and an error code and line, never names, text
+//! or data.
 
-use std::collections::HashMap;
 use std::io::{BufReader, Read};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, mpsc};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,17 +33,11 @@ use super::{privilege, session, valid_name_max};
 /// The largest dump the Gateway may store for one import, compressed or not.
 pub const DUMP_MAX: u64 = 4 * 1024 * 1024 * 1024;
 /// The load's hard limit from its start, rollback and recount included.
-const LOAD_LIMIT: Duration = Duration::from_secs(3600);
+const LOAD_LIMIT: Duration = orbit_proto::database_limits::IMPORT_LOAD;
 /// The part of the limit kept for the rollback and the recount.
 const RECOUNT: Duration = Duration::from_secs(60);
 /// How long one check (the login, a count, the dump's open) may take.
 const CHECK: Duration = Duration::from_secs(10);
-/// How long the start waits for the checks before the load: below the Gateway's 30-second action timeout.
-const START_WAIT: Duration = orbit_proto::database_limits::IMPORT_START;
-/// After the hard limit, a load without a result is lost.
-const LOST_AFTER: Duration = Duration::from_secs(120);
-/// How long a finished result stays.
-const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 /// PostgreSQL's statement cap (one protocol message is at most 1 GB).
 const PG_CAP: usize = 256 * 1024 * 1024;
 /// How many object chunks wait between the download and the load.
@@ -87,11 +75,6 @@ impl Drop for StartInput {
     fn drop(&mut self) {
         self.password.zeroize();
     }
-}
-
-#[derive(Deserialize)]
-struct ReadInput {
-    import: String,
 }
 
 /// The load's public result, as Orbit's import line had it.
@@ -139,21 +122,6 @@ fn file_refused() -> Answer {
 
 fn login_failed() -> Answer {
     Answer::refused("login_failed")
-}
-
-/// One running or finished load in this agent.
-struct Load {
-    result: Mutex<Option<Value>>,
-    hard: Instant,
-    abandoned: AtomicBool,
-}
-
-static LOADS: LazyLock<Mutex<HashMap<String, Arc<Load>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-enum Begin {
-    Loading,
-    Refused(Answer),
 }
 
 /// An import key: the 32 lowercase hex digits the Gateway gave the import.
@@ -238,17 +206,9 @@ fn check(input: &StartInput) -> Result<Driver, String> {
     Ok(driver)
 }
 
-fn state_dir(ctx: &Context) -> PathBuf {
-    Path::new(&ctx.roles.state).join("database-imports")
-}
-
-fn state_file(dir: &Path, key: &str) -> PathBuf {
-    dir.join(format!("{key}.json"))
-}
-
-/// Starts one load. A refusal before the load (the login, the database's identity, a database with tables, the dump)
-/// answers here as a finished result with `database_state: unchanged`; otherwise the answer is `{"state": "loading"}`.
-pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
+/// Loads one dump and answers its result. A refusal before the load (the login, the database's identity, a database
+/// with tables, the dump) answers with `database_state: unchanged`.
+pub fn import(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: StartInput = serde_json::from_value(params.clone()).map_err(|_| {
         "params must hold import, address, database, username, password and dump".to_string()
     })?;
@@ -261,28 +221,6 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
         prefix: ctx.subject_prefix.clone(),
         node: ctx.node.clone(),
     };
-    let dir = state_dir(ctx);
-    if LOADS
-        .lock()
-        .map_err(|_| busy())?
-        .contains_key(&input.import)
-        || state_file(&dir, &input.import).exists()
-    {
-        return Ok(json!({"state": "loading"}));
-    }
-    prune(&dir);
-    let load = Arc::new(Load {
-        result: Mutex::new(None),
-        hard: Instant::now() + LOAD_LIMIT,
-        abandoned: AtomicBool::new(false),
-    });
-    let key = input.import.clone();
-    LOADS
-        .lock()
-        .map_err(|_| busy())?
-        .insert(key.clone(), Arc::clone(&load));
-    let (sender, receiver) = mpsc::channel();
-    let worker = Arc::clone(&load);
     let address = session::address(&json!({"address": input.address}))?;
     let port = input.port.unwrap_or(match driver {
         Driver::Pgsql => ctx.roles.postgres_port,
@@ -293,102 +231,7 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
         address,
         port,
     };
-    let thread_key = key.clone();
-    let spawned = std::thread::Builder::new()
-        .name("database-import".to_owned())
-        .spawn(move || {
-            let answer = run_load(&input, target, &source, &sender, &worker);
-            record(&dir, &thread_key, &worker, &answer);
-        });
-    if spawned.is_err() {
-        LOADS.lock().map_err(|_| busy())?.remove(&key);
-        return Err("database.import_start_failed: the load thread could not start".into());
-    }
-    match receiver.recv_timeout(START_WAIT) {
-        Ok(Begin::Loading) => Ok(json!({"state": "loading"})),
-        Ok(Begin::Refused(answer)) => Ok(json!({"state": "finished", "result": answer.json()})),
-        Err(_) => {
-            load.abandoned.store(true, Ordering::SeqCst);
-            Err("database.import_login_failed: the load's checks did not end in time".into())
-        }
-    }
-}
-
-/// Reads one load: `running`, `finished` with its result, or `lost`.
-pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let input: ReadInput = serde_json::from_value(params.clone())
-        .map_err(|_| "params must hold only the import key".to_string())?;
-    if !valid_key(&input.import) {
-        return Err("params.import must be 32 lowercase hex digits".into());
-    }
-    let held = LOADS
-        .lock()
-        .map_err(|_| busy())?
-        .get(&input.import)
-        .cloned();
-    if let Some(load) = held {
-        if let Some(result) = load.result.lock().map_err(|_| busy())?.clone() {
-            return Ok(json!({"state": "finished", "result": result}));
-        }
-        if Instant::now() < load.hard + LOST_AFTER {
-            return Ok(json!({"state": "running"}));
-        }
-        return Ok(json!({"state": "lost"}));
-    }
-    match std::fs::read(state_file(&state_dir(ctx), &input.import))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    {
-        Some(result) if result.is_object() => Ok(json!({"state": "finished", "result": result})),
-        _ => Ok(json!({"state": "lost"})),
-    }
-}
-
-fn busy() -> String {
-    "database.import_state_unavailable: the load registry is unavailable".into()
-}
-
-/// Keeps the result in memory and on disk (root only), for a read after an agent restart.
-fn record(dir: &Path, key: &str, load: &Load, answer: &Answer) {
-    let value = answer.json();
-    if let Ok(mut slot) = load.result.lock() {
-        *slot = Some(value.clone());
-    }
-    let _ = std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir);
-    let temporary = dir.join(format!("{key}.json.tmp"));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, value.to_string().as_bytes()))
-        .and_then(|()| std::fs::rename(&temporary, state_file(dir, key)));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-}
-
-/// Removes finished results older than a week.
-fn prune(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > KEEP);
-        if old {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+    Ok(run_load(&input, target, &source, Instant::now() + LOAD_LIMIT).json())
 }
 
 /// The dump as the object store streams it: chunks from a download thread, checked against the admitted size and
@@ -816,18 +659,8 @@ async fn load_items(session: &mut Session, dump: &mut Dump) -> Result<(), Stop> 
     Ok(())
 }
 
-/// The load on its own thread and runtime. Answers the final result; `sender` gets the refusal or `Loading` first.
-fn run_load(
-    input: &StartInput,
-    target: Target,
-    source: &DumpSource,
-    sender: &mpsc::Sender<Begin>,
-    load: &Load,
-) -> Answer {
-    let refuse = |answer: Answer| {
-        let _ = sender.send(Begin::Refused(answer.clone()));
-        answer
-    };
+/// The load on the order's thread, on a runtime of its own; `hard` bounds it all. Answers the final result.
+fn run_load(input: &StartInput, target: Target, source: &DumpSource, hard: Instant) -> Answer {
     let Ok(answer) = session::block_on(async {
         let opened = tokio::time::timeout(
             CHECK,
@@ -835,7 +668,7 @@ fn run_load(
         )
         .await;
         let Ok(Ok(mut session)) = opened else {
-            return refuse(login_failed());
+            return login_failed();
         };
         let owner = input.username.as_str();
         let database = input.database.as_str();
@@ -843,29 +676,24 @@ fn run_load(
             tokio::time::timeout(CHECK, session.identity(owner, database)).await
         else {
             session.close().await;
-            return refuse(login_failed());
+            return login_failed();
         };
         let Ok(Some(before)) = tokio::time::timeout(CHECK, session.tables(database)).await else {
             session.close().await;
-            return refuse(login_failed());
+            return login_failed();
         };
         if before != 0 {
             session.close().await;
-            return refuse(Answer::not_empty(before));
+            return Answer::not_empty(before);
         }
-        let deadline = load.hard.checked_sub(RECOUNT).unwrap_or(load.hard);
+        let deadline = hard.checked_sub(RECOUNT).unwrap_or(hard);
         let Ok((object, read)) = open_object(source, &input.dump, deadline) else {
             session.close().await;
-            return refuse(file_refused());
+            return file_refused();
         };
-        if load.abandoned.load(Ordering::SeqCst) {
-            session.close().await;
-            return refuse(login_failed());
-        }
-        let _ = sender.send(Begin::Loading);
-        load_and_count(input, target, object, read, session, &identity, load).await
+        load_and_count(input, target, object, read, session, &identity, hard).await
     }) else {
-        return refuse(login_failed());
+        return login_failed();
     };
     answer
 }
@@ -906,12 +734,11 @@ async fn load_and_count(
     read: Arc<AtomicU64>,
     mut session: Session,
     identity: &Identity,
-    load: &Load,
+    hard: Instant,
 ) -> Answer {
     let mut dump = splitter(input, target.driver, object, identity);
-    let deadline =
-        tokio::time::Instant::from_std(load.hard.checked_sub(RECOUNT).unwrap_or(load.hard));
-    let hard = tokio::time::Instant::from_std(load.hard);
+    let deadline = tokio::time::Instant::from_std(hard.checked_sub(RECOUNT).unwrap_or(hard));
+    let hard = tokio::time::Instant::from_std(hard);
     let is_pg = matches!(session, Session::Pg(_));
     let work = async {
         if is_pg {
@@ -1207,40 +1034,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_import_reads_as_lost() {
-        let ctx = ctx();
-        assert_eq!(
-            read(&ctx, &json!({"import": "ffffffffffffffffffffffffffffffff"})),
-            Ok(json!({"state": "lost"}))
-        );
-        assert!(read(&ctx, &json!({"import": "../etc"})).is_err());
-    }
-
-    #[test]
-    fn a_finished_result_survives_a_restart() {
-        let ctx = ctx();
-        let dir = state_dir(&ctx);
-        let load = Load {
-            result: Mutex::new(None),
-            hard: Instant::now(),
-            abandoned: AtomicBool::new(false),
-        };
-        let key = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-        record(&dir, key, &load, &Answer::not_empty(1));
-        assert_eq!(
-            read(&ctx, &json!({"import": key})),
-            Ok(
-                json!({"state": "finished", "result": {"outcome":"not_empty","database_state":"unchanged","tables":1}})
-            )
-        );
-        let _ = std::fs::remove_dir_all(&ctx.roles.state);
-    }
-
-    #[test]
     fn an_import_needs_the_nats_connection() {
         let ctx = ctx();
         assert_eq!(
-            start(&ctx, &params()),
+            import(&ctx, &params()),
             Err("the agent has no NATS connection for the dump".into())
         );
     }

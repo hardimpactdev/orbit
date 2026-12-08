@@ -7,6 +7,11 @@
 //! Gateway resent it after a restart) is left for the run in progress, which sends the receipt. An
 //! order to a node that is down waits in the stream until its agent pulls it, unless it expired
 //! first. Each phase of a whole action goes out as progress on `<prefix>.agent.<node>.progress`.
+//!
+//! Each order runs on its own task, at most [`SLOTS`] at once, so a long order (a database import of up to an hour)
+//! holds one slot and never holds up the others. The consumer lets [`stream::ORDER_ACK_PENDING`] orders wait for their
+//
+//! acknowledgement, well above the slots.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -25,12 +30,25 @@ use super::{
     node_remove, progress,
 };
 
-/// How often a running action tells JetStream it still works on the order.
-const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+/// How often a running action tells JetStream it still works on the order, at most: a third of the consumer's
+/// acknowledgement wait when that is shorter ([`progress_every`]).
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 /// How long the agent waits before it looks for its consumer again; the Gateway makes it.
 const CONSUMER_WAIT: Duration = Duration::from_secs(2);
 /// Orders running at once.
-const SLOTS: usize = 8;
+const SLOTS: usize = stream::ORDER_SLOTS;
+
+/// Runs one opened order: [`dispatch`] in the agent, a stand-in in tests.
+pub type Runner = fn(&Context, &ActionRequest) -> ActionResult;
+
+/// The progress acknowledgement interval for a consumer whose acknowledgement wait is `ack_wait`: [`PROGRESS_EVERY`],
+/// or a third of `ack_wait` when that is shorter, so two acknowledgements may be lost before JetStream sends the
+/// order again.
+fn progress_every(ack_wait: Duration) -> Duration {
+    (ack_wait / 3)
+        .min(PROGRESS_EVERY)
+        .max(Duration::from_millis(100))
+}
 
 /// Where this node reads orders and writes receipts.
 #[derive(Clone)]
@@ -68,6 +86,11 @@ impl Running {
 
 /// Pulls and runs orders until the connection ends.
 pub async fn run(bus: Bus, ctx: Arc<Context>) -> anyhow::Result<()> {
+    run_with(bus, ctx, dispatch).await
+}
+
+/// [`run`] with `runner` carrying out each order.
+pub async fn run_with(bus: Bus, ctx: Arc<Context>, runner: Runner) -> anyhow::Result<()> {
     let js = jetstream::new(bus.client.clone());
     let consumer_name = stream::node_consumer(&bus.node);
     let orders = stream::orders(&bus.prefix);
@@ -84,7 +107,9 @@ pub async fn run(bus: Bus, ctx: Arc<Context>) -> anyhow::Result<()> {
             }
         }
     };
-    tracing::info!(consumer = %consumer_name, "pulling orders");
+    let mut consumer = consumer;
+    let alive = progress_every(consumer.info().await?.config.ack_wait);
+    tracing::info!(consumer = %consumer_name, ?alive, "pulling orders");
     let slots = Arc::new(tokio::sync::Semaphore::new(SLOTS));
     // One message per pull: an order is taken only when a slot can run it.
     let mut messages = consumer
@@ -100,7 +125,7 @@ pub async fn run(bus: Bus, ctx: Arc<Context>) -> anyhow::Result<()> {
         let message = message.map_err(|e| anyhow::anyhow!("pull orders: {e}"))?;
         let (bus, js, ctx) = (bus.clone(), js.clone(), Arc::clone(&ctx));
         tokio::spawn(async move {
-            handle(&bus, &js, &ctx, message).await;
+            handle(&bus, &js, &ctx, message, runner, alive).await;
             drop(permit);
         });
     }
@@ -112,6 +137,8 @@ async fn handle(
     js: &jetstream::Context,
     ctx: &Arc<Context>,
     message: jetstream::Message,
+    runner: Runner,
+    alive: Duration,
 ) {
     let order: Order = match serde_json::from_slice(&message.payload) {
         Ok(order) => order,
@@ -152,7 +179,8 @@ async fn handle(
             }
             Ok(params) => {
                 tracing::info!(id = %order.id, kind = %order.kind, "order");
-                let (result, swap) = execute(bus, ctx, &message, &order, params).await;
+                let (result, swap) =
+                    execute(bus, ctx, &message, &order, params, runner, alive).await;
                 let stored = bus.journal.put(&order.id, &order.kind, &result);
                 bus.running.release(&order.id);
                 if let Err(err) = stored {
@@ -229,6 +257,8 @@ async fn execute(
     message: &jetstream::Message,
     order: &Order,
     params: serde_json::Value,
+    runner: Runner,
+    every: Duration,
 ) -> (ActionResult, Option<agent_install::swap::Plan>) {
     let req = ActionRequest {
         id: Uuid::new_v4(),
@@ -245,10 +275,10 @@ async fn execute(
                 let _ = phases_tx.send(p);
             }),
         );
-        (dispatch(&ctx, &req), agent_install::take_pending())
+        (runner(&ctx, &req), agent_install::take_pending())
     });
     let subject = subject::progress(&bus.prefix, &bus.node);
-    let mut alive = tokio::time::interval(PROGRESS_EVERY);
+    let mut alive = tokio::time::interval(every);
     alive.tick().await;
     loop {
         tokio::select! {
@@ -316,6 +346,180 @@ async fn publish_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_beats_well_inside_the_acknowledgement_wait() {
+        assert_eq!(progress_every(Duration::from_secs(30)), PROGRESS_EVERY);
+        assert_eq!(
+            progress_every(Duration::from_millis(1500)),
+            Duration::from_millis(500)
+        );
+    }
+
+    /// A `nats-server -js` from `ORBIT_TEST_NATS_SERVER` on a port of its own choosing, stopped when dropped.
+    struct Nats {
+        _server: tokio::process::Child,
+        url: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Nats {
+        async fn start() -> Option<Self> {
+            let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
+                eprintln!("ORBIT_TEST_NATS_SERVER is not set; skipping the nats-server run");
+                return None;
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let ports = dir.path().join("ports");
+            std::fs::create_dir(&ports).unwrap();
+            let server = tokio::process::Command::new(binary)
+                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+                .arg(dir.path().join("js"))
+                .arg("--ports_file_dir")
+                .arg(&ports)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            for _ in 0..100 {
+                let found = std::fs::read_dir(&ports)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .find_map(|entry| {
+                        let ports: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+                        ports["nats"][0].as_str().map(str::to_owned)
+                    });
+                if let Some(url) = found {
+                    return Some(Self {
+                        _server: server,
+                        url,
+                        _dir: dir,
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("nats-server wrote no ports file");
+        }
+    }
+
+    static IMPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// An import that loads for 6 s; every other order answers at once.
+    fn slow_import(_: &Context, req: &ActionRequest) -> ActionResult {
+        if req.kind == action::DATABASE_IMPORT {
+            IMPORTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(6));
+            return ActionResult::success(req.id, serde_json::json!({"outcome": "ok"}));
+        }
+        ActionResult::success(req.id, serde_json::json!({"kind": req.kind}))
+    }
+
+    /// Through a real JetStream with a 1.5 s acknowledgement wait: an import that loads four times as long keeps its
+    /// order alive with progress acknowledgements and is never sent again, while a ping sent after it on the same node
+    /// runs and answers first.
+    #[tokio::test]
+    async fn a_long_import_keeps_its_order_alive_while_another_order_runs() {
+        let Some(nats) = Nats::start().await else {
+            return;
+        };
+        let (prefix, node) = ("orbit", "n1");
+        let client = async_nats::connect(&nats.url).await.unwrap();
+        let js = jetstream::new(client.clone());
+        let queue = |name: String, subject: String| jetstream::stream::Config {
+            name,
+            subjects: vec![subject],
+            retention: jetstream::stream::RetentionPolicy::WorkQueue,
+            ..Default::default()
+        };
+        let orders = js
+            .create_stream(queue(stream::orders(prefix), subject::orders_all(prefix)))
+            .await
+            .unwrap();
+        js.create_stream(queue(
+            stream::receipts(prefix),
+            subject::receipts_all(prefix),
+        ))
+        .await
+        .unwrap();
+        orders
+            .create_consumer(jetstream::consumer::pull::Config {
+                durable_name: Some(stream::node_consumer(node)),
+                filter_subject: subject::orders(prefix, node),
+                ack_policy: jetstream::consumer::AckPolicy::Explicit,
+                ack_wait: Duration::from_millis(1500),
+                max_ack_pending: stream::ORDER_ACK_PENDING,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut receipts = client
+            .subscribe(subject::receipts(prefix, node))
+            .await
+            .unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let seal = Arc::new(SealKey::generate());
+        let bus = Bus {
+            client: client.clone(),
+            prefix: prefix.into(),
+            node: node.into(),
+            journal: Journal::open(journal_dir.path()).unwrap(),
+            changed: Arc::default(),
+            running: Running::default(),
+            seal: Arc::clone(&seal),
+        };
+        let ctx = Arc::new(crate::executor::tests::ctx());
+        tokio::spawn(run_with(bus, ctx, slow_import));
+        let send = async |id: &str, kind: &str| {
+            let order = Order::sealed(
+                id.into(),
+                kind.into(),
+                node,
+                &serde_json::json!({}),
+                Utc::now() + chrono::TimeDelta::minutes(1),
+                &seal.public(),
+            )
+            .unwrap();
+            js.publish(
+                subject::orders(prefix, node),
+                serde_json::to_vec(&order).unwrap().into(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        };
+        let started = std::time::Instant::now();
+        send("op-1.database.import.0", action::DATABASE_IMPORT).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        send("op-2.ping.0", action::PING).await;
+        let next = async |receipts: &mut async_nats::Subscriber| {
+            let message = tokio::time::timeout(Duration::from_secs(20), receipts.next())
+                .await
+                .expect("a receipt arrives")
+                .unwrap();
+            serde_json::from_slice::<Receipt>(&message.payload).unwrap()
+        };
+        let first = next(&mut receipts).await;
+        assert_eq!(first.order, "op-2.ping.0", "the ping waited for the import");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Three acknowledgement waits into the load, the import is still delivered once and pending.
+        tokio::time::sleep(Duration::from_millis(4500).saturating_sub(started.elapsed())).await;
+        let mut consumer: jetstream::consumer::PullConsumer = js
+            .get_consumer_from_stream(stream::node_consumer(node), stream::orders(prefix))
+            .await
+            .unwrap();
+        let info = consumer.info().await.unwrap();
+        assert_eq!(info.num_ack_pending, 1, "the import is still running");
+        assert_eq!(info.num_redelivered, 0, "the import's order came back");
+        let second = next(&mut receipts).await;
+        assert_eq!(second.order, "op-1.database.import.0");
+        assert!(second.result.ok);
+        assert!(started.elapsed() >= Duration::from_secs(6));
+        assert_eq!(IMPORTS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn an_order_runs_once_at_a_time() {

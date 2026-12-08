@@ -230,8 +230,8 @@ pub mod database_limits {
     pub const VALKEY_IO: Duration = Duration::from_secs(5);
     /// Valkey's wait for reloaded ACL users to answer after a restart.
     pub const VALKEY_ACL_SETTLE: Duration = Duration::from_secs(12);
-    /// The wait for an import's load thread to start or refuse.
-    pub const IMPORT_START: Duration = Duration::from_secs(20);
+    /// An import's hard limit from the load's start, its rollback and recount included.
+    pub const IMPORT_LOAD: Duration = Duration::from_secs(3600);
 }
 
 pub mod action {
@@ -273,12 +273,11 @@ pub mod action {
     pub const DATABASE_SERVER_DESTROY: &str = "database_server.destroy";
     /// Params `{"slug", "address", "port", "password", "default_open", "users"}`. Closes a Valkey server's default user to require its password.
     pub const DATABASE_SERVER_CLOSE: &str = "database_server.close";
-    /// Params `{"import", "address", "database", "username", "password", "dump": {"bucket", "name", "size", "sha256"}}`.
-    /// Starts loading a PostgreSQL dump from the JetStream object store into an empty database, as its owner.
-    /// Answers `{"state": "loading"}`, or `{"state": "finished", "result"}` for a refusal before the load.
+    /// Params `{"import", "driver", "address", "port", "database", "username", "password", "dump": {"bucket", "name",
+    /// "size", "sha256"}}`. Loads a PostgreSQL or MySQL dump from the node's in-bucket into an empty database, as its
+    /// owner, within [`database_limits::IMPORT_LOAD`](super::database_limits::IMPORT_LOAD). One long order: the agent
+    /// keeps it alive with progress acknowledgements and answers the load's result as the receipt.
     pub const DATABASE_IMPORT: &str = "database.import";
-    /// Params `{"import"}`. Answers `{"state": "running" | "finished" | "lost", "result"?}` for one import.
-    pub const DATABASE_IMPORT_READ: &str = "database.import_read";
     /// Params `{"address", "database", "username", "password", "sql"}`. One statement as the connection's login; answers
     /// `{"row_count", "truncated"}`.
     pub const DATABASE_WRITE: &str = "database.write";
@@ -471,7 +470,6 @@ pub mod action {
         DATABASE_SERVER_DESTROY,
         DATABASE_SERVER_CLOSE,
         DATABASE_IMPORT,
-        DATABASE_IMPORT_READ,
         DATABASE_WRITE,
         WEBSOCKET_APP_ROTATE,
         WEBSOCKET_RUNTIME_READ,
@@ -706,6 +704,21 @@ pub mod stream {
 
     /// The durable consumer the Gateway reads every receipt from.
     pub const GATEWAY_RECEIPTS: &str = "gateway-receipts";
+
+    /// Orders one agent runs at once, each on its own task. A long order (a database import) holds one slot.
+    pub const ORDER_SLOTS: usize = 8;
+
+    /// How many of a node's orders may be delivered and not yet acknowledged: well above [`ORDER_SLOTS`], so a long
+    /// order that keeps sending progress acknowledgements never stops the server from delivering the next one.
+    pub const ORDER_ACK_PENDING: i64 = 64;
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_running_order_never_blocks_delivery_of_the_next() {
+            assert!(super::ORDER_ACK_PENDING > i64::try_from(super::ORDER_SLOTS).unwrap());
+        }
+    }
 }
 
 /// One whole action for one node, as the Gateway publishes it on the orders stream. The id is the

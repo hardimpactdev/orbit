@@ -860,7 +860,6 @@ struct ActionBody {
 /// neither its params nor its answer hold a secret, which the Operation would store. Every other kind is refused.
 pub(super) const DEBUG_ACTIONS: &[&str] = &[
     action::PING,
-    action::DATABASE_IMPORT_READ,
     action::INSTANCE_SLEEP,
     action::INSTANCE_WAKE,
     action::INSTANCE_ACTIVITY,

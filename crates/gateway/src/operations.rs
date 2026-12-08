@@ -69,10 +69,15 @@ pub const RELEASE_ENVIRONMENT_MARGIN: Duration = Duration::from_secs(2 * 60);
 /// without the password.
 pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// How long the Gateway waits for a database read (a call), `database.write` and `database.import`: a login,
-/// a statement at its 25 s limit with its session setup, prepare and rollback, or an import's 20 s
-/// start.
+/// How long the Gateway waits for a database read (a call) and `database.write`: a login and a statement at its
+/// 25 s limit with its session setup, prepare and rollback.
 pub const DATABASE_SQL_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long the Gateway waits for a `database.import` order: the load's hard limit
+/// ([`orbit_proto::database_limits::IMPORT_LOAD`], its rollback and recount included) and two minutes to pull the
+/// order and send the receipt.
+pub const DATABASE_IMPORT_ACTION_TIMEOUT: Duration =
+    orbit_proto::database_limits::IMPORT_LOAD.saturating_add(Duration::from_secs(120));
 
 /// How long the Gateway waits for `database_user.create`: three logins and the role, grant and
 /// check statements, each at its 30 s limit.
@@ -140,7 +145,8 @@ pub fn action_timeout(kind: &str) -> Duration {
             ATTACH_ACTION_TIMEOUT
         }
         action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
-        action::DATABASE_WRITE | action::DATABASE_IMPORT => DATABASE_SQL_ACTION_TIMEOUT,
+        action::DATABASE_WRITE => DATABASE_SQL_ACTION_TIMEOUT,
+        action::DATABASE_IMPORT => DATABASE_IMPORT_ACTION_TIMEOUT,
         action::DATABASE_USER_CREATE => DATABASE_USER_ACTION_TIMEOUT,
         action::DATABASE_SERVER_DESTROY | action::DATABASE_SERVER_CLOSE => {
             DATABASE_SERVER_CHANGE_ACTION_TIMEOUT
@@ -1297,7 +1303,7 @@ mod tests {
             | rpc::kind::DATABASE_SCHEMA
             | rpc::kind::DATABASE_QUERY
             | action::DATABASE_WRITE => sql(1, 5, l::SQL_STATEMENT),
-            action::DATABASE_IMPORT => l::IMPORT_START,
+            action::DATABASE_IMPORT => l::IMPORT_LOAD,
             // Admin login, wrong-password probe and the user's own login; role, grants, checks.
             action::DATABASE_USER_CREATE => sql(3, 16, l::ADMIN_STATEMENT),
             // The container, the legacy PostgreSQL container's inspect and removal, the firewall.

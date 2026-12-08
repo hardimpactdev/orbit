@@ -1,7 +1,10 @@
-//! `database:import`: the caller uploads a PostgreSQL dump (`pg_dump` plain format, `.sql` or gzipped) as the request
-//! body; the Gateway streams it into the server node's in-bucket `<prefix>-in-<node>` ([`crate::objects`]), which only
-//! that node reads (through the Gateway's object relay), computing its SHA-256 and size as it goes, then starts `database.import` on the server's node and polls `database.import_read` until the
-//! load ends. The object is deleted at the end, whatever the outcome.
+//! `database:import`: the caller uploads a PostgreSQL or MySQL dump (`.sql` or gzipped) as the request body; the
+//! Gateway streams it into the server node's in-bucket `<prefix>-in-<node>` ([`crate::objects`]), which only that node
+//! reads (through the Gateway's object relay), computing its SHA-256 and size as it goes, then sends one long
+//! `database.import` order. The agent loads the dump on its own order task, keeps the order alive with progress
+//! acknowledgements, and answers the load's result as the receipt. The job holds the server fence, the database and the
+//! object until the receipt arrives or the import's budget is spent; the object is deleted at the end, whatever the
+//! outcome.
 //!
 //! The Operation's result and error codes follow Orbit's `DatabaseImport::outcome`: success answers
 //! `{"exit_code": 0, "bytes_read", "tables"}`; a refusal or failure is `database.not_empty`,
@@ -12,7 +15,7 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -41,10 +44,6 @@ use crate::{
 
 /// The largest dump one import takes, compressed or not: the agent's `DUMP_MAX`.
 pub const DUMP_MAX: u64 = 4 * 1024 * 1024 * 1024;
-/// How often the Gateway reads a running load (the agent's contract).
-const POLL: Duration = Duration::from_secs(2);
-/// The agent ends every load within 3600 s; after that and a margin a load without a result is lost.
-const LOAD_BUDGET: Duration = Duration::from_secs(3600 + 120);
 /// How long the upload may take. The route reads its body as a stream, so it lifts the framework's 2 MB body limit
 /// ([`LimitBody::none`]) and its 30-second timeout; [`DUMP_MAX`] bounds the body instead.
 pub(super) fn upload_timeout() -> Timeout {
@@ -235,7 +234,7 @@ pub(super) async fn import(
         }
     };
     operations::run(&state, op.clone(), move |s| async move {
-        let res = job(s, node, hold, object, import, params).await;
+        let res = job(s, node, hold, object, params).await;
         drop(claim);
         res
     });
@@ -264,70 +263,21 @@ async fn job(
     node: String,
     hold: Claim,
     object: String,
-    import: String,
     params: Value,
 ) -> JobResult {
-    let res = load(&state, &node, &import, params).await;
+    let res = load(&state, &node, params).await;
     crate::objects::delete(&state, crate::objects::Place::In(&node), &object).await;
     drop(hold);
     res
 }
 
-/// Starts the load and reads it every [`POLL`] until it ends. A read that fails is sent again until [`LOAD_BUDGET`] is
-/// spent (Orbit's read-load resend): the agent keeps loading meanwhile, so the job keeps the server fence, the hold and
-/// the dump until the agent reports the end or the budget runs out.
-async fn load(state: &AppState, node: &str, import: &str, params: Value) -> JobResult {
-    let started = Instant::now();
-    let mut answer =
-        Some(operations::send_action(state, node, action::DATABASE_IMPORT, params).await?);
-    let mut read_error = None;
-    loop {
-        if let Some(answer) = answer.take() {
-            match answer["state"].as_str() {
-                Some("finished") => return outcome(&answer["result"]),
-                Some("loading" | "running") => {}
-                Some("lost") => {
-                    return Err(
-                        "database.import_failed: no agent holds the load (database_state unknown)"
-                            .into(),
-                    );
-                }
-                _ => {
-                    return Err(
-                        "database.import_failed: the agent's answer is unreadable (database_state unknown)"
-                            .into(),
-                    );
-                }
-            }
-        }
-        if started.elapsed() > LOAD_BUDGET {
-            return Err(match read_error {
-                Some(err) => format!("database.import_failed: {err} (database_state unknown)"),
-                None => {
-                    "database.import_failed: the load did not end in time (database_state unknown)"
-                        .into()
-                }
-            });
-        }
-        tokio::time::sleep(POLL).await;
-        match operations::send_action(
-            state,
-            node,
-            action::DATABASE_IMPORT_READ,
-            json!({"import": import}),
-        )
+/// Sends the one `database.import` order and waits for its receipt, the load's result, within the import's budget
+/// ([`operations::DATABASE_IMPORT_ACTION_TIMEOUT`]).
+async fn load(state: &AppState, node: &str, params: Value) -> JobResult {
+    let result = operations::send_action(state, node, action::DATABASE_IMPORT, params)
         .await
-        {
-            Ok(read) => {
-                answer = Some(read);
-                read_error = None;
-            }
-            Err(err) => {
-                tracing::warn!(%err, %import, "read database import; sending again");
-                read_error = Some(err);
-            }
-        }
-    }
+        .map_err(|err| format!("database.import_failed: {err} (database_state unknown)"))?;
+    outcome(&result)
 }
 
 /// Orbit's `DatabaseImport::outcome` for the agent's result.
@@ -403,50 +353,40 @@ mod tests {
         assert_eq!(empty.sniff().await, Ok(None));
     }
 
-    /// The agent starts the load, its first read is lost on the way, and the next one reports the end.
-    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    fn flaky_reads(kind: &str, _params: &Value) -> Result<Value, String> {
+    fn loading_agent_answer(kind: &str, _params: &Value) -> Result<Value, String> {
         match kind {
-            action::DATABASE_IMPORT => Ok(json!({"state": "loading"})),
-            action::DATABASE_IMPORT_READ
-                if READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 =>
-            {
-                Err("node db did not answer in time".into())
-            }
-            action::DATABASE_IMPORT_READ => Ok(json!({
-                "state": "finished",
-                "result": {"outcome": "ok", "database_state": "done", "bytes_read": 9, "tables": 2},
+            action::DATABASE_IMPORT => Ok(json!({
+                "outcome": "ok", "database_state": "done", "exit_code": 0, "bytes_read": 9, "tables": 2,
             })),
             _ => Ok(json!({})),
         }
     }
 
-    fn flaky_reads_app() -> Application {
+    fn loading_agent() -> Application {
         crate::app::testing_with(|s| {
-            let agent = crate::bus::fake::Agent::new(flaky_reads);
+            let agent = crate::bus::fake::Agent::new(loading_agent_answer);
             s.bus = std::sync::Arc::new(
                 crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
             );
         })
     }
 
-    /// One failed read neither ends the import nor lets go of the load the agent still runs.
-    #[laravel::test(app = flaky_reads_app)]
-    async fn a_failed_read_is_sent_again_while_the_load_runs(app: Application) {
+    /// The import is one order; its receipt is the load's result.
+    #[laravel::test(app = loading_agent)]
+    async fn an_import_is_one_order_answered_by_its_receipt(app: Application) {
         let s = state(&app).await;
         let agent = s.bus.agent().unwrap().clone();
         super::super::tests::active_agent_pg_server(&agent).await;
-        let out = load(&s, "db", "0123456789abcdef0123456789abcdef", json!({}))
-            .await
-            .unwrap();
+        let out = load(&s, "db", json!({})).await.unwrap();
         assert_eq!(out, json!({"exit_code": 0, "bytes_read": 9, "tables": 2}));
-        let reads = agent
-            .runs()
-            .into_iter()
-            .filter(|r| r.kind == action::DATABASE_IMPORT_READ)
-            .count();
-        assert_eq!(reads, 2);
+        let kinds: Vec<_> = agent.runs().into_iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [action::DATABASE_IMPORT]);
+        let order = &agent.wire_orders()[0].order;
+        let budget = order.expires_at - chrono::Utc::now();
+        assert!(
+            budget.to_std().unwrap() > orbit_proto::database_limits::IMPORT_LOAD,
+            "the order outlives the load: {budget}"
+        );
     }
 
     #[test]

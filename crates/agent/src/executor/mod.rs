@@ -85,8 +85,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_DESTROY => database::destroy(ctx, &req.params),
         action::DATABASE_USER_CREATE => database::user_create(ctx, &req.params),
         action::DATABASE_SERVER_DESTROY => database::server_destroy(ctx, &req.params),
-        action::DATABASE_IMPORT => database::import::start(ctx, &req.params),
-        action::DATABASE_IMPORT_READ => database::import::read(ctx, &req.params),
+        action::DATABASE_IMPORT => database::import::import(ctx, &req.params),
         action::DATABASE_WRITE => database::read::write(&req.params),
         action::WEBSOCKET_REGISTRY_APPLY => websocket::registry_apply(ctx, &req.params),
         action::WEBSOCKET_APP_ROTATE => websocket::app_rotate(ctx, &req.params),
@@ -347,10 +346,6 @@ pub(crate) mod tests {
             (
                 "database.import",
                 "params must hold import, address, database, username, password and dump",
-            ),
-            (
-                "database.import_read",
-                "params must hold only the import key",
             ),
             (
                 "database.write",

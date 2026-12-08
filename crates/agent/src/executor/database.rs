@@ -16,8 +16,8 @@
 //! - `database_user.create`: a SQL login with exact grants on one database, or an update of it.
 //! - `database_server.destroy`: the server container goes through `orbit_docker`; its data volume
 //!   stays (Orbit's `operation-database-server-destroy` workflow).
-//! - `database.import` and `database.import_read` ([`import`]), `database.read` and
-//!   `database.write` ([`read`]): one sqlx session as the connection's own login.
+//! - `database.import` ([`import`]), `database.write` and the read calls ([`read`]): one sqlx session as the
+//!   connection's own login.
 
 mod destroy;
 mod dump;
