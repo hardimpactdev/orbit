@@ -273,6 +273,32 @@ class FleetTransportTest(unittest.TestCase):
 
 
 class RunnerExecutionTest(unittest.TestCase):
+    def test_project_fixture_destroys_dependents_before_releasing_repository(self):
+        slug = 'proof-cleanup'
+        instances = [
+            {'id': 1, 'project': slug, 'kind': 'development', 'default': True},
+            {'id': 2, 'project': slug, 'kind': 'development', 'default': False},
+            {'id': 3, 'project': slug, 'kind': 'production', 'default': False},
+        ]
+        destroyed = {'status': 202, 'operation': {'status': 'succeeded'}}
+        fleet = FakeFleet(responses=[
+            {'status': 201, 'body': {'data': {'slug': slug}}},
+            {'status': 200},
+            {'status': 200, 'body': {'data': instances}},
+            destroyed, destroyed, destroyed,
+            {'status': 200},
+        ])
+        with tempfile.TemporaryDirectory() as evidence:
+            run = runner.Run(fleet, None, evidence, target='app-dev')
+            self.assertEqual(steps.project_fixture(run, {'as': 'proj', 'slug': slug}), [])
+            steps.cleanup(run)
+            self.assertTrue((Path(evidence) / 'fixture-cleanup-7.json').exists())
+        deleted = [call['path'] for call in fleet.api_calls if call['method'] == 'DELETE']
+        self.assertEqual(deleted, [
+            '/api/v1/instances/3', '/api/v1/instances/2', '/api/v1/instances/1',
+            f'/api/v1/projects/{slug}',
+        ])
+
     def test_mcp_and_api_case_execution(self):
         fake = FakeFleet(responses=[
             {

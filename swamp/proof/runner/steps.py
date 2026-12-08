@@ -834,7 +834,7 @@ class ProjectCleanup:
         record_evidence(self.run, 'fixture-cleanup', call, reply)
         return reply
 
-    def finish(self, timeout):
+    def finish(self, _timeout):
         project_path = f'projects/{self.project}'
         current = self.request('GET', project_path)
         if current['status'] == 404:
