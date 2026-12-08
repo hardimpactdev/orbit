@@ -64,28 +64,28 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, validation]
-    summary: Invalid slug, unsupported driver, port 0, or unknown field returns 422 validation_failed with no Operation.
+    summary: Invalid slug, unsupported driver, port 0, or unknown field returns 422 validation.failed with no Operation.
     act:
       - api:
           method: POST
           path: database-servers
           body: {slug: "BAD_SLUG", node: app-dev}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: database-servers
           body: {slug: proof-oracle, node: app-dev, driver: oracle}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: database-servers
           body: {slug: proof-bad-port, node: app-dev, port: 0}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: database-servers
           body: {slug: proof-extra, node: app-dev, unknown_field: 1}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -104,7 +104,7 @@ cases:
           method: POST
           path: database-servers
           body: {slug: app-dev-pg, node: app-dev}
-          expect: {status: 409, code: [database.server_slug_conflict, database.server_busy], request: none}
+          expect: {status: 409, code: database.server_slug_conflict, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

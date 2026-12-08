@@ -30,7 +30,7 @@ cases:
     exclusive: true
     covers: [main, succeeded, not-empty, client-commands-refused]
     timeout: 600
-    summary: Importing a plain SQL dump populates an empty PostgreSQL database; re-importing refuses database.not_empty; psql meta-commands fail database.import_file_refused.
+    summary: A plain PostgreSQL dump loads once. A second load fails with database.not_empty, and unsupported psql meta-commands fail with database.import_failed.
     setup:
       - api:
           method: POST
@@ -91,7 +91,8 @@ cases:
             status: 202
             operation:
               - {path: status, equals: failed}
-              - {path: error, contains: database.import_file_refused}
+              - {path: error, contains: database.import_failed}
+              - {path: error, contains: "database_state empty"}
     expect:
       - api:
           method: GET

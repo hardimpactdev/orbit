@@ -42,12 +42,12 @@ cases:
           method: POST
           path: database-connections/fixture-dev/users
           body: {username: "9bad", password: "proof-password-1"}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: database-connections/fixture-dev/users
           body: {username: reader1, password: ""}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: database-connections/fixture-dev/users

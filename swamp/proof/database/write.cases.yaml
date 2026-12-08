@@ -25,12 +25,12 @@ cases:
           method: POST
           path: database-connections/fixture-dev/query
           body: {write: true}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: database-connections/fixture-dev/query
           body: {sql: "SELECT 1", write: "maybe"}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -94,8 +94,8 @@ cases:
           method: POST
           path: database-connections/proof-w/query
           body: {sql: "SELECT id, label FROM proof_items"}
-          operation_seconds: 120
           expect:
-            status: 202
-            operation:
-              - {path: status, equals: succeeded}
+            status: 200
+            request: none
+            json:
+              - {path: data.rows, equals: [{id: "1", label: alpha}]}

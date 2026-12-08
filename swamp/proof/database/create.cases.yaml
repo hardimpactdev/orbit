@@ -70,17 +70,17 @@ cases:
           method: POST
           path: database-connections
           body: {slug: "BAD_SLUG", server: app-dev-pg}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: database-connections
           body: {slug: proof-locale, server: app-dev-pg, locale: en_US.UTF-8}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: database-connections
           body: {slug: proof-tp, server: app-dev-pg, test_processes: 2}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: database-connections

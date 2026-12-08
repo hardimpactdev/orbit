@@ -14,23 +14,33 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, validation]
-    summary: PATCH /api/v1/database-servers/{slug} refuses missing/false require_password (database.require_password_required) and unknown fields (validation_failed).
+    summary: PATCH /api/v1/database-servers/{slug} refuses missing or false require_password and unknown fields with validation.failed.
     act:
       - api:
           method: PATCH
           path: database-servers/app-dev-pg
           body: {}
-          expect: {status: 422, code: database.require_password_required, request: none}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: error.details.require_password, type: array, min_len: 1}
       - api:
           method: PATCH
           path: database-servers/app-dev-pg
           body: {require_password: false}
-          expect: {status: 422, code: database.require_password_required, request: none}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: error.details.require_password, type: array, min_len: 1}
       - api:
           method: PATCH
           path: database-servers/app-dev-pg
           body: {require_password: true, extra: 1}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
