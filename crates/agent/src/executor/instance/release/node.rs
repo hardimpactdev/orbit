@@ -1679,6 +1679,8 @@ mod tests {
         queries: BTreeMap<String, Value>,
         calls: Vec<RecordedCall>,
         refuse_graceful_stop: bool,
+        /// Managed networks by name, with the bridge's CIDR (`10.253.0.1/24`).
+        networks: BTreeMap<String, String>,
     }
 
     struct FakeIncus {
@@ -1809,6 +1811,64 @@ mod tests {
         fn calls(&self) -> Vec<RecordedCall> {
             self.state.lock().expect("state").calls.clone()
         }
+
+        fn insert_network(&self, name: &str, cidr: &str) {
+            self.state
+                .lock()
+                .expect("state")
+                .networks
+                .insert(name.to_owned(), cidr.to_owned());
+        }
+
+        /// `incus import` of an exported container, as Incus validates its bridged NICs on a managed network
+        /// (`nicBridged.validateConfig`): a reserved `ipv4.address` must lie in the network's subnet and must not be
+        /// reserved by another container on it.
+        fn import_instance(&self, project: &str, name: &str, doc: Value) -> Result<(), String> {
+            let mut state = self.state.lock().expect("state");
+            for (device, nic) in doc["expanded_devices"].as_object().into_iter().flatten() {
+                let (Some(network), Some(ip)) =
+                    (nic["network"].as_str(), nic["ipv4.address"].as_str())
+                else {
+                    continue;
+                };
+                let cidr = state
+                    .networks
+                    .get(network)
+                    .ok_or_else(|| format!("network {network} not found"))?;
+                if !in_subnet(ip, cidr) {
+                    return Err(format!(
+                        "device {device}: IP address {ip} is not within network {network} subnet {cidr}"
+                    ));
+                }
+                let taken = state.docs.values().any(|(other, _)| {
+                    other["expanded_devices"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .any(|(_, n)| n["network"] == network && n["ipv4.address"] == ip)
+                });
+                if taken {
+                    return Err(format!(
+                        "device {device}: IP address {ip} is already reserved on network {network}"
+                    ));
+                }
+            }
+            let key = format!("/1.0/instances/{name}?project={project}");
+            state.docs.insert(key, (doc, 1));
+            Ok(())
+        }
+    }
+
+    fn in_subnet(ip: &str, cidr: &str) -> bool {
+        let (Some((net, bits)), Ok(ip)) = (cidr.split_once('/'), ip.parse::<std::net::Ipv4Addr>())
+        else {
+            return false;
+        };
+        let (Ok(net), Ok(bits)) = (net.parse::<std::net::Ipv4Addr>(), bits.parse::<u32>()) else {
+            return false;
+        };
+        let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+        u32::from(ip) & mask == u32::from(net) & mask
     }
 
     fn handle_incus(
@@ -2265,22 +2325,26 @@ mod tests {
         );
     }
 
-    /// A container imported from another node reserves that node's address: the import drops it from its own `eth0`
-    /// and keeps every other key, and a repeat changes nothing.
+    /// A transfer between nodes on different bridge subnets: Incus refuses to import a NIC that reserves an address
+    /// outside the destination's subnet, or one reserved there already. The export drops the reservation on the source
+    /// first ([`incus::unpin_address`], keeping every other key), so the destination accepts the NIC; a repeat changes
+    /// nothing.
     #[test]
-    fn unpin_address_drops_only_the_reserved_address() {
-        let fake = FakeIncus::new();
-        let socket = fake.socket();
-        let eth0 = json!({
-            "type": "nic",
-            "name": "eth0",
-            "network": "orbitinst0",
-            "security.acls": "orbit-instances,orbit-instance-4",
-            "ipv4.address": "10.253.7.20",
-        });
-        fake.insert_instance(
-            "orbit-dev",
-            "instance-4",
+    fn an_export_without_its_reserved_address_imports_on_another_subnet() {
+        let source = FakeIncus::new();
+        let destination = FakeIncus::new();
+        source.insert_network("orbitinst0", "10.253.0.1/24");
+        destination.insert_network("orbitinst0", "10.253.2.1/24");
+        let eth0 = |ip: &str| {
+            json!({
+                "type": "nic",
+                "name": "eth0",
+                "network": "orbitinst0",
+                "security.acls": "orbit-instances,orbit-instance-4",
+                "ipv4.address": ip,
+            })
+        };
+        let container = |eth0: Value| {
             json!({
                 "name": "instance-4",
                 "status": "Stopped",
@@ -2288,10 +2352,27 @@ mod tests {
                 "devices": {"eth0": eth0},
                 "expanded_config": {},
                 "expanded_devices": {"eth0": eth0},
-            }),
-        );
+            })
+        };
+        source.insert_instance("orbit-dev", "instance-4", container(eth0("10.253.0.20")));
+
+        // The pinned export is refused on the other subnet, and on the same subnet where another container holds it.
+        let pinned = source.doc("orbit-dev", "instance-4").unwrap();
+        let err = destination
+            .import_instance("orbit-dev", "instance-4", pinned.clone())
+            .unwrap_err();
+        assert!(err.contains("not within network"), "{err}");
+        let same_subnet = FakeIncus::new();
+        same_subnet.insert_network("orbitinst0", "10.253.0.1/24");
+        same_subnet.insert_instance("orbit-dev", "instance-9", container(eth0("10.253.0.20")));
+        let err = same_subnet
+            .import_instance("orbit-dev", "instance-4", pinned)
+            .unwrap_err();
+        assert!(err.contains("already reserved"), "{err}");
+
+        let socket = source.socket();
         incus::unpin_address(Some(&socket), "orbit-dev", "instance-4").expect("unpin");
-        let doc = fake.doc("orbit-dev", "instance-4").unwrap();
+        let doc = source.doc("orbit-dev", "instance-4").unwrap();
         assert!(
             doc["devices"]["eth0"].get("ipv4.address").is_none(),
             "{doc}"
@@ -2301,10 +2382,13 @@ mod tests {
             "orbit-instances,orbit-instance-4"
         );
         assert_eq!(doc["devices"]["eth0"]["network"], "orbitinst0");
-        let puts = fake.calls().iter().filter(|c| c.method == "PUT").count();
+        destination
+            .import_instance("orbit-dev", "instance-4", doc)
+            .expect("the unpinned export imports on the destination's subnet");
+        let puts = source.calls().iter().filter(|c| c.method == "PUT").count();
         incus::unpin_address(Some(&socket), "orbit-dev", "instance-4").expect("repeat");
         assert_eq!(
-            fake.calls().iter().filter(|c| c.method == "PUT").count(),
+            source.calls().iter().filter(|c| c.method == "PUT").count(),
             puts
         );
     }

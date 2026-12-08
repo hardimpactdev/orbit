@@ -832,7 +832,7 @@ fn teardown(
     if steps.is_empty() {
         return Ok(json!([]));
     }
-    power::ensure_awake(ctx, id)?;
+    power::ensure_awake(ctx, id, None)?;
     let mark = pull_file(
         project,
         name,

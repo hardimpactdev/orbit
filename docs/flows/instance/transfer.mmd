@@ -40,13 +40,15 @@ sequenceDiagram
     GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders · <op>.instance.transfer-export.0
     %%> What it does:
     %%> - wakes a frozen container through the power path (power lock, memory restore, swap limits closed, marker removed), stops it (downtime starts), discards power state
+    %%> - drops the address `eth0` reserves on the source's bridge: Incus refuses to import a NIC that reserves an address outside the destination's subnet or one in use there
     %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) to JetStream object store `orbit-transfers`
     S-->>GW: Receipt · sha256 · bytes
     GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
     %%> What it does:
-    %%> - reads object from `orbit-transfers`, verifies SHA-256 and byte length, and imports the container
+    %%> - reads object from `orbit-transfers`, verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
     %%> - before the first start, writes the destination's bridge gateway and Mailpit port into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
-    %%> - drops the address the container reserved on the source's bridge, starts it through the power path, and reserves the address the destination's bridge gives it
+    %%> - starts it through the power path and reserves the address the destination's bridge gives it
+    %%> - when the import or a later step fails, removes the container and the ACL this import made
     D-->>GW: Receipt · container · address
     GW->>D: instance.wake order<br/><op>.instance.wake.0 · wait up to 120 s
     D-->>GW: Receipt · ready
@@ -74,7 +76,7 @@ sequenceDiagram
       end
       GW->>S: instance.transfer_restore order<br/><op>.instance.transfer-restore.0 · wake or start source container
       %%> What it does:
-      %%> - wakes a frozen source or boots a stopped one through the power path
+      %%> - wakes a frozen source or boots a stopped one through the power path, reserving its recorded `address` before a boot (`instance.address_changed` when it comes up with another)
       GW->>S: instance.wake order<br/><op>.instance.wake.rollback-wake · hold_marker
       opt units rendered for another domain
         GW->>S: process.create order per stale unit<br/><op>.rollback-dev-env-<process> · start

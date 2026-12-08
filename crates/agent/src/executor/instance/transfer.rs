@@ -93,19 +93,22 @@ async fn store(
     .map_err(|e| format!("transfer bucket: {e}"))
 }
 
-/// Brings the source container to Stopped for its export. A container that is not stopped wakes through the power path
-/// first: a Frozen one is restored and unfrozen under the power lock, its swap limits closed and its asleep marker
-/// removed, so nothing of its sleep goes into the export. Then it stops.
-fn stop_for_export(
+/// Brings the source container to Stopped for its export and drops the address its NIC reserves. A container that is
+/// not stopped wakes through the power path first: a Frozen one is restored and unfrozen under the power lock, its swap
+/// limits closed and its asleep marker removed, so nothing of its sleep goes into the export. Then it stops. The reserved
+/// address belongs to this node's bridge, and Incus refuses to import a NIC that reserves an address outside the
+/// destination's subnet or one in use there; `instance.transfer_restore` reserves it again when the source comes back.
+fn ready_for_export(
     status: &str,
     wake: impl FnOnce() -> Result<(), String>,
     stop: impl FnOnce() -> Result<(), String>,
+    unpin: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    if status == "Stopped" {
-        return Ok(());
+    if status != "Stopped" {
+        wake()?;
+        stop()?;
     }
-    wake()?;
-    stop()
+    unpin()
 }
 
 /// Params [`ExportParams`]. Answers `{transfer, sha256, bytes}`.
@@ -122,10 +125,11 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
     let name = container_name(p.instance_id);
     let instance =
         incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
-    stop_for_export(
+    ready_for_export(
         &instance.status,
         || super::power::wake_headless(ctx, p.instance_id),
         || incus::ensure(&project, &name, 120, json!({"state": "stopped"})).map(|_| ()),
+        || incus::unpin_address(None, &project, &name),
     )?;
     power_discard(ctx, p.instance_id)?;
     let file = archive(ctx, &p.transfer)?;
@@ -208,44 +212,47 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         if sha256 != p.sha256 || bytes != p.bytes {
             return Err("instance.transfer_archive_mismatch: the received export is not the one that was sent".into());
         }
-        // Ensure the Instance's own ACL exists on the destination before import/start: the exported container's eth0
-        // names it (`16de962`), and `instance.connection_environment` populates its egress rules right after import.
-        super::attach::own_acl(
+        // The Instance's own ACL exists on the destination before the import: the exported container's eth0 names it
+        // (`16de962`), and `instance.connection_environment` fills its egress rules right after. The export reserves
+        // no address (see [`ready_for_export`]), so Incus accepts its NIC on this node's bridge.
+        let imported = super::attach::own_acl(
             &ctx.roles,
             p.instance_id,
             &std::collections::BTreeSet::new(),
-        )?;
-        incus::command(
-            MOVE_SECONDS,
-            &[
-                "incus",
-                "import",
-                "--project",
-                &project,
-                "--storage",
-                &pool,
-                &file_arg,
-                &name,
-            ],
-        )?;
+        )
+        .and_then(|_| {
+            incus::command(
+                MOVE_SECONDS,
+                &[
+                    "incus",
+                    "import",
+                    "--project",
+                    &project,
+                    "--storage",
+                    &pool,
+                    &file_arg,
+                    &name,
+                ],
+            )
+            .map(drop)
+        });
         // The container names the source node's bridge gateway and Mailpit port: it gets this node's before the first
-        // start, so it boots with them. The imported Conn proxy listens on the source node's address; it moves too. Its
-        // NIC reserves an address of the source node's bridge: it goes, and the container reserves the one this node's
-        // bridge gives it.
-        let published = super::rebind::rewrite(&ctx.roles, &project, &name, p.web.as_ref())
-            .and_then(|()| incus::unpin_address(None, &project, &name))
+        // start, so it boots with them. The imported Conn proxy listens on the source node's address; it moves too.
+        // Then the container reserves the address this node's bridge gives it.
+        let started = imported
+            .and_then(|()| super::rebind::rewrite(&ctx.roles, &project, &name, p.web.as_ref()))
             .and_then(|()| match &p.conn {
                 Some(conn) => super::conn::publish(&project, &name, conn),
                 None => Ok(()),
-            });
-        let started = published
-            .and_then(|()| super::power::ensure_awake(ctx, p.instance_id))
+            })
+            .and_then(|()| super::power::ensure_awake(ctx, p.instance_id, None))
             .and_then(|()| address(&project, &name))
             .and_then(|a| super::pin_address(&project, &name, &a).map(|()| a));
         match started {
             Ok(address) => Ok(json!({"container": name, "address": address})),
             Err(e) => {
-                // Only the container this import made goes; the export stays in the bucket for a retry.
+                // What this import made goes, whichever step failed: the container (none existed before) and the
+                // Instance's ACL. The export stays in the bucket for a retry.
                 let _ = incus::ensure(
                     &project,
                     &name,
@@ -269,11 +276,20 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     result
 }
 
-/// Params `{instance_id, transfer}`. Wakes or starts the exported source container again through the power path and
-/// drops the export. Answers
-/// `{container, address}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreParams {
+    instance_id: u64,
+    transfer: String,
+    /// The address the Gateway records for the source container. The export dropped its reservation; a boot reserves it
+    /// again and refuses (`instance.address_changed`) when the container comes up with another.
+    address: String,
+}
+
+/// Params [`RestoreParams`]. Wakes or starts the exported source container again through the power path, at its
+/// recorded address, and drops the export. Answers `{container, address}`.
 pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: ExportParams = parse(params)?;
+    let p: RestoreParams = parse(params)?;
     if !valid_transfer(&p.transfer) {
         return Err("params.transfer is 8 to 64 letters, digits, - or _".into());
     }
@@ -283,7 +299,7 @@ pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> 
         return Err(format!("container {name} not found"));
     }
     // The power path wakes a Frozen container (a failure before the export stopped it) and boots a Stopped one.
-    super::power::ensure_awake(ctx, p.instance_id)?;
+    super::power::ensure_awake(ctx, p.instance_id, Some(&p.address))?;
     let address = address(&project, &name)?;
     if let Some(nats) = &ctx.nats {
         let _ = nats.runtime.block_on(async {
@@ -526,16 +542,17 @@ mod tests {
     use super::*;
 
     /// A Frozen or Running source wakes through the power path before it stops; a Stopped one is left as it is; a
-    /// failed wake stops nothing.
+    /// failed wake stops nothing. Every export drops the NIC's reserved address last, so the destination's Incus
+    /// accepts the NIC on its own bridge.
     #[test]
-    fn the_export_wakes_a_sleeping_source_through_power_before_it_stops() {
+    fn the_export_wakes_a_sleeping_source_and_drops_its_reserved_address() {
         for (status, expected) in [
-            ("Frozen", vec!["wake", "stop"]),
-            ("Running", vec!["wake", "stop"]),
-            ("Stopped", vec![]),
+            ("Frozen", vec!["wake", "stop", "unpin"]),
+            ("Running", vec!["wake", "stop", "unpin"]),
+            ("Stopped", vec!["unpin"]),
         ] {
             let events = std::cell::RefCell::new(Vec::new());
-            stop_for_export(
+            ready_for_export(
                 status,
                 || {
                     events.borrow_mut().push("wake");
@@ -545,22 +562,42 @@ mod tests {
                     events.borrow_mut().push("stop");
                     Ok(())
                 },
+                || {
+                    events.borrow_mut().push("unpin");
+                    Ok(())
+                },
             )
             .unwrap();
             assert_eq!(*events.borrow(), expected, "{status}");
         }
-        let stopped = std::cell::Cell::new(false);
-        let err = stop_for_export(
+        let touched = std::cell::Cell::new(false);
+        let err = ready_for_export(
             "Frozen",
             || Err("instance.container_frozen_unmanaged".into()),
             || {
-                stopped.set(true);
+                touched.set(true);
+                Ok(())
+            },
+            || {
+                touched.set(true);
                 Ok(())
             },
         )
         .unwrap_err();
         assert_eq!(err, "instance.container_frozen_unmanaged");
-        assert!(!stopped.get());
+        assert!(!touched.get());
+    }
+
+    /// A restore carries the recorded address: the export dropped its reservation.
+    #[test]
+    fn restore_params_require_the_recorded_address() {
+        let p: RestoreParams =
+            parse(&json!({"instance_id": 3, "transfer": "operation-1", "address": "10.253.0.30"}))
+                .unwrap();
+        assert_eq!(p.address, "10.253.0.30");
+        assert!(
+            parse::<RestoreParams>(&json!({"instance_id": 3, "transfer": "operation-1"})).is_err()
+        );
     }
 
     #[test]

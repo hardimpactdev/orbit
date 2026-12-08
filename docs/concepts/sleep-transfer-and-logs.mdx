@@ -37,11 +37,11 @@ An Instance container can be powered off when you want to stop its workload with
 
 A transfer moves a development Instance's container, with everything in it, to another `app-dev` node. The Instance keeps its ID and Project.
 
-1. The source node stops the container and exports it to Orbit's transfer store. The Instance is unavailable from here until the Route moves.
-2. The destination node downloads the export, checks its SHA-256 digest and size before importing the container, and starts it. The container drops the address it reserved on the source, reserves the new address it gets on the destination, and its egress proxy, trusted web proxy and mail path point at the destination node. Every boot of a development container writes the node's own egress proxy and mail path into it first, so a container made from an image built elsewhere also uses its own node.
+1. The source node stops the container, drops the address it reserves on the source's bridge, and exports it to Orbit's transfer store. The Instance is unavailable from here until the Route moves.
+2. The destination node downloads the export, checks its SHA-256 digest and size before importing the container, and starts it. The container reserves the new address it gets on the destination, and its egress proxy, trusted web proxy and mail path point at the destination node. Every boot of a development container writes the node's own egress proxy and mail path into it first, so a container made from an image built elsewhere also uses its own node.
 3. Orbit waits until the Instance serves on the destination, the Route moves to the destination, and the source container is removed.
 
-If the move fails before the Route switches, the source container starts again, Orbit waits until it serves, and the export is dropped. An export is at most 16 GiB, and an export that is never imported is deleted after a day. Snapshots, such as a default Instance's seed snapshots, do not move.
+If the move fails before the Route switches, the source container starts again at its recorded address, Orbit waits until it serves, and the export is dropped. An export is at most 16 GiB, and an export that is never imported is deleted after a day. Snapshots, such as a default Instance's seed snapshots, do not move.
 
 ## Logs
 

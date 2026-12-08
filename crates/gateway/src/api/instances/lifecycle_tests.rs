@@ -1059,6 +1059,13 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
             ]),
             "{name}: {ran:?}"
         );
+        // The export dropped the source NIC's reservation: the restore carries the recorded address to reserve again.
+        let restore = agent
+            .runs()
+            .into_iter()
+            .find(|r| r.kind == action::INSTANCE_TRANSFER_RESTORE && r.params["transfer"] == name)
+            .unwrap();
+        assert_eq!(restore.params["address"], "10.253.0.20", "{name}");
         assert_eq!(
             idb::get(id).await.unwrap().unwrap().power,
             "awake",

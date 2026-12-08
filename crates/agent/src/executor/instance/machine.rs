@@ -675,7 +675,7 @@ impl Machine for Container<'_> {
             }
             start_container(&self.project, &self.name, unshift.as_deref())
         } else {
-            super::power::ensure_awake(self.ctx, self.id)
+            super::power::ensure_awake(self.ctx, self.id, None)
         }
     }
 

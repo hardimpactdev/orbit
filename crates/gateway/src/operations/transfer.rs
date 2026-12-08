@@ -380,7 +380,8 @@ async fn roll_back(
             &plan.source,
             action::INSTANCE_TRANSFER_RESTORE,
             "rollback-restore",
-            json!({"instance_id": plan.instance_id, "transfer": plan.transfer}),
+            // The export dropped the source NIC's reservation: the restore reserves the recorded address again.
+            json!({"instance_id": plan.instance_id, "transfer": plan.transfer, "address": plan.address}),
         )
         .await?;
         record_step(STEP_ROLLBACK_RESTORE, &json!({})).await?;

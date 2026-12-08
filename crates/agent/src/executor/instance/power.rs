@@ -216,9 +216,10 @@ fn wake_container(
 
 /// Wakes an existing development container through `orbit_power` (unfreezing a Frozen container, or discarding stale
 /// sleep state, booting a Stopped one and removing its asleep marker) without requiring the app's HTTP port to answer,
-/// then waits until systemd inside the container is ready.
-pub fn ensure_awake(ctx: &Context, instance_id: u64) -> Result<(), String> {
-    let _ = wake_container(ctx, instance_id, WebProbe::NotConfigured, None, None)?;
+/// then waits until systemd inside the container is ready. `pin` names the address a boot reserves and must keep, as
+/// [`wake`]'s `address` does.
+pub fn ensure_awake(ctx: &Context, instance_id: u64, pin: Option<&str>) -> Result<(), String> {
+    let _ = wake_container(ctx, instance_id, WebProbe::NotConfigured, None, pin)?;
     wait_systemd(&project(&ctx.roles), &container_name(instance_id))
 }
 
