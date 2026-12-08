@@ -983,6 +983,40 @@ fn an_absolute_link_in_the_root_is_taken_from_the_root() {
 }
 
 #[test]
+fn a_dot_dot_link_in_the_root_resolves_while_other_renames_run() {
+    // The kernel answers `EAGAIN` to a `..` resolved inside a root while any rename runs on the Node; that is no timeout.
+    let fake = ready_fake(0);
+    let root = into_root(&fake);
+    std::fs::rename(root.path().join("var/lib/incus"), root.path().join("real"))
+        .expect("the folder moved");
+    std::os::unix::fs::symlink("../../real", root.path().join("var/lib/incus")).expect("the link");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let churn = {
+        let stop = Arc::clone(&stop);
+        let scratch = tempfile::tempdir().expect("a scratch folder");
+        std::thread::spawn(move || {
+            let (a, b) = (scratch.path().join("a"), scratch.path().join("b"));
+            std::fs::write(&a, "").expect("a file");
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::rename(&a, &b).expect("a rename");
+                std::fs::rename(&b, &a).expect("a rename");
+            }
+        })
+    };
+    let reads: Vec<_> = (0..200)
+        .map(|_| {
+            instance_read(&in_root(&fake, root.path()))
+                .map_err(|failure| (failure.code, failure.detail))
+        })
+        .collect();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    churn.join().expect("the renames");
+    for read in reads {
+        assert!(matches!(read, Ok(InstanceRead::Present { .. })), "{read:?}");
+    }
+}
+
+#[test]
 fn socket_root_refuses_a_proc_magic_link() {
     // `/proc/self/root` is a magic link to the Node's own root: through it the socket would leave any root.
     let fake = ready_fake(0);
@@ -1272,7 +1306,7 @@ fn devices_reads_within_one_deadline_of_at_most_60_seconds() {
     assert_eq!(crate::read::devices_budget(30), 30);
     // Each answer comes within the deadline, but the read's three answers together outlast it: one deadline spans the read.
     let fake = Fake::instance(&devised(), &[("s1", "2026-11-30T09:00:00Z", json!({}))]);
-    *fake.pause.lock().expect("pause") = std::time::Duration::from_millis(450);
+    *fake.pause.lock().expect("pause") = std::time::Duration::from_millis(350);
     let mut order = fake.order();
     order["timeout_seconds"] = json!(1);
     order["devices"] = json!(true);

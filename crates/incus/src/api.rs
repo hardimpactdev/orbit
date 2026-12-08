@@ -273,10 +273,11 @@ impl NodeSystem {
         } else {
             OFlags::empty()
         };
+        let deadline = self.deadline;
         std::thread::spawn(move || {
             let _ = sender.send(match root {
                 None => UnixStream::connect(socket),
-                Some(root) => connect_in_root(&root, &socket, final_link),
+                Some(root) => connect_in_root(&root, &socket, final_link, deadline),
             });
         });
         receiver
@@ -287,18 +288,31 @@ impl NodeSystem {
 
 /// Resolves `socket` inside `root` with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, so every link, absolute or with
 /// `..`, stays under `root`, and a `/proc` magic link fails. It connects through `/proc/self/fd/<fd>` of what it resolved.
+///
+/// The kernel answers `EAGAIN` when a rename or mount anywhere on the Node runs while it resolves a `..` inside the root, as
+/// it cannot then prove the `..` stayed inside. That is no failure of the socket: the resolution is tried again until
+/// `deadline`, and an `EAGAIN` still left then is a timeout.
 fn connect_in_root(
     root: &OwnedFd,
     socket: &Path,
     final_link: OFlags,
+    deadline: Instant,
 ) -> std::io::Result<UnixStream> {
-    let resolved = rustix::fs::openat2(
-        root,
-        socket,
-        OFlags::PATH | OFlags::CLOEXEC | final_link,
-        Mode::empty(),
-        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
-    )?;
+    let resolved = loop {
+        match rustix::fs::openat2(
+            root,
+            socket,
+            OFlags::PATH | OFlags::CLOEXEC | final_link,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        ) {
+            Err(rustix::io::Errno::AGAIN) if Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            Err(rustix::io::Errno::AGAIN) => return Err(std::io::ErrorKind::TimedOut.into()),
+            resolved => break resolved?,
+        }
+    };
     if final_link.contains(OFlags::NOFOLLOW)
         && rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&resolved)?.st_mode)
             != rustix::fs::FileType::Socket
