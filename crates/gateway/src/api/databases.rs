@@ -2670,6 +2670,8 @@ mod tests {
         assert!(!res.to_string().contains("secret-pw"));
         crate::api::tests::assert_operations_hold_none_of(&["secret-pw"]).await;
         assert_eq!(res["data"]["input"]["read_only"], true);
+        // The server is fenced until that Operation ends; a create before then is `operation.target_busy`.
+        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         // A replication login is read-only even when the caller leaves read_only out.
         let (status, res) = call(
             &s,
