@@ -401,6 +401,84 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn activity_rejects_an_aborted_request_body(app: Application) {
+        use axum::{
+            body::{Body, Bytes, to_bytes},
+            extract::ConnectInfo,
+            http::Request,
+        };
+        use std::{convert::Infallible, io, net::SocketAddr};
+
+        async fn send(
+            mut router: impl axum::ServiceExt<
+                Request<Body>,
+                Response = axum::response::Response,
+                Error = Infallible,
+            >,
+            request: Request<Body>,
+        ) -> axum::response::Response {
+            router.call(request).await.unwrap()
+        }
+
+        let s = state(&app).await;
+        let path = "/api/v1/github/app/install";
+        let (status, registration) = call(
+            &s,
+            Method::POST,
+            path,
+            Some(json!({"name": "Custom App", "gateway_url": "https://gw.example"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{registration}");
+        let registration = crate::db::github::registration().await.unwrap().unwrap();
+        let body = Body::from_stream(futures::stream::iter([
+            Ok(Bytes::from_static(b"{\"name\":")),
+            Err(io::Error::other("fixture stream failure")),
+        ]));
+        let request_id = "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81";
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("host", "gw.example")
+            .header("content-type", "application/json")
+            .header("content-length", "20")
+            .header("x-orbit-request-id", request_id)
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))))
+            .body(body)
+            .unwrap();
+        let response = send(app.into_router(), request).await;
+        let saved = crate::db::github::registration().await.unwrap().unwrap();
+        assert_eq!(saved.name, registration.name);
+        assert!(
+            saved.state_hash == registration.state_hash,
+            "registration was replaced"
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["x-orbit-request-id"], request_id);
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["code"], "bad_request");
+        assert!(!error.to_string().contains("fixture"));
+
+        let listed = activities(&s, &format!("?request_id={request_id}")).await;
+        let rows = listed["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["command"], "github:app:install");
+        assert_eq!(rows[0]["status"], "failed");
+        assert_eq!(rows[0]["error_code"], "bad_request");
+        assert!(rows[0]["message"].is_null());
+        let (status, shown) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/activities/{}", rows[0]["id"]),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        assert!(shown["data"]["properties"]["input"].is_null());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn audit_keeps_only_approved_input_fields(app: Application) {
         let s = state(&app).await;
         for (path, method, command, input, kept) in [

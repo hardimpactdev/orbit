@@ -13,6 +13,8 @@ The Gateway audits HTTP API commands and recognized MCP tool calls under the sam
 
 Changes and failures are recorded, including calls refused at admission. Successful reads are sampled once per 60 seconds per command, caller address, and path. Successful `activity:list` and `activity:show` calls are omitted. For the request fields retained in each row, see [activity:show](/api/activity/show).
 
+If the Gateway fails to read a request body it collects for Activity, it returns `400 bad_request` and records the failed call. The command does not run.
+
 ## Filters
 
 | Field | Behavior |

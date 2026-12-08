@@ -6,12 +6,15 @@ use axum::{
     body::Body,
     extract::{ConnectInfo, Query},
     http::{HeaderValue, Method, StatusCode},
+    response::IntoResponse,
 };
 use chrono::{DateTime, Utc};
 use laravel::http::{Next, Request, middleware};
 use serde_json::{Map, Value, json};
 
 use crate::db::{self, activities::NewActivity};
+
+use super::ApiError;
 
 include!(concat!(env!("OUT_DIR"), "/commands.rs"));
 
@@ -326,15 +329,26 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
             .is_some_and(|n| n <= LARGEST_RECORDED_BODY);
         if small && !input_fields(command).is_empty() {
             let body = std::mem::take(http.body_mut());
-            let bytes = axum::body::to_bytes(body, LARGEST_RECORDED_BODY as usize)
-                .await
-                .unwrap_or_default();
-            input = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            *http.body_mut() = Body::from(bytes);
+            match axum::body::to_bytes(body, LARGEST_RECORDED_BODY as usize).await {
+                Ok(bytes) => {
+                    input = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    *http.body_mut() = Body::from(bytes);
+                }
+                Err(_) => {
+                    body_error = Some(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        "Could not read the request body.",
+                    ));
+                }
+            }
         }
     }
 
-    let mut response = next.run(Request::from_http(http)).await.into_http();
+    let mut response = match body_error {
+        Some(error) => error.into_response(),
+        None => next.run(Request::from_http(http)).await.into_http(),
+    };
     set_request_id(response.headers_mut(), &request_id);
     let (Some((uri, params)), Some(command)) = (route, command) else {
         return laravel::http::Response::from_http(response);
@@ -358,6 +372,7 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
         request_id: &request_id,
         command,
         method: &method,
+    let mut body_error = None;
         path: &path,
         caller_node,
         caller_ip,
