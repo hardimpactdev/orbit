@@ -139,6 +139,35 @@ async fn a_managed_node_keeps_its_name_and_its_own_key(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn a_managed_node_after_credential_rotation_keeps_its_name_and_platform(app: Application) {
+    let state = state(&app).await;
+    node("n1", &[]).await;
+    let (nats_key, _) = crate::nats_auth::issue_node_key();
+    db::set_nats_key("n1", &nats_key).await.unwrap();
+    crate::presence::test_heartbeat("n1", Utc::now())
+        .await
+        .unwrap();
+    let (status, _) = call(&state, Method::POST, "/api/v1/nodes/n1/credentials", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated = db::get_node("n1").await.unwrap().unwrap();
+    assert!(rotated.seal_key.is_none());
+    assert_eq!(rotated.version.as_deref(), Some("0.1.0"));
+
+    for (body, code) in [
+        (json!({"platform": "macos"}), "node.platform_managed"),
+        (json!({"name": "n9"}), "node.rename_managed"),
+    ] {
+        let (status, res) = patch(&state, "n1", body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], code);
+    }
+    let current = db::get_node("n1").await.unwrap().unwrap();
+    assert_eq!(current.nats_key, rotated.nats_key);
+    assert_eq!(current.platform, "linux");
+    assert!(db::get_node("n9").await.unwrap().is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn a_wireguard_key_is_unique_and_never_the_hubs(app: Application) {
     let state = state(&app).await;
     node("hub", &["vpn"]).await;

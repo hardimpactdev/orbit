@@ -266,13 +266,8 @@ async fn update(
     }
     // Orbit's rule: enrollment observes a managed node's platform, so only a node whose agent never connected and that
     // holds no role takes one here.
-    if platform.is_some() && (current.seal_key.is_some() || !current.roles.is_empty()) {
-        return Err(ApiError::conflict(
-            "node.platform_managed",
-            format!(
-                "only an unmanaged node, whose agent never connected and that holds no role, takes a platform; node {node} is managed"
-            ),
-        ));
+    if platform.is_some() {
+        check_platform_change(&current)?;
     }
     let hub = |n: &db::Node| n.roles.iter().any(|r| r.role == "vpn");
     if let Some(k) = key {
@@ -314,14 +309,7 @@ async fn update(
                     "The Gateway's serving host cannot be renamed.",
                 ));
             }
-            if current.seal_key.is_some() {
-                return Err(ApiError::conflict(
-                    "node.rename_managed",
-                    format!(
-                        "node {node}'s agent connects as {node}: its name is the agent's NATS identity and stays"
-                    ),
-                ));
-            }
+            check_rename(&current)?;
             if db::get_node(new).await?.is_some() {
                 return Err(ApiError::validation(
                     "name",
@@ -343,16 +331,17 @@ async fn update(
     let settings_changed = settings.is_some();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
-        if let Some(p) = platform {
+        if name.is_some() || platform.is_some() {
+            // Presence intake can record the first check-in after the request read the node.
             let fresh = find_node(&current.name).await?;
-            if fresh.seal_key.is_some() || !fresh.roles.is_empty() {
-                return Err(ApiError::conflict(
-                    "node.platform_managed",
-                    format!(
-                        "only an unmanaged node, whose agent never connected and that holds no role, takes a platform; node {node} is managed"
-                    ),
-                ));
+            if platform.is_some() {
+                check_platform_change(&fresh)?;
             }
+            if name.is_some() {
+                check_rename(&fresh)?;
+            }
+        }
+        if let Some(p) = platform {
             sdb::set_platform(&current.name, p).await?;
         }
         if let Some(k) = key {
@@ -382,6 +371,32 @@ async fn update(
         reply["meta"] = json!({"skipped": "node.unchanged"});
     }
     Ok(Json(reply))
+}
+
+fn check_platform_change(node: &db::Node) -> ApiResult<()> {
+    if node.has_checked_in() || !node.roles.is_empty() {
+        return Err(ApiError::conflict(
+            "node.platform_managed",
+            format!(
+                "only an unmanaged node, whose agent never connected and that holds no role, takes a platform; node {} is managed",
+                node.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_rename(node: &db::Node) -> ApiResult<()> {
+    let name = &node.name;
+    if node.has_checked_in() {
+        return Err(ApiError::conflict(
+            "node.rename_managed",
+            format!(
+                "node {name}'s agent connects as {name}: its name is the agent's NATS identity and stays"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 async fn relocate(
