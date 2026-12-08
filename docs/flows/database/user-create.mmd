@@ -44,7 +44,7 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database_user.create<br/>&lt;op&gt;.database-user.create.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a sealed JetStream order with `driver`, private `address`, `port`, `root_password`, `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` on `orbit.agent.{node}.orders` (30 s timeout)
+    %%> - publishes a sealed JetStream order with `driver`, private `address`, `port`, `root_password`, `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user` on `orbit.agent.{node}.orders` (10-minute timeout)
     alt PostgreSQL (pgsql)
       opt replication enabled
         A->>PG: Check logical WAL level<br/>sqlx · SHOW wal_level

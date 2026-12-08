@@ -49,7 +49,7 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database.register<br/>&lt;op&gt;.database.register.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - reads the encrypted password from `operation_secrets` and publishes a sealed JetStream order on `orbit.agent.{node}.orders` (30 s timeout) with `driver`, private `address`, `port`, `root_password`, `database`, `username`, `password`, and `attempt`
+    %%> - reads the encrypted password from `operation_secrets` and publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, `root_password`, `database`, `username`, `password`, and `attempt`
     alt PostgreSQL (pgsql)
       A->>PG: Inspect role, memberships and database<br/>sqlx · pg_authid · pg_database
       %%> What it does:

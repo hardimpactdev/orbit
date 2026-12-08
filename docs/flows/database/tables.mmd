@@ -29,7 +29,7 @@ sequenceDiagram
     %% deviation: sealed NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) instead of plain NATS request/reply; agent dials PostgreSQL or MySQL (TLS) on server private address in READ ONLY tx (25 s)
     G->>E: Order database.read<br/>&lt;op&gt;.database.read.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes sealed JetStream order `database.read` (30 s timeout) with `driver`, server private `address`, `port`, owner login, and `mode`
+    %%> - publishes sealed JetStream order `database.read` (5-minute timeout) with `driver`, server private `address`, `port`, owner login, and `mode`
     %%> - agent runs fixed PostgreSQL or MySQL (TLS) catalog query in a `READ ONLY` transaction (25 s timeout), rolls back, caps at 500 rows / 64 KiB values / 15,000 B JSON, redacts owner password, and journals receipt on `orbit.agent.{node}.receipts` (`database.connect_failed` or `database.query_failed` on error)
     alt read ends during wait
       %% not built yet: inline 200 wait when read finishes quickly (built handler always returns 202 Accepted immediately)

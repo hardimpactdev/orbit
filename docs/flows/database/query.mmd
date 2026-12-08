@@ -41,7 +41,7 @@ sequenceDiagram
     alt read (write is false)
       G->>A: Order database.read<br/>&lt;op&gt;.database.read.0 on orbit.agent.{node}.orders · mode query
       %%> What it does:
-      %%> - publishes a sealed JetStream order with `driver`, server private `address`, `port`, owner login, `mode: "query"`, and `sql` (30 s timeout)
+      %%> - publishes a sealed JetStream order with `driver`, server private `address`, `port`, owner login, `mode: "query"`, and `sql` (5-minute timeout)
       Note over A: Check SQL rules<br/>1 statement · read allowlist · 16,384 bytes
       %%> Refuses before connecting:
       %%> - `validation.failed`, `database.sql_multiple_statements`, `database.write_required`, or `database.query_refused`
@@ -51,11 +51,11 @@ sequenceDiagram
       %%> - at most 500 rows, 64 KiB of values, 11,000 bytes of rows JSON, and 15,000 bytes total JSON; values as text or null; password redacted
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>columns · rows · row_count · truncated
       %%> Failure:
-      %%> - SQL validation codes, `database.connect_failed`, `database.query_failed`, or 30 s timeout
+      %%> - SQL validation codes, `database.connect_failed`, `database.query_failed`, or 5-minute timeout
     else write (write is true)
       G->>A: Order database.write<br/>&lt;op&gt;.database.write.0 on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream order with `driver`, server private `address`, `port`, owner login, and `sql` (30 s timeout)
+      %%> - publishes a sealed JetStream order with `driver`, server private `address`, `port`, owner login, and `sql` (5-minute timeout)
       Note over A: Check SQL rules<br/>1 statement · 16,384 bytes
       %%> Refuses before connecting:
       %%> - `validation.failed` or `database.sql_multiple_statements`

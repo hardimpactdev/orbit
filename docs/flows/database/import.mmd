@@ -48,7 +48,7 @@ sequenceDiagram
       %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
       G->>A: Order database.import<br/>&lt;op&gt;.database.import.0 on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream order with `driver`, `import`, server private `address`, `port`, owner login, and `dump` metadata (`bucket`, `name`, `size`, `sha256`) (30 s timeout)
+      %%> - publishes a sealed JetStream order with `driver`, `import`, server private `address`, `port`, owner login, and `dump` metadata (`bucket`, `name`, `size`, `sha256`) (5-minute timeout)
       A->>PG: Verify login, identity and emptiness<br/>PG: owner & OID · MySQL TLS: UUID & sql_mode
       %%> Checks:
       %%> - PostgreSQL: proves unprivileged database ownership, records `oid:postmaster_start` binding, and confirms zero relations outside system schemas (`database.not_empty`)

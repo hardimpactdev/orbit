@@ -52,9 +52,11 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 | 30 seconds (default) | Fast reads and controls (`ping`, `node.remove`, `process.logs`, `schedule.logs`, and others) |
 | 90 seconds | `websocket.registry_apply` |
 | 25 minutes | `process.update`, and `process.create` for a `docker` Process |
-| 5 minutes | `process.create` for a `systemd` Process, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `schedule.*`, `instance.connection_environment`, `instance.sync_environment` |
+| 5 minutes | `process.create` for a `systemd` Process, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `schedule.*`, `instance.connection_environment`, `instance.sync_environment`, `database.read`, `database.write`, `database.import`, `database_server.destroy`, `database_server.close` |
 | 6 minutes | `instance.sleep`, `instance.wake` |
+| 10 minutes | `database_user.create` |
 | 15 minutes | `database_server.create` |
+| 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |
 | 30 minutes | `node.setup`, `role.add`, `role.remove`, `node.converge`, `tool.*`, `caddy.adopt`, `caddy.adopt_restore`, `instance.create`, `instance.setup`, `project.source`, `instance.destroy`, `instance.rollback`, `instance.transfer_restore`, `process.install_instance_definitions` |
 | 90 minutes | `instance.deploy` |
 | 2 hours | `instance.transfer_export`, `instance.transfer_import` |

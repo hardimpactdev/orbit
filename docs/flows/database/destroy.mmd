@@ -43,7 +43,7 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database.destroy<br/>&lt;op&gt;.database.destroy.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (30 s timeout) with `driver`, private `address`, `port`, and `root_password`
+    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, and `root_password`
     %%> - SQL engines send `database`, `databases` (primary plus any recorded test pool), `owner`, `drop_owner` (`false` when another connection on the server shares the Instance's owner login), `adopt_owner` (`true` only when another connection shares the owner or this connection's create adopted it), `test_prefix` (MySQL), recorded `users`, `attempt`, and `strict`; Valkey sends `server_slug`, `default_open`, `username`, and the remaining ACL `users`
     alt Valkey (redis)
       A->>PG: Rewrite /data/users.acl and ACL LOAD<br/>remove user · verify ACL GETUSER nil

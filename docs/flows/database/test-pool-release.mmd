@@ -36,7 +36,7 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database.test_clean<br/>&lt;op&gt;.database.test-clean.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (30 s timeout) with `driver`, private `address`, `port`, `root_password`, `primary_database`, `owner`, `databases: [worker_db]`, `attempt`, and `adopt_owner`
+    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, `root_password`, `primary_database`, `owner`, `databases: [worker_db]`, `attempt`, and `adopt_owner`
     %%> - agent refuses the primary database (`database.test_clean_refused`) and system databases (`database.system_database`)
     alt PostgreSQL (pgsql)
       A->>PG: Verify owner, worker DB and sessions<br/>sqlx · pg_authid · pg_stat_activity
@@ -64,7 +64,7 @@ sequenceDiagram
     else error or timeout
       A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:
-      %%> - active sessions (`database.in_use`), missing DB (`database.not_found`), unproven ownership (`database.ownership_unproven`), refused target (`database.test_clean_refused`), tables remaining (`database.test_clean_incomplete`), SQL error (`database.query_failed`), or 30 s timeout
+      %%> - active sessions (`database.in_use`), missing DB (`database.not_found`), unproven ownership (`database.ownership_unproven`), refused target (`database.test_clean_refused`), tables remaining (`database.test_clean_incomplete`), SQL error (`database.query_failed`), or 15 minutes plus 5 per database and login
       Note over G: Keep lease row and fail<br/>slot stays reserved
       %%> Result:
       %%> - leaves the lease row in SQLite so an uncleaned database is never silently reused, and marks `database.test_pool_release` as `failed`

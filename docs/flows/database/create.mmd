@@ -60,7 +60,7 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database.create<br/>&lt;op&gt;.database.create.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (30 s timeout) with `driver`, private `address`, `port`, and `root_password`
+    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, and `root_password`
     %%> - SQL engines send `database`, `databases` (primary plus any `<db>_test` and `<db>_test_test_1..N`, up to 34 DBs), `username`, `password`, `locale`, `attempt`, `adopt_owner`, and (for MySQL) `test_prefix`; Valkey sends `server_slug`, `default_open`, `database`, `username`, `password`, and the server's recorded ACL `users`
     alt PostgreSQL (pgsql)
       A->>PG: Create or adopt owner and databases<br/>sqlx · SCRAM-SHA-256 · PUBLIC revoked
