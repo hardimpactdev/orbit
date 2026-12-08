@@ -82,15 +82,20 @@ cases:
           method: GET
           path: operations
           query: {kind: conn.pairing_revoke, limit: 1}
+          expect: {status: 200, json: [{path: data.0.status, equals: succeeded}]}
+          save: {data.0.id: revoke_operation}
+      - api:
+          method: GET
+          path: 'operations/${revoke_operation}'
           expect:
             status: 200
             json:
-              - {path: data.0.status, equals: succeeded}
-              - {path: data.0.result.consumer, equals: app-prod}
-              - {path: data.0.result.serving, equals: app-dev}
-              - {path: data.0.result.instances.0.instance_id, equals: '${inst.id}'}
-              - {path: data.0.result.instances.0.revoked, len: 1}
-              - {path: data.0.result.instances.0.absent, equals: []}
+              - {path: data.kind, equals: conn.pairing_revoke}
+              - {path: data.result.consumer, equals: app-prod}
+              - {path: data.result.serving, equals: app-dev}
+              - {path: data.result.instances.0.instance_id, equals: '${inst.id}'}
+              - {path: data.result.instances.0.revoked, len: 1}
+              - {path: data.result.instances.0.absent, equals: []}
       - sqlite_facts:
           query: "SELECT id FROM conn_held_sessions WHERE instance_id = ${inst.id}"
           expect: [{path: count, equals: 0}]

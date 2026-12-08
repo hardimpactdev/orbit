@@ -42,9 +42,17 @@ Cases whose feature is not built yet carry `pending: <reason>` and are reported 
 Run all slice 4 families on a clone:
 
 ```sh
-dev/fanout/fanout-proof.sh --host beast <clone> proof-slice4 -- \
+dev/fanout/fanout-proof.sh --host <clone-host> <clone> proof-slice4 -- \
   python3 swamp/proof/runner/runner.py slice --families mcp,conn,env,github,node,instance,project
 ```
+
+Run the slice with the current Gateway and agent release binaries. Take the inner `base` snapshots after the fleet is online
+with those binaries so each batch restores the same database schema, agent configuration and NATS configuration. For the
+realtime cases, enable a NATS WebSocket listener inside the clone and point `ORBIT_REALTIME_URL` at it. Both `gateway` and
+`app-prod` must be able to reach it so the suite can check that a grant only works from the address that obtained it.
+
+Use the clone without GitHub App credentials. The unconfigured-App refusal runs in this suite. The installed-App token and
+private repository credential helper checks are reserved for the live proof and report their prerequisites in the verdict.
 
 Swamp workflows in `swamp/workflows/workflow-proof-verify.yaml` and `swamp/workflows/workflow-proof-slice4.yaml`
 wrap these commands for Swamp execution across Beast, Shark and Sabre fan-out clones.

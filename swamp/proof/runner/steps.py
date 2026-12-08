@@ -595,10 +595,14 @@ def project_fixture(run, args):
         body['root'] = args.get('root', '.')
     if args.get('node'):
         body['node'] = args['node']
-    reply = run.fleet.api({'method': 'POST', 'path': '/api/v1/projects', 'body': body})
+    request = {'method': 'POST', 'path': '/api/v1/projects', 'body': body}
+    reply = run.fleet.api(request)
+    record_evidence(run, 'project-fixture', request, reply)
     if reply['status'] not in (200, 201):
         return [f"project_fixture {slug}: HTTP {reply['status']} {redacted(reply.get('body'))}"]
     data = (reply.get('body') or {}).get('data') or {}
+    if reply['status'] == 201:
+        run.projects.append(slug)
     run.names[f"{args['as']}.slug"] = data.get('slug', slug)
     run.names[f"{args['as']}.id"] = data.get('id', slug)
     for step in args.get('setup_steps') or []:
@@ -806,9 +810,47 @@ def unchanged(run, args):
 
 
 def cleanup(run):
-    for proc in reversed(run.background):
-        proc.finish(CLEANUP_SECONDS)
-    run.background.clear()
+    errors = []
+    try:
+        for project in reversed(run.projects):
+            try:
+                cleanup_project(run, project)
+            except Exception as error:
+                errors.append(str(error))
+    finally:
+        for proc in reversed(run.background):
+            proc.finish(CLEANUP_SECONDS)
+        run.background.clear()
+    if errors:
+        raise Infra('; '.join(errors))
+
+
+def cleanup_project(run, project):
+    def request(method, path, **options):
+        call = {'method': method, 'path': '/api/v1/' + path, **options}
+        reply = run.fleet.api(call)
+        record_evidence(run, 'fixture-cleanup', call, reply)
+        return reply
+
+    project_path = f'projects/{project}'
+    current = request('GET', project_path)
+    if current['status'] == 404:
+        return
+    if current['status'] != 200:
+        raise Infra(f'{project_path}: HTTP {current["status"]}')
+    found = request('GET', 'instances', query={'project': project})
+    if found['status'] != 200:
+        raise Infra(f'list Instances of {project}: HTTP {found["status"]}')
+    instances = found['body']['data']
+    for instance in sorted(instances, key=lambda row: row['default']):
+        if instance['project'] != project:
+            raise Infra(f'Instance list contains a different Project: {instance["project"]}')
+        deleted = request('DELETE', f'instances/{instance["id"]}', follow='data.id', seconds=180)
+        if deleted['status'] != 404 and (deleted.get('operation') or {}).get('status') != 'succeeded':
+            raise Infra(f'destroy fixture Instance {instance["id"]}: HTTP {deleted["status"]}, see receipt')
+    deleted = request('DELETE', project_path)
+    if deleted['status'] not in (200, 404):
+        raise Infra(f'destroy {project_path}: HTTP {deleted["status"]}, see receipt')
 
 # Register family-specific step modules (following Orbit's swamp/proof/runner/step_ops/).
 import step_ops.production  # noqa: E402, F401

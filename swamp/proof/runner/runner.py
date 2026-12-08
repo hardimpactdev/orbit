@@ -50,6 +50,7 @@ class Run:
         self.acted = time.time()
         self.timings = {}
         self.background = []
+        self.projects = []
         self.evidence.mkdir(parents=True, exist_ok=True)
 
     def evidence_text(self, name, text):
@@ -138,6 +139,8 @@ def execute(case, fleet, spec, evidence, negative=False):
         steps.cleanup(run)
     except Exception as error:
         failures.append(f'cleanup: {error}')
+        if verdict == 'passed':
+            verdict, cause = 'failed', 'infrastructure'
     result = {'id': case.id, 'verdict': verdict, 'secs': round(time.time() - started, 1)}
     if negative:
         result['negative'] = True

@@ -229,6 +229,22 @@ class FleetTransportTest(unittest.TestCase):
         self.assertEqual(payload['method'], method)
         self.assertNotIn('authorization', {name.lower() for name in payload['headers']})
 
+    def test_reset_restores_attached_custom_volumes_before_starting_guests(self):
+        transport = fleet_module.Fleet(FakeFleet().nodes)
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            result = 'app-dev-instance-pool\n' if 'list' in argv else ''
+            return subprocess.CompletedProcess(argv, 0, result, '')
+
+        with patch.object(fleet_module.subprocess, 'run', side_effect=run), \
+             patch.object(transport, 'wait_gateway_ready'), patch.object(transport, 'wait_nodes_online'):
+            transport.reset()
+        restore = ['incus', 'storage', 'volume', 'snapshot', 'restore', 'inner', 'app-dev-instance-pool', 'base']
+        self.assertIn(restore, calls)
+        self.assertLess(calls.index(restore), calls.index(['incus', 'start', 'app-dev']))
+
     def test_default_request_runs_from_gateway_without_authorization_in_both_clone_modes(self):
         for clone in ('', 'proof-clone'):
             with self.subTest(clone=clone):

@@ -122,6 +122,11 @@ cases:
           save: {data.seed.snapshot: source_snapshot}
       - api: {method: PUT, path: nodes/gateway/access/app-dev, expect: {status: 200}}
       - seed_archive_fixture: {as: archive, container: '${source_inst.container}', snapshot: '${source_snapshot}'}
+      - api:
+          method: DELETE
+          path: 'instances/${source_inst.id}'
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api: {method: DELETE, path: 'projects/${source.slug}', expect: {status: 200}}
       - project_fixture:
           as: dest
           setup_steps:
