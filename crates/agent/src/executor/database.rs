@@ -1035,6 +1035,13 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
                 .into(),
         );
     }
+    let replication = bool_param(params, "replication")?;
+    if driver == Driver::Mysql && replication {
+        return Err(
+            "database.driver_unsupported: Replication users require a PostgreSQL Database server."
+                .into(),
+        );
+    }
     let db_max = match driver {
         Driver::Pgsql => 63,
         Driver::Mysql => 64,
@@ -1064,7 +1071,7 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         owner: name_param_max(params, "owner", user_max)?,
         user: name_param_max(params, "username", user_max)?,
         read_only: bool_param(params, "read_only")?,
-        replication: bool_param(params, "replication")?,
+        replication,
         known,
         attempt,
         recorded_read_only,
@@ -2078,7 +2085,79 @@ mod tests {
             read_write_refused.starts_with("database.write_required:"),
             "{read_write_refused}"
         );
-        eprintln!("[mysql] read/write/tables/schema ok");
+        // 3b. Valid quoted semicolons/dashes succeed; stacked statements are refused on both write and read.
+        let w_quoted = read::write(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "sql": "INSERT INTO items (name) VALUES ('a--b;c')",
+            }),
+        )
+        .expect("quoted semicolons and dashes must be allowed");
+        assert_eq!(w_quoted["row_count"], 1);
+        for stacked in [
+            "INSERT INTO items (name) VALUES ('x') /*! ; DROP TABLE items */",
+            r"INSERT INTO items (name) VALUES ('x\''); DROP TABLE items",
+            "INSERT INTO items (name) VALUES ('x'); DROP TABLE items",
+        ] {
+            let err = read::write(
+                &ctx,
+                &json!({
+                    "driver": "mysql",
+                    "address": address.to_string(),
+                    "port": port,
+                    "database": "shop_app",
+                    "username": "shop_app",
+                    "password": owner_pw,
+                    "sql": stacked,
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("database.sql_multiple_statements:"),
+                "{stacked} -> {err}"
+            );
+        }
+        let read_stacked = read::read(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "mode": "query",
+                "sql": "SELECT 1; SELECT 2",
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            read_stacked.starts_with("database.sql_multiple_statements:"),
+            "{read_stacked}"
+        );
+        // SHOW TABLES exercises MySQL 1295 ER_UNSUPPORTED_PS safe fallback in read::read.
+        let show_tables = read::read(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "mode": "query",
+                "sql": "SHOW TABLES",
+            }),
+        )
+        .expect("SHOW TABLES read");
+        assert_eq!(show_tables["row_count"], 1);
+        eprintln!("[mysql] read/write/tables/schema + stacked-statement refusal ok");
 
         // 4. database_user.create (read_only + read_write + replication refused + foreign conflict).
         let ro_attempt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2133,7 +2212,7 @@ mod tests {
             }),
         )
         .expect("reader select");
-        assert_eq!(ro_read["rows"][0]["n"], "2");
+        assert_eq!(ro_read["rows"][0]["n"], "3");
         assert!(
             read::write(
                 &ctx,
@@ -2162,6 +2241,7 @@ mod tests {
                 "username": "repl",
                 "password": "repl-pw",
                 "replication": true,
+                "attempt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
             }),
         )
         .unwrap_err();
@@ -2169,10 +2249,25 @@ mod tests {
             repl_err.starts_with("database.driver_unsupported:"),
             "{repl_err}"
         );
-        eprintln!("[mysql] database_user.create (ro/rw/replication-refusal) ok");
 
-        // 5. database.destroy (strict) drops database, owner, and extra users.
-        let destroyed = destroy(
+        // 4b. MySQL user retry after locked failure (ATTRIBUTE '{"attempt":...}' adoption).
+        let wedged_attempt = "cccccccccccccccccccccccccccccccc";
+        session::block_on(async {
+            let mut conn = admin.my_connect("").await?;
+            sqlx::raw_sql(
+                "CREATE USER 'wedged'@'%' IDENTIFIED BY 'wedged-old' \
+                 ACCOUNT LOCK ATTRIBUTE '{\"attempt\":\"cccccccccccccccccccccccccccccccc\"}'",
+            )
+            .execute(&mut conn)
+            .await
+            .map_err(|e| format!("create wedged user: {e}"))?;
+            let _ = conn.close().await;
+            Ok::<_, String>(())
+        })
+        .unwrap()
+        .expect("seed wedged locked user");
+        // Different attempt must be refused.
+        let wrong_attempt = user_create(
             &ctx,
             &json!({
                 "driver": "mysql",
@@ -2181,9 +2276,235 @@ mod tests {
                 "root_password": root_pw,
                 "database": "shop_app",
                 "owner": "shop_app",
+                "username": "wedged",
+                "password": "wedged-pw-2",
+                "read_only": true,
+                "attempt": "dddddddddddddddddddddddddddddddd",
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            wrong_attempt.starts_with("database.name_conflict:"),
+            "{wrong_attempt}"
+        );
+        // Matching attempt unlocks and completes cleanly.
+        let wedged_ok = user_create(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "shop_app",
+                "owner": "shop_app",
+                "username": "wedged",
+                "password": "wedged-pw-2",
+                "read_only": true,
+                "attempt": wedged_attempt,
+            }),
+        )
+        .expect("retry wedged locked user with same attempt");
+        assert_eq!(wedged_ok["login_checked"], true);
+        let wedged_read = read::read(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "wedged",
+                "password": "wedged-pw-2",
+                "mode": "query",
+                "sql": "SELECT COUNT(*) AS n FROM items",
+            }),
+        )
+        .expect("wedged user reads after retry unlock");
+        assert_eq!(wedged_read["rows"][0]["n"], "3");
+        eprintln!("[mysql] database_user.create (ro/rw/replication-refusal + locked retry) ok");
+
+        // 4c. Same-slug MySQL server re-create with a new admin password on the kept data volume.
+        let srv_del_mid = server_destroy(&ctx, &json!({"driver": "mysql", "slug": slug}))
+            .expect("mysql mid-test server_destroy");
+        assert_eq!(srv_del_mid["removed"], true);
+        let root_pw_2 = "mysql-proof-root-new-9876543210fedcba";
+        let admin2 = session::Admin::new(address, port, root_pw_2);
+        let binds = [address];
+        let docker = database::Docker;
+        use database::Node as _;
+        docker
+            .run(&server, &binds, None)
+            .expect("recreate mysql on kept volume");
+        database::ready(Driver::Mysql, at).expect("mysql ready on kept volume");
+        let reset = mysql::ensure_admin_password(
+            || session::block_on(mysql::check_admin_login(&admin2))?,
+            || docker.remove(&server).map(drop),
+            || mysql::reset_root_password(&server, root_pw_2),
+            || docker.run(&server, &binds, None).map(drop),
+            || docker.ready(Driver::Mysql, at),
+        )
+        .expect("ensure_admin_password on kept volume");
+        assert!(reset, "same-slug recreate must reset MySQL root password");
+        assert!(
+            session::block_on(mysql::check_admin_login(&admin))
+                .unwrap()
+                .is_err(),
+            "old root password must no longer work"
+        );
+        session::block_on(mysql::check_admin_login(&admin2))
+            .unwrap()
+            .expect("new root password login over TLS");
+        let envs_recreated = orbit_docker::container_env_names(&json!({
+            "name": server.container, "timeout_seconds": 30
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(
+            !envs_recreated.iter().any(|k| k == "MYSQL_ROOT_PASSWORD"),
+            "recreated container must not carry MYSQL_ROOT_PASSWORD: {envs_recreated:?}"
+        );
+        let survived = read::read(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "mode": "query",
+                "sql": "SELECT COUNT(*) AS n FROM items",
+            }),
+        )
+        .expect("data survived same-slug recreate");
+        assert_eq!(survived["rows"][0]["n"], "3");
+        eprintln!("[mysql] same-slug re-create password reset + data preservation ok");
+
+        // 5a. New MySQL destroy blockers: performance_schema.metadata_locks and cross-schema DEFINER.
+        let lock_tx_hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let lock_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold_flag = std::sync::Arc::clone(&lock_tx_hold);
+        let ready_flag = std::sync::Arc::clone(&lock_ready);
+        let locker = std::thread::spawn(move || {
+            let lock_admin = session::Admin::new(address, port, root_pw_2);
+            session::block_on(async {
+                let mut conn = lock_admin.my_connect("").await?;
+                sqlx::raw_sql("BEGIN")
+                    .execute(&mut conn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let _: Vec<sqlx::mysql::MySqlRow> = sqlx::raw_sql("SELECT * FROM shop_app.items")
+                    .fetch_all(&mut conn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                ready_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                while hold_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
+                let _ = conn.close().await;
+                Ok::<_, String>(())
+            })
+            .unwrap()
+            .unwrap();
+        });
+        while !lock_ready.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let mdl_blocked = destroy(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw_2,
+                "database": "shop_app",
+                "owner": "shop_app",
                 "users": [
                     {"name": "reader", "replication": false},
                     {"name": "writer", "replication": false},
+                    {"name": "wedged", "replication": false},
+                ],
+                "attempt": ATTEMPT,
+                "strict": true,
+            }),
+        )
+        .unwrap_err();
+        lock_tx_hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        locker.join().unwrap();
+        assert!(
+            mdl_blocked.starts_with("database.in_use:"),
+            "expected metadata_locks blocker, got: {mdl_blocked}"
+        );
+
+        // Cross-schema DEFINER view owned by shop_app blocks destroy until dropped.
+        session::block_on(async {
+            let mut conn = admin2.my_connect("").await?;
+            sqlx::raw_sql("CREATE DATABASE other_definer_db")
+                .execute(&mut conn)
+                .await
+                .map_err(|e| e.to_string())?;
+            sqlx::raw_sql(
+                "CREATE DEFINER='shop_app'@'%' SQL SECURITY DEFINER \
+                 VIEW other_definer_db.v_items AS SELECT 1 AS ok",
+            )
+            .execute(&mut conn)
+            .await
+            .map_err(|e| e.to_string())?;
+            let _ = conn.close().await;
+            Ok::<_, String>(())
+        })
+        .unwrap()
+        .expect("create cross-schema DEFINER view");
+        let definer_blocked = destroy(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw_2,
+                "database": "shop_app",
+                "owner": "shop_app",
+                "users": [
+                    {"name": "reader", "replication": false},
+                    {"name": "writer", "replication": false},
+                    {"name": "wedged", "replication": false},
+                ],
+                "attempt": ATTEMPT,
+                "strict": true,
+            }),
+        )
+        .unwrap_err();
+        session::block_on(async {
+            let mut conn = admin2.my_connect("").await?;
+            sqlx::raw_sql("DROP DATABASE IF EXISTS other_definer_db")
+                .execute(&mut conn)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = conn.close().await;
+            Ok::<_, String>(())
+        })
+        .unwrap()
+        .expect("drop other_definer_db");
+        assert!(
+            definer_blocked.starts_with("database.in_use:"),
+            "expected cross-schema DEFINER blocker, got: {definer_blocked}"
+        );
+        eprintln!("[mysql] destroy blockers (metadata_locks + cross-schema DEFINER) ok");
+
+        // 5b. database.destroy (strict) drops database, owner, and extra users.
+        let destroyed = destroy(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw_2,
+                "database": "shop_app",
+                "owner": "shop_app",
+                "users": [
+                    {"name": "reader", "replication": false},
+                    {"name": "writer", "replication": false},
+                    {"name": "wedged", "replication": false},
                 ],
                 "attempt": ATTEMPT,
                 "strict": true,
@@ -2224,12 +2545,16 @@ mod tests {
         let slug = "proof-vk";
         let container = database::container(&ctx.roles, slug);
         let data_dir = std::env::temp_dir().join(format!("{prefix}-data"));
+        let state_dir = std::env::temp_dir().join(format!("{prefix}-state"));
         std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        ctx.roles.state = state_dir.to_string_lossy().into_owned();
         let root_pw = "valkey-proof-root-0123456789abcdef";
 
         struct Cleanup {
             container: String,
             data_dir: std::path::PathBuf,
+            state_dir: std::path::PathBuf,
         }
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -2237,11 +2562,13 @@ mod tests {
                     "name": self.container, "state": "absent", "force": true, "timeout_seconds": 60,
                 }));
                 let _ = std::fs::remove_dir_all(&self.data_dir);
+                let _ = std::fs::remove_dir_all(&self.state_dir);
             }
         }
         let _cleanup = Cleanup {
             container: container.clone(),
             data_dir: data_dir.clone(),
+            state_dir: state_dir.clone(),
         };
 
         // 1. Start pinned Valkey 8.1 container with default_open=true (proving real default-user close).
@@ -2387,13 +2714,40 @@ mod tests {
             "[valkey] default user closed: NOAUTH verified, admin AUTH verified, ACL user preserved"
         );
 
-        // 4. Destroy ACL user `app-cache`.
-        let final_acl = valkey::render_acl(root_pw, false, &[]).unwrap();
-        assert!(valkey::publish_acl(&data_dir, &final_acl).unwrap());
-        assert_eq!(
-            admin_client.command(&["ACL", "LOAD"]).unwrap(),
-            valkey::Resp::Ok
-        );
+        // 4. Destroy ACL user `app-cache` through valkey::user_destroy (requiring `owner` and locking ACL).
+        let missing_owner = valkey::test_user_destroy_at(
+            &ctx,
+            &data_dir,
+            &json!({
+                "driver": "redis",
+                "server_slug": slug,
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "default_open": false,
+                "username": "app-cache",
+                "users": [],
+            }),
+        )
+        .unwrap_err();
+        assert!(missing_owner.contains("params.owner"), "{missing_owner}");
+        let destroyed = valkey::test_user_destroy_at(
+            &ctx,
+            &data_dir,
+            &json!({
+                "driver": "redis",
+                "server_slug": slug,
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "default_open": false,
+                "owner": "app-cache",
+                "users": [],
+            }),
+        )
+        .expect("valkey user_destroy");
+        assert_eq!(destroyed["dropped"], true);
+        assert_eq!(destroyed["users"], json!(["app-cache"]));
         assert_eq!(
             admin_client
                 .command(&["ACL", "GETUSER", "app-cache"])
@@ -2401,7 +2755,7 @@ mod tests {
             valkey::Resp::Nil
         );
         assert!(valkey::Client::authenticate(at, "app-cache", app_pw).is_err());
-        eprintln!("[valkey] ACL user `app-cache` destroyed and refused");
+        eprintln!("[valkey] valkey::user_destroy ok: {destroyed}");
 
         // 5. Destroy server container.
         let srv_del = server_destroy(&ctx, &json!({"driver": "redis", "slug": slug}))

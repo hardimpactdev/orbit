@@ -552,8 +552,28 @@ fn reconcile_live(
     users: &[AclUser],
     require_no_other_default: bool,
 ) -> Result<(), String> {
-    let text = render_acl(root_password, default_open, users)?;
     let vol_path = database::volume_path(server)?;
+    reconcile_live_at(
+        &vol_path,
+        server,
+        address,
+        root_password,
+        default_open,
+        users,
+        require_no_other_default,
+    )
+}
+
+fn reconcile_live_at(
+    vol_path: &Path,
+    server: &database::Server,
+    address: SocketAddr,
+    root_password: &str,
+    default_open: bool,
+    users: &[AclUser],
+    require_no_other_default: bool,
+) -> Result<(), String> {
+    let text = render_acl(root_password, default_open, users)?;
 
     let mut needs_restart = false;
     let connected = connect_admin_or_open(address, root_password, default_open)?;
@@ -561,7 +581,7 @@ fn reconcile_live(
         if require_no_other_default {
             require_drained(&mut client)?;
         }
-        publish_acl(&vol_path, &text)?;
+        publish_acl(vol_path, &text)?;
         let aclfile = config_get(&mut client, "aclfile").unwrap_or_default();
         if aclfile != ACL_CONTAINER_PATH && aclfile != ACL_FILE_NAME {
             needs_restart = true;
@@ -581,7 +601,7 @@ fn reconcile_live(
             }
         }
     } else {
-        publish_acl(&vol_path, &text)?;
+        publish_acl(vol_path, &text)?;
         needs_restart = true;
     }
 
@@ -907,6 +927,23 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// `database.destroy` for `driver: "redis"`: removes the ACL user from `/data/users.acl` and the
 /// live server via `ACL LOAD`, and verifies the user is absent (`ACL GETUSER` returns nil).
 pub fn user_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
+    user_destroy_with(ctx, params, database::volume_path)
+}
+
+#[cfg(test)]
+pub fn test_user_destroy_at(
+    ctx: &Context,
+    vol_path: &Path,
+    params: &Value,
+) -> Result<Value, String> {
+    user_destroy_with(ctx, params, |_| Ok(vol_path.to_path_buf()))
+}
+
+fn user_destroy_with(
+    ctx: &Context,
+    params: &Value,
+    vol_path: impl FnOnce(&database::Server) -> Result<std::path::PathBuf, String>,
+) -> Result<Value, String> {
     let server_slug = params["server_slug"]
         .as_str()
         .ok_or("params.server_slug is required")?;
@@ -929,7 +966,16 @@ pub fn user_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     let server = database::server(&ctx.roles, Driver::Redis, server_slug, port);
     let at = SocketAddr::from((address, port));
     let _lock = lock_acl(&ctx.roles.state, server_slug, orbit_host::LOCK_WAIT)?;
-    reconcile_live(&server, at, root_password, default_open, &users, false)?;
+    let path = vol_path(&server)?;
+    reconcile_live_at(
+        &path,
+        &server,
+        at,
+        root_password,
+        default_open,
+        &users,
+        false,
+    )?;
 
     let mut admin = if default_open {
         Client::connect(at)?
