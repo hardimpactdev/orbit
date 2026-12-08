@@ -288,3 +288,111 @@ fn a_failed_render_leaves_the_instance_asleep() {
         );
     }));
 }
+
+/// A preset row planned before the projection rendered with the unit stored the old domain's `DEV_SERVER_ORIGIN` and
+/// `VITE_APP_URL`, which won over the projection for good. The migration removes them, and the next restart renders
+/// the unit with the Instance's current domain.
+#[test]
+fn a_stored_projection_is_removed_and_the_unit_renders_with_the_current_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(render_answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, _) = dev_instance_with_route(&agent).await;
+        let now = Utc::now();
+        let command = json!([
+            "/srv/app/node_modules/.bin/vite",
+            "--host=0.0.0.0",
+            "--port=5173",
+            "--strictPort",
+            "--base=/__orbit/vite/"
+        ]);
+        db::projects::save_project_process(
+            &db::projects::ProjectProcess {
+                id: "pp-vite".into(),
+                project_id: idb::get(i).await.unwrap().unwrap().project_id,
+                name: "vite".into(),
+                environments: vec!["development".into()],
+                spec: json!({"runtime": "systemd", "preset": "vite", "preset_version": 1,
+                             "command": ["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"],
+                             "environment": {"APP_NAME": "shop"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let vite = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "prod".into(),
+                instance_id: Some(i),
+                project_process_id: Some("pp-vite".into()),
+                name: "vite".into(),
+                runtime: "systemd".into(),
+                spec: json!({"command": command, "preset": "vite", "preset_version": 1,
+                "environment": {
+                    "APP_NAME": "shop",
+                    "DEV_SERVER_ORIGIN": "https://old.orbit/__orbit/vite",
+                    "VITE_APP_URL": "https://old.orbit",
+                    "ORBIT_DEV_SERVER_HOST": "old.orbit",
+                }})
+                .as_object()
+                .unwrap()
+                .clone(),
+                desired_state: "running".into(),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .id;
+        db::processes::set_state(vite, "active", Some("running"), Some("active"), now)
+            .await
+            .unwrap();
+        let restart = format!("/api/v1/processes/{vite}/restart");
+        let last_render = || {
+            agent
+                .runs()
+                .into_iter()
+                .rfind(|r| r.kind == action::PROCESS_CREATE)
+                .unwrap()
+                .params["environment"]
+                .clone()
+        };
+
+        // The stored origin wins over the projection, and a render leaves the unit current: nothing repairs it.
+        run_ok(&s, Method::POST, &restart).await;
+        assert_eq!(
+            last_render()["DEV_SERVER_ORIGIN"],
+            "https://old.orbit/__orbit/vite"
+        );
+        assert_eq!(last_render()["ORBIT_DEV_SERVER_HOST"], "shop.orbit");
+
+        let changed = laravel::db::transaction(async |tx| {
+            db::processes::remove_stored_projections_tx(tx).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(changed, 1);
+        let stored = db::processes::get_process(vite).await.unwrap().unwrap();
+        assert_eq!(stored.spec["environment"], json!({"APP_NAME": "shop"}));
+
+        let renders = agent.runs().len();
+        run_ok(&s, Method::POST, &restart).await;
+        assert!(
+            agent.runs()[renders..]
+                .iter()
+                .any(|r| r.kind == action::PROCESS_CREATE),
+            "the cleaned unit renders again"
+        );
+        let env = last_render();
+        assert_eq!(env["DEV_SERVER_ORIGIN"], "https://shop.orbit/__orbit/vite");
+        assert_eq!(env["VITE_APP_URL"], "https://shop.orbit");
+        assert_eq!(env["APP_NAME"], "shop");
+    }));
+}

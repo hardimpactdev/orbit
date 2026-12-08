@@ -113,6 +113,49 @@ pub fn strip_reserved(env: &mut Map<String, Value>) {
     }
 }
 
+/// The keys the projection supplies to a dev-server preset unless the Process's own environment sets them. They stay the
+/// Process's own, as in Orbit's `SystemdProcessRenderer` (an own value wins, even an empty one): a preset Process
+/// refuses `process:update`, so its own environment is its Project process definition's.
+pub const PRESET_SUPPLIED_KEYS: [&str; 2] = [DEV_SERVER_ORIGIN, VITE_APP_URL];
+
+/// The reserved keys the projection sets on every development Process.
+const PROJECTED_RESERVED_KEYS: [&str; 5] = [
+    ORBIT_DEV_SERVER_ORIGIN,
+    ORBIT_DEV_SERVER_HOST,
+    ORBIT_DEV_SERVER_PATH,
+    ORBIT_DEV_SERVER_PORT,
+    VITE_ALLOWED_HOSTS,
+];
+
+/// Removes from a stored Instance Process spec the development-server environment an earlier plan stored in it, when
+/// planning projected that environment instead of the unit's render: every projected reserved key, and on a preset
+/// Process each [`PRESET_SUPPLIED_KEYS`] key its Project process definition's environment (`definition`) does not set.
+/// Answers whether the spec changed.
+pub fn remove_stored_projection(
+    spec: &mut Map<String, Value>,
+    definition: Option<&Map<String, Value>>,
+) -> bool {
+    let preset = preset_of(spec).is_some();
+    let Some(env) = spec.get_mut("environment").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let before = env.len();
+    for key in PROJECTED_RESERVED_KEYS {
+        env.remove(key);
+    }
+    if preset {
+        let own = definition
+            .and_then(|d| d.get("environment"))
+            .and_then(Value::as_object);
+        for key in PRESET_SUPPLIED_KEYS {
+            if !own.is_some_and(|own| own.contains_key(key)) {
+                env.remove(key);
+            }
+        }
+    }
+    env.len() != before
+}
+
 /// `https://<domain>/__orbit/vite` (`DevelopmentServerEndpoint::origin`).
 pub fn dev_server_origin(domain: &str) -> String {
     format!("https://{domain}{DEV_SERVER_PATH}")
@@ -235,6 +278,46 @@ fn vp_dev_argv(port: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preset row an earlier plan stored with its projection loses the projected keys its definition does not set;
+    /// an own value from the definition stays, and a non-preset Process keeps its own `DEV_SERVER_ORIGIN`.
+    #[test]
+    fn a_stored_projection_is_removed_but_own_values_stay() {
+        let baked = json!({
+            "DEV_SERVER_ORIGIN": "https://old.orbit/__orbit/vite",
+            "VITE_APP_URL": "https://old.orbit",
+            "ORBIT_DEV_SERVER_HOST": "old.orbit",
+            "ORBIT_DEV_SERVER_PORT": "5173",
+            "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS": "old.orbit",
+            "APP_NAME": "shop",
+        });
+        let mut vite = json!({"preset": VITE, "environment": baked.clone()});
+        let vite = vite.as_object_mut().unwrap();
+        assert!(remove_stored_projection(vite, None));
+        assert_eq!(vite["environment"], json!({"APP_NAME": "shop"}));
+        assert!(!remove_stored_projection(vite, None), "a clean row stays");
+
+        let mut own = json!({"preset": VITE, "environment": baked.clone()});
+        let own = own.as_object_mut().unwrap();
+        let definition = json!({"environment": {"VITE_APP_URL": "https://old.orbit"}});
+        assert!(remove_stored_projection(own, definition.as_object()));
+        assert_eq!(
+            own["environment"],
+            json!({"VITE_APP_URL": "https://old.orbit", "APP_NAME": "shop"})
+        );
+
+        let mut queue = json!({"environment": baked});
+        let queue = queue.as_object_mut().unwrap();
+        assert!(remove_stored_projection(queue, None));
+        assert_eq!(
+            queue["environment"],
+            json!({
+                "DEV_SERVER_ORIGIN": "https://old.orbit/__orbit/vite",
+                "VITE_APP_URL": "https://old.orbit",
+                "APP_NAME": "shop",
+            })
+        );
+    }
 
     #[test]
     fn vite_runs_the_projects_own_vite() {
