@@ -848,6 +848,33 @@ pub async fn username_elsewhere(
 }
 
 /// Records a user, or updates its password and privileges.
+/// The `attempt` tag of the most recent `database_user.create` Operation for `(database_slug, username)`
+/// when that Operation ended `failed`, so a caller retry reuses the same MySQL `ATTRIBUTE` attempt
+/// tag (ported from Orbit `user_public.rs:483-492`).
+pub async fn last_failed_user_attempt(
+    database_slug: &str,
+    username: &str,
+) -> Result<Option<String>> {
+    let row = sql(
+        "SELECT CASE WHEN status = 'failed' THEN json_extract(params, '$.attempt') END
+         FROM operations
+         WHERE kind = 'database_user.create'
+           AND json_extract(params, '$.database') = ?1
+           AND json_extract(params, '$.username') = ?2
+           AND json_type(params, '$.attempt') = 'text'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1",
+    )?
+    .bind(database_slug)
+    .bind(username)
+    .select_one()
+    .await?;
+    Ok(match row {
+        Some(r) => r.try_get::<Option<String>>(0)?,
+        None => None,
+    })
+}
+
 pub async fn upsert_user(connection_id: i64, user: &User) -> Result<()> {
     sql("INSERT INTO database_users (connection_id, username, password, read_only, replication, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)

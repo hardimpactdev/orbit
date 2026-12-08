@@ -847,6 +847,8 @@ pub struct UserSpec<'a> {
     pub read_only: bool,
     pub replication: bool,
     pub known: bool,
+    pub attempt: &'a str,
+    pub recorded_read_only: Option<bool>,
 }
 
 impl UserSpec<'_> {
@@ -1042,13 +1044,29 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         Driver::Mysql => 32,
         Driver::Redis => unreachable!(),
     };
+    let known = bool_param(params, "known_user")?;
+    let recorded_read_only = match &params["recorded_read_only"] {
+        Value::Null => None,
+        Value::Bool(b) => Some(*b),
+        _ => return Err("params.recorded_read_only must be a boolean".into()),
+    };
+    let attempt = match &params["attempt"] {
+        Value::String(s) if attempt_tag(s) => s.as_str(),
+        Value::Null if driver == Driver::Pgsql => "",
+        _ => return Err("params.attempt must be 32 lower-case hex digits".into()),
+    };
+    if driver == Driver::Mysql && known && recorded_read_only.is_none() {
+        return Err("params.recorded_read_only is required when known_user is true".into());
+    }
     let spec = UserSpec {
         database: name_param_max(params, "database", db_max)?,
         owner: name_param_max(params, "owner", user_max)?,
         user: name_param_max(params, "username", user_max)?,
         read_only: bool_param(params, "read_only")?,
         replication: bool_param(params, "replication")?,
-        known: bool_param(params, "known_user")?,
+        known,
+        attempt,
+        recorded_read_only,
     };
     let reserved = match driver {
         Driver::Pgsql => {
@@ -1320,6 +1338,8 @@ mod tests {
             read_only: true,
             replication: false,
             known: false,
+            attempt: "",
+            recorded_read_only: None,
         };
         assert!(user_allowed(None, false, "V"));
         assert!(user_allowed(Some((Some("V"), false)), false, "V"));
@@ -1357,6 +1377,8 @@ mod tests {
             read_only: false,
             replication: true,
             known: false,
+            attempt: "",
+            recorded_read_only: None,
         };
         assert!(spec.effective_read_only());
         let alter = pg_user_alter_sql(spec.user, spec.replication);
@@ -2058,6 +2080,7 @@ mod tests {
         eprintln!("[mysql] read/write/tables/schema ok");
 
         // 4. database_user.create (read_only + read_write + replication refused + foreign conflict).
+        let ro_attempt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let ro = user_create(
             &ctx,
             &json!({
@@ -2070,11 +2093,13 @@ mod tests {
                 "username": "reader",
                 "password": "reader-pw-1",
                 "read_only": true,
+                "attempt": ro_attempt,
             }),
         )
         .expect("mysql read_only user");
         assert_eq!(ro["login_checked"], true);
         assert_eq!(ro["read_only"], true);
+        let rw_attempt = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let rw = user_create(
             &ctx,
             &json!({
@@ -2087,6 +2112,7 @@ mod tests {
                 "username": "writer",
                 "password": "writer-pw-1",
                 "read_only": false,
+                "attempt": rw_attempt,
             }),
         )
         .expect("mysql read_write user");

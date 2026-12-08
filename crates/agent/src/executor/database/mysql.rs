@@ -482,6 +482,28 @@ pub async fn create_async(
     Ok(())
 }
 
+/// Whether an existing MySQL user account may be claimed or rotated by this `database_user.create`
+/// operation (ported from Orbit `apps/agent/crates/host/src/sql_user.rs:190-221`):
+/// - Must be a plain user (`plain`) with a supported password plugin.
+/// - Allowed if its `USER_ATTRIBUTES.ATTRIBUTE` carries this exact `attempt` (so a retry of a new
+///   user created with `ACCOUNT LOCK` before `UNLOCK` succeeds), OR if it is already recorded by
+///   Orbit (`known`) and currently unlocked (`open`).
+pub fn my_role_allowed(
+    known: bool,
+    attempt: &str,
+    tag: Option<&str>,
+    plugin: &str,
+    open: bool,
+    plain: bool,
+) -> bool {
+    plain
+        && matches!(
+            plugin,
+            "caching_sha2_password" | "mysql_native_password" | "sha256_password"
+        )
+        && (tag == Some(attempt) || (known && open))
+}
+
 /// Applies exact read-only (`SELECT`) or read-write (`ALL PRIVILEGES`) grants for one MySQL user
 /// on `database` (Orbit's `sql_user.rs::my_grants`).
 async fn apply_grants(
@@ -511,8 +533,27 @@ async fn apply_grants(
     .await
 }
 
-/// Creates or updates a scoped MySQL user login, checks ownership against foreign accounts,
-/// applies exact grants, and attests login and `SHOW GRANTS` over TCP.
+/// Restores both the prior credential verifier and prior grants when a known-user rotation fails
+/// after `apply_grants` (ported from Orbit `sql_user.rs:537-554`).
+fn rollback_statements(
+    account: &str,
+    plugin: &str,
+    prior_auth: &str,
+    database: &str,
+    prior_read_only: bool,
+) -> (String, bool) {
+    let restore_auth = format!(
+        "ALTER USER {account} IDENTIFIED WITH {plugin} AS {}",
+        literal(prior_auth)
+    );
+    let _ = database;
+    (restore_auth, prior_read_only)
+}
+
+/// Creates or updates a scoped MySQL user login, checks ownership against foreign accounts via
+/// `ATTRIBUTE '{"attempt":...}'`, applies exact grants, and attests login and `SHOW GRANTS` over
+/// TCP. On rotation failure after `apply_grants`, restores both `authentication_string` and the
+/// prior recorded grants (ported from Orbit `sql_user.rs:160-221, 482-557`).
 pub async fn user_create_async(
     admin: &session::Admin,
     spec: &UserSpec<'_>,
@@ -535,46 +576,42 @@ pub async fn user_create_async(
                 "database.name_conflict: the server already holds a login named {user}"
             ));
         }
-        let existing: Option<(String, i64, i64)> = sqlx::query_as(
-            "SELECT plugin, CAST(account_locked = 'N' AS SIGNED), \
-                    CAST(Super_priv = 'N' AND Create_user_priv = 'N' AND Grant_priv = 'N' AND Repl_slave_priv = 'N' AS SIGNED) \
-             FROM mysql.user WHERE User = ? AND Host = '%'",
+        let existing: Option<(Option<String>, String, i64, i64)> = sqlx::query_as(
+            "SELECT JSON_UNQUOTE(JSON_EXTRACT(a.ATTRIBUTE, '$.attempt')) AS tag, \
+                    u.plugin, \
+                    CAST(u.account_locked = 'N' AS SIGNED) AS open, \
+                    CAST(u.Super_priv = 'N' AND u.Create_user_priv = 'N' AND u.Grant_priv = 'N' AND u.Repl_slave_priv = 'N' AS SIGNED) AS plain \
+             FROM mysql.user u \
+             LEFT JOIN information_schema.USER_ATTRIBUTES a \
+               ON BINARY a.USER = BINARY u.User AND a.HOST = u.Host \
+             WHERE u.User = ? AND u.Host = '%'",
         )
         .bind(user)
         .fetch_optional(&mut conn)
         .await
         .map_err(|_| "database.query_failed: failed to inspect MySQL user".to_owned())?;
 
-        let rollback: Option<(String, Zeroizing<String>)> = if let Some((plugin, open, plain)) =
-            &existing
+        let rollback: Option<(String, Zeroizing<String>, bool)> = if let Some((
+            tag,
+            plugin,
+            open,
+            plain,
+        )) = &existing
         {
-            if *plain != 1
-                || !matches!(
-                    plugin.as_str(),
-                    "caching_sha2_password" | "mysql_native_password" | "sha256_password"
-                )
-            {
+            if !my_role_allowed(
+                spec.known,
+                spec.attempt,
+                tag.as_deref(),
+                plugin,
+                *open == 1,
+                *plain == 1,
+            ) {
                 return Err(format!(
                     "database.name_conflict: the server already holds a login named {user}"
                 ));
             }
-            if !spec.known {
-                // Allow a retry of an unrecorded user create only when the exact password logs in
-                // to this database (mirroring PostgreSQL's SCRAM verifier match).
-                let probe_opts =
-                    session::my_options(admin.address, admin.port, user, password, spec.database);
-                match probe_opts.connect().await {
-                    Ok(c) => {
-                        let _ = c.close().await;
-                    }
-                    Err(_) => {
-                        return Err(format!(
-                            "database.name_conflict: the server already holds a login named {user}"
-                        ));
-                    }
-                }
-            }
-            let stored: Option<String> = if spec.known {
+            let stored = if let Some(prior_read_only) = spec.recorded_read_only.filter(|_| spec.known)
+            {
                 let auth: String = sqlx::query_scalar(
                     "SELECT CAST(authentication_string AS CHAR) FROM mysql.user WHERE User = ? AND Host = '%'",
                 )
@@ -582,7 +619,7 @@ pub async fn user_create_async(
                 .fetch_one(&mut conn)
                 .await
                 .map_err(|_| "database.query_failed: failed to read stored credential".to_owned())?;
-                Some(auth)
+                Some((plugin.clone(), Zeroizing::new(auth), prior_read_only))
             } else {
                 None
             };
@@ -594,22 +631,15 @@ pub async fn user_create_async(
                 ),
             )
             .await?;
-            if *open == 0 {
-                exec(&mut conn, format!("ALTER USER {account} ACCOUNT UNLOCK")).await?;
-            }
-            stored.map(|auth| (plugin.clone(), Zeroizing::new(auth)))
+            stored
         } else {
-            exec(
-                &mut conn,
-                format!("CREATE USER {account} IDENTIFIED BY {} ACCOUNT LOCK", literal(password)),
-            )
-            .await?;
+            exec(&mut conn, create_user_sql(user, spec.attempt, password)).await?;
             None
         };
 
         let finish = async {
             apply_grants(&mut conn, spec.database, user, spec.effective_read_only()).await?;
-            if existing.is_none() {
+            if existing.as_ref().is_none_or(|(_, _, open, _)| *open == 0) {
                 exec(&mut conn, format!("ALTER USER {account} ACCOUNT UNLOCK")).await?;
             }
             attest_user(admin, spec, password).await
@@ -617,15 +647,16 @@ pub async fn user_create_async(
         .await;
 
         if let Err(err) = finish {
-            if let Some((plugin, prior_auth)) = rollback {
-                let _ = exec(
-                    &mut conn,
-                    format!(
-                        "ALTER USER {account} IDENTIFIED WITH {plugin} AS {}",
-                        literal(&prior_auth)
-                    ),
-                )
-                .await;
+            if let Some((plugin, prior_auth, prior_read_only)) = rollback {
+                let (restore_auth, prior_ro) = rollback_statements(
+                    &account,
+                    &plugin,
+                    &prior_auth,
+                    spec.database,
+                    prior_read_only,
+                );
+                let _ = exec(&mut conn, restore_auth).await;
+                let _ = apply_grants(&mut conn, spec.database, user, prior_ro).await;
             }
             return Err(err);
         }
@@ -831,5 +862,86 @@ mod tests {
         .unwrap_err();
         assert!(err.starts_with("database.server_password_failed"));
         assert_eq!(*fail_calls.borrow(), ["remove", "reset"]);
+    }
+
+    #[test]
+    fn my_role_allowed_matches_attempt_on_locked_retry_and_refuses_foreign_accounts() {
+        let attempt = "0123456789abcdef0123456789abcdef";
+        // Locked user created by THIS attempt before UNLOCK is retriable (does not wedge!).
+        assert!(my_role_allowed(
+            false,
+            attempt,
+            Some(attempt),
+            "caching_sha2_password",
+            false,
+            true
+        ));
+        // Foreign untagged or different-attempt user is refused even if unlocked.
+        assert!(!my_role_allowed(
+            false,
+            attempt,
+            None,
+            "caching_sha2_password",
+            true,
+            true
+        ));
+        assert!(!my_role_allowed(
+            false,
+            attempt,
+            Some("fedcba9876543210fedcba9876543210"),
+            "caching_sha2_password",
+            false,
+            true
+        ));
+        // Known recorded open user is allowed for rotation; locked unknown-tag user is refused.
+        assert!(my_role_allowed(
+            true,
+            attempt,
+            None,
+            "caching_sha2_password",
+            true,
+            true
+        ));
+        assert!(!my_role_allowed(
+            true,
+            attempt,
+            None,
+            "caching_sha2_password",
+            false,
+            true
+        ));
+        // Elevated or unsupported plugin is always refused.
+        assert!(!my_role_allowed(
+            true,
+            attempt,
+            Some(attempt),
+            "caching_sha2_password",
+            true,
+            false
+        ));
+        assert!(!my_role_allowed(
+            true,
+            attempt,
+            Some(attempt),
+            "auth_socket",
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn rollback_statements_preserve_prior_auth_and_prior_read_only_grants() {
+        let (auth_sql, prior_ro) = rollback_statements(
+            "'reader'@'%'",
+            "caching_sha2_password",
+            "$A$005$hash",
+            "shop_app",
+            true,
+        );
+        assert_eq!(
+            auth_sql,
+            "ALTER USER 'reader'@'%' IDENTIFIED WITH caching_sha2_password AS '$A$005$hash'"
+        );
+        assert!(prior_ro);
     }
 }

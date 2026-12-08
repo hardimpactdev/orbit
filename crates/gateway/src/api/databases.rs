@@ -582,6 +582,7 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
                 username: text("username")?,
                 read_only: op.input["read_only"].as_bool()?,
                 replication: op.input["replication"].as_bool()?,
+                attempt: text("attempt")?,
             },
         )),
         _ => return None,
@@ -1799,13 +1800,30 @@ async fn user_create(
         ));
     }
     let read_only = body.read_only();
-    let input = json!({"database": slug, "username": body.username, "read_only": read_only, "replication": body.replication});
+    let known = ddb::list_users(d.id)
+        .await?
+        .iter()
+        .any(|u| u.username == body.username);
+    let attempt = if known {
+        None
+    } else {
+        ddb::last_failed_user_attempt(&slug, &body.username).await?
+    }
+    .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+    let input = json!({
+        "database": slug,
+        "username": body.username,
+        "read_only": read_only,
+        "replication": body.replication,
+        "attempt": attempt,
+    });
     // No record holds the password until the node made the login: the Operation keeps it, encrypted.
     let payload = json!({"password": body.password});
     let user = NewUser {
         username: body.username,
         read_only,
         replication: body.replication,
+        attempt,
     };
     let node = server.node.clone();
     let op = operations::start_with_secret(
@@ -1825,6 +1843,7 @@ struct NewUser {
     username: String,
     read_only: bool,
     replication: bool,
+    attempt: String,
 }
 
 /// The password comes from the Operation's encrypted secret; once the node made the login, the user's own encrypted
@@ -1842,11 +1861,11 @@ async fn user_create_job(
         .to_owned();
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
-    let known = ddb::list_users(d.id)
+    let recorded = ddb::list_users(d.id)
         .await
         .map_err(db_err)?
-        .iter()
-        .any(|u| u.username == user.username);
+        .into_iter()
+        .find(|u| u.username == user.username);
     let params = json!({
         "driver": d.driver,
         "address": address,
@@ -1858,7 +1877,9 @@ async fn user_create_job(
         "password": password,
         "read_only": user.read_only,
         "replication": user.replication,
-        "known_user": known,
+        "known_user": recorded.is_some(),
+        "recorded_read_only": recorded.as_ref().map(|u| u.read_only),
+        "attempt": user.attempt,
     });
     let out = operations::send_action(&state, &node, action::DATABASE_USER_CREATE, params).await?;
     let user = User {
@@ -2646,6 +2667,9 @@ mod tests {
                             "registered": true
                         })
                     }
+                    action::DATABASE_USER_CREATE if params["password"] == "fail-once" => {
+                        return Err("database.query_failed: interrupted before unlock".into());
+                    }
                     action::DATABASE_TEST_CLEAN => json!({"cleaned": params["databases"]}),
                     _ => json!({}),
                 })
@@ -3227,5 +3251,104 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
+    }
+
+    #[laravel::test(app = ok_db_agent_app)]
+    async fn mysql_user_create_reuses_failed_attempt_and_sends_recorded_grants_on_rotation(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let _pg = active_agent_pg_server(&agent).await;
+
+        let my_server = ddb::upsert_server("my", "mysql", "db", "8.4", 3306, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::root_password(my_server, "my-root-pw").await.unwrap();
+        ddb::set_server_active(my_server, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+        let db_id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "my-app",
+                driver: "mysql",
+                server_id: my_server,
+                database: "my_app",
+                locale: None,
+                username: "my_app",
+                password: "owner-pw",
+                acl_rules: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(db_id, "active", Utc::now())
+            .await
+            .unwrap();
+
+        // Simulate a first attempt that failed before unlock.
+        let (status, res1) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/my-app/users",
+            Some(json!({"username": "analytics", "password": "fail-once", "read_only": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res1}");
+        let done1 = crate::api::tests::finished(&s, res1["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done1["status"], "failed", "{done1}");
+        let attempt1 = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::DATABASE_USER_CREATE)
+            .unwrap()
+            .params["attempt"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(attempt1.len(), 32);
+
+        // Retry of the failed unrecorded user must reuse the exact same attempt tag.
+        let (status, res2) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/my-app/users",
+            Some(json!({"username": "analytics", "password": "pw1", "read_only": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res2}");
+        let done2 = crate::api::tests::finished(&s, res2["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done2["status"], "succeeded", "{done2}");
+        let run2 = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::DATABASE_USER_CREATE)
+            .unwrap();
+        assert_eq!(run2.params["attempt"], attempt1);
+        assert_eq!(run2.params["known_user"], false);
+        assert!(run2.params["recorded_read_only"].is_null());
+
+        // Rotating the now-recorded read_only=true user to read_only=false sends recorded_read_only=true.
+        let (status, res3) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/my-app/users",
+            Some(json!({"username": "analytics", "password": "pw2", "read_only": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res3}");
+        let done3 = crate::api::tests::finished(&s, res3["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done3["status"], "succeeded", "{done3}");
+        let run3 = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::DATABASE_USER_CREATE)
+            .unwrap();
+        assert_eq!(run3.params["known_user"], true);
+        assert_eq!(run3.params["recorded_read_only"], true);
+        assert_eq!(run3.params["read_only"], false);
     }
 }
