@@ -1,7 +1,8 @@
 //! Instance and setup step handler tests against an in-memory database. NATS is not running, so the create and
 //! destroy Operations fail at the node; the local run covers the agent paths.
 
-use laravel::{Application, testing::MakesHttpRequests};
+use crate::api::tests::GatewayRequests;
+use laravel::Application;
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;

@@ -149,7 +149,7 @@ async fn identify_caller(mut request: Request, next: Next) -> laravel::http::Res
         .extension::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip());
     if let Some(peer) = peer {
-        match crate::access::caller(peer).await {
+        match crate::access::wireguard_caller(peer).await {
             Ok(Some(caller)) => {
                 request
                     .extensions_mut()
@@ -203,7 +203,16 @@ async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> 
         .map_or(access::Scope::Gateway, |route| {
             access::scope(request.method(), route.uri(), route.params())
         });
-    access::admit(state, &caller.node, &scope)
+    require_access(state, caller, &scope).await
+}
+
+/// Applies the same admission policy to a matched route and to the targets its handler resolves.
+async fn require_access(
+    state: &AppState,
+    caller: &crate::access::Caller,
+    scope: &crate::access::Scope<'_>,
+) -> ApiResult<()> {
+    crate::access::admit(state, &caller.node, scope)
         .await?
         .map_err(|refused| {
             ApiError::new(

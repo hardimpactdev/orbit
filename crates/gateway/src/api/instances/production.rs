@@ -7,7 +7,7 @@
 //! candidate, built at the commit the clone took.
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, rejection::JsonRejection},
     response::Response,
 };
@@ -22,6 +22,7 @@ use super::{
 };
 use crate::{
     AppState,
+    access::{Caller, Scope},
     db::{
         self,
         instances::{DEFAULT, Instance},
@@ -219,6 +220,7 @@ fn text<'a>(e: &mut super::Errors, key: &str, v: &'a Option<Value>) -> Option<&'
 /// Records the production Instance as `creating`, with its Route reserved, and starts instance.clone.
 async fn clone(
     state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(candidate): Path<String>,
     body: Result<Json<CloneBody>, JsonRejection>,
 ) -> ApiResult<Response> {
@@ -253,6 +255,7 @@ async fn clone(
     crate::api::routes::assert_domain_available(&domain, &state.domain_suffix)?;
     let (instance, op) = crate::api::transaction(async || {
         let c = find(&candidate).await?;
+        crate::api::require_access(&state, &caller, &Scope::Nodes(&[&c.node, &node])).await?;
         if c.is_production() || c.status != status::ACTIVE || c.container.is_none() {
             return Err(ApiError::conflict(
                 "instance.candidate_unavailable",

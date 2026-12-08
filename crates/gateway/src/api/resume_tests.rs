@@ -690,7 +690,7 @@ fn node_add_across_a_restart(
             agent.hold_kind(kind);
         }
         let body =
-            json!({"name": "n", "host": "10.0.0.9", "ssh_host_fingerprint": FP, "roles": roles});
+            json!({"name": "n", "host": "10.0.0.9", "wireguard_ip": "10.44.0.9", "ssh_host_fingerprint": FP, "roles": roles});
         let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         let id = res["data"]["id"].as_str().unwrap().to_owned();
@@ -896,6 +896,7 @@ fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
         let body = json!({
             "name": "n",
             "host": "10.0.0.9",
+            "wireguard_ip": "10.44.0.9",
             "ssh_host_fingerprint": FP,
             "roles": ["websocket"],
         });
@@ -968,7 +969,7 @@ fn resumed_node_add_holds_the_per_node_lock() {
         crate::app::migrate().await.unwrap();
         let state = state(&first).await;
         agent.hold_kind(action::NODE_SETUP);
-        let body = json!({"name": "n", "host": "10.0.0.9", "ssh_host_fingerprint": FP});
+        let body = json!({"name": "n", "host": "10.0.0.9", "wireguard_ip": "10.44.0.9", "ssh_host_fingerprint": FP});
         let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         let id = res["data"]["id"].as_str().unwrap().to_owned();

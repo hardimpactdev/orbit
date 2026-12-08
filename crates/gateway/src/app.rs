@@ -12,7 +12,7 @@ use laravel::http::middleware::{
     ConvertEmptyStringsToNull, HandleCors, SpoofMethods, TrimStrings, TrustHosts,
 };
 
-use crate::{AppState, Config, api, mcp, operations, presence};
+use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, presence};
 
 #[path = "../database/migrations/2026_12_07_000000_schema.rs"]
 mod schema_migration;
@@ -78,6 +78,8 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
     Application::configure()
         .replace_env(env)
         .with_config(move |config, _| {
+            #[cfg(test)]
+            config.set(WireGuardNetwork::testing());
             config.app.url = url;
             config.server.host = host;
             config.server.port = port;
@@ -164,13 +166,19 @@ pub(crate) async fn migrate() -> laravel::Result<()> {
 
 /// The application without the serving parts, for a one-off command on the Gateway's database
 /// at `db_path`. It runs no migration: the serving Gateway owns the schema.
-pub fn tool(db_path: &str) -> Application {
+pub fn tool(db_path: &str, network: Option<WireGuardNetwork>) -> Application {
     let env = Env::from_iter(
         PASSED_THROUGH
             .into_iter()
             .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
     );
-    configure("127.0.0.1:0", env, sqlite(db_path)).create()
+    configure("127.0.0.1:0", env, sqlite(db_path))
+        .with_config(move |config, _| {
+            if let Some(network) = network {
+                config.set(network);
+            }
+        })
+        .create()
 }
 
 /// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
@@ -184,8 +192,12 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
     let listen = config.listen.clone();
     let database = sqlite(&config.db_path);
     let serving = config.serving.clone();
+    let network = config.wireguard_network;
     let config = Arc::new(config);
     let builder = configure(&listen, env, database)
+        .with_config(move |config, _| {
+            config.set(network);
+        })
         .with_services(move |services| {
             services.singleton(move |_| {
                 let config = Arc::clone(&config);
@@ -338,7 +350,32 @@ pub fn testing_mcp() -> Application {
 
 #[cfg(test)]
 pub fn testing_mcp_with(change: fn(&mut AppState)) -> Application {
-    with_mcp(testing_builder(change)).expect("build the MCP test Gateway")
+    let builder = testing_builder(change).with_middleware(|middleware, _| {
+        middleware.prepend(mcp_test_peer);
+    });
+    with_mcp(builder).expect("build the MCP test Gateway")
+}
+
+/// Give Laravel's default in-process MCP test transport the serving fixture's peer address.
+#[cfg(test)]
+#[laravel::http::middleware]
+async fn mcp_test_peer(
+    mut request: laravel::http::Request,
+    next: laravel::http::Next,
+) -> laravel::http::Response {
+    use axum::extract::ConnectInfo;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    if request.uri().path() == "/mcp"
+        && request
+            .extension::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|peer| peer.0 == SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    {
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((api::tests::SERVING_IP, 0))));
+    }
+    next.run(request).await
 }
 
 #[cfg(test)]
@@ -795,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrading_the_previous_schema_assigns_only_unique_ipv4_hosts() {
+    fn upgrading_the_previous_schema_assigns_only_unique_wireguard_hosts() {
         let (dir, app) = scratch("wireguard-upgrade");
         laravel::testing::__run(app.scope(async || {
             use crate::db;
@@ -825,6 +862,8 @@ mod tests {
                 ('duplicate-b', '10.44.0.2', '2026-12-07T00:00:00Z'),
                 ('hostname', 'ssh.example.org', '2026-12-07T00:00:00Z'),
                 ('malformed', '10.44.300.2', '2026-12-07T00:00:00Z'),
+                ('lan', '192.168.6.40', '2026-12-07T00:00:00Z'),
+                ('broadcast', '10.44.0.255', '2026-12-07T00:00:00Z'),
                 ('unspecified', '0.0.0.0', '2026-12-07T00:00:00Z')",
             )
             .unwrap()
@@ -842,6 +881,8 @@ mod tests {
                 ("duplicate-b", None),
                 ("hostname", None),
                 ("malformed", None),
+                ("lan", None),
+                ("broadcast", None),
                 ("unspecified", None),
             ] {
                 let node = db::get_node(name).await.unwrap().unwrap();

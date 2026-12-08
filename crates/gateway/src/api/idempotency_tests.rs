@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
-use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 
 use super::idempotency::{
@@ -791,10 +791,10 @@ async fn idempotency_keys_are_scoped_by_node_even_with_the_same_bearer_header(ap
             .unwrap();
     }
     let mut ids = Vec::new();
-    for (caller, ip, node, token) in [
-        ("alpha", [10, 44, 0, 40], "a", "ignored"),
-        ("beta", [10, 44, 0, 41], "b", "ignored"),
-        ("alpha", [10, 44, 0, 40], "a", "also-ignored"),
+    for (caller, ip, node, address, token) in [
+        ("alpha", [10, 44, 0, 40], "a", "10.44.0.42", "ignored"),
+        ("beta", [10, 44, 0, 41], "b", "10.44.0.43", "ignored"),
+        ("alpha", [10, 44, 0, 40], "a", "10.44.0.42", "also-ignored"),
     ] {
         let response = s
             .app
@@ -802,7 +802,7 @@ async fn idempotency_keys_are_scoped_by_node_even_with_the_same_bearer_header(ap
             .with_ip(ip)
             .token(token)
             .header("Idempotency-Key", "shared-key")
-            .json(json!({"name": node, "host": "host", "ssh_host_fingerprint": super::tests::FP}))
+            .json(json!({"name": node, "host": "host", "wireguard_ip": address, "ssh_host_fingerprint": super::tests::FP}))
             .await;
         assert_eq!(
             response.status(),
@@ -812,7 +812,7 @@ async fn idempotency_keys_are_scoped_by_node_even_with_the_same_bearer_header(ap
         );
         let reply: Value = serde_json::from_str(&response.text()).unwrap();
         let id = uuid::Uuid::parse_str(reply["data"]["id"].as_str().unwrap()).unwrap();
-        let identified = crate::access::caller(std::net::Ipv4Addr::from(ip).into())
+        let identified = crate::access::wireguard_caller(std::net::Ipv4Addr::from(ip).into())
             .await
             .unwrap()
             .unwrap();
@@ -841,7 +841,7 @@ async fn idempotency_keys_are_scoped_by_node_even_with_the_same_bearer_header(ap
         .post("/api/v1/nodes")
         .with_ip([10, 44, 0, 40])
         .header("Idempotency-Key", "shared-key")
-        .json(json!({"name": "new-node", "host": "host", "ssh_host_fingerprint": super::tests::FP}))
+        .json(json!({"name": "new-node", "host": "host", "wireguard_ip": "10.44.0.44", "ssh_host_fingerprint": super::tests::FP}))
         .await;
     assert_eq!(
         response.status(),

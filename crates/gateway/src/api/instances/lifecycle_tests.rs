@@ -1,9 +1,10 @@
 //! Sleep, wake, transfer, rename and logs against an in-memory database. NATS is not running, so
 //! node contact is tested through the offline paths; the end-to-end run covers the agent paths.
 
+use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
-use laravel::{Application, testing::MakesHttpRequests};
+use laravel::Application;
 use orbit_proto::action;
 use serde_json::{Value, json};
 

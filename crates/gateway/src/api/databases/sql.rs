@@ -212,9 +212,10 @@ pub(super) async fn query(
 
 #[cfg(test)]
 pub(super) mod tests {
+    use crate::api::tests::GatewayRequests;
     use axum::http::{Method, StatusCode};
     use chrono::Utc;
-    use laravel::{Application, testing::MakesHttpRequests};
+    use laravel::Application;
 
     use super::*;
     use crate::{

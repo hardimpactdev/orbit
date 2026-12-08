@@ -120,6 +120,7 @@ FLEET_TOOL=/usr/local/sbin/fanout-fleet
 INNER_GUESTS=(gateway app-dev app-prod)
 INNER_GATEWAY=gateway
 INNER_GATEWAY_ADDRESS=10.232.2.11
+INNER_WIREGUARD_CIDR=10.232.2.0/24
 GATEWAY_URL="${FANOUT_GATEWAY_URL:-http://$INNER_GATEWAY_ADDRESS:8080}"
 # The base's own record, on its disk: a clone can say which base it came from.
 BASE_RECORD=/etc/orbit/omega-fanout-base.json
@@ -360,7 +361,7 @@ runtime_install() { # runtime_install <ct> [force]
 # key, as they share its database); the private Route suffix; and the serving node identity for the inner network.
 # A running Gateway restarts when the file changed.
 # shellcheck disable=SC2016 # expanded in the inner guest
-GATEWAY_ENV_SH='set -e; f=$1; suffix=$2; node=$3; address=$4; changed=0
+GATEWAY_ENV_SH='set -e; f=$1; suffix=$2; node=$3; address=$4; cidr=$5; changed=0
 if ! grep -q "^APP_KEY=" "$f"; then
   (umask 077; printf "APP_KEY=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"); echo "APP_KEY added to $f"; changed=1
 fi
@@ -372,9 +373,10 @@ set_value() {
 set_value ORBIT_DOMAIN_SUFFIX "$suffix"
 set_value ORBIT_SERVING_NODE "$node"
 set_value ORBIT_SERVING_ADDRESS "$address"
+set_value ORBIT_WIREGUARD_CIDR "$cidr"
 [ "$changed" = 0 ] || systemctl try-restart orbit-gateway'
 gateway_env_ensure() {
-  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" "$INNER_GATEWAY" "$INNER_GATEWAY_ADDRESS" | sed "s/^/[$PROG] $1 inner gateway: /"
+  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" "$INNER_GATEWAY" "$INNER_GATEWAY_ADDRESS" "$INNER_WIREGUARD_CIDR" | sed "s/^/[$PROG] $1 inner gateway: /"
 }
 
 # Reads the inner fleet's egress proxy from the inner guests' container environment (the same place inner-setup.sh sets it,

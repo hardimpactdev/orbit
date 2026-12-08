@@ -126,13 +126,13 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "name"
+                  "name",
+                  "wireguard_ip"
                 ],
                 "if": {
                   "required": ["agent"],
                   "properties": { "agent": { "const": false } }
                 },
-                "then": { "required": ["wireguard_ip"] },
                 "else": { "required": ["host", "ssh_host_fingerprint"] },
                 "additionalProperties": false,
                 "properties": {
@@ -151,7 +151,8 @@
                   },
                   "wireguard_ip": {
                     "type": "string",
-                    "description": "The node's WireGuard IP address. Required when agent is false."
+                    "description": "The node's WireGuard host address inside the Gateway's configured WireGuard CIDR.",
+                    "example": "10.44.0.12"
                   },
                   "platform": {
                     "type": "string",
@@ -251,6 +252,7 @@
               "example": {
                 "name": "app-dev",
                 "host": "10.0.0.2",
+                "wireguard_ip": "10.44.0.12",
                 "ssh_host_fingerprint": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
                 "roles": [
                   "app-dev"

@@ -3191,6 +3191,7 @@ dependencies = [
  "data-encoding",
  "futures",
  "hmac 0.12.1",
+ "ipnet",
  "laravel-rust",
  "laravel-rust-core",
  "laravel-rust-database",

@@ -3,10 +3,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
+use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 
 use super::tests::{SERVING_NODE, call, record_serving, state};
@@ -165,6 +165,225 @@ async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) 
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(response.text().contains("node_access.required"));
+}
+
+async fn active_node(node: &str, host: &str, role: &str) {
+    let now = Utc::now();
+    db::insert_node(node, host, &[role.into()], now)
+        .await
+        .unwrap();
+    db::set_role(node, role, "active", now).await.unwrap();
+}
+
+async fn scoped_instance(app: &Application) -> i64 {
+    operator(app, "nick", "10.44.0.6", "macos").await;
+    active_node("sabre", "10.44.0.10", "app-dev").await;
+    grant(app, "sabre", "nick").await;
+    super::instances::tests::instance_on(
+        "sabre",
+        "shop",
+        "laravel-app",
+        db::instances::status::ACTIVE,
+    )
+    .await
+}
+
+async fn requires_target_grant(
+    app: &Application,
+    node: &str,
+    method: Method,
+    uri: &str,
+    input: Value,
+) {
+    let request = || {
+        app.request(method.clone(), uri)
+            .with_ip(MAC)
+            .json(input.clone())
+    };
+    let before = super::tests::operation_count().await;
+    let refused = request().await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "{uri}: {}",
+        refused.text()
+    );
+    let body: Value = serde_json::from_str(&refused.text()).unwrap();
+    assert_eq!(body["error"]["code"], "node_access.required");
+    assert_eq!(body["error"]["details"]["serving_node"]["name"], node);
+    assert_eq!(super::tests::operation_count().await, before, "{uri}");
+
+    grant(app, node, "nick").await;
+    crate::presence::test_seen("sabre", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let allowed = request().await;
+    assert_eq!(
+        allowed.status(),
+        StatusCode::ACCEPTED,
+        "{uri}: {}",
+        allowed.text()
+    );
+    let body: Value = serde_json::from_str(&allowed.text()).unwrap();
+    super::instances::tests::settle(&state(app).await, &body["data"]).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn database_attach_requires_a_grant_to_the_server_node(app: Application) {
+    use crate::db::databases as ddb;
+
+    let instance = scoped_instance(&app).await;
+    active_node("db-prod", "10.44.0.11", "database").await;
+    let now = Utc::now();
+    let server = ddb::upsert_server("pg", "pgsql", "db-prod", "18", 5432, now)
+        .await
+        .unwrap()
+        .unwrap();
+    ddb::set_server_active(server, "10.44.0.11", None, now)
+        .await
+        .unwrap();
+    let database = ddb::insert_database(
+        &ddb::NewDatabase {
+            slug: "prod-db",
+            driver: "pgsql",
+            server_id: server,
+            database: "prod",
+            locale: None,
+            username: "prod",
+            password: "db-test-secret",
+            acl_rules: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ddb::set_database_status(database, "active", now)
+        .await
+        .unwrap();
+
+    requires_target_grant(
+        &app,
+        "db-prod",
+        Method::PUT,
+        &format!("/api/v1/instances/{instance}/database-connections/prod-db"),
+        json!({}),
+    )
+    .await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn websocket_attach_requires_a_grant_to_the_listener_node(app: Application) {
+    use crate::db::websockets as wdb;
+
+    let instance = scoped_instance(&app).await;
+    active_node("ws-prod", "10.44.0.12", "websocket").await;
+    let now = Utc::now();
+    let version = wdb::create("prod-app", "prod", "test-key", "ws-test-secret", now)
+        .await
+        .unwrap()
+        .unwrap();
+    wdb::record_node(&wdb::NodeRecord {
+        node: "ws-prod".into(),
+        epoch: version.epoch,
+        revision: version.revision,
+        address: "10.44.0.12".into(),
+        bridge_address: None,
+        applied_at: now,
+    })
+    .await
+    .unwrap();
+
+    requires_target_grant(
+        &app,
+        "ws-prod",
+        Method::PUT,
+        &format!("/api/v1/instances/{instance}/websocket-apps/prod-app"),
+        json!({}),
+    )
+    .await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn instance_clone_requires_a_grant_to_the_destination_node(app: Application) {
+    let instance = scoped_instance(&app).await;
+    active_node("shark", "10.44.0.13", "app-prod").await;
+    requires_target_grant(
+        &app,
+        "shark",
+        Method::POST,
+        &format!("/api/v1/instances/{instance}/clone"),
+        json!({"node": "shark", "name": "production", "domain": "shop.orbit"}),
+    )
+    .await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_enrollment_requires_an_explicit_unicast_address_in_the_fleet(app: Application) {
+    let s = state(&app).await;
+    for agent in [true, false] {
+        for address in [
+            None,
+            Some("192.168.6.40"),
+            Some("127.0.0.1"),
+            Some("169.254.1.2"),
+            Some("255.255.255.255"),
+            Some("10.44.0.255"),
+            Some("::1"),
+            Some("fe80::1"),
+        ] {
+            let mut input = json!({"name": "test", "agent": agent});
+            if agent {
+                input["host"] = json!("10.44.0.40");
+                input["ssh_host_fingerprint"] = json!(super::tests::FP);
+            }
+            if let Some(address) = address {
+                input["wireguard_ip"] = json!(address);
+            }
+            let (status, body) = call(&s, Method::POST, "/api/v1/nodes", Some(input.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{input}: {body}");
+            assert!(
+                body["error"]["details"]["wireguard_ip"].is_array(),
+                "{input}: {body}"
+            );
+        }
+    }
+    assert!(db::get_node("test").await.unwrap().is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn invalid_legacy_addresses_cannot_identify_callers(app: Application) {
+    state(&app).await;
+    for (name, address) in [
+        ("lan", "192.168.6.40"),
+        ("loopback", "127.0.0.1"),
+        ("link-local", "169.254.1.2"),
+        ("broadcast", "10.44.0.255"),
+    ] {
+        let ip: IpAddr = address.parse().unwrap();
+        db::access::insert_operator_node(name, address, "linux", Utc::now())
+            .await
+            .unwrap();
+        grant(&app, SERVING_NODE, name).await;
+        let (status, body) = from(&app, ip, Method::GET, "/api/v1/gateway/status").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{address}: {body}");
+        assert_eq!(body["error"]["code"], "peer.identity_unknown");
+        let response = app
+            .post("/mcp")
+            .with_ip(ip)
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{address}: {}",
+            response.text()
+        );
+        assert!(
+            response.text().contains("peer.identity_unknown"),
+            "{address}"
+        );
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -473,7 +692,7 @@ async fn an_operator_node_is_a_record_only(app: Application) {
     }
     // An agent node may not take an operator node's address either.
     let (status, body) =
-        add(json!({"name": "b", "host": "10.44.0.6", "ssh_host_fingerprint": super::tests::FP}))
+        add(json!({"name": "b", "host": "10.44.0.6", "wireguard_ip": "10.44.0.6", "ssh_host_fingerprint": super::tests::FP}))
             .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "node.wireguard_ip_taken");
@@ -532,17 +751,26 @@ async fn the_serving_host_must_match_its_record() {
 }
 
 #[test]
-fn the_serving_settings_come_in_pairs() {
-    use crate::Serving;
-    assert_eq!(Serving::from_vars(None, None).unwrap(), None);
-    let s = Serving::from_vars(Some("beast".into()), Some("::ffff:10.44.0.7".into()))
+fn the_serving_settings_come_in_pairs_and_use_the_configured_subnet() {
+    let network = access::WireGuardNetwork::testing();
+    let serving = |node: Option<&str>, address: Option<&str>| {
+        crate::Serving::from_vars(node.map(str::to_owned), address.map(str::to_owned), network)
+    };
+    assert_eq!(serving(None, None).unwrap(), None);
+    let s = serving(Some("beast"), Some("::ffff:10.44.0.7"))
         .unwrap()
         .unwrap();
     assert_eq!(s.address, IpAddr::V4(Ipv4Addr::new(10, 44, 0, 7)));
-    assert!(Serving::from_vars(Some("beast".into()), None).is_err());
-    assert!(Serving::from_vars(None, Some("10.44.0.7".into())).is_err());
-    assert!(Serving::from_vars(Some("beast".into()), Some("0.0.0.0".into())).is_err());
-    assert!(Serving::from_vars(Some("bad name".into()), Some("10.44.0.7".into())).is_err());
+    assert!(serving(Some("beast"), None).is_err());
+    assert!(serving(None, Some("10.44.0.7")).is_err());
+    assert!(serving(Some("bad name"), Some("10.44.0.7")).is_err());
+    for address in ["0.0.0.0", "127.0.0.1", "10.44.0.255", "192.168.6.40"] {
+        let err = serving(Some("beast"), Some(address)).unwrap_err();
+        assert!(
+            err.to_string().contains("ORBIT_WIREGUARD_CIDR"),
+            "{address}: {err}"
+        );
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]

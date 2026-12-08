@@ -4,10 +4,10 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode, header};
 use chrono::Utc;
 use laravel::crypt::{Cipher, Encrypter};
-use laravel::testing::MakesHttpRequests;
 use orbit_proto::action;
 use serde_json::{Value, json};
 

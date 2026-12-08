@@ -1,8 +1,8 @@
 //! The extension switch over the API and MCP, with the test-only extensions `probe` and `probe-dependent`.
 
+use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode};
 use laravel::Application;
-use laravel::testing::MakesHttpRequests;
 use serde_json::{Map, Value, json};
 
 use crate::api::tests::{TestState, call, state};
@@ -452,7 +452,7 @@ async fn probe_http_and_mcp_get_the_same_authenticated_caller(app: Application) 
     crate::db::insert_node("operator", "ssh.example.com", &[], now)
         .await
         .unwrap();
-    crate::db::access::set_address("operator", Some("10.1.2.3"))
+    crate::db::access::set_address("operator", Some("10.44.0.40"))
         .await
         .unwrap();
     crate::db::access::add_grant("operator", crate::api::tests::SERVING_NODE, now)
@@ -463,14 +463,17 @@ async fn probe_http_and_mcp_get_the_same_authenticated_caller(app: Application) 
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "probe-caller"},
     });
-    let response = app.get("/api/v1/probe/caller").with_ip([10, 1, 2, 3]).await;
+    let response = app
+        .get("/api/v1/probe/caller")
+        .with_ip([10, 44, 0, 40])
+        .await;
     assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
     let http: Value = serde_json::from_str(&response.text()).unwrap();
     assert_eq!(http["data"], json!({"node": "operator", "online": false}));
 
     let reply = app
         .post("/mcp")
-        .with_ip([10, 1, 2, 3])
+        .with_ip([10, 44, 0, 40])
         .json(rpc.clone())
         .await;
     assert_eq!(reply.status(), StatusCode::OK, "{}", reply.text());
@@ -480,8 +483,11 @@ async fn probe_http_and_mcp_get_the_same_authenticated_caller(app: Application) 
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(mcp, http);
 
-    let http = app.get("/api/v1/probe/caller").with_ip([10, 1, 2, 4]).await;
-    let mcp = app.post("/mcp").with_ip([10, 1, 2, 4]).json(rpc).await;
+    let http = app
+        .get("/api/v1/probe/caller")
+        .with_ip([10, 44, 0, 41])
+        .await;
+    let mcp = app.post("/mcp").with_ip([10, 44, 0, 41]).json(rpc).await;
     assert_eq!(http.status(), StatusCode::FORBIDDEN);
     assert_eq!(mcp.status(), StatusCode::FORBIDDEN);
     let error: Value = serde_json::from_str(&http.text()).unwrap();

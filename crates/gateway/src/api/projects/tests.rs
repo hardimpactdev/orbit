@@ -526,7 +526,7 @@ async fn project_process_bodies_are_checked(app: Application) {
 
 #[laravel::test(app = crate::app::testing)]
 async fn duplicate_keys_are_refused(app: Application) {
-    use laravel::testing::MakesHttpRequests;
+    use crate::api::tests::GatewayRequests;
     let s = state(&app).await;
     create(&s, laravel("orbit")).await;
     let body = r#"{"name":"web","environments":["production"],"spec":{"runtime":"docker","image":"r","command":["x"],"environment":{"A":"1","A":"2"}}}"#;

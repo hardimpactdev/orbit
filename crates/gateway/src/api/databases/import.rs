@@ -314,8 +314,9 @@ fn outcome(result: &Value) -> JobResult {
 
 #[cfg(test)]
 mod tests {
+    use crate::api::tests::GatewayRequests as _;
     use axum::{body::BodyDataStream, http::Method};
-    use laravel::{Application, testing::MakesHttpRequests as _};
+    use laravel::Application;
     use tokio::io::AsyncReadExt as _;
 
     use super::*;

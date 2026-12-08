@@ -375,7 +375,7 @@ mod tests {
     }
 
     async fn mcp_call(s: &crate::api::tests::TestState, method: &str, params: Value) -> Value {
-        use laravel::testing::MakesHttpRequests;
+        use crate::api::tests::GatewayRequests;
         let res = s
             .app
             .request(Method::POST, "/mcp")

@@ -2,11 +2,11 @@
 
 use std::time::{Duration, Instant};
 
+use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
 use laravel::http::client;
-use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, state};

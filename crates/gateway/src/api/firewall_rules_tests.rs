@@ -1,5 +1,6 @@
 //! Firewall-rule handler tests using offline nodes and simulated agent receipts.
 
+use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
@@ -135,6 +136,38 @@ async fn a_shared_host_allow_refusal_is_stored_on_the_operation_and_rule(app: Ap
     assert_eq!(rule["status"], "failed");
     assert_eq!(rule["error_code"], code);
     assert_eq!(rule["drift"], "unverifiable");
+}
+
+#[laravel::test(app = firewall_agent)]
+async fn live_firewall_reads_require_a_grant_to_the_requested_node(app: Application) {
+    let state = state(&app).await;
+    node("sabre", &[]).await;
+    online_firewall_node(&state, "shark").await;
+    let ip = std::net::Ipv4Addr::new(10, 44, 0, 6);
+    let now = Utc::now();
+    db::access::insert_operator_node("nick", &ip.to_string(), "macos", now)
+        .await
+        .unwrap();
+    db::access::add_grant("nick", "sabre", now).await.unwrap();
+    let agent = state.bus.agent().unwrap();
+    let request = || {
+        app.get("/api/v1/firewall-rules?node=shark&live=true")
+            .with_ip(ip)
+    };
+    let refused = request().await;
+    let body: Value = serde_json::from_str(&refused.text()).unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "node_access.required");
+    assert_eq!(body["error"]["details"]["serving_node"]["name"], "shark");
+    assert!(agent.runs().is_empty());
+
+    db::access::add_grant("nick", "shark", now).await.unwrap();
+    let allowed = request().await;
+    assert_eq!(allowed.status(), StatusCode::OK, "{}", allowed.text());
+    let body: Value = serde_json::from_str(&allowed.text()).unwrap();
+    assert_eq!(body["data"][0]["live"]["status"], "present");
+    assert_eq!(agent.runs().len(), 1);
+    assert_eq!(agent.runs()[0].kind, rpc::kind::FIREWALL_LIST);
 }
 
 #[laravel::test(app = firewall_agent)]

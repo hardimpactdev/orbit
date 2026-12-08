@@ -1339,7 +1339,7 @@ mod tests {
         );
     }
 
-    /// Exercises HTTP minting, the production callout and a real NATS WebSocket.
+    /// Exercises HTTP minting, the production callout and a real NATS WebSocket over loopback.
     #[laravel::test(app = crate::app::testing)]
     async fn a_websocket_grant_only_receives_record_events_and_the_server_expires_it(
         app: Application,
@@ -1383,25 +1383,35 @@ mod tests {
         let requests = crate::nats_auth::subscribe(&live.nats).await.unwrap();
         laravel::task::spawn(crate::nats_auth::serve(live.clone(), requests));
 
-        let peer = crate::api::tests::SERVING_IP;
-        let response = s.app.post("/api/v1/realtime/auth").with_ip(peer).await;
+        let response = s
+            .app
+            .post("/api/v1/realtime/auth")
+            .with_ip(crate::api::tests::SERVING_IP)
+            .await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body: Value = serde_json::from_str(&response.text()).unwrap();
-        let token = body["data"]["token"].as_str().unwrap();
+        let http_token = body["data"]["token"].as_str().unwrap();
+        // The real NATS socket sees loopback, so use a separate grant scoped to that address.
+        let client_node = "realtime-test-client";
+        let peer = std::net::Ipv4Addr::LOCALHOST.into();
+        crate::db::access::insert_operator_node(client_node, "127.0.0.1", "linux", Utc::now())
+            .await
+            .unwrap();
+        crate::db::access::add_grant(client_node, crate::api::tests::SERVING_NODE, Utc::now())
+            .await
+            .unwrap();
         let now = Utc::now().timestamp();
-        let (expired, _) = s.nats_keys.mint_realtime_grant(
-            crate::api::tests::SERVING_NODE,
-            peer.into(),
-            &s.subject_prefix,
-            now - 900,
-        );
+        let (token, _) = s
+            .nats_keys
+            .mint_realtime_grant(client_node, peer, &s.subject_prefix, now);
+        let token = token.as_str();
+        let (expired, _) =
+            s.nats_keys
+                .mint_realtime_grant(client_node, peer, &s.subject_prefix, now - 900);
         let other_peer = "127.0.0.2".parse().unwrap();
-        let (bound_elsewhere, _) = s.nats_keys.mint_realtime_grant(
-            crate::api::tests::SERVING_NODE,
-            other_peer,
-            &s.subject_prefix,
-            now,
-        );
+        let (bound_elsewhere, _) =
+            s.nats_keys
+                .mint_realtime_grant(client_node, other_peer, &s.subject_prefix, now);
         for options in [
             ConnectOptions::new(),
             ConnectOptions::with_token("api-token".into()),
@@ -1456,7 +1466,7 @@ mod tests {
         })
         .await;
         live.nats.flush().await.unwrap();
-        for kind in ["activity.created", "node.created"] {
+        for kind in ["activity.created", "node.created", "node.created"] {
             let message = tokio::time::timeout(wait, events.next())
                 .await
                 .unwrap()
@@ -1464,7 +1474,9 @@ mod tests {
             let event: Value =
                 serde_json::from_slice(&message.payload).expect("a committed record event");
             assert_eq!(event["type"], kind);
-            assert!(!event.to_string().contains(token));
+            let event = event.to_string();
+            assert!(!event.contains(token));
+            assert!(!event.contains(http_token));
         }
 
         // Subscribe after draining the fixture events so only the rename reaches this receiver.
@@ -1496,8 +1508,8 @@ mod tests {
 
         // Backdate a grant so the server reaches the same expiry as the HTTP grant without a 15-minute test.
         let (short, _) = s.nats_keys.mint_realtime_grant(
-            crate::api::tests::SERVING_NODE,
-            peer.into(),
+            client_node,
+            peer,
             &s.subject_prefix,
             Utc::now().timestamp() - 897,
         );
@@ -1545,17 +1557,17 @@ mod tests {
         use async_nats::{ConnectOptions, Event};
         use laravel::testing::MakesHttpRequests;
 
-        use crate::{api::tests::SERVING_NODE, db::access as adb, nats_auth};
+        use crate::{
+            api::tests::{SERVING_IP, SERVING_NODE},
+            db::access as adb,
+            nats_auth,
+        };
 
         let fixture = app.resolve::<Option<nats_auth::tests::Live>>().await;
         let Some(live) = (*fixture).as_ref() else {
             return;
         };
         let s = state(&app).await;
-        let admin = [127, 0, 0, 2];
-        adb::set_address(SERVING_NODE, Some("127.0.0.2"))
-            .await
-            .unwrap();
         adb::insert_operator_node("laptop", "127.0.0.1", "macos", Utc::now())
             .await
             .unwrap();
@@ -1572,17 +1584,16 @@ mod tests {
                     .await
                     .unwrap()
             );
-            let response = app
-                .post("/api/v1/realtime/auth")
-                .with_ip([127, 0, 0, 1])
-                .await;
-            assert_eq!(response.status(), StatusCode::OK);
-            let body: Value = serde_json::from_str(&response.text()).unwrap();
-            let token = body["data"]["token"].as_str().unwrap();
+            let (token, _) = s.nats_keys.mint_realtime_grant(
+                "laptop",
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                &s.subject_prefix,
+                Utc::now().timestamp(),
+            );
 
             if !delete_node {
                 adb::set_address("laptop", Some("127.0.0.3")).await.unwrap();
-                let wrong_peer = ConnectOptions::with_token(token.into())
+                let wrong_peer = ConnectOptions::with_token(token.clone())
                     .connect(&live.websocket_url)
                     .await;
                 assert!(
@@ -1593,7 +1604,7 @@ mod tests {
             }
 
             let (send, mut disconnected) = mpsc::unbounded_channel();
-            let _client = ConnectOptions::with_token(token.into())
+            let _client = ConnectOptions::with_token(token.clone())
                 .max_reconnects(0)
                 .event_callback(move |event| {
                     if matches!(event, Event::Disconnected) {
@@ -1608,14 +1619,14 @@ mod tests {
             if delete_node {
                 let response = app
                     .delete("/api/v1/nodes/laptop")
-                    .with_ip(admin)
+                    .with_ip(SERVING_IP)
                     .json(json!({"offline": true, "force": true}))
                     .await;
                 assert_eq!(response.status(), StatusCode::ACCEPTED);
             } else {
                 let response = app
                     .delete(format!("/api/v1/nodes/{SERVING_NODE}/access/laptop"))
-                    .with_ip(admin)
+                    .with_ip(SERVING_IP)
                     .await;
                 assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
                 assert!(db::get_node("laptop").await.unwrap().is_some());
@@ -1628,7 +1639,7 @@ mod tests {
             if delete_node {
                 assert!(db::get_node("laptop").await.unwrap().is_none());
             }
-            let reconnect = ConnectOptions::with_token(token.into())
+            let reconnect = ConnectOptions::with_token(token)
                 .connect(&live.websocket_url)
                 .await;
             assert!(reconnect.is_err(), "NATS admitted a grant after removal");

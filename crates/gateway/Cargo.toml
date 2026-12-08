@@ -29,6 +29,7 @@ sha2 = "0.10"
 tempfile = "3"
 data-encoding = "2"
 hmac = "0.12"
+ipnet = "2"
 # RS256 for the GitHub App JWT; already in the tree through rustls.
 ring = "0.17"
 nkeys = "0.4"

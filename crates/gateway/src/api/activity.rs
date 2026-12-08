@@ -202,9 +202,9 @@ async fn show(Path(id): Path<String>) -> ApiResult {
 
 #[cfg(test)]
 mod tests {
+    use crate::api::tests::GatewayRequests;
     use axum::http::{Method, StatusCode};
     use laravel::Application;
-    use laravel::testing::MakesHttpRequests;
     use serde_json::{Value, json};
 
     use super::*;
@@ -385,7 +385,10 @@ mod tests {
             .header("content-type", "application/json")
             .header("content-length", "20")
             .header("x-orbit-request-id", request_id)
-            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))))
+            .extension(ConnectInfo(SocketAddr::from((
+                crate::api::tests::SERVING_IP,
+                0,
+            ))))
             .body(body)
             .unwrap();
         let response = send(app.into_router(), request).await;
@@ -710,10 +713,10 @@ mod tests {
         db::insert_node("operator", "ssh.example.com", &[], Utc::now())
             .await
             .unwrap();
-        db::access::set_address("operator", Some("10.1.2.3"))
+        db::access::set_address("operator", Some("10.44.0.40"))
             .await
             .unwrap();
-        let reply = s.app.post("/mcp").with_ip([10, 1, 2, 3])
+        let reply = s.app.post("/mcp").with_ip([10, 44, 0, 40])
             .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "github-app-destroy", "arguments": {"payload": "fixture-input"}}}))
             .await;
@@ -732,7 +735,7 @@ mod tests {
         assert_eq!(row.command, "github:app:destroy");
         assert_eq!(row.error_code.as_deref(), Some("node_access.required"));
         assert_eq!(row.caller_node.as_deref(), Some("operator"));
-        assert_eq!(row.caller_ip.as_deref(), Some("10.1.2.3"));
+        assert_eq!(row.caller_ip.as_deref(), Some("10.44.0.40"));
         assert!(row.properties["input"].is_null());
     }
 

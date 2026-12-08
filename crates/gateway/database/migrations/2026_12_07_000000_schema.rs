@@ -4,7 +4,7 @@
 //! this migration takes the database as it is: it drops what the schema no longer has and forgets the earlier
 //! migrations' records. A database that ran only some of them is refused, since its schema is incomplete.
 
-use std::net::Ipv4Addr;
+use std::collections::BTreeMap;
 
 use laravel::db::AnyTransaction;
 
@@ -741,18 +741,24 @@ async fn ensure_node_access(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> 
     ] {
         tx.query(statement).statement().await?;
     }
-    // Existing nodes enrolled over WireGuard used the address as their SSH host. Shared,
-    // non-IPv4 and unspecified hosts do not establish an identity.
-    let rows = tx
-        .query("SELECT host FROM nodes GROUP BY host HAVING count(*) = 1")
-        .select()
-        .await?;
+    // Existing nodes enrolled over WireGuard used the address as their SSH host.
+    // A shared host or one outside the fleet's subnet cannot establish an identity.
+    let network = crate::access::WireGuardNetwork::configured();
+    let rows = tx.query("SELECT host FROM nodes").select().await?;
+    let mut hosts = BTreeMap::new();
     for row in rows {
         let host: String = row.try_get(0)?;
-        if let Ok(ip) = host.parse::<Ipv4Addr>()
-            && !ip.is_unspecified()
-        {
-            tx.query("UPDATE nodes SET wireguard_ip = ?1 WHERE host = ?1")
+        if let Some(ip) = network.address(&host) {
+            hosts
+                .entry(ip)
+                .and_modify(|host| *host = None)
+                .or_insert(Some(host));
+        }
+    }
+    for (ip, host) in hosts {
+        if let Some(host) = host {
+            tx.query("UPDATE nodes SET wireguard_ip = ?1 WHERE host = ?2")
+                .bind(ip.to_string())
                 .bind(&host)
                 .statement()
                 .await?;

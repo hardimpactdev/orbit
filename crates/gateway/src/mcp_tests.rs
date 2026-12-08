@@ -7,13 +7,13 @@ use axum::{
     http::{Method, Response, StatusCode, header},
 };
 use futures::{StreamExt, stream};
-use laravel::{Application, testing::MakesHttpRequests};
+use laravel::Application;
 use serde_json::{Value, json};
 
 use crate::{
     api::{
         self,
-        tests::{SERVING_NODE, path_shape, record_serving},
+        tests::{GatewayRequests, SERVING_IP, SERVING_NODE, path_shape, record_serving},
     },
     db::activities::{self, Filter},
     mcp::{MAX_RESPONSE_BYTES, response_result, route_input, tool},
@@ -260,6 +260,11 @@ async fn tools_list_advertises_http_arguments(app: Application) {
     let schema = |name| &listed.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
     for (name, required) in [
         ("instance-create", &["project", "node", "name"][..]),
+        ("instance-database-add", &["instance", "database"]),
+        ("instance-websocket-add", &["instance", "app"]),
+        ("instance-clone", &["instance", "node", "name", "domain"]),
+        ("firewall-rule-list", &[]),
+        ("node-add", &["name", "wireguard_ip"]),
         ("database-query", &["database", "sql"]),
         ("env-update", &["instance", "key", "value"]),
         ("tool-list", &["node"]),
@@ -275,6 +280,15 @@ async fn tools_list_advertises_http_arguments(app: Application) {
     }
     for (name, argument, kind) in [
         ("instance-show", "instance", "integer"),
+        ("instance-database-add", "database", "string"),
+        ("instance-database-add", "prefix", "string"),
+        ("instance-database-add", "replace", "boolean"),
+        ("instance-websocket-add", "app", "string"),
+        ("instance-clone", "node", "string"),
+        ("firewall-rule-list", "node", "string"),
+        ("firewall-rule-list", "managed", "boolean"),
+        ("firewall-rule-list", "live", "boolean"),
+        ("node-add", "wireguard_ip", "string"),
         ("instance-logs", "instance", "integer"),
         ("process-logs", "process", "integer"),
         ("node-show", "node", "string"),
@@ -435,7 +449,7 @@ async fn unknown_peer_cannot_use_mcp_even_with_forwarded_identity(app: Applicati
     let response = app
         .post("/mcp")
         .with_ip([192, 0, 2, 31])
-        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-forwarded-for", SERVING_IP.to_string())
         .json(tool_request("node-list", json!({})))
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -524,7 +538,10 @@ async fn tool_calls_keep_the_http_activity_policy_and_request_id(app: Applicatio
     let row = &rows[0];
     assert_eq!(row.command, "github:app:install");
     assert_eq!(row.caller_node.as_deref(), Some(SERVING_NODE));
-    assert_eq!(row.caller_ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(
+        row.caller_ip.as_deref(),
+        Some(SERVING_IP.to_string().as_str())
+    );
     assert_eq!(row.message, None);
     assert_eq!(
         row.properties,

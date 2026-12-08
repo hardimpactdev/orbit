@@ -11,7 +11,7 @@
 //! and the old Rust Gateway's `firewall.rs`, `firewall_deny.rs` and `firewall_remove.rs`.
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, Query, rejection::QueryRejection},
     http::StatusCode,
@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 use super::{ApiError, ApiResult, accepted, data, nodes::find_node};
 use crate::{
     AppState,
+    access::{Caller, Scope},
     db::{
         self,
         firewall::{self as fdb, NewRule, status},
@@ -322,6 +323,7 @@ fn agent(state: &AppState, n: &db::Node) -> Value {
 
 async fn list(
     state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult<Json<Value>> {
     let Query(q) = query?;
@@ -336,7 +338,12 @@ async fn list(
         }
     }
     let nodes = match &q.node {
-        Some(name) => vec![find_node(name).await?],
+        Some(name) => {
+            if live {
+                super::require_access(&state, &caller, &Scope::Nodes(&[name])).await?;
+            }
+            vec![find_node(name).await?]
+        }
         None => all_nodes().await?,
     };
     let mut out = Vec::with_capacity(nodes.len());

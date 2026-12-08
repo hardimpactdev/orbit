@@ -8,6 +8,7 @@
 //! addresses), `shared` (copies take no attachment along) and `public` (no public Reverb paths).
 
 use axum::{
+    Extension,
     extract::Path,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -20,6 +21,7 @@ use serde_json::{Map, Value, json};
 use super::find;
 use crate::{
     AppState,
+    access::{Caller, Scope},
     api::{ApiError, ApiResult, accepted, data, websockets::GATEWAY_APP},
     db::Operation,
     db::{
@@ -67,6 +69,11 @@ pub(super) async fn settled_instance_tx(
     id: &str,
 ) -> ApiResult<(Instance, String)> {
     let i = find(id).await?;
+    let app = settled_application(state, &i).await?;
+    Ok((i, app))
+}
+
+async fn settled_application(state: &AppState, i: &Instance) -> ApiResult<String> {
     if i.status != status::ACTIVE {
         return Err(ApiError::conflict(
             "env.owner_unavailable",
@@ -100,8 +107,7 @@ pub(super) async fn settled_instance_tx(
             ),
         ));
     }
-    let app = application(&i, &super::project_of(&i).await?);
-    Ok((i, app))
+    Ok(application(i, &super::project_of(i).await?))
 }
 
 /// Outcome of an atomic attachment admission transaction.
@@ -139,20 +145,34 @@ async fn access_after(
     websocket: Option<&wdb::App>,
     suffix: &str,
 ) -> ApiResult<Value> {
-    let records = match websocket {
-        Some(_) => wdb::node_records().await?,
-        None => Vec::new(),
+    let listener = match websocket {
+        Some(app) => Some(
+            websocket_listener(i)
+                .await?
+                .ok_or_else(|| listener_unavailable(app))?,
+        ),
+        None => None,
     };
-    let listener = attach::listener_for(&i.node, &records);
-    if let Some(app) = websocket
-        && listener.is_none()
-    {
-        return Err(ApiError::conflict(
-            "websocket.runtime_unavailable",
-            format!("no active websocket listener for app {}", app.name),
-        ));
-    }
-    Ok(attach::access(&i.node, prefixes, env, listener, suffix))
+    Ok(attach::access(
+        &i.node,
+        prefixes,
+        env,
+        listener.as_ref(),
+        suffix,
+    ))
+}
+
+async fn websocket_listener(i: &Instance) -> ApiResult<Option<wdb::NodeRecord>> {
+    let records = wdb::node_records().await?;
+    // Take the same listener the attachment uses for its network access.
+    Ok(attach::listener_for(&i.node, &records).cloned())
+}
+
+fn listener_unavailable(app: &wdb::App) -> ApiError {
+    ApiError::conflict(
+        "websocket.runtime_unavailable",
+        format!("no active websocket listener for app {}", app.name),
+    )
 }
 
 /// The prefixes of the Instance's database attachments.
@@ -198,22 +218,19 @@ fn prefix(p: Option<&str>) -> ApiResult<String> {
     Ok(p.to_owned())
 }
 
-/// The database, its server and the address the Instance's container reaches the server at
-/// ([`attach::server_address`]). The database must be active.
-async fn attachable(i: &Instance, slug: &str) -> ApiResult<(Database, Server, std::net::Ipv4Addr)> {
-    let d = ddb::get_database(slug)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
+/// The address the Instance's container reaches an active database server at.
+fn attachable_address(
+    i: &Instance,
+    d: &Database,
+    server: &Server,
+) -> ApiResult<std::net::Ipv4Addr> {
     if d.status != "active" {
         return Err(ApiError::conflict(
             "operation.target_busy",
-            format!("database {slug} is {}", d.status),
+            format!("database {} is {}", d.slug, d.status),
         ));
     }
-    let server = ddb::get_server_by_id(d.server_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("database {slug} has no server")))?;
-    let host = attach::server_address(
+    attach::server_address(
         &i.node,
         &server.node,
         server.address.as_deref(),
@@ -228,12 +245,12 @@ async fn attachable(i: &Instance, slug: &str) -> ApiResult<(Database, Server, st
                 server.slug, i.id
             ),
         )
-    })?;
-    Ok((d, server, host))
+    })
 }
 
 async fn database_add(
     state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
     Path((id, slug)): Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> ApiResult<Response> {
@@ -241,8 +258,22 @@ async fn database_add(
     let prefix = prefix(body.prefix.as_deref())?;
     super::wait_for_processes(&state, find(&id).await?.id).await?;
     let admitted = crate::api::transaction(async || {
-        let (i, application) = settled_instance_tx(&state, &id).await?;
-        let (d, server, host) = attachable(&i, &slug).await?;
+        let i = find(&id).await?;
+        let database = ddb::get_database(&slug).await?;
+        let server = match &database {
+            Some(database) => ddb::get_server_by_id(database.server_id).await?,
+            None => None,
+        };
+        if let Some(server) = &server {
+            crate::api::require_access(&state, &caller, &Scope::Nodes(&[&i.node, &server.node]))
+                .await?;
+        }
+        let application = settled_application(&state, &i).await?;
+        let d = database
+            .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
+        let server = server
+            .ok_or_else(|| ApiError::not_found(format!("database {slug} has no server")))?;
+        let host = attachable_address(&i, &d, &server)?;
         let values = attach::database_values(&prefix, &d, &server, host);
         let recorded = ddb::targets(i.id)
             .await?
@@ -469,6 +500,7 @@ fn websocket_summary(i: &Instance, a: &wdb::App, operation: &str) -> Value {
 
 async fn websocket_add(
     state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let a = app(&name).await?;
@@ -482,7 +514,13 @@ async fn websocket_add(
     let app_lock = crate::websocket_apps::lock_app(&state, &name).await;
     let admitted = crate::api::transaction(async || {
         let a = app(&name).await?;
-        let (i, application) = settled_instance_tx(&state, &id).await?;
+        let i = find(&id).await?;
+        let listener = websocket_listener(&i).await?;
+        if let Some(listener) = &listener {
+            crate::api::require_access(&state, &caller, &Scope::Nodes(&[&i.node, &listener.node]))
+                .await?;
+        }
+        let application = settled_application(&state, &i).await?;
         let values = attach::reverb_values(&a, &state.domain_suffix);
         let held = wdb::target(i.id).await?;
         if held.as_ref().is_some_and(|h| h.id == a.id) && attach::stored(&i.environment, &values) {
@@ -490,7 +528,8 @@ async fn websocket_add(
             s["code"] = json!("websocket.attachment_unchanged");
             return Ok(Admit::Unchanged(unchanged(s, &i)));
         }
-        let plan = websocket_add_change(&state, &i, application, &a).await?;
+        let listener = listener.ok_or_else(|| listener_unavailable(&a))?;
+        let plan = websocket_add_change(&state, &i, application, &a, &listener).await?;
         let input = json!({"instance_id": i.id, "name": a.name});
         let op = operations::record(&i.node, kind::WEBSOCKET_ADD, input).await?;
         Ok(Admit::Start(Box::new(Admitted {
@@ -523,16 +562,16 @@ async fn websocket_add_change(
     i: &Instance,
     application: String,
     a: &wdb::App,
+    listener: &wdb::NodeRecord,
 ) -> ApiResult<(Change, Value)> {
     let values = attach::reverb_values(a, &state.domain_suffix);
-    let access = access_after(
-        i,
+    let access = attach::access(
+        &i.node,
         &prefixes(i).await?,
         &env_after(&i.environment, &values, &[]),
-        Some(a),
+        Some(listener),
         &state.domain_suffix,
-    )
-    .await?;
+    );
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),

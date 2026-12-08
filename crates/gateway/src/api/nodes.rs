@@ -337,8 +337,17 @@ async fn add(
             "name must be 1 to 63 letters, digits, - or _",
         ));
     }
+    let network = access::WireGuardNetwork::configured();
+    let wireguard_ip = network
+        .address(body.wireguard_ip.as_deref().unwrap_or_default())
+        .ok_or_else(|| {
+            ApiError::validation(
+                "wireguard_ip",
+                "Enter a host address inside ORBIT_WIREGUARD_CIDR.",
+            )
+        })?;
     if !body.agent {
-        return add_without_agent(&state, body).await;
+        return add_without_agent(&state, body, wireguard_ip).await;
     }
     if body.platform.as_deref().is_some_and(|p| p != "linux") {
         return Err(ApiError::validation(
@@ -350,11 +359,7 @@ async fn add(
         body.host.as_deref().map(str::trim).ok_or_else(|| {
             ApiError::validation("host", "host is required for a node with an agent")
         })?;
-    let wireguard_ip = match body.wireguard_ip.as_deref() {
-        Some(ip) => Some(wireguard_address(ip)?),
-        None => access::canonical_address(host),
-    }
-    .map(|ip| ip.to_string());
+    let wireguard_ip = wireguard_ip.to_string();
     let ssh_host_fingerprint = body.ssh_host_fingerprint.take().unwrap_or_default();
     Endpoint::new(host, body.ssh_port, &body.ssh_user)
         .map_err(|m| ApiError::validation("host", m))?;
@@ -476,14 +481,13 @@ async fn add(
         let existing_address = existing
             .as_ref()
             .and_then(|node| node.wireguard_ip.as_deref());
-        let wireguard_ip = wireguard_ip.as_deref().or(existing_address);
-        if state.serving_node.as_deref() == Some(&name) && existing_address != wireguard_ip {
+        if state.serving_node.as_deref() == Some(&name) && existing_address != Some(&wireguard_ip) {
             return Err(ApiError::conflict(
                 "node.serving_host",
                 "The serving host's address is configured by the Gateway.",
             ));
         }
-        check_address_available(&name, wireguard_ip).await?;
+        check_address_available(&name, &wireguard_ip).await?;
         check_requested_roles_singleton(&name, &target.roles).await?;
         if existing.is_some() {
             db::reenroll_node_with_settings(
@@ -491,7 +495,7 @@ async fn add(
                 host,
                 &target.roles,
                 &target.settings,
-                wireguard_ip,
+                Some(&wireguard_ip),
                 now,
             )
             .await?;
@@ -500,7 +504,7 @@ async fn add(
             host,
             &target.roles,
             &target.settings,
-            wireguard_ip,
+            Some(&wireguard_ip),
             now,
         )
         .await?
@@ -521,15 +525,8 @@ async fn add(
     Ok(accepted(op))
 }
 
-fn wireguard_address(raw: &str) -> ApiResult<std::net::IpAddr> {
-    access::canonical_address(raw).ok_or_else(|| {
-        ApiError::validation("wireguard_ip", "Enter the node's WireGuard IP address.")
-    })
-}
-
-async fn check_address_available(node: &str, address: Option<&str>) -> ApiResult<()> {
-    if let Some(address) = address
-        && let Some(holder) = db::access::node_at(address).await?
+async fn check_address_available(node: &str, address: &str) -> ApiResult<()> {
+    if let Some(holder) = db::access::node_at(address).await?
         && holder.name != node
     {
         return Err(ApiError::conflict(
@@ -543,18 +540,21 @@ async fn check_address_available(node: &str, address: Option<&str>) -> ApiResult
     Ok(())
 }
 
-async fn add_without_agent(state: &AppState, body: AddBody) -> ApiResult<Response> {
+async fn add_without_agent(
+    state: &AppState,
+    body: AddBody,
+    ip: std::net::IpAddr,
+) -> ApiResult<Response> {
     if !body.roles.is_empty() {
         return Err(ApiError::validation(
             "roles",
             "A node without an agent takes no roles.",
         ));
     }
-    let ip = wireguard_address(body.wireguard_ip.as_deref().unwrap_or_default())?;
     if body
         .host
         .as_deref()
-        .is_some_and(|host| access::canonical_address(host) != Some(ip))
+        .is_some_and(|host| access::WireGuardNetwork::configured().address(host) != Some(ip))
     {
         return Err(ApiError::validation(
             "host",
@@ -570,7 +570,7 @@ async fn add_without_agent(state: &AppState, body: AddBody) -> ApiResult<Respons
     }
     let ip = ip.to_string();
     let node = super::transaction(async || {
-        check_address_available(&body.name, Some(&ip)).await?;
+        check_address_available(&body.name, &ip).await?;
         if !db::access::insert_operator_node(&body.name, &ip, platform, Utc::now()).await? {
             return Err(ApiError::conflict(
                 "node.exists",

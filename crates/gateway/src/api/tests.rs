@@ -7,14 +7,34 @@ use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use laravel::Application;
 use laravel::container::Inject;
-use laravel::testing::MakesHttpRequests;
+use laravel::testing::TestRequest;
 use serde_json::{Value, json};
 
 use crate::{AppState, bootstrap::testing::FakeBootstrap, db};
 
 /// The fixture's serving node. Laravel test requests use a loopback socket peer by default.
 pub(crate) const SERVING_NODE: &str = "gateway-host";
-pub(crate) const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
+pub(crate) const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 44, 0, 7);
+
+/// HTTP requests act as the test Gateway's WireGuard peer unless a test sets another address.
+pub(crate) trait GatewayRequests {
+    fn request(&self, method: Method, uri: impl AsRef<str>) -> TestRequest;
+
+    fn get(&self, uri: impl AsRef<str>) -> TestRequest {
+        self.request(Method::GET, uri)
+    }
+
+    fn post(&self, uri: impl AsRef<str>) -> TestRequest {
+        self.request(Method::POST, uri)
+    }
+}
+
+impl GatewayRequests for Application {
+    #[track_caller]
+    fn request(&self, method: Method, uri: impl AsRef<str>) -> TestRequest {
+        laravel::testing::MakesHttpRequests::request(self, method, uri).with_ip(SERVING_IP)
+    }
+}
 
 /// OpenAPI and the router can use different names for the same path parameter.
 pub(crate) fn path_shape(path: &str) -> String {
@@ -257,14 +277,14 @@ async fn gateway_status_counts_nodes(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
     )
     .await;
     call(
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "b", "host": "h", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "b", "host": "h", "wireguard_ip": "10.44.0.41", "ssh_host_fingerprint": FP})),
     )
     .await;
     heartbeat("a").await;
@@ -300,7 +320,7 @@ async fn node_add_bootstraps_over_ssh_before_it_waits_for_a_heartbeat(app: Appli
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "local", "host": "10.0.0.5", "ssh_host_fingerprint": FP, "roles": ["app-dev"]})),
+        Some(json!({"name": "local", "host": "10.0.0.5", "wireguard_ip": "10.44.0.5", "ssh_host_fingerprint": FP, "roles": ["app-dev"]})),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -352,7 +372,7 @@ async fn node_add_fails_when_the_ssh_step_fails(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "n", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
     )
     .await;
     // A heartbeat does not rescue a node whose bootstrap failed.
@@ -412,7 +432,7 @@ async fn a_failed_operations_error_holds_no_secret(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "n", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
     )
     .await;
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
@@ -455,7 +475,7 @@ async fn a_failed_operations_error_redacts_colored_tokens_and_pem_tails(app: App
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "n", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
     )
     .await;
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
@@ -502,7 +522,7 @@ fn leaking_database() -> Application {
 #[laravel::test(app = leaking_database)]
 async fn a_failed_actions_error_holds_no_secret(app: Application) {
     let state = state(&app).await;
-    let body = json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database"]});
+    let body = json!({"name": "n", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "roles": ["database"]});
     let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
     while db::get_node("n").await.unwrap().unwrap().nats_key.is_none() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -533,7 +553,7 @@ async fn node_add_fails_after_timeout(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "slow", "host": "h", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "slow", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
     )
     .await;
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
@@ -567,7 +587,7 @@ fn refusing_database() -> Application {
 #[laravel::test(app = refusing_database)]
 async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: Application) {
     let state = state(&app).await;
-    let body = json!({"name": "n", "host": "10.0.0.9", "ssh_host_fingerprint": FP,
+    let body = json!({"name": "n", "host": "10.0.0.9", "wireguard_ip": "10.44.0.9", "ssh_host_fingerprint": FP,
         "roles": ["app-dev", "database", "websocket"]});
     let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
     // The agent starts with the key node.add issues; that key clears any seal key recorded before it.
@@ -630,8 +650,7 @@ async fn node_add_failing_on_a_role_fails_every_role_it_did_not_install(app: App
 #[laravel::test(app = zero_timeout)]
 async fn node_add_without_a_heartbeat_fails_its_roles(app: Application) {
     let state = state(&app).await;
-    let body =
-        json!({"name": "slow", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database"]});
+    let body = json!({"name": "slow", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "roles": ["database"]});
     let (_, body) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
     finished(&state, body["data"]["id"].as_str().unwrap()).await;
     let role = db::get_role("slow", "database").await.unwrap().unwrap();
@@ -642,32 +661,32 @@ async fn node_add_without_a_heartbeat_fails_its_roles(app: Application) {
 async fn node_add_validates_and_refuses_duplicates(app: Application) {
     let state = state(&app).await;
     let bad = [
-        json!({"name": "a.b", "host": "h", "ssh_host_fingerprint": FP}),
-        json!({"name": "a", "host": ""}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "roles": ["relay"]}),
-        json!({"host": "h", "ssh_host_fingerprint": FP}),
-        json!({"name": "a", "host": "h"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": "SHA256:short"}),
-        json!({"name": "a", "host": "-oProxyCommand=x", "ssh_host_fingerprint": FP}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "ssh_port": 0}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "ssh_user": "-l"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "ssh_key": "../id"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "http_port": 443}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "login_user": "root"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "ssh_private_key": "x"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "https://p:3128"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://u:s@p:3128"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://p:3128\nORBIT_NODE=x"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://p:3128/x"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://p"}),
-        json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://p:0"}),
+        json!({"name": "a.b", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP}),
+        json!({"name": "a", "host": "", "wireguard_ip": "10.44.0.40"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "roles": ["relay"]}),
+        json!({"host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": "SHA256:short"}),
+        json!({"name": "a", "host": "-oProxyCommand=x", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "ssh_port": 0}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "ssh_user": "-l"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "ssh_key": "../id"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "http_port": 443}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "login_user": "root"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "ssh_private_key": "x"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "instance_proxy": "https://p:3128"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "instance_proxy": "http://u:s@p:3128"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "instance_proxy": "http://p:3128\nORBIT_NODE=x"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "instance_proxy": "http://p:3128/x"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "instance_proxy": "http://p"}),
+        json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "instance_proxy": "http://p:0"}),
     ];
     for body in bad {
         let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
         assert_eq!(res["error"]["code"], "validation.failed");
     }
-    let body = json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database", "app-dev", "database"]});
+    let body = json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "roles": ["database", "app-dev", "database"]});
     let (status, _) = call(&state, Method::POST, "/api/v1/nodes", Some(body.clone())).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     // While node.add holds node "a", a second node:add for "a" is refused with 409 operation.target_busy.
@@ -683,13 +702,13 @@ async fn node_add_validates_and_refuses_duplicates(app: Application) {
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "existing", "host": "h", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "existing", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(res["error"]["code"], "node.exists");
     // The Instance proxy goes into the Operation's input, which the SSH step writes into the agent's config.
-    let body = json!({"name": "p", "host": "h", "ssh_host_fingerprint": FP, "instance_proxy": "http://10.253.0.1:3128"});
+    let body = json!({"name": "p", "host": "h", "wireguard_ip": "10.44.0.41", "ssh_host_fingerprint": FP, "instance_proxy": "http://10.253.0.1:3128"});
     let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     assert_eq!(
@@ -711,12 +730,16 @@ async fn node_add_validates_and_refuses_duplicates(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn node_list_pages_with_cursor(app: Application) {
     let state = state(&app).await;
-    for name in ["c", "a", "b"] {
+    for (name, wireguard_ip) in [
+        ("c", "10.44.0.40"),
+        ("a", "10.44.0.41"),
+        ("b", "10.44.0.42"),
+    ] {
         call(
             &state,
             Method::POST,
             "/api/v1/nodes",
-            Some(json!({"name": name, "host": "h", "ssh_host_fingerprint": FP})),
+            Some(json!({"name": name, "host": "h", "wireguard_ip": wireguard_ip, "ssh_host_fingerprint": FP})),
         )
         .await;
     }
@@ -1151,7 +1174,7 @@ async fn debug_action_refuses_kinds_with_own_endpoint_and_secrets(app: Applicati
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "n", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
     )
     .await;
     let secret = "debug-secret-value-0123456789";
@@ -1223,12 +1246,16 @@ async fn debug_action_refuses_kinds_with_own_endpoint_and_secrets(app: Applicati
 #[laravel::test(app = crate::app::testing)]
 async fn operation_list_filters_and_pages(app: Application) {
     let state = state(&app).await;
-    for name in ["a", "b", "c"] {
+    for (name, wireguard_ip) in [
+        ("a", "10.44.0.40"),
+        ("b", "10.44.0.41"),
+        ("c", "10.44.0.42"),
+    ] {
         call(
             &state,
             Method::POST,
             "/api/v1/nodes",
-            Some(json!({"name": name, "host": "h", "ssh_host_fingerprint": FP})),
+            Some(json!({"name": name, "host": "h", "wireguard_ip": wireguard_ip, "ssh_host_fingerprint": FP})),
         )
         .await;
     }
@@ -1380,7 +1407,7 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "n", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
     )
     .await;
     let stale = db::Operation {
@@ -1434,7 +1461,7 @@ async fn node_add_hands_the_nats_seed_to_the_ssh_step_and_keeps_only_its_public_
         &state,
         Method::POST,
         "/api/v1/nodes",
-        Some(json!({"name": "a", "host": "10.0.0.2", "ssh_host_fingerprint": FP})),
+        Some(json!({"name": "a", "host": "10.0.0.2", "wireguard_ip": "10.44.0.2", "ssh_host_fingerprint": FP})),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -1797,6 +1824,7 @@ async fn node_add_refuses_every_conflicting_role_pair_before_creating_node_or_op
                 Some(json!({
                     "name": name,
                     "host": "10.0.0.20",
+                    "wireguard_ip": "10.44.0.20",
                     "ssh_host_fingerprint": FP,
                     "roles": [first, second],
                 })),
@@ -1842,11 +1870,17 @@ async fn node_add_refuses_every_conflicting_role_pair_before_creating_node_or_op
 #[laravel::test(app = crate::app::testing)]
 async fn node_add_admits_compatible_role_pairs(app: Application) {
     let state = state(&app).await;
-    for (name, host, roles) in [
-        ("prod-db", "10.0.0.21", vec!["app-prod", "database"]),
+    for (name, host, wireguard_ip, roles) in [
+        (
+            "prod-db",
+            "10.0.0.21",
+            "10.44.0.21",
+            vec!["app-prod", "database"],
+        ),
         (
             "gw-vpn-ws",
             "10.0.0.22",
+            "10.44.0.22",
             vec!["gateway", "vpn", "websocket"],
         ),
     ] {
@@ -1857,6 +1891,7 @@ async fn node_add_admits_compatible_role_pairs(app: Application) {
             Some(json!({
                 "name": name,
                 "host": host,
+                "wireguard_ip": wireguard_ip,
                 "ssh_host_fingerprint": FP,
                 "roles": roles,
             })),
@@ -2127,6 +2162,7 @@ async fn node_add_refuses_singleton_role_held_by_another_node(app: Application) 
                 Some(json!({
                     "name": "joining",
                     "host": "10.0.0.33",
+                    "wireguard_ip": "10.44.0.33",
                     "ssh_host_fingerprint": FP,
                     "roles": [role],
                 })),
@@ -2241,6 +2277,7 @@ async fn role_add_and_remove_refuse_immutable_vpn_role_after_enrollment(app: App
         Some(json!({
             "name": "hub",
             "host": "10.0.0.35",
+            "wireguard_ip": "10.44.0.35",
             "ssh_host_fingerprint": FP,
             "roles": ["vpn"],
         })),
@@ -2630,6 +2667,7 @@ async fn role_add_and_remove_refuse_non_linux_operator_devices(app: Application)
         Some(json!({
             "name": "mac-add",
             "host": "10.0.0.44",
+            "wireguard_ip": "10.44.0.44",
             "ssh_host_fingerprint": FP,
             "platform": "macos",
             "roles": ["websocket"],
@@ -2670,7 +2708,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
             &state,
             Method::POST,
             "/api/v1/nodes",
-            Some(json!({"name": "adding", "host": "10.0.0.40", "ssh_host_fingerprint": FP, "roles": ["database"]})),
+            Some(json!({"name": "adding", "host": "10.0.0.40", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP, "roles": ["database"]})),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{add_res}");
@@ -2754,7 +2792,7 @@ fn node_remove_is_refused_while_node_add_or_role_add_holds_node() {
                 &state,
                 Method::POST,
                 "/api/v1/nodes",
-                Some(json!({"name": "y", "host": "10.0.0.45", "ssh_host_fingerprint": FP})),
+                Some(json!({"name": "y", "host": "10.0.0.45", "wireguard_ip": "10.44.0.45", "ssh_host_fingerprint": FP})),
             )
             .await;
             assert_eq!(status, StatusCode::CONFLICT, "add under {op_kind} on {op_node}: {res}");
@@ -2886,7 +2924,7 @@ fn node_add_fences_role_add_and_only_touches_its_own_target_roles() {
             &state,
             Method::POST,
             "/api/v1/nodes",
-            Some(json!({"name": "n1", "host": "10.0.0.43", "ssh_host_fingerprint": FP, "roles": ["app-dev"]})),
+            Some(json!({"name": "n1", "host": "10.0.0.43", "wireguard_ip": "10.44.0.43", "ssh_host_fingerprint": FP, "roles": ["app-dev"]})),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{op}");
@@ -2931,7 +2969,7 @@ fn node_add_fences_role_add_and_only_touches_its_own_target_roles() {
             &state,
             Method::POST,
             "/api/v1/nodes",
-            Some(json!({"name": "n2", "host": "10.0.0.44", "ssh_host_fingerprint": FP, "roles": ["app-prod", "ingress"]})),
+            Some(json!({"name": "n2", "host": "10.0.0.44", "wireguard_ip": "10.44.0.44", "ssh_host_fingerprint": FP, "roles": ["app-prod", "ingress"]})),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{op2}");
@@ -3135,6 +3173,7 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
             Some(json!({
                 "name": "hub",
                 "host": "10.0.0.10",
+                "wireguard_ip": "10.44.0.10",
                 "ssh_host_fingerprint": FP,
                 "roles": ["vpn"],
             })),
@@ -3162,6 +3201,7 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
             Some(json!({
                 "name": "hub",
                 "host": "10.0.0.11",
+                "wireguard_ip": "10.44.0.11",
                 "ssh_host_fingerprint": FP,
                 "roles": ["vpn"],
             })),
@@ -3200,6 +3240,7 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
             Some(json!({
                 "name": "hub",
                 "host": "10.0.0.11",
+                "wireguard_ip": "10.44.0.11",
                 "ssh_host_fingerprint": FP,
                 "roles": ["vpn"],
             })),
@@ -3260,6 +3301,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
             Some(json!({
                 "name": "hub-2",
                 "host": "10.0.0.12",
+                "wireguard_ip": "10.44.0.12",
                 "ssh_host_fingerprint": FP,
                 "roles": ["vpn"],
             })),
@@ -3275,6 +3317,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
             Some(json!({
                 "name": "hub-3",
                 "host": "10.0.0.13",
+                "wireguard_ip": "10.44.0.13",
                 "ssh_host_fingerprint": FP,
                 "roles": ["vpn"],
             })),
@@ -3366,6 +3409,7 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
             Some(json!({
                 "name": "gw-3",
                 "host": "10.0.0.23",
+                "wireguard_ip": "10.44.0.23",
                 "ssh_host_fingerprint": FP,
                 "roles": ["gateway"],
             })),
@@ -3456,6 +3500,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
             Some(json!({
                 "name": "hub-1",
                 "host": "10.0.0.10",
+                "wireguard_ip": "10.44.0.10",
                 "ssh_host_fingerprint": FP,
                 "roles": ["vpn"],
             })),
@@ -3557,6 +3602,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
             Some(json!({
                 "name": "hub-2",
                 "host": "10.0.0.12",
+                "wireguard_ip": "10.44.0.12",
                 "ssh_host_fingerprint": FP,
                 "roles": ["database"],
             })),
@@ -3992,6 +4038,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
             Some(json!({
                 "name": "hub-1",
                 "host": "10.0.0.10",
+                "wireguard_ip": "10.44.0.10",
                 "ssh_host_fingerprint": FP,
                 "roles": ["vpn"],
             })),
@@ -4015,6 +4062,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
             Some(json!({
                 "name": "hub-2",
                 "host": "10.0.0.11",
+                "wireguard_ip": "10.44.0.11",
                 "ssh_host_fingerprint": FP,
                 "roles": ["vpn"],
             })),
@@ -4243,6 +4291,7 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
                 Some(json!({
                     "name": "app-1",
                     "host": "10.0.0.30",
+                    "wireguard_ip": "10.44.0.30",
                     "ssh_host_fingerprint": FP,
                     "roles": ["database"],
                 })),

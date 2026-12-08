@@ -14,7 +14,9 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use anyhow::Context;
 use axum::http::Method;
+use ipnet::IpNet;
 
 use crate::AppState;
 use crate::db::{self, access as adb};
@@ -32,13 +34,83 @@ impl From<&Caller> for orbit_extension::Caller {
     }
 }
 
-/// Parses the single unicast address recorded as a node's identity.
+/// Canonicalizes a NATS callout's reported socket address for comparison with a signed grant.
 pub fn canonical_address(raw: &str) -> Option<IpAddr> {
     let address = raw.trim().parse::<IpAddr>().ok()?.to_canonical();
     (!address.is_unspecified() && !address.is_multicast()).then_some(address)
 }
 
-/// Looks up the node at the socket peer's canonical address.
+fn unicast_address(address: IpAddr) -> Option<IpAddr> {
+    let address = address.to_canonical();
+    let local_or_broadcast = match address {
+        IpAddr::V4(ip) => ip.is_link_local() || ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    (!address.is_unspecified()
+        && !address.is_multicast()
+        && !address.is_loopback()
+        && !local_or_broadcast)
+        .then_some(address)
+}
+
+/// The fleet subnet that can supply an authenticated identity to the API and MCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WireGuardNetwork(IpNet);
+
+impl WireGuardNetwork {
+    pub(crate) fn from_env() -> anyhow::Result<Self> {
+        Self::parse(
+            &std::env::var("ORBIT_WIREGUARD_CIDR").context("ORBIT_WIREGUARD_CIDR is required")?,
+        )
+    }
+
+    fn parse(value: &str) -> anyhow::Result<Self> {
+        let invalid = "ORBIT_WIREGUARD_CIDR must be a network CIDR with a nonzero prefix, such as 10.44.0.0/24";
+        let net: IpNet = value.trim().parse().context(invalid)?;
+        anyhow::ensure!(net.prefix_len() != 0 && net == net.trunc(), "{invalid}");
+        Ok(Self(net))
+    }
+
+    pub(crate) fn configured() -> Self {
+        *laravel::config().section::<Self>()
+    }
+
+    pub(crate) fn address(self, raw: &str) -> Option<IpAddr> {
+        self.peer(raw.trim().parse().ok()?)
+    }
+
+    fn peer(self, ip: IpAddr) -> Option<IpAddr> {
+        unicast_address(ip).filter(|ip| self.contains(*ip))
+    }
+
+    fn contains(self, ip: IpAddr) -> bool {
+        if !self.0.contains(&ip) {
+            return false;
+        }
+        // /31 and /32 have only host addresses. Wider IPv4 subnets reserve both ends.
+        match self.0 {
+            IpNet::V4(net) if net.prefix_len() < 31 => {
+                ip != IpAddr::V4(net.network()) && ip != IpAddr::V4(net.broadcast())
+            }
+            _ => true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn testing() -> Self {
+        Self::parse("10.44.0.0/24").expect("the test WireGuard subnet is a network CIDR")
+    }
+}
+
+/// Resolves an HTTP or MCP socket peer within the configured WireGuard network.
+pub(crate) async fn wireguard_caller(ip: IpAddr) -> db::Result<Option<Caller>> {
+    let Some(ip) = WireGuardNetwork::configured().peer(ip) else {
+        return Ok(None);
+    };
+    caller(ip).await
+}
+
+/// Looks up a registered peer. The NATS callout uses this to recheck a signed grant's node binding.
 pub async fn caller(ip: IpAddr) -> db::Result<Option<Caller>> {
     let ip = ip.to_canonical();
     if ip.is_unspecified() {
@@ -49,6 +121,49 @@ pub async fn caller(ip: IpAddr) -> db::Result<Option<Caller>> {
         // A rename keeps the same scope. A new node at this address starts a new scope.
         idempotency_scope: format!("{ip} {}", peer.created_at),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wireguard_cidr_must_name_a_network_with_a_prefix() {
+        for value in [
+            "",
+            "10.44.0.7",
+            "10.44.0.7/24",
+            "10.44.0.0/33",
+            "0.0.0.0/0",
+            "::/0",
+        ] {
+            assert!(WireGuardNetwork::parse(value).is_err(), "{value}");
+        }
+        let network = WireGuardNetwork::parse("10.232.2.0/24").unwrap();
+        assert!(network.address("10.232.2.11").is_some());
+        assert!(network.address("10.44.0.7").is_none());
+    }
+
+    #[test]
+    fn special_addresses_are_invalid_even_before_the_subnet_check() {
+        for address in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.1.2",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            assert!(
+                unicast_address(address.parse().unwrap()).is_none(),
+                "{address}"
+            );
+        }
+    }
 }
 
 /// Whether `node` acts on every node without a grant: an active `gateway` role, or the serving host.
@@ -81,13 +196,15 @@ pub async fn has_gateway_authority(state: &AppState, consumer: &str) -> db::Resu
 
 /// What a request acts on, which decides the grant it needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Scope {
+pub enum Scope<'a> {
     /// The Gateway itself: Gateway authority.
     Gateway,
     /// A collection read: any access.
     Collection,
     /// One node, named in the path: a grant to it.
     Node(String),
+    /// Nodes resolved from the action's inputs or records: a grant to each.
+    Nodes(&'a [&'a str]),
     /// One Instance: a grant to the node it lives on.
     Instance(i64),
     /// One Conn environment: its own node or a consumer with a direct grant to it.
@@ -110,8 +227,9 @@ const COLLECTIONS: &[&str] = &[
 ];
 
 /// Access needed for the matched API route. Changing grants, issuing NATS credentials, assigning roles and moving
-/// resources across nodes require Gateway authority.
-pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope {
+/// resources across nodes require Gateway authority. An action whose targets depend on validated
+/// inputs or records also admits a `Scope::Nodes` before using those targets.
+pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope<'static> {
     let path = route.strip_prefix("/api/v1/").unwrap_or(route);
     let param = |name| {
         params
@@ -164,7 +282,7 @@ pub struct Refused {
 pub async fn admit(
     state: &AppState,
     consumer: &str,
-    scope: &Scope,
+    scope: &Scope<'_>,
 ) -> db::Result<Result<(), Refused>> {
     // Conn sessions outlive the request, so admission and revocation use the same direct access edge.
     if let Scope::Conn(environment) = scope
@@ -182,6 +300,7 @@ pub async fn admit(
         return Ok(Ok(()));
     }
     let serving = match scope {
+        Scope::Nodes(nodes) => return require_grants(consumer, nodes).await,
         Scope::Collection => {
             return Ok(if adb::has_any_grant(consumer).await? {
                 Ok(())
@@ -194,14 +313,22 @@ pub async fn admit(
         Scope::Instance(id) => db::instances::get(*id).await?.map(|i| i.node),
     };
     match serving {
-        Some(serving) if adb::has_grant(consumer, &serving).await? => Ok(Ok(())),
-        Some(serving) => Ok(Err(Refused {
-            serving: Some(serving),
-        })),
+        Some(serving) => require_grants(consumer, &[&serving]).await,
         None => Ok(Err(Refused {
             serving: gateway_node(state).await?,
         })),
     }
+}
+
+async fn require_grants(consumer: &str, nodes: &[&str]) -> db::Result<Result<(), Refused>> {
+    for &serving in nodes {
+        if !adb::has_grant(consumer, serving).await? {
+            return Ok(Err(Refused {
+                serving: Some(serving.to_owned()),
+            }));
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// Records the serving host at startup or verifies its existing identity.

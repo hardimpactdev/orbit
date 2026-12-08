@@ -42,6 +42,7 @@ pub struct Config {
     pub subject_prefix: String,
     pub db_path: String,
     pub listen: String,
+    wireguard_network: access::WireGuardNetwork,
     /// Gateway and transport ports parsed from the configured addresses.
     pub firewall_ports: firewall::GatewayPorts,
     pub serving: Option<Serving>,
@@ -69,7 +70,11 @@ pub struct Serving {
 }
 
 impl Serving {
-    fn from_vars(node: Option<String>, address: Option<String>) -> anyhow::Result<Option<Self>> {
+    fn from_vars(
+        node: Option<String>,
+        address: Option<String>,
+        network: access::WireGuardNetwork,
+    ) -> anyhow::Result<Option<Self>> {
         match (node, address) {
             (None, None) => Ok(None),
             (Some(node), Some(address)) => {
@@ -77,8 +82,9 @@ impl Serving {
                     api::valid_node_name(&node),
                     "ORBIT_SERVING_NODE must be 1 to 63 letters, digits, - or _"
                 );
-                let address = access::canonical_address(&address)
-                    .context("ORBIT_SERVING_ADDRESS must be the host's WireGuard address")?;
+                let address = network.address(&address).context(
+                    "ORBIT_SERVING_ADDRESS must be a host address inside ORBIT_WIREGUARD_CIDR",
+                )?;
                 Ok(Some(Self { node, address }))
             }
             _ => anyhow::bail!("set both ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS, or neither"),
@@ -140,9 +146,11 @@ impl Config {
     fn from_env() -> anyhow::Result<Self> {
         let var =
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+        let wireguard_network = access::WireGuardNetwork::from_env()?;
         let serving = Serving::from_vars(
             std::env::var("ORBIT_SERVING_NODE").ok(),
             std::env::var("ORBIT_SERVING_ADDRESS").ok(),
+            wireguard_network,
         )?;
         let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
         let subject_prefix = var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX);
@@ -176,6 +184,7 @@ impl Config {
             subject_prefix,
             db_path: var("ORBIT_DB", "orbit.db"),
             listen,
+            wireguard_network,
             firewall_ports,
             serving,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
@@ -424,7 +433,7 @@ fn import_project_instructions() -> anyhow::Result<()> {
         "the source Gateway URL must be an http or https URL"
     );
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
-    let app = app::tool(&db_path);
+    let app = app::tool(&db_path, None);
     let reports = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -453,7 +462,7 @@ fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
         .filter(|a| *a != "--replace")
         .collect();
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
-    let app = app::tool(&db_path);
+    let app = app::tool(&db_path, Some(access::WireGuardNetwork::from_env()?));
     let run = |work: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Option<pki::Summary>, pki::Error>>>,
     >| {

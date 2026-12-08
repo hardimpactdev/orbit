@@ -1,11 +1,11 @@
 //! The GitHub App family against recorded GitHub answers (laravel-rust's HTTP fake): no request leaves the test.
 
+use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use hmac::{Hmac, Mac};
 use laravel::Application;
 use laravel::http::client::{self, Request};
-use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 use sha2::Sha256;
 
