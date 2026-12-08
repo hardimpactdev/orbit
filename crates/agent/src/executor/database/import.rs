@@ -46,7 +46,7 @@ const RECOUNT: Duration = Duration::from_secs(60);
 /// How long one check (the login, a count, the dump's open) may take.
 const CHECK: Duration = Duration::from_secs(10);
 /// How long the start waits for the checks before the load: below the Gateway's 30-second action timeout.
-const START_WAIT: Duration = Duration::from_secs(20);
+const START_WAIT: Duration = orbit_proto::database_limits::IMPORT_START;
 /// After the hard limit, a load without a result is lost.
 const LOST_AFTER: Duration = Duration::from_secs(120);
 /// How long a finished result stays.

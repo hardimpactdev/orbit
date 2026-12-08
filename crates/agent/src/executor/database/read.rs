@@ -31,7 +31,7 @@ const ROWS_JSON_LIMIT: usize = 11_000;
 const RESULT_JSON_LIMIT: usize = 15_000;
 /// The longest table name `describe` takes.
 const TABLE_MAX: usize = 64;
-/// The server's statement limit, in milliseconds: below the Gateway's 30-second action timeout.
+/// The server's statement limit, in milliseconds ([`orbit_proto::database_limits::SQL_STATEMENT`]).
 const STATEMENT_TIMEOUT: &str = "25000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,7 +356,12 @@ async fn read_rows_my(
     statement: &str,
     mode: Mode,
 ) -> Result<Rows, String> {
-    execute_my(connection, "SET SESSION max_execution_time = 25000").await?;
+    execute_my(
+        connection,
+        "SET SESSION max_execution_time = 25000, SESSION lock_wait_timeout = 25, \
+         SESSION innodb_lock_wait_timeout = 25",
+    )
+    .await?;
     execute_my(connection, "START TRANSACTION READ ONLY").await?;
     let outcome = async {
         // For caller-supplied SQL (`Mode::Query`), enforce single-statement execution via MySQL
@@ -704,6 +709,16 @@ pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_statement_limit_is_the_shared_limit() {
+        assert_eq!(
+            STATEMENT_TIMEOUT,
+            orbit_proto::database_limits::SQL_STATEMENT
+                .as_millis()
+                .to_string()
+        );
+    }
 
     fn rows(columns: &[&str], rows: Vec<Vec<Option<&str>>>, truncated: bool) -> Rows {
         Rows {

@@ -153,6 +153,32 @@ pub fn is_mutable_role(role: &str) -> bool {
 }
 
 /// Action kinds the Gateway sends to an agent.
+/// The limits every wait of a database action stays within on the agent. The Gateway budgets each
+/// database action above the sum of the waits on its longest path.
+pub mod database_limits {
+    use std::time::Duration;
+
+    /// One SQL login, TLS and authentication included.
+    pub const CONNECT: Duration = Duration::from_secs(10);
+    /// One admin statement: PostgreSQL's `statement_timeout`, MySQL's `lock_wait_timeout` and
+    /// `innodb_lock_wait_timeout`.
+    pub const ADMIN_STATEMENT: Duration = Duration::from_secs(30);
+    /// One statement of a caller's `database.read` or `database.write`.
+    pub const SQL_STATEMENT: Duration = Duration::from_secs(25);
+    /// One Docker container removal, its stop timeout included.
+    pub const CONTAINER_REMOVE: Duration = Duration::from_secs(60);
+    /// One other Docker command: an inspect or a restart.
+    pub const CONTAINER_COMMAND: Duration = Duration::from_secs(30);
+    /// A restarted server's wait to answer its protocol.
+    pub const SERVER_READY: Duration = Duration::from_secs(120);
+    /// One Valkey socket read or write.
+    pub const VALKEY_IO: Duration = Duration::from_secs(5);
+    /// Valkey's wait for reloaded ACL users to answer after a restart.
+    pub const VALKEY_ACL_SETTLE: Duration = Duration::from_secs(12);
+    /// The wait for an import's load thread to start or refuse.
+    pub const IMPORT_START: Duration = Duration::from_secs(20);
+}
+
 pub mod action {
     /// Answers with the hostname and uptimes.
     pub const PING: &str = "ping";

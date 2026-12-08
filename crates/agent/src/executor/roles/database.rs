@@ -457,7 +457,7 @@ pub fn volume_path(server: &Server) -> Result<PathBuf, String> {
 pub fn restart(server: &Server) -> Result<String, String> {
     orbit_docker::container_restart(&json!({
         "name": server.container,
-        "timeout_seconds": 30,
+        "timeout_seconds": orbit_proto::database_limits::CONTAINER_COMMAND.as_secs(),
     }))
     .map_err(docker)
 }
@@ -782,12 +782,14 @@ pub fn remove_all(prefix: &str, purge: bool) -> Result<bool, String> {
 /// Waits until the engine itself answers its protocol at `address`. A TCP connect alone is not
 /// enough because Docker's port proxy accepts before the daemon listens.
 pub fn ready(driver: Driver, address: SocketAddr) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let limit = orbit_proto::database_limits::SERVER_READY;
+    let deadline = Instant::now() + limit;
     while !answers(driver, &address) {
         if Instant::now() >= deadline {
             return Err(format!(
-                "{} did not answer at {address} within 120s",
-                driver.as_str()
+                "{} did not answer at {address} within {}s",
+                driver.as_str(),
+                limit.as_secs()
             ));
         }
         std::thread::sleep(Duration::from_millis(500));

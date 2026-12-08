@@ -62,6 +62,28 @@ pub const ATTACH_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// without the password.
 pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// How long the Gateway waits for `database.read`, `database.write` and `database.import`: a login,
+/// a statement at its 25 s limit with its session setup, prepare and rollback, or an import's 20 s
+/// start.
+pub const DATABASE_SQL_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long the Gateway waits for `database_user.create`: three logins and the role, grant and
+/// check statements, each at its 30 s limit.
+pub const DATABASE_USER_ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How long the Gateway waits for `database_server.destroy` and `database_server.close`: Docker
+/// removals or a restart, the server's readiness wait and the Valkey ACL checks.
+pub const DATABASE_SERVER_CHANGE_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// The part of a `database.create`, `database.register`, `database.test_clean` or
+/// `database.destroy` budget that does not grow with the databases and logins it touches.
+pub const DATABASE_POOL_ACTION_BASE: Duration = Duration::from_secs(15 * 60);
+
+/// What each database or login a `database.create`, `database.register`, `database.test_clean`
+/// or `database.destroy` touches adds to its budget: a login and its statements, each at its 30 s
+/// limit.
+pub const DATABASE_POOL_ACTION_PER_NAME: Duration = Duration::from_secs(5 * 60);
+
 /// How long the Gateway waits for `websocket.registry_apply`: Reverb's 25 s check, and Caddy's reload of the listener
 /// for Instances with its local authority.
 pub const REGISTRY_ACTION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -113,21 +135,58 @@ pub fn action_timeout(kind: &str) -> Duration {
             ATTACH_ACTION_TIMEOUT
         }
         action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
+        action::DATABASE_READ | action::DATABASE_WRITE | action::DATABASE_IMPORT => {
+            DATABASE_SQL_ACTION_TIMEOUT
+        }
+        action::DATABASE_USER_CREATE => DATABASE_USER_ACTION_TIMEOUT,
+        action::DATABASE_SERVER_DESTROY | action::DATABASE_SERVER_CLOSE => {
+            DATABASE_SERVER_CHANGE_ACTION_TIMEOUT
+        }
+        action::DATABASE_CREATE
+        | action::DATABASE_REGISTER
+        | action::DATABASE_TEST_CLEAN
+        | action::DATABASE_DESTROY => database_pool_timeout(1),
         action::WEBSOCKET_REGISTRY_APPLY => REGISTRY_ACTION_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
 }
 
+/// The budget of a `database.create`, `database.register`, `database.test_clean` or
+/// `database.destroy` that touches `names` databases and logins.
+fn database_pool_timeout(names: usize) -> Duration {
+    let names = u32::try_from(names.max(1)).unwrap_or(u32::MAX);
+    DATABASE_POOL_ACTION_BASE + DATABASE_POOL_ACTION_PER_NAME * names
+}
+
+/// The databases and extra logins a database order touches: its `databases` list (at least the
+/// one database) and its `users` list.
+fn database_names(params: &Value) -> usize {
+    let len = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    len("databases").max(1) + len("users")
+}
+
 /// The answer timeout for an order of `kind` with `params`. Docker `process.create` pulls an image
 /// and creates the container on the agent, so it uses [`DOCKER_PROCESS_ACTION_TIMEOUT`] while
-/// systemd `process.create` keeps [`PROCESS_ACTION_TIMEOUT`].
+/// systemd `process.create` keeps [`PROCESS_ACTION_TIMEOUT`]. A database create, register, test
+/// clean or destroy grows with the databases and logins it touches.
 pub fn order_timeout(kind: &str, params: &Value) -> Duration {
-    if kind == action::PROCESS_CREATE
-        && params.get("runtime").and_then(Value::as_str) == Some("docker")
-    {
-        return DOCKER_PROCESS_ACTION_TIMEOUT;
+    match kind {
+        action::PROCESS_CREATE
+            if params.get("runtime").and_then(Value::as_str) == Some("docker") =>
+        {
+            DOCKER_PROCESS_ACTION_TIMEOUT
+        }
+        action::DATABASE_CREATE
+        | action::DATABASE_REGISTER
+        | action::DATABASE_TEST_CLEAN
+        | action::DATABASE_DESTROY => database_pool_timeout(database_names(params)),
+        _ => action_timeout(kind),
     }
-    action_timeout(kind)
 }
 
 /// How often node.add checks for the first heartbeat, and a liveness check for the next one.
@@ -1170,6 +1229,77 @@ pub(crate) async fn send_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The agent's worst case for a database action touching `names` databases and logins: the sum
+    /// of the bounded waits on its longest path, each at its limit
+    /// (`orbit_proto::database_limits`). Logins and statements are counted from the agent's
+    /// `executor/database*` code and rounded up; the Valkey path of create and destroy (ACL
+    /// socket I/O, a restart, the readiness wait and the ACL settle) is counted where it is longer.
+    fn database_worst_case(kind: &str, names: u32) -> Duration {
+        use orbit_proto::database_limits as l;
+        let sql = |connects: u32, statements: u32, limit: Duration| {
+            l::CONNECT * connects + limit * statements
+        };
+        let valkey_change =
+            l::VALKEY_IO * 14 + l::CONTAINER_COMMAND + l::SERVER_READY + l::VALKEY_ACL_SETTLE;
+        match kind {
+            // Session setup, BEGIN, prepare, the statement and the rollback.
+            action::DATABASE_READ | action::DATABASE_WRITE => sql(1, 5, l::SQL_STATEMENT),
+            action::DATABASE_IMPORT => l::IMPORT_START,
+            // Admin login, wrong-password probe and the user's own login; role, grants, checks.
+            action::DATABASE_USER_CREATE => sql(3, 16, l::ADMIN_STATEMENT),
+            // The container, the legacy PostgreSQL container's inspect and removal, the firewall.
+            action::DATABASE_SERVER_DESTROY => l::CONTAINER_REMOVE * 2 + l::CONTAINER_COMMAND * 2,
+            action::DATABASE_SERVER_CLOSE => valkey_change,
+            // Owner phase (logins, lock, role, verifier, commit, probe, owner login), then per
+            // database its ownership check, create or drop, grants, its own login and checks.
+            action::DATABASE_CREATE
+            | action::DATABASE_REGISTER
+            | action::DATABASE_TEST_CLEAN
+            | action::DATABASE_DESTROY => (sql(3, 16, l::ADMIN_STATEMENT)
+                + sql(1, 8, l::ADMIN_STATEMENT) * names)
+                .max(valkey_change),
+            _ => unreachable!("{kind} is no database action"),
+        }
+    }
+
+    #[test]
+    fn every_database_action_waits_longer_than_the_agent_can_take() {
+        for kind in [
+            action::DATABASE_READ,
+            action::DATABASE_WRITE,
+            action::DATABASE_IMPORT,
+            action::DATABASE_USER_CREATE,
+            action::DATABASE_SERVER_DESTROY,
+            action::DATABASE_SERVER_CLOSE,
+        ] {
+            let budget = order_timeout(kind, &serde_json::json!({}));
+            assert!(budget > database_worst_case(kind, 1), "{kind}");
+        }
+        for kind in [
+            action::DATABASE_CREATE,
+            action::DATABASE_REGISTER,
+            action::DATABASE_TEST_CLEAN,
+            action::DATABASE_DESTROY,
+        ] {
+            // Up to 34 databases (the database, its test database and 32 workers) and its logins.
+            for databases in 1..=34_u32 {
+                for users in [0_u32, 3] {
+                    let params = serde_json::json!({
+                        "databases": vec!["db"; databases as usize],
+                        "users": vec![serde_json::json!({"name": "u"}); users as usize],
+                    });
+                    let budget = order_timeout(kind, &params);
+                    let worst = database_worst_case(kind, databases + users);
+                    assert!(
+                        budget > worst,
+                        "{kind} {databases} {users}: {budget:?} {worst:?}"
+                    );
+                }
+            }
+            assert!(order_timeout(kind, &serde_json::json!({})) > database_worst_case(kind, 1));
+        }
+    }
 
     /// A writer the log test reads back.
     #[derive(Clone, Default)]

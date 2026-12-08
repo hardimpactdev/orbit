@@ -30,7 +30,7 @@ const ACL_CONTAINER_PATH: &str = "/data/users.acl";
 const ACL_MAX_BYTES: u64 = 65_536;
 const MAX_REPLY_BYTES: usize = 65_536;
 const MAX_ARRAY_ITEMS: usize = 4096;
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const IO_TIMEOUT: Duration = orbit_proto::database_limits::VALKEY_IO;
 
 /// One Valkey ACL user entry (never `default`).
 #[derive(Debug)]
@@ -608,7 +608,7 @@ fn reconcile_live_at(
     if needs_restart {
         database::restart(server)?;
         database::ready(Driver::Redis, address)?;
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + orbit_proto::database_limits::VALKEY_ACL_SETTLE;
         loop {
             let check = (|| {
                 let mut client = if default_open {

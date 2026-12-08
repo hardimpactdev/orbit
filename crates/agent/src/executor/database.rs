@@ -32,6 +32,7 @@ mod valkey;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, Mac};
+use orbit_proto::database_limits;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, Connection as _};
@@ -433,13 +434,13 @@ pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
                 "name": name,
                 "state": "absent",
                 "force": true,
-                "timeout_seconds": 60,
+                "timeout_seconds": database_limits::CONTAINER_REMOVE.as_secs(),
             })))
         },
         |name| {
             orbit_docker::container_meta(&json!({
                 "name": name,
-                "timeout_seconds": 30,
+                "timeout_seconds": database_limits::CONTAINER_COMMAND.as_secs(),
             }))
             .map_err(|failure| {
                 format!(

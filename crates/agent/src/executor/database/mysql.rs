@@ -6,7 +6,7 @@
 
 use serde_json::json;
 use sqlx::mysql::MySqlConnection;
-use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _};
+use sqlx::{AssertSqlSafe, Connection as _};
 use zeroize::Zeroizing;
 
 use super::super::process;
@@ -308,7 +308,7 @@ pub async fn check_admin_login(admin: &session::Admin) -> Result<(), String> {
         return Err("database.server_login_failed: probe matched admin password".into());
     }
     let bad = session::my_options(admin.address, admin.port, "root", &probe, "mysql");
-    match bad.connect().await {
+    match session::connect_within(&bad).await {
         Ok(conn) => {
             let _ = conn.close().await;
             return Err("database.server_login_failed: server accepted a wrong password".into());
@@ -464,9 +464,14 @@ pub async fn create_async(
     if probe.as_str() == password {
         return Err("database.owner_login_failed: probe matched owner password".into());
     }
-    match session::my_options(admin.address, admin.port, user, &probe, database)
-        .connect()
-        .await
+    match session::connect_within(&session::my_options(
+        admin.address,
+        admin.port,
+        user,
+        &probe,
+        database,
+    ))
+    .await
     {
         Ok(c) => {
             let _ = c.close().await;
@@ -694,9 +699,14 @@ async fn attest_user(
     if probe.as_str() == password {
         return Err(fail());
     }
-    match session::my_options(admin.address, admin.port, spec.user, &probe, spec.database)
-        .connect()
-        .await
+    match session::connect_within(&session::my_options(
+        admin.address,
+        admin.port,
+        spec.user,
+        &probe,
+        spec.database,
+    ))
+    .await
     {
         Err(err) if session::auth_refused(&err) => {}
         Ok(c) => {

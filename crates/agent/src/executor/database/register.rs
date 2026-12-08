@@ -12,7 +12,7 @@
 //!   touches the primary database or any database whose ownership is unproven.
 
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, MySqlConnection, PgConnection};
+use sqlx::{AssertSqlSafe, Connection as _, MySqlConnection, PgConnection};
 
 use super::super::roles::database::Driver;
 use super::{
@@ -156,7 +156,7 @@ async fn pg_prove_login(
         database,
         Some(ADMIN_TIMEOUT),
     );
-    match bad.connect().await {
+    match session::connect_within(&bad).await {
         Ok(c) => {
             let _ = c.close().await;
             return Err("database.owner_login_failed: server accepted a wrong password".into());
@@ -347,9 +347,14 @@ async fn register_my_async(
     if probe.as_str() == password {
         return Err("database.owner_login_failed: probe matched owner password".into());
     }
-    match session::my_options(admin.address, admin.port, username, &probe, database)
-        .connect()
-        .await
+    match session::connect_within(&session::my_options(
+        admin.address,
+        admin.port,
+        username,
+        &probe,
+        database,
+    ))
+    .await
     {
         Ok(c) => {
             let _ = c.close().await;

@@ -7,10 +7,12 @@
 
 use std::future::Future;
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
-use sqlx::ConnectOptions as _;
+use orbit_proto::database_limits;
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlDatabaseError, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
+use sqlx::{ConnectOptions, Connection as _};
 use zeroize::Zeroizing;
 
 use super::super::Context;
@@ -158,7 +160,16 @@ impl Admin {
     }
 
     pub async fn my_connect(&self, database: &str) -> Result<MySqlConnection, String> {
-        my_connect(&self.my_options(database)).await
+        let mut conn = my_connect(&self.my_options(database)).await?;
+        if sqlx::raw_sql(sqlx::AssertSqlSafe(my_admin_limits_sql()))
+            .execute(&mut conn)
+            .await
+            .is_err()
+        {
+            let _ = conn.close().await;
+            return Err("database.query_failed: failed to bound the MySQL session".into());
+        }
+        Ok(conn)
     }
 }
 
@@ -200,9 +211,33 @@ pub fn pg_options(
     options
 }
 
+/// One sqlx login, bounded at [`database_limits::CONNECT`]: a server that takes the TCP connection
+/// but never answers ends as an I/O timeout.
+pub async fn connect_within<O>(options: &O) -> Result<O::Connection, sqlx::Error>
+where
+    O: ConnectOptions,
+    O::Connection: Sized,
+{
+    connect_limited(options, database_limits::CONNECT).await
+}
+
+async fn connect_limited<O>(options: &O, limit: Duration) -> Result<O::Connection, sqlx::Error>
+where
+    O: ConnectOptions,
+    O::Connection: Sized,
+{
+    tokio::time::timeout(limit, options.connect())
+        .await
+        .unwrap_or_else(|_| {
+            Err(sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the database login timed out",
+            )))
+        })
+}
+
 pub async fn pg_connect(options: &PgConnectOptions) -> Result<PgConnection, String> {
-    options
-        .connect()
+    connect_within(options)
         .await
         .map_err(|_| "database.connect_failed: the database login failed".to_string())
 }
@@ -230,10 +265,16 @@ pub fn my_options(
 }
 
 pub async fn my_connect(options: &MySqlConnectOptions) -> Result<MySqlConnection, String> {
-    options
-        .connect()
+    connect_within(options)
         .await
         .map_err(|_| "database.connect_failed: the database login failed".to_string())
+}
+
+/// Bounds an admin session's lock waits at [`database_limits::ADMIN_STATEMENT`], as PostgreSQL's
+/// `statement_timeout` bounds the admin's statements there.
+fn my_admin_limits_sql() -> String {
+    let secs = database_limits::ADMIN_STATEMENT.as_secs();
+    format!("SET SESSION lock_wait_timeout = {secs}, SESSION innodb_lock_wait_timeout = {secs}")
 }
 
 /// Generates a random hex password for proving that a server refuses wrong credentials.
@@ -294,6 +335,33 @@ pub fn block_on<F: Future>(future: F) -> Result<F::Output, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_that_never_answers_ends_at_its_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Take the TCP connection and never answer the protocol.
+        let _held = std::thread::spawn(move || listener.accept());
+        let options = pg_options(Ipv4Addr::LOCALHOST, port, "u", "p", "d", None);
+        let started = std::time::Instant::now();
+        let res = block_on(connect_limited(&options, Duration::from_millis(200))).unwrap();
+        assert!(
+            matches!(&res, Err(sqlx::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_agent_limits_are_the_shared_limits() {
+        assert_eq!(
+            super::super::ADMIN_TIMEOUT,
+            database_limits::ADMIN_STATEMENT.as_millis().to_string()
+        );
+        assert_eq!(
+            my_admin_limits_sql(),
+            "SET SESSION lock_wait_timeout = 30, SESSION innodb_lock_wait_timeout = 30"
+        );
+    }
 
     #[test]
     fn passwords_follow_each_drivers_rule() {

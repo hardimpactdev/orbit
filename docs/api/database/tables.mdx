@@ -19,7 +19,7 @@ description: "List a database's tables, or include each table's column definitio
   - The database server must have a recorded private address (`409 database.server_inactive`).
 - **Execution**:
   1. Starts a `database.read` Operation with `slug`, `database`, and `mode` (`tables`, or `schema` when `include=columns`) in `input` (never the password) and returns HTTP `202 Accepted`.
-  2. Publishes a sealed `database.read` order (order ID `<operation>.database.read.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) with the server's private address, owner login, and `mode`, and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
+  2. Publishes a sealed `database.read` order (order ID `<operation>.database.read.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 5-minute timeout) with the server's private address, owner login, and `mode`, and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
   3. On the node, `orbit-agent` connects to PostgreSQL or MySQL on the server's private address as the database's owner login and runs a fixed catalog query inside a `READ ONLY` transaction with a 25-second statement timeout, then rolls back.
 - **Result**:
   - Without `include`: `{"tables": ["orders", "users"]}`.
