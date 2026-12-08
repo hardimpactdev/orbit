@@ -6,7 +6,7 @@
 //! - A [`Claim`]: exclusive, all-or-nothing over its keys, held while its guard lives (a converge of a node, one send of
 //!   a node's Routes, an import of a database, the capacity check, one idempotency key's admission). A claim fails, or
 //!   waits, while any holder holds one of its keys.
-//! - An Operation hold: an Instance a running Operation works on, tagged with the Operation's kind. Recording the
+//! - An Operation hold: a resource such as the Instance or database connection a running Operation works on. Recording the
 //!   Operation registers it ([`crate::operations::record`]); a rollback of that transaction drops it; the Operation's
 //!   end releases it ([`crate::db::finish_operation`]); after a Gateway restart, resume registers it again from the
 //!   stored input. Admission asks whether a holder of certain kinds holds a key ([`Locks::held_by`]).
@@ -36,6 +36,8 @@ pub enum ResourceKind {
     /// A node's Route sends: one converge at a time computes its sites and sends them, so the node applies them in the
     /// order the Gateway computed them. Held only while one send runs; a sender waits for it, never refused.
     RouteSend,
+    /// A connection being attached to an Instance or destroyed (named by slug).
+    DatabaseConnection,
     /// A managed database server an Operation changes (`409 operation.target_busy`).
     DatabaseServer,
     /// A database an import fills: its id and when it was made, so a record made again under the same id is another.

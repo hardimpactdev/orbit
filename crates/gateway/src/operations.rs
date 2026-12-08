@@ -361,11 +361,29 @@ pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<O
     Ok(op)
 }
 
-/// What a running Operation of `kind` holds: its Instances ([`instances::held_instances`]) and the Route a Route
-/// Operation changes ([`crate::api::routes::held_route`]).
+/// The resources a running Operation holds. The input also supplies the keys when durable jobs resume.
 pub(crate) fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
+    use crate::locks::{Key, ResourceKind};
+
     let mut keys = instances::held_instances(kind, input);
     keys.extend(crate::api::routes::held_route(kind, input));
+    let database_key = |slug: &str| Key::new(ResourceKind::DatabaseConnection, slug);
+    match kind {
+        attach::kind::DATABASE_ADD => {
+            keys.extend(input["slug"].as_str().map(database_key));
+        }
+        instances::CREATE => {
+            if let Some(databases) = input["databases"].as_array() {
+                keys.extend(
+                    databases
+                        .iter()
+                        .filter_map(|d| d["slug"].as_str())
+                        .map(database_key),
+                );
+            }
+        }
+        _ => {}
+    }
     keys
 }
 
@@ -541,7 +559,7 @@ async fn resume_job(state: &AppState, op: &Operation) -> crate::db::Result<Optio
 /// ([`interrupt::release`]), so its caller runs it again.
 pub async fn resume(state: &AppState) -> crate::db::Result<()> {
     let running = db::running_operations().await?;
-    // Every running Operation holds its Instances again before any job starts; one that cannot resume releases them
+    // Every running Operation holds its resources again before any job starts; one that cannot resume releases them
     // when it is marked failed.
     for op in &running {
         state
@@ -562,8 +580,9 @@ pub async fn resume(state: &AppState) -> crate::db::Result<()> {
             op.status = Status::Failed;
             op.error = Some(interrupt::ERROR.into());
             op.finished_at = Some(Utc::now());
-            db::finish_operation(&op).await?;
+            // Keep the Operation eligible for recovery until its records are out of their in-progress states.
             interrupt::release(&op).await?;
+            db::finish_operation(&op).await?;
         }
     }
     db::processes::fail_unfinished(Utc::now()).await?;

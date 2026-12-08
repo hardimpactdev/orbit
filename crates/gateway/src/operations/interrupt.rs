@@ -109,20 +109,17 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 ddb::set_server_status(server.id, previous, None, now).await?;
             }
         }
-        database::CREATE => {
+        database::CREATE | database::DESTROY => {
+            let in_progress = if op.kind == database::CREATE {
+                "pending"
+            } else {
+                "removing"
+            };
             if let Some(slug) = text("slug")
                 && let Some(d) = ddb::get_database(slug).await?
-                && d.status == "pending"
+                && d.status == in_progress
             {
                 ddb::set_database_status(d.id, "failed", now).await?;
-            }
-        }
-        database::DESTROY => {
-            if let (Some(slug), Some(previous)) = (text("slug"), text("previous"))
-                && let Some(d) = ddb::get_database(slug).await?
-                && d.status == "removing"
-            {
-                ddb::set_database_status(d.id, previous, now).await?;
             }
         }
         route::CREATE => {

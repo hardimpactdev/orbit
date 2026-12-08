@@ -1821,30 +1821,8 @@ async fn settled(state: &AppState, d: &Database) -> ApiResult<Server> {
 }
 
 async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
-    let d = find(&slug).await?;
-    if ddb::instance_attachments(d.id).await? > 0 {
-        return Err(ApiError::conflict(
-            "database.connection_attached",
-            format!("database {slug} is attached to an Instance; detach it first"),
-        ));
-    }
-    if ddb::active_test_lease_count(d.id, Utc::now()).await? > 0 {
-        return Err(ApiError::conflict(
-            "database.test_pool_leased",
-            format!(
-                "database {slug} has active test database leases; release or clean them up first"
-            ),
-        ));
-    }
-    let server = settled(&state, &d).await?;
-    let (op, claim, previous) = super::transaction(async || {
+    let (op, claim, d) = super::transaction(async || {
         let d = find(&slug).await?;
-        if matches!(d.status.as_str(), "pending" | "removing") || import::busy(&state, &d) {
-            return Err(ApiError::conflict(
-                "operation.target_busy",
-                format!("database {} is {}", d.slug, d.status),
-            ));
-        }
         let attached = ddb::instance_attachments(d.id).await?;
         if attached > 0 {
             return Err(ApiError::conflict(
@@ -1860,8 +1838,18 @@ async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult
                 ),
             ));
         }
-        let claim = claim_server(&state, server.id)?;
-        ensure_no_running_server_op(server.id).await?;
+        let server = settled(&state, &d).await?;
+        let claim = state.locks.try_claim([
+            Key::new(ResourceKind::DatabaseServer, server.id.to_string()),
+            Key::new(ResourceKind::DatabaseConnection, d.slug.as_str()),
+        ]).map_err(|busy| {
+            let message = if busy.0 == ResourceKind::DatabaseConnection {
+                "An Instance attachment is in progress for this database."
+            } else {
+                "Another Operation owns this target."
+            };
+            ApiError::conflict("operation.target_busy", message)
+        })?;
         let logins = logins(&d).await?;
         ddb::set_database_status(d.id, "removing", Utc::now()).await?;
         let input = json!({
@@ -1871,19 +1859,21 @@ async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult
             "database": d.database,
             "databases": ddb::all_database_names(&d),
             "users": logins,
-            "previous": d.status,
         });
         let op = operations::record(&server.node, kind::DESTROY, input).await?;
-        Ok((op, claim, d.status))
+        Ok((op, claim, d))
     })
     .await?;
-    operations::run(&state, op.clone(), {
-        let node = server.node.clone();
-        move |s| async move {
-            let res = destroy_job(s, node, d.slug, previous).await;
-            drop(claim);
-            res
+    operations::run(&state, op.clone(), move |s| async move {
+        let result = destroy_job(&s, &d).await;
+        if result.is_err() {
+            // The node may already have removed the database. Keep it unavailable until destroy is retried.
+            ddb::set_database_status(d.id, "failed", Utc::now())
+                .await
+                .map_err(db_err)?;
         }
+        drop(claim);
+        result
     });
     Ok(accepted(op))
 }
@@ -1899,9 +1889,8 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
     Ok(logins)
 }
 
-/// Restores the database's previous status on failure. Shared owners stay on the server.
-async fn destroy_job(state: AppState, node: String, slug: String, previous: String) -> JobResult {
-    let d = load(&slug).await?;
+/// Drops the database and deletes its record. Shared owners stay on the server.
+async fn destroy_job(state: &AppState, d: &Database) -> JobResult {
     let (server, address, root_password) = server_admin(d.server_id).await?;
     let params = if d.driver == "redis" {
         json!({
@@ -1910,7 +1899,7 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
             "address": address,
             "port": server.port,
             "root_password": root_password.as_str(),
-                "owner": d.username,
+            "owner": d.username,
         })
     } else {
         let users: Vec<Value> = ddb::list_users(d.id)
@@ -1922,7 +1911,7 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
         let owner_shared = ddb::owner_shared_elsewhere(server.id, d.id, &d.username)
             .await
             .map_err(db_err)?;
-        let databases = ddb::all_database_names(&d);
+        let databases = ddb::all_database_names(d);
         let test_prefix = (d.driver == "mysql")
             .then_some(d.test_database.as_deref())
             .flatten();
@@ -1939,13 +1928,10 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
             "users": users,
         })
     };
-    let res = operations::send_action(&state, &node, action::DATABASE_DESTROY, params).await;
-    match &res {
-        Ok(_) => ddb::delete_database(d.id).await,
-        Err(_) => ddb::set_database_status(d.id, &previous, Utc::now()).await,
-    }
-    .map_err(db_err)?;
-    res
+    let result =
+        operations::send_action(state, &server.node, action::DATABASE_DESTROY, params).await?;
+    ddb::delete_database(d.id).await.map_err(db_err)?;
+    Ok(result)
 }
 
 // ---- users ----

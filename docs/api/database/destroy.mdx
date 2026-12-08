@@ -12,17 +12,17 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
 - **Guards**:
   - Refuses deletion with HTTP `409` (`database.connection_attached`) while any Instance attaches the database. Detach it with [`instance:database:remove`](/api/instance/database-remove) first.
   - Refuses deletion with HTTP `409` (`database.test_pool_leased`) while any test pool lease is active. Release leases with [`database:test-pool:release`](/api/database/test-pool-release) or [`database:test-pool:cleanup`](/api/database/test-pool-cleanup) first.
-  - Refuses deletion with HTTP `409` (`operation.target_busy`) while the database status is `pending`, `removing`, or importing, or while another Operation owns the backing database server.
+  - Refuses deletion with HTTP `409` (`operation.target_busy`) while the database status is `pending`, `removing`, or importing, while an Instance attachment is in progress, or while another Operation owns the backing database server.
   - Requires the hosting node to be online with an active `database` role (`409 database.node_offline` when offline).
 - **Execution**:
-  1. Claims the per-server fence and marks the database `removing` in one transaction (saving its previous status for rollback on failure), starts a `database.destroy` Operation, and returns HTTP `202 Accepted`.
+  1. Claims the database connection and its server, marks the database `removing` in the same transaction, starts a `database.destroy` Operation, and returns HTTP `202 Accepted`.
   2. Publishes a sealed `database.destroy` order (order ID `<operation>.database.destroy.0`) to NATS JetStream (`orbit.agent.<node>.orders`, a budget of 15 minutes plus 5 minutes for each database and login it touches) and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
   3. The Node verifies that the recorded owner holds each SQL database. It refuses to remove a database or test pool held by another owner.
   4. The Node removes the recorded databases and logins. A shared Instance owner stays available to its other connections.
      - **PostgreSQL.** Checks for active sessions, replication slots, prepared transactions, subscriptions and login dependencies outside the databases being removed. PostgreSQL also refuses a drop if a new connection opens before the drop runs.
      - **MySQL.** Checks for active sessions on each schema and refuses to remove a login with grants on a schema outside the removal. When the owner is shared, it revokes only the grants for the schemas and test pool that were removed.
      - **Valkey.** Deletes the recorded user with `ACL DELUSER` and saves the updated ACL to the volume.
-  5. On success, deletes the `database_connections` row (cascading `database_users` and expired `database_test_leases`) and marks the Operation `succeeded`. On failure, restores the previous status and marks the Operation `failed`.
+  5. On success, deletes the `database_connections` row (cascading `database_users` and expired `database_test_leases`) and marks the Operation `succeeded`. On failure, marks the Operation and database `failed`. Retry `database:destroy` to finish removal. If the Gateway restarts during removal, the Operation ends with `operation.interrupted` and the database is also marked `failed`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -43,7 +43,7 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
 | `404` | `not_found` | No database connection has this slug, or its server or node is missing. |
 | `409` | `database.connection_attached` | One or more Instances still attach this database. |
 | `409` | `database.test_pool_leased` | One or more test database pool leases are still active. |
-| `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing, or another Operation owns its database server. |
+| `409` | `operation.target_busy` | The database is `pending`, `removing`, importing, or being attached to an Instance, or another Operation owns its database server. |
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.destroy` request. |

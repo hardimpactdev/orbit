@@ -5195,7 +5195,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database.destroy` Operation (`202`) to drop a managed PostgreSQL or MySQL database and its logins, or remove a Valkey ACL user. Refused while attached to or owned by any Instance.",
+        "description": "Starts a `database.destroy` Operation (`202`) to drop a managed PostgreSQL or MySQL database and its logins, or remove a Valkey ACL user. Refused while an Instance is attaching the database or already uses it, or while a test pool lease is active.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"

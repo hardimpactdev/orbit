@@ -845,6 +845,78 @@ mod tests {
         assert_eq!(code(&busy), "instance.lifecycle_busy");
     }
 
+    fn attaching_agent() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = attaching_agent)]
+    async fn charter_destroy_refuses_an_attach_in_flight(app: Application) {
+        let s = state(&app).await;
+        let id = fleet().await;
+        let agent = s.bus.agent().unwrap();
+        db::sql("UPDATE nodes SET seal_key = ?1 WHERE name = 'dev'")
+            .unwrap()
+            .bind(agent.seal_key("dev"))
+            .update()
+            .await
+            .unwrap();
+        let d = ddb::get_database("shop-dev").await.unwrap().unwrap();
+        ddb::root_password(d.server_id, "admin").await.unwrap();
+        agent.hold_kind(orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT);
+
+        let (status, attached) = call(
+            &s,
+            Method::PUT,
+            &uri(id, "database-connections/shop-dev"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{attached}");
+        agent.wait_for_held_receipt().await;
+        assert!(ddb::targets(id).await.unwrap().is_empty());
+
+        let database_uri = "/api/v1/database-connections/shop-dev";
+        let (status, busy) = call(&s, Method::DELETE, database_uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+        assert_eq!(code(&busy), "operation.target_busy");
+
+        s.bus.release_held();
+        let done = crate::api::tests::finished(&s, attached["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(ddb::targets(id).await.unwrap()[0].database.id, d.id);
+        let (status, busy) = call(&s, Method::DELETE, database_uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+        assert_eq!(code(&busy), "database.connection_attached");
+        assert_eq!(
+            ddb::get_database("shop-dev").await.unwrap().unwrap().status,
+            "active"
+        );
+        assert!(
+            !agent
+                .runs()
+                .iter()
+                .any(|r| r.kind == orbit_proto::action::DATABASE_DESTROY)
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn charter_target_requires_an_active_database(app: Application) {
+        let _s = state(&app).await;
+        let id = fleet().await;
+        let d = ddb::get_database("shop-dev").await.unwrap().unwrap();
+        ddb::set_database_status(d.id, "removing", Utc::now())
+            .await
+            .unwrap();
+
+        assert!(ddb::set_target(id, "DB", d.id, Utc::now()).await.is_err());
+        assert!(ddb::targets(id).await.unwrap().is_empty());
+    }
+
     /// A sleeping development Instance refuses every attach change, as Orbit does: the change writes its running
     /// container and never wakes it. Nothing is recorded.
     #[laravel::test(app = crate::app::testing)]
@@ -1147,6 +1219,9 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        ddb::set_database_status(did, "active", Utc::now())
+            .await
+            .unwrap();
         ddb::set_target(i.id, "DB", did, Utc::now()).await.unwrap();
         wdb::create("shop", "sid", "skey", "ssec", Utc::now())
             .await

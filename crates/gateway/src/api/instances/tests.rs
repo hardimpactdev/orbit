@@ -1445,6 +1445,7 @@ async fn create_instance_attaches_requested_databases_and_validates_inputs(app: 
     assert_eq!(code(&res), "validation.failed");
 
     // Valid attach-on-create with two databases (default DB + custom ANALYTICS prefix).
+    agent.hold_kind(orbit_proto::action::INSTANCE_CREATE);
     let (st, res) = create(
         &s,
         json!({
@@ -1456,6 +1457,19 @@ async fn create_instance_attaches_requested_databases_and_validates_inputs(app: 
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    agent.wait_for_held_receipt().await;
+    for slug in ["shop-main", "shop-analytics"] {
+        let (st, busy) = call(
+            &s,
+            Method::DELETE,
+            &format!("/api/v1/database-connections/{slug}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{busy}");
+        assert_eq!(code(&busy), "operation.target_busy");
+    }
+    s.bus.release_held();
     let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
 

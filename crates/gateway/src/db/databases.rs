@@ -788,23 +788,28 @@ pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     .collect()
 }
 
-/// Records the attachment under `prefix`, replacing whatever the prefix named.
+/// Records an active connection under `prefix`, replacing whatever the prefix named.
 pub async fn set_target(
     instance_id: i64,
     prefix: &str,
     connection_id: i64,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sql("INSERT INTO database_connection_targets (instance_id, prefix, database_connection_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?4)
+    let changed = sql("INSERT INTO database_connection_targets (instance_id, prefix, database_connection_id, created_at, updated_at)
+         SELECT ?1, ?2, id, ?4, ?4 FROM database_connections WHERE id = ?3 AND status = 'active'
          ON CONFLICT (instance_id, prefix) DO UPDATE SET
              database_connection_id = excluded.database_connection_id, updated_at = excluded.updated_at")?
     .bind(instance_id)
     .bind(prefix)
     .bind(connection_id)
     .bind(ts(now))
-    .statement()
+    .update()
     .await?;
+    if changed == 0 {
+        return Err(laravel::Error::msg(format!(
+            "database connection {connection_id} is missing or inactive"
+        )));
+    }
     Ok(())
 }
 

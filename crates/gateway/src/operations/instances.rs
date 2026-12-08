@@ -1364,6 +1364,9 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        for id in [pg, vk] {
+            ddb::set_database_status(id, "active", now).await.unwrap();
+        }
         ddb::set_target(default.id, "DB", pg, now).await.unwrap();
         ddb::set_target(default.id, "REDIS", vk, now).await.unwrap();
 

@@ -378,3 +378,73 @@ async fn shared_database_test_pool_survives_instance_and_first_database_removal(
     let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
 }
+
+#[laravel::test(app = scripted_app)]
+async fn charter_destroy_can_retry_after_the_gateway_delete_fails(app: Application) {
+    let s = state(&app).await;
+    pg_with_instance(&s).await;
+    let done = create(&s, json!({"slug": "retry-drop", "server": "pg"})).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    // Simulate a Gateway write failure after the node successfully dropped the database.
+    let exec = |sql| async move {
+        crate::db::sql(sql).unwrap().statement().await.unwrap();
+    };
+    exec(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON database_connections
+          BEGIN SELECT RAISE(ABORT, 'delete failed'); END",
+    )
+    .await;
+    assert_eq!(destroy(&s, "retry-drop").await["status"], "failed");
+    assert_eq!(last(&s, action::DATABASE_DESTROY)["database"], "retry_drop");
+    assert_eq!(
+        ddb::get_database("retry-drop")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+
+    exec("DROP TRIGGER refuse_delete").await;
+    assert_eq!(destroy(&s, "retry-drop").await["status"], "succeeded");
+    assert!(ddb::get_database("retry-drop").await.unwrap().is_none());
+}
+
+#[laravel::test(app = scripted_app)]
+async fn charter_interrupted_destroy_leaves_the_database_retryable(app: Application) {
+    let s = state(&app).await;
+    pg_with_instance(&s).await;
+    let done = create(&s, json!({"slug": "retry-drop", "server": "pg"})).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let d = ddb::get_database("retry-drop").await.unwrap().unwrap();
+    ddb::set_database_status(d.id, "removing", chrono::Utc::now())
+        .await
+        .unwrap();
+    let op = crate::operations::record(
+        "db",
+        super::kind::DESTROY,
+        json!({"slug": d.slug, "previous": "active"}),
+    )
+    .await
+    .unwrap();
+
+    crate::operations::resume(&s).await.unwrap();
+    let done = finished(&s, &op.id.to_string()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        done["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("operation.interrupted:")
+    );
+    assert_eq!(
+        ddb::get_database("retry-drop")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert_eq!(destroy(&s, "retry-drop").await["status"], "succeeded");
+}
