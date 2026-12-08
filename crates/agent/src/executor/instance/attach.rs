@@ -20,14 +20,14 @@
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
-use orbit_incus::{AclRequest, DeviceRequest};
+use orbit_incus::{AclRequest, DeviceRequest, Local};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use sha2::{Digest as _, Sha256};
 
 use super::incus;
-use super::incus::{exec, push_file};
+use super::incus::{exec_private, push_file};
 use super::release;
 use super::{Context, container_name, in_workspace, parse, project};
 use crate::executor::roles::{Settings, access};
@@ -400,12 +400,21 @@ pub(super) fn refresh(
     name: &str,
     application: &str,
 ) -> Result<Vec<String>, String> {
+    refresh_on(&Local::default(), s, project, name, application)
+}
+
+pub(super) fn refresh_on(
+    client: &Local,
+    s: &Settings,
+    project: &str,
+    name: &str,
+    application: &str,
+) -> Result<Vec<String>, String> {
+    let run = |secs, argv: &[&str]| exec_private(client, project, name, "/", secs, argv);
     let cached = format!("{application}/bootstrap/cache/config.php");
-    exec(project, name, 30, &["rm", "-f", "--", &cached])?;
+    run(30, &["rm", "-f", "--", &cached])?;
     let pattern = format!("{}-*.service", s.prefix);
-    let listed = exec(
-        project,
-        name,
+    let listed = run(
         30,
         &[
             "systemctl",
@@ -417,7 +426,7 @@ pub(super) fn refresh(
             &pattern,
         ],
     )?;
-    let units: Vec<String> = listed
+    let units: Vec<String> = String::from_utf8_lossy(&listed)
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         .map(str::to_owned)
@@ -425,7 +434,7 @@ pub(super) fn refresh(
     if !units.is_empty() {
         let mut argv = vec!["systemctl", "try-restart", "--"];
         argv.extend(units.iter().map(String::as_str));
-        exec(project, name, 120, &argv)?;
+        run(120, &argv)?;
     }
     Ok(units)
 }

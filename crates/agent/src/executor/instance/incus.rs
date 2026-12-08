@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use std::collections::BTreeMap;
 
 use orbit_incus::{
-    DeviceRequest, Inner, InstanceQuery, InstanceRead, InstanceRequest, InstanceState, Session,
-    Socket,
+    DeviceRequest, Inner, InstanceQuery, InstanceRead, InstanceRequest, InstanceState, Local,
+    LocalCommand, Session, Socket,
 };
 use serde_json::json;
 
@@ -127,6 +127,39 @@ pub fn command(secs: u64, argv: &[&str]) -> Result<String, String> {
 /// fails with the tail of its standard error; its arguments, which may carry a step's command, stay out of the error.
 pub fn exec(project: &str, name: &str, secs: u64, argv: &[&str]) -> Result<String, String> {
     exec_in(project, name, secs, &Session::default(), argv)
+}
+
+/// Runs a command touching secrets without putting guest output in files or errors.
+pub(super) fn exec_private(
+    client: &Local,
+    project: &str,
+    name: &str,
+    cwd: &str,
+    secs: u64,
+    argv: &[&str],
+) -> Result<Vec<u8>, String> {
+    let label = argv.first().copied().unwrap_or("exec");
+    let argv: Vec<String> = argv.iter().map(|arg| (*arg).into()).collect();
+    let done = client
+        .exec(
+            project,
+            name,
+            &LocalCommand {
+                argv: &argv,
+                uid: 0,
+                gid: 0,
+                cwd,
+                stdin: None,
+                max_output: 64 * 1024,
+            },
+            after(secs),
+        )
+        .map_err(|error| format!("{label}: {}", error.code))?;
+    if done.code == 0 {
+        Ok(done.stdout)
+    } else {
+        Err(format!("{label} exited with {}", done.code))
+    }
 }
 
 /// [`exec`] in `session`'s folder with its environment.

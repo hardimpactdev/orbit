@@ -51,7 +51,8 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use dotenv::{
-    dotenv_check, dotenv_edit, Pair as DotenvPair, Report as DotenvReport, Written as DotenvWritten,
+    dotenv_check, dotenv_edit, dotenv_keys, Pair as DotenvPair, Report as DotenvReport,
+    Written as DotenvWritten,
 };
 pub use egress::{curl_proxy, egress_proxy, plain_proxy};
 pub use file::file_ensure;

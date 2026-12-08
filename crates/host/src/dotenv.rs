@@ -6,7 +6,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 static KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$").expect("a valid pattern"));
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,254}$").expect("a valid pattern"));
 
 /// The UTF-8 BOM phpdotenv strips from the first line before it reads a name.
 const BOM: &[u8] = &[0xef, 0xbb, 0xbf];
@@ -137,6 +137,25 @@ pub fn dotenv_edit(
     let after_remove = without(base, remove, &mut report)?;
     let out = after_remove.or(after_set);
     Ok((out.filter(|bytes| bytes != data), report))
+}
+
+/// Lists old assignment names for a replacement report without treating value lines as names.
+/// An unparseable file has no reportable names.
+pub fn dotenv_keys(data: &[u8]) -> Vec<String> {
+    if bare_cr(data) {
+        return Vec::new();
+    }
+    assignments(&split(data))
+        .unwrap_or_default()
+        .into_keys()
+        .filter(|key| {
+            !key.is_empty()
+                && key
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+        })
+        .filter_map(|key| String::from_utf8(key).ok())
+        .collect()
 }
 
 /// The line's text without its CR and, on the first line, without the BOM.
