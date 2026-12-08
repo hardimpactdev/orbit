@@ -35,7 +35,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Instance matches this identifier. |
-| `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance, including a running `instance:clone` that uses this Instance as its candidate. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active`. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.wake` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
