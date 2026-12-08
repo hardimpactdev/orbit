@@ -20,7 +20,7 @@ use zeroize::Zeroize as _;
 
 use super::super::Context;
 use super::super::roles::database::Driver;
-use super::{session, sql, valid_name};
+use super::{session, sql, valid_name_max};
 
 /// The most rows one read takes from the server; one more marks it truncated.
 const ROW_LIMIT: usize = 500;
@@ -81,17 +81,7 @@ fn login(ctx: &Context, params: &Value) -> Result<Login, String> {
         user: text("username")?,
         password: text("password")?,
     };
-    let db_max = match driver {
-        Driver::Mysql => 64,
-        Driver::Pgsql | Driver::Redis => 63,
-    };
-    if login.database.is_empty()
-        || login.database.len() > db_max
-        || !login
-            .database
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !valid_name_max(&login.database, driver.database_name_max()) {
         return Err("params.database is not a valid name".into());
     }
     let admin = match driver {
@@ -99,7 +89,9 @@ fn login(ctx: &Context, params: &Value) -> Result<Login, String> {
         Driver::Mysql => "root",
         Driver::Redis => "default",
     };
-    if !valid_name(&login.user) || login.user.eq_ignore_ascii_case(admin) {
+    if !valid_name_max(&login.user, driver.login_name_max())
+        || login.user.eq_ignore_ascii_case(admin)
+    {
         return Err("params.username is not a valid login".into());
     }
     session::check_password(driver, &login.password)?;

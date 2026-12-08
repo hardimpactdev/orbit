@@ -59,11 +59,8 @@ const PG_QUIET: &str = "SET LOCAL log_statement = 'none'; SET LOCAL log_min_dura
     SET LOCAL log_min_error_statement = 'panic'; SET LOCAL log_min_messages = 'panic'; \
     SET LOCAL log_duration = off";
 
-/// Orbit's `DatabaseStatements::NAME`: database and login names the statements may hold.
-fn valid_name(name: &str) -> bool {
-    valid_name_max(name, 63)
-}
-
+/// Orbit's `DatabaseStatements::NAME`: database and login names the statements may hold, at most
+/// `max` bytes ([`Driver::database_name_max`], [`Driver::login_name_max`]).
 fn valid_name_max(name: &str, max: usize) -> bool {
     (1..=max).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -108,10 +105,6 @@ fn name_param_max<'a>(params: &'a Value, key: &str, max: usize) -> Result<&'a st
         return Err(format!("params.{key} is not a valid name"));
     }
     Ok(name)
-}
-
-fn name_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
-    name_param_max(params, key, 63)
 }
 
 fn bool_param(params: &Value, key: &str) -> Result<bool, String> {
@@ -748,16 +741,8 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     if driver == Driver::Redis {
         return valkey::user_create(ctx, params);
     }
-    let db_max = match driver {
-        Driver::Pgsql => 63,
-        Driver::Mysql => 64,
-        Driver::Redis => unreachable!(),
-    };
-    let user_max = match driver {
-        Driver::Pgsql => 63,
-        Driver::Mysql => 32,
-        Driver::Redis => unreachable!(),
-    };
+    let db_max = driver.database_name_max();
+    let user_max = driver.login_name_max();
     let database = name_param_max(params, "database", db_max)?;
     let databases = create_databases_param(params, database, db_max)?;
     let user = name_param_max(params, "username", user_max)?;
@@ -1043,16 +1028,8 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
                 .into(),
         );
     }
-    let db_max = match driver {
-        Driver::Pgsql => 63,
-        Driver::Mysql => 64,
-        Driver::Redis => unreachable!(),
-    };
-    let user_max = match driver {
-        Driver::Pgsql => 63,
-        Driver::Mysql => 32,
-        Driver::Redis => unreachable!(),
-    };
+    let db_max = driver.database_name_max();
+    let user_max = driver.login_name_max();
     let known = bool_param(params, "known_user")?;
     let recorded_read_only = match &params["recorded_read_only"] {
         Value::Null => None,
@@ -1708,9 +1685,9 @@ mod tests {
 
     #[test]
     fn names_are_checked() {
-        assert!(valid_name("shop_dev"));
+        assert!(valid_name_max("shop_dev", 63));
         for bad in ["", "a-b", "a\"b", "a b", &"a".repeat(64)] {
-            assert!(!valid_name(bad), "{bad:?}");
+            assert!(!valid_name_max(bad, 63), "{bad:?}");
         }
     }
 

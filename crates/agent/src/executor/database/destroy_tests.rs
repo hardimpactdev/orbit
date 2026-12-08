@@ -249,6 +249,38 @@ fn the_plan_is_checked() {
     }
 }
 
+/// A destroy takes every name the create and register take: one length rule per engine.
+#[test]
+fn the_plan_takes_the_engine_name_lengths() {
+    let mysql_db = "d".repeat(64);
+    let mysql_owner = "o".repeat(32);
+    let params = json!({"database": mysql_db, "databases": [mysql_db], "test_prefix": mysql_db,
+        "owner": mysql_owner, "users": [{"name": "r".repeat(32), "replication": false}],
+        "attempt": ATTEMPT, "strict": true});
+    let plan = Plan::from_params(Driver::Mysql, &params).unwrap();
+    assert_eq!(plan.database, mysql_db);
+    assert_eq!(plan.owner, mysql_owner);
+    for (key, bad) in [
+        ("database", json!("d".repeat(65))),
+        ("owner", json!("o".repeat(33))),
+        (
+            "users",
+            json!([{"name": "r".repeat(33), "replication": false}]),
+        ),
+    ] {
+        let mut params = params.clone();
+        params[key] = bad;
+        assert!(Plan::from_params(Driver::Mysql, &params).is_err(), "{key}");
+    }
+    // PostgreSQL identifiers stay at 63 bytes.
+    let pg = json!({"database": "d".repeat(64), "owner": "shop", "users": [],
+        "attempt": ATTEMPT, "strict": true});
+    assert!(Plan::from_params(Driver::Pgsql, &pg).is_err());
+    let pg = json!({"database": "d".repeat(63), "owner": "o".repeat(63), "users": [],
+        "attempt": ATTEMPT, "strict": true});
+    assert!(Plan::from_params(Driver::Pgsql, &pg).is_ok());
+}
+
 #[test]
 fn the_read_queries_roles_and_the_database_with_parameters() {
     assert!(ROLES_READ_SQL.contains("rolname::text = ANY($1)"));

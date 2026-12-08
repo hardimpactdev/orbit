@@ -53,6 +53,23 @@ impl Driver {
         }
     }
 
+    /// The longest database name the engine takes: PostgreSQL identifiers hold 63 bytes, MySQL
+    /// schema names 64. Every database action checks names with this one rule.
+    pub const fn database_name_max(self) -> usize {
+        match self {
+            Self::Pgsql | Self::Redis => 63,
+            Self::Mysql => 64,
+        }
+    }
+
+    /// The longest login name the engine takes: PostgreSQL 63 bytes, MySQL 32.
+    pub const fn login_name_max(self) -> usize {
+        match self {
+            Self::Pgsql | Self::Redis => 63,
+            Self::Mysql => 32,
+        }
+    }
+
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Pgsql => "PostgreSQL",

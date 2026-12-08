@@ -197,6 +197,19 @@ pub fn managed_name(name: &str, max: usize, escape_grant: bool) -> String {
     format!("{}_{}", &name[..prefix], &hash[..8])
 }
 
+/// The test database of an Instance-owned MySQL `database`. Its grant-escaped name leaves room
+/// for the grant-escaped worker suffix `\_test\_32`, so every worker's `GRANT` target (its name
+/// with each `_` escaped) fits MySQL's 64 bytes.
+fn mysql_test_database(database: &str) -> String {
+    let worker_suffix = format!("_test_{}", pool::MAX_PROCESSES);
+    let escaped_suffix = worker_suffix.len() + worker_suffix.matches('_').count();
+    managed_name(
+        &format!("{database}_test"),
+        MYSQL_DATABASE_MAX_LENGTH - escaped_suffix,
+        true,
+    )
+}
+
 pub fn limited_name(name: &str, max: usize) -> String {
     managed_name(name, max, false)
 }
@@ -1179,11 +1192,7 @@ async fn create(
                 }
                 let database = managed_name(&body.slug, MYSQL_DATABASE_MAX_LENGTH, true);
                 if owner_instance.is_some() {
-                    let test = managed_name(
-                        &format!("{database}_test"),
-                        MYSQL_DATABASE_MAX_LENGTH - "_test_32".len() - 1,
-                        true,
-                    );
+                    let test = mysql_test_database(&database);
                     if test_database_system_conflict(&test) {
                         return Err(ApiError::new(
                             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2226,6 +2235,27 @@ mod tests {
         assert!(reserved("Postgres") && reserved("pg_monitor") && !reserved("app"));
         assert!(system_database("template1") && system_database("postgres"));
         assert!(!system_database("shop"));
+    }
+
+    /// Every MySQL worker database of an Instance-owned pool has a grant target (each `_`
+    /// escaped) of at most 64 bytes, for any slug and any worker count.
+    #[test]
+    fn mysql_worker_grant_targets_fit_64_bytes() {
+        let escaped = |name: &str| name.len() + name.matches('_').count();
+        for slug in [
+            "shop",
+            &"a".repeat(64),
+            &"a_".repeat(32),
+            &"ab-".repeat(21),
+            "abcdefghij-abcdefghij-abcdefghij-abcdefghij-abcdefghij-abcdefghi",
+        ] {
+            let database = managed_name(slug, MYSQL_DATABASE_MAX_LENGTH, true);
+            let test = mysql_test_database(&database);
+            for n in 1..=pool::MAX_PROCESSES {
+                let worker = format!("{test}_test_{n}");
+                assert!(escaped(&worker) <= 64, "{slug}: {worker}");
+            }
+        }
     }
 
     /// Every database Operation kind that changes a server holds its fence. A read does not, and

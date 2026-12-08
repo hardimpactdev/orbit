@@ -414,16 +414,8 @@ pub fn register(ctx: &Context, params: &Value) -> Result<Value, String> {
                 .into(),
         );
     }
-    let db_max = match driver {
-        Driver::Pgsql => 63,
-        Driver::Mysql => 64,
-        Driver::Redis => unreachable!(),
-    };
-    let user_max = match driver {
-        Driver::Pgsql => 63,
-        Driver::Mysql => 32,
-        Driver::Redis => unreachable!(),
-    };
+    let db_max = driver.database_name_max();
+    let user_max = driver.login_name_max();
     let database = name_param_max(params, "database", db_max)?;
     let user = name_param_max(params, "username", user_max)?;
     let password = str_param(params, "password")?;
@@ -471,11 +463,7 @@ fn parse_clean_databases<'a>(
     params: &'a Value,
     primary: &str,
 ) -> Result<Vec<&'a str>, String> {
-    let max = match driver {
-        Driver::Pgsql => 63,
-        Driver::Mysql => 64,
-        Driver::Redis => unreachable!(),
-    };
+    let max = driver.database_name_max();
     let items = params["databases"]
         .as_array()
         .ok_or("params.databases must be a non-empty list")?;
@@ -697,16 +685,8 @@ pub fn test_clean(ctx: &Context, params: &Value) -> Result<Value, String> {
                 .into(),
         );
     }
-    let db_max = match driver {
-        Driver::Pgsql => 63,
-        Driver::Mysql => 64,
-        Driver::Redis => unreachable!(),
-    };
-    let user_max = match driver {
-        Driver::Pgsql => 63,
-        Driver::Mysql => 32,
-        Driver::Redis => unreachable!(),
-    };
+    let db_max = driver.database_name_max();
+    let user_max = driver.login_name_max();
     let primary = name_param_max(params, "primary_database", db_max)?;
     let owner = name_param_max(params, "owner", user_max)?;
     let databases = parse_clean_databases(driver, params, primary)?;

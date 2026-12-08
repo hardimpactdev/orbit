@@ -20,7 +20,7 @@ use sqlx::{AssertSqlSafe, Connection as _, MySqlConnection, PgConnection};
 
 use super::super::roles::database::Driver;
 use super::{
-    ADMIN_TIMEOUT, Context, attempt_tag, mysql, name_param, privilege, session, valid_name,
+    ADMIN_TIMEOUT, Context, attempt_tag, mysql, name_param_max, privilege, session, valid_name_max,
 };
 
 /// Parameterized catalog read of the plan's roles (oid, Orbit's privilege rule, replication, attempt tag).
@@ -130,7 +130,9 @@ fn reserved(driver: Driver, name: &str) -> bool {
 
 impl<'a> Plan<'a> {
     pub(super) fn from_params(driver: Driver, params: &'a Value) -> Result<Self, String> {
-        let database = name_param(params, "database")?;
+        let db_max = driver.database_name_max();
+        let login_max = driver.login_name_max();
+        let database = name_param_max(params, "database", db_max)?;
         let databases = match &params["databases"] {
             Value::Null => vec![database],
             Value::Array(items) => {
@@ -141,7 +143,7 @@ impl<'a> Plan<'a> {
                 for item in items {
                     let name = item
                         .as_str()
-                        .filter(|n| valid_name(n))
+                        .filter(|n| valid_name_max(n, db_max))
                         .ok_or("params.databases holds an invalid database name")?;
                     if !out.contains(&name) {
                         out.push(name);
@@ -154,7 +156,7 @@ impl<'a> Plan<'a> {
             }
             _ => return Err("params.databases must be a list".into()),
         };
-        let owner = name_param(params, "owner")?;
+        let owner = name_param_max(params, "owner", login_max)?;
         let drop_owner = match &params["drop_owner"] {
             Value::Null => true,
             Value::Bool(b) => *b,
@@ -167,7 +169,7 @@ impl<'a> Plan<'a> {
         };
         let test_prefix = match &params["test_prefix"] {
             Value::Null => None,
-            Value::String(p) if valid_name(p) => Some(p.as_str()),
+            Value::String(p) if valid_name_max(p, db_max) => Some(p.as_str()),
             _ => return Err("params.test_prefix is invalid".into()),
         };
         let users = params["users"]
@@ -177,7 +179,7 @@ impl<'a> Plan<'a> {
             .map(|u| {
                 let name = u["name"]
                     .as_str()
-                    .filter(|n| valid_name(n) && !reserved(driver, n) && *n != owner)
+                    .filter(|n| valid_name_max(n, login_max) && !reserved(driver, n) && *n != owner)
                     .ok_or("params.users holds an invalid name")?;
                 let replication = u["replication"]
                     .as_bool()

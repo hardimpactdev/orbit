@@ -35,7 +35,7 @@ use zeroize::Zeroize as _;
 use super::super::roles::database::Driver;
 use super::super::{Context, Nats};
 use super::dump::{Dialect, Escapes, Item, Refusal, Source, Splitter};
-use super::{session, valid_name};
+use super::{session, valid_name_max};
 
 /// The largest dump the Gateway may store for one import, compressed or not.
 pub const DUMP_MAX: u64 = 4 * 1024 * 1024 * 1024;
@@ -214,17 +214,7 @@ fn check(input: &StartInput) -> Result<Driver, String> {
     if input.port == Some(0) {
         return Err("params.port must be between 1 and 65535".into());
     }
-    let db_max = match driver {
-        Driver::Mysql => 64,
-        Driver::Pgsql | Driver::Redis => 63,
-    };
-    if input.database.is_empty()
-        || input.database.len() > db_max
-        || !input
-            .database
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !valid_name_max(&input.database, driver.database_name_max()) {
         return Err("params.database is not a valid name".into());
     }
     let admin = match driver {
@@ -232,7 +222,9 @@ fn check(input: &StartInput) -> Result<Driver, String> {
         Driver::Mysql => "root",
         Driver::Redis => "default",
     };
-    if !valid_name(&input.username) || input.username.eq_ignore_ascii_case(admin) {
+    if !valid_name_max(&input.username, driver.login_name_max())
+        || input.username.eq_ignore_ascii_case(admin)
+    {
         return Err("params.username is not a valid login".into());
     }
     session::check_password(driver, &input.password)?;
