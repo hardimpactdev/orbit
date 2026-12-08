@@ -16,7 +16,8 @@ use crate::{
     snapshot::{BUCKET, KEY, Snapshot},
 };
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+// CodexBar rejects snapshots after three minutes. Leave room for collection.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 
 /// One worker per Gateway application.
 #[derive(Default)]
@@ -68,7 +69,7 @@ impl Collector {
     }
 }
 
-async fn load_config(host: &dyn Host) -> HostResult<Option<Config>> {
+pub(crate) async fn load_config(host: &dyn Host) -> HostResult<Option<Config>> {
     let row = host
         .database()?
         .query("SELECT router_url, management_key FROM ai_router_setups WHERE id = 1")

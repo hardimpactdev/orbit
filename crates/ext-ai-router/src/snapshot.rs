@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_nats::jetstream;
 use chrono::{DateTime, Utc};
+use orbit_extension::{Host, HostResult, Refusal};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const BUCKET: &str = "orbit_ai_router_snapshot";
@@ -75,13 +77,13 @@ pub(crate) struct Account {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Pool {
-    provider: Provider,
-    accounts: Vec<Account>,
-    windows: Vec<Window>,
+    pub(crate) provider: Provider,
+    pub(crate) accounts: Vec<Account>,
+    pub(crate) windows: Vec<Window>,
 }
 
 impl Pool {
-    fn new(provider: Provider, accounts: Vec<Account>) -> Self {
+    pub(crate) fn new(provider: Provider, accounts: Vec<Account>) -> Self {
         let mut totals: BTreeMap<&str, (f64, f64, Option<DateTime<Utc>>)> = BTreeMap::new();
         for window in accounts
             .iter()
@@ -151,6 +153,23 @@ impl Snapshot {
             offered,
         }
     }
+}
+
+pub(crate) async fn read(host: &dyn Host) -> HostResult<Option<Snapshot>> {
+    let js = jetstream::new(host.nats()?);
+    let bucket = js.get_key_value(BUCKET).await.map_err(|_| unavailable())?;
+    let entry = bucket.get(KEY).await.map_err(|_| unavailable())?;
+    entry
+        .map(|payload| serde_json::from_slice(&payload).map_err(|_| unavailable()))
+        .transpose()
+}
+
+fn unavailable() -> Refusal {
+    Refusal::new(
+        503,
+        "ai_router.snapshot_unavailable",
+        "The AI Router snapshot could not be read.",
+    )
 }
 
 #[cfg(test)]

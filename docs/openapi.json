@@ -11585,6 +11585,17 @@
       }
     },
     "/api/v1/ai-router": {
+      "get": {
+        "operationId": "ai-router-status",
+        "summary": "Show the AI Router setup and snapshot time",
+        "tags": ["Extensions"],
+        "responses": {
+          "200": { "description": "Configuration status, collector hostname, and last collection time." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled." },
+          "503": { "description": "The snapshot could not be read." }
+        }
+      },
       "post": {
         "operationId": "ai-router-setup",
         "summary": "Set up AI Router on the Gateway",
@@ -11666,6 +11677,98 @@
           "503": {
             "description": "The snapshot bucket could not be deleted."
           }
+        }
+      }
+    },
+    "/api/v1/ai-router/providers": {
+      "get": {
+        "operationId": "ai-router-provider-list",
+        "summary": "List AI Router provider pools",
+        "tags": ["Extensions"],
+        "responses": {
+          "200": { "description": "Provider pools from the latest snapshot." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled or AI Router has not been set up." },
+          "503": { "description": "The snapshot could not be read." }
+        }
+      }
+    },
+    "/api/v1/ai-router/providers/{provider}": {
+      "get": {
+        "operationId": "ai-router-provider-show",
+        "summary": "Show an AI Router provider pool",
+        "tags": ["Extensions"],
+        "parameters": [
+          { "name": "provider", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "The provider pool and its accounts from the latest snapshot." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "description": "The extension is disabled or AI Router has not been set up." },
+          "503": { "description": "The snapshot could not be read." }
+        }
+      }
+    },
+    "/api/v1/ai-router/models": {
+      "get": {
+        "operationId": "ai-router-model-list",
+        "summary": "List AI Router models",
+        "tags": ["Extensions"],
+        "responses": {
+          "200": { "description": "Model entries from the latest snapshot." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled or AI Router has not been set up." },
+          "503": { "description": "The snapshot could not be read." }
+        }
+      }
+    },
+    "/api/v1/ai-router/accounts/{account}/enable": {
+      "post": {
+        "operationId": "ai-router-account-enable",
+        "summary": "Enable a CLIProxyAPI account and request a snapshot refresh",
+        "tags": ["Extensions"],
+        "parameters": [
+          { "name": "account", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "CLIProxyAPI enabled the account." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "description": "The extension is disabled, AI Router has not been set up, or another request holds the setup lock." },
+          "502": { "description": "CLIProxyAPI could not change the account state." },
+          "503": { "description": "The snapshot could not be read." }
+        }
+      }
+    },
+    "/api/v1/ai-router/accounts/{account}/disable": {
+      "post": {
+        "operationId": "ai-router-account-disable",
+        "summary": "Disable a CLIProxyAPI account and request a snapshot refresh",
+        "tags": ["Extensions"],
+        "parameters": [
+          { "name": "account", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "CLIProxyAPI disabled the account." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "description": "The extension is disabled, AI Router has not been set up, or another request holds the setup lock." },
+          "502": { "description": "CLIProxyAPI could not change the account state." },
+          "503": { "description": "The snapshot could not be read." }
+        }
+      }
+    },
+    "/api/v1/usage": {
+      "get": {
+        "operationId": "ai-router-collector-snapshot",
+        "summary": "Read the collector snapshot in CodexBar format",
+        "tags": ["Extensions"],
+        "responses": {
+          "200": { "description": "The collector payload from the latest snapshot." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled or AI Router has not been set up." },
+          "503": { "description": "The snapshot could not be read." }
         }
       }
     },

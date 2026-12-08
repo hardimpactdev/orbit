@@ -20,12 +20,32 @@ pub(crate) struct Config {
     pub(crate) management_key: Secret,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum FetchError {
     Request,
     Status(StatusCode),
     Response,
     NoQuota,
+    AccountMissing,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AccountSwitch {
+    Enable,
+    Disable,
+}
+
+impl AccountSwitch {
+    pub(crate) fn disabled(self) -> bool {
+        matches!(self, Self::Disable)
+    }
+
+    pub(crate) fn status(self) -> AccountStatus {
+        match self {
+            Self::Enable => AccountStatus::Enabled,
+            Self::Disable => AccountStatus::Disabled,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -63,6 +83,10 @@ struct CodexTokenInfo {
 }
 
 impl AuthFile {
+    fn id(&self) -> &str {
+        nonempty(self.auth_index.as_deref()).unwrap_or(&self.name)
+    }
+
     fn provider(&self) -> Option<Provider> {
         [&self.provider, &self.kind, &self.account_type]
             .into_iter()
@@ -71,7 +95,6 @@ impl AuthFile {
     }
 
     fn account(&self, provider: Provider) -> Account {
-        let id = nonempty(self.auth_index.as_deref()).unwrap_or(&self.name);
         let label = nonempty(self.email.as_deref())
             .or_else(|| nonempty(self.label.as_deref()))
             .unwrap_or(&self.name);
@@ -87,7 +110,7 @@ impl AuthFile {
             }
         };
         Account {
-            id: id.into(),
+            id: self.id().into(),
             auth_file: self.name.clone(),
             label: label.into(),
             provider,
@@ -107,6 +130,12 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
 #[derive(Deserialize)]
 struct FileModels {
     models: Vec<FileModel>,
+}
+
+#[derive(Serialize)]
+struct AuthFileStatus<'a> {
+    name: &'a str,
+    disabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -159,8 +188,45 @@ impl<'a> Management<'a> {
             .header("Accept", "application/json")
     }
 
+    async fn auth_files(&self) -> Result<AuthFiles, FetchError> {
+        response(self.request(Method::GET, "auth-files")).await
+    }
+
+    pub(crate) async fn switch_account(
+        &self,
+        account: &Account,
+        switch: AccountSwitch,
+    ) -> Result<(), FetchError> {
+        let files = self.auth_files().await?;
+        let file = files
+            .files
+            .iter()
+            .find(|file| {
+                !file.name.is_empty()
+                    && file.id() == account.id
+                    && file.provider() == Some(account.provider)
+            })
+            .ok_or(FetchError::AccountMissing)?;
+        checked(
+            self.request(Method::PATCH, "auth-files/status")
+                .json(&AuthFileStatus {
+                    name: &file.name,
+                    disabled: switch.disabled(),
+                }),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            if matches!(error, FetchError::Status(StatusCode::NOT_FOUND)) {
+                FetchError::AccountMissing
+            } else {
+                error
+            }
+        })
+    }
+
     pub(crate) async fn collect(&self) -> Result<Snapshot, FetchError> {
-        let AuthFiles { files } = response(self.request(Method::GET, "auth-files")).await?;
+        let AuthFiles { files } = self.auth_files().await?;
         let mut accounts = Vec::new();
         let mut models = Vec::new();
         let mut model_ids = BTreeSet::new();
@@ -320,9 +386,17 @@ impl<'a> Management<'a> {
 }
 
 async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, FetchError> {
+    checked(request)
+        .await?
+        .json()
+        .await
+        .map_err(|_| FetchError::Response)
+}
+
+async fn checked(request: RequestBuilder) -> Result<reqwest::Response, FetchError> {
     let response = request.send().await.map_err(|_| FetchError::Request)?;
     if !response.status().is_success() {
         return Err(FetchError::Status(response.status()));
     }
-    response.json().await.map_err(|_| FetchError::Response)
+    Ok(response)
 }

@@ -7,12 +7,16 @@ use async_nats::jetstream::{
 use axum::{Json, body::Bytes};
 use laravel::{container::Inject, crypt::Encrypted, model::FillValue};
 use orbit_extension::{Host, HostResult, Refusal};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use url::Url;
 
-use crate::{runtime::Collector, snapshot::BUCKET};
+use crate::{
+    api::{Data, Status},
+    runtime::Collector,
+    snapshot::BUCKET,
+};
 
-const LOCK_KEY: &str = "setup";
+pub(crate) const LOCK_KEY: &str = "setup";
 const MAX_FIELD_LENGTH: usize = 512;
 
 #[derive(Deserialize)]
@@ -68,39 +72,11 @@ fn invalid(message: impl Into<String>) -> Refusal {
     Refusal::new(422, "validation_failed", message)
 }
 
-#[derive(Serialize)]
-pub(super) struct SetupResponse {
-    data: SetupStatus,
-}
-
-#[derive(Serialize)]
-struct SetupStatus {
-    enabled: bool,
-    hostname: String,
-    collected_at: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-enum SetupState {
-    Configured,
-    Removed,
-}
-
-fn status(host: &dyn Host, state: SetupState) -> Json<SetupResponse> {
-    Json(SetupResponse {
-        data: SetupStatus {
-            enabled: matches!(state, SetupState::Configured),
-            hostname: format!("collector.ai-router.{}", host.domain_suffix()),
-            collected_at: None,
-        },
-    })
-}
-
 pub(super) async fn setup(
     host: Inject<dyn Host>,
     collector: Inject<Collector>,
     body: Bytes,
-) -> HostResult<Json<SetupResponse>> {
+) -> HostResult<Json<Data<Status>>> {
     let input = SetupInput::parse(&body)?;
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
     let db = host.database()?;
@@ -133,13 +109,13 @@ pub(super) async fn setup(
     .map_err(database_error)?;
 
     collector.reconcile(&*host).await?;
-    Ok(status(&*host, SetupState::Configured))
+    Ok(Data::json(Status::configured(&*host, None)))
 }
 
 pub(super) async fn destroy(
     host: Inject<dyn Host>,
     collector: Inject<Collector>,
-) -> HostResult<Json<SetupResponse>> {
+) -> HostResult<Json<Data<Status>>> {
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
     if let Some(dependent) = host.enabled_dependents(super::SLUG).await?.first() {
         return Err(Refusal::conflict(
@@ -153,7 +129,7 @@ pub(super) async fn destroy(
         let _ = collector.reconcile(&*host).await;
     }
     result?;
-    Ok(status(&*host, SetupState::Removed))
+    Ok(Data::json(Status::unconfigured(&*host)))
 }
 
 async fn remove(host: &dyn Host) -> HostResult<()> {

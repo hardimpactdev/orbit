@@ -1,7 +1,9 @@
 //! AI Router setup and its Gateway-owned snapshot storage.
 
 mod aliases;
+mod api;
 mod collector;
+mod compatibility;
 mod grpc;
 mod lifecycle;
 mod quota;
@@ -31,8 +33,36 @@ impl Extension for AiRouter {
     }
 
     fn routes(&self, route: &mut Api<'_>) {
+        route.get("ai-router:status", "/ai-router", api::status);
         route.post("ai-router:setup", "/ai-router", lifecycle::setup);
         route.delete("ai-router:destroy", "/ai-router", lifecycle::destroy);
+        route.get(
+            "ai-router:provider:list",
+            "/ai-router/providers",
+            api::providers,
+        );
+        route.get(
+            "ai-router:provider:show",
+            "/ai-router/providers/{provider}",
+            api::provider,
+        );
+        route.get("ai-router:model:list", "/ai-router/models", api::models);
+        route.post(
+            "ai-router:account:enable",
+            "/ai-router/accounts/{account}/enable",
+            api::enable,
+        );
+        route.post(
+            "ai-router:account:disable",
+            "/ai-router/accounts/{account}/disable",
+            api::disable,
+        );
+        route.get(
+            "ai-router:collector:snapshot",
+            "/usage",
+            compatibility::usage,
+        );
+        route.http_only("ai-router:collector:snapshot");
     }
 
     fn services(&self, services: &mut Registrar) {

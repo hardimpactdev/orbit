@@ -63,24 +63,64 @@ async fn tool(s: &TestState, name: &str, arguments: Value) -> (Value, bool) {
 
 const AI_ROUTER_PATH: &str = "/api/v1/ai-router";
 const AI_ROUTER_BUCKET: &str = "orbit_ai_router_snapshot";
+const COLLECTOR_PATH: &str = "/api/v1/usage";
 
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
     let s = state(&app).await;
     let names = tool_names(&s).await;
-    for (method, name, input) in [
-        (Method::POST, "ai-router-setup", Some(json!({}))),
-        (Method::DELETE, "ai-router-destroy", None),
+    for (method, path, name, arguments) in [
+        (Method::POST, AI_ROUTER_PATH, "ai-router-setup", json!({})),
+        (
+            Method::DELETE,
+            AI_ROUTER_PATH,
+            "ai-router-destroy",
+            json!({}),
+        ),
+        (Method::GET, AI_ROUTER_PATH, "ai-router-status", json!({})),
+        (
+            Method::GET,
+            "/api/v1/ai-router/providers",
+            "ai-router-provider-list",
+            json!({}),
+        ),
+        (
+            Method::GET,
+            "/api/v1/ai-router/providers/codex",
+            "ai-router-provider-show",
+            json!({"provider": "codex"}),
+        ),
+        (
+            Method::GET,
+            "/api/v1/ai-router/models",
+            "ai-router-model-list",
+            json!({}),
+        ),
+        (
+            Method::POST,
+            "/api/v1/ai-router/accounts/codex-1/enable",
+            "ai-router-account-enable",
+            json!({"account": "codex-1"}),
+        ),
+        (
+            Method::POST,
+            "/api/v1/ai-router/accounts/codex-1/disable",
+            "ai-router-account-disable",
+            json!({"account": "codex-1"}),
+        ),
     ] {
         assert!(!names.iter().any(|listed| listed == name));
-        let (status, body) = call(&s, method, AI_ROUTER_PATH, input.clone()).await;
+        let (status, body) = call(&s, method, path, None).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(code(&body), "extension.disabled");
-        let (body, is_error) = tool(&s, name, input.unwrap_or(json!({}))).await;
+        let (body, is_error) = tool(&s, name, arguments).await;
         assert!(is_error);
         assert_eq!(body["status"], 409);
         assert_eq!(code(&body), "extension.disabled");
     }
+    let (status, body) = call(&s, Method::GET, COLLECTOR_PATH, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "extension.disabled");
     assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
     let listed = mcp(&s, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().unwrap();
@@ -94,6 +134,276 @@ async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
     );
     assert_eq!(schema["properties"].as_object().unwrap().len(), 3);
     assert!(tools.iter().any(|t| t["name"] == "ai-router-destroy"));
+    for (name, required) in [
+        ("ai-router-status", json!([])),
+        ("ai-router-provider-list", json!([])),
+        ("ai-router-provider-show", json!(["provider"])),
+        ("ai-router-model-list", json!([])),
+        ("ai-router-account-enable", json!(["account"])),
+        ("ai-router-account-disable", json!(["account"])),
+    ] {
+        let schema = &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+        assert_eq!(
+            schema["required"].as_array().cloned().unwrap_or_default(),
+            required.as_array().unwrap().as_slice()
+        );
+    }
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["name"] != "ai-router-collector-snapshot")
+    );
+    let (status, body) = call(&s, Method::GET, AI_ROUTER_PATH, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["enabled"], false);
+    assert_eq!(body["data"]["collected_at"], Value::Null);
+    let (status, body) = call(&s, Method::GET, "/api/v1/ai-router/models", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "ai_router.disabled");
+}
+
+#[tokio::test]
+async fn ai_router_http_and_mcp_share_kv_and_refresh_after_account_switches() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::HeaderMap,
+        routing::{get, patch, post},
+    };
+    use futures::StreamExt as _;
+    use tokio::time::timeout;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    const TOKEN: &str = "fixture-account-token";
+    const KEY: &str = "fixture-management-key";
+    const CLIENT: &str = "fixture-client-key";
+    const AUTH_FILE: &str = "nick codex.json";
+
+    fn authorized(headers: &HeaderMap) {
+        assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+    }
+
+    fn redacted(value: &Value) {
+        let raw = value.to_string();
+        for secret in [TOKEN, KEY, CLIENT, AUTH_FILE] {
+            assert!(!raw.contains(secret));
+        }
+    }
+
+    #[derive(Default)]
+    struct Mock {
+        disabled: AtomicBool,
+        fail: AtomicBool,
+    }
+    let mock = std::sync::Arc::new(Mock::default());
+    let router = Router::new()
+        .route("/v0/management/auth-files", get(|State(mock): State<std::sync::Arc<Mock>>, headers: HeaderMap| async move {
+            authorized(&headers);
+            Json(json!({"files": [{
+                "name": AUTH_FILE, "auth_index": "codex-1", "provider": "openai", "label": "Nick",
+                "disabled": mock.disabled.load(Ordering::SeqCst), "access_token": TOKEN
+            }]}))
+        }))
+        .route("/v0/management/auth-files/models", get(|headers: HeaderMap| async move {
+            authorized(&headers);
+            Json(json!({"models": [{"id": "gpt-live", "owned_by": "OpenAI"}]}))
+        }))
+        .route("/v0/management/api-call", post(|headers: HeaderMap| async move {
+            authorized(&headers);
+            Json(json!({"status_code": 200, "body": {"rate_limit": {"primary_window": {
+                "limit_window_seconds": 18_000, "used_percent": 20
+            }}, "refresh_token": TOKEN}}))
+        }))
+        .route("/v0/management/auth-files/status", patch(|State(mock): State<std::sync::Arc<Mock>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+            authorized(&headers);
+            let disabled = body["disabled"].as_bool().unwrap();
+            assert_eq!(body, json!({"name": AUTH_FILE, "disabled": disabled}));
+            if mock.fail.load(Ordering::SeqCst) {
+                return (StatusCode::BAD_GATEWAY, TOKEN);
+            }
+            mock.disabled.store(disabled, Ordering::SeqCst);
+            (StatusCode::OK, TOKEN)
+        }))
+        .with_state(std::sync::Arc::clone(&mock));
+
+    let Some(server) = crate::nats_auth::tests::Live::boot().await else {
+        return;
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let nats = server.gateway.clone();
+    let js = async_nats::jetstream::new(nats.clone());
+    let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
+    app.scope(async || {
+        let s = state(&app).await;
+        assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            AI_ROUTER_PATH,
+            Some(json!({
+                "cliproxy_url": url, "cliproxy_management_key": KEY, "cliproxy_client_key": CLIENT
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
+        let mut updates = bucket.watch_with_history("snapshot").await.unwrap();
+        let mut next = async || {
+            let entry = timeout(LIMIT, updates.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice::<Value>(&entry.value).unwrap()
+        };
+        let mut seed = next().await;
+        seed["models"][0]["id"] = json!("gpt-seeded");
+        seed["accounts"][0]["access_token"] = json!(TOKEN);
+        seed["providers"][0]["accounts"][0]["access_token"] = json!(TOKEN);
+        bucket
+            .put("snapshot", serde_json::to_vec(&seed).unwrap().into())
+            .await
+            .unwrap();
+        assert_eq!(next().await, seed);
+
+        for (path, name, arguments, expected) in [
+            (
+                AI_ROUTER_PATH,
+                "ai-router-status",
+                json!({}),
+                json!({
+                    "enabled": true, "hostname": format!("collector.ai-router.{}", s.domain_suffix),
+                    "collected_at": seed["collected_at"]
+                }),
+            ),
+            (
+                "/api/v1/ai-router/providers",
+                "ai-router-provider-list",
+                json!({}),
+                Value::Null,
+            ),
+            (
+                "/api/v1/ai-router/providers/OpenAI",
+                "ai-router-provider-show",
+                json!({"provider": "OpenAI"}),
+                Value::Null,
+            ),
+            (
+                "/api/v1/ai-router/models",
+                "ai-router-model-list",
+                json!({}),
+                seed["models"].clone(),
+            ),
+        ] {
+            let (status, http) = call(&s, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{http}");
+            redacted(&http);
+            let (mcp, is_error) = tool(&s, name, arguments).await;
+            assert!(!is_error, "{mcp}");
+            assert_eq!(http, mcp);
+            if !expected.is_null() {
+                assert_eq!(http["data"], expected);
+            } else {
+                let pool = if http["data"].is_array() {
+                    &http["data"][0]
+                } else {
+                    &http["data"]
+                };
+                assert_eq!(pool["provider"], "codex");
+                assert_eq!(pool["accounts"][0]["id"], "codex-1");
+                assert_eq!(pool["windows"][0]["used_percent"], 20.);
+            }
+        }
+        let (status, usage) = call(&s, Method::GET, COLLECTOR_PATH, None).await;
+        assert_eq!(status, StatusCode::OK, "{usage}");
+        assert!(usage["updatedAt"].is_number());
+        assert_eq!(usage["providers"][0]["windows"][0]["usedPercent"], 20.);
+        redacted(&usage);
+
+        for (verb, via_mcp) in [
+            ("disable", false),
+            ("enable", true),
+            ("disable", true),
+            ("enable", false),
+        ] {
+            let disabled = verb == "disable";
+            let body = if via_mcp {
+                let (body, is_error) = tool(
+                    &s,
+                    &format!("ai-router-account-{verb}"),
+                    json!({"account": "codex-1"}),
+                )
+                .await;
+                assert!(!is_error, "{body}");
+                body
+            } else {
+                let uri = format!("{AI_ROUTER_PATH}/accounts/codex-1/{verb}");
+                let (status, body) = call(&s, Method::POST, &uri, None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                body
+            };
+            assert_eq!(body["data"]["id"], "codex-1");
+            assert_eq!(body["data"]["disabled"], disabled);
+            redacted(&body);
+            let published = next().await;
+            assert!(!published.to_string().contains(TOKEN));
+            assert_eq!(published["accounts"][0]["disabled"], disabled);
+            assert_eq!(
+                published["providers"][0]["accounts"][0]["disabled"],
+                disabled
+            );
+            assert_eq!(published["models"][0]["id"], "gpt-live");
+            let (_, usage) = call(&s, Method::GET, COLLECTOR_PATH, None).await;
+            assert_eq!(usage["providers"][0]["accounts"][0]["disabled"], disabled);
+        }
+
+        for (method, path) in [
+            (Method::GET, "/api/v1/ai-router/providers/missing"),
+            (Method::POST, "/api/v1/ai-router/accounts/missing/disable"),
+        ] {
+            let (status, body) = call(&s, method, path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(code(&body), "resource.not_found");
+        }
+        mock.fail.store(true, Ordering::SeqCst);
+        let (failure, is_error) = tool(
+            &s,
+            "ai-router-account-disable",
+            json!({"account": "codex-1"}),
+        )
+        .await;
+        assert!(is_error);
+        assert_eq!(failure["status"], 502);
+        assert_eq!(code(&failure), "ai_router.upstream_failed");
+        redacted(&failure);
+        assert!(!mock.disabled.load(Ordering::SeqCst));
+        for verb in ["enable", "disable"] {
+            let attempts = crate::db::activities::list(
+                &crate::db::activities::Filter {
+                    command: Some(&format!("ai-router:account:{verb}")),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+            assert!(attempts.len() >= 2);
+            for attempt in attempts {
+                redacted(&attempt.properties);
+                assert!(attempt.properties["input"].is_null());
+                assert!(attempt.message.is_none());
+            }
+        }
+    })
+    .await;
+    upstream.abort();
 }
 
 #[tokio::test]
