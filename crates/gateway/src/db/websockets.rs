@@ -70,7 +70,53 @@ pub enum CreateRefused {
     Limit,
 }
 
-/// Stores an app and advances the registry revision, in one transaction.
+/// Checks the registry limits while the caller holds the registry lock.
+pub(crate) async fn check_create(name: &str) -> Result<std::result::Result<(), CreateRefused>> {
+    if get(name).await?.is_some() {
+        return Ok(Err(CreateRefused::NameTaken));
+    }
+    let count: i64 = sql("SELECT COUNT(*) FROM websocket_apps")?
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("query returned no row"))?;
+    if count >= APP_LIMIT {
+        return Ok(Err(CreateRefused::Limit));
+    }
+    Ok(Ok(()))
+}
+
+/// Stores a published app at its reserved registry revision.
+pub(crate) async fn insert(
+    name: &str,
+    app: &orbit_proto::websocket_apps::App,
+    now: DateTime<Utc>,
+    version: &Version,
+) -> Result<()> {
+    sql("INSERT INTO websocket_apps (name, app_id, key, secret, credential_generation, created_at, revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+        .bind(name)
+        .bind(&app.app_id)
+        .bind(&app.key)
+        .bind(&encrypt(app.secret.clone()).await?)
+        .bind(app.credential_generation)
+        .bind(ts(now))
+        .bind(version.revision)
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Removes the row after the KV purge has been acknowledged.
+pub(crate) async fn remove(name: &str) -> Result<bool> {
+    Ok(sql("DELETE FROM websocket_apps WHERE name = ?1")?
+        .bind(name)
+        .update()
+        .await?
+        != 0)
+}
+
+/// Seeds a registry app directly in database fixtures.
+#[cfg(test)]
 pub async fn create(
     name: &str,
     app_id: &str,
@@ -79,34 +125,30 @@ pub async fn create(
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<Version, CreateRefused>> {
     crate::db::transaction(async |_| {
-        if get(name).await?.is_some() {
-            return Ok(Err(CreateRefused::NameTaken));
-        }
-        let count: i64 = sql("SELECT COUNT(*) FROM websocket_apps")?.scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))?;
-        if count >= APP_LIMIT {
-            return Ok(Err(CreateRefused::Limit));
+        if let Err(refused) = check_create(name).await? {
+            return Ok(Err(refused));
         }
         let v = advance().await?;
-        sql("INSERT INTO websocket_apps (name, app_id, key, secret, credential_generation, created_at, revision)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)")?.bind(name).bind(app_id).bind(key).bind(&encrypt(secret.to_owned()).await?).bind(ts(now)).bind(v.revision).update().await?;
+        let app = orbit_proto::websocket_apps::App {
+            app_id: app_id.to_owned(),
+            key: key.to_owned(),
+            secret: secret.to_owned(),
+            credential_generation: 1,
+        };
+        insert(name, &app, now, &v).await?;
         Ok(Ok(v))
     })
     .await
 }
 
-/// Deletes an app and advances the registry revision. Returns None when the app is gone.
+/// Removes an app directly in database fixtures.
+#[cfg(test)]
 pub async fn delete(name: &str) -> Result<Option<Version>> {
     crate::db::transaction(async |_| {
-        if sql("DELETE FROM websocket_apps WHERE name = ?1")?
-            .bind(name)
-            .update()
-            .await?
-            == 0
-        {
+        if !remove(name).await? {
             return Ok(None);
         }
-        let v = advance().await?;
-        Ok(Some(v))
+        advance().await.map(Some)
     })
     .await
 }
@@ -167,7 +209,9 @@ pub async fn rotate(
     .await
 }
 
-async fn advance() -> Result<Version> {
+/// Reserves a revision before publishing. Failed writes leave a gap so a retry never reuses a
+/// revision that an agent might already have loaded after an ambiguous acknowledgement.
+pub(crate) async fn advance() -> Result<Version> {
     sql("UPDATE websocket_registry SET revision = revision + 1 WHERE id = 1")?
         .update()
         .await?;

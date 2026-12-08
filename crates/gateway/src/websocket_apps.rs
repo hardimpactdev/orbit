@@ -32,6 +32,15 @@ pub(crate) async fn lock(state: &AppState) -> Claim {
         .expect("a registry lock without a timeout cannot expire")
 }
 
+/// Holds one app name through its attachment or credential change.
+pub(crate) async fn lock_app(state: &AppState, name: &str) -> Claim {
+    state
+        .locks
+        .claim([Key::new(ResourceKind::WebsocketApp, name)], None)
+        .await
+        .expect("an app lock without a timeout cannot expire")
+}
+
 type Result<T> = anyhow::Result<T>;
 
 fn database_error(err: laravel::Error) -> anyhow::Error {
@@ -65,11 +74,11 @@ fn headers(version: &apps::Version) -> HeaderMap {
 
 async fn put(
     state: &AppState,
-    app: &apps::App,
+    app: &wire::App,
     version: &apps::Version,
     recipients: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(&app.registry_entry())?);
+    let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(app)?);
     let sealed: wire::SealedApps = recipients
         .iter()
         .map(|(node, public)| Ok((node.clone(), seal::seal(public, &plaintext)?)))
@@ -87,7 +96,7 @@ async fn put(
 
 pub(crate) async fn upsert(
     state: &AppState,
-    app: &apps::App,
+    app: &wire::App,
     version: &apps::Version,
 ) -> Result<()> {
     #[cfg(test)]
@@ -145,7 +154,7 @@ pub(crate) async fn sync(state: &AppState) -> Result<()> {
     }
     let recipients = recipients().await.map_err(database_error)?;
     for app in &live {
-        put(state, app, &version, &recipients).await?;
+        put(state, &app.registry_entry(), &version, &recipients).await?;
     }
     store.put(wire::REFRESH, Default::default()).await?;
     Ok(())
@@ -197,9 +206,14 @@ async fn answer(state: &AppState, msg: Message) -> Result<()> {
         return Ok(());
     };
     let request: wire::PageRequest = serde_json::from_slice(&msg.payload)?;
-    let page = apps::snapshot_page(request.after.as_deref(), PAGE_SIZE)
-        .await
-        .map_err(database_error)?;
+    // A KV event can reach an agent before its row is committed. A snapshot of that
+    // revision must include the final row, or the agent could discard the event as seen.
+    let page = {
+        let _held = lock(state).await;
+        apps::snapshot_page(request.after.as_deref(), PAGE_SIZE)
+            .await
+            .map_err(database_error)?
+    };
     let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(&page)?);
     let payload = seal::seal(&public, &plaintext)?;
     state.nats.publish(reply.clone(), payload.into()).await?;

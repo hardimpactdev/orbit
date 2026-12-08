@@ -168,7 +168,7 @@ async fn database_create_replays_same_operation_and_refuses_changed_body(app: Ap
     assert_eq!(dup["error"]["code"], "database.slug_conflict");
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = answering_agent)]
 async fn websocket_app_create_replays_and_refuses_conflicts_and_cross_kind_reuse(app: Application) {
     let s = state(&app).await;
     setup_websocket_runtime().await;
@@ -222,6 +222,8 @@ async fn websocket_app_create_replays_and_refuses_conflicts_and_cross_kind_reuse
         assert_eq!(status, StatusCode::CONFLICT, "{uri}: {cross}");
         assert_eq!(cross["error"]["code"], "websocket.idempotency_conflict");
     }
+    let done = finished(&s, &op_id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
     assert!(wdb::get("ws-replay").await.unwrap().is_some());
 
     // Destroy with its own key replays even after the app row is gone, and refuses a different target app.
@@ -235,6 +237,8 @@ async fn websocket_app_create_replays_and_refuses_conflicts_and_cross_kind_reuse
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{destroyed}");
     let destroy_op = destroyed["data"]["id"].as_str().unwrap().to_owned();
+    let done = finished(&s, &destroy_op).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
     assert!(wdb::get("ws-replay").await.unwrap().is_none());
 
     let (status, replay_destroy) = keyed(

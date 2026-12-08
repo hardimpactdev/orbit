@@ -656,8 +656,55 @@ pub(crate) async fn nats_test_ports(dir: &std::path::Path) -> serde_json::Value 
 }
 
 #[cfg(test)]
+pub(crate) mod test_nats {
+    /// A `nats-server -js` on a port it picks for one test, stopped when dropped. `None` when no
+    /// `nats-server` is found (`NATS_SERVER`, else the `PATH`).
+    pub(crate) struct Nats {
+        child: std::process::Child,
+        url: String,
+        _store: tempfile::TempDir,
+    }
+
+    impl Nats {
+        pub(crate) async fn start() -> Option<Self> {
+            let bin = std::env::var("NATS_SERVER").unwrap_or_else(|_| "nats-server".into());
+            let store = tempfile::tempdir().unwrap();
+            let ports = store.path().join("ports");
+            std::fs::create_dir(&ports).unwrap();
+            let child = std::process::Command::new(bin)
+                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+                .arg(store.path().join("store"))
+                .arg("--ports_file_dir")
+                .arg(&ports)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut nats = Self {
+                child,
+                url: String::new(),
+                _store: store,
+            };
+            nats.url = super::nats_test_url(&ports).await;
+            Some(nats)
+        }
+
+        pub(crate) async fn connect(&self) -> async_nats::Client {
+            async_nats::connect(&self.url).await.unwrap()
+        }
+    }
+
+    impl Drop for Nats {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{test_nats::Nats, *};
     use serde_json::json;
 
     #[tokio::test]
@@ -687,50 +734,6 @@ mod tests {
             bus.deliver("a", receipt("op.0")),
             Delivery::Unclaimed
         ));
-    }
-
-    /// A `nats-server -js` on a port it picks for one test, stopped when dropped. `None` when no
-    /// `nats-server` is found (`NATS_SERVER`, else the `PATH`).
-    struct Nats {
-        child: std::process::Child,
-        url: String,
-        _store: tempfile::TempDir,
-    }
-
-    impl Nats {
-        async fn start() -> Option<Self> {
-            let bin = std::env::var("NATS_SERVER").unwrap_or_else(|_| "nats-server".into());
-            let store = tempfile::tempdir().unwrap();
-            let ports = store.path().join("ports");
-            std::fs::create_dir(&ports).unwrap();
-            let child = std::process::Command::new(bin)
-                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
-                .arg(store.path().join("store"))
-                .arg("--ports_file_dir")
-                .arg(&ports)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
-            let mut nats = Self {
-                child,
-                url: String::new(),
-                _store: store,
-            };
-            nats.url = super::nats_test_url(&ports).await;
-            Some(nats)
-        }
-
-        async fn connect(&self) -> async_nats::Client {
-            async_nats::connect(&self.url).await.unwrap()
-        }
-    }
-
-    impl Drop for Nats {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 
     /// The agent's order loop on a real JetStream, cut to what dedup touches: a results journal,

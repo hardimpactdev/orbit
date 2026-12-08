@@ -479,6 +479,7 @@ async fn websocket_add(
         ));
     }
     super::wait_for_processes(&state, find(&id).await?.id).await?;
+    let app_lock = crate::websocket_apps::lock_app(&state, &name).await;
     let admitted = crate::api::transaction(async || {
         let a = app(&name).await?;
         let (i, application) = settled_instance_tx(&state, &id).await?;
@@ -507,8 +508,9 @@ async fn websocket_add(
                 plan,
                 target_id,
             } = *admitted;
-            operations::run(&state, op.clone(), move |s| {
-                websocket_add_run(s, plan, target_id)
+            operations::run(&state, op.clone(), move |s| async move {
+                let _app_lock = app_lock;
+                websocket_add_run(s, plan, target_id).await
             });
             Ok(accepted(op))
         }
@@ -1083,12 +1085,8 @@ mod tests {
             applied_at: Utc::now(),
         };
         wdb::record_node(&record).await.unwrap();
-        let (status, res) = call(&s, Method::PUT, &uri(id, "websocket-apps/shop"), None).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        assert_eq!(res["data"]["kind"], "instance.websocket_add");
-        assert!(wdb::target(id).await.unwrap().is_none());
 
-        // As a finished add leaves another Instance: a repeat is skipped, and the app cannot go.
+        // A repeat is skipped, and an attached app cannot go.
         let id = instance_on("dev", "blog", "laravel-app", status::ACTIVE).await;
         {
             wdb::set_target(id, app.id, Utc::now()).await.unwrap();

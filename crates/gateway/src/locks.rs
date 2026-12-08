@@ -50,6 +50,8 @@ pub enum ResourceKind {
     NodeAccess,
     /// A websocket registry mutation and its KV publication.
     WebsocketRegistry,
+    /// An app's attachment, rotation or removal.
+    WebsocketApp,
     /// A claim scoped to an extension-owned resource.
     Extension(&'static str),
 }

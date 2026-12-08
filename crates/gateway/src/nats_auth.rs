@@ -909,7 +909,7 @@ pub(crate) mod tests {
         Live::node_synced(&worker, "worker").await;
 
         let app = db::websockets::get("chat").await.unwrap().unwrap();
-        crate::websocket_apps::upsert(&state, &app, &v)
+        crate::websocket_apps::upsert(&state, &app.registry_entry(), &v)
             .await
             .unwrap();
         let msg = tokio::time::timeout(Duration::from_secs(2), updates.next())
