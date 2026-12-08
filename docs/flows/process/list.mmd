@@ -14,7 +14,7 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/processes`, optional `target_type` (`instance` or `node`) + `target_id` (one owner) or optional `node` (fleet list filtered by node), plus `limit` (1 to 200, default 50) and `cursor`
   %%> - MCP: `tools/call process-list`
-  Note over G: Check WireGuard peer and access and query<br/>token · filters · limit · cursor
+  Note over G: Check WireGuard peer and access and query<br/>WireGuard peer · filters · limit · cursor
   %%> Guards:
   %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`))
   %%> - validates `target_type` + `target_id` (paired; cannot combine with `node`), `limit`, and `cursor` (`422 validation.failed`)

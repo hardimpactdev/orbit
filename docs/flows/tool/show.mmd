@@ -12,7 +12,7 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/tools/{tool}` with the numeric Tool ID
   %%> - MCP: `tools/call tool-show`
-  Note over G: Check WireGuard peer and access and ID<br/>token · positive integer
+  Note over G: Check WireGuard peer and access and ID<br/>WireGuard peer · positive integer
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - `tool` must be a positive integer (`422 validation_failed`)

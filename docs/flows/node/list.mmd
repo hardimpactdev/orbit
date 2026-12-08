@@ -12,7 +12,7 @@ sequenceDiagram
   C->>GW: node:list<br/>GET /api/v1/nodes
   %%> Request:
   %%> - `GET /api/v1/nodes` with optional `limit` (1 to 200, default 50) and `cursor`
-  Note over GW: Check token and query<br/>WireGuard peer · limit · cursor
+  Note over GW: Check WireGuard peer and query<br/>WireGuard peer · limit · cursor
   %%> Requirements:
   %%> - requires a valid WireGuard peer identity
   %%> - `limit` must be 1 to 200 and `cursor` must be valid

@@ -12,7 +12,7 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/apt-repositories` with query parameter `node`
   %%> - MCP: `tools/call tool-apt-repository-list`
-  Note over G: Check WireGuard peer and access and query<br/>token · node
+  Note over G: Check WireGuard peer and access and query<br/>WireGuard peer · node
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - `node` is required and no other parameter is allowed (`422 validation_failed`)

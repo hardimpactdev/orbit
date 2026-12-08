@@ -14,7 +14,7 @@ sequenceDiagram
   %%> Request:
   %%> - query parameter `node`
   %%> - MCP: `tools/call tool-scan`
-  Note over GW: Authenticate, validate, check node<br/>token · node · online
+  Note over GW: Authenticate, validate, check node<br/>WireGuard peer · node · online
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`) and only `node` in the query (`422 validation_failed`)
   %%> - the node exists (`404 not_found`) and is online (`503 node.unavailable`)

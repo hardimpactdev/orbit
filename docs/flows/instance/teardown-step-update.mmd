@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - `PATCH /api/v1/projects/{project}/teardown-steps/{step}`
   %%> - body: at least one of `command`, `timeout_seconds`, `before`, or `after`
   %%> - MCP: `tools/call instance-teardown-step-update`
-  Note over G: Authenticate and validate fields<br/>token · change required · rules
+  Note over G: Authenticate and validate fields<br/>WireGuard peer · change required · rules
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - requires at least one change (`422 validation.failed`)

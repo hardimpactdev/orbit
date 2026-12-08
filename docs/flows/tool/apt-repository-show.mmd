@@ -12,7 +12,7 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/apt-repositories/{repository}` with the numeric repository ID
   %%> - MCP: `tools/call tool-apt-repository-show`
-  Note over G: Check WireGuard peer and access and ID<br/>token · positive integer
+  Note over G: Check WireGuard peer and access and ID<br/>WireGuard peer · positive integer
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - `repository` must be a positive integer (`422 validation_failed`)

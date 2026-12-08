@@ -20,7 +20,7 @@ sequenceDiagram
   %%> Request:
   %%> - `node`, `manager` (`apt`), `package`, and optional `desired_version`, `version_constraint` and `repository`
   %%> - MCP: `tools/call tool-adopt`
-  Note over GW: Validate the request<br/>token · node · package · repository
+  Note over GW: Validate the request<br/>WireGuard peer · node · package · repository
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and known fields (`422 validation_failed`)
   %%> - the node exists (`404 not_found`); only apt packages (`409 tool.adoption_unsupported`, `409 tool.core`)

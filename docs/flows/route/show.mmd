@@ -14,7 +14,7 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/routes/{route}` with the numeric Route ID
   %%> - MCP: `tools/call route-show`
-  Note over G: Check WireGuard peer and access<br/>Authorization header
+  Note over G: Check WireGuard peer and access<br/>WireGuard peer · node grant
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   alt allowed

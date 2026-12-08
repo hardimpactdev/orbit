@@ -23,7 +23,7 @@ sequenceDiagram
   %%> - MCP: `tools/call` with name `conn-environment-session` and `environment`
   %%> Input:
   %%> - a registered host Conn Server or a container Instance's Conn Server; the calling node is whose session it is
-  Note over GW: Check token, access, find session<br/>held pairing · node · environment
+  Note over GW: Check peer, access, find session<br/>held pairing · node · environment
   %%> Requirements:
   %%> - the `conn` extension is enabled; requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`))
   %%> - the caller has an access grant to the node that serves this environment, else `403 node_access.required`

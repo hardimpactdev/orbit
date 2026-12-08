@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - `PATCH /api/v1/projects/{project}/dev-deploy-steps/{step}`
   %%> - body: at least one of `command`, `timeout_seconds`, `required`, `inputs` (`null` or `[]` clears), `before`, or `after`
   %%> - MCP: `tools/call project-dev-deploy-step-update`
-  Note over G: Authenticate and validate fields<br/>token · at least one field · rules
+  Note over G: Authenticate and validate fields<br/>WireGuard peer · at least one field · rules
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - rejects empty updates, unknown JSON fields, or invalid `command`, `timeout_seconds`, or `inputs` (`422 validation.failed`)

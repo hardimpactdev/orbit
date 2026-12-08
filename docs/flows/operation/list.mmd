@@ -17,7 +17,7 @@ sequenceDiagram
   %%> - `GET /api/v1/operations`, parameters `node`, `kind`, `status`, `limit`, `cursor`
   %%> - MCP: `tools/call operation-list`
   %% deviation: adds query validation (422 validation.failed)
-  Note over G: Check token and query<br/>token · status · limit · cursor
+  Note over G: Check WireGuard peer and query<br/>WireGuard peer · status · limit · cursor
   %%> Validation:
   %%> - checks WireGuard peer identity and node access (`403`)
   %%> - validates `status` (`running`, `succeeded`, or `failed`), `limit` (1 to 200, default 50), and `cursor` (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)

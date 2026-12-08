@@ -14,7 +14,7 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/schedules/{schedule}/logs` with optional query `lines` (`1` to `1000`, default `100`)
   %%> - MCP: `tools/call schedule-logs`
-  Note over GW: Authenticate, validate, check node<br/>token · lines · active · online
+  Note over GW: Authenticate, validate, check node<br/>WireGuard peer · lines · active · online
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - validates `lines` in `1..1000` and rejects unknown query parameters (`422 validation_failed`)

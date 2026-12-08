@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - `POST /api/v1/projects/{project}/dev-deploy-steps`
   %%> - body: `name`, `command`, optional `timeout_seconds` (`1` to `900`, default `300`), `required` (default `true`), `inputs` (up to 16 paths, or `null`), and `before` or `after`
   %%> - MCP: `tools/call project-dev-deploy-step-create`
-  Note over G: Authenticate and validate fields<br/>token · name · command · timeout · inputs
+  Note over G: Authenticate and validate fields<br/>WireGuard peer · name · command · timeout · inputs
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - rejects unknown JSON fields and validates `name`, `command` (1 to 16 KiB, no NUL), `timeout_seconds` (`1` to `900`), and `inputs` (`422 validation.failed`)

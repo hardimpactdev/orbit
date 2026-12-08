@@ -19,7 +19,7 @@ sequenceDiagram
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`) and optional per-node `settings` patch
-  Note over GW: Check recorded state<br/>token · role · settings · lock
+  Note over GW: Check recorded state<br/>WireGuard peer · role · settings · lock
   %%> Requirements:
   %%> - checks WireGuard peer identity and node access (`403`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - validates `role`, optional `settings`, and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)

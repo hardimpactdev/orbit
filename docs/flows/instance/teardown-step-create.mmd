@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - `POST /api/v1/projects/{project}/teardown-steps`
   %%> - body: `name`, `command`, optional `timeout_seconds` (`1` to `900`, default `240`), and `before` or `after`
   %%> - MCP: `tools/call instance-teardown-step-create`
-  Note over G: Authenticate and validate fields<br/>token · name · command · timeout
+  Note over G: Authenticate and validate fields<br/>WireGuard peer · name · command · timeout
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - rejects unknown JSON fields (including `inputs`) and validates `name`, `command` (1 to 16 KiB, no NUL), and `timeout_seconds` (`1` to `900`) (`422 validation.failed`)

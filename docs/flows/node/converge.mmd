@@ -28,7 +28,7 @@ sequenceDiagram
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every node when absent) and `full`; the Operation's node is `*`
   %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
-  Note over GW: Validate, hold the nodes<br/>token · scope · all or none
+  Note over GW: Validate, hold the nodes<br/>WireGuard peer · scope · all or none
   %%> Requirements:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - admission uses recorded node and role state; no live preflight; database errors return `500` (`internal`)

@@ -13,7 +13,7 @@ sequenceDiagram
   %%> - `POST /api/v1/projects/{project}/schedules`
   %%> - body: `name`, `environments` (`production`, `development`), and `spec` (`command`, `calendar`, `timeout_seconds`)
   %%> - MCP: `tools/call project-schedule-create`
-  Note over G: Authenticate and validate body<br/>token · name · environments · spec
+  Note over G: Authenticate and validate body<br/>WireGuard peer · name · environments · spec
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - rejects unknown JSON fields and validates `name`, `environments` (1 or 2 unique values), and `spec` (Schedule rules, no cron expressions) (`422 validation_failed`)

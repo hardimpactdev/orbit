@@ -14,7 +14,7 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/routes` with optional `node`, `instance` (Instance ID), `limit` (1 to 200, default 50), and `cursor`
   %%> - MCP: `tools/call route-list`
-  Note over G: Check WireGuard peer and access and query<br/>Authorization · filters · cursor
+  Note over G: Check WireGuard peer and access and query<br/>WireGuard peer · filters · cursor
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
   %%> - validates `instance`, `limit`, and `cursor` (`422 validation.failed`)

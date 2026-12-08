@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - `GET /api/v1/operations/{id}`
   %%> - MCP: `tools/call operation-show`
   %% deviation: adds UUID parsing (404 not_found)
-  Note over G: Check token and parse UUID<br/>token · id
+  Note over G: Check WireGuard peer and parse UUID<br/>WireGuard peer · id
   %%> Validation:
   %%> - checks WireGuard peer identity and node access (`403`)
   %%> - parses `{id}` as a UUID; a malformed UUID returns `404` (`not_found`)

@@ -15,7 +15,7 @@ sequenceDiagram
   C->>GW: node:action<br/>POST /api/v1/nodes/{node}/actions
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/actions` with `kind` (one of the 18 allow-listed debug actions) and optional `params`
-  Note over GW: Validate kind, secrets, node<br/>token · allow-list · redactor · SQLite
+  Note over GW: Validate kind, secrets, node<br/>WireGuard peer · allow-list · redactor · SQLite
   %%> Requirements:
   %%> - checks WireGuard peer identity and node access (`403`)
   %%> - checks `kind` is in the debug allow-list and that redacting `{"kind", "params"}` changes nothing (`422 validation_failed`)

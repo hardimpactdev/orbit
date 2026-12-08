@@ -14,7 +14,7 @@ sequenceDiagram
   C->>G: Show Process<br/>GET /api/v1/processes/{process}
   %%> Request:
   %%> - `GET /api/v1/processes/{process}` with the numeric Process ID
-  Note over G: Check WireGuard peer and access<br/>Authorization header
+  Note over G: Check WireGuard peer and access<br/>WireGuard peer · node grant
   %%> Guards:
   %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`))
   %%> - parses `process` as an integer (non-integer returns `404 not_found`)

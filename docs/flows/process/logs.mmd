@@ -15,7 +15,7 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/processes/{process}/logs` with optional query `lines` (`1` to `1000`, default `100`) and `follow=true`
   %%> - MCP: `tools/call process-logs`
-  Note over GW: Authenticate, validate, check node<br/>token · process · lines · online
+  Note over GW: Authenticate, validate, check node<br/>WireGuard peer · process · lines · online
   %%> Guards:
   %%> - checks WireGuard peer identity and node access (`403` `peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
   %%> - validates `process` and `lines` in `1..1000` (`422 validation.failed`)

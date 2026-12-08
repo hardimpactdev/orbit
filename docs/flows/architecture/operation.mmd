@@ -18,7 +18,7 @@ sequenceDiagram
   %%> - panels, scripts, and coding agents call the HTTP API under `/api/v1` or the MCP server
   %%> - Operations start only through the HTTP API, MCP, or the Gateway itself; agents never start Operations
   %%> Before admission:
-  %%> - the Gateway checks bearer auth, validates inputs, and checks guards before recording anything, returning `401`, `404`, `409`, or `422` (`validation.failed` with per-field `details`) on refusal
+  %%> - the Gateway checks WireGuard peer identity and node access, validates inputs, and checks guards before recording anything, returning `403`, `404`, `409`, or `422` (`validation.failed` with per-field `details`) on refusal
   Gateway->>DB: Record Operation<br/>status: running
   %%> What it does:
   %%> - writes a durable Operation row with a UUID, target node, kind, recorded inputs, and `status: running`

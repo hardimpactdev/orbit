@@ -19,7 +19,7 @@ sequenceDiagram
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
   %%> - required body `{"force": true}` (missing `force` -> `422 validation.failed`, `destructive_consent_required`); optional `purge_data: true` also deletes kept role data (such as the database volume and root password)
-  Note over GW: Validate and hold node<br/>token · body · node · role · lock
+  Note over GW: Validate and hold node<br/>WireGuard peer · body · node · role · lock
   %%> Requirements:
   %%> - checks WireGuard peer identity and node access (`403`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - the body must hold `force: true` and may hold `purge_data`; it holds only `force` and `purge_data`, as JSON booleans (`422 validation.failed` with message `The request data is invalid.` and per-field `details`); `purge_data: true` without `force: true` is refused with `details.force`: `The force field must be true when purge data is requested.`
