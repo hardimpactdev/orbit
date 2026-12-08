@@ -12,8 +12,6 @@
 
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
 use orbit_proto::{action, seal::SealKey};
 use serde_json::{Value, json};
@@ -39,20 +37,6 @@ pub fn subject() -> String {
     format!("orbit-held-{}", Uuid::new_v4().simple())
 }
 
-/// The secret a hold keeps while it runs: the key its token is sealed to.
-pub fn hold_secret() -> Value {
-    json!({"seal_key": STANDARD.encode(SealKey::generate().to_bytes())})
-}
-
-fn seal_key(secret: &Value) -> Result<SealKey, String> {
-    let bytes = secret["seal_key"]
-        .as_str()
-        .and_then(|k| STANDARD.decode(k).ok())
-        .and_then(|b| <[u8; 32]>::try_from(b).ok())
-        .ok_or("the hold's seal key is missing")?;
-    Ok(SealKey::from_bytes(bytes))
-}
-
 const STEP_BEFORE_ISSUE: &str = "forward.before_issue";
 const STEP_ROLLBACK_START: &str = "rollback.start";
 const STEP_ROLLBACK_MARK: &str = "rollback.mark";
@@ -61,7 +45,7 @@ const STEP_ROLLBACK_REVOKE: &str = "rollback.revoke";
 /// conn.session_hold: issues the held session of row `held` and stores its token. A failed issue leaves nothing held:
 /// the row turns `revoking`, and a session the node may have issued goes with it. Rollback start and steps are
 /// recorded in `operation_steps` so a Gateway restart mid-rollback continues revoking and never re-issues a session.
-pub async fn hold(state: AppState, operation: Uuid, held: i64) -> JobResult {
+pub async fn hold(state: AppState, held: i64) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_hold_rollback(&state, held, &rollback).await;
     }
@@ -69,7 +53,7 @@ pub async fn hold(state: AppState, operation: Uuid, held: i64) -> JobResult {
         .await
         .map_err(db_err)?
         .ok_or("the held session was removed")?;
-    match issue(&state, operation, &row).await {
+    match issue(&state, &row).await {
         Ok(out) => Ok(out),
         Err(e) => {
             let rollback = json!({
@@ -109,7 +93,7 @@ async fn finish_hold_rollback(state: &AppState, held: i64, rollback: &Value) -> 
     Err(error)
 }
 
-async fn issue(state: &AppState, operation: Uuid, row: &cdb::Held) -> JobResult {
+async fn issue(state: &AppState, row: &cdb::Held) -> JobResult {
     let instance = idb::get(row.instance_id)
         .await
         .map_err(db_err)?
@@ -119,7 +103,8 @@ async fn issue(state: &AppState, operation: Uuid, row: &cdb::Held) -> JobResult 
         revoke_instance_step(state, row.instance_id, &row.consumer, "before-issue").await?;
         record_step(STEP_BEFORE_ISSUE, &json!({})).await?;
     }
-    let key = seal_key(&super::secret(operation).await?)?;
+    // The key the token is sealed to lives only in this task: a Gateway restart fails the hold, and the caller holds again.
+    let key = SealKey::generate();
     let params = json!({
         "instance_id": row.instance_id,
         "subject": row.subject,

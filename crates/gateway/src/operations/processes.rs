@@ -11,7 +11,6 @@
 use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
 use super::{JobResult, current_operation, db_err, load_step, require_online, send_action};
 use crate::{
@@ -420,7 +419,7 @@ fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
     }
 }
 
-/// process.update: sends the candidate spec stored encrypted in `operation_secrets` to the agent
+/// process.update: sends the candidate spec in `payload` (`{spec, tool?}`, held only in this task) to the agent
 /// and writes it (and any Tool change) to the Process record only when the agent reports success.
 /// A systemd Process's unit converges through `process.create`; a docker Process's container is
 /// replaced through `process.update`, or made through `process.create` when the Process is
@@ -428,13 +427,12 @@ fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
 /// (`restart_on_deploy`, `health_check`, `tool`, and similar), the Gateway records the update
 /// without contacting the node. The Process keeps its previous spec on any agent failure, and its
 /// status follows [`update_outcome`].
-pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
+pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {
     let p = load(id).await?;
-    let payload = super::secret(operation).await?;
     let spec = payload["spec"]
         .as_object()
         .cloned()
-        .ok_or_else(|| format!("operation {operation} holds no process spec"))?;
+        .ok_or("the update holds no process spec")?;
     let tool = payload
         .as_object()
         .and_then(|o| o.get("tool"))

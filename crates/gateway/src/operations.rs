@@ -9,6 +9,7 @@ pub mod deployments;
 pub mod environment;
 pub mod firewall;
 pub mod instances;
+pub mod interrupt;
 pub mod power;
 pub mod production;
 pub mod progress;
@@ -341,36 +342,22 @@ pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<O
     Ok(op)
 }
 
-/// Records a running Operation with the secret its job needs and no record holds, then spawns `job` with the
-/// Operation's id; the job reads the secret back with [`secret`], on its first run and after a Gateway restart alike.
+/// Records a running Operation and spawns `job` with the secret it needs and no record holds. The secret lives only in
+/// the job's task, never in the database: a Gateway restart fails the Operation, and the caller runs it again.
 pub async fn start_with_secret<Fut>(
     state: &AppState,
     node: &str,
     kind: &str,
     input: Value,
-    payload: &Value,
-    job: impl FnOnce(AppState, Uuid) -> Fut,
+    secret: Value,
+    job: impl FnOnce(AppState, Value) -> Fut,
 ) -> crate::db::Result<Operation>
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    let op = laravel::db::transaction(async |_| {
-        let op = record(node, kind, input).await?;
-        db::put_operation_secret(op.id, payload).await?;
-        Ok(op)
-    })
-    .await?;
-    let id = op.id;
-    run(state, op.clone(), move |s| job(s, id));
+    let op = record(node, kind, input).await?;
+    run(state, op.clone(), move |s| job(s, secret));
     Ok(op)
-}
-
-/// The secret [`start_with_secret`] kept for a running Operation.
-pub(crate) async fn secret(operation: Uuid) -> Result<Value, String> {
-    db::operation_secret(operation)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("operation {operation} holds no secret"))
 }
 
 /// Spawns the job of an Operation [`record`] stored.
@@ -422,8 +409,20 @@ fn conclude(op: &mut Operation, outcome: JobResult) {
     tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, status = op.status.as_str(), error = ?op.error, "operation finished");
 }
 
-/// The job of a running Operation, rebuilt from what the Operation stored. None for a kind whose
-/// job needs more than its input holds.
+/// The Operation kinds a Gateway restart resumes: the long jobs. Each rebuilds its job from its input, its recorded
+/// steps and the records, the secrets it needs included (encrypted columns, fresh tokens), and sends its orders again
+/// under the ids they had, so the agent answers what already ran from its journal. Every other kind is short: a restart
+/// ends it `failed` ([`interrupt`]).
+pub const DURABLE: [&str; 5] = [
+    kind::NODE_ADD,
+    instances::CREATE,
+    instances::DEPLOY,
+    transfer::TRANSFER,
+    kind::NODE_CONVERGE,
+];
+
+/// The job of a running durable Operation ([`DURABLE`]), rebuilt from what the Operation stored. None for a short
+/// kind, a malformed input, or nodes another job holds.
 fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
     let s = state.clone();
     let int = |key: &str| op.input[key].as_i64();
@@ -438,53 +437,6 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             let deadline = started + state.node_add_timeout;
             Box::pin(async move {
                 let res = node_add(s, target, started, deadline).await;
-                drop(claim);
-                res
-            })
-        }
-        kind::NODE_REMOVE => {
-            let offline = op.input["offline"].as_bool()?;
-            let claim = state
-                .node_locks
-                .claim(std::slice::from_ref(&op.node))
-                .ok()?;
-            let node = op.node.clone();
-            Box::pin(async move {
-                let res = node_remove(s, node, offline).await;
-                drop(claim);
-                res
-            })
-        }
-        kind::ACTION => Box::pin(node_action(
-            s,
-            op.node.clone(),
-            op.input["kind"].as_str()?.to_owned(),
-            op.input["params"].clone(),
-        )),
-        kind::ROLE_ADD => {
-            let role = op.input["role"].as_str()?.to_owned();
-            let claim = state
-                .node_locks
-                .claim(std::slice::from_ref(&op.node))
-                .ok()?;
-            let node = op.node.clone();
-            Box::pin(async move {
-                let res = role_add(s, node, role).await;
-                drop(claim);
-                res
-            })
-        }
-        kind::ROLE_REMOVE => {
-            let role = op.input["role"].as_str()?.to_owned();
-            let purge = op.input["purge_data"].as_bool()?;
-            let previous = op.input["previous"].as_str()?.to_owned();
-            let claim = state
-                .node_locks
-                .claim(std::slice::from_ref(&op.node))
-                .ok()?;
-            let node = op.node.clone();
-            Box::pin(async move {
-                let res = role_remove(s, node, role, purge, previous).await;
                 drop(claim);
                 res
             })
@@ -513,29 +465,6 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                 .unwrap_or(crate::db::deployments::origin::MANUAL)
                 .to_owned(),
         )),
-        instances::DESTROY => Box::pin(instances::destroy(s, int("instance_id")?)),
-        conn::HOLD => Box::pin(conn::hold(s, op.id, int("held_id")?)),
-        conn::REVOKE => Box::pin(conn::pairing_revoke(
-            s,
-            op.input["consumer"].as_str()?.to_owned(),
-            op.input["serving"].as_str()?.to_owned(),
-        )),
-        production::CLONE => {
-            let id = int("instance_id")?;
-            let claim = state
-                .route_locks
-                .claim(std::slice::from_ref(&op.node))
-                .ok()?;
-            Box::pin(async move {
-                let res = production::clone(s, id).await;
-                drop(claim);
-                res
-            })
-        }
-        production::ROLLBACK => Box::pin(production::rollback(s, int("instance_id")?)),
-        production::ENV_SYNC => Box::pin(production::sync_environment(s, int("instance_id")?)),
-        power::SLEEP => Box::pin(power::sleep(s, int("instance_id")?)),
-        power::WAKE => Box::pin(power::wake(s, int("instance_id")?)),
         transfer::TRANSFER => {
             let plan = transfer::Plan::from_input(&op.input)?;
             let claim = state
@@ -548,86 +477,17 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                 res
             })
         }
-        kind::PROCESS_CREATE => Box::pin(processes::create(
-            s,
-            int("process")?,
-            op.input["start"].as_bool()?,
-        )),
-        kind::PROCESS_UPDATE => Box::pin(processes::update(s, op.id, int("process")?)),
-        kind::PROCESS_START => Box::pin(processes::control(
-            s,
-            int("process")?,
-            action::PROCESS_START,
-        )),
-        kind::PROCESS_STOP => {
-            Box::pin(processes::control(s, int("process")?, action::PROCESS_STOP))
-        }
-        kind::PROCESS_RESTART => Box::pin(processes::control(
-            s,
-            int("process")?,
-            action::PROCESS_RESTART,
-        )),
-        kind::PROCESS_DESTROY => Box::pin(processes::destroy(s, int("process")?)),
-        firewall::ALLOW | firewall::DENY | firewall::REMOVE => Box::pin(firewall::job(
-            s,
-            op.kind.clone(),
-            op.node.clone(),
-            int("rule_id")?,
-        )),
-        relocate::KIND => {
-            let role = op.input["role"].as_str()?.to_owned();
-            let from = op.input["from"].as_str()?.to_owned();
-            let to = op.node.clone();
-            let claim = state.node_locks.claim(&[from.clone(), to.clone()]).ok()?;
-            Box::pin(async move {
-                let res = relocate::job(s, role, from, to).await;
-                drop(claim);
-                res
-            })
-        }
-        environment::KIND if op.input["operation"] == "update" => {
-            Box::pin(environment::update(s, int("instance_id")?, op.id))
-        }
-        environment::KIND => {
-            let keys = serde_json::from_value(op.input["keys"].clone()).ok()?;
-            Box::pin(environment::job(
-                s,
-                int("instance_id")?,
-                op.input["operation"].as_str()?.to_owned(),
-                keys,
-                op.input["force"].as_bool()?,
-            ))
-        }
-        k if k.starts_with("schedule.") => {
-            schedules::job(s, k, op.input["schedule_id"].as_str()?.to_owned())?
-        }
         kind::NODE_CONVERGE => return converge::resume(state, op),
-        k if k.starts_with("tool.") => return tools::resume(state, op),
-        _ => {
-            return crate::api::databases::resume(state, op)
-                .or_else(|| crate::api::websockets::resume(state, op))
-                .or_else(|| crate::api::routes::resume(state, op))
-                .or_else(|| crate::api::instances::attachments::resume(state, op))
-                .or_else(|| crate::api::projects::source::resume(state, op))
-                .or_else(|| crate::api::instances::setup::resume(state, op));
-        }
+        _ => return None,
     })
 }
 
-/// Rebuilds a running Operation's job on Gateway start, reclaiming any per-node Route publication
-/// hold that depends on the Instance's stored Routes (`instance.create` with a Route,
-/// `instance.destroy` with a pending/active/removing Route).
+/// Rebuilds a running durable Operation's job on Gateway start. An `instance.create` with a Route reclaims the node's
+/// Route publication hold first.
 async fn resume_job(state: &AppState, op: &Operation) -> crate::db::Result<Option<Job>> {
     let holds_route = match op.kind.as_str() {
         instances::CREATE => match op.input["instance_id"].as_i64() {
             Some(id) => !db::routes::for_instance(id).await?.is_empty(),
-            None => return Ok(None),
-        },
-        instances::DESTROY => match op.input["instance_id"].as_i64() {
-            Some(id) => db::routes::for_instance(id)
-                .await?
-                .iter()
-                .any(|r| matches!(r.status.as_str(), "pending" | "active" | "removing")),
             None => return Ok(None),
         },
         _ => false,
@@ -648,20 +508,27 @@ async fn resume_job(state: &AppState, op: &Operation) -> crate::db::Result<Optio
     Ok(resumable(state, op))
 }
 
-/// After a Gateway restart: every running Operation whose job can be rebuilt runs again and waits
-/// for the orders it already sent; every other one fails.
+/// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
+/// every other one ends `failed` with [`interrupt::ERROR`], and its records take the state its failure path leaves
+/// ([`interrupt::release`]), so its caller runs it again.
 pub async fn resume(state: &AppState) -> crate::db::Result<()> {
     let running = db::running_operations().await?;
     for mut op in running {
-        if let Some(job) = resume_job(state, &op).await? {
+        let job = if DURABLE.contains(&op.kind.as_str()) {
+            resume_job(state, &op).await?
+        } else {
+            None
+        };
+        if let Some(job) = job {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
             spawn(op, job);
         } else {
+            tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;
-            op.error = Some("interrupted: the Gateway restarted".into());
+            op.error = Some(interrupt::ERROR.into());
             op.finished_at = Some(Utc::now());
             db::finish_operation(&op).await?;
-            instances::interrupted(&op).await?;
+            interrupt::release(&op).await?;
         }
     }
     db::processes::fail_unfinished(Utc::now()).await?;
@@ -1758,148 +1625,84 @@ mod resume_tests {
     }
 
     #[tokio::test]
-    async fn long_running_kinds_resume_and_the_rest_do_not() {
+    async fn only_the_long_jobs_resume() {
         let state = AppState::offline().await;
-        for (kind, input) in [
+        let node_add = json!({"name": "n", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "gateway",
+            "ssh_host_fingerprint": "SHA256:x", "login_user": "orbit", "http_port": 80, "https_port": 443,
+            "harden_ssh": true, "roles": []});
+        let transfer_from = |source: &str, destination: &str| {
+            json!({"instance_id": 4, "source": source, "destination": destination,
+                   "transfer": "0123456789abcdef", "container": "instance-4", "address": "10.0.0.4"})
+        };
+        let durable = [
+            (kind::NODE_ADD, node_add.clone()),
+            (instances::CREATE, json!({"instance_id": 4})),
+            (instances::DEPLOY, json!({"instance_id": 4, "commit": null})),
+            (transfer::TRANSFER, transfer_from("a", "b")),
+            (kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
             (
-                kind::NODE_ADD,
-                json!({"name": "n", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "gateway",
-                    "ssh_host_fingerprint": "SHA256:x", "login_user": "orbit", "http_port": 80, "https_port": 443,
-                    "harden_ssh": true, "roles": []}),
+                kind::NODE_CONVERGE,
+                json!({"roles": ["websocket"], "full": true}),
             ),
+        ];
+        for (kind, input) in &durable {
+            assert!(DURABLE.contains(kind), "{kind}");
+            // Each resumed job holds its nodes until it ends.
+            let job = resumable(&state, &op(kind, input.clone()));
+            assert!(job.is_some(), "{kind}");
+            drop(job);
+        }
+        // Every other kind is short: a restart fails it, whatever its input holds.
+        for (kind, input) in [
             (kind::NODE_REMOVE, json!({"offline": false, "force": false})),
             (kind::ACTION, json!({"kind": "ping", "params": null})),
             (kind::ROLE_ADD, json!({"role": "database"})),
-            (instances::CREATE, json!({"instance_id": 4})),
-            (instances::DEPLOY, json!({"instance_id": 4, "commit": null})),
-            (instances::DESTROY, json!({"instance_id": 4})),
-            (production::CLONE, json!({"instance_id": 4})),
-            (production::ROLLBACK, json!({"instance_id": 4})),
-            (kind::PROCESS_CREATE, json!({"process": 2, "start": true})),
-            (kind::PROCESS_UPDATE, json!({"process": 2})),
-            (kind::PROCESS_START, json!({"process": 2})),
-            (kind::PROCESS_STOP, json!({"process": 2})),
-            (kind::PROCESS_RESTART, json!({"process": 2})),
-            (kind::PROCESS_DESTROY, json!({"process": 2})),
-            (firewall::ALLOW, json!({"rule_id": 3})),
-            (firewall::DENY, json!({"rule_id": 3})),
-            (firewall::REMOVE, json!({"rule_id": 3})),
-            (relocate::KIND, json!({"role": "websocket", "from": "a"})),
             (
                 kind::ROLE_REMOVE,
                 json!({"role": "vpn", "purge_data": false, "previous": "active"}),
             ),
-            (
-                "database_server.create",
-                json!({"server_id": 1, "slug": "pg", "address": "10.0.0.7"}),
-            ),
-            ("database.create", json!({"server_id": 1, "slug": "shop"})),
-            (
-                "database.destroy",
-                json!({"server_id": 1, "slug": "shop", "previous": "active"}),
-            ),
+            (relocate::KIND, json!({"role": "websocket", "from": "a"})),
+            (instances::DESTROY, json!({"instance_id": 4})),
+            (production::CLONE, json!({"instance_id": 4})),
+            (production::ROLLBACK, json!({"instance_id": 4})),
+            (production::ENV_SYNC, json!({"instance_id": 4})),
+            (power::SLEEP, json!({"instance_id": 4})),
+            (power::WAKE, json!({"instance_id": 4})),
+            (kind::PROCESS_CREATE, json!({"process": 2, "start": true})),
+            (kind::PROCESS_UPDATE, json!({"process": 2})),
+            (kind::PROCESS_START, json!({"process": 2})),
+            (kind::PROCESS_DESTROY, json!({"process": 2})),
+            (firewall::ALLOW, json!({"rule_id": 3})),
+            (tools::INSTALL, json!({"tool_id": 1, "previous": null})),
+            (tools::CONVERGE, json!({"tool_ids": [1, 2]})),
             (
                 "database_user.create",
-                json!({"server_id": 1, "database": "shop", "username": "r", "read_only": false, "replication": false, "attempt": "a"}),
+                json!({"server_id": 1, "database": "shop", "username": "r", "read_only": false,
+                       "replication": false, "attempt": "a"}),
             ),
-            (
-                "websocket.app_create",
-                json!({"name": "chat", "nodes": ["n1"]}),
-            ),
-            (
-                "websocket.app_destroy",
-                json!({"app_id": "a", "nodes": ["n1"]}),
-            ),
-            (
-                "websocket.app_rotate",
-                json!({"name": "chat", "nodes": ["n1"]}),
-            ),
-            (
-                "database_server.destroy",
-                json!({"server_id": 1, "slug": "pg", "previous": "active"}),
-            ),
+            ("database.create", json!({"server_id": 1, "slug": "shop"})),
+            ("database.read", json!({"slug": "shop", "database": "shop"})),
             ("route.create", json!({"route_id": 1})),
-            (
-                "route.destroy",
-                json!({"route_id": 1, "previous": "active", "contact": true}),
-            ),
-            (
-                "route.target_set",
-                json!({"route_id": 1, "instance_id": 2, "changed": true}),
-            ),
-            ("route.caddy_converge", json!({"node": "n1"})),
-            (
-                "route.update",
-                json!({"route_id": 1, "domain": "b.orbit", "publication": "private",
-                       "previous": {"domain": "a.orbit", "publication": "private"}}),
-            ),
-            ("instance.sleep", json!({"instance_id": 4})),
-            ("instance.wake", json!({"instance_id": 4})),
-            (
-                "instance.transfer",
-                json!({"instance_id": 4, "source": "a", "destination": "b",
-                       "transfer": "0123456789abcdef", "container": "instance-4", "address": "10.0.0.4"}),
-            ),
+            ("websocket.app_rotate", json!({"name": "chat", "nodes": ["n1"]})),
             (
                 "instance.database_add",
                 json!({"instance_id": 4, "slug": "shop", "prefix": "DB"}),
             ),
-            (
-                "instance.database_remove",
-                json!({"instance_id": 4, "slug": "shop", "prefix": "DB"}),
-            ),
-            (
-                "instance.websocket_add",
-                json!({"instance_id": 4, "name": "chat"}),
-            ),
-            (
-                "instance.websocket_remove",
-                json!({"instance_id": 4, "name": "chat"}),
-            ),
+            ("instance.setup", json!({"instance_id": 4})),
+            (conn::HOLD, json!({"held_id": 1})),
         ] {
-            assert!(resumable(&state, &op(kind, input)).is_some(), "{kind}");
-        }
-        // Without the input fields their job needs, as an Operation an older Gateway recorded.
-        assert!(resumable(&state, &op(kind::ROLE_ADD, json!({}))).is_none());
-        // A node.add from before the SSH step stored no target: it cannot run again.
-        assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
-        assert!(resumable(&state, &op("database.create", json!({}))).is_none());
-        assert!(
-            resumable(
-                &state,
-                &op(
-                    kind::ROLE_REMOVE,
-                    json!({"role": "vpn", "purge_data": false})
-                )
-            )
-            .is_none()
-        );
-        // As in Orbit, a read, a write or an import is the caller's to run again.
-        for kind in ["database.read", "database.write", "database.import"] {
-            let input = json!({"slug": "shop", "database": "shop", "mode": "query"});
+            assert!(!DURABLE.contains(&kind), "{kind}");
             assert!(resumable(&state, &op(kind, input)).is_none(), "{kind}");
         }
-        // A node lifecycle, converge, role change and Tool write hold their node; a held node cannot resume beside them.
+        // Without the input fields their job needs.
+        assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
+        assert!(resumable(&state, &op(instances::CREATE, json!({}))).is_none());
+        assert!(resumable(&state, &op(transfer::TRANSFER, json!({}))).is_none());
+        // node.add and node.converge hold their node; a held node cannot resume beside another job.
         let held = state.node_locks.claim(&["n1".into()]).unwrap();
-        assert!(
-            resumable(
-                &state,
-                &op(
-                    kind::NODE_ADD,
-                    json!({"name": "n1", "host": "h", "ssh_port": 22, "ssh_user": "root", "ssh_key": "gateway",
-                        "ssh_host_fingerprint": "SHA256:x", "login_user": "orbit", "http_port": 80, "https_port": 443,
-                        "harden_ssh": true, "roles": []})
-                )
-            )
-            .is_none()
-        );
-        assert!(
-            resumable(
-                &state,
-                &op(kind::NODE_REMOVE, json!({"offline": false, "force": true}))
-            )
-            .is_none()
-        );
+        let mut on_n1 = node_add.clone();
+        on_n1["name"] = json!("n1");
+        assert!(resumable(&state, &op(kind::NODE_ADD, on_n1)).is_none());
         assert!(
             resumable(
                 &state,
@@ -1907,90 +1710,11 @@ mod resume_tests {
             )
             .is_none()
         );
-        assert!(resumable(&state, &op(kind::ROLE_ADD, json!({"role": "database"}))).is_none());
-        assert!(
-            resumable(
-                &state,
-                &op(
-                    kind::ROLE_REMOVE,
-                    json!({"role": "database", "purge_data": false, "previous": "active"})
-                )
-            )
-            .is_none()
-        );
-        assert!(
-            resumable(
-                &state,
-                &op(relocate::KIND, json!({"role": "gateway", "from": "n0"}))
-            )
-            .is_none()
-        );
-        assert!(resumable(&state, &op(tools::REMOVE, json!({"tool_id": 1}))).is_none());
         drop(held);
-        let held_source = state.node_locks.claim(&["n0".into()]).unwrap();
-        assert!(
-            resumable(
-                &state,
-                &op(relocate::KIND, json!({"role": "gateway", "from": "n0"}))
-            )
-            .is_none()
-        );
-        drop(held_source);
-        for (kind, input) in [
-            (kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
-            (
-                kind::NODE_CONVERGE,
-                json!({"roles": ["websocket"], "full": true}),
-            ),
-            (
-                tools::INSTALL,
-                json!({"tool_id": 1, "previous": {"desired_version": "1.0", "apt_repository_id": null,
-                    "release": null, "installed_version": "1.0"}}),
-            ),
-            (tools::UPDATE, json!({"tool_id": 1, "previous": null})),
-            (tools::REMOVE, json!({"tool_id": 1})),
-            (tools::CONVERGE, json!({"tool_ids": [1, 2]})),
-            (tools::APT_REPOSITORY_ADD, json!({"repository_id": 1})),
-            (tools::APT_REPOSITORY_REMOVE, json!({"repository_id": 1})),
-        ] {
-            // Each resumed job holds its node until it ends.
-            let job = resumable(&state, &op(kind, input));
-            assert!(job.is_some(), "{kind}");
-            drop(job);
-        }
-        assert!(resumable(&state, &op(tools::REMOVE, json!({}))).is_none());
-
-        // Route publication Operations hold their node(s) on resume too.
+        // A transfer holds the Route publication of both its nodes.
         let held_route = state.route_locks.claim(&["n1".into()]).unwrap();
-        for (kind, input) in [
-            ("route.create", json!({"route_id": 1})),
-            (
-                "route.destroy",
-                json!({"route_id": 1, "previous": "active", "contact": true}),
-            ),
-            (
-                "route.target_set",
-                json!({"route_id": 1, "instance_id": 2, "changed": true}),
-            ),
-            ("route.caddy_converge", json!({"node": "n1"})),
-            (
-                "route.update",
-                json!({"route_id": 1, "domain": "b.orbit", "publication": "private",
-                       "previous": {"domain": "a.orbit", "publication": "private"}}),
-            ),
-            (production::CLONE, json!({"instance_id": 4})),
-            (
-                transfer::TRANSFER,
-                json!({"instance_id": 4, "source": "n1", "destination": "b",
-                       "transfer": "0123456789abcdef", "container": "instance-4", "address": "10.0.0.4"}),
-            ),
-            (
-                transfer::TRANSFER,
-                json!({"instance_id": 4, "source": "a", "destination": "n1",
-                       "transfer": "0123456789abcdef", "container": "instance-4", "address": "10.0.0.4"}),
-            ),
-        ] {
-            assert!(resumable(&state, &op(kind, input)).is_none(), "{kind}");
+        for input in [transfer_from("n1", "b"), transfer_from("a", "n1")] {
+            assert!(resumable(&state, &op(transfer::TRANSFER, input)).is_none());
         }
         drop(held_route);
     }

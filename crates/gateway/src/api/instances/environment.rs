@@ -128,22 +128,20 @@ async fn update(
         return Ok(accepted(op));
     }
     let keys = vec![key];
-    let (instance_id, op) = crate::api::transaction(async || {
+    let (instance_id, op, set) = crate::api::transaction(async || {
         let (i, _) = settled_instance_tx(&state, &id).await?;
         let mut after = i.environment.clone();
         after.insert(keys[0].clone(), Value::String(value.clone()));
         environment::validate(&after).map_err(|e| invalid(&e))?;
         let input = environment::input(i.id, "update", &keys, false);
         let op = operations::record(&i.node, environment::KIND, input).await?;
-        // The value is stored only once the node wrote it; until then the Operation's secret holds it.
+        // The value is stored only once the node wrote it; until then only the Operation's task holds it.
         let set = serde_json::Map::from_iter([(keys[0].clone(), after[&keys[0]].clone())]);
-        crate::db::put_operation_secret(op.id, &environment::pending(set)).await?;
-        Ok((i.id, op))
+        Ok((i.id, op, set))
     })
     .await?;
-    let op_id = op.id;
     operations::run(&state, op.clone(), move |s| {
-        environment::update(s, instance_id, op_id)
+        environment::update(s, instance_id, set)
     });
     Ok(accepted(op))
 }
@@ -463,12 +461,6 @@ mod tests {
             "a failed write changed the stored value"
         );
         assert_eq!(stored.len(), 1);
-        assert!(
-            db::operation_secret(op.parse().unwrap())
-                .await
-                .unwrap()
-                .is_none()
-        );
         assert_operations_hold_none_of(&[SECRET]).await;
     }
 

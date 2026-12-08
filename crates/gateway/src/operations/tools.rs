@@ -18,12 +18,12 @@ use orbit_proto::{Heartbeat, InstallOutcome, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Job, JobResult, db_err, send_action, send_order, step_order_id};
+use super::{JobResult, db_err, send_action, send_order, step_order_id};
 use crate::{
     AppState,
     converge::Claim,
     db::{
-        self, Operation,
+        self,
         tools::{self as tdb, Intent, Tool},
     },
 };
@@ -423,54 +423,6 @@ pub async fn apt_repository_remove(state: AppState, id: i64, claim: Claim) -> Jo
     }
     .map_err(db_err)?;
     res
-}
-
-/// The job of a running Tool Operation, rebuilt from its input after a Gateway restart; none for another kind, or when
-/// its node is held (no Tool write runs beside another). The job holds the node again until it ends.
-pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
-    let s = state.clone();
-    let int = |key: &str| op.input[key].as_i64();
-    let previous = || -> Option<Option<Intent>> {
-        match &op.input["previous"] {
-            Value::Null => Some(None),
-            v => serde_json::from_value(v.clone()).ok().map(Some),
-        }
-    };
-    let job: Box<dyn FnOnce(Claim) -> Job> = match op.kind.as_str() {
-        INSTALL | UPDATE => {
-            let id = int("tool_id")?;
-            let verb = if op.kind == INSTALL {
-                "install"
-            } else {
-                "update"
-            };
-            let previous = previous()?;
-            Box::new(move |claim| Box::pin(write(s, id, verb, previous, claim)))
-        }
-        REMOVE => {
-            let id = int("tool_id")?;
-            Box::new(move |claim| Box::pin(remove(s, id, claim)))
-        }
-        CONVERGE => {
-            let ids: Vec<i64> = serde_json::from_value(op.input["tool_ids"].clone()).ok()?;
-            let node = op.node.clone();
-            Box::new(move |claim| Box::pin(converge(s, node, ids, claim)))
-        }
-        APT_REPOSITORY_ADD => {
-            let id = int("repository_id")?;
-            Box::new(move |claim| Box::pin(apt_repository_add(s, id, claim)))
-        }
-        APT_REPOSITORY_REMOVE => {
-            let id = int("repository_id")?;
-            Box::new(move |claim| Box::pin(apt_repository_remove(s, id, claim)))
-        }
-        _ => return None,
-    };
-    let claim = state
-        .node_locks
-        .claim(std::slice::from_ref(&op.node))
-        .ok()?;
-    Some(job(claim))
 }
 
 /// A node's Tools that converge sends, by id.

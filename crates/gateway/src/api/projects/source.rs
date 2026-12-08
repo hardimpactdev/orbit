@@ -20,8 +20,8 @@ use super::rules::{Errors, ProjectType};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted},
-    db::{self, Operation, projects as pdb},
-    operations::{self, Job, JobResult, db_err, require_online, send_action},
+    db::{self, projects as pdb},
+    operations::{self, JobResult, db_err, require_online, send_action},
 };
 
 /// The Operation kind.
@@ -88,17 +88,6 @@ async fn start(
     })
     .await?;
     Ok(accepted(op))
-}
-
-pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
-    (op.kind == DETECT).then(|| -> Job {
-        Box::pin(detect_job(
-            state.clone(),
-            op.node.clone(),
-            op.input["project_id"].as_i64().unwrap_or_default(),
-            op.input["commit"].as_str().map(str::to_owned),
-        ))
-    })
 }
 
 async fn detect_job(state: AppState, node: String, id: i64, commit: Option<String>) -> JobResult {

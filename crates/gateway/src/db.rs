@@ -679,8 +679,7 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     realtime::created(Record::Operation(op.id)).await
 }
 
-/// Records an Operation's outcome and forgets its secret ([`put_operation_secret`]), plan ([`put_operation_plan`]) and
-/// steps ([`put_operation_step`]).
+/// Records an Operation's outcome and forgets its steps ([`put_operation_step`]).
 pub async fn finish_operation(op: &Operation) -> Result<()> {
     laravel::db::transaction(async |_| {
         sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5 WHERE id = ?1")?
@@ -701,57 +700,13 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
                 .await?;
         }
         realtime::updated(Record::Operation(op.id)).await?;
-        for forget in [
-            "DELETE FROM operation_secrets WHERE operation = ?1",
-            "DELETE FROM operation_plans WHERE operation = ?1",
-            "DELETE FROM operation_steps WHERE operation = ?1",
-        ] {
-            sql(forget)?.bind(op.id.to_string()).delete().await?;
-        }
+        sql("DELETE FROM operation_steps WHERE operation = ?1")?
+            .bind(op.id.to_string())
+            .delete()
+            .await?;
         Ok(())
     })
     .await
-}
-
-/// Keeps, encrypted, the secret a running Operation needs and no record holds (Orbit's execution intent). It goes when
-/// the Operation finishes.
-pub async fn put_operation_secret(operation: Uuid, payload: &serde_json::Value) -> Result<()> {
-    sql(
-        "INSERT INTO operation_secrets (operation, payload) VALUES (?1, ?2)
-         ON CONFLICT (operation) DO UPDATE SET payload = excluded.payload",
-    )?
-    .bind(operation.to_string())
-    .bind(&encrypt(payload.clone()).await?)
-    .insert()
-    .await?;
-    Ok(())
-}
-
-/// The secret [`put_operation_secret`] kept for a running Operation.
-pub async fn operation_secret(operation: Uuid) -> Result<Option<serde_json::Value>> {
-    sql("SELECT payload FROM operation_secrets WHERE operation = ?1")?
-        .bind(operation.to_string())
-        .select_one()
-        .await?
-        .map(|r| {
-            r.try_get::<Encrypted<serde_json::Value>>(0)
-                .map(Encrypted::into_inner)
-        })
-        .transpose()
-}
-
-/// Keeps what a running Operation decided before its first order from state only Gateway memory holds (a converge's
-/// plan), so a resumed job sends the same work. It goes when the Operation finishes.
-pub async fn put_operation_plan(operation: Uuid, plan: &serde_json::Value) -> Result<()> {
-    sql(
-        "INSERT INTO operation_plans (operation, plan) VALUES (?1, ?2)
-         ON CONFLICT (operation) DO UPDATE SET plan = excluded.plan",
-    )?
-    .bind(operation.to_string())
-    .bind(plan.to_string())
-    .insert()
-    .await?;
-    Ok(())
 }
 
 /// One step a running Operation finished: its result and when it was done.
@@ -780,20 +735,6 @@ pub async fn put_operation_step(
     .insert()
     .await?;
     Ok(())
-}
-
-/// The plan [`put_operation_plan`] kept for a running Operation.
-pub async fn operation_plan(operation: Uuid) -> Result<Option<serde_json::Value>> {
-    sql("SELECT plan FROM operation_plans WHERE operation = ?1")?
-        .bind(operation.to_string())
-        .select_one()
-        .await?
-        .map(|r| {
-            let text: String = r.try_get(0)?;
-            serde_json::from_str(&text)
-                .map_err(|e| laravel::Error::msg(format!("stored operation plan: {e}")))
-        })
-        .transpose()
 }
 
 /// The step [`put_operation_step`] recorded for a running Operation.

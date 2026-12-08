@@ -776,8 +776,7 @@ fn a_failed_update_restores_the_previous_app_url() {
 }
 
 /// When the `.env` write succeeds but a unit fails to render for the new domain, the rollback writes the restored
-/// APP_URL to the `.env` again, so it never names a domain without a Route; a rollback that runs again after a
-/// Gateway restart does the same.
+/// APP_URL to the `.env` again, so it never names a domain without a Route.
 #[test]
 fn a_route_rollback_writes_the_restored_app_url_back() {
     // A unit fails to start once it is rendered for the new domain.
@@ -854,54 +853,6 @@ fn a_route_rollback_writes_the_restored_app_url_back() {
         assert_eq!(
             env_writes(),
             [json!("https://new.shop.orbit"), json!("https://old.orbit")]
-        );
-
-        // A Gateway restart after the rollback put the records and Caddy back, before the write back: the resumed
-        // rollback writes it with its own order id.
-        let route = rdb::by_domain("new.shop.orbit").await.unwrap().unwrap();
-        let op = crate::operations::record(
-            "prod",
-            "route.create",
-            json!({"route_id": route.id, "node": "prod"}),
-        )
-        .await
-        .unwrap();
-        for (step, result) in [
-            ("forward.converge", json!({})),
-            (
-                "forward.record",
-                json!({"snapshot": {"domain": null, "app_url": "https://old.orbit"}}),
-            ),
-            (
-                "rollback.start",
-                json!({"error": "route.app_url_failed: render failed"}),
-            ),
-            ("rollback.record", json!({})),
-            ("rollback.converge", json!({})),
-        ] {
-            db::put_operation_step(op.id, step, &result, Utc::now())
-                .await
-                .unwrap();
-        }
-        crate::operations::resume(&s).await.unwrap();
-        let resumed = finished(&s, &op.id.to_string()).await;
-        assert_eq!(resumed["status"], "failed", "{resumed}");
-        assert_eq!(
-            env_writes(),
-            [
-                json!("https://new.shop.orbit"),
-                json!("https://old.orbit"),
-                json!("https://old.orbit")
-            ]
-        );
-        let op_prefix = op.id.to_string();
-        assert!(
-            agent
-                .wire_orders()
-                .iter()
-                .any(|w| w.order.id.starts_with(&op_prefix)
-                    && w.order.id.ends_with(".rollback-app-url")),
-            "the resumed rollback sends its named write"
         );
     }));
 }
@@ -1796,38 +1747,37 @@ fn resume_reclaims_route_publication_hold_across_restart() {
         }))
     };
 
-    // Gateway #2 boots on the same SQLite DB with receipts still held, resumes both ops,
-    // and must refuse new Route publications on both `prod` and `dev` until they finish.
+    // Gateway #2 boots on the same SQLite DB with receipts still held. The short route.create ends interrupted, its
+    // Route `failed`; the durable instance.create resumes and refuses new Route publications on `dev` until it ends.
     let app2 = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));
     laravel::testing::__run(app2.scope(async || {
         let s = state(&app2).await;
         crate::operations::resume(&s).await.unwrap();
 
-        for node in ["prod", "dev"] {
-            let (st, res) = call(
-                &s,
-                Method::POST,
-                "/api/v1/routes",
-                Some(json!({
-                    "domain": format!("after-{node}.orbit"),
-                    "node": node,
-                    "upstream": "http://10.0.0.9:8080",
-                })),
-            )
-            .await;
-            assert_eq!(st, StatusCode::CONFLICT, "{node}: {res}");
-            assert_eq!(
-                res["error"]["code"], "route.publication_held",
-                "{node}: {res}"
-            );
-        }
+        let done_r = finished(&s, &route_op_id).await;
+        assert_eq!(done_r["status"], "failed", "{done_r}");
+        assert_eq!(done_r["error"], crate::operations::interrupt::ERROR);
+        let route = db::routes::by_domain("docs.orbit").await.unwrap().unwrap();
+        assert_eq!(route.status, "failed");
 
-        // Wait for the resumed jobs to re-send their orders, then release receipts.
-        wait_pending(&agent, 4).await;
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": "after-dev.orbit",
+                "node": "dev",
+                "upstream": "http://10.0.0.9:8080",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.publication_held", "{res}");
+
+        // Wait for the resumed create to re-send its order, then release receipts.
+        wait_pending(&agent, 3).await;
         s.bus.release_held();
 
-        let done_r = finished(&s, &route_op_id).await;
-        assert_eq!(done_r["status"], "succeeded", "{done_r}");
         let done_i = finished(&s, &inst_op_id).await;
         assert_eq!(done_i["status"], "succeeded", "{done_i}");
 
@@ -2637,7 +2587,7 @@ fn different_route_create_after_failed_create_follows_orbit_rules() {
 }
 
 #[test]
-fn dev_server_destroy_respects_route_hold_keeps_row_on_failure_and_resumes_converge() {
+fn dev_server_destroy_respects_route_hold_and_keeps_row_on_failure() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(|kind, _| {
@@ -2736,42 +2686,6 @@ fn dev_server_destroy_respects_route_hold_keeps_row_on_failure_and_resumes_conve
         assert_eq!(kept.status, "failed");
         assert_eq!(kept.desired_state, "stopped");
         drop(held);
-
-        // (b) Simulate a Gateway restart after `forward.destroy_unit` committed, before converge:
-        //     resume must converge without vite_upstream and delete the row without failing "not found".
-        let op = crate::operations::record(
-            "dev",
-            crate::operations::kind::PROCESS_DESTROY,
-            json!({"process": proc.id, "name": proc.name, "instance_id": inst}),
-        )
-        .await
-        .unwrap();
-        db::put_operation_step(
-            op.id,
-            "forward.destroy_unit",
-            &json!({"out": {"removed": true}, "node": "dev", "converge": true}),
-            Utc::now(),
-        )
-        .await
-        .unwrap();
-        // A running process.destroy holds `dev` only while its own converge runs.
-        assert!(!rdb::has_running_publication("dev").await.unwrap());
-        crate::operations::resume(&s).await.unwrap();
-        let resumed = finished(&s, &op.id.to_string()).await;
-        assert_eq!(resumed["status"], "succeeded", "{resumed}");
-        let converges: Vec<_> = agent
-            .runs()
-            .into_iter()
-            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-            .collect();
-        assert_eq!(converges.len(), 1);
-        let site = &converges[0].params["sites"][0];
-        assert_eq!(site["domain"], "shop.orbit");
-        assert!(
-            site.get("vite_upstream").is_none(),
-            "destroyed dev server must be dropped from Caddy: {site}"
-        );
-        assert!(db::processes::get_process(proc.id).await.unwrap().is_none());
     }));
 }
 

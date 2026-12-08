@@ -13,7 +13,6 @@
 
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
 use super::{JobResult, db_err, require_online, send_action, send_step};
 use crate::{AppState, db::instances as idb};
@@ -110,19 +109,9 @@ pub async fn job(
     .await
 }
 
-/// The secret `env:update` keeps for its Operation: the values it writes, by key.
-pub fn pending(values: Map<String, Value>) -> Value {
-    json!({"set": values})
-}
-
-/// `env:update`'s job: writes the values held in Operation `operation`'s secret ([`pending`]) into the Instance's
-/// `.env`, then stores them. A failed write stores nothing, so the store and the file never disagree.
-pub async fn update(state: AppState, instance_id: i64, operation: Uuid) -> JobResult {
-    let secret = super::secret(operation).await?;
-    let set = secret["set"]
-        .as_object()
-        .cloned()
-        .ok_or_else(|| format!("operation {operation} holds no environment values"))?;
+/// `env:update`'s job: writes `set`, the values by key, into the Instance's `.env`, then stores them. A failed write
+/// stores nothing, so the store and the file never disagree. The values live only in this task until they are stored.
+pub async fn update(state: AppState, instance_id: i64, set: Map<String, Value>) -> JobResult {
     let keys: Vec<String> = set.keys().cloned().collect();
     let edit = Edit {
         keys,

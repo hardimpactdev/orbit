@@ -41,7 +41,7 @@ use crate::{
         websockets::{self as wdb, App, CreateRefused},
     },
     heartbeats::Liveness,
-    operations::{self, Job, JobResult},
+    operations::{self, JobResult},
     secret,
 };
 
@@ -227,33 +227,6 @@ fn node_names(nodes: &[Runtime]) -> Vec<String> {
     nodes.iter().map(|r| r.node.clone()).collect()
 }
 
-/// The Operations of this family that can run again after a Gateway restart: each job reads the app's credentials
-/// from the records (a created app's row, a removed app's Operation secret) and its nodes' addresses when it starts.
-pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
-    let s = state.clone();
-    let nodes: Vec<String> = op.input["nodes"]
-        .as_array()?
-        .iter()
-        .map(|n| n.as_str().map(str::to_owned))
-        .collect::<Option<_>>()?;
-    let pending: Vec<String> = op.input["pending"]
-        .as_array()
-        .map(|p| {
-            p.iter()
-                .filter_map(|n| n.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let text = |key: &str| op.input[key].as_str().map(str::to_owned);
-    Some(match op.kind.as_str() {
-        kind::APP_CREATE => Box::pin(apply_create(s, nodes, pending, text("name")?)),
-        kind::APP_DESTROY => Box::pin(apply_destroy(s, op.id, nodes, pending, text("app_id")?)),
-        kind::APP_ROTATE => Box::pin(rotate_job(s, op.id, nodes, pending, text("name")?)),
-        kind::SYNC => Box::pin(sync_job(s, nodes, pending)),
-        _ => return None,
-    })
-}
-
 /// The registry's nodes, in the order the Operation named them, with their private addresses.
 async fn runtimes_of(names: &[String]) -> Result<Vec<Runtime>, String> {
     let mut nodes = Vec::with_capacity(names.len());
@@ -287,15 +260,14 @@ async fn apply_create(
     apply(state, nodes, check, &pending).await
 }
 
-/// The removed app's key and secret come from the Operation's encrypted secret.
+/// The removed app's key and secret come from the Operation's secret, held only in its task.
 async fn apply_destroy(
     state: AppState,
-    op: uuid::Uuid,
+    secret: Value,
     nodes: Vec<String>,
     pending: Vec<String>,
     app_id: String,
 ) -> JobResult {
-    let secret = operations::secret(op).await?;
     let check = json!({"app_id": app_id, "key": secret["key"], "secret": secret["secret"], "present": false});
     let nodes = runtimes_of(&nodes).await?;
     apply(state, nodes, check, &pending).await
@@ -327,7 +299,7 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
     let (names, pending) = (targets.online_names(), targets.offline);
     let input = json!({"name": name, "app_id": app.app_id, "revision": version.revision,
         "nodes": names, "pending": pending});
-    // The row is gone; the nodes' check still needs the app's key and secret, so the Operation keeps them, encrypted.
+    // The row is gone; the nodes' check still needs the app's key and secret, so the Operation's task keeps them.
     let payload = json!({"key": app.key, "secret": app.secret.as_str()});
     let first = names[0].clone();
     let op = operations::start_with_secret(
@@ -335,8 +307,8 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
         &first,
         kind::APP_DESTROY,
         input,
-        &payload,
-        move |s, op| apply_destroy(s, op, names, pending, app.app_id),
+        payload,
+        move |s, secret| apply_destroy(s, secret, names, pending, app.app_id),
     )
     .await?;
     Ok(accepted(op))
@@ -370,7 +342,7 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
         "credential_generation": rotated.credential_generation, "instance_ids": rotated.instance_ids,
         "nodes": names, "pending": pending,
     });
-    // The row now holds the new secret; the nodes' check also needs the previous one, so the Operation keeps it.
+    // The row now holds the new secret; the nodes' check also needs the previous one, so the Operation's task keeps it.
     let payload = json!({"previous_secret": app.secret.as_str()});
     let first = names[0].clone();
     let op = operations::start_with_secret(
@@ -378,8 +350,8 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
         &first,
         kind::APP_ROTATE,
         input,
-        &payload,
-        move |s, op| rotate_job(s, op, names, pending, name),
+        payload,
+        move |s, previous| rotate_job(s, previous, names, pending, name),
     )
     .await?;
     Ok(accepted(op))
@@ -387,10 +359,10 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
 
 /// Sends `websocket.app_rotate` with the current registry to every runtime at once. A node that took it holds the new
 /// revision, so its record follows. The new secret comes from the app's row, the previous one from the Operation's
-/// secret.
+/// secret, held only in its task.
 async fn rotate_job(
     state: AppState,
-    op: uuid::Uuid,
+    previous: Value,
     nodes: Vec<String>,
     pending: Vec<String>,
     name: String,
@@ -399,7 +371,6 @@ async fn rotate_job(
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("websocket app {name} was removed"))?;
-    let previous = operations::secret(op).await?;
     let check = json!({
         "app_id": app.app_id, "key": app.key, "secret": app.secret.as_str(),
         "previous_secret": previous["previous_secret"],

@@ -25,7 +25,7 @@ use super::processes as jobs;
 use crate::{
     AppState,
     db::{
-        Operation, databases as ddb,
+        databases as ddb,
         instances::{self as idb, Instance, status},
         projects::{self as pdb, Project},
         routes as rdb,
@@ -1110,16 +1110,6 @@ fn best_effort_steps(steps: &Value) -> Value {
     Value::Object(codes)
 }
 
-/// After a Gateway restart fails an interrupted Instance Operation, its Instance is `failed`.
-pub async fn interrupted(op: &Operation) -> crate::db::Result<()> {
-    if (op.kind == CREATE || op.kind == DESTROY || op.kind == super::production::CLONE)
-        && let Some(id) = op.input["instance_id"].as_i64()
-    {
-        idb::set_status(id, status::FAILED, Utc::now()).await?;
-    }
-    Ok(())
-}
-
 pub(super) fn secs(t: Instant) -> f64 {
     (t.elapsed().as_secs_f64() * 10.0).round() / 10.0
 }
@@ -1127,7 +1117,7 @@ pub(super) fn secs(t: Instant) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db;
+    use crate::db::{self, Operation};
 
     fn project(root: Option<&str>, kind: &str) -> Project {
         Project {
@@ -1449,7 +1439,7 @@ mod tests {
             created_at: Utc::now(),
             finished_at: None,
         };
-        interrupted(&op).await.unwrap();
+        crate::operations::interrupt::release(&op).await.unwrap();
         assert_eq!(
             idb::get(i.id).await.unwrap().unwrap().status,
             status::FAILED

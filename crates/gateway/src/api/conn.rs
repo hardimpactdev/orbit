@@ -78,7 +78,6 @@ async fn session(
                     cdb::insert_issuing(i.id, &consumer, &ops::subject(), Utc::now()).await?;
                 let input = json!({"held_id": held, "instance_id": i.id, "consumer": consumer});
                 let op = operations::record(&i.node, ops::HOLD, input).await?;
-                db::put_operation_secret(op.id, &ops::hold_secret()).await?;
                 Ok(Answer::Started(op, held))
             }
         }
@@ -112,8 +111,7 @@ async fn session(
             Ok(accepted(op))
         }
         Answer::Started(op, held) => {
-            let id = op.id;
-            operations::run(&state, op.clone(), move |s| ops::hold(s, id, held));
+            operations::run(&state, op.clone(), move |s| ops::hold(s, held));
             Ok(accepted(op))
         }
     }

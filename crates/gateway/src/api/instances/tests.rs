@@ -959,7 +959,7 @@ async fn setup_runs_the_admitted_list_on_an_active_development_instance(app: App
 }
 
 /// instance:setup keeps decrypted setup-step commands out of operations.params, 202 Accepted, and
-/// operation:show, storing the admitted snapshot encrypted in operation_secrets until the job ends.
+/// operation:show: only the Operation's task holds the admitted snapshot.
 #[laravel::test(app = answering_agent)]
 async fn setup_keeps_step_commands_out_of_operation_params_and_show(app: Application) {
     let s = state(&app).await;
@@ -1006,13 +1006,7 @@ async fn setup_keeps_step_commands_out_of_operation_params_and_show(app: Applica
     assert!(!op.to_string().contains(secret), "{op}");
     assert!(!op.to_string().contains("composer install"), "{op}");
 
-    // The secret row is forgotten once the Operation ends, and the agent received the command.
-    assert!(
-        crate::db::operation_secret(op_id.parse().unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    // The agent received the command.
     let runs = s.bus.agent().unwrap().runs();
     let run = runs
         .iter()

@@ -29,10 +29,10 @@ use super::{
 use crate::{
     AppState,
     db::{
-        self, Operation,
+        self,
         routes::{self as rdb, NewRoute, Route},
     },
-    operations::{self, Job, JobResult},
+    operations::{self, JobResult},
 };
 
 /// Operation kinds.
@@ -489,97 +489,6 @@ async fn create(
         res
     });
     Ok(accepted(op))
-}
-
-/// The Operations of this family that can run again after a Gateway restart. Routes hold no secret: each job renders
-/// the node's sites from the records when it starts.
-pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
-    let (s, node) = (state.clone(), op.node.clone());
-    let id = op.input["route_id"].as_i64();
-    let job: Job = match op.kind.as_str() {
-        kind::CREATE => {
-            let id = id?;
-            let claim = state
-                .route_locks
-                .claim(std::slice::from_ref(&op.node))
-                .ok()?;
-            Box::pin(async move {
-                let res = create_job(s, node, id).await;
-                drop(claim);
-                res
-            })
-        }
-        kind::DESTROY => {
-            let id = id?;
-            let previous = op.input["previous"].as_str()?.to_owned();
-            let contact = op.input["contact"].as_bool()?;
-            let claim = state
-                .route_locks
-                .claim(std::slice::from_ref(&op.node))
-                .ok()?;
-            Box::pin(async move {
-                let res = destroy_job(s, node, id, previous, contact).await;
-                drop(claim);
-                res
-            })
-        }
-        kind::TARGET_SET => {
-            let id = id?;
-            let instance_id = op.input["instance_id"].as_i64()?;
-            let unchanged = !op.input["changed"].as_bool()?;
-            let claim = state
-                .route_locks
-                .claim(std::slice::from_ref(&op.node))
-                .ok()?;
-            Box::pin(async move {
-                let res = target_job(s, node, id, instance_id, unchanged).await;
-                drop(claim);
-                res
-            })
-        }
-        kind::CADDY_CONVERGE => {
-            let claim = state
-                .route_locks
-                .claim(std::slice::from_ref(&op.node))
-                .ok()?;
-            Box::pin(async move {
-                let res = converge(&s, &node, &[], None).await;
-                drop(claim);
-                res
-            })
-        }
-        kind::UPDATE => {
-            let (domain, publication) = (
-                op.input["domain"].as_str()?.to_owned(),
-                op.input["publication"].as_str()?.to_owned(),
-            );
-            let previous = (
-                op.input["previous"]["domain"].as_str()?.to_owned(),
-                op.input["previous"]["publication"].as_str()?.to_owned(),
-            );
-            let id = id?;
-            let claim = state
-                .route_locks
-                .claim(std::slice::from_ref(&op.node))
-                .ok()?;
-            Box::pin(async move {
-                // The record may already hold the new values: the job starts again from the previous ones.
-                let res = async {
-                    let mut route = rdb::get(id)
-                        .await
-                        .map_err(db_err)?
-                        .ok_or(format!("route {id} was removed"))?;
-                    (route.domain, route.publication) = previous;
-                    update_job(s, route, domain, publication).await
-                }
-                .await;
-                drop(claim);
-                res
-            })
-        }
-        _ => return None,
-    };
-    Some(job)
 }
 
 async fn create_job(state: AppState, node: String, id: i64) -> JobResult {

@@ -6,25 +6,24 @@
 use axum::{extract::Path, response::Response};
 use laravel::container::Inject;
 use orbit_proto::action;
-use serde_json::json;
-use uuid::Uuid;
+use serde_json::{Value, json};
 
 use super::{find, project_of};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted},
-    db::{self, Operation, instances as idb, instances::status},
-    operations::{self, Job, JobResult, db_err, instances as ops, require_online, send_action},
+    db::{instances as idb, instances::status},
+    operations::{self, JobResult, db_err, instances as ops, require_online, send_action},
 };
 
 /// The Operation kind.
 pub const SETUP: &str = "instance.setup";
 
 /// Refuses a production Instance, one that is not active, and one another Operation holds.
-/// The admitted setup steps (whose commands may hold secrets) are kept encrypted in
-/// `operation_secrets` while the Operation runs, never in `operations.params`.
+/// The admitted setup steps (whose commands may hold secrets) live only in the Operation's task,
+/// never in `operations.params`.
 pub(super) async fn start(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    let (op, instance_id) = crate::api::transaction(async || {
+    let (op, instance_id, admitted) = crate::api::transaction(async || {
         let i = find(&id).await?;
         if i.is_production() || i.status != status::ACTIVE {
             return Err(ApiError::conflict(
@@ -41,26 +40,16 @@ pub(super) async fn start(state: Inject<AppState>, Path(id): Path<String>) -> Ap
         let p = project_of(&i).await?;
         let steps = idb::setup_steps(p.id).await?;
         let op = operations::record(&i.node, SETUP, json!({"instance_id": i.id})).await?;
-        db::put_operation_secret(op.id, &json!({"steps": steps})).await?;
-        Ok((op, i.id))
+        let admitted = serde_json::to_value(steps).map_err(|e| laravel::Error::msg(e.to_string()))?;
+        Ok((op, i.id, admitted))
     })
     .await?;
-    let op_id = op.id;
-    operations::run(&state, op.clone(), move |s| job(s, op_id, instance_id));
+    operations::run(&state, op.clone(), move |s| job(s, admitted, instance_id));
     Ok(accepted(op))
 }
 
-pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
-    if op.kind != SETUP {
-        return None;
-    }
-    let id = op.input["instance_id"].as_i64()?;
-    Some(Box::pin(job(state.clone(), op.id, id)))
-}
-
 /// As Orbit: a list that changed since admission is refused, so the run never mixes two lists.
-async fn job(state: AppState, operation: Uuid, id: i64) -> JobResult {
-    let admitted = operations::secret(operation).await?["steps"].clone();
+async fn job(state: AppState, admitted: Value, id: i64) -> JobResult {
     let (i, p) = ops::load(id).await?;
     let now = serde_json::to_value(idb::setup_steps(p.id).await.map_err(db_err)?)
         .map_err(|e| e.to_string())?;

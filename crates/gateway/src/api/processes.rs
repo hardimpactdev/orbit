@@ -804,7 +804,7 @@ async fn update(
     if let Some(i) = held.instance_id {
         wait_for_instance(&state, i).await?;
     }
-    let (id, op) = crate::api::transaction(async move || {
+    let (id, op, payload) = crate::api::transaction(async move || {
         let id = process_id(&raw)?;
         let p = find(id).await?;
         match p.instance_id {
@@ -869,19 +869,17 @@ async fn update(
                    "runtime": p.runtime, "fields": fields}),
         )
         .await?;
-        // Keep the candidate spec (which holds environment secrets) and any Tool change encrypted
-        // in operation_secrets until the agent confirms the update, so a Gateway restart resumes it
-        // and a rollback or failure never leaves the Process record with an unapplied spec.
+        // The candidate spec (which holds environment secrets) and any Tool change live only in the
+        // Operation's task until the agent confirms the update, so a rollback or failure never
+        // leaves the Process record with an unapplied spec.
         let mut payload = json!({"spec": spec});
         if let Some(tool) = tool {
             payload["tool"] = json!(tool);
         }
-        db::put_operation_secret(op.id, &payload).await?;
-        Ok((p.id, op))
+        Ok((p.id, op, payload))
     })
     .await?;
-    let op_id = op.id;
-    operations::run(&state, op.clone(), move |s| jobs::update(s, op_id, id));
+    operations::run(&state, op.clone(), move |s| jobs::update(s, payload, id));
     Ok(accepted(op))
 }
 

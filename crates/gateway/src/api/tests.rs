@@ -1297,7 +1297,7 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
     restarted.node_locks = crate::converge::NodeLocks::default();
     crate::operations::resume(&restarted).await.unwrap();
     let done = finished(&state, &stale.id.to_string()).await;
-    assert_eq!(done["error"], "interrupted: the Gateway restarted");
+    assert_eq!(done["error"], crate::operations::interrupt::ERROR);
     let (_, adds) = call(
         &state,
         Method::GET,
@@ -2799,15 +2799,18 @@ fn role_add_gateway_is_refused_during_node_remove() {
 
         remove_op["data"]["id"].as_str().unwrap().to_owned()
     }));
-    // Release the held receipt and resume on a fresh Gateway instance: node.remove finishes cleanly.
+    // A fresh Gateway does not resume the short node.remove: it ends interrupted, the node stays, and its removal
+    // claim is released so node:remove runs again.
     agent.hold(false);
-    let resumed = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    laravel::testing::__run(resumed.scope(async || {
-        let state = state(&resumed).await;
+    let restarted = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(restarted.scope(async || {
+        let state = state(&restarted).await;
         crate::operations::resume(&state).await.unwrap();
         let done = finished(&state, &remove_id).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert!(db::get_node("x").await.unwrap().is_none());
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error"], crate::operations::interrupt::ERROR);
+        assert!(db::get_node("x").await.unwrap().is_some());
+        assert!(!db::node_removal::claimed("x").await.unwrap());
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }

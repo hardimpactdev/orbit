@@ -1,6 +1,8 @@
-//! A Gateway restart in the middle of each Operation kind whose job holds params: the first Gateway stops while its
-//! order is with the agent, the second one, on the same database file, resumes the Operation from the records. The
-//! Operation finishes, and the agent carried out each order once: the order sent again is answered from its journal.
+//! A Gateway restart in the middle of an Operation: the first Gateway stops while its order is with the agent, the
+//! second one, on the same database file, starts again. A durable Operation (`node.add`, `instance.create`,
+//! `instance.deploy`, `instance.transfer`, `node.converge`) resumes from its input, steps and records and finishes, and
+//! the agent carried out each order once: the order sent again is answered from its journal. A short one ends `failed`
+//! with `operation.interrupted`, its records released for a retry, and never held a secret in the database.
 
 use std::sync::Arc;
 
@@ -77,15 +79,24 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
     })
 }
 
+/// What the second Gateway makes of the Operation the first one left running.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// A durable job resumes: it sends its order again, the agent answers from its journal, and it succeeds.
+    Resumed,
+    /// A short one ends `failed` with `operation.interrupted` and sends nothing again.
+    Interrupted,
+}
+
 /// Runs the request `setup` answers on a Gateway and stops that Gateway while the agent holds the receipt of its
 /// order; then starts the Gateway again on the same file, resumes, and hands `check` the finished Operation and every
-/// order the agent carried out.
-fn restart_during(
+/// order the agent carried out. The Operation is short: it ends interrupted.
+fn interrupted_during(
     setup: impl AsyncFnOnce(&Agent) -> (Method, String, Option<Value>),
     check: impl AsyncFnOnce(Value, Vec<Run>),
 ) {
     restart(
-        false,
+        After::Interrupted,
         None,
         async |agent, _| setup(agent).await,
         async |_| {},
@@ -93,36 +104,20 @@ fn restart_during(
     );
 }
 
-/// [`restart_during`] with a Gateway that stays down longer than the online window: every node's `last_seen` is from
-/// before the gap, the second Gateway's heartbeat intake has just begun, and each node's next heartbeat comes a moment
-/// after the jobs resume.
-fn restart_after_gap_during(
-    setup: impl AsyncFnOnce(&Agent) -> (Method, String, Option<Value>),
-    check: impl AsyncFnOnce(Value, Vec<Run>),
-) {
-    restart(
-        true,
-        None,
-        async |agent, _| setup(agent).await,
-        async |_| {},
-        check,
-    );
-}
-
-/// [`restart_during`], where `setup` also sees the first Gateway's state and `between` the second one's before it
-/// resumes: the node reports and heartbeats each Gateway holds in memory.
+/// A durable Operation across a restart, where `setup` also sees the first Gateway's state and `between` the second
+/// one's before it resumes: the node reports and heartbeats each Gateway holds in memory.
 fn restart_with(
     setup: impl AsyncFnOnce(&Agent, &TestState) -> (Method, String, Option<Value>),
     between: impl AsyncFnOnce(&TestState),
     check: impl AsyncFnOnce(Value, Vec<Run>),
 ) {
-    restart(false, None, setup, between, check);
+    restart(After::Resumed, None, setup, between, check);
 }
 
 /// The agent holds the receipts of orders of `held` (every receipt when `None`): the first Gateway stops once the
 /// agent carried out an order of that kind.
 fn restart(
-    gap: bool,
+    after: After,
     held: Option<&str>,
     setup: impl AsyncFnOnce(&Agent, &TestState) -> (Method, String, Option<Value>),
     between: impl AsyncFnOnce(&TestState),
@@ -175,55 +170,39 @@ fn restart(
     let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(second.scope(async || {
         let state = state(&second).await;
-        let mut live = (*state).clone();
-        if gap {
-            let nodes: Vec<_> = db::list_nodes(None, 200)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|n| n.name)
-                .collect();
-            let before = Utc::now() - TimeDelta::seconds(4 * ONLINE_WINDOW_SECS);
-            for node in &nodes {
-                db::record_heartbeat(node, "0.1.0", before).await.unwrap();
-            }
-            live.agents = Agents::listening_since(Utc::now());
-            laravel::task::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                for node in &nodes {
-                    db::record_heartbeat(node, "0.1.0", Utc::now())
-                        .await
-                        .unwrap();
-                }
-            });
-        }
         between(&state).await;
-        crate::operations::resume(&live).await.unwrap();
+        crate::operations::resume(&state).await.unwrap();
         let done = finished(&state, &id).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
         let runs = agent.runs();
         let mut orders: Vec<_> = runs.iter().map(|r| r.order.clone()).collect();
         orders.sort();
         orders.dedup();
         assert_eq!(orders.len(), runs.len(), "an order ran twice: {runs:?}");
-        assert!(
-            !agent.resent().is_empty(),
-            "the resumed job did not send its order again"
-        );
-        assert!(
-            db::operation_secret(id.parse().unwrap())
-                .await
-                .unwrap()
-                .is_none(),
-            "the finished Operation kept its secret"
-        );
-        assert!(
-            db::operation_plan(id.parse().unwrap())
-                .await
-                .unwrap()
-                .is_none(),
-            "the finished Operation kept its plan"
-        );
+        match after {
+            After::Resumed => {
+                assert_eq!(done["status"], "succeeded", "{done}");
+                assert!(
+                    !agent.resent().is_empty(),
+                    "the resumed job did not send its order again"
+                );
+            }
+            After::Interrupted => {
+                assert_eq!(done["status"], "failed", "{done}");
+                assert_eq!(done["error"], operations::interrupt::ERROR, "{done}");
+                assert!(
+                    agent.resent().is_empty(),
+                    "an interrupted short Operation sent its order again"
+                );
+            }
+        }
+        let steps: i64 = db::sql("SELECT COUNT(*) FROM operation_steps WHERE operation = ?1")
+            .unwrap()
+            .bind(&id)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(steps, 0, "the finished Operation kept its steps");
         check(done, runs).await;
     }));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -303,707 +282,6 @@ fn of(runs: &[Run], kind: &str) -> Vec<Value> {
         .filter(|r| r.kind == kind)
         .map(|r| r.params.clone())
         .collect()
-}
-
-/// The values the node wrote into `.env`, by key.
-fn written(params: &Value) -> Map<String, Value> {
-    params["environment"]["set"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|kv| (kv["key"].as_str().unwrap().to_owned(), kv["value"].clone()))
-        .collect()
-}
-
-#[test]
-fn database_user_create_resumes_with_the_password_its_operation_kept() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let body = json!({"username": "reader", "password": "reader-secret"});
-            (
-                Method::POST,
-                "/api/v1/database-connections/shop/users".into(),
-                Some(body),
-            )
-        },
-        async |_, runs| {
-            let sent = of(&runs, action::DATABASE_USER_CREATE);
-            assert_eq!(sent.len(), 1);
-            assert_eq!(sent[0]["address"], "10.0.0.7");
-            assert_eq!(sent[0]["root_password"], "admin-secret");
-            assert_eq!(sent[0]["password"], "reader-secret");
-            let d = ddb::get_database("shop").await.unwrap().unwrap();
-            let users = ddb::list_users(d.id).await.unwrap();
-            assert_eq!(users[0].username, "reader");
-            assert_eq!(users[0].password.as_str(), "reader-secret");
-            assert_operations_hold_none_of(&["reader-secret", "admin-secret"]).await;
-        },
-    );
-}
-
-#[test]
-fn database_server_create_resumes_with_the_stored_admin_password() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let body = json!({"slug": "pg2", "node": "db2"});
-            (Method::POST, "/api/v1/database-servers".into(), Some(body))
-        },
-        async |_, runs| {
-            let server = ddb::get_server("pg2").await.unwrap().unwrap();
-            assert_eq!(server.status, "active");
-            let password = ddb::admin_password(server.id).await.unwrap().unwrap();
-            let sent = of(&runs, action::DATABASE_SERVER_CREATE);
-            assert_eq!(sent[0]["password"], password.as_str());
-            assert_eq!(sent[0]["slug"], "pg2");
-            assert_operations_hold_none_of(&[password.as_str()]).await;
-        },
-    );
-}
-
-#[test]
-fn database_create_resumes_with_the_stored_owner_password() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let body = json!({"slug": "blog", "server": "pg"});
-            (
-                Method::POST,
-                "/api/v1/database-connections".into(),
-                Some(body),
-            )
-        },
-        async |_, runs| {
-            let d = ddb::get_database("blog").await.unwrap().unwrap();
-            assert_eq!(d.status, "active");
-            let sent = of(&runs, action::DATABASE_CREATE);
-            assert_eq!(sent[0]["address"], "10.0.0.7");
-            assert_eq!(sent[0]["root_password"], "admin-secret");
-            assert_eq!(sent[0]["password"], d.password.as_str());
-            // The create tags the owner with the record's attempt, the same one when it runs again.
-            let attempt = d.create_attempt.expect("a create attempt");
-            assert_eq!(attempt.len(), 32);
-            assert_eq!(sent[0]["attempt"], attempt);
-            assert_operations_hold_none_of(&[d.password.as_str(), "admin-secret"]).await;
-        },
-    );
-}
-
-#[test]
-fn database_destroy_resumes_and_removes_the_record() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            (
-                Method::DELETE,
-                "/api/v1/database-connections/shop".into(),
-                None,
-            )
-        },
-        async |_, runs| {
-            assert!(ddb::get_database("shop").await.unwrap().is_none());
-            let sent = &of(&runs, action::DATABASE_DESTROY)[0];
-            assert_eq!(sent["address"], "10.0.0.7");
-            assert_eq!(sent["root_password"], "admin-secret");
-            assert_eq!(sent["owner"], "shop");
-            assert_eq!(sent["users"], json!([]));
-            assert_eq!(sent["attempt"].as_str().map(str::len), Some(32));
-            // The create succeeded: a name Orbit cannot prove it made refuses the removal.
-            assert_eq!(sent["strict"], true);
-            assert_operations_hold_none_of(&["admin-secret"]).await;
-        },
-    );
-}
-
-#[test]
-fn database_destroy_after_a_failed_create_keeps_foreign_names() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let d = ddb::get_database("shop").await.unwrap().unwrap();
-            ddb::set_database_status(d.id, "failed", Utc::now())
-                .await
-                .unwrap();
-            (
-                Method::DELETE,
-                "/api/v1/database-connections/shop".into(),
-                None,
-            )
-        },
-        async |_, runs| {
-            assert!(ddb::get_database("shop").await.unwrap().is_none());
-            // The create failed (a name the server held, say): the node keeps what Orbit did not make.
-            assert_eq!(of(&runs, action::DATABASE_DESTROY)[0]["strict"], false);
-        },
-    );
-}
-
-#[test]
-fn websocket_app_create_resumes_with_the_stored_secret() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let body = json!({"name": "news"});
-            (Method::POST, "/api/v1/websocket-apps".into(), Some(body))
-        },
-        async |done, runs| {
-            let app = wdb::get("news").await.unwrap().unwrap();
-            let sent = of(&runs, action::WEBSOCKET_REGISTRY_APPLY);
-            assert_eq!(sent.len(), 1);
-            assert_eq!(sent[0]["check"]["secret"], app.secret.as_str());
-            assert_eq!(sent[0]["check"]["present"], true);
-            assert_eq!(done["result"]["nodes"][0]["node"], "n");
-            assert_operations_hold_none_of(&[app.secret.as_str()]).await;
-        },
-    );
-}
-
-#[test]
-fn websocket_app_destroy_resumes_with_the_secret_its_operation_kept() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            (Method::DELETE, "/api/v1/websocket-apps/chat".into(), None)
-        },
-        async |_, runs| {
-            assert!(wdb::get("chat").await.unwrap().is_none());
-            let sent = of(&runs, action::WEBSOCKET_REGISTRY_APPLY);
-            assert_eq!(
-                sent[0]["check"],
-                json!({"app_id": "chat-id", "key": "chat-key", "secret": "chat-secret", "present": false})
-            );
-            assert_operations_hold_none_of(&["chat-secret"]).await;
-        },
-    );
-}
-
-#[test]
-fn database_server_destroy_resumes_and_removes_the_server() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let id = ddb::upsert_server("pg2", "pgsql", "db2", "18", 5432, Utc::now())
-                .await
-                .unwrap()
-                .unwrap();
-            ddb::set_server_active(id, "10.0.0.8", None, Utc::now())
-                .await
-                .unwrap();
-            (Method::DELETE, "/api/v1/database-servers/pg2".into(), None)
-        },
-        async |_, runs| {
-            assert!(ddb::get_server("pg2").await.unwrap().is_none());
-            assert_eq!(
-                of(&runs, action::DATABASE_SERVER_DESTROY)[0],
-                json!({"driver": "pgsql", "slug": "pg2"})
-            );
-        },
-    );
-}
-
-#[test]
-fn websocket_app_rotate_resumes_with_both_secrets() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            (
-                Method::POST,
-                "/api/v1/websocket-apps/chat/rotate".into(),
-                None,
-            )
-        },
-        async |_, runs| {
-            let app = wdb::get("chat").await.unwrap().unwrap();
-            assert_ne!(app.secret.as_str(), "chat-secret");
-            let check = &of(&runs, action::WEBSOCKET_APP_ROTATE)[0]["check"];
-            assert_eq!(check["secret"], app.secret.as_str());
-            assert_eq!(check["previous_secret"], "chat-secret");
-            assert_operations_hold_none_of(&["chat-secret", app.secret.as_str()]).await;
-        },
-    );
-}
-
-/// An active custom proxy Route on `n`.
-async fn route() -> i64 {
-    let id = rdb::insert(
-        &rdb::NewRoute {
-            domain: "docs.orbit".into(),
-            publication: "private".into(),
-            node: "n".into(),
-            instance_id: None,
-            web_root: None,
-            upstream: Some("http://10.0.0.9:8080".into()),
-        },
-        Utc::now(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    rdb::set_status(id, "active", Utc::now()).await.unwrap();
-    id
-}
-
-#[test]
-fn route_create_resumes_and_activates_the_route() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let body =
-                json!({"domain": "docs.orbit", "node": "n", "upstream": "http://10.0.0.9:8080"});
-            (Method::POST, "/api/v1/routes".into(), Some(body))
-        },
-        async |done, runs| {
-            let id = done["input"]["route_id"].as_i64().unwrap();
-            assert_eq!(rdb::get(id).await.unwrap().unwrap().status, "active");
-            let sites = &of(&runs, action::ROUTE_CADDY_CONVERGE)[0]["sites"];
-            assert_eq!(sites[0]["domain"], "docs.orbit");
-        },
-    );
-}
-
-#[test]
-fn route_create_for_instance_resumes_and_records_domain_and_app_url() {
-    for held in [
-        action::ROUTE_CADDY_CONVERGE,
-        action::INSTANCE_SYNC_ENVIRONMENT,
-    ] {
-        restart(
-            false,
-            Some(held),
-            async |agent, _| {
-                let i = fleet(agent).await;
-                let body = json!({"domain": "shop.orbit", "instance_id": i});
-                (Method::POST, "/api/v1/routes".into(), Some(body))
-            },
-            async |_| {},
-            async |done, runs| {
-                let route_id = done["input"]["route_id"].as_i64().unwrap();
-                let inst_id = done["input"]["instance_id"].as_i64().unwrap();
-                assert_eq!(rdb::get(route_id).await.unwrap().unwrap().status, "active");
-                let inst = idb::get(inst_id).await.unwrap().unwrap();
-                assert_eq!(inst.domain.as_deref(), Some("shop.orbit"), "held={held}");
-                assert_eq!(
-                    inst.environment.get("APP_URL"),
-                    Some(&json!("https://shop.orbit")),
-                    "held={held}"
-                );
-                let syncs = of(&runs, action::INSTANCE_SYNC_ENVIRONMENT);
-                assert_eq!(syncs.len(), 1, "held={held}");
-                assert_eq!(
-                    syncs[0]["set"],
-                    json!([{"key": "APP_URL", "value": "https://shop.orbit"}]),
-                    "held={held}"
-                );
-            },
-        );
-    }
-}
-
-#[test]
-fn route_create_restart_of_failed_route_resumes_across_gateway_restart() {
-    for held in [
-        action::ROUTE_CADDY_CONVERGE,
-        action::INSTANCE_SYNC_ENVIRONMENT,
-    ] {
-        restart(
-            false,
-            Some(held),
-            async |agent, _| {
-                let i = fleet(agent).await;
-                let failed_id = rdb::insert(
-                    &rdb::NewRoute {
-                        domain: "shop.orbit".into(),
-                        publication: "private".into(),
-                        node: "n".into(),
-                        instance_id: Some(i),
-                        web_root: None,
-                        upstream: None,
-                    },
-                    Utc::now(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                rdb::set_status(failed_id, "failed", Utc::now())
-                    .await
-                    .unwrap();
-                let body = json!({"domain": "shop.orbit", "instance_id": i});
-                (Method::POST, "/api/v1/routes".into(), Some(body))
-            },
-            async |_| {},
-            async |done, runs| {
-                let route_id = done["input"]["route_id"].as_i64().unwrap();
-                let inst_id = done["input"]["instance_id"].as_i64().unwrap();
-                assert_eq!(
-                    rdb::for_instance(inst_id).await.unwrap().len(),
-                    1,
-                    "held={held}"
-                );
-                assert_eq!(rdb::get(route_id).await.unwrap().unwrap().status, "active");
-                let inst = idb::get(inst_id).await.unwrap().unwrap();
-                assert_eq!(inst.domain.as_deref(), Some("shop.orbit"), "held={held}");
-                assert_eq!(
-                    inst.environment.get("APP_URL"),
-                    Some(&json!("https://shop.orbit")),
-                    "held={held}"
-                );
-                let syncs = of(&runs, action::INSTANCE_SYNC_ENVIRONMENT);
-                assert_eq!(syncs.len(), 1, "held={held}");
-                assert_eq!(
-                    syncs[0]["set"],
-                    json!([{"key": "APP_URL", "value": "https://shop.orbit"}]),
-                    "held={held}"
-                );
-            },
-        );
-    }
-}
-
-#[test]
-fn route_destroy_resumes_and_removes_the_route() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let id = route().await;
-            (Method::DELETE, format!("/api/v1/routes/{id}"), None)
-        },
-        async |done, runs| {
-            let id = done["input"]["route_id"].as_i64().unwrap();
-            assert!(rdb::get(id).await.unwrap().is_none());
-            assert_eq!(
-                of(&runs, action::ROUTE_CADDY_CONVERGE)[0]["sites"],
-                json!([])
-            );
-        },
-    );
-}
-
-#[test]
-fn route_target_set_resumes_and_moves_the_route() {
-    restart_during(
-        async |agent| {
-            let first = fleet(agent).await;
-            let i = idb::get(first).await.unwrap().unwrap();
-            let second = idb::insert(
-                &idb::NewInstance {
-                    project_id: i.project_id,
-                    node: "n".into(),
-                    name: "feature".into(),
-                    branch: Some("feature".into()),
-                    root: None,
-                    domain: None,
-                    source_instance_id: None,
-                    environment: Map::new(),
-                },
-                Utc::now(),
-            )
-            .await
-            .unwrap();
-            idb::set_container(
-                second.id,
-                "instance-2",
-                "10.253.0.21",
-                "feature",
-                "abc",
-                Utc::now(),
-            )
-            .await
-            .unwrap();
-            idb::set_status(first, idb::status::FAILED, Utc::now())
-                .await
-                .unwrap();
-            idb::set_status(second.id, idb::status::ACTIVE, Utc::now())
-                .await
-                .unwrap();
-            let id = rdb::insert(
-                &rdb::NewRoute {
-                    domain: "shop.orbit".into(),
-                    publication: "private".into(),
-                    node: "n".into(),
-                    instance_id: Some(first),
-                    web_root: None,
-                    upstream: None,
-                },
-                Utc::now(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            rdb::set_status(id, "active", Utc::now()).await.unwrap();
-            let body = json!({"instance_id": second.id});
-            (
-                Method::PUT,
-                format!("/api/v1/routes/{id}/target"),
-                Some(body),
-            )
-        },
-        async |done, runs| {
-            let id = done["input"]["route_id"].as_i64().unwrap();
-            let target = done["input"]["instance_id"].as_i64().unwrap();
-            assert_eq!(
-                rdb::get(id).await.unwrap().unwrap().instance_id,
-                Some(target)
-            );
-            let moved = idb::get(target).await.unwrap().unwrap();
-            assert_eq!(moved.domain.as_deref(), Some("shop.orbit"));
-            assert_eq!(
-                moved.environment.get("APP_URL"),
-                Some(&json!("https://shop.orbit"))
-            );
-            let sites = &of(&runs, action::ROUTE_CADDY_CONVERGE)[0]["sites"];
-            assert!(
-                sites[0]["upstream"]
-                    .as_str()
-                    .unwrap()
-                    .contains("10.253.0.21")
-            );
-            let syncs = of(&runs, action::INSTANCE_SYNC_ENVIRONMENT);
-            assert_eq!(syncs.len(), 1);
-            assert_eq!(
-                syncs[0]["set"],
-                json!([{"key": "APP_URL", "value": "https://shop.orbit"}])
-            );
-        },
-    );
-}
-
-#[test]
-fn route_converge_resumes() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            route().await;
-            (
-                Method::POST,
-                "/api/v1/routes/converge".into(),
-                Some(json!({"node": "n"})),
-            )
-        },
-        async |_, runs| {
-            assert_eq!(of(&runs, action::ROUTE_CADDY_CONVERGE).len(), 1);
-        },
-    );
-}
-
-#[test]
-fn instance_database_add_resumes_with_the_stored_password() {
-    restart_during(
-        async |agent| {
-            let i = fleet(agent).await;
-            (
-                Method::PUT,
-                format!("/api/v1/instances/{i}/database-connections/shop"),
-                None,
-            )
-        },
-        async |done, runs| {
-            let i = done["input"]["instance_id"].as_i64().unwrap();
-            let sent = of(&runs, action::INSTANCE_CONNECTION_ENVIRONMENT);
-            assert_eq!(written(&sent[0])["DB_PASSWORD"], "owner-secret");
-            let env = idb::get(i).await.unwrap().unwrap().environment;
-            assert_eq!(env["DB_PASSWORD"], "owner-secret");
-            assert_eq!(ddb::targets(i).await.unwrap()[0].prefix, "DB");
-            assert_operations_hold_none_of(&["owner-secret"]).await;
-        },
-    );
-}
-
-#[test]
-fn instance_database_remove_resumes() {
-    restart_during(
-        async |agent| {
-            let i = fleet(agent).await;
-            let d = ddb::get_database("shop").await.unwrap().unwrap();
-            ddb::set_target(i, "DB", d.id, Utc::now()).await.unwrap();
-            let mut env = idb::get(i).await.unwrap().unwrap().environment;
-            env.insert("DB_PASSWORD".into(), json!("owner-secret"));
-            idb::set_environment(i, &env, Utc::now()).await.unwrap();
-            (
-                Method::DELETE,
-                format!("/api/v1/instances/{i}/database-connections/shop"),
-                None,
-            )
-        },
-        async |done, runs| {
-            let i = done["input"]["instance_id"].as_i64().unwrap();
-            assert_eq!(of(&runs, action::INSTANCE_CONNECTION_ENVIRONMENT).len(), 1);
-            assert!(ddb::targets(i).await.unwrap().is_empty());
-            let env = idb::get(i).await.unwrap().unwrap().environment;
-            assert!(!env.contains_key("DB_PASSWORD"));
-        },
-    );
-}
-
-#[test]
-fn instance_websocket_add_resumes_with_the_stored_secret() {
-    restart_during(
-        async |agent| {
-            let i = fleet(agent).await;
-            (
-                Method::PUT,
-                format!("/api/v1/instances/{i}/websocket-apps/chat"),
-                None,
-            )
-        },
-        async |done, runs| {
-            let i = done["input"]["instance_id"].as_i64().unwrap();
-            let sent = of(&runs, action::INSTANCE_CONNECTION_ENVIRONMENT);
-            assert_eq!(written(&sent[0])["REVERB_APP_SECRET"], "chat-secret");
-            let env = idb::get(i).await.unwrap().unwrap().environment;
-            assert_eq!(env["REVERB_APP_SECRET"], "chat-secret");
-            assert!(wdb::target(i).await.unwrap().is_some());
-            assert_operations_hold_none_of(&["chat-secret"]).await;
-        },
-    );
-}
-
-#[test]
-fn instance_websocket_remove_resumes() {
-    restart_during(
-        async |agent| {
-            let i = fleet(agent).await;
-            let app = wdb::get("chat").await.unwrap().unwrap();
-            wdb::set_target(i, app.id, Utc::now()).await.unwrap();
-            (
-                Method::DELETE,
-                format!("/api/v1/instances/{i}/websocket-apps/chat"),
-                None,
-            )
-        },
-        async |done, runs| {
-            let i = done["input"]["instance_id"].as_i64().unwrap();
-            assert_eq!(of(&runs, action::INSTANCE_CONNECTION_ENVIRONMENT).len(), 1);
-            assert!(wdb::target(i).await.unwrap().is_none());
-        },
-    );
-}
-
-#[test]
-fn role_remove_resumes_and_deletes_the_role() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            (
-                Method::DELETE,
-                "/api/v1/nodes/db2/roles/database".into(),
-                Some(json!({"force": true})),
-            )
-        },
-        async |_, runs| {
-            assert_eq!(of(&runs, action::ROLE_REMOVE)[0]["role"], "database");
-            assert!(db::get_role("db2", "database").await.unwrap().is_none());
-        },
-    );
-}
-
-/// Node `lone` (10.0.0.9) with role vpn, online with the agent's seal key; no Instance or server on it.
-async fn lone(agent: &Agent) {
-    let now = Utc::now();
-    db::insert_node("lone", "10.0.0.9", &[], now).await.unwrap();
-    db::set_role("lone", "vpn", "active", now).await.unwrap();
-    db::record_seal_key("lone", &agent.seal_key("lone"))
-        .await
-        .unwrap();
-    db::record_heartbeat("lone", "0.1.0", now).await.unwrap();
-}
-
-#[test]
-fn role_add_resumed_after_a_long_gap_waits_for_the_next_heartbeat() {
-    restart_after_gap_during(
-        async |agent| {
-            lone(agent).await;
-            (
-                Method::POST,
-                "/api/v1/nodes/lone/roles".into(),
-                Some(json!({"role": "app-prod"})),
-            )
-        },
-        async |_, runs| {
-            assert_eq!(of(&runs, action::ROLE_ADD)[0]["role"], "app-prod");
-            let role = db::get_role("lone", "app-prod").await.unwrap().unwrap();
-            assert_eq!(role.status, "active");
-        },
-    );
-}
-
-#[test]
-fn role_remove_resumed_after_a_long_gap_waits_for_the_next_heartbeat() {
-    restart_after_gap_during(
-        async |agent| {
-            lone(agent).await;
-            db::set_role("lone", "app-prod", "active", Utc::now())
-                .await
-                .unwrap();
-            (
-                Method::DELETE,
-                "/api/v1/nodes/lone/roles/app-prod".into(),
-                Some(json!({"force": true})),
-            )
-        },
-        async |_, runs| {
-            assert_eq!(of(&runs, action::ROLE_REMOVE)[0]["role"], "app-prod");
-            assert!(db::get_role("lone", "app-prod").await.unwrap().is_none());
-        },
-    );
-}
-
-#[test]
-fn node_remove_resumed_after_a_long_gap_contacts_the_live_agent() {
-    restart_after_gap_during(
-        async |agent| {
-            lone(agent).await;
-            // The vpn role refuses a node's removal (node.vpn_removal_forbidden).
-            db::delete_role("lone", "vpn").await.unwrap();
-            (Method::DELETE, "/api/v1/nodes/lone".into(), None)
-        },
-        async |done, runs| {
-            assert_eq!(done["result"]["contacted"], true, "{done}");
-            assert_eq!(of(&runs, action::NODE_REMOVE).len(), 1);
-            assert!(db::get_node("lone").await.unwrap().is_none());
-        },
-    );
-}
-
-/// The restart comes after the Routes were withdrawn and deleted, while the agent destroys the container: the resumed
-/// job finds no Route and sends no `route.caddy_converge`, and its `instance.destroy` still gets its own result.
-#[test]
-fn instance_destroy_resumes_after_its_routes_went() {
-    restart(
-        false,
-        Some(action::INSTANCE_DESTROY),
-        async |agent, _| {
-            let i = fleet(agent).await;
-            let route = rdb::insert(
-                &rdb::NewRoute {
-                    domain: "shop.orbit".into(),
-                    publication: "private".into(),
-                    node: "n".into(),
-                    instance_id: Some(i),
-                    web_root: None,
-                    upstream: None,
-                },
-                Utc::now(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            rdb::set_status(route, "active", Utc::now()).await.unwrap();
-            (Method::DELETE, format!("/api/v1/instances/{i}"), None)
-        },
-        async |_| {},
-        async |done, runs| {
-            let i = done["input"]["instance_id"].as_i64().unwrap();
-            assert_eq!(of(&runs, action::ROUTE_CADDY_CONVERGE).len(), 1);
-            let destroyed: Vec<_> = runs
-                .iter()
-                .filter(|r| r.kind == action::INSTANCE_DESTROY)
-                .collect();
-            assert_eq!(destroyed.len(), 1, "{runs:?}");
-            assert_eq!(destroyed[0].params["instance_id"], i);
-            assert!(idb::get(i).await.unwrap().is_none());
-        },
-    );
 }
 
 /// A node that stays silent is offline once heartbeat intake has run the online window, and not before.
@@ -1277,7 +555,7 @@ fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
         ddb::set_server_active(server.id, "10.0.0.7", None, Utc::now())
             .await
             .unwrap();
-        // A Gateway that stopped after it stored a plan with no work.
+        // A Gateway that stopped after it recorded a plan with no work.
         let op = crate::operations::record(
             "n",
             crate::operations::kind::NODE_CONVERGE,
@@ -1286,7 +564,7 @@ fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
         .await
         .unwrap();
         let empty = json!({"work": {"roles": [], "tools": [], "unchanged": ["role:app-dev"]}, "observed_at": null});
-        db::put_operation_plan(op.id, &json!({"nodes": {"n": empty}}))
+        db::put_operation_step(op.id, "plan", &json!({"nodes": {"n": empty}}), Utc::now())
             .await
             .unwrap();
         crate::operations::resume(&state).await.unwrap();
@@ -1334,7 +612,7 @@ fn a_resumed_converge_without_a_report_fails_rather_than_drop_a_rebind() {
         .await
         .unwrap();
         let empty = json!({"work": {"roles": [], "tools": [], "unchanged": ["role:app-dev"]}, "observed_at": null});
-        db::put_operation_plan(op.id, &json!({"nodes": {"n": empty}}))
+        db::put_operation_step(op.id, "plan", &json!({"nodes": {"n": empty}}), Utc::now())
             .await
             .unwrap();
         crate::operations::resume(&state).await.unwrap();
@@ -1394,175 +672,6 @@ fn node_converge_names_each_database_server_with_its_status() {
         );
     }));
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn tool_install_resumes_and_installs_the_tool() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let body = json!({"node": "n", "manager": "apt", "package": "jq"});
-            (Method::POST, "/api/v1/tools".into(), Some(body))
-        },
-        async |done, runs| {
-            let id = done["input"]["tool_id"].as_i64().unwrap();
-            assert_eq!(of(&runs, action::TOOL_INSTALL)[0]["package"], "jq");
-            let tool = tdb::get(id).await.unwrap().unwrap();
-            assert_eq!(tool.status, "installed");
-            assert_eq!(tool.installed_version.as_deref(), Some("1.0"));
-        },
-    );
-}
-
-#[test]
-fn an_agent_tool_update_resumes_and_waits_for_the_swap_again() {
-    let release = json!({"url": "https://example.com/orbit-agent.tar.gz", "sha256": "a".repeat(64),
-        "source": "orbit-agent/orbit-agent"});
-    restart_with(
-        async |agent, _| {
-            fleet(agent).await;
-            let id = tdb::find("n", "agent", "orbit-agent")
-                .await
-                .unwrap()
-                .unwrap()
-                .id;
-            let body = json!({"desired_version": "v2", "release": release});
-            (
-                Method::POST,
-                format!("/api/v1/tools/{id}/update"),
-                Some(body),
-            )
-        },
-        // The heartbeat after the swap reaches only the new Gateway.
-        async |state| {
-            state.agents.record(orbit_proto::Heartbeat {
-                node: "n".into(),
-                version: "0.1.0".into(),
-                started_at: Utc::now(),
-                sent_at: Utc::now(),
-                runtime_version: Some("v2".into()),
-                sha256: None,
-                install: Some(orbit_proto::InstallRecord {
-                    id: SWAP.parse().unwrap(),
-                    version: "v2".into(),
-                    previous: "v1".into(),
-                    outcome: orbit_proto::InstallOutcome::Installed,
-                    error: None,
-                    at: Utc::now(),
-                }),
-                seal_key: String::new(),
-            })
-        },
-        async |done, runs| {
-            assert_eq!(of(&runs, action::TOOL_UPDATE).len(), 1);
-            assert_eq!(done["result"]["installed_version"], "v2");
-            let tool = tdb::find("n", "agent", "orbit-agent")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(tool.status, "installed");
-            assert_eq!(tool.installed_version.as_deref(), Some("v2"));
-        },
-    );
-}
-
-#[test]
-fn tool_remove_resumes_and_deletes_the_tool() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let id = wanted("jq").await;
-            tdb::set_installed(id, Some("1.0"), Utc::now())
-                .await
-                .unwrap();
-            (Method::DELETE, format!("/api/v1/tools/{id}"), None)
-        },
-        async |done, runs| {
-            let id = done["input"]["tool_id"].as_i64().unwrap();
-            assert_eq!(of(&runs, action::TOOL_REMOVE)[0]["package"], "jq");
-            assert!(tdb::get(id).await.unwrap().is_none());
-        },
-    );
-}
-
-#[test]
-fn tool_converge_resumes() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            wanted("jq").await;
-            (Method::POST, "/api/v1/nodes/n/tools/converge".into(), None)
-        },
-        async |_, runs| {
-            assert_eq!(of(&runs, action::TOOL_CONVERGE).len(), 1);
-            let jq = tdb::find("n", "apt", "jq").await.unwrap().unwrap();
-            assert_eq!(jq.status, "installed");
-        },
-    );
-}
-
-#[test]
-fn apt_repository_add_resumes_with_the_stored_login() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let definition = json!({
-                "uris": ["https://cli.github.com/packages"],
-                "suites": ["stable"],
-                "components": ["main"],
-                "signing_key": {"url": "https://cli.github.com/packages/githubcli-archive-keyring.gpg",
-                    "fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567"},
-                "auth": {"login": "deploy", "password": "repo-secret"},
-            });
-            let body = json!({"node": "n", "name": "github-cli", "definition": definition});
-            (Method::POST, "/api/v1/apt-repositories".into(), Some(body))
-        },
-        async |_, runs| {
-            let sent = of(&runs, action::TOOL_APT_REPOSITORY_ADD);
-            assert_eq!(sent.len(), 1);
-            assert_eq!(sent[0]["repository"]["auth"]["password"], "repo-secret");
-            let repo = tdb::find_repository("n", "github-cli")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(repo.status, "ready");
-            assert_operations_hold_none_of(&["repo-secret"]).await;
-        },
-    );
-}
-
-#[test]
-fn apt_repository_remove_resumes_and_deletes_the_repository() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            let definition =
-                json!({"uris": ["https://cli.github.com/packages"], "suites": ["stable"]});
-            let repo = tdb::upsert_repository("n", "github-cli", &definition, None, Utc::now())
-                .await
-                .unwrap();
-            tdb::set_repository_status(repo.id, "ready", None, Utc::now())
-                .await
-                .unwrap();
-            (
-                Method::DELETE,
-                format!("/api/v1/apt-repositories/{}", repo.id),
-                None,
-            )
-        },
-        async |_, runs| {
-            assert_eq!(
-                of(&runs, action::TOOL_APT_REPOSITORY_REMOVE)[0]["name"],
-                "github-cli"
-            );
-            assert!(
-                tdb::find_repository("n", "github-cli")
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-        },
-    );
 }
 
 /// What a node.add across a Gateway restart came to.
@@ -1860,10 +969,10 @@ fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Finding 1 resume: resumed `node.add` and `node.remove` operations reclaim the per-node lock,
-/// refusing concurrent mutations on that node with `409 operation.target_busy`.
+/// A resumed `node.add` reclaims the per-node lock, refusing concurrent mutations on that node with
+/// `409 operation.target_busy`.
 #[test]
-fn resumed_node_add_and_node_remove_hold_per_node_lock() {
+fn resumed_node_add_holds_the_per_node_lock() {
     let dir = std::env::temp_dir().join(format!(
         "orbit-gateway-resume-lock-{}",
         uuid::Uuid::new_v4()
@@ -1929,387 +1038,15 @@ fn resumed_node_add_and_node_remove_hold_per_node_lock() {
         assert_eq!(res["error"]["code"], "operation.target_busy");
     }));
 
-    // Release node.setup and finish node.add on a third Gateway instance, then start a held node.remove.
+    // Release node.setup and finish node.add on a third Gateway instance.
     agent.hold(false);
     let third = app();
-    let remove_id = laravel::testing::__run(third.scope(async || {
+    laravel::testing::__run(third.scope(async || {
         let state = state(&third).await;
         crate::operations::resume(&state).await.unwrap();
         agent_heartbeat(&agent).await;
         let done = finished(&state, &add_id).await;
         assert_eq!(done["status"], "succeeded", "{done}");
-
-        agent.hold_kind(action::NODE_REMOVE);
-        let (status, res) = call(
-            &state,
-            Method::DELETE,
-            "/api/v1/nodes/n",
-            Some(json!({"force": true})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let remove_id = res["data"]["id"].as_str().unwrap().to_owned();
-        for _ in 0..500 {
-            if agent.runs().iter().any(|r| r.kind == action::NODE_REMOVE) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(agent.runs().iter().any(|r| r.kind == action::NODE_REMOVE));
-        remove_id
-    }));
-
-    // Resume node.remove while agent still holds node.remove: role:add gateway refuses 409 operation.target_busy.
-    let fourth = app();
-    laravel::testing::__run(fourth.scope(async || {
-        let state = state(&fourth).await;
-        crate::operations::resume(&state).await.unwrap();
-        agent_heartbeat(&agent).await;
-
-        let (status, res) = call(
-            &state,
-            Method::POST,
-            "/api/v1/nodes/n/roles",
-            Some(json!({"role": "gateway"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{res}");
-        assert_eq!(res["error"]["code"], "operation.target_busy");
-        assert!(db::get_role("n", "gateway").await.unwrap().is_none());
-    }));
-
-    // Release node.remove and finish on a fifth Gateway instance: node is removed.
-    agent.hold(false);
-    let fifth = app();
-    laravel::testing::__run(fifth.scope(async || {
-        let state = state(&fifth).await;
-        crate::operations::resume(&state).await.unwrap();
-        agent_heartbeat(&agent).await;
-        let done = finished(&state, &remove_id).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert!(db::get_node("n").await.unwrap().is_none());
-    }));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn instance_setup_resumes_from_operation_secret_without_plaintext_commands_in_params() {
-    let secret = "setup-resume-secret-token-42";
-    restart_during(
-        async |agent| {
-            let id = fleet(agent).await;
-            let p = crate::db::projects::get_project("shop")
-                .await
-                .unwrap()
-                .unwrap();
-            idb::save_setup_steps(
-                p.id,
-                &[idb::SetupStep {
-                    name: "auth".into(),
-                    command: format!("export TOKEN={secret} && composer install"),
-                    timeout_seconds: 240,
-                    inputs: vec!["composer.lock".into()],
-                }],
-            )
-            .await
-            .unwrap();
-            (Method::POST, format!("/api/v1/instances/{id}/setup"), None)
-        },
-        async |done, runs| {
-            let sent = of(&runs, action::INSTANCE_SETUP);
-            assert_eq!(sent.len(), 1);
-            assert_eq!(
-                sent[0]["steps"][0]["command"],
-                format!("export TOKEN={secret} && composer install")
-            );
-            assert!(!done.to_string().contains(secret), "{done}");
-            assert!(!done.to_string().contains("composer install"), "{done}");
-            assert_operations_hold_none_of(&[secret, "composer install"]).await;
-        },
-    );
-}
-
-#[test]
-fn instance_setup_refuses_steps_changed_during_gateway_restart() {
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-gateway-setup-changed-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(answer);
-
-    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    let id = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let state = state(&first).await;
-        let inst = fleet(&agent).await;
-        let p = crate::db::projects::get_project("shop")
-            .await
-            .unwrap()
-            .unwrap();
-        idb::save_setup_steps(
-            p.id,
-            &[idb::SetupStep {
-                name: "auth".into(),
-                command: "echo initial-secret-1".into(),
-                timeout_seconds: 240,
-                inputs: vec![],
-            }],
-        )
-        .await
-        .unwrap();
-        agent.hold(true);
-        let (st, res) = call(
-            &state,
-            Method::POST,
-            &format!("/api/v1/instances/{inst}/setup"),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
-        let id = res["data"]["id"].as_str().unwrap().to_owned();
-        for _ in 0..200 {
-            if agent
-                .runs()
-                .iter()
-                .any(|r| r.kind == action::INSTANCE_SETUP)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        // Change the Project's setup steps before the second Gateway resumes.
-        idb::save_setup_steps(
-            p.id,
-            &[idb::SetupStep {
-                name: "auth".into(),
-                command: "echo changed-secret-2".into(),
-                timeout_seconds: 240,
-                inputs: vec![],
-            }],
-        )
-        .await
-        .unwrap();
-        id
-    }));
-
-    agent.hold(false);
-    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    laravel::testing::__run(second.scope(async || {
-        let state = state(&second).await;
-        operations::resume(&state).await.unwrap();
-        let done = finished(&state, &id).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert!(
-            done["error"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("instance.step_not_admitted:"),
-            "{done}"
-        );
-        assert_operations_hold_none_of(&["initial-secret-1", "changed-secret-2"]).await;
-    }));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-async fn second_shop_instance(name: &str) -> i64 {
-    let p = crate::db::projects::get_project("shop")
-        .await
-        .unwrap()
-        .unwrap();
-    let now = Utc::now();
-    let i = idb::insert(
-        &idb::NewInstance {
-            project_id: p.id,
-            node: "n".into(),
-            name: name.into(),
-            branch: Some(name.into()),
-            root: None,
-            domain: None,
-            source_instance_id: None,
-            environment: serde_json::Map::new(),
-        },
-        now,
-    )
-    .await
-    .unwrap();
-    idb::set_status(i.id, idb::status::ACTIVE, now)
-        .await
-        .unwrap();
-    i.id
-}
-
-#[test]
-fn websocket_rotate_rollout_answers_each_instance_from_its_own_step_after_restart() {
-    let inst1_cell = Arc::new(std::sync::Mutex::new(0i64));
-    let inst2_cell = Arc::new(std::sync::Mutex::new(0i64));
-    let i1_setup = Arc::clone(&inst1_cell);
-    let i2_setup = Arc::clone(&inst2_cell);
-    let i1_between = Arc::clone(&inst1_cell);
-    let i2_between = Arc::clone(&inst2_cell);
-    let i1_check = Arc::clone(&inst1_cell);
-    let i2_check = Arc::clone(&inst2_cell);
-    restart(
-        false,
-        Some(action::INSTANCE_CONNECTION_ENVIRONMENT),
-        async move |agent, _| {
-            let i1 = fleet(agent).await;
-            let i2 = second_shop_instance("feat").await;
-            *i1_setup.lock().unwrap() = i1;
-            *i2_setup.lock().unwrap() = i2;
-            let app = wdb::get("chat").await.unwrap().unwrap();
-            wdb::set_target(i1, app.id, Utc::now()).await.unwrap();
-            (
-                Method::POST,
-                "/api/v1/websocket-apps/chat/rotate".into(),
-                None,
-            )
-        },
-        async move |_| {
-            // Simulate live attachment list shifting before resume: i1 leaves and i2 becomes the
-            // first item in attached_instance_ids. With counted ids, i2 would get `.0` and receive
-            // i1's journaled Ok without ever running on the agent.
-            let app = wdb::get("chat").await.unwrap().unwrap();
-            let i1 = *i1_between.lock().unwrap();
-            let i2 = *i2_between.lock().unwrap();
-            wdb::delete_target(i1, app.id).await.unwrap();
-            wdb::set_target(i2, app.id, Utc::now()).await.unwrap();
-        },
-        async move |done, runs| {
-            let op_id = done["id"].as_str().unwrap();
-            let i1 = *i1_check.lock().unwrap();
-            let i2 = *i2_check.lock().unwrap();
-            let app = wdb::get("chat").await.unwrap().unwrap();
-            let env_runs: Vec<&Run> = runs
-                .iter()
-                .filter(|r| r.kind == action::INSTANCE_CONNECTION_ENVIRONMENT)
-                .collect();
-            assert_eq!(env_runs.len(), 2, "both instances must run: {env_runs:?}");
-            let r1 = env_runs
-                .iter()
-                .find(|r| r.params["instance_id"] == i1)
-                .expect("instance 1 ran before restart");
-            let r2 = env_runs
-                .iter()
-                .find(|r| r.params["instance_id"] == i2)
-                .expect("instance 2 ran after restart");
-            assert_eq!(
-                r1.order,
-                format!("{op_id}.instance.connection-environment.instance-{i1}")
-            );
-            assert_eq!(
-                r2.order,
-                format!("{op_id}.instance.connection-environment.instance-{i2}")
-            );
-            assert_eq!(
-                written(&r2.params)["REVERB_APP_SECRET"],
-                app.secret.as_str()
-            );
-        },
-    );
-}
-
-#[test]
-fn conn_pairing_revoke_answers_each_instance_from_its_own_step_after_restart() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-revoke-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(|kind, params| {
-        Ok(match kind {
-            action::CONN_SESSION_REVOKE => json!({"revoked": params["subjects"], "absent": []}),
-            _ => json!({}),
-        })
-    });
-
-    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    let (op_id, i1, i2) = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let state = state(&first).await;
-        let i1 = fleet(&agent).await;
-        let i2 = second_shop_instance("feat").await;
-        let now = Utc::now();
-        let h1 = crate::db::conn::insert_issuing(i1, "consumer", "subj-1", now)
-            .await
-            .unwrap();
-        let h2 = crate::db::conn::insert_issuing(i2, "consumer", "subj-2", now)
-            .await
-            .unwrap();
-        crate::db::conn::mark_held_revoking(h1, now).await.unwrap();
-        crate::db::conn::mark_held_revoking(h2, now).await.unwrap();
-
-        agent.hold_kind(action::CONN_SESSION_REVOKE);
-        let op = operations::start(
-            &state,
-            "n",
-            operations::conn::REVOKE,
-            json!({"consumer": "consumer", "serving": "n"}),
-            move |st| operations::conn::pairing_revoke(st, "consumer".into(), "n".into()),
-        )
-        .await
-        .unwrap();
-        let id = op.id.to_string();
-        for _ in 0..200 {
-            if agent
-                .runs()
-                .iter()
-                .any(|r| r.kind == action::CONN_SESSION_REVOKE && r.params["instance_id"] == i1)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            agent
-                .runs()
-                .iter()
-                .any(|r| r.kind == action::CONN_SESSION_REVOKE && r.params["instance_id"] == i1),
-            "instance 1 revoke never reached the agent"
-        );
-        // Simulate instance 1's delete_held completing just before the Gateway crashed, so on
-        // resume revoking_instances returns only [i2].
-        crate::db::conn::delete_held(&[h1]).await.unwrap();
-        (id, i1, i2)
-    }));
-
-    agent.hold(false);
-    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    laravel::testing::__run(second.scope(async || {
-        let state = state(&second).await;
-        operations::resume(&state).await.unwrap();
-        let done = finished(&state, &op_id).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        let revokes: Vec<Run> = agent
-            .runs()
-            .into_iter()
-            .filter(|r| r.kind == action::CONN_SESSION_REVOKE)
-            .collect();
-        assert_eq!(revokes.len(), 2, "both instances must revoke: {revokes:?}");
-        let r1 = revokes
-            .iter()
-            .find(|r| r.params["instance_id"] == i1)
-            .expect("instance 1 revoked");
-        let r2 = revokes
-            .iter()
-            .find(|r| r.params["instance_id"] == i2)
-            .expect("instance 2 revoked after restart");
-        assert_eq!(
-            r1.order,
-            format!("{op_id}.conn.session-revoke.instance-{i1}")
-        );
-        assert_eq!(
-            r2.order,
-            format!("{op_id}.conn.session-revoke.instance-{i2}")
-        );
-        assert_eq!(r2.params["subjects"], json!(["subj-2"]));
-        assert!(
-            crate::db::conn::revoking_instances("consumer", "n")
-                .await
-                .unwrap()
-                .is_empty()
-        );
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -2476,198 +1213,6 @@ fn online_node_remove_keeps_node_and_records_when_a_role_removal_refuses() {
         assert!(
             !db::node_removal::claimed("n").await.unwrap(),
             "removal claim released on failure"
-        );
-    }));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Resuming `node.remove` after a Gateway restart while a `role.remove` is in flight waits for
-/// that role under `<op>.role.remove.<role>`, then removes the remaining roles and sends
-/// `node.remove`.
-#[test]
-fn node_remove_resumes_role_removal_in_flight_and_finishes_remaining_steps() {
-    restart(
-        false,
-        Some(action::ROLE_REMOVE),
-        async |agent, _| {
-            seed_online_node_with_roles(agent, &[("app-dev", "active"), ("websocket", "active")])
-                .await;
-            (
-                Method::DELETE,
-                "/api/v1/nodes/n".into(),
-                Some(json!({"force": true})),
-            )
-        },
-        async |_| {},
-        async |done, runs| {
-            let id = done["id"].as_str().unwrap();
-            assert_eq!(done["result"]["contacted"], true, "{done}");
-            assert_eq!(
-                done["result"]["roles_removed"],
-                json!(["app-dev", "websocket"]),
-                "{done}"
-            );
-            assert!(db::get_node("n").await.unwrap().is_none());
-            let orders: Vec<&str> = runs.iter().map(|r| r.order.as_str()).collect();
-            assert_eq!(
-                orders,
-                [
-                    format!("{id}.role.remove.app-dev"),
-                    format!("{id}.role.remove.websocket"),
-                    format!("{id}.node.remove.0"),
-                ]
-            );
-        },
-    );
-}
-
-/// Resuming `node.remove` after all role removals finished skips every recorded role step and
-/// continues directly at `node.remove`.
-#[test]
-fn node_remove_resumes_at_node_remove_after_role_steps_completed() {
-    let dir =
-        std::env::temp_dir().join(format!("orbit-node-remove-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(answer);
-
-    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    let id = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let state = state(&first).await;
-        seed_online_node_with_roles(&agent, &[("app-dev", "active"), ("websocket", "active")])
-            .await;
-        agent.hold_kind(action::NODE_REMOVE);
-        let (status, res) = call(
-            &state,
-            Method::DELETE,
-            "/api/v1/nodes/n",
-            Some(json!({"force": true})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let id = res["data"]["id"].as_str().unwrap().to_owned();
-        let reached = || {
-            agent
-                .runs()
-                .iter()
-                .any(|r| r.order.starts_with(&id) && r.kind == action::NODE_REMOVE)
-        };
-        for _ in 0..200 {
-            if reached() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            reached(),
-            "node.remove was never reached: {:?}",
-            agent.runs()
-        );
-        let op_id: uuid::Uuid = id.parse().unwrap();
-        assert!(
-            db::operation_step(op_id, "role.remove.app-dev")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            db::operation_step(op_id, "role.remove.websocket")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        id
-    }));
-    agent.hold(false);
-
-    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    laravel::testing::__run(second.scope(async || {
-        let state = state(&second).await;
-        crate::operations::resume(&state).await.unwrap();
-        let done = finished(&state, &id).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert_eq!(done["result"]["contacted"], true, "{done}");
-        assert_eq!(
-            done["result"]["roles_removed"],
-            json!(["app-dev", "websocket"]),
-            "{done}"
-        );
-        assert!(db::get_node("n").await.unwrap().is_none());
-        // Neither completed role step was sent again after restart; only node.remove was resent.
-        assert_eq!(agent.resent(), [format!("{id}.node.remove.0")]);
-        let orders: Vec<String> = agent.runs().into_iter().map(|r| r.order).collect();
-        assert_eq!(
-            orders,
-            [
-                format!("{id}.role.remove.app-dev"),
-                format!("{id}.role.remove.websocket"),
-                format!("{id}.node.remove.0"),
-            ]
-        );
-    }));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Resuming `node.remove` when the first role step already completed continues at the second role
-/// without resending the first role, then finishes with `node.remove`.
-#[test]
-fn node_remove_resumes_at_second_role_when_first_role_step_is_recorded() {
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-node-remove-mid-role-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(answer);
-
-    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let state = state(&app).await;
-        seed_online_node_with_roles(&agent, &[("app-dev", "active"), ("websocket", "active")])
-            .await;
-
-        let op = crate::operations::record(
-            "n",
-            crate::operations::kind::NODE_REMOVE,
-            json!({"offline": false, "force": true}),
-        )
-        .await
-        .unwrap();
-        db::node_removal::claim("n", false, Utc::now())
-            .await
-            .unwrap();
-        db::put_operation_step(
-            op.id,
-            "role.remove.app-dev",
-            &json!({"role": "app-dev", "removed": true}),
-            Utc::now(),
-        )
-        .await
-        .unwrap();
-
-        crate::operations::resume(&state).await.unwrap();
-        let id = op.id.to_string();
-        let done = finished(&state, &id).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert_eq!(done["result"]["contacted"], true, "{done}");
-        assert_eq!(
-            done["result"]["roles_removed"],
-            json!(["app-dev", "websocket"]),
-            "{done}"
-        );
-        assert!(db::get_node("n").await.unwrap().is_none());
-
-        let orders: Vec<String> = agent.runs().into_iter().map(|r| r.order).collect();
-        assert_eq!(
-            orders,
-            [
-                format!("{id}.role.remove.websocket"),
-                format!("{id}.node.remove.0"),
-            ]
         );
     }));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -2905,317 +1450,6 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
                 .await
                 .unwrap()
                 .is_none()
-        );
-    }));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Finding 2 regression test: a `route.update` whose rollback is cut short by a Gateway restart
-/// continues the rollback, keeps the previous domain and `APP_URL`, never replays the forward path,
-/// and reports `failed`.
-#[test]
-fn route_update_resumed_mid_rollback_finishes_rollback_restores_route_and_fails() {
-    static FAIL_ENV_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    FAIL_ENV_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
-
-    fn route_update_answer(kind: &str, params: &Value) -> Result<Value, String> {
-        if kind == action::INSTANCE_SYNC_ENVIRONMENT
-            && FAIL_ENV_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err("env write failed".into());
-        }
-        answer(kind, params)
-    }
-
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-route-update-mid-rollback-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(route_update_answer);
-
-    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    let (op_id, inst_id, route_id) = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let state = state(&first).await;
-        let inst_id = fleet(&agent).await;
-        let now = Utc::now();
-        idb::rename(inst_id, None, Some("old.orbit"), now)
-            .await
-            .unwrap();
-        idb::put_environment(inst_id, "APP_URL", &json!("https://old.orbit"))
-            .await
-            .unwrap();
-        let route_id = rdb::insert(
-            &rdb::NewRoute {
-                domain: "old.orbit".into(),
-                publication: "private".into(),
-                node: "n".into(),
-                instance_id: Some(inst_id),
-                web_root: None,
-                upstream: None,
-            },
-            now,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        rdb::set_status(route_id, "active", now).await.unwrap();
-
-        // Hold the 2nd ROUTE_CADDY_CONVERGE (the rollback converge putting old.orbit back).
-        agent.hold_nth_kind(action::ROUTE_CADDY_CONVERGE, 2);
-        let (status, res) = call(
-            &state,
-            Method::PATCH,
-            &format!("/api/v1/routes/{route_id}"),
-            Some(json!({"domain": "new.orbit"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let op_id = res["data"]["id"].as_str().unwrap().to_owned();
-
-        let reached = || {
-            agent
-                .runs()
-                .iter()
-                .filter(|r| r.order.starts_with(&op_id) && r.kind == action::ROUTE_CADDY_CONVERGE)
-                .count()
-                >= 2
-        };
-        for _ in 0..200 {
-            if reached() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            reached(),
-            "route.update never reached rollback converge: {:?}",
-            agent.runs()
-        );
-        let uuid: uuid::Uuid = op_id.parse().unwrap();
-        assert!(
-            db::operation_step(uuid, "rollback.start")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            db::operation_step(uuid, "rollback.record")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        (op_id, inst_id, route_id)
-    }));
-    agent.hold(false);
-
-    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    laravel::testing::__run(second.scope(async || {
-        let state = state(&second).await;
-        crate::operations::resume(&state).await.unwrap();
-        let done = finished(&state, &op_id).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert!(
-            done["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("route.app_url_failed"),
-            "{done}"
-        );
-
-        let route = rdb::get(route_id).await.unwrap().unwrap();
-        assert_eq!(route.domain, "old.orbit");
-        let inst = idb::get(inst_id).await.unwrap().unwrap();
-        assert_eq!(inst.domain.as_deref(), Some("old.orbit"));
-        assert_eq!(
-            inst.environment.get("APP_URL"),
-            Some(&json!("https://old.orbit"))
-        );
-
-        // Only the rollback converge was resent after restart; forward converge & env sync were not.
-        assert_eq!(
-            agent.resent(),
-            [format!("{op_id}.route.caddy-converge.rollback")]
-        );
-        let converges: Vec<_> = agent
-            .runs()
-            .into_iter()
-            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-            .collect();
-        assert_eq!(converges.len(), 2, "{converges:?}");
-        assert_eq!(
-            converges[0].order,
-            format!("{op_id}.route.caddy-converge.forward")
-        );
-        assert_eq!(
-            converges[1].order,
-            format!("{op_id}.route.caddy-converge.rollback")
-        );
-        assert_eq!(converges[1].params["sites"][0]["domain"], "old.orbit");
-    }));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Resuming `instance.sleep` mid-rollback (during the recovery wake after
-/// `instance.container_sleep_incomplete`) finishes the wake without re-sending sleep and fails.
-#[test]
-fn instance_sleep_resumed_mid_rollback_finishes_wake_and_fails() {
-    fn sleep_answer(kind: &str, params: &Value) -> Result<Value, String> {
-        if kind == action::INSTANCE_SLEEP {
-            return Err("instance.container_sleep_incomplete: freeze failed".into());
-        }
-        answer(kind, params)
-    }
-
-    let dir =
-        std::env::temp_dir().join(format!("orbit-sleep-mid-rollback-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(sleep_answer);
-
-    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    let (op_id, inst_id) = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let state = state(&first).await;
-        let inst_id = fleet(&agent).await;
-        agent.hold_kind(action::INSTANCE_WAKE);
-        let (status, res) = call(
-            &state,
-            Method::POST,
-            &format!("/api/v1/instances/{inst_id}/sleep"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let op_id = res["data"]["id"].as_str().unwrap().to_owned();
-        let reached = || {
-            agent
-                .runs()
-                .iter()
-                .any(|r| r.order.starts_with(&op_id) && r.kind == action::INSTANCE_WAKE)
-        };
-        for _ in 0..200 {
-            if reached() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            reached(),
-            "sleep never reached rollback wake: {:?}",
-            agent.runs()
-        );
-        (op_id, inst_id)
-    }));
-    agent.hold(false);
-
-    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    laravel::testing::__run(second.scope(async || {
-        let state = state(&second).await;
-        crate::operations::resume(&state).await.unwrap();
-        let done = finished(&state, &op_id).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert!(
-            done["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("instance.container_sleep_incomplete"),
-            "{done}"
-        );
-        let inst = idb::get(inst_id).await.unwrap().unwrap();
-        assert_eq!(inst.power, idb::power::AWAKE);
-        assert_eq!(
-            agent.resent(),
-            [format!("{op_id}.instance.wake.rollback-wake")]
-        );
-    }));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Resuming `conn.session_hold` mid-rollback (while revoking after a failed issue) finishes the
-/// revoke without re-running `conn.session_issue` and fails with the original error.
-#[test]
-fn conn_session_hold_resumed_mid_rollback_finishes_revoke_and_fails() {
-    fn hold_answer(kind: &str, params: &Value) -> Result<Value, String> {
-        if kind == action::CONN_SESSION_ISSUE {
-            return Err("conn.session_failed: server busy".into());
-        }
-        answer(kind, params)
-    }
-
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-conn-hold-mid-rollback-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(hold_answer);
-
-    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    let (op_id, held_id) = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let state = state(&first).await;
-        let inst_id = fleet(&agent).await;
-        let now = Utc::now();
-        let held_id = crate::db::conn::insert_issuing(inst_id, "mac", "orbit-held-test", now)
-            .await
-            .unwrap();
-        agent.hold_kind(action::CONN_SESSION_REVOKE);
-        let secret = operations::conn::hold_secret();
-        let op = operations::start_with_secret(
-            &state,
-            "n",
-            operations::conn::HOLD,
-            json!({"held_id": held_id, "instance_id": inst_id, "consumer": "mac"}),
-            &secret,
-            move |s, id| operations::conn::hold(s, id, held_id),
-        )
-        .await
-        .unwrap();
-        let op_id = op.id.to_string();
-        let reached = || {
-            agent
-                .runs()
-                .iter()
-                .any(|r| r.order.starts_with(&op_id) && r.kind == action::CONN_SESSION_REVOKE)
-        };
-        for _ in 0..200 {
-            if reached() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            reached(),
-            "conn hold never reached rollback revoke: {:?}",
-            agent.runs()
-        );
-        (op_id, held_id)
-    }));
-    agent.hold(false);
-
-    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    laravel::testing::__run(second.scope(async || {
-        let state = state(&second).await;
-        crate::operations::resume(&state).await.unwrap();
-        let done = finished(&state, &op_id).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert!(
-            done["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("conn.session_failed: server busy"),
-            "{done}"
-        );
-        assert!(crate::db::conn::get_held(held_id).await.unwrap().is_none());
-        assert_eq!(
-            agent.resent(),
-            [format!("{op_id}.conn.session-revoke.after-failure")]
         );
     }));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -3840,487 +2074,13 @@ fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Finding A: `instance.destroy` resumed after a Gateway restart while its Routes are already
-/// `removing` (mid-withdraw) must still send `route.caddy_converge` before deleting the Routes
-/// and destroying the container.
-#[test]
-fn instance_destroy_resumed_mid_withdraw_converges_before_deleting_routes() {
-    restart(
-        false,
-        Some(action::ROUTE_CADDY_CONVERGE),
-        async |agent, _| {
-            let i = fleet(agent).await;
-            let route = rdb::insert(
-                &rdb::NewRoute {
-                    domain: "shop.orbit".into(),
-                    publication: "private".into(),
-                    node: "n".into(),
-                    instance_id: Some(i),
-                    web_root: None,
-                    upstream: None,
-                },
-                Utc::now(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            rdb::set_status(route, "active", Utc::now()).await.unwrap();
-            (Method::DELETE, format!("/api/v1/instances/{i}"), None)
-        },
-        async |_| {},
-        async |done, runs| {
-            let i = done["input"]["instance_id"].as_i64().unwrap();
-            let converges = of(&runs, action::ROUTE_CADDY_CONVERGE);
-            assert_eq!(converges.len(), 1, "{runs:?}");
-            assert_eq!(converges[0]["sites"], json!([]));
-            let destroyed = of(&runs, action::INSTANCE_DESTROY);
-            assert_eq!(destroyed.len(), 1, "{runs:?}");
-            assert_eq!(destroyed[0]["instance_id"], i);
-            assert!(rdb::for_instance(i).await.unwrap().is_empty());
-            assert!(idb::get(i).await.unwrap().is_none());
-        },
-    );
-}
-
-/// Finding A (crash right after marking `removing`, before the agent ever received
-/// `route.caddy_converge`): on resume, `instance.destroy` still converges Caddy before deleting
-/// the Route rows, and when Caddy converge fails it restores each Route's recorded previous status
-/// (never `removing`).
-#[test]
-fn instance_destroy_resumed_after_removing_status_converges_and_restores_previous_on_error() {
-    for converge_fails in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "orbit-destroy-mid-withdraw-{converge_fails}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gateway.db");
-        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-        let agent = Agent::new(if converge_fails {
-            |kind, params| {
-                if kind == action::ROUTE_CADDY_CONVERGE {
-                    return Err("caddy reload failed".into());
-                }
-                answer(kind, params)
-            }
-        } else {
-            answer
-        });
-
-        let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-        laravel::testing::__run(app.scope(async || {
-            crate::app::migrate().await.unwrap();
-            let state = state(&app).await;
-            let inst_id = fleet(&agent).await;
-            let now = Utc::now();
-            idb::set_status(inst_id, idb::status::DESTROYING, now)
-                .await
-                .unwrap();
-            let active_route = rdb::insert(
-                &rdb::NewRoute {
-                    domain: "live.orbit".into(),
-                    publication: "private".into(),
-                    node: "n".into(),
-                    instance_id: Some(inst_id),
-                    web_root: None,
-                    upstream: None,
-                },
-                now,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            let pending_route = rdb::insert(
-                &rdb::NewRoute {
-                    domain: "pending.orbit".into(),
-                    publication: "private".into(),
-                    node: "n".into(),
-                    instance_id: Some(inst_id),
-                    web_root: None,
-                    upstream: None,
-                },
-                now,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            // Crash window: withdraw_routes recorded its plan and marked both Routes `removing`
-            // before sending `route.caddy_converge` to the agent.
-            rdb::set_status(active_route, "removing", now)
-                .await
-                .unwrap();
-            rdb::set_status(pending_route, "removing", now)
-                .await
-                .unwrap();
-            let op = operations::record(
-                "n",
-                operations::instances::DESTROY,
-                json!({"instance_id": inst_id}),
-            )
-            .await
-            .unwrap();
-            db::put_operation_step(
-                op.id,
-                "destroy-withdraw.plan",
-                &json!({
-                    "contact": true,
-                    "previous": [
-                        {"id": active_route, "status": "active"},
-                        {"id": pending_route, "status": "pending"}
-                    ]
-                }),
-                now,
-            )
-            .await
-            .unwrap();
-
-            crate::operations::resume(&state).await.unwrap();
-            let op_id = op.id.to_string();
-            let done = finished(&state, &op_id).await;
-            let runs = agent.runs();
-            let converges = of(&runs, action::ROUTE_CADDY_CONVERGE);
-            assert_eq!(
-                converges.len(),
-                1,
-                "must converge Caddy on resume: {runs:?}"
-            );
-            assert_eq!(converges[0]["sites"], json!([]));
-
-            if converge_fails {
-                assert_eq!(done["status"], "failed", "{done}");
-                assert!(
-                    of(&runs, action::INSTANCE_DESTROY).is_empty(),
-                    "must not destroy container when route withdraw fails: {runs:?}"
-                );
-                assert_eq!(
-                    idb::get(inst_id).await.unwrap().unwrap().status,
-                    idb::status::FAILED
-                );
-                assert_eq!(
-                    rdb::get(active_route).await.unwrap().unwrap().status,
-                    "active"
-                );
-                assert_eq!(
-                    rdb::get(pending_route).await.unwrap().unwrap().status,
-                    "pending"
-                );
-            } else {
-                assert_eq!(done["status"], "succeeded", "{done}");
-                let kinds: Vec<_> = runs.iter().map(|r| r.kind.as_str()).collect();
-                assert_eq!(
-                    kinds,
-                    vec![action::ROUTE_CADDY_CONVERGE, action::INSTANCE_DESTROY]
-                );
-                assert!(rdb::for_instance(inst_id).await.unwrap().is_empty());
-                assert!(idb::get(inst_id).await.unwrap().is_none());
-            }
-        }));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-/// Finding B: docker `process:update` does not write the candidate spec to `processes` before the
-/// agent confirms it, resumes across a Gateway restart with a stable order id, and commits the new
-/// spec (with secrets retired) only on success.
-#[test]
-fn docker_process_update_resumes_after_restart_and_commits_spec_on_success() {
-    let good = format!("redis@sha256:{}", "a".repeat(64));
-    let next = format!("redis@sha256:{}", "b".repeat(64));
-    let good_for_setup = good.clone();
-    let next_for_setup = next.clone();
-    let next_for_check = next.clone();
-    let process_id_cell = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let pid_setup = Arc::clone(&process_id_cell);
-    let pid_between = Arc::clone(&process_id_cell);
-    let pid_check = Arc::clone(&process_id_cell);
-
-    restart(
-        false,
-        Some(action::PROCESS_UPDATE),
-        async move |agent, _| {
-            fleet(agent).await;
-            let now = Utc::now();
-            let p = db::processes::insert_process(
-                &db::processes::NewProcess {
-                    node: "n".into(),
-                    instance_id: None,
-                    project_process_id: None,
-                    name: "cache".into(),
-                    runtime: "docker".into(),
-                    spec: json!({
-                        "image": good_for_setup,
-                        "environment": {"REDIS_PASSWORD": "old-redis-secret"},
-                        "restart_policy": "unless-stopped"
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                    desired_state: "running".into(),
-                },
-                now,
-            )
-            .await
-            .unwrap();
-            db::processes::set_state(p.id, "active", None, Some("active"), now)
-                .await
-                .unwrap();
-            pid_setup.store(p.id, std::sync::atomic::Ordering::SeqCst);
-            (
-                Method::PATCH,
-                format!("/api/v1/processes/{}", p.id),
-                Some(json!({
-                    "image": next_for_setup,
-                    "environment": {"REDIS_PASSWORD": "new-redis-secret"}
-                })),
-            )
-        },
-        async move |_| {
-            // Before resume finishes, the Process record still holds the previous spec — never the
-            // unconfirmed candidate spec — and Operations hold no plaintext secrets.
-            let id = pid_between.load(std::sync::atomic::Ordering::SeqCst);
-            let p = db::processes::get_process(id).await.unwrap().unwrap();
-            assert_eq!(p.spec["image"], good);
-            assert_eq!(p.spec["environment"]["REDIS_PASSWORD"], "old-redis-secret");
-            assert_operations_hold_none_of(&["old-redis-secret", "new-redis-secret"]).await;
-        },
-        async move |_done, runs| {
-            let id = pid_check.load(std::sync::atomic::Ordering::SeqCst);
-            let updates = of(&runs, action::PROCESS_UPDATE);
-            assert_eq!(updates.len(), 1, "{runs:?}");
-            assert_eq!(updates[0]["image"], next_for_check);
-            assert_eq!(
-                updates[0]["environment"]["REDIS_PASSWORD"],
-                "new-redis-secret"
-            );
-            let p = db::processes::get_process(id).await.unwrap().unwrap();
-            assert_eq!(p.status, "active");
-            assert_eq!(p.spec["image"], next_for_check);
-            assert_eq!(p.spec["environment"]["REDIS_PASSWORD"], "new-redis-secret");
-            assert_eq!(p.spec["retired_secrets"], json!(["old-redis-secret"]));
-            assert_operations_hold_none_of(&["old-redis-secret", "new-redis-secret"]).await;
-        },
-    );
-    assert!(process_id_cell.load(std::sync::atomic::Ordering::SeqCst) > 0);
-}
-
-/// Finding B: a docker `process:update` resumed after a Gateway restart keeps the old spec when the
-/// agent rolled back (`process.upgrade_rolled_back` → status `active`, old spec) or failed rollback
-/// (`process.rollback_failed` → status `failed`, old spec).
-#[test]
-fn docker_process_update_resumed_after_restart_keeps_old_spec_on_rollback_and_failure() {
-    type Handler = fn(&str, &Value) -> Result<Value, String>;
-    let cases: [(Handler, &str, &str); 2] = [
-        (
-            |kind, params| {
-                if kind == action::PROCESS_UPDATE {
-                    return Err(
-                        "process.upgrade_rolled_back: container exited; runs good again".into(),
-                    );
-                }
-                answer(kind, params)
-            },
-            "process.upgrade_rolled_back: container exited; runs good again",
-            "active",
-        ),
-        (
-            |kind, params| {
-                if kind == action::PROCESS_UPDATE {
-                    return Err("process.rollback_failed: container gone".into());
-                }
-                answer(kind, params)
-            },
-            "process.rollback_failed: container gone",
-            "failed",
-        ),
-    ];
-    for (handler, agent_err, expected_status) in cases {
-        let dir = std::env::temp_dir().join(format!(
-            "orbit-process-update-rollback-{expected_status}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("gateway.db");
-        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-        let good = format!("redis@sha256:{}", "a".repeat(64));
-        let bad = format!("redis@sha256:{}", "f".repeat(64));
-        let agent = Agent::new(handler);
-
-        let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-        let (op_id, proc_id) = laravel::testing::__run(first.scope(async || {
-            crate::app::migrate().await.unwrap();
-            let state = state(&first).await;
-            fleet(&agent).await;
-            let now = Utc::now();
-            let p = db::processes::insert_process(
-                &db::processes::NewProcess {
-                    node: "n".into(),
-                    instance_id: None,
-                    project_process_id: None,
-                    name: "cache".into(),
-                    runtime: "docker".into(),
-                    spec: json!({
-                        "image": good,
-                        "environment": {"REDIS_PASSWORD": "good-secret-1111"},
-                        "restart_policy": "unless-stopped"
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                    desired_state: "running".into(),
-                },
-                now,
-            )
-            .await
-            .unwrap();
-            db::processes::set_state(p.id, "active", None, Some("active"), now)
-                .await
-                .unwrap();
-
-            agent.hold_kind(action::PROCESS_UPDATE);
-            let (status, res) = call(
-                &state,
-                Method::PATCH,
-                &format!("/api/v1/processes/{}", p.id),
-                Some(json!({
-                    "image": bad,
-                    "environment": {"REDIS_PASSWORD": "bad-secret-9999"}
-                })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-            let id = res["data"]["id"].as_str().unwrap().to_owned();
-            for _ in 0..200 {
-                if agent.runs().iter().any(|r| r.order.starts_with(&id)) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            assert!(
-                agent.runs().iter().any(|r| r.order.starts_with(&id)),
-                "agent got no process.update order"
-            );
-            (id, p.id)
-        }));
-        agent.hold(false);
-
-        let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-        laravel::testing::__run(second.scope(async || {
-            let state = state(&second).await;
-            crate::operations::resume(&state).await.unwrap();
-            let done = finished(&state, &op_id).await;
-            assert_eq!(done["status"], "failed", "{done}");
-            assert!(
-                done["error"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains(agent_err),
-                "{done}"
-            );
-            assert!(
-                !agent.resent().is_empty(),
-                "resumed process.update did not resend its order id"
-            );
-            assert_eq!(
-                of(&agent.runs(), action::PROCESS_UPDATE).len(),
-                1,
-                "process.update ran twice: {:?}",
-                agent.runs()
-            );
-            let p = db::processes::get_process(proc_id).await.unwrap().unwrap();
-            assert_eq!(p.status, expected_status);
-            assert_eq!(p.spec["image"], good);
-            assert_eq!(p.spec["environment"]["REDIS_PASSWORD"], "good-secret-1111");
-            assert!(
-                db::operation_secret(op_id.parse().unwrap())
-                    .await
-                    .unwrap()
-                    .is_none(),
-                "finished process.update kept its secret"
-            );
-            assert_operations_hold_none_of(&["good-secret-1111", "bad-secret-9999"]).await;
-        }));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-/// Finding B: systemd `process:update` resumes across a Gateway restart with a stable order id and
-/// commits the new spec only once the agent confirms `process.create`.
-#[test]
-fn systemd_process_update_resumes_after_restart_and_commits_spec_on_success() {
-    let pid_cell = Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let pid_setup = Arc::clone(&pid_cell);
-    let pid_between = Arc::clone(&pid_cell);
-    let pid_check = Arc::clone(&pid_cell);
-
-    restart(
-        false,
-        Some(action::PROCESS_CREATE),
-        async move |agent, _| {
-            fleet(agent).await;
-            let now = Utc::now();
-            let p = db::processes::insert_process(
-                &db::processes::NewProcess {
-                    node: "n".into(),
-                    instance_id: None,
-                    project_process_id: None,
-                    name: "worker".into(),
-                    runtime: "systemd".into(),
-                    spec: json!({
-                        "command": ["/usr/bin/sleep", "10"],
-                        "environment": {"TOKEN": "old-token-1111"}
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                    desired_state: "running".into(),
-                },
-                now,
-            )
-            .await
-            .unwrap();
-            db::processes::set_state(p.id, "active", None, Some("active"), now)
-                .await
-                .unwrap();
-            pid_setup.store(p.id, std::sync::atomic::Ordering::SeqCst);
-            (
-                Method::PATCH,
-                format!("/api/v1/processes/{}", p.id),
-                Some(json!({
-                    "command": ["/usr/bin/sleep", "infinity"],
-                    "environment": {"TOKEN": "new-token-2222"}
-                })),
-            )
-        },
-        async move |_| {
-            let id = pid_between.load(std::sync::atomic::Ordering::SeqCst);
-            let p = db::processes::get_process(id).await.unwrap().unwrap();
-            assert_eq!(p.spec["command"], json!(["/usr/bin/sleep", "10"]));
-            assert_eq!(p.spec["environment"]["TOKEN"], "old-token-1111");
-            assert_operations_hold_none_of(&["old-token-1111", "new-token-2222"]).await;
-        },
-        async move |_done, runs| {
-            let id = pid_check.load(std::sync::atomic::Ordering::SeqCst);
-            let creates = of(&runs, action::PROCESS_CREATE);
-            assert_eq!(creates.len(), 1, "{runs:?}");
-            assert_eq!(creates[0]["command"], json!(["/usr/bin/sleep", "infinity"]));
-            assert_eq!(creates[0]["environment"]["TOKEN"], "new-token-2222");
-            let p = db::processes::get_process(id).await.unwrap().unwrap();
-            assert_eq!(p.status, "active");
-            assert_eq!(p.spec["command"], json!(["/usr/bin/sleep", "infinity"]));
-            assert_eq!(p.spec["environment"]["TOKEN"], "new-token-2222");
-            assert_eq!(p.spec["retired_secrets"], json!(["old-token-1111"]));
-            assert_operations_hold_none_of(&["old-token-1111", "new-token-2222"]).await;
-        },
-    );
-}
-
 /// The attachments travel in the `instance.create` order, which the node carries out before the setup steps: a Gateway
 /// that stops while the node attaches resends the same order with the same attachments, and records them once the node
 /// answers.
 #[test]
 fn instance_create_resumes_mid_attach_after_gateway_restart() {
     restart(
-        false,
+        After::Resumed,
         Some(action::INSTANCE_CREATE),
         async |agent, state| {
             fleet(agent).await;
@@ -4436,173 +2196,6 @@ fn instance_create_resumes_mid_attach_after_gateway_restart() {
                 "admin-secret",
             ])
             .await;
-        },
-    );
-}
-
-#[test]
-fn database_register_resumes_with_the_password_its_operation_kept() {
-    restart_during(
-        async |agent| {
-            fleet(agent).await;
-            (
-                Method::POST,
-                "/api/v1/database-connections/register".into(),
-                Some(json!({
-                    "slug": "existing-crm",
-                    "server": "pg",
-                    "database": "existing_crm",
-                    "username": "existing_crm",
-                    "password": "existing-crm-secret"
-                })),
-            )
-        },
-        async |_done, runs| {
-            let sent = of(&runs, action::DATABASE_REGISTER);
-            assert_eq!(sent.len(), 1, "{runs:?}");
-            assert_eq!(sent[0]["database"], "existing_crm");
-            assert_eq!(sent[0]["username"], "existing_crm");
-            assert_eq!(sent[0]["password"], "existing-crm-secret");
-            assert_eq!(sent[0]["root_password"], "admin-secret");
-            let d = ddb::get_database("existing-crm").await.unwrap().unwrap();
-            assert_eq!(d.status, "active");
-            assert_eq!(d.password.as_str(), "existing-crm-secret");
-            assert_eq!(d.create_attempt.as_deref().map(str::len), Some(32));
-            assert_operations_hold_none_of(&["existing-crm-secret", "admin-secret"]).await;
-        },
-    );
-}
-
-#[test]
-fn database_test_pool_release_and_cleanup_resume() {
-    let lease_cell = Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let lease_setup = Arc::clone(&lease_cell);
-    let lease_check = Arc::clone(&lease_cell);
-
-    restart_during(
-        async move |agent| {
-            let inst_id = fleet(agent).await;
-            let server = ddb::get_server("pg").await.unwrap().unwrap();
-            let id = ddb::insert_database_with_pool(
-                &ddb::NewDatabase {
-                    slug: "pool-app",
-                    driver: "pgsql",
-                    server_id: server.id,
-                    database: "pool_app",
-                    locale: None,
-                    username: "pool_owner",
-                    password: "pool-owner-secret",
-                    acl_rules: None,
-                },
-                Some(&ddb::PoolSpec {
-                    owner_instance_id: inst_id,
-                    test_database: "pool_app_test",
-                    test_processes: 2,
-                    shared_owner: false,
-                }),
-                Utc::now(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            ddb::set_database_status(id, "active", Utc::now())
-                .await
-                .unwrap();
-            let lease = ddb::acquire_test_lease(
-                id,
-                "pool_app_test",
-                2,
-                Some(inst_id),
-                "resume-holder",
-                300,
-                Utc::now(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            lease_setup.store(lease.id, std::sync::atomic::Ordering::SeqCst);
-            (
-                Method::DELETE,
-                format!(
-                    "/api/v1/database-connections/pool-app/test-pool/leases/{}",
-                    lease.id
-                ),
-                None,
-            )
-        },
-        async move |_done, runs| {
-            let lid = lease_check.load(std::sync::atomic::Ordering::SeqCst);
-            let sent = of(&runs, action::DATABASE_TEST_CLEAN);
-            assert_eq!(sent.len(), 1, "{runs:?}");
-            assert_eq!(sent[0]["databases"], json!(["pool_app_test_test_1"]));
-            let d = ddb::get_database("pool-app").await.unwrap().unwrap();
-            assert!(ddb::get_test_lease(d.id, lid).await.unwrap().is_none());
-            assert_operations_hold_none_of(&["admin-secret", "pool-owner-secret"]).await;
-        },
-    );
-
-    // Also verify test_pool_cleanup resumes cleanly.
-    restart_during(
-        async |agent| {
-            let inst_id = fleet(agent).await;
-            let server = ddb::get_server("pg").await.unwrap().unwrap();
-            let id = ddb::insert_database_with_pool(
-                &ddb::NewDatabase {
-                    slug: "pool-cleanup",
-                    driver: "pgsql",
-                    server_id: server.id,
-                    database: "pool_cleanup",
-                    locale: None,
-                    username: "pool_cleanup_owner",
-                    password: "pool-cleanup-secret",
-                    acl_rules: None,
-                },
-                Some(&ddb::PoolSpec {
-                    owner_instance_id: inst_id,
-                    test_database: "pool_cleanup_test",
-                    test_processes: 2,
-                    shared_owner: false,
-                }),
-                Utc::now(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            ddb::set_database_status(id, "active", Utc::now())
-                .await
-                .unwrap();
-            let lease = ddb::acquire_test_lease(
-                id,
-                "pool_cleanup_test",
-                2,
-                Some(inst_id),
-                "expired-holder",
-                300,
-                Utc::now(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            db::sql("UPDATE database_test_leases SET expires_at = ?1 WHERE id = ?2")
-                .unwrap()
-                .bind("2020-01-01T00:00:00+00:00")
-                .bind(lease.id)
-                .update()
-                .await
-                .unwrap();
-            (
-                Method::POST,
-                "/api/v1/database-connections/pool-cleanup/test-pool/cleanup".into(),
-                Some(json!({})),
-            )
-        },
-        async |_done, runs| {
-            let sent = of(&runs, action::DATABASE_TEST_CLEAN);
-            assert_eq!(sent.len(), 1, "{runs:?}");
-            assert_eq!(sent[0]["databases"], json!(["pool_cleanup_test_test_1"]));
-            let d = ddb::get_database("pool-cleanup").await.unwrap().unwrap();
-            assert!(ddb::list_test_leases(d.id).await.unwrap().is_empty());
-            assert_operations_hold_none_of(&["admin-secret", "pool-cleanup-secret"]).await;
         },
     );
 }
@@ -4759,4 +2352,94 @@ fn production_branch_head_deploy_resumes_with_its_recorded_commit_after_a_new_pu
         );
     }));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Node `lone` (10.0.0.9: vpn), online with the agent's seal key.
+async fn lone(agent: &Agent) {
+    let now = Utc::now();
+    db::insert_node("lone", "10.0.0.9", &[], now).await.unwrap();
+    db::set_role("lone", "vpn", "active", now).await.unwrap();
+    db::record_seal_key("lone", &agent.seal_key("lone"))
+        .await
+        .unwrap();
+    db::record_heartbeat("lone", "0.1.0", now).await.unwrap();
+}
+
+/// A role install the restart cut off ends `operation.interrupted`, and the role it held `pending` turns `failed`, so
+/// `role add` runs again.
+#[test]
+fn a_role_add_at_a_restart_ends_interrupted_and_fails_its_role() {
+    interrupted_during(
+        async |agent| {
+            lone(agent).await;
+            (
+                Method::POST,
+                "/api/v1/nodes/lone/roles".into(),
+                Some(json!({"role": "app-prod"})),
+            )
+        },
+        async |_, runs| {
+            assert_eq!(of(&runs, action::ROLE_ADD).len(), 1);
+            let role = db::get_role("lone", "app-prod").await.unwrap().unwrap();
+            assert_eq!(role.status, "failed");
+        },
+    );
+}
+
+/// A database create the restart cut off ends `operation.interrupted`; the database it held `pending` turns `failed`,
+/// so its destroy or a new create is admitted.
+#[test]
+fn a_database_create_at_a_restart_ends_interrupted_and_fails_its_database() {
+    interrupted_during(
+        async |agent| {
+            fleet(agent).await;
+            let body = json!({"slug": "blog", "server": "pg"});
+            (
+                Method::POST,
+                "/api/v1/database-connections".into(),
+                Some(body),
+            )
+        },
+        async |_, runs| {
+            assert_eq!(of(&runs, action::DATABASE_CREATE).len(), 1);
+            let d = ddb::get_database("blog").await.unwrap().unwrap();
+            assert_eq!(d.status, "failed");
+        },
+    );
+}
+
+/// A short Operation's secret lives only in its task: the database never holds it, not even encrypted, so a restart
+/// leaves nothing to resume with. The login's password reached the agent once; the Operation ends interrupted and
+/// records no login.
+#[test]
+fn a_short_operation_keeps_its_secret_out_of_the_database() {
+    const SECRET: &str = "reader-secret-4711";
+    interrupted_during(
+        async |agent| {
+            fleet(agent).await;
+            let body = json!({"username": "reader", "password": SECRET});
+            (
+                Method::POST,
+                "/api/v1/database-connections/shop/users".into(),
+                Some(body),
+            )
+        },
+        async |_, runs| {
+            let sent = of(&runs, action::DATABASE_USER_CREATE);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["password"], SECRET);
+            let tables: i64 = db::sql(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('operation_secrets', 'operation_plans')",
+            )
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(tables, 0);
+            let d = ddb::get_database("shop").await.unwrap().unwrap();
+            assert!(ddb::list_users(d.id).await.unwrap().is_empty());
+            assert_operations_hold_none_of(&[SECRET]).await;
+        },
+    );
 }

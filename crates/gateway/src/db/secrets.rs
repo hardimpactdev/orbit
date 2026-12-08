@@ -100,13 +100,6 @@ const GITHUB_APP: [Column; 2] = [
     },
 ];
 
-/// The secrets of running Operations, added after the baseline too.
-const OPERATION: Column = Column {
-    name: "operation_secrets.payload",
-    select: "SELECT rowid, payload FROM operation_secrets",
-    update: "UPDATE operation_secrets SET payload = ?2 WHERE rowid = ?1",
-};
-
 /// Encrypted idempotency verifiers for endpoints that accept secret fields.
 const IDEMPOTENCY_VERIFIER: Column = Column {
     name: "operation_idempotency_keys.secret_verifier",
@@ -142,7 +135,6 @@ pub async fn reencrypt() -> Result<usize> {
         let mut written = ADMIN.reencrypt::<String>().await?;
         written += IDEMPOTENCY_VERIFIER.reencrypt::<String>().await?;
         written += LATER_JSON.reencrypt::<Value>().await?;
-        written += OPERATION.reencrypt::<Value>().await?;
         written += APT_AUTH.reencrypt::<Value>().await?;
         for column in TEXT.iter().chain(&LATER_TEXT).chain(&GITHUB_APP) {
             written += column.reencrypt::<String>().await?;
@@ -397,16 +389,6 @@ mod tests {
                 .try_get(1)
                 .unwrap();
             assert!(!raw.contains("admin-plain"));
-            let op = crate::operations::record("n1", "database_user.create", json!({}))
-                .await
-                .unwrap();
-            db::put_operation_secret(op.id, &json!({"password": "intent-plain"}))
-                .await
-                .unwrap();
-            let raw: String = sql(OPERATION.select).unwrap().select().await.unwrap()[0]
-                .try_get(1)
-                .unwrap();
-            assert!(!raw.contains("intent-plain"));
             assert!(
                 db::github::insert_app(
                     &github_identity(),
@@ -433,9 +415,8 @@ mod tests {
         let rotated = gateway(&path, &new, Some(&old));
         laravel::testing::__run(rotated.scope(async || {
             assert_eq!(read_back().await, PLAIN);
-            // Every column, the server's admin password, the running Operation's secret and the GitHub App's key and
-            // webhook secret.
-            assert_eq!(reencrypt().await.unwrap(), PLAIN.len() + 4);
+            // Every column, the server's admin password and the GitHub App's key and webhook secret.
+            assert_eq!(reencrypt().await.unwrap(), PLAIN.len() + 3);
             assert_eq!(reencrypt().await.unwrap(), 0);
         }));
 
@@ -452,11 +433,6 @@ mod tests {
             let app = db::github::app().await.unwrap().unwrap();
             assert_eq!(app.private_key.as_str(), "app-key-plain");
             assert_eq!(app.webhook_secret.unwrap().as_str(), "hook-plain");
-            let op = db::running_operations().await.unwrap().remove(0);
-            assert_eq!(
-                db::operation_secret(op.id).await.unwrap(),
-                Some(json!({"password": "intent-plain"}))
-            );
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

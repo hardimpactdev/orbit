@@ -33,7 +33,6 @@ use super::{
 };
 use crate::{
     AppState,
-    db::Operation,
     db::{
         self,
         databases::{
@@ -42,7 +41,7 @@ use crate::{
         },
         instances as idb, projects as pdb,
     },
-    operations::{self, Job, JobResult},
+    operations::{self, JobResult},
     secret,
 };
 
@@ -591,90 +590,6 @@ fn generated_password() -> ApiResult<String> {
             "could not generate a password",
         )
     })
-}
-
-/// The Operations of this family that can run again after a Gateway restart, from their input and the records: each
-/// job reads its params, the passwords included, from the database when it starts. As in Orbit, `database.read`,
-/// `database.write` and `database.import` do not: the SQL is never stored, and a read or import is the caller's to run
-/// again.
-pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
-    let (s, node) = (state.clone(), op.node.clone());
-    let text = |key: &str| op.input[key].as_str().map(str::to_owned);
-    let job: Job = match op.kind.as_str() {
-        kind::SERVER_CREATE => {
-            Box::pin(server_create_job(s, node, text("slug")?, text("address")?))
-        }
-        kind::SERVER_CLOSE => Box::pin(server_close_job(s, node, text("slug")?)),
-        kind::SERVER_DESTROY => Box::pin(server_destroy_job(
-            s,
-            node,
-            text("slug")?,
-            text("previous")?,
-        )),
-        kind::CREATE => Box::pin(create_job(s, node, text("slug")?, CreateRun::of(&op.input))),
-        kind::REGISTER => Box::pin(register_job(
-            s,
-            op.id,
-            node,
-            RegisterSpec {
-                slug: text("slug")?,
-                server: text("server")?,
-                database: text("database")?,
-                username: text("username")?,
-                attempt: text("attempt")?,
-            },
-        )),
-        kind::TEST_POOL_RELEASE => Box::pin(pool::release_job(
-            s,
-            node,
-            text("slug")?,
-            op.input["lease_id"].as_i64()?,
-            text("database")?,
-        )),
-        kind::TEST_POOL_CLEANUP => {
-            let lease_ids = op.input["lease_ids"]
-                .as_array()?
-                .iter()
-                .map(Value::as_i64)
-                .collect::<Option<Vec<_>>>()?;
-            let databases = op.input["databases"]
-                .as_array()?
-                .iter()
-                .map(|v| v.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()?;
-            Box::pin(pool::cleanup_job(
-                s,
-                node,
-                text("slug")?,
-                lease_ids,
-                databases,
-            ))
-        }
-        kind::DESTROY => Box::pin(destroy_job(s, node, text("slug")?, text("previous")?)),
-        kind::USER_CREATE => Box::pin(user_create_job(
-            s,
-            op.id,
-            node,
-            text("database")?,
-            NewUser {
-                username: text("username")?,
-                read_only: op.input["read_only"].as_bool()?,
-                replication: op.input["replication"].as_bool()?,
-                attempt: text("attempt")?,
-            },
-        )),
-        _ => return None,
-    };
-    let server_id = op.input["server_id"].as_i64()?;
-    let claim = state
-        .database_server_locks
-        .claim(&[format!("database_server:{server_id}")])
-        .ok()?;
-    Some(Box::pin(async move {
-        let res = job.await;
-        drop(claim);
-        res
-    }))
 }
 
 /// Formats recorded Valkey ACL users on `server_id` for the agent's sealed action payload: only
@@ -1488,16 +1403,6 @@ struct CreateRun {
     repair: bool,
 }
 
-impl CreateRun {
-    fn of(input: &Value) -> Self {
-        let flag = |key: &str| input[key].as_bool().unwrap_or(false);
-        Self {
-            adopt_owner: flag("adopt_owner"),
-            reserved: flag("reserved"),
-            repair: flag("repair"),
-        }
-    }
-}
 
 /// The owner's password comes from the database's encrypted column and the server's admin password from the server's.
 /// SQL creates tag the owner login with the record's create attempt (or adopt a shared Instance owner) and create any
@@ -1669,7 +1574,8 @@ async fn register(
     }
     database_node(&state, &server.node).await?;
     let attempt = uuid::Uuid::new_v4().simple().to_string();
-    let secret_payload = json!({"password": body.password});
+    // No record holds the password: only the Operation's task does, until the node registered the database.
+    let password = body.password.clone();
     let (op, claim) = super::transaction(async || {
         let current = find_server(&server.slug).await?;
         if current.status != "active" {
@@ -1711,7 +1617,6 @@ async fn register(
             "attempt": attempt,
         });
         let op = operations::record(&server.node, kind::REGISTER, input).await?;
-        db::put_operation_secret(op.id, &secret_payload).await?;
         Ok((op, claim))
     })
     .await?;
@@ -1723,9 +1628,8 @@ async fn register(
         attempt,
     };
     let node = server.node.clone();
-    let op_id = op.id;
     operations::run(&state, op.clone(), move |s| async move {
-        let res = register_job(s, op_id, node, spec).await;
+        let res = register_job(s, password, node, spec).await;
         drop(claim);
         res
     });
@@ -1734,14 +1638,10 @@ async fn register(
 
 async fn register_job(
     state: AppState,
-    op: uuid::Uuid,
+    password: String,
     node: String,
     spec: RegisterSpec,
 ) -> JobResult {
-    let password = operations::secret(op).await?["password"]
-        .as_str()
-        .ok_or("the operation's secret holds no password")?
-        .to_owned();
     let server = ddb::get_server(&spec.server)
         .await
         .map_err(db_err)?
@@ -2153,8 +2053,8 @@ async fn user_create(
     }
     let server = settled(&state, &d).await?;
     let read_only = body.read_only();
-    // No record holds the password until the node made the login: the Operation keeps it, encrypted.
-    let payload = json!({"password": body.password});
+    // No record holds the password until the node made the login: only the Operation's task does.
+    let password = body.password.clone();
     let (op, claim, attempt) = super::transaction(async || {
         let d = find(&slug).await?;
         if d.status != "active" || import::busy(&d) {
@@ -2193,7 +2093,6 @@ async fn user_create(
             "attempt": attempt,
         });
         let op = operations::record(&server.node, kind::USER_CREATE, input).await?;
-        db::put_operation_secret(op.id, &payload).await?;
         Ok((op, claim, attempt))
     })
     .await?;
@@ -2204,9 +2103,8 @@ async fn user_create(
         attempt,
     };
     let node = server.node.clone();
-    let op_id = op.id;
     operations::run(&state, op.clone(), move |s| async move {
-        let res = user_create_job(s, op_id, node, slug, user).await;
+        let res = user_create_job(s, password, node, slug, user).await;
         drop(claim);
         res
     });
@@ -2225,15 +2123,11 @@ struct NewUser {
 /// column holds it.
 async fn user_create_job(
     state: AppState,
-    op: uuid::Uuid,
+    password: String,
     node: String,
     slug: String,
     user: NewUser,
 ) -> JobResult {
-    let password = operations::secret(op).await?["password"]
-        .as_str()
-        .ok_or("the operation's secret holds no password")?
-        .to_owned();
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
     let recorded = ddb::list_users(d.id)

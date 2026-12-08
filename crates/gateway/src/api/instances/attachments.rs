@@ -28,7 +28,7 @@ use crate::{
         websockets as wdb,
     },
     operations::{
-        self, Job, JobResult,
+        self, JobResult,
         attach::{self, Change, kind},
         instances::{self as ops, application},
     },
@@ -107,13 +107,6 @@ struct Admitted {
 enum Admit {
     Unchanged(Response),
     Start(Box<Admitted>),
-}
-
-/// An Instance and its application folder, without the guards of [`settled_instance_tx`].
-async fn instance(id: i64) -> ApiResult<(Instance, String)> {
-    let i = find(&id.to_string()).await?;
-    let app = application(&i, &super::project_of(&i).await?);
-    Ok((i, app))
 }
 
 /// The stored keys after a change: `forget` gone, `set` written.
@@ -626,69 +619,6 @@ async fn websocket_remove_run(
         wdb::delete_target(instance_id, app_id).await.map(|_| ())
     })
     .await
-}
-
-// ---- resume ----
-
-/// The attach Operations, run again after a Gateway restart: each one builds its change from the records, as its
-/// handler did, with the secrets (a database password, an app secret) from their encrypted columns. The handler's
-/// guards are not checked again: the Operation was admitted, and its own record may already be written.
-pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
-    let s = state.clone();
-    let instance_id = op.input["instance_id"].as_i64()?;
-    let text = |key: &str| op.input[key].as_str().map(str::to_owned);
-    Some(match op.kind.as_str() {
-        kind::DATABASE_ADD => {
-            let (slug, prefix) = (text("slug")?, text("prefix")?);
-            Box::pin(async move {
-                let (i, application) = instance(instance_id).await.map_err(refused)?;
-                let (d, server, host) = attachable(&i, &slug).await.map_err(refused)?;
-                let plan = database_add_change(&s, &i, application, &d, &server, host, &prefix)
-                    .await
-                    .map_err(refused)?;
-                database_add_run(s, plan, d.id, prefix).await
-            })
-        }
-        kind::DATABASE_REMOVE => {
-            let (slug, prefix) = (text("slug")?, text("prefix")?);
-            Box::pin(async move {
-                let (i, application) = instance(instance_id).await.map_err(refused)?;
-                let d = database(&slug).await.map_err(refused)?;
-                let plan = database_remove_change(&s, &i, application, &d, &prefix)
-                    .await
-                    .map_err(refused)?;
-                database_remove_run(s, plan, d.id, prefix).await
-            })
-        }
-        kind::WEBSOCKET_ADD => {
-            let name = text("name")?;
-            Box::pin(async move {
-                let (i, application) = instance(instance_id).await.map_err(refused)?;
-                let a = app(&name).await.map_err(refused)?;
-                let plan = websocket_add_change(&s, &i, application, &a)
-                    .await
-                    .map_err(refused)?;
-                websocket_add_run(s, plan, a.id).await
-            })
-        }
-        kind::WEBSOCKET_REMOVE => {
-            let name = text("name")?;
-            Box::pin(async move {
-                let (i, application) = instance(instance_id).await.map_err(refused)?;
-                let a = app(&name).await.map_err(refused)?;
-                let plan = websocket_remove_change(&s, &i, application, &a)
-                    .await
-                    .map_err(refused)?;
-                websocket_remove_run(s, plan, a.id).await
-            })
-        }
-        _ => return None,
-    })
-}
-
-/// A resumed job's Operation fails with what the handler would have answered.
-fn refused(err: ApiError) -> String {
-    err.message
 }
 
 #[cfg(test)]
