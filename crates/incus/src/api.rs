@@ -224,6 +224,46 @@ impl NodeSystem {
         body: Option<&Value>,
         if_match: Option<&str>,
     ) -> Result<Vec<u8>, Failure> {
+        let content = body.map(Value::to_string).unwrap_or_default();
+        let condition = if_match
+            .map(|etag| format!("If-Match: {etag}\r\n"))
+            .unwrap_or_default();
+        let headers = format!("Content-Type: application/json\r\n{condition}");
+        let length = u64::try_from(content.len())
+            .map_err(|error| Failure::new(API_FAILED, error.to_string()))?;
+        self.exchange_stream(method, path, &headers, length, content.as_bytes())
+    }
+
+    /// Streams a backup into Incus and waits for the import operation.
+    pub(crate) fn upload_backup(
+        &self,
+        path: &str,
+        headers: &str,
+        size: u64,
+        file: impl std::io::Read,
+    ) -> Result<(), Failure> {
+        let raw = self.exchange_stream("POST", path, headers, size, file)?;
+        match parse(&raw)
+            .map_err(|detail| Failure::new(API_FAILED, detail))?
+            .0
+        {
+            Answer::Async(operation) => self.wait(&operation),
+            Answer::Error(_, _) => Err(Failure::new(API_FAILED, "Incus refused the backup")),
+            Answer::Sync(_) => Err(Failure::new(
+                API_FAILED,
+                "Incus did not return a backup operation",
+            )),
+        }
+    }
+
+    fn exchange_stream(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &str,
+        length: u64,
+        content: impl std::io::Read,
+    ) -> Result<Vec<u8>, Failure> {
         let late = || Failure::new(TIMEOUT, format!("{method} {path}: past the deadline"));
         let io = |error: std::io::Error| {
             let code = if matches!(
@@ -237,15 +277,14 @@ impl NodeSystem {
             Failure::new(code, format!("{method} {path}: {error}"))
         };
         let mut stream = self.timed_stream().map_err(io)?;
-        let content = body.map(Value::to_string).unwrap_or_default();
-        let condition = if_match
-            .map(|etag| format!("If-Match: {etag}\r\n"))
-            .unwrap_or_default();
-        let request = format!(
-            "{method} {path} HTTP/1.0\r\nHost: incus\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{condition}\r\n{content}",
-            content.len()
-        );
-        stream.write_all(request.as_bytes()).map_err(io)?;
+        write!(
+            stream,
+            "{method} {path} HTTP/1.0\r\nHost: incus\r\nContent-Length: {length}\r\n{headers}\r\n"
+        )
+        .map_err(io)?;
+        if std::io::copy(&mut content.take(length), &mut stream).map_err(io)? != length {
+            return Err(io(std::io::ErrorKind::UnexpectedEof.into()));
+        }
         let mut raw = Vec::new();
         let limit =
             u64::try_from(MAX_ANSWER).map_err(|error| io(std::io::Error::other(error)))? + 1;
