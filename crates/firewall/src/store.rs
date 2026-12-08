@@ -12,6 +12,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+pub use orbit_proto::firewall::Report;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -67,16 +68,6 @@ pub trait Netfilter {
     fn read(&self, table: &str) -> Result<Live, Failure>;
 }
 
-/// The firewall state reported by the node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Report {
-    pub table: String,
-    pub present: bool,
-    pub in_sync: bool,
-    pub rules: Vec<FirewallRule>,
-    pub live: Vec<policy::LiveRule>,
-}
-
 /// The rules file's content.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Stored {
@@ -116,7 +107,7 @@ impl<N: Netfilter> Firewall<N> {
         let protected = rule.action == Verdict::Allow
             && self
                 .policy
-                .opens_to_any(&rule.port, rule.protocol.protocols())
+                .opens_to_any(&rule.port, rules::protocols(rule.protocol))
             && !stored.rules.iter().any(|other| {
                 other.id == rule.id
                     || other.identity() == rule.identity()

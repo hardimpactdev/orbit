@@ -1,4 +1,4 @@
-//! Generates MCP inputs from OpenAPI and documented names for the route coverage test.
+//! Generates MCP inputs from OpenAPI.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -9,14 +9,11 @@ use serde_json::{Map, Value, json};
 fn main() {
     println!("cargo::rerun-if-changed=database/migrations");
     let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
-    println!("cargo::rerun-if-changed={}", docs.join("api").display());
     println!(
         "cargo::rerun-if-changed={}",
         docs.join("openapi.json").display()
     );
 
-    // (METHOD, path with every parameter as `{}`) -> command.
-    let mut commands = BTreeMap::new();
     let openapi: Value = serde_json::from_str(
         &std::fs::read_to_string(docs.join("openapi.json")).expect("read docs/openapi.json"),
     )
@@ -24,46 +21,6 @@ fn main() {
     let dest = std::env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR");
     let dest = Path::new(&dest);
     std::fs::write(dest.join("mcp_inputs.rs"), mcp_inputs(&openapi)).expect("write mcp_inputs.rs");
-    for (path, item) in openapi["paths"].as_object().expect("openapi paths") {
-        for (method, op) in item.as_object().expect("openapi path item") {
-            if let Some(id) = op["operationId"].as_str() {
-                commands.insert(
-                    (method.to_uppercase(), normalize(path)),
-                    id.replace('-', ":"),
-                );
-            }
-        }
-    }
-    let pages = std::fs::read_dir(docs.join("api")).expect("read docs/api");
-    for family in pages.flatten().filter(|e| e.path().is_dir()) {
-        for page in std::fs::read_dir(family.path())
-            .expect("read a docs/api family")
-            .flatten()
-        {
-            let text = std::fs::read_to_string(page.path()).unwrap_or_default();
-            let field = |name: &str| {
-                text.lines()
-                    .find_map(|l| l.strip_prefix(name))
-                    .map(|v| v.trim().trim_matches('"').to_owned())
-            };
-            let (Some(title), Some(openapi)) = (field("title:"), field("openapi:")) else {
-                continue;
-            };
-            let mut parts = openapi.split_whitespace().skip(1);
-            if let (Some(method), Some(path)) = (parts.next(), parts.next()) {
-                commands.insert((method.to_uppercase(), normalize(path)), title);
-            }
-        }
-    }
-
-    let mut out =
-        String::from("/// (METHOD, path with `{}` for each parameter, command), from the docs.\n");
-    out.push_str("pub const COMMANDS: &[(&str, &str, &str)] = &[\n");
-    for ((method, path), command) in &commands {
-        writeln!(out, "    ({method:?}, {path:?}, {command:?}),").unwrap();
-    }
-    out.push_str("];\n");
-    std::fs::write(dest.join("commands.rs"), out).expect("write commands.rs");
 }
 
 fn mcp_inputs(openapi: &Value) -> String {
@@ -306,18 +263,4 @@ fn rust_json(value: &Value) -> String {
         }
         _ => value.to_string(),
     }
-}
-
-/// `/api/v1/nodes/{node}` -> `/api/v1/nodes/{}`.
-fn normalize(path: &str) -> String {
-    path.split('/')
-        .map(|s| {
-            if s.starts_with('{') && s.ends_with('}') {
-                "{}"
-            } else {
-                s
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
 }

@@ -23,6 +23,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 libc = "0.2"
+base64 = "0.23"
+hmac = "0.12"
+nkeys = "0.4"
+regex = "1"
+sha2 = "0.10"
+tempfile = "3"
+zeroize = "1"
 
 # The lints of the executor crates ported from the old Orbit agent (incus, git, docker, host). Each of them sets
 # `[lints] workspace = true`; the Gateway, the agent and proto do not.
@@ -85,3 +92,22 @@ must_use_candidate = "allow"
 module_inception = "allow"               # a leaf module named after its main item is fine
 enum_glob_use = "allow"                  # use Enum::* inside a function that matches on it
 too_many_lines = "allow"                 # the ported code was written for 160 columns; rustfmt wraps it at 100
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.pbkdf2]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.rusqlite]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

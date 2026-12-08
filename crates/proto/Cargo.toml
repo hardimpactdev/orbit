@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 async-nats.workspace = true
-orbit-firewall = { path = "../firewall" }
 bytes = "1"
 tokio = { workspace = true, features = ["io-util", "sync"] }
 futures.workspace = true
@@ -15,11 +14,11 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
-base64 = "0.22"
+base64.workspace = true
 crypto_box = { version = "0.9", features = ["seal"] }
 curve25519-dalek = "4"
-sha2 = "0.10"
-zeroize = { version = "1", features = ["serde"] }
+sha2.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
 
 # The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]

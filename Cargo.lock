@@ -3110,7 +3110,7 @@ dependencies = [
  "anyhow",
  "async-nats",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "flate2",
  "futures",
@@ -3229,9 +3229,11 @@ name = "orbit-firewall"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "orbit-proto",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -3241,7 +3243,7 @@ dependencies = [
  "anyhow",
  "async-nats",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "clap",
  "data-encoding",
@@ -3341,13 +3343,12 @@ name = "orbit-proto"
 version = "0.1.0"
 dependencies = [
  "async-nats",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "crypto_box",
  "curve25519-dalek",
  "futures",
- "orbit-firewall",
  "serde",
  "serde_json",
  "sha2 0.10.9",

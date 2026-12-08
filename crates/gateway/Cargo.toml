@@ -19,22 +19,22 @@ laravel-database.workspace = true
 rusqlite = { version = "0.43", default-features = false }
 async-nats.workspace = true
 axum.workspace = true
-base64 = "0.22"
-zeroize = "1"
+base64.workspace = true
+zeroize.workspace = true
 chrono.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1_smol = "1"
-sha2 = "0.10"
+sha2.workspace = true
 # A pinned known_hosts file per SSH session (node:add).
-tempfile = "3"
+tempfile.workspace = true
 data-encoding = "2"
-hmac = "0.12"
+hmac.workspace = true
 ipnet = "2"
 # RS256 for the GitHub App JWT; already in the tree through rustls.
 ring = "0.17"
-nkeys = "0.4"
+nkeys.workspace = true
 # The Fleet Root CA and the node intermediates (crate::pki): generate, import, sign.
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 x509-parser = "0.18"

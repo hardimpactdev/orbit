@@ -20,11 +20,11 @@ chrono.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-base64 = "0.22"
-hmac = "0.12"
-nkeys = "0.4"
+base64.workspace = true
+hmac.workspace = true
+nkeys.workspace = true
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-sha2 = "0.10"
+sha2.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "sync", "fs"] }
 rustix = { version = "1", features = ["fs", "net"] }
 tracing.workspace = true
@@ -34,8 +34,8 @@ libc.workspace = true
 # database.*: one sqlx code path for PostgreSQL and MySQL, rustls (ring) for MySQL's first caching_sha2_password login.
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql"] }
 flate2 = "1"
-regex = "1"
-zeroize = "1"
+regex.workspace = true
+zeroize.workspace = true
 hickory-server = { version = "0.26.4", default-features = false }
 async-trait = "0.1"
 # The node Caddy's admin API on its Unix socket, and the agent's wake.sock.
@@ -45,7 +45,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 
 [dev-dependencies]
 orbit-incus = { path = "../incus", features = ["test-util"] }
-tempfile = "3"
+tempfile.workspace = true
 
 # The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]

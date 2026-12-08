@@ -12,12 +12,12 @@ orbit-host = { path = "../host" }
 orbit-incus = { path = "../incus" }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2.workspace = true
 url = "2"
-zeroize = "1"
+zeroize.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
 [lints]
 workspace = true

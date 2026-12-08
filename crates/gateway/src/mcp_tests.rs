@@ -1,6 +1,7 @@
 //! Integration tests for stateless MCP through the Gateway's HTTP router.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use axum::{
     body::Body,
@@ -19,7 +20,48 @@ use crate::{
     mcp::{MAX_RESPONSE_BYTES, response_result, route_input, tool},
 };
 
-include!(concat!(env!("OUT_DIR"), "/commands.rs"));
+/// Maps (method, normalized path) to the documented command name.
+fn documented_commands() -> BTreeMap<(String, String), String> {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+    let openapi: Value = serde_json::from_str(
+        &std::fs::read_to_string(docs.join("openapi.json")).expect("read docs/openapi.json"),
+    )
+    .expect("docs/openapi.json is JSON");
+    let mut commands = BTreeMap::new();
+    for (path, item) in openapi["paths"].as_object().expect("openapi paths") {
+        for (method, op) in item.as_object().expect("openapi path item") {
+            if let Some(id) = op["operationId"].as_str() {
+                commands.insert(
+                    (method.to_uppercase(), path_shape(path)),
+                    id.replace('-', ":"),
+                );
+            }
+        }
+    }
+    let pages = std::fs::read_dir(docs.join("api")).expect("read docs/api");
+    for family in pages.flatten().filter(|e| e.path().is_dir()) {
+        for page in std::fs::read_dir(family.path())
+            .expect("read a docs/api family")
+            .flatten()
+        {
+            let text = std::fs::read_to_string(page.path()).unwrap_or_default();
+            let field = |name: &str| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .map(|v| v.trim().trim_matches('"').to_owned())
+            };
+            let (Some(title), Some(openapi)) = (field("title:"), field("openapi:")) else {
+                continue;
+            };
+            let mut parts = openapi.split_whitespace().skip(1);
+            if let (Some(method), Some(path)) = (parts.next(), parts.next()) {
+                commands.insert((method.to_uppercase(), path_shape(path)), title);
+            }
+        }
+    }
+
+    commands
+}
 
 async fn rpc(app: &Application, method: &str, params: Value) -> (StatusCode, Value) {
     record_serving().await;
@@ -112,15 +154,12 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
         "operation names overlap after conversion to tool names",
     );
 
-    let documented: BTreeMap<_, _> = COMMANDS
-        .iter()
-        .map(|&(method, path, name)| ((method, path), name))
-        .collect();
+    let documented = documented_commands();
     for op in operations.iter().filter(|op| op.extension.is_none()) {
-        let path = path_shape(&op.path);
+        let route = (op.method.to_string(), path_shape(&op.path));
         assert_eq!(
-            documented.get(&(op.method.as_str(), path.as_str())),
-            Some(&op.name),
+            documented.get(&route).map(String::as_str),
+            Some(op.name),
             "{} {}",
             op.method,
             op.path

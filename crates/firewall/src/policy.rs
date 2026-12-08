@@ -18,6 +18,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+pub use orbit_proto::firewall::{LiveRule, PolicyMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -194,30 +195,6 @@ fn comment(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\')
-}
-
-/// Whether Orbit enforces default-drop host policy or coexists alongside an external active firewall.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum PolicyMode {
-    /// Layered coexistence mode (shared host with an active external firewall): `input` and `forward` keep
-    /// `policy accept`, and the table is removed when there are no operator rules.
-    #[default]
-    Coexist,
-    /// Pure Orbit node: `input` and `forward` enforce `policy drop`, and the table stays loaded with Orbit's floor
-    /// and role rules even when there are no operator rules.
-    Enforce,
-}
-
-impl PolicyMode {
-    /// The mode's name in node state and drift.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Coexist => "coexist",
-            Self::Enforce => "enforce",
-        }
-    }
 }
 
 /// One public host or role port allowed by Orbit's floor in [`PolicyMode::Enforce`].
@@ -892,33 +869,6 @@ pub fn render_with_policy(
         }
     }
     Ok(out)
-}
-
-/// One live rule, read back from its expressions: the shape the Gateway's live view compares.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveRule {
-    /// `allow` or `deny`.
-    pub action: String,
-    /// `tcp`, `udp` or `any`.
-    pub protocol: String,
-    /// The destination port, `first:last`, or `any`.
-    pub port: String,
-    /// The destination address or CIDR, or `any`.
-    pub destination: String,
-    /// The source port, or `any`.
-    pub source_port: String,
-    /// The source address or CIDR, or `any`.
-    pub source: String,
-    /// `in` or `fwd`.
-    pub direction: String,
-    /// The input interface.
-    pub in_interface: Option<String>,
-    /// The output interface.
-    pub out_interface: Option<String>,
-    /// `v4`, `v6`, or none for both.
-    pub family: Option<String>,
-    /// The rule's comment.
-    pub comment: String,
 }
 
 /// Comments of the rules the agent adds itself, which the live view leaves out.

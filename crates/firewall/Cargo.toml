@@ -6,9 +6,13 @@ license.workspace = true
 description = "Orbit's nftables table over netlink: the node's firewall rules, applied in one atomic batch"
 
 [dependencies]
+orbit-proto = { path = "../proto" }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

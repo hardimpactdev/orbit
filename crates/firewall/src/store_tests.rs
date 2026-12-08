@@ -57,14 +57,11 @@ impl Netfilter for &Kernel {
 }
 
 fn dir() -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "orbit-firewall-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
+    tempfile::Builder::new()
+        .prefix("orbit-firewall-test-")
+        .tempdir()
+        .expect("create a unique firewall test directory")
+        .keep()
 }
 
 fn firewall(kernel: &Kernel) -> Firewall<&Kernel> {

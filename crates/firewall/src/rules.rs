@@ -11,7 +11,9 @@
 
 use std::net::IpAddr;
 
-use serde::{Deserialize, Serialize};
+pub use orbit_proto::firewall::{
+    FirewallRule, Identity, IdentityInput, RuleInput, Transport, Verdict,
+};
 
 use crate::policy::{self, Action, Original, Protocol, Rule};
 
@@ -21,124 +23,29 @@ pub const DOCKER_BRIDGES: [&str; 2] = ["docker0", "br-*"];
 /// The most operator rules one node holds: each renders as up to two rules per hook.
 pub const MAX_RULES: usize = policy::MAX_RULES / 2;
 
-/// Allow or deny.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Verdict {
-    /// Let the traffic through this table.
-    Allow,
-    /// Drop the traffic.
-    Deny,
-}
-
-impl Verdict {
-    const fn action(self) -> Action {
-        match self {
-            Self::Allow => Action::Accept,
-            Self::Deny => Action::Drop,
-        }
+fn action(verdict: Verdict) -> Action {
+    match verdict {
+        Verdict::Allow => Action::Accept,
+        Verdict::Deny => Action::Drop,
     }
 }
 
-/// `tcp`, `udp`, or `any` for both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Transport {
-    /// TCP only.
-    Tcp,
-    /// UDP only.
-    Udp,
-    /// Both.
-    Any,
-}
-
-impl Transport {
-    fn parse(text: &str) -> Option<Self> {
-        match text {
-            "tcp" => Some(Self::Tcp),
-            "udp" => Some(Self::Udp),
-            "any" => Some(Self::Any),
-            _ => None,
-        }
-    }
-
-    /// The protocols the rule renders as.
-    pub(crate) fn protocols(self) -> &'static [Protocol] {
-        match self {
-            Self::Tcp => &[Protocol::Tcp],
-            Self::Udp => &[Protocol::Udp],
-            Self::Any => &[Protocol::Tcp, Protocol::Udp],
-        }
+fn transport(text: &str) -> Option<Transport> {
+    match text {
+        "tcp" => Some(Transport::Tcp),
+        "udp" => Some(Transport::Udp),
+        "any" => Some(Transport::Any),
+        _ => None,
     }
 }
 
-/// One operator rule on the node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FirewallRule {
-    /// The Gateway's id of the rule: its creation order, and its name in the table (`orbit:rule-<id>`).
-    pub id: u64,
-    /// Allow or deny.
-    pub action: Verdict,
-    /// One port or a range `first:last`.
-    pub port: String,
-    /// `tcp`, `udp` or `any`.
-    pub protocol: Transport,
-    /// `any`, an address, or a CIDR, in canonical form.
-    pub source: String,
-}
-
-/// A rule's identity: port, protocol and source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Identity {
-    /// One port or a range `first:last`.
-    pub port: String,
-    /// `tcp`, `udp` or `any`.
-    pub protocol: Transport,
-    /// `any`, an address, or a CIDR, in canonical form.
-    pub source: String,
-}
-
-impl FirewallRule {
-    /// The rule's identity.
-    #[must_use]
-    pub fn identity(&self) -> Identity {
-        Identity {
-            port: self.port.clone(),
-            protocol: self.protocol,
-            source: self.source.clone(),
-        }
+/// The protocols the rule renders as.
+pub(crate) fn protocols(transport: Transport) -> &'static [Protocol] {
+    match transport {
+        Transport::Tcp => &[Protocol::Tcp],
+        Transport::Udp => &[Protocol::Udp],
+        Transport::Any => &[Protocol::Tcp, Protocol::Udp],
     }
-
-    fn source(&self) -> &str {
-        &self.source
-    }
-
-    /// The table's name for the rule.
-    #[must_use]
-    pub fn comment(&self) -> String {
-        format!("orbit:rule-{}", self.id)
-    }
-}
-
-/// The input of `firewall.allow` and `firewall.deny`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuleInput {
-    pub id: u64,
-    pub port: String,
-    pub protocol: String,
-    pub source: String,
-}
-
-/// The input of `firewall.remove`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IdentityInput {
-    pub port: String,
-    pub protocol: String,
-    pub source: String,
 }
 
 /// Checks one rule's fields: `firewall.port_invalid`, `firewall.protocol_invalid`, `firewall.source_invalid`.
@@ -146,7 +53,7 @@ fn checked(port: String, protocol: &str, source: String) -> Result<Identity, &'s
     if policy::port_range(&port).is_none() {
         return Err("firewall.port_invalid");
     }
-    let protocol = Transport::parse(protocol).ok_or("firewall.protocol_invalid")?;
+    let protocol = transport(protocol).ok_or("firewall.protocol_invalid")?;
     if !canonical_source(&source) {
         return Err("firewall.source_invalid");
     }
@@ -323,7 +230,7 @@ pub fn order(rules: &[FirewallRule]) -> Vec<FirewallRule> {
     for rule in created {
         let at = placed
             .iter()
-            .position(|other| overlap(&rule, other) && contains(other.source(), rule.source()))
+            .position(|other| overlap(&rule, other) && contains(&other.source, &rule.source))
             .unwrap_or(placed.len());
         placed.insert(at, rule);
     }
@@ -336,14 +243,13 @@ fn saddr(rule: &FirewallRule) -> Option<String> {
 
 /// An operator rule on the input hook: one table rule per protocol.
 fn input(rule: &FirewallRule) -> Vec<Rule> {
-    rule.protocol
-        .protocols()
+    protocols(rule.protocol)
         .iter()
         .map(|protocol| Rule {
             saddr: saddr(rule),
             protocol: Some(*protocol),
             dport: Some(rule.port.clone()),
-            ..Rule::new(rule.comment(), rule.action.action())
+            ..Rule::new(rule.comment(), action(rule.action))
         })
         .collect()
 }
@@ -351,8 +257,7 @@ fn input(rule: &FirewallRule) -> Vec<Rule> {
 /// An operator rule on the forward hook: a container's published port, matched by the connection's pre-DNAT tuple,
 /// except connections that come from Docker's own bridges.
 fn forward(rule: &FirewallRule) -> Vec<Rule> {
-    rule.protocol
-        .protocols()
+    protocols(rule.protocol)
         .iter()
         .map(|protocol| Rule {
             not_iifname: DOCKER_BRIDGES.map(str::to_owned).to_vec(),
@@ -361,7 +266,7 @@ fn forward(rule: &FirewallRule) -> Vec<Rule> {
                 dport: rule.port.clone(),
                 saddr: saddr(rule),
             }),
-            ..Rule::new(rule.comment(), rule.action.action())
+            ..Rule::new(rule.comment(), action(rule.action))
         })
         .collect()
 }

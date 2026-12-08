@@ -4,9 +4,153 @@ use std::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
 
-pub use orbit_firewall::policy::PolicyMode;
-pub use orbit_firewall::rules::{IdentityInput, RuleInput};
-pub use orbit_firewall::store::Report;
+/// Whether Orbit enforces default-drop host policy or coexists alongside an external active firewall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PolicyMode {
+    /// Layered coexistence mode (shared host with an active external firewall): `input` and `forward` keep
+    /// `policy accept`, and the table is removed when there are no operator rules.
+    #[default]
+    Coexist,
+    /// Pure Orbit node: `input` and `forward` enforce `policy drop`, and the table stays loaded with Orbit's floor
+    /// and role rules even when there are no operator rules.
+    Enforce,
+}
+
+impl PolicyMode {
+    /// The mode's name in node state and drift.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coexist => "coexist",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+/// The input of `firewall.allow` and `firewall.deny`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleInput {
+    pub id: u64,
+    pub port: String,
+    pub protocol: String,
+    pub source: String,
+}
+
+/// The input of `firewall.remove`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityInput {
+    pub port: String,
+    pub protocol: String,
+    pub source: String,
+}
+
+/// The firewall state reported by the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub table: String,
+    pub present: bool,
+    pub in_sync: bool,
+    pub rules: Vec<FirewallRule>,
+    pub live: Vec<LiveRule>,
+}
+
+/// Allow or deny.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Let the traffic through this table.
+    Allow,
+    /// Drop the traffic.
+    Deny,
+}
+
+/// `tcp`, `udp`, or `any` for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    /// TCP only.
+    Tcp,
+    /// UDP only.
+    Udp,
+    /// Both.
+    Any,
+}
+
+/// One operator rule on the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirewallRule {
+    /// The Gateway's id of the rule: its creation order, and its name in the table (`orbit:rule-<id>`).
+    pub id: u64,
+    /// Allow or deny.
+    pub action: Verdict,
+    /// One port or a range `first:last`.
+    pub port: String,
+    /// `tcp`, `udp` or `any`.
+    pub protocol: Transport,
+    /// `any`, an address, or a CIDR, in canonical form.
+    pub source: String,
+}
+
+/// A rule's identity: port, protocol and source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    /// One port or a range `first:last`.
+    pub port: String,
+    /// `tcp`, `udp` or `any`.
+    pub protocol: Transport,
+    /// `any`, an address, or a CIDR, in canonical form.
+    pub source: String,
+}
+
+impl FirewallRule {
+    /// The rule's identity.
+    #[must_use]
+    pub fn identity(&self) -> Identity {
+        Identity {
+            port: self.port.clone(),
+            protocol: self.protocol,
+            source: self.source.clone(),
+        }
+    }
+
+    /// The table's name for the rule.
+    #[must_use]
+    pub fn comment(&self) -> String {
+        format!("orbit:rule-{}", self.id)
+    }
+}
+
+/// One live rule, read back from its expressions: the shape the Gateway's live view compares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRule {
+    /// `allow` or `deny`.
+    pub action: String,
+    /// `tcp`, `udp` or `any`.
+    pub protocol: String,
+    /// The destination port, `first:last`, or `any`.
+    pub port: String,
+    /// The destination address or CIDR, or `any`.
+    pub destination: String,
+    /// The source port, or `any`.
+    pub source_port: String,
+    /// The source address or CIDR, or `any`.
+    pub source: String,
+    /// `in` or `fwd`.
+    pub direction: String,
+    /// The input interface.
+    pub in_interface: Option<String>,
+    /// The output interface.
+    pub out_interface: Option<String>,
+    /// `v4`, `v6`, or none for both.
+    pub family: Option<String>,
+    /// The rule's comment.
+    pub comment: String,
+}
 
 /// A Gateway request to add, change, or remove one operator rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]

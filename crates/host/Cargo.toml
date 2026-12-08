@@ -8,14 +8,14 @@ description = "Node primitives for files, dotenv keys, systemd units, HTTP probe
 
 [dependencies]
 orbit-incus = { path = "../incus" }
-regex = "1"
+regex.workspace = true
 serde.workspace = true
-sha2 = "0.10"
+sha2.workspace = true
 
 [dev-dependencies]
 rustix = { version = "1", features = ["process"] }
 serde_json.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 
 [lints]
 workspace = true
