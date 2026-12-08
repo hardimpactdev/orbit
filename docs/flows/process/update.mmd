@@ -75,6 +75,7 @@ sequenceDiagram
       %%> What it does:
       %%> - when an `active` Process changes only Gateway-side metadata (`restart_on_deploy` or `health_check`), records it without contacting the node
       %%> - otherwise checks the node is online and sends `image`, `environment`, `mounts`, `ports`, `restart_policy`, `health_check`, `previous_health_check`, and current `start` state (25-minute Gateway order timeout)
+      %%> - a `failed` Process gets `process.create` instead, which makes the container when its create never did, or converges it; there is no healthy container to check against or switch back to
       A->>N: Pull pinned image<br/>repository@sha256 digest
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600
@@ -91,6 +92,9 @@ sequenceDiagram
         A->>N: Switch back to previous container<br/>previous image, settings, health_check
         A--xGW: Publish receipt (process.upgrade_rolled_back)<br/>orbit.agent.{node}.receipts
         Note over GW: Restore previous spec<br/>Process active · Operation failed
+      else refused before any change
+        A--xGW: Publish receipt (process.invalid)<br/>orbit-docker refused the request
+        Note over GW: Keep status and previous spec<br/>Operation failed
       else pull, swap, or rollback failed
         N--xA: Step failed
         A--xGW: Publish receipt (error) or timeout<br/>process.rollback_failed · process.converge_failed

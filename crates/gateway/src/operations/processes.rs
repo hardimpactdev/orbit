@@ -415,7 +415,8 @@ fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
 /// process.update: sends the candidate spec stored encrypted in `operation_secrets` to the agent
 /// and writes it (and any Tool change) to the Process record only when the agent reports success.
 /// A systemd Process's unit converges through `process.create`; a docker Process's container is
-/// replaced through `process.update`. When an `active` Process changes only Gateway-side metadata
+/// replaced through `process.update`, or made through `process.create` when the Process is
+/// `failed`. When an `active` Process changes only Gateway-side metadata
 /// (`restart_on_deploy`, `health_check`, `tool`, and similar), the Gateway records the update
 /// without contacting the node. When the agent switched back to the previous container
 /// (`process.upgrade_rolled_back`), the Process stays `active` with its previous spec; on any
@@ -472,6 +473,22 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
         return Ok(json!({"changed": false, "state": p.runtime_status}));
     }
     require_online(&state, &p.node).await?;
+    // A failed Process may have no container (its create failed), and nothing healthy to switch
+    // back to: `process.create` makes or converges the container, as for a systemd Process.
+    if p.status == "failed" {
+        let res = send_action(
+            &state,
+            &p.node,
+            action::PROCESS_CREATE,
+            docker_params(&candidate),
+        )
+        .await;
+        match &res {
+            Ok(out) => apply_update(id, &spec, tool, out["state"].as_str()).await?,
+            Err(_) => set_state(id, "failed", None, None).await?,
+        }
+        return res.map_err(|e| format!("process {}: {e}", p.name));
+    }
     let res = send_action(
         &state,
         &p.node,

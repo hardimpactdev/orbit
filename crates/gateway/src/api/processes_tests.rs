@@ -648,6 +648,61 @@ async fn a_docker_update_needs_a_pinned_image(app: Application) {
     crate::api::tests::assert_operations_hold_none_of(&["hunter2"]).await;
 }
 
+/// An agent with no container for any docker Process: `process.update` finds none, and
+/// `process.create` makes it.
+fn without_containers() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+            orbit_proto::action::PROCESS_UPDATE => {
+                Err("process.not_found: the Process has no unit (step read)".into())
+            }
+            _ => Ok(json!({"state": "running"})),
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A docker Process whose create failed has no container to replace: its update makes one, as a
+/// systemd Process's update converges its unit.
+#[laravel::test(app = without_containers)]
+async fn a_failed_docker_process_without_a_container_is_repaired_by_its_update(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    let id = recorded(
+        "docker",
+        json!({"image": format!("redis@sha256:{}", "a".repeat(64))}),
+    )
+    .await;
+    db::processes::set_state(id, "failed", None, None, Utc::now())
+        .await
+        .unwrap();
+    let image = format!("redis@sha256:{}", "b".repeat(64));
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/{id}"),
+        Some(json!({"image": image})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let kinds: Vec<String> = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .map(|r| r.kind)
+        .collect();
+    assert_eq!(kinds, [orbit_proto::action::PROCESS_CREATE], "{kinds:?}");
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    assert_eq!(p.status, "active");
+    assert_eq!(p.spec["image"], image);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn logs_follow_reads_node_units_only(app: Application) {
     let s = with_node(&app).await;
