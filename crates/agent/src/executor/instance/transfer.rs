@@ -23,7 +23,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Context, address, container_name, incus, parse, power_discard, project, settings};
+use super::{
+    AGENT_UID, Context, WORKSPACE, address, container_name, incus, parse, power_discard, project,
+    settings,
+};
 
 /// The largest export a transfer moves, as Orbit's archive relay allowed.
 const BYTE_LIMIT: u64 = 16 << 30;
@@ -404,6 +407,28 @@ pub(super) fn prepare_seed(
     Ok(())
 }
 
+/// Gives the checkout account ownership of workspace files created by the source web account.
+/// The application group keeps its existing access. Run in the restored guest after Incus maps its IDs.
+pub(super) fn own_seed_workspace(
+    run: impl FnOnce(&[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    const WWW_DATA_UID: u32 = 33;
+    let from = format!("--from=+{WWW_DATA_UID}");
+    let owner = format!("+{AGENT_UID}");
+    run(&[
+        "/usr/bin/chown",
+        "--recursive",
+        "-P",
+        "--no-dereference",
+        &from,
+        "--",
+        &owner,
+        WORKSPACE,
+    ])
+    .map(drop)
+    .map_err(|error| format!("adopted workspace ownership: {error}"))
+}
+
 /// Reads object `transfer` from this node's in-bucket through the Gateway's object relay into `file`, at most `limit`
 /// bytes, and returns its SHA-256 and size.
 async fn receive(
@@ -463,6 +488,27 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adopted_workspace_changes_only_the_source_web_uid_without_following_links() {
+        own_seed_workspace(|argv| {
+            assert_eq!(
+                argv,
+                [
+                    "/usr/bin/chown",
+                    "--recursive",
+                    "-P",
+                    "--no-dereference",
+                    "--from=+33",
+                    "--",
+                    "+2750",
+                    "/srv/workspace"
+                ]
+            );
+            Ok(String::new())
+        })
+        .expect("normalize the workspace in the restored container");
+    }
 
     /// A rollback's restore leaves the Instance's sites, so no visit is released to the source's stale Process units
     /// before the Gateway's rollback wake renders them.

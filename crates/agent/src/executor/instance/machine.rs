@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::phases::{self, Machine, Relation, Step, StepFailure, Workspace};
 use super::render::{self, Names, Web};
-use super::transfer::{SeedArchive, import_seed_archive, prepare_seed};
+use super::transfer::{SeedArchive, import_seed_archive, own_seed_workspace, prepare_seed};
 use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
     checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
@@ -751,11 +751,11 @@ impl Machine for Container<'_> {
                     self.web.as_ref(),
                 )?;
             }
-            Ok(start_container(
-                &self.project,
-                &self.name,
-                unshift.as_deref(),
-            )?)
+            start_container(&self.project, &self.name, unshift.as_deref())?;
+            if self.seed_archive.is_some() {
+                own_seed_workspace(|argv| incus::exec(&self.project, &self.name, 120, argv))?;
+            }
+            Ok(())
         } else {
             Ok(super::power::ensure_awake(self.ctx, self.id, None)?)
         }
