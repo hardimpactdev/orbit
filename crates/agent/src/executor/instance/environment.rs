@@ -583,7 +583,10 @@ mod tests {
         );
         assert!(
             checked_params(&json!({"instance_id": 1, "application": APP,
-            "set": [{"key": "K".repeat(255), "value": "valid"}], "other": []}))
+                "set": [{"key": "K".repeat(255), "value": "valid", "extra": true}],
+                "remove": [{"key": "OTHER", "fingerprint": "0".repeat(64), "extra": true}],
+                "other": [],
+            }))
             .is_ok()
         );
         let error = checked_params(&json!({"instance_id": SECRET, "application": APP,

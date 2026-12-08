@@ -594,7 +594,10 @@ mod tests {
         let ctx = crate::executor::tests::ctx();
         let params = |flavor: &str| {
             json!({"flavor": flavor, "instance_id": u64::MAX, "application": "/srv/workspace",
-                "environment": {"set": [{"key": "DB_HOST", "value": "10.0.0.7"}]},
+                "environment": {
+                    "set": [{"key": "DB_HOST", "value": "10.0.0.7"}],
+                    "remove": [{"key": "DB_PORT", "fingerprint": "0".repeat(64), "extra": true}],
+                },
                 "access": {"endpoints": [{"address": "10.0.0.7", "port": 5432}]}})
         };
         // No release folder, so nothing serves: the first release writes the keys from its plan.

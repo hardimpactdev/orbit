@@ -13,7 +13,6 @@ const BOM: &[u8] = &[0xef, 0xbb, 0xbf];
 
 /// One key and its line text after `=`, as written (quoted where phpdotenv needs quotes). The value may be a secret.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Pair {
     /// The key name.
     pub key: String,
@@ -23,7 +22,6 @@ pub struct Pair {
 
 /// A line Orbit wrote that must go: its key and the SHA-256 hex of `KEY=value` as written, so no value travels for it.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Written {
     /// The key name.
     pub key: String,

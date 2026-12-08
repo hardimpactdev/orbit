@@ -1293,7 +1293,8 @@ mod tests {
             "steps": [{"name": "setup", "command": "true", "timeout_seconds": 30, "extra": true}],
             "web": {"application": "/srv/workspace", "extra": true},
             "attachments": {
-                "environment": [], "extra": true,
+                "environment": [{"key": "DB_HOST", "value": "10.0.0.1", "extra": true}],
+                "extra": true,
                 "access": {
                     "endpoints": [{"address": "10.0.0.1", "port": 443, "extra": true}],
                     "hosts": [{"address": "10.0.0.1", "name": "reverb.orbit", "extra": true}],
