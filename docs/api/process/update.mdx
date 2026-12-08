@@ -46,6 +46,7 @@ curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/js
 | `409` | `process.target_inactive` | The owning Instance is asleep or not `active`. Wake the Instance before running Process actions. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is empty or invalid, names an identity member or `start`, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `422` | `process.target_unsupported` | The body changes the runtime. |
+| `422` | `process.platform_unsupported` | The Process's node does not run Linux. |
 | `422` | `process.option_invalid` | The Process runs a development-server preset (`vite` or `vp-dev`); preset Processes cannot be updated. |
 | `409` | `process.container_port_conflict` | The update would put the Process on port 5173 in a container that already runs a development-server preset. |
 | `500` | `internal` | Internal database error. |

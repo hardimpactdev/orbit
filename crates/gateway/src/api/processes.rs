@@ -203,6 +203,15 @@ async fn require_target_instance(id: i64, use_: TargetUse) -> ApiResult<()> {
     Ok(())
 }
 
+/// `422 process.platform_unsupported` unless `node` runs Linux (Orbit's
+/// `ProcessTargetResolver::ensureLinux`). An Instance's node always runs Linux, so only node targets check it.
+async fn require_linux_node(node: &str) -> ApiResult<()> {
+    let n = db::get_node(node)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
+    super::require_linux(&n, "process.platform_unsupported", "Processes")
+}
+
 /// Resolves an owner to its node; an unknown owner is 404.
 async fn owner_node(owner: &Owner) -> ApiResult<String> {
     match owner {
@@ -521,6 +530,9 @@ async fn create(
     // The name check, the Process and its Operation are one transaction.
     let (p, op) = super::transaction(async move || {
         let node = owner_node(&body.owner).await?;
+        if let Owner::Node(_) = body.owner {
+            require_linux_node(&node).await?;
+        }
         if let Owner::Instance(i) = body.owner {
             instance_free(i).await?;
             require_target_instance(i, TargetUse::Admission).await?;
@@ -773,9 +785,12 @@ async fn update(
     let (id, op) = crate::api::transaction(async move || {
         let id = process_id(&raw)?;
         let p = find(id).await?;
-        if let Some(i) = p.instance_id {
-            instance_free(i).await?;
-            require_target_instance(i, TargetUse::Admission).await?;
+        match p.instance_id {
+            Some(i) => {
+                instance_free(i).await?;
+                require_target_instance(i, TargetUse::Admission).await?;
+            }
+            None => require_linux_node(&p.node).await?,
         }
         // Ported from Orbit's UpdateProcessAction::record (line 74-76): preset Processes keep
         // their preset command and routing identity and cannot be modified through process:update.

@@ -25,7 +25,7 @@ sequenceDiagram
   Note over GW: Validate and record<br/>Process: creating · process.create
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), and strict JSON body (`422 validation.failed`)
-  %%> - `docker` runs on a node only (refused for an Instance); target node or Instance exists (`404 not_found`) and `name` is free (`409 process.name_taken`)
+  %%> - `docker` runs on a node only (refused for an Instance); target node or Instance exists (`404 not_found`), a target node runs Linux (`422 process.platform_unsupported`), and `name` is free (`409 process.name_taken`)
   %%> - for an Instance, verifies the Instance is `active` and awake (`409 process.target_inactive`) and waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)
   %%> Result:
   %%> - stores the spec encrypted at rest (no secrets in Operation input), defaults `working_directory` to the application folder and `environment_file` to `{application}/.env` for an Instance

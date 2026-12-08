@@ -145,6 +145,23 @@ pub(crate) fn require_online_at_request(
     }
 }
 
+/// `422 code` unless node `n` runs Linux: firewall rules and Processes run only on Linux nodes.
+/// `what` names the feature in the message, such as "Processes".
+pub(crate) fn require_linux(n: &crate::db::Node, code: &'static str, what: &str) -> ApiResult<()> {
+    if n.platform == "linux" {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            format!(
+                "{what} need a Linux node; node {} runs {}",
+                n.name, n.platform
+            ),
+        ))
+    }
+}
+
 /// Loads `node` and checks its liveness at request time using the Gateway's single liveness rule.
 pub(crate) async fn require_named_node_online(
     state: &AppState,

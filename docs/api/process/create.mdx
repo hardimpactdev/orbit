@@ -101,4 +101,5 @@ The node has up to 25 minutes to pull the image and create a `docker` Process; a
 | `409` | `process.operation_busy` | Another change of the Instance or of another of its Processes ran for the whole 30-second wait. Retry the request. |
 | `409` | `process.target_inactive` | The target Instance is asleep or not `active`. Wake the Instance before running Process actions. |
 | `422` | `validation.failed` | `"The request data is invalid."` — body is not a JSON object, has duplicate or unsupported keys, names `runtime: "docker"` on an Instance, one or more fields are invalid, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
+| `422` | `process.platform_unsupported` | The target node does not run Linux. |
 | `500` | `internal` | Internal database error. |

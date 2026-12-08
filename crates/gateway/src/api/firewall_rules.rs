@@ -167,18 +167,7 @@ fn input(body: &[u8]) -> ApiResult<Input> {
 }
 
 fn linux(n: &db::Node) -> ApiResult<()> {
-    if n.platform == "linux" {
-        Ok(())
-    } else {
-        Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "firewall_rule.platform_unsupported",
-            format!(
-                "firewall rules need a Linux node; node {} runs {}",
-                n.name, n.platform
-            ),
-        ))
-    }
+    super::require_linux(n, "firewall_rule.platform_unsupported", "firewall rules")
 }
 
 /// 409 `operation.target_busy` while another firewall change runs on the node.

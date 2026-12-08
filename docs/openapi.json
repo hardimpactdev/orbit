@@ -3251,7 +3251,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`), including invalid fields, duplicate or unsupported keys, or `runtime: \"docker\"` on an Instance.",
+            "description": "Validation failed (`validation.failed`), including invalid fields, duplicate or unsupported keys, or `runtime: \"docker\"` on an Instance; or the target node does not run Linux (`process.platform_unsupported`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3746,7 +3746,7 @@
             }
           },
           "422": {
-            "description": "The body is invalid or names the Process's identity (`target_type`, `target_id`, `name`) or `start` (`validation.failed`), or it changes the runtime (`process.target_unsupported`); or the Process runs a development-server preset (`process.option_invalid`).",
+            "description": "The body is invalid or names the Process's identity (`target_type`, `target_id`, `name`) or `start` (`validation.failed`), or it changes the runtime (`process.target_unsupported`); or the Process runs a development-server preset (`process.option_invalid`); or the Process's node does not run Linux (`process.platform_unsupported`).",
             "content": {
               "application/json": {
                 "schema": {

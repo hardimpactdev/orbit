@@ -353,6 +353,50 @@ async fn logs_check_lines_and_need_an_online_node(app: Application) {
     );
 }
 
+/// Orbit's `ProcessTargetResolver::ensureLinux`: a Process on a node that does not run Linux is
+/// refused on create and update with `422 process.platform_unsupported`, before any Operation.
+#[laravel::test(app = crate::app::testing)]
+async fn a_node_process_needs_a_linux_node(app: Application) {
+    let s = with_node(&app).await;
+    let id = recorded(
+        "systemd",
+        json!({"command": ["/usr/bin/sleep", "infinity"]}),
+    )
+    .await;
+    db::sql("UPDATE nodes SET platform = 'macos' WHERE name = 'n1'")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    for (method, uri, payload) in [
+        (Method::POST, P.to_owned(), body()),
+        (
+            Method::PATCH,
+            format!("{P}/{id}"),
+            json!({"command": ["/usr/bin/sleep", "60"]}),
+        ),
+    ] {
+        let (status, res) = call(&s, method.clone(), &uri, Some(payload)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} {uri}: {res}"
+        );
+        assert_eq!(
+            code(&res),
+            "process.platform_unsupported",
+            "{method} {uri}: {res}"
+        );
+    }
+    assert!(
+        db::processes::find_by_name(&db::processes::Owner::Node("n1".into()), "web")
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused create records no Process"
+    );
+}
+
 /// Instance 5 on node n1, of a Laravel Project whose web root is `public`.
 async fn with_instance() {
     crate::db::sql(
