@@ -1,15 +1,23 @@
-//! Import an Incus backup and configure a stopped container as a development seed.
+//! Incus backup import, seed staging and export over the local socket.
 
-use std::{collections::BTreeMap, fs::File};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, Read, Write};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::{api::API_FAILED, exec::encoded, resources, Failure, FilePath, Local, NodeSystem};
+use crate::api::{Answer, API_FAILED};
+use crate::device::{root_disk, DeviceMap};
+use crate::exec::{encoded, names};
+use crate::files::{read_response, transfer};
+use crate::{read, resources, snapshot, Failure, FilePath, Local, NodeSystem, SnapshotSource};
 
 /// The instance property that binds a prepared container to its backup.
 const SEED_ARCHIVE_KEY: &str = "user.orbit.seed-archive";
 
-/// The target of an Incus container backup import.
+/// The destination instance and pool for a backup import or cross-pool snapshot copy.
 #[derive(Debug)]
 pub struct BackupTarget<'a> {
     /// Incus project that owns the imported container.
@@ -130,24 +138,210 @@ struct Seed {
     kind: String,
     status: String,
     config: BTreeMap<String, String>,
-    devices: BTreeMap<String, BTreeMap<String, String>>,
+    devices: DeviceMap,
 }
 
 #[derive(Debug, Serialize)]
 struct SeedUpdate {
     profiles: [&'static str; 1],
     config: BTreeMap<String, String>,
-    devices: BTreeMap<String, BTreeMap<String, String>>,
+    devices: DeviceMap,
     ephemeral: bool,
+}
+
+#[derive(Deserialize)]
+struct SnapshotStorage {
+    expanded_devices: DeviceMap,
+}
+
+const MAX_CHUNK_METADATA: u64 = 16 * 1024;
+
+impl Local {
+    /// Copies an existing snapshot to a stopped instance with no profiles, in a different pool.
+    ///
+    /// Incus transfers storage between pools, which keeps the new root disk independent of the
+    /// source snapshot. The source and destination projects can differ.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target, a missing snapshot or root pool, dependent disks,
+    /// a same-pool request, or an Incus operation that fails or exceeds the deadline.
+    pub fn copy_snapshot_without_profiles(
+        &self,
+        source: &SnapshotSource,
+        target: &BackupTarget<'_>,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let BackupTarget { project, name, pool } = *target;
+        names(project, name)?;
+        names(&source.project, &source.instance)?;
+        resources(&[&source.project, project, &source.snapshot, pool])?;
+        let path = snapshot::named_path(
+            &encoded(&source.project),
+            &source.instance,
+            &source.snapshot,
+        );
+        let saved: SnapshotStorage = self
+            .query_optional(&path, deadline)?
+            .ok_or_else(|| Failure::new("incus.source_missing", path))?;
+        let (key, mut disk) = root_disk(saved.expanded_devices)?;
+        let source_pool = disk
+            .get_mut("pool")
+            .filter(|pool| !pool.is_empty())
+            .ok_or_else(|| {
+                Failure::new(
+                    "incus.source_invalid",
+                    "the snapshot root disk has no storage pool",
+                )
+            })?;
+        if source_pool == pool {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "snapshot copy requires a different storage pool",
+            ));
+        }
+        pool.clone_into(source_pool);
+
+        let url = format!("/1.0/instances?project={}", encoded(project));
+        self.change(
+            "POST",
+            &url,
+            Some(&json!({
+                "name": name,
+                "profiles": [],
+                "devices": BTreeMap::from([(key, disk)]),
+                "source": {
+                    "type": "copy",
+                    "source": format!("{}/{}", source.instance, source.snapshot),
+                    "project": source.project,
+                    "instance_only": true,
+                },
+            })),
+            None,
+            deadline,
+        )
+    }
+
+    /// Lists the names of an instance's snapshots in one read. A missing instance yields an empty list.
+    ///
+    /// # Errors
+    /// Returns an error for invalid names, a malformed list, or an Incus error other than HTTP 404.
+    pub fn list_snapshots(
+        &self,
+        project: &str,
+        instance: &str,
+        deadline: Instant,
+    ) -> Result<Vec<String>, Failure> {
+        names(project, instance)?;
+        resources(&[project])?;
+        let path = format!(
+            "/1.0/instances/{instance}/snapshots?project={}",
+            encoded(project)
+        );
+        let answer = self.server.until(deadline).request("GET", &path, None)?;
+        match answer {
+            Answer::Error(404, _) => Ok(Vec::new()),
+            answer => read::snapshot_names(
+                answer,
+                &path,
+                &format!("/1.0/instances/{instance}/snapshots/"),
+                project,
+            ),
+        }
+    }
+
+    /// Streams a portable zstd backup of an instance into the writer, excluding snapshots.
+    ///
+    /// # Errors
+    /// Returns an error for invalid names, a failed or incomplete backup stream, a failed writer,
+    /// or an expired deadline. An error may leave partial data in the writer.
+    pub fn export_instance_zstd(
+        &self,
+        project: &str,
+        instance: &str,
+        writer: &mut impl Write,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        names(project, instance)?;
+        let url = format!(
+            "/1.0/instances/{instance}/backups?project={}",
+            encoded(project)
+        );
+        let body = json!({
+            "instance_only": true,
+            "optimized_storage": false,
+            "compression_algorithm": "zstd",
+        })
+        .to_string();
+        transfer("POST", &url, || {
+            let mut socket = self.server.until(deadline).timed_stream()?;
+            // Incus aborts a failed direct backup mid-stream. HTTP/1.1 lets us detect a missing
+            // final chunk even if the server has already sent 200 and part of the archive.
+            write!(socket, "POST {url} HTTP/1.1\r\nHost: incus\r\nConnection: close\r\nAccept: application/octet-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+            let mut response = read_response(socket)?;
+            if response.status != 200 {
+                return Err(io::Error::other(format!("HTTP {}", response.status)));
+            }
+            match (
+                response.header("Transfer-Encoding"),
+                response.header("Content-Length"),
+            ) {
+                (Some(encoding), None) if encoding.eq_ignore_ascii_case("chunked") => {
+                    copy_chunks(&mut response.body, writer)
+                }
+                (None, Some(length)) => {
+                    let length = length.parse().map_err(io::Error::other)?;
+                    copy_exact(&mut response.body, writer, length)
+                }
+                _ => Err(io::Error::other(
+                    "backup response has no supported HTTP framing",
+                )),
+            }
+        })
+    }
+}
+
+fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, length: u64) -> io::Result<()> {
+    if io::copy(&mut reader.take(length), writer)? != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+fn copy_chunks(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        let header = chunk_line(&mut (&mut *reader).take(MAX_CHUNK_METADATA), &mut line)?;
+        let size = header.split_once(';').map_or(header, |(size, _)| size);
+        let length = u64::from_str_radix(size, 16).map_err(io::Error::other)?;
+        if length == 0 {
+            let mut trailers = reader.take(MAX_CHUNK_METADATA);
+            while !chunk_line(&mut trailers, &mut line)?.is_empty() {}
+            return Ok(());
+        }
+        copy_exact(reader, writer, length)?;
+        let mut end = [0; 2];
+        reader.read_exact(&mut end)?;
+        if end != *b"\r\n" {
+            return Err(io::Error::other("invalid HTTP chunk terminator"));
+        }
+    }
+}
+
+fn chunk_line<'a>(reader: &mut impl BufRead, line: &'a mut Vec<u8>) -> io::Result<&'a str> {
+    line.clear();
+    reader.read_until(b'\n', line)?;
+    let data = line
+        .strip_suffix(b"\r\n")
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
+    std::str::from_utf8(data).map_err(io::Error::other)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use std::time::{Duration, Instant};
-
-    use serde_json::json;
+    use std::time::Duration;
 
     const CHECKOUT_MARK: &str = "/var/lib/orbit/workspace-checkout";
     const INSTANCE: &str = "/1.0/instances/instance-19?project=orbit";

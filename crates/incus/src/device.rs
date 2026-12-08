@@ -1,11 +1,12 @@
 //! `incus.device.ensure`: one device key of one instance with exactly the given configuration, or absent.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::{connect, not_converged, plain, Failure, State, NAME};
+use crate::{connect, not_converged, plain, Failure, Local, State, NAME};
 
 /// The writable fields of an instance that a `PUT` carries back unchanged.
 const WRITABLE: [&str; 7] = [
@@ -17,6 +18,99 @@ const WRITABLE: [&str; 7] = [
     "stateful",
     "description",
 ];
+
+pub(crate) type DeviceMap = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Identifies the root disk and rejects dependent disks, whose volumes would change with them.
+pub(crate) fn root_disk(devices: DeviceMap) -> Result<(String, BTreeMap<String, String>), Failure> {
+    let mut root = None;
+    for (name, device) in devices {
+        if device.get("type").is_some_and(|kind| kind == "disk") {
+            if device
+                .get("dependent")
+                .is_some_and(|value| truthy(value))
+            {
+                return Err(Failure::new(
+                    "incus.device_dependent",
+                    "the instance has a dependent disk",
+                ));
+            }
+            if device.get("path").is_some_and(|path| path == "/")
+                && device.get("source").is_none_or(String::is_empty)
+                && root.replace((name, device)).is_some()
+            {
+                return Err(Failure::new(
+                    "incus.source_invalid",
+                    "the instance has multiple root disks",
+                ));
+            }
+        }
+    }
+    root.ok_or_else(|| Failure::new("incus.source_invalid", "the instance has no root disk"))
+}
+
+impl Local {
+    /// Removes every local device except the root disk from a profile-free instance.
+    ///
+    /// # Errors
+    /// Returns an error for a missing instance, profiles, dependent disks, a missing root disk,
+    /// or a refused or timed-out update. A concurrent change invalidates the update's revision.
+    pub fn retain_root_disk(
+        &self,
+        project: &str,
+        instance: &str,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        crate::exec::names(project, instance)?;
+        let url = format!(
+            "/1.0/instances/{instance}?project={}",
+            crate::exec::encoded(project)
+        );
+        let server = self.server.until(deadline);
+        let (mut current, tag) = server
+            .get(&url)?
+            .ok_or_else(|| Failure::new("incus.instance_missing", &url))?;
+        let malformed = || {
+            Failure::new(
+                "incus.api_failed",
+                format!("GET {url}: missing devices, profiles or revision"),
+            )
+        };
+        if !current["profiles"]
+            .as_array()
+            .ok_or_else(malformed)?
+            .is_empty()
+        {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "retaining the root disk requires an instance without profiles",
+            ));
+        }
+        let devices: DeviceMap =
+            serde_json::from_value(current.get_mut("devices").ok_or_else(malformed)?.take())
+                .map_err(|_| malformed())?;
+        let count = devices.len();
+        let root = root_disk(devices)?;
+        if count == 1 {
+            return Ok(());
+        }
+        let tag = tag.ok_or_else(malformed)?;
+        current["devices"] = json!(BTreeMap::from([root]));
+        let body = Value::Object(writable(&current));
+        server.change("PUT", &url, Some(&body), Some(&tag))
+    }
+}
+
+fn writable(instance: &Value) -> Map<String, Value> {
+    WRITABLE
+        .iter()
+        .filter_map(|key| {
+            instance
+                .get(*key)
+                .map(|value| ((*key).to_owned(), value.clone()))
+        })
+        .collect()
+}
 
 /// Device request parameters for the Incus client.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -176,14 +270,7 @@ pub fn device_ensure(input: &Input) -> Result<u32, Failure> {
             format!("{} is a dependent disk", input.device),
         ));
     }
-    let mut body: Map<String, Value> = WRITABLE
-        .iter()
-        .filter_map(|key| {
-            instance
-                .get(*key)
-                .map(|value| ((*key).to_owned(), value.clone()))
-        })
-        .collect();
+    let mut body = writable(&instance);
     let devices = body.entry("devices").or_insert_with(|| json!({}));
     let devices = devices.as_object_mut().ok_or_else(|| {
         Failure::new(

@@ -60,6 +60,29 @@ impl Local {
         }
     }
 
+    /// Deletes a stopped instance and waits for Incus to finish. Absence is success.
+    ///
+    /// # Errors
+    /// Returns an error for invalid names or if Incus refuses or cannot finish the deletion.
+    pub fn delete_instance(
+        &self,
+        project: &str,
+        instance: &str,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        names(project, instance)?;
+        let path = format!("/1.0/instances/{instance}?project={}", encoded(project));
+        let server = self.server.until(deadline);
+        match server.request("DELETE", &path, None)? {
+            Answer::Sync(_) | Answer::Error(404, _) => Ok(()),
+            Answer::Async(operation) => server.wait(&operation),
+            Answer::Error(status, _) => Err(Failure::new(
+                API_FAILED,
+                format!("DELETE {path}: HTTP {status}"),
+            )),
+        }
+    }
+
     /// `GET <path>`: the metadata of a sync answer, as `incus query <path>` prints it.
     ///
     /// # Errors

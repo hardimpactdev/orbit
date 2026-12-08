@@ -82,7 +82,7 @@ fn snapshot_path(input: &Input) -> String {
     named_path(&input.project, &input.instance, &input.name)
 }
 
-fn named_path(project: &str, instance: &str, name: &str) -> String {
+pub(crate) fn named_path(project: &str, instance: &str, name: &str) -> String {
     format!(
         "/1.0/instances/{instance}/snapshots/{}?project={project}",
         encode(&encode(name))

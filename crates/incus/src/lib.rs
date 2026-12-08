@@ -55,6 +55,8 @@ mod snapshot;
 mod volume;
 
 #[cfg(test)]
+mod import_tests;
+#[cfg(test)]
 mod local_tests;
 #[cfg(test)]
 mod read_tests;

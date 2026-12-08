@@ -250,7 +250,11 @@ impl Local {
     }
 }
 
-fn transfer<T>(method: &str, url: &str, run: impl FnOnce() -> io::Result<T>) -> Result<T, Failure> {
+pub(crate) fn transfer<T>(
+    method: &str,
+    url: &str,
+    run: impl FnOnce() -> io::Result<T>,
+) -> Result<T, Failure> {
     run().map_err(|error| {
         let code = match error.kind() {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => TIMEOUT,
@@ -260,14 +264,14 @@ fn transfer<T>(method: &str, url: &str, run: impl FnOnce() -> io::Result<T>) -> 
     })
 }
 
-struct Response {
-    status: u16,
+pub(crate) struct Response {
+    pub(crate) status: u16,
     headers: Vec<(String, String)>,
-    body: BufReader<DeadlineStream>,
+    pub(crate) body: BufReader<DeadlineStream>,
 }
 
 impl Response {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -320,6 +324,10 @@ fn request(
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
 
+    read_response(socket)
+}
+
+pub(crate) fn read_response(socket: DeadlineStream) -> io::Result<Response> {
     let mut body = BufReader::new(socket);
     let mut head = (&mut body).take(MAX_HEADERS);
     let mut line = String::new();

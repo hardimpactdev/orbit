@@ -271,15 +271,12 @@ pub fn instance_read(input: &Input) -> Result<InstanceRead, Failure> {
         input.name, input.project
     );
     let prefix = format!("/1.0/instances/{}/snapshots/", input.name);
-    let names = match incus.request("GET", &list, None)? {
-        Answer::Sync(Value::Array(urls)) => urls
-            .iter()
-            .map(|entry| snapshot_name(entry.as_str()?, &prefix, &input.project))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| malformed(&list, "a snapshot URL outside the instance"))?,
-        Answer::Sync(Value::Null) => Vec::new(),
-        other => return Err(unexpected(&list, &other)),
-    };
+    let names = snapshot_names(
+        incus.request("GET", &list, None)?,
+        &list,
+        &prefix,
+        &input.project,
+    )?;
     let mut snapshots = Vec::with_capacity(names.len());
     for name in names {
         // Incus unescapes the snapshot name in the path twice (its router, then the handler), so the name is encoded twice:
@@ -405,6 +402,28 @@ fn devices(metadata: &Value) -> Option<Devices> {
         expanded_config,
         expanded_devices,
     })
+}
+
+pub(crate) fn snapshot_names(
+    answer: Answer,
+    path: &str,
+    prefix: &str,
+    project: &str,
+) -> Result<Vec<String>, Failure> {
+    match answer {
+        Answer::Sync(Value::Array(urls)) => urls
+            .iter()
+            .map(|entry| snapshot_name(entry.as_str()?, prefix, project))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                Failure::new(
+                    API_FAILED,
+                    format!("{path}: a snapshot URL outside the instance"),
+                )
+            }),
+        Answer::Sync(Value::Null) => Ok(Vec::new()),
+        other => Err(unexpected(path, &other)),
+    }
 }
 
 /// The snapshot name in one URL of the list, exactly as Incus lists it: Incus does not escape it, so a `%` is a `%`. The URL must
