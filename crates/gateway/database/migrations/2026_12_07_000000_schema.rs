@@ -3,6 +3,9 @@
 //! A database the earlier migration chain built already holds this schema. When every one of those migrations ran,
 //! this migration takes the database as it is: it drops what the schema no longer has and forgets the earlier
 //! migrations' records. A database that ran only some of them is refused, since its schema is incomplete.
+//!
+//! Mark columns stored as `Encrypted<T>` with an inline SQL comment so the key rotation coverage test can discover
+//! them from SQLite without changing their declared types.
 
 use std::collections::BTreeMap;
 
@@ -104,14 +107,14 @@ const ADDED: &[&str] = &[
     r#"CREATE TABLE fleet_ca (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         certificate TEXT NOT NULL,
-        private_key TEXT NOT NULL,
+        private_key TEXT /* Encrypted<String> */ NOT NULL,
         source TEXT NOT NULL,
         created_at TEXT NOT NULL
     )"#,
     r#"CREATE TABLE node_pki (
         node TEXT PRIMARY KEY REFERENCES nodes (name) ON DELETE CASCADE,
         certificate TEXT NOT NULL,
-        private_key TEXT NOT NULL,
+        private_key TEXT /* Encrypted<String> */ NOT NULL,
         root_sha256 TEXT NOT NULL,
         domain TEXT NOT NULL,
         not_after TEXT NOT NULL,
@@ -173,7 +176,7 @@ const SCHEMA: &[&str] = &[
         project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
         name TEXT NOT NULL,
         environments TEXT NOT NULL,
-        spec TEXT NOT NULL,
+        spec TEXT /* Encrypted<Value> */ NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE (project_id, name)
@@ -212,7 +215,7 @@ const SCHEMA: &[&str] = &[
     r#"CREATE TABLE instance_environment (
         instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
         key TEXT NOT NULL,
-        value TEXT NOT NULL,
+        value TEXT /* Encrypted<String> */ NOT NULL,
         PRIMARY KEY (instance_id, key)
     )"#,
     r#"CREATE INDEX instances_node ON instances (node)"#,
@@ -220,7 +223,7 @@ const SCHEMA: &[&str] = &[
         project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
         position INTEGER NOT NULL,
         name TEXT NOT NULL,
-        command TEXT NOT NULL,
+        command TEXT /* Encrypted<String> */ NOT NULL,
         timeout_seconds INTEGER NOT NULL,
         inputs TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY (project_id, name)
@@ -248,7 +251,7 @@ const SCHEMA: &[&str] = &[
         name TEXT NOT NULL UNIQUE,
         app_id TEXT NOT NULL UNIQUE,
         key TEXT NOT NULL UNIQUE,
-        secret TEXT NOT NULL,
+        secret TEXT /* Encrypted<String> */ NOT NULL,
         credential_generation INTEGER NOT NULL,
         created_at TEXT NOT NULL,
         revision INTEGER NOT NULL DEFAULT 0
@@ -260,7 +263,7 @@ const SCHEMA: &[&str] = &[
         project_process_id TEXT REFERENCES project_processes (id) ON DELETE SET NULL,
         name TEXT NOT NULL,
         runtime TEXT NOT NULL,
-        spec TEXT NOT NULL,
+        spec TEXT /* Encrypted<Value> */ NOT NULL,
         desired_state TEXT NOT NULL,
         status TEXT NOT NULL,
         runtime_status TEXT,
@@ -300,7 +303,7 @@ const SCHEMA: &[&str] = &[
         node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE,
         name TEXT NOT NULL,
         definition TEXT NOT NULL,
-        auth TEXT,
+        auth TEXT /* Encrypted<Value> */,
         status TEXT NOT NULL,
         error_code TEXT,
         created_at TEXT NOT NULL,
@@ -330,7 +333,7 @@ const SCHEMA: &[&str] = &[
         project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
         name TEXT NOT NULL,
         environments TEXT NOT NULL,
-        spec TEXT NOT NULL,
+        spec TEXT /* Encrypted<Value> */ NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE (project_id, name)
@@ -341,7 +344,7 @@ const SCHEMA: &[&str] = &[
         project_schedule_id TEXT REFERENCES project_schedules (id) ON DELETE SET NULL,
         name TEXT NOT NULL,
         calendar TEXT NOT NULL,
-        command TEXT NOT NULL,
+        command TEXT /* Encrypted<String> */ NOT NULL,
         timeout_seconds INTEGER NOT NULL,
         desired_timer_state TEXT NOT NULL,
         status TEXT NOT NULL,
@@ -359,7 +362,7 @@ const SCHEMA: &[&str] = &[
         project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
         position INTEGER NOT NULL,
         name TEXT NOT NULL,
-        command TEXT NOT NULL,
+        command TEXT /* Encrypted<String> */ NOT NULL,
         timeout_seconds INTEGER NOT NULL,
         required INTEGER NOT NULL,
         inputs TEXT NOT NULL,
@@ -369,7 +372,7 @@ const SCHEMA: &[&str] = &[
         project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
         position INTEGER NOT NULL,
         name TEXT NOT NULL,
-        command TEXT NOT NULL,
+        command TEXT /* Encrypted<String> */ NOT NULL,
         timeout_seconds INTEGER NOT NULL,
         PRIMARY KEY (project_id, name)
     )"#,
@@ -446,8 +449,8 @@ const SCHEMA: &[&str] = &[
         owner TEXT NOT NULL,
         owner_type TEXT NOT NULL CHECK (owner_type IN ('user', 'organization')),
         url TEXT NOT NULL,
-        private_key TEXT NOT NULL,
-        webhook_secret TEXT,
+        private_key TEXT /* Encrypted<String> */ NOT NULL,
+        webhook_secret TEXT /* Encrypted<String> */,
         installations TEXT,
         observed_at TEXT,
         created_at TEXT NOT NULL
@@ -466,7 +469,7 @@ const SCHEMA: &[&str] = &[
         position INTEGER NOT NULL,
         name TEXT NOT NULL,
         phase TEXT NOT NULL,
-        command TEXT NOT NULL,
+        command TEXT /* Encrypted<String> */ NOT NULL,
         timeout_seconds INTEGER NOT NULL,
         required INTEGER NOT NULL,
         PRIMARY KEY (instance_id, name)
@@ -504,7 +507,7 @@ const SCHEMA: &[&str] = &[
         scope TEXT NOT NULL,
         key TEXT NOT NULL,
         fingerprint TEXT NOT NULL,
-        secret_verifier TEXT,
+        secret_verifier TEXT /* Encrypted<String> */,
         operation_id TEXT NOT NULL REFERENCES operations (id) ON DELETE CASCADE,
         created_at TEXT NOT NULL,
         PRIMARY KEY (caller, scope, key)
@@ -563,7 +566,7 @@ const SCHEMA: &[&str] = &[
         status TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        root_password TEXT,
+        root_password TEXT /* Encrypted<String> */,
         address TEXT,
         bridge_address TEXT,
         UNIQUE (node, port)
@@ -577,7 +580,7 @@ const SCHEMA: &[&str] = &[
         database TEXT NOT NULL,
         locale TEXT,
         username TEXT NOT NULL,
-        password TEXT NOT NULL,
+        password TEXT /* Encrypted<String> */ NOT NULL,
         status TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -590,7 +593,7 @@ const SCHEMA: &[&str] = &[
     r#"CREATE TABLE database_users (
         connection_id INTEGER NOT NULL REFERENCES database_connections (id) ON DELETE CASCADE,
         username TEXT NOT NULL,
-        password TEXT NOT NULL,
+        password TEXT /* Encrypted<String> */ NOT NULL,
         read_only INTEGER NOT NULL,
         replication INTEGER NOT NULL,
         created_at TEXT NOT NULL,
@@ -671,7 +674,7 @@ async fn ensure_conn_held_sessions(tx: &mut AnyTransaction<'_>) -> laravel::Resu
             subject TEXT NOT NULL UNIQUE,
             status TEXT NOT NULL,
             session_id TEXT,
-            token TEXT,
+            token TEXT /* Encrypted<String> */,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )",

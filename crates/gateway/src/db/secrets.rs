@@ -121,6 +121,13 @@ const IDEMPOTENCY_VERIFIER: Column = Column {
     update: "UPDATE operation_idempotency_keys SET secret_verifier = ?2 WHERE rowid = ?1",
 };
 
+/// Until-revoked bearer tokens for held Conn sessions. Issuing and revoking rows may have no token.
+const CONN_TOKEN: Column = Column {
+    name: "conn_held_sessions.token",
+    select: "SELECT rowid, token FROM conn_held_sessions WHERE token IS NOT NULL",
+    update: "UPDATE conn_held_sessions SET token = ?2 WHERE rowid = ?1",
+};
+
 /// Signed apt repository logins, added after the baseline.
 const APT_AUTH: Column = Column {
     name: "apt_repositories.auth",
@@ -142,23 +149,28 @@ const JSON: [Column; 2] = [
     },
 ];
 
+fn string_columns() -> impl Iterator<Item = &'static Column> {
+    [&ADMIN, &IDEMPOTENCY_VERIFIER, &CONN_TOKEN]
+        .into_iter()
+        .chain(&TEXT)
+        .chain(&LATER_TEXT)
+        .chain(&GITHUB_APP)
+        .chain(&PKI)
+}
+
+fn json_columns() -> impl Iterator<Item = &'static Column> {
+    [&LATER_JSON, &APT_AUTH].into_iter().chain(&JSON)
+}
+
 /// Encrypts again, with the current key, every value a key in `APP_PREVIOUS_KEYS` encrypted.
 /// Answers how many values it wrote. A value no key decrypts fails the whole run.
 pub async fn reencrypt() -> Result<usize> {
     crate::db::transaction(async |_| {
-        let mut written = ADMIN.reencrypt::<String>().await?;
-        written += IDEMPOTENCY_VERIFIER.reencrypt::<String>().await?;
-        written += LATER_JSON.reencrypt::<Value>().await?;
-        written += APT_AUTH.reencrypt::<Value>().await?;
-        for column in TEXT
-            .iter()
-            .chain(&LATER_TEXT)
-            .chain(&GITHUB_APP)
-            .chain(&PKI)
-        {
+        let mut written = 0;
+        for column in string_columns() {
             written += column.reencrypt::<String>().await?;
         }
-        for column in &JSON {
+        for column in json_columns() {
             written += column.reencrypt::<Value>().await?;
         }
         Ok(written)
@@ -189,6 +201,8 @@ impl Column {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use chrono::Utc;
     use laravel::Application;
     use laravel::config::Env;
@@ -197,6 +211,33 @@ mod tests {
 
     use super::*;
     use crate::db::{self, databases as ddb, instances as idb, processes as pdb, projects};
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rotation_covers_every_encrypted_column_in_the_schema() {
+        let tables =
+            sql("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND sql IS NOT NULL")
+                .unwrap()
+                .select()
+                .await
+                .unwrap();
+        let mut expected = BTreeMap::new();
+        for table in tables {
+            let name: String = table.try_get(0).unwrap();
+            let ddl: String = table.try_get(1).unwrap();
+            for line in ddl.lines() {
+                if let Some((definition, annotation)) = line.split_once("/* Encrypted<") {
+                    let column = definition.split_whitespace().next().unwrap();
+                    let (kind, _) = annotation.split_once("> */").unwrap();
+                    expected.insert(format!("{name}.{column}"), kind.to_owned());
+                }
+            }
+        }
+        let registered: BTreeMap<_, _> = string_columns()
+            .map(|column| (column.name.to_owned(), "String".to_owned()))
+            .chain(json_columns().map(|column| (column.name.to_owned(), "Value".to_owned())))
+            .collect();
+        assert_eq!(registered, expected);
+    }
 
     /// Each secret column with a distinct plain value, written through the Gateway's own code.
     const PLAIN: [&str; 6] = [
@@ -387,6 +428,49 @@ mod tests {
             crate::app::sqlite(path.to_str().unwrap()),
         )
         .create()
+    }
+
+    #[test]
+    fn held_conn_tokens_move_to_the_new_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let first = gateway(&path, &old, None);
+        let instance = laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let now = Utc::now();
+            for node in ["host", "phone", "desktop"] {
+                db::insert_node(node, node, &[], now).await.unwrap();
+            }
+            let id =
+                crate::api::instances::tests::instance_on("host", "shop", "laravel-app", "active")
+                    .await;
+            let held = db::conn::insert_issuing(id, "phone", "orbit-held-phone", now)
+                .await
+                .unwrap();
+            db::conn::set_held(held, "session", "conn-fixture-token", now)
+                .await
+                .unwrap();
+            db::conn::insert_issuing(id, "desktop", "orbit-held-desktop", now)
+                .await
+                .unwrap();
+            id
+        }));
+
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert_eq!(reencrypt().await.unwrap(), 2);
+            assert_eq!(reencrypt().await.unwrap(), 0);
+        }));
+
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            let held = db::conn::open(instance, "phone").await.unwrap().unwrap();
+            assert_eq!(held.token.as_deref(), Some("conn-fixture-token"));
+            let issuing = db::conn::open(instance, "desktop").await.unwrap().unwrap();
+            assert!(issuing.token.is_none());
+        }));
     }
 
     #[test]
