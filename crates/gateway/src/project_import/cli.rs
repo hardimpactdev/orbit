@@ -3,7 +3,9 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
-use super::{Mode, Plan, apply, export, http::Http, plan};
+#[cfg(target_os = "linux")]
+use super::{Mode, export, plan};
+use super::{Plan, apply, http::Http};
 
 #[derive(Parser)]
 #[command(
@@ -18,22 +20,25 @@ struct Import {
 #[derive(Subcommand)]
 enum Command {
     /// Read the source Gateway and its existing snapshots.
+    #[cfg(target_os = "linux")]
     Plan(PlanArgs),
     /// Export adopted snapshots into seed archives.
+    #[cfg(target_os = "linux")]
     Export(ExportArgs),
     /// Import Projects into the destination Gateway.
     Apply(ApplyArgs),
 }
 
 #[derive(Args)]
+#[cfg(target_os = "linux")]
 struct PlanArgs {
     /// Source Gateway /api/v1 URL.
     #[arg(long)]
     api: String,
     #[arg(long)]
     token_file: Option<PathBuf>,
-    #[arg(long, default_value = "/var/lib/incus/unix.socket")]
-    incus_socket: PathBuf,
+    #[arg(long, default_value = orbit_incus::DEFAULT_SOCKET)]
+    incus_socket: String,
     #[arg(long, default_value = "plan.json")]
     out: PathBuf,
     #[arg(long, value_delimiter = ',')]
@@ -41,11 +46,14 @@ struct PlanArgs {
 }
 
 #[derive(Args)]
+#[cfg(target_os = "linux")]
 struct ExportArgs {
     #[arg(long, default_value = "plan.json")]
     plan: PathBuf,
     #[arg(long)]
     archives: PathBuf,
+    #[arg(long, default_value = orbit_incus::DEFAULT_SOCKET)]
+    incus_socket: String,
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
 }
@@ -55,8 +63,6 @@ struct ApplyArgs {
     /// Destination Gateway /api/v1 URL.
     #[arg(long)]
     api: String,
-    #[arg(long)]
-    token_file: Option<PathBuf>,
     #[arg(long, default_value = "plan.json")]
     plan: PathBuf,
     #[arg(long, default_value = "archives")]
@@ -111,9 +117,10 @@ pub(crate) fn run() -> ExitCode {
 
 async fn execute(command: Command) -> Result<()> {
     match command {
+        #[cfg(target_os = "linux")]
         Command::Plan(args) => {
             let source = Http::new(&args.api, args.token_file.as_deref())?;
-            let snapshots = plan::IncusSnapshots::at(&args.incus_socket)?;
+            let snapshots = plan::IncusSnapshots::at(&args.incus_socket);
             let plan = plan::build(&source, &snapshots, &args.only).await?;
             plan::write(&plan, &args.out)?;
             let adopted = plan
@@ -131,13 +138,17 @@ async fn execute(command: Command) -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(target_os = "linux")]
         Command::Export(args) => {
-            let plan = Plan::open(&args.plan)?;
-            export::run(&plan, &args.archives, &args.only)
+            tokio::task::spawn_blocking(move || {
+                let plan = Plan::open(&args.plan)?;
+                export::run(&plan, &args.archives, &args.only, &args.incus_socket)
+            })
+            .await?
         }
         Command::Apply(args) => {
             let plan = Plan::open(&args.plan)?;
-            let destination = Http::new(&args.api, args.token_file.as_deref())?;
+            let destination = Http::new(&args.api, None)?;
             let mode = if args.dry_run {
                 apply::ApplyMode::Dry
             } else if args.records_only {
@@ -158,5 +169,59 @@ async fn execute(command: Command) -> Result<()> {
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{Parser, error::ErrorKind};
+
+    use super::{Command, Import};
+
+    #[test]
+    fn apply_uses_wireguard_identity_without_a_token_file_option() {
+        let args = [
+            "import",
+            "apply",
+            "--api",
+            "http://destination/api/v1",
+            "--node",
+            "app-dev",
+            "--domain-suffix",
+            "omega",
+        ];
+        assert!(matches!(
+            Import::try_parse_from(args).unwrap().command,
+            Command::Apply(_)
+        ));
+        let result = Import::try_parse_from(args.into_iter().chain(["--token-file", "token"]));
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::UnknownArgument));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_accepts_a_source_token_and_export_accepts_a_socket() {
+        let source = Import::try_parse_from([
+            "import",
+            "plan",
+            "--api",
+            "http://source/api/v1",
+            "--token-file",
+            "token",
+        ])
+        .unwrap();
+        assert!(matches!(source.command, Command::Plan(args) if args.token_file.is_some()));
+        let export = Import::try_parse_from([
+            "import",
+            "export",
+            "--archives",
+            "archives",
+            "--incus-socket",
+            "custom.sock",
+        ])
+        .unwrap();
+        assert!(
+            matches!(export.command, Command::Export(args) if args.incus_socket == "custom.sock")
+        );
     }
 }

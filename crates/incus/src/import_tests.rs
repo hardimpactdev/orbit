@@ -24,7 +24,11 @@ fn source() -> SnapshotSource {
 }
 
 fn target(pool: &str) -> BackupTarget<'_> {
-    BackupTarget { project: "staging", name: "copy", pool }
+    BackupTarget {
+        project: "staging",
+        name: "copy",
+        pool,
+    }
 }
 
 fn snapshot() -> Value {

@@ -17,14 +17,14 @@ The plan records Projects, source settings, setup steps, dev deploy steps, Proje
 
 ## Export
 
-The export workflow requires typed snapshot copy and backup support from `orbit-incus`. Until that backend is wired, the command returns an error when an adopted seed is selected. Apply can use an existing compatible `<slug>.tar.zst` archive.
+Run on Beast with Incus 7.0.2 and access to its socket. Use `--incus-socket` to select a different socket.
 
 ```sh
 orbit-gateway import export \
   --plan "$HOME/orbit-import/plan.json" --archives "$HOME/orbit-import/archives"
 ```
 
-Each export makes a full copy of the existing snapshot in a stopped staging container in Incus project `default`, pool `orbit-tasks`. It keeps the root disk, strips the source's systemd unit files, their drop-ins and matching wants links, writes an instance-only zstd archive, and removes staging. The seed contains the workspace's `.env`, including `APP_KEY`. Keep the archive directory private.
+Each export reads an existing seed snapshot and copies it into a stopped, profile-free staging container in Incus project `default`, pool `orbit-tasks`. The separate pool makes the copy independent of the source snapshot. The exporter keeps the staging root disk, strips the other devices and source systemd units, drop-ins and matching wants links, then streams a portable Instance-only `<slug>.tar.zst` archive. It deletes staging before publishing the archive. Keep the archive directory private because the seed contains the workspace's `.env`, including `APP_KEY`.
 
 ## Apply
 
@@ -40,8 +40,8 @@ orbit-gateway import apply --plan "$HOME/orbit-import/plan.json" \
 - `--records-only` creates Projects, setup steps, dev deploy steps and supported Project processes. Existing steps and processes are kept by name.
 - Apply with neither flag also creates a missing default Instance. It uploads archives for adopted defaults and passes their references to Instance creation. Instance creation keeps the adopted workspace's `.env` and runs the destination setup steps. The first plain private Route to the old default supplies the new default's domain. Routes with a web root or upstream, public Routes, Routes to other Instances, and unsupported development processes appear as gaps.
 
-Pass `--token-file "$DESTINATION_TOKEN_FILE"` on a bearer-authenticated Gateway. Real apply uses the destination's realtime endpoint to wait for Instance Operations. Configure the destination Gateway's realtime URL so the importer can connect.
+Run apply from a caller the destination Gateway authorizes by WireGuard address. Real apply uses the destination's realtime WebSocket URL and a grant from `POST /api/v1/realtime/auth` to wait for Instance Operations.
 
 ## Tests
 
-`dev/cargo.sh test -p orbit-gateway project_import` runs the importer tests with local fake Gateways and a fake export backend. The captured slice 4 decisions cover 26 adopted defaults, 8 fresh defaults and 4 generic Projects.
+`dev/cargo.sh test -p orbit-gateway project_import` runs the importer against fake Gateway servers and a fake Incus socket. The captured slice 4 decisions cover 26 adopted defaults, 8 fresh defaults and 4 generic Projects.

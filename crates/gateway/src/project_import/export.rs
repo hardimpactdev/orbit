@@ -1,15 +1,14 @@
 //! Export a full copy of an existing seed after stripping source-specific devices and services.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wire the workflow when orbit-incus exposes typed snapshot copy and backup APIs"
-    )
-)]
 
-use std::{os::unix::fs::DirBuilderExt, path::Path};
+use std::{
+    fs::File,
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use orbit_incus::{BackupTarget, FileKind, FilePath, Local, SnapshotSource};
 use uuid::Uuid;
 
 use super::{Mode, Plan, ProjectPlan, archive_path, plan::OLD_INCUS_PROJECT};
@@ -17,86 +16,100 @@ use super::{Mode, Plan, ProjectPlan, archive_path, plan::OLD_INCUS_PROJECT};
 const STAGING_PROJECT: &str = "default";
 const STAGING_POOL: &str = "orbit-tasks";
 const SYSTEMD: &str = "/etc/systemd/system";
+const FILE_TIMEOUT: Duration = Duration::from_secs(60);
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(3600);
 
-pub(super) fn run(plan: &Plan, archives: &Path, only: &[String]) -> Result<()> {
-    if plan.selected(only).any(|p| p.default.mode == Mode::Adopt) {
-        ensure!(
-            !archives.as_os_str().is_empty(),
-            "archive directory is empty"
-        );
-        bail!("seed export requires typed snapshot copy, file and backup support from orbit-incus");
+pub(super) fn run(plan: &Plan, archives: &Path, only: &[String], socket: &str) -> Result<()> {
+    selected(&Local::at(socket), plan, archives, only)
+}
+
+struct Staging(String);
+
+impl Staging {
+    fn file<'a>(&'a self, path: &'a str) -> Result<FilePath<'a>> {
+        Ok(FilePath::new(STAGING_PROJECT, &self.0, path)?)
     }
-    Ok(())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct InstanceRef<'a> {
-    project: &'a str,
-    name: &'a str,
-}
-
-#[derive(Debug)]
-struct SnapshotCopy<'a> {
-    source: InstanceRef<'a>,
-    snapshot: &'a str,
-    staging: InstanceRef<'a>,
-    pool: &'a str,
-    profiles: Profiles,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Profiles {
-    None,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum EntryKind {
-    File,
-    Directory,
-    Symlink,
-    Other,
-}
-
-#[derive(Debug)]
-struct Entry {
-    name: String,
-    kind: EntryKind,
 }
 
 trait Backend {
-    /// Copy an existing snapshot into a stopped staging container in another storage pool.
-    async fn copy_snapshot(&self, copy: &SnapshotCopy<'_>) -> Result<()>;
-    async fn devices(&self, staging: &InstanceRef<'_>) -> Result<Vec<String>>;
-    async fn remove_device(&self, staging: &InstanceRef<'_>, device: &str) -> Result<()>;
-    async fn entries(&self, staging: &InstanceRef<'_>, path: &str) -> Result<Vec<Entry>>;
-    async fn remove_file(&self, staging: &InstanceRef<'_>, path: &str) -> Result<()>;
-    /// Write a zstd-compressed, instance-only backup to an already private file.
-    async fn export_instance(
-        &self,
-        staging: &InstanceRef<'_>,
-        output: &mut tokio::fs::File,
-    ) -> Result<()>;
-    /// Delete staging, including after a partially completed copy. Treat absence as success.
-    async fn delete_staging(&self, staging: &InstanceRef<'_>) -> Result<()>;
+    fn copy_snapshot(&self, source: &SnapshotSource, staging: &Staging) -> Result<()>;
+    fn strip_devices(&self, staging: &Staging) -> Result<()>;
+    fn file_names(&self, staging: &Staging, path: &str) -> Result<Vec<String>>;
+    fn file_kind(&self, staging: &Staging, path: &str) -> Result<Option<FileKind>>;
+    fn remove_file(&self, staging: &Staging, path: &str) -> Result<()>;
+    fn export_instance(&self, staging: &Staging, output: &mut File) -> Result<()>;
+    fn delete_staging(&self, staging: &Staging) -> Result<()>;
 }
 
-async fn selected(
-    backend: &impl Backend,
-    plan: &Plan,
-    archives: &Path,
-    only: &[String],
-) -> Result<()> {
+impl Backend for Local {
+    fn copy_snapshot(&self, source: &SnapshotSource, staging: &Staging) -> Result<()> {
+        Ok(self.copy_snapshot_without_profiles(
+            source,
+            &BackupTarget {
+                project: STAGING_PROJECT,
+                name: &staging.0,
+                pool: STAGING_POOL,
+            },
+            Instant::now() + OPERATION_TIMEOUT,
+        )?)
+    }
+
+    fn strip_devices(&self, staging: &Staging) -> Result<()> {
+        Ok(self.retain_root_disk(
+            STAGING_PROJECT,
+            &staging.0,
+            Instant::now() + OPERATION_TIMEOUT,
+        )?)
+    }
+
+    fn file_names(&self, staging: &Staging, path: &str) -> Result<Vec<String>> {
+        Ok(self.list_files(staging.file(path)?, Instant::now() + FILE_TIMEOUT)?)
+    }
+
+    fn file_kind(&self, staging: &Staging, path: &str) -> Result<Option<FileKind>> {
+        Ok(self
+            .stat_file(staging.file(path)?, Instant::now() + FILE_TIMEOUT)?
+            .map(|info| info.kind))
+    }
+
+    fn remove_file(&self, staging: &Staging, path: &str) -> Result<()> {
+        self.delete_file(staging.file(path)?, Instant::now() + FILE_TIMEOUT)?;
+        Ok(())
+    }
+
+    fn export_instance(&self, staging: &Staging, output: &mut File) -> Result<()> {
+        Ok(self.export_instance_zstd(
+            STAGING_PROJECT,
+            &staging.0,
+            output,
+            Instant::now() + OPERATION_TIMEOUT,
+        )?)
+    }
+
+    fn delete_staging(&self, staging: &Staging) -> Result<()> {
+        Ok(self.delete_instance(
+            STAGING_PROJECT,
+            &staging.0,
+            Instant::now() + OPERATION_TIMEOUT,
+        )?)
+    }
+}
+
+fn selected(backend: &impl Backend, plan: &Plan, archives: &Path, only: &[String]) -> Result<()> {
     for project in plan
         .selected(only)
         .filter(|p| p.default.mode == Mode::Adopt)
     {
+        ensure!(
+            !archives.as_os_str().is_empty(),
+            "archive directory is empty"
+        );
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(archives)
             .with_context(|| format!("create archive directory {}", archives.display()))?;
         let units = export_one(backend, project, archives)
-            .await
             .with_context(|| format!("export {}", project.slug))?;
         println!(
             "{}: exported {} (removed {} units)",
@@ -108,43 +121,28 @@ async fn selected(
     Ok(())
 }
 
-async fn export_one(
-    backend: &impl Backend,
-    entry: &ProjectPlan,
-    archives: &Path,
-) -> Result<Vec<String>> {
+fn export_one(backend: &impl Backend, entry: &ProjectPlan, archives: &Path) -> Result<Vec<String>> {
     let (id, snapshot) = entry.default.seed()?;
-    let staging = format!("orbit-import-{}", Uuid::new_v4().simple());
-    let source = format!("instance-{id}");
-    let copy = SnapshotCopy {
-        source: InstanceRef {
-            project: OLD_INCUS_PROJECT,
-            name: &source,
-        },
-        snapshot,
-        staging: InstanceRef {
-            project: STAGING_PROJECT,
-            name: &staging,
-        },
-        pool: STAGING_POOL,
-        profiles: Profiles::None,
+    let staging = Staging(format!("orbit-import-{}", Uuid::new_v4().simple()));
+    let source = SnapshotSource {
+        project: OLD_INCUS_PROJECT.to_owned(),
+        instance: format!("instance-{id}"),
+        snapshot: snapshot.to_owned(),
     };
-    let backup =
+    let mut backup =
         tempfile::NamedTempFile::new_in(archives).context("open private temporary archive")?;
-    let mut output = tokio::fs::File::from_std(backup.reopen()?);
-    let export = stage_and_export(backend, &copy, &mut output).await;
+    let export = stage_and_export(backend, &source, &staging, backup.as_file_mut());
     let cleanup = backend
-        .delete_staging(&copy.staging)
-        .await
+        .delete_staging(&staging)
         .context("delete staging container");
     let units = match (export, cleanup) {
         (Ok(units), Ok(())) => units,
         (Err(error), Err(cleanup)) => return Err(error.context(format!("{cleanup:#}"))),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
     };
-    output.sync_all().await?;
+    backup.as_file().sync_all()?;
     ensure!(
-        output.metadata().await?.len() > 0,
+        backup.as_file().metadata()?.len() > 0,
         "Incus exported an empty archive"
     );
     backup
@@ -153,93 +151,85 @@ async fn export_one(
     Ok(units)
 }
 
-async fn stage_and_export(
+fn stage_and_export(
     backend: &impl Backend,
-    copy: &SnapshotCopy<'_>,
-    output: &mut tokio::fs::File,
+    source: &SnapshotSource,
+    staging: &Staging,
+    output: &mut File,
 ) -> Result<Vec<String>> {
     backend
-        .copy_snapshot(copy)
-        .await
+        .copy_snapshot(source, staging)
         .context("copy source snapshot")?;
-    for device in backend.devices(&copy.staging).await? {
-        if device != "root" {
-            backend.remove_device(&copy.staging, &device).await?;
-        }
-    }
-    let units = strip_old_units(backend, &copy.staging).await?;
     backend
-        .export_instance(&copy.staging, output)
-        .await
+        .strip_devices(staging)
+        .context("strip staging devices")?;
+    let units = strip_old_units(backend, staging).context("strip old systemd units")?;
+    backend
+        .export_instance(staging, output)
         .context("export staging container")?;
     Ok(units)
 }
 
-fn old_units(entries: &[Entry]) -> (Vec<&str>, Vec<&str>) {
+fn old_units(entries: &[(String, FileKind)]) -> (Vec<&str>, Vec<&str>) {
     let mut units: Vec<_> = entries
         .iter()
-        .filter(|e| e.kind == EntryKind::File)
-        .map(|e| e.name.as_str())
+        .filter(|(_, kind)| *kind == FileKind::File)
+        .map(|(name, _)| name.as_str())
         .collect();
     units.sort_unstable();
     let mut dropins: Vec<_> = entries
         .iter()
-        .filter(|e| {
-            e.kind == EntryKind::Directory
-                && e.name
+        .filter(|(name, kind)| {
+            *kind == FileKind::Directory
+                && name
                     .strip_suffix(".d")
                     .is_some_and(|unit| units.binary_search(&unit).is_ok())
         })
-        .map(|e| e.name.as_str())
+        .map(|(name, _)| name.as_str())
         .collect();
     dropins.sort_unstable();
     (units, dropins)
 }
 
-async fn safe_entries(
-    backend: &impl Backend,
-    staging: &InstanceRef<'_>,
-    path: &str,
-) -> Result<Vec<Entry>> {
-    let entries = backend.entries(staging, path).await?;
+fn safe_names(backend: &impl Backend, staging: &Staging, path: &str) -> Result<Vec<String>> {
+    let names = backend.file_names(staging, path)?;
     ensure!(
-        entries.iter().all(|e| {
-            !matches!(e.name.as_str(), "" | "." | "..") && !e.name.contains(['/', '\0'])
+        names.iter().all(|name| {
+            !matches!(name.as_str(), "" | "." | "..") && !name.contains(['/', '\0'])
         }),
         "Incus returned an invalid directory entry"
     );
-    Ok(entries)
+    Ok(names)
 }
 
-async fn strip_old_units(backend: &impl Backend, staging: &InstanceRef<'_>) -> Result<Vec<String>> {
-    let entries = safe_entries(backend, staging, SYSTEMD).await?;
+fn strip_old_units(backend: &impl Backend, staging: &Staging) -> Result<Vec<String>> {
+    let mut entries = Vec::new();
+    for name in safe_names(backend, staging, SYSTEMD)? {
+        if let Some(kind) = backend.file_kind(staging, &format!("{SYSTEMD}/{name}"))? {
+            entries.push((name, kind));
+        }
+    }
     let (units, dropins) = old_units(&entries);
     for dropin in dropins {
         let path = format!("{SYSTEMD}/{dropin}");
-        for entry in safe_entries(backend, staging, &path).await? {
-            backend
-                .remove_file(staging, &format!("{path}/{}", entry.name))
-                .await?;
+        for name in safe_names(backend, staging, &path)? {
+            backend.remove_file(staging, &format!("{path}/{name}"))?;
         }
-        backend.remove_file(staging, &path).await?;
+        backend.remove_file(staging, &path)?;
     }
-    for wants in entries
+    for (name, _) in entries
         .iter()
-        .filter(|e| e.kind == EntryKind::Directory && e.name.ends_with(".wants"))
+        .filter(|(name, kind)| *kind == FileKind::Directory && name.ends_with(".wants"))
     {
-        let path = format!("{SYSTEMD}/{}", wants.name);
-        for link in safe_entries(backend, staging, &path).await? {
-            if units.binary_search(&link.name.as_str()).is_ok() {
-                backend
-                    .remove_file(staging, &format!("{path}/{}", link.name))
-                    .await?;
+        let path = format!("{SYSTEMD}/{name}");
+        for name in safe_names(backend, staging, &path)? {
+            if units.binary_search(&name.as_str()).is_ok() {
+                backend.remove_file(staging, &format!("{path}/{name}"))?;
             }
         }
     }
     for unit in &units {
-        backend
-            .remove_file(staging, &format!("{SYSTEMD}/{unit}"))
-            .await?;
+        backend.remove_file(staging, &format!("{SYSTEMD}/{unit}"))?;
     }
     Ok(units.into_iter().map(str::to_owned).collect())
 }

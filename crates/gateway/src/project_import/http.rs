@@ -7,7 +7,7 @@ use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, header}
 use serde::{Deserialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
-pub(super) fn client() -> reqwest::ClientBuilder {
+fn client() -> reqwest::ClientBuilder {
     laravel_core::tls::install_crypto_provider();
     Client::builder()
         .no_proxy()
@@ -49,10 +49,6 @@ impl Http {
             base,
             token,
         })
-    }
-
-    pub(super) fn token(&self) -> Option<&str> {
-        self.token.as_ref().map(|token| token.as_str())
     }
 
     pub(super) fn request(&self, method: Method, path: &[&str]) -> RequestBuilder {

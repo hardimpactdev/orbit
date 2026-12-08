@@ -3199,6 +3199,7 @@ dependencies = [
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",
  "orbit-extension",
+ "orbit-incus",
  "orbit-proto",
  "orbit-redact",
  "pem",

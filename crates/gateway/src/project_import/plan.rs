@@ -1,20 +1,27 @@
 //! Read the source Gateway settings and match its defaults to existing Incus snapshots.
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use chrono::Utc;
-use reqwest::StatusCode;
 use serde::Deserialize;
 
 use super::{
     DefaultInstance, DeployStep, Mode, Plan, Process, Project, ProjectPlan, SetupStep,
-    http::{self, Data, Http},
+    http::{Data, Http},
 };
 
 const PROJECTS: &str = "dlf dlf-leden conn recall operator conn-radar superheroicons conn-panel-ui orbit-panel launch-ui     mealou hauzer nckrtl ditis-hr fitta house-italy servauto-app servauto-training horizon-new-dawn-website     horizon-new-dawn treadmill-website orbit-website operator-website launch launch-starter-kit platform11 srpm     tankwerk lindaretel circleksinterklaasfeest laravel-toolbar ai-cli-proxy device-catalog sharesafe beast agent mini nick";
 const OLD_POOL_ROOT: &str =
     "/var/lib/incus/storage-pools/orbit-instances/containers/orbit-instances_instance-";
+#[cfg(target_os = "linux")]
 pub(super) const OLD_INCUS_PROJECT: &str = "orbit-instances";
 const EXPORT_NODE: &str = "beast";
 
@@ -73,38 +80,26 @@ pub(super) trait Snapshots {
 }
 
 /// Read-only snapshot inventory. The export backend has a separate, write-capable boundary.
-pub(super) struct IncusSnapshots(reqwest::Client);
+#[cfg(target_os = "linux")]
+pub(super) struct IncusSnapshots(orbit_incus::Local);
 
+#[cfg(target_os = "linux")]
 impl IncusSnapshots {
-    pub(super) fn at(socket: &Path) -> Result<Self> {
-        Ok(Self(
-            http::client().unix_socket(socket.to_path_buf()).build()?,
-        ))
+    pub(super) fn at(socket: &str) -> Self {
+        Self(orbit_incus::Local::at(socket))
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Snapshots for IncusSnapshots {
     async fn contains(&self, id: u64, name: &str) -> Result<bool> {
-        #[derive(Deserialize)]
-        struct SnapshotList {
-            metadata: Option<Vec<String>>,
-        }
-
-        let instance = format!("instance-{id}");
-        let path = ["1.0", "instances", &instance, "snapshots"];
-        let response = http::send(
-            self.0
-                .get(format!("http://incus/{}", path.join("/")))
-                .query(&[("project", OLD_INCUS_PROJECT)]),
-            &path,
-        )
-        .await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        let list: SnapshotList = http::decode(response, StatusCode::OK, &path).await?;
-        let target = format!("/{}/{name}?project={OLD_INCUS_PROJECT}", path.join("/"));
-        Ok(list.metadata.is_some_and(|urls| urls.contains(&target)))
+        let incus = self.0.clone();
+        let names = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            incus.list_snapshots(OLD_INCUS_PROJECT, &format!("instance-{id}"), deadline)
+        })
+        .await??;
+        Ok(names.iter().any(|snapshot| snapshot == name))
     }
 }
 
@@ -341,6 +336,7 @@ fn project_gaps(
     gaps
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn write(plan: &Plan, path: &Path) -> Result<()> {
     use std::{io::Write, os::unix::fs::PermissionsExt};
 

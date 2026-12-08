@@ -172,7 +172,11 @@ impl Local {
         target: &BackupTarget<'_>,
         deadline: Instant,
     ) -> Result<(), Failure> {
-        let BackupTarget { project, name, pool } = *target;
+        let BackupTarget {
+            project,
+            name,
+            pool,
+        } = *target;
         names(project, name)?;
         names(&source.project, &source.instance)?;
         resources(&[&source.project, project, &source.snapshot, pool])?;

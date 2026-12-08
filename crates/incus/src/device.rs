@@ -26,10 +26,7 @@ pub(crate) fn root_disk(devices: DeviceMap) -> Result<(String, BTreeMap<String, 
     let mut root = None;
     for (name, device) in devices {
         if device.get("type").is_some_and(|kind| kind == "disk") {
-            if device
-                .get("dependent")
-                .is_some_and(|value| truthy(value))
-            {
+            if device.get("dependent").is_some_and(|value| truthy(value)) {
                 return Err(Failure::new(
                     "incus.device_dependent",
                     "the instance has a dependent disk",

@@ -446,6 +446,7 @@ async fn slice_four_matches_the_captured_python_decisions_per_project() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn snapshot_inventory_reads_the_local_unix_socket() {
     let dir = tempfile::tempdir().unwrap();
@@ -455,12 +456,12 @@ async fn snapshot_inventory_reads_the_local_unix_socket() {
         assert_eq!(request.method(), Method::GET);
         assert_eq!(request.uri().path(), "/1.0/instances/instance-27/snapshots");
         assert_eq!(request.uri().query(), Some("project=orbit-instances"));
-        Json(json!({"metadata":[format!(
+        Json(json!({"type":"sync","metadata":[format!(
             "/1.0/instances/instance-27/snapshots/seed-{COMMIT}?project=orbit-instances"
         )]}))
     });
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let inventory = plan::IncusSnapshots::at(&path).unwrap();
+    let inventory = plan::IncusSnapshots::at(path.to_str().unwrap());
     assert!(
         inventory
             .contains(27, &format!("seed-{COMMIT}"))
@@ -636,13 +637,11 @@ async fn records_only_creates_missing_records_and_leaves_existing_steps_and_dock
 async fn real_apply_uploads_an_archive_then_submits_its_reference_and_private_route() {
     let plan = apply_plan().await;
     let temp = tempfile::tempdir().unwrap();
-    let token_file = temp.path().join("token");
-    std::fs::write(&token_file, "test-token\n").unwrap();
     std::fs::write(temp.path().join("dlf.tar.zst"), b"fake archive").unwrap();
     let archive_ref = json!({"name":"seed-example","sha256":"a".repeat(64),"bytes":12});
     let reference = archive_ref.clone();
     let server = Server::start(move |call| {
-        assert_eq!(call.authorization.as_deref(), Some("Bearer test-token"));
+        assert!(call.authorization.is_none());
         match (call.method.as_str(), call.uri.as_str()) {
             ("GET", "/api/v1/instances?project=dlf") => get(json!([{"name":"feature"}])),
             ("POST", "/api/v1/seed-archives") => {
@@ -662,7 +661,7 @@ async fn real_apply_uploads_an_archive_then_submits_its_reference_and_private_ro
         }
     })
     .await;
-    let http = Http::new(&server.api, Some(&token_file)).unwrap();
+    let http = server.http();
     apply::run(&http, &plan, options(temp.path(), ApplyMode::Real))
         .await
         .unwrap();
@@ -755,8 +754,6 @@ async fn real_apply_follows_operation_events_and_fetches_the_final_http_result()
 
     let plan = apply_plan().await;
     let temp = tempfile::tempdir().unwrap();
-    let token_file = temp.path().join("token");
-    std::fs::write(&token_file, "test-token").unwrap();
     std::fs::write(temp.path().join("dlf.tar.zst"), b"seed").unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let nats_url = format!("nats://{}", listener.local_addr().unwrap());
@@ -772,7 +769,7 @@ async fn real_apply_follows_operation_events_and_fetches_the_final_http_result()
             let line = lines.next_line().await.unwrap().unwrap();
             if let Some(connect) = line.strip_prefix("CONNECT ") {
                 let connect: Value = serde_json::from_str(connect).unwrap();
-                assert_eq!(connect["auth_token"], "test-token");
+                assert_eq!(connect["auth_token"], "operation-grant");
             } else if let Some(sub) = line.strip_prefix("SUB orbit.events.operation.updated ") {
                 sid = Some(sub.to_owned());
             } else if line == "PING" {
@@ -803,6 +800,10 @@ async fn real_apply_follows_operation_events_and_fetches_the_final_http_result()
         ("POST", "/api/v1/seed-archives") => reply(StatusCode::CREATED, json!({"name":"seed-example","sha256":"a".repeat(64),"bytes":4})),
         ("POST", "/api/v1/instances") => reply(StatusCode::ACCEPTED, json!({"id":OP,"status":"running"})),
         ("GET", "/api/v1/realtime") => get(json!({"url":nats_url,"subject":"orbit.events.>"})),
+        ("POST", "/api/v1/realtime/auth") => {
+            assert!(call.authorization.is_none());
+            get(json!({"token":"operation-grant"}))
+        }
         ("GET", path) if path == format!("/api/v1/operations/{OP}") => {
             if reads.fetch_add(1, Ordering::SeqCst) == 0 {
                 first_read.notify_one();
@@ -813,7 +814,7 @@ async fn real_apply_follows_operation_events_and_fetches_the_final_http_result()
         }
         _ => record_reply(call),
     }).await;
-    let http = Http::new(&server.api, Some(&token_file)).unwrap();
+    let http = server.http();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         apply::run(&http, &plan, options(temp.path(), ApplyMode::Real)),

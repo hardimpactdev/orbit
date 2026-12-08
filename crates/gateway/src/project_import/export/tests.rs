@@ -1,142 +1,42 @@
-use std::{path::Path, sync::Mutex};
-
-use anyhow::{Result, bail};
-use serde_json::json;
-use tokio::io::AsyncWriteExt;
-
-use super::{
-    Backend, Entry, EntryKind, InstanceRef, Profiles, SYSTEMD, SnapshotCopy, old_units, run,
-    selected,
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{Arc, Mutex},
 };
+
+use axum::{
+    Json, Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{Query, Request, State},
+    http::{StatusCode, Version, header},
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{net::UnixListener, task::JoinHandle};
+
+use super::{FileKind, SYSTEMD, old_units, run};
 use crate::project_import::Plan;
 
-fn system_entries() -> Vec<Entry> {
-    [
-        ("t3.service", EntryKind::File),
-        ("t3.service.d", EntryKind::Directory),
-        ("syslog.service", EntryKind::Symlink),
-        ("multi-user.target.wants", EntryKind::Directory),
-        ("timers.target.d", EntryKind::Directory),
-        ("orbit-mail-1025.socket", EntryKind::File),
-        ("ctrl-alt-del.target", EntryKind::Symlink),
-        ("some-special-entry", EntryKind::Other),
-    ]
-    .into_iter()
-    .map(|(name, kind)| Entry {
-        name: name.into(),
-        kind,
-    })
-    .collect()
-}
+const ENTRIES: &[(&str, FileKind, &str)] = &[
+    ("t3.service", FileKind::File, "file"),
+    ("t3.service.d", FileKind::Directory, "directory"),
+    ("syslog.service", FileKind::Symlink, "symlink"),
+    ("multi-user.target.wants", FileKind::Directory, "directory"),
+    ("timers.target.d", FileKind::Directory, "directory"),
+    ("orbit-mail-1025.socket", FileKind::File, "file"),
+    ("ctrl-alt-del.target", FileKind::Symlink, "symlink"),
+];
 
 #[test]
 fn old_unit_selection_preserves_image_links_and_unrelated_dropins() {
-    let entries = system_entries();
+    let entries: Vec<_> = ENTRIES
+        .iter()
+        .map(|(name, kind, _)| ((*name).into(), *kind))
+        .collect();
     let (units, dropins) = old_units(&entries);
     assert_eq!(units, ["orbit-mail-1025.socket", "t3.service"]);
     assert_eq!(dropins, ["t3.service.d"]);
-}
-
-#[derive(Default)]
-struct Fake {
-    events: Mutex<Vec<String>>,
-    fail: Option<&'static str>,
-}
-
-impl Fake {
-    fn record(&self, event: impl Into<String>) {
-        self.events.lock().unwrap().push(event.into());
-    }
-}
-
-impl Backend for Fake {
-    async fn copy_snapshot(&self, copy: &SnapshotCopy<'_>) -> Result<()> {
-        assert_eq!(
-            copy.source,
-            InstanceRef {
-                project: "orbit-instances",
-                name: "instance-27"
-            }
-        );
-        assert_eq!(copy.snapshot, "seed-123abc");
-        assert_eq!(copy.pool, "orbit-tasks");
-        assert_eq!(copy.profiles, Profiles::None);
-        check_staging(&copy.staging);
-        self.record("copy");
-        if self.fail == Some("copy") {
-            bail!("copy failed after creating staging");
-        }
-        Ok(())
-    }
-
-    async fn devices(&self, staging: &InstanceRef<'_>) -> Result<Vec<String>> {
-        check_staging(staging);
-        self.record("devices");
-        Ok(vec!["root".into(), "eth0".into(), "runtime".into()])
-    }
-
-    async fn remove_device(&self, staging: &InstanceRef<'_>, device: &str) -> Result<()> {
-        check_staging(staging);
-        self.record(format!("remove device {device}"));
-        Ok(())
-    }
-
-    async fn entries(&self, staging: &InstanceRef<'_>, path: &str) -> Result<Vec<Entry>> {
-        check_staging(staging);
-        self.record(format!("list {path}"));
-        Ok(match path {
-            SYSTEMD => system_entries(),
-            "/etc/systemd/system/t3.service.d" => vec![Entry {
-                name: "override.conf".into(),
-                kind: EntryKind::File,
-            }],
-            "/etc/systemd/system/multi-user.target.wants" => vec![
-                Entry {
-                    name: "t3.service".into(),
-                    kind: EntryKind::Symlink,
-                },
-                Entry {
-                    name: "networkd.service".into(),
-                    kind: EntryKind::Symlink,
-                },
-            ],
-            _ => panic!("unexpected listing {path}"),
-        })
-    }
-
-    async fn remove_file(&self, staging: &InstanceRef<'_>, path: &str) -> Result<()> {
-        check_staging(staging);
-        self.record(format!("remove {path}"));
-        Ok(())
-    }
-
-    async fn export_instance(
-        &self,
-        staging: &InstanceRef<'_>,
-        output: &mut tokio::fs::File,
-    ) -> Result<()> {
-        check_staging(staging);
-        self.record("archive");
-        output.write_all(b"archive bytes").await?;
-        if self.fail == Some("archive") {
-            bail!("archive failed");
-        }
-        Ok(())
-    }
-
-    async fn delete_staging(&self, staging: &InstanceRef<'_>) -> Result<()> {
-        check_staging(staging);
-        self.record("clean staging");
-        if self.fail == Some("cleanup") {
-            bail!("staging could not be removed");
-        }
-        Ok(())
-    }
-}
-
-fn check_staging(staging: &InstanceRef<'_>) {
-    assert_eq!(staging.project, "default");
-    assert!(staging.name.starts_with("orbit-import-"));
 }
 
 fn plan() -> Plan {
@@ -154,92 +54,243 @@ fn plan() -> Plan {
     ]})).unwrap()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    None,
+    Copy,
+    Archive,
+    Cleanup,
+}
+
+#[derive(Clone)]
+struct Incus {
+    state: Arc<Mutex<Calls>>,
+    failure: Failure,
+}
+
+#[derive(Default)]
+struct Calls {
+    staging: String,
+    changes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Params {
+    project: Option<String>,
+    path: Option<String>,
+    timeout: Option<u64>,
+}
+
+async fn socket(path: &Path, failure: Failure) -> (Arc<Mutex<Calls>>, JoinHandle<()>) {
+    let listener = UnixListener::bind(path).unwrap();
+    let state = Arc::new(Mutex::new(Calls::default()));
+    let router = Router::new().fallback(serve).with_state(Incus {
+        state: state.clone(),
+        failure,
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (state, server)
+}
+
+async fn serve(State(incus): State<Incus>, request: Request) -> Response {
+    let Query(params) = Query::<Params>::try_from_uri(request.uri()).unwrap();
+    let (request, body) = request.into_parts();
+    let body = to_bytes(body, 4096).await.unwrap();
+    let method = request.method.as_str();
+    let path = request.uri.path();
+    let mut calls = incus.state.lock().unwrap();
+    let root = json!({"type":"disk","path":"/","pool":"orbit-tasks"});
+    if path == "/1.0/instances/instance-27/snapshots/seed-123abc" {
+        assert_eq!(method, "GET");
+        assert_eq!(params.project.as_deref(), Some("orbit-instances"));
+        return sync(
+            json!({"expanded_devices":{"root":{"type":"disk","path":"/","pool":"orbit-instances"}}}),
+        );
+    }
+    if let Some(operation) = path
+        .strip_prefix("/1.0/operations/")
+        .and_then(|op| op.strip_suffix("/wait"))
+    {
+        assert_eq!(method, "GET");
+        assert!(params.timeout.unwrap() > 0);
+        calls.changes.push(format!("wait {operation}"));
+        let failed = (operation == "copy" && incus.failure == Failure::Copy)
+            || (operation == "delete" && incus.failure == Failure::Cleanup);
+        return sync(if failed {
+            json!({"status_code":400,"status":"Failure","err":"fixture operation failed"})
+        } else {
+            json!({"status_code":200,"status":"Success"})
+        });
+    }
+    assert_eq!(params.project.as_deref(), Some("default"));
+    if path == "/1.0/instances" {
+        assert_eq!(method, "POST");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let name = body["name"].as_str().unwrap();
+        assert!(name.starts_with("orbit-import-"));
+        assert_eq!(body["profiles"], json!([]));
+        assert_eq!(body["devices"], json!({"root":root}));
+        assert_eq!(
+            body["source"],
+            json!({
+                "type":"copy","source":"instance-27/seed-123abc","project":"orbit-instances","instance_only":true
+            })
+        );
+        calls.staging = name.to_owned();
+        calls.changes.push("copy".into());
+        return operation("copy");
+    }
+    let instance = format!("/1.0/instances/{}", calls.staging);
+    let endpoint = path
+        .strip_prefix(&instance)
+        .expect("all non-source requests target staging");
+    match (method, endpoint) {
+        ("GET", "") => (
+            [(header::ETAG, "\"revision\"")],
+            sync(json!({
+                "profiles":[],"config":{"user.note":"kept"},
+                "devices":{"root":root,"eth0":{"type":"nic"},"runtime":{"type":"disk","path":"/opt/orbit-runtime"}}
+            })),
+        ).into_response(),
+        ("PUT", "") => {
+            assert_eq!(request.headers[header::IF_MATCH], "\"revision\"");
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body, json!({"profiles":[],"config":{"user.note":"kept"},"devices":{"root":root}}));
+            calls.changes.push("strip devices".into());
+            operation("devices")
+        }
+        ("GET", "/files") => {
+            let names: Vec<_> = match params.path.as_deref().unwrap() {
+                SYSTEMD => ENTRIES.iter().map(|(name, _, _)| *name).collect(),
+                "/etc/systemd/system/t3.service.d" => vec!["override.conf"],
+                "/etc/systemd/system/multi-user.target.wants" => vec!["t3.service", "networkd.service"],
+                other => panic!("unexpected directory {other}"),
+            };
+            ([("x-incus-type", "directory")], sync(json!(names))).into_response()
+        }
+        ("HEAD", "/files") => {
+            let file = params.path.as_deref().unwrap().strip_prefix("/etc/systemd/system/").unwrap();
+            let (_, _, kind) = ENTRIES.iter().find(|(name, _, _)| *name == file).unwrap();
+            ([("x-incus-type", *kind), ("x-incus-uid", "0"), ("x-incus-gid", "0"), ("x-incus-mode", "0644")], StatusCode::OK).into_response()
+        }
+        ("DELETE", "/files") => {
+            calls.changes.push(format!("remove {}", params.path.unwrap()));
+            sync(Value::Null)
+        }
+        ("POST", "/backups") => {
+            assert_eq!(request.version, Version::HTTP_11);
+            assert_eq!(request.headers[header::ACCEPT], "application/octet-stream");
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({
+                "instance_only":true,"compression_algorithm":"zstd","optimized_storage":false
+            }));
+            calls.changes.push("archive".into());
+            if incus.failure == Failure::Archive {
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            } else {
+                let body = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"archive ")), Ok(Bytes::from_static(b"bytes"))]);
+                ([(header::CONTENT_TYPE, "application/octet-stream")], Body::from_stream(body)).into_response()
+            }
+        }
+        ("DELETE", "") => {
+            calls.changes.push("delete".into());
+            operation("delete")
+        }
+        _ => panic!("unexpected {method} {path}"),
+    }
+}
+
+fn sync(metadata: Value) -> Response {
+    Json(json!({"type":"sync","metadata":metadata})).into_response()
+}
+
+fn operation(name: &str) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"type":"async","operation":format!("/1.0/operations/{name}")})),
+    )
+        .into_response()
+}
+
+async fn export(path: &Path, socket: &Path, only: Vec<String>) -> anyhow::Result<()> {
+    let archives = path.to_owned();
+    let socket = socket.to_str().unwrap().to_owned();
+    tokio::task::spawn_blocking(move || run(&plan(), &archives, &only, &socket))
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn export_copies_only_selected_adopted_seeds_and_cleans_the_staging_copy() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let plan = plan();
-    let backend = Fake::default();
     let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("incus.sock");
     let archives = temp.path().join("archives");
-    selected(&backend, &plan, &archives, &["other".into()])
+    export(&archives, &path, vec!["other".into()])
         .await
         .unwrap();
-    assert!(backend.events.lock().unwrap().is_empty());
     assert!(!archives.exists());
 
-    selected(&backend, &plan, &archives, &[]).await.unwrap();
+    let (calls, server) = socket(&path, Failure::None).await;
+    export(&archives, &path, vec![]).await.unwrap();
+    server.abort();
+    let archive = archives.join("dlf.tar.zst");
+    assert_eq!(std::fs::read(&archive).unwrap(), b"archive bytes");
     assert_eq!(
-        std::fs::read(archives.join("dlf.tar.zst")).unwrap(),
-        b"archive bytes"
+        std::fs::metadata(archive).unwrap().permissions().mode() & 0o777,
+        0o600
     );
     assert_eq!(
-        std::fs::metadata(archives.join("dlf.tar.zst"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
+        std::fs::metadata(&archives).unwrap().permissions().mode() & 0o777,
+        0o700
     );
     assert!(!archives.join("other.tar.zst").exists());
     assert_eq!(
-        *backend.events.lock().unwrap(),
+        calls.lock().unwrap().changes,
         [
             "copy",
-            "devices",
-            "remove device eth0",
-            "remove device runtime",
-            "list /etc/systemd/system",
-            "list /etc/systemd/system/t3.service.d",
+            "wait copy",
+            "strip devices",
+            "wait devices",
             "remove /etc/systemd/system/t3.service.d/override.conf",
             "remove /etc/systemd/system/t3.service.d",
-            "list /etc/systemd/system/multi-user.target.wants",
             "remove /etc/systemd/system/multi-user.target.wants/t3.service",
             "remove /etc/systemd/system/orbit-mail-1025.socket",
             "remove /etc/systemd/system/t3.service",
             "archive",
-            "clean staging",
+            "delete",
+            "wait delete",
         ]
     );
 }
 
 #[tokio::test]
 async fn export_cleans_failed_staging_and_keeps_previous_archive() {
-    let plan = plan();
-    for failure in ["copy", "archive", "cleanup"] {
-        let backend = Fake {
-            fail: Some(failure),
-            ..Fake::default()
-        };
+    for (failure, detail) in [
+        (Failure::Copy, "copy source snapshot"),
+        (Failure::Archive, "export staging container"),
+        (Failure::Cleanup, "delete staging container"),
+    ] {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("dlf.tar.zst");
-        std::fs::write(&path, "previous complete archive").unwrap();
+        let path = temp.path().join("incus.sock");
+        let archives = temp.path().join("archives");
+        std::fs::create_dir(&archives).unwrap();
+        let archive = archives.join("dlf.tar.zst");
+        std::fs::write(&archive, "previous complete archive").unwrap();
+        let (calls, server) = socket(&path, failure).await;
 
-        let error = selected(&backend, &plan, temp.path(), &[])
-            .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), "export dlf");
+        let error = export(&archives, &path, vec![]).await.unwrap_err();
+        server.abort();
+        assert!(format!("{error:#}").contains(detail), "{error:#}");
         assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
+            std::fs::read_to_string(archive).unwrap(),
             "previous complete archive"
         );
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
-        assert_eq!(
-            backend.events.lock().unwrap().last().unwrap(),
-            "clean staging"
+        assert_eq!(std::fs::read_dir(archives).unwrap().count(), 1);
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .changes
+                .ends_with(&["delete".into(), "wait delete".into()])
         );
     }
-}
-
-#[test]
-fn cli_boundary_reports_the_missing_typed_backend_for_adopted_seeds() {
-    let plan = plan();
-    let dir = Path::new("unused");
-    run(&plan, dir, &["other".into()]).unwrap();
-    let error = run(&plan, dir, &["dlf".into()]).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("typed snapshot copy, file and backup support")
-    );
 }

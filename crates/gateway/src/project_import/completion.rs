@@ -55,16 +55,11 @@ async fn wait(gateway: &Http, operation: Operation) -> Result<Operation> {
         .subject
         .strip_suffix('>')
         .context("invalid realtime subject")?;
-    let options = if let Some(token) = gateway.token() {
-        async_nats::ConnectOptions::with_token(token.to_owned())
-    } else {
-        let path = &["realtime", "auth"];
-        let response = http::send(gateway.request(Method::POST, path), path).await?;
-        let Data { data: grant }: Data<Grant> =
-            http::decode(response, reqwest::StatusCode::OK, path).await?;
-        async_nats::ConnectOptions::with_token(grant.token)
-    };
-    let nats = options
+    let auth_path = &["realtime", "auth"];
+    let response = http::send(gateway.request(Method::POST, auth_path), auth_path).await?;
+    let Data { data: grant }: Data<Grant> =
+        http::decode(response, reqwest::StatusCode::OK, auth_path).await?;
+    let nats = async_nats::ConnectOptions::with_token(grant.token)
         .connect(url)
         .await
         .map_err(|_| anyhow::anyhow!("connect to destination realtime transport"))?;
