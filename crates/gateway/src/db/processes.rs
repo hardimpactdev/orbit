@@ -229,34 +229,83 @@ const PLANNING_KINDS: &str =
     r#"["instance.create", "instance.deploy", "instance.rollback", "instance.clone"]"#;
 
 /// After a Gateway restart: an abandoned deploy's `creating` Project-process reservation on an
-/// active Instance is deleted (as `abandon_instance_plan` does), and any other unfinished
-/// `creating` Process is marked `failed`.
+/// active Instance is deleted (as `abandon_instance_plan` does), any abandoned `creating`
+/// Project-process row that would collide on `(instance_id, name)` with an existing Process or
+/// with a newer `creating` reservation is deleted (repairing databases left in that state by an
+/// interrupted rename-and-reuse create retry), and every remaining unfinished `creating` Process
+/// is marked `failed`.
 pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
-    sql(
-        "DELETE FROM processes
-         WHERE status = 'creating' AND project_copy = 1 AND instance_id IS NOT NULL
-           AND EXISTS (SELECT 1 FROM instances WHERE instances.id = processes.instance_id AND instances.status = 'active')
-           AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
-               AND kind IN (SELECT value FROM json_each(?1))
-               AND json_extract(params, '$.instance_id') = processes.instance_id)",
-    )?
-    .bind(PLANNING_KINDS)
-    .update()
-    .await?;
-    // A Process whose process.create resumed stays as it is, and so does one of an Instance whose create or deploy
-    // resumed: their jobs finish it.
-    sql(
-        "UPDATE processes SET status = 'failed', updated_at = ?1 WHERE status = 'creating'
-         AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
-             AND ((kind = 'process.create' AND json_extract(params, '$.process') = processes.id)
-               OR (kind IN (SELECT value FROM json_each(?2))
-                   AND json_extract(params, '$.instance_id') = processes.instance_id)))",
-    )?
-    .bind(ts(now))
-    .bind(PLANNING_KINDS)
-    .update()
-    .await?;
-    Ok(())
+    laravel::db::transaction(async |_| {
+        sql(
+            "DELETE FROM processes
+             WHERE status = 'creating' AND project_copy = 1 AND instance_id IS NOT NULL
+               AND EXISTS (SELECT 1 FROM instances WHERE instances.id = processes.instance_id AND instances.status = 'active')
+               AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+                   AND kind IN (SELECT value FROM json_each(?1))
+                   AND json_extract(params, '$.instance_id') = processes.instance_id)",
+        )?
+        .bind(PLANNING_KINDS)
+        .update()
+        .await?;
+        // Startup repair and constraint guard: a stale `creating` project-copy row whose
+        // `(instance_id, name)` is already held by another indexed row (for example a `failed`
+        // Process from an earlier create whose Project process was renamed and its name reused)
+        // cannot transition to `failed` without tripping `processes_instance_name`. Drop it.
+        let repaired_existing = sql(
+            "DELETE FROM processes
+             WHERE status = 'creating' AND project_copy = 1 AND instance_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+                   AND kind IN (SELECT value FROM json_each(?1))
+                   AND json_extract(params, '$.instance_id') = processes.instance_id)
+               AND EXISTS (SELECT 1 FROM processes other
+                   WHERE other.id != processes.id
+                     AND other.instance_id = processes.instance_id
+                     AND other.name = processes.name
+                     AND NOT (other.status = 'creating' AND other.project_copy = 1))",
+        )?
+        .bind(PLANNING_KINDS)
+        .update()
+        .await?;
+        // If multiple abandoned `creating` project-copy reservations share `(instance_id, name)`,
+        // keep only the newest so transitioning to `failed` never collides with itself.
+        let repaired_duplicate = sql(
+            "DELETE FROM processes
+             WHERE status = 'creating' AND project_copy = 1 AND instance_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+                   AND kind IN (SELECT value FROM json_each(?1))
+                   AND json_extract(params, '$.instance_id') = processes.instance_id)
+               AND EXISTS (SELECT 1 FROM processes other
+                   WHERE other.id > processes.id
+                     AND other.instance_id = processes.instance_id
+                     AND other.name = processes.name
+                     AND other.status = 'creating' AND other.project_copy = 1)",
+        )?
+        .bind(PLANNING_KINDS)
+        .update()
+        .await?;
+        if repaired_existing + repaired_duplicate > 0 {
+            tracing::warn!(
+                repaired_existing,
+                repaired_duplicate,
+                "removed colliding abandoned creating project-copy processes on startup"
+            );
+        }
+        // A Process whose process.create resumed stays as it is, and so does one of an Instance whose create or deploy
+        // resumed: their jobs finish it.
+        sql(
+            "UPDATE processes SET status = 'failed', updated_at = ?1 WHERE status = 'creating'
+             AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+                 AND ((kind = 'process.create' AND json_extract(params, '$.process') = processes.id)
+                   OR (kind IN (SELECT value FROM json_each(?2))
+                       AND json_extract(params, '$.instance_id') = processes.instance_id)))",
+        )?
+        .bind(ts(now))
+        .bind(PLANNING_KINDS)
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await
 }
 
 /// Whether a running Operation holds the Process (its input names it as `process`).
@@ -431,5 +480,67 @@ mod tests {
         assert!(get_process(p.id).await.unwrap().is_some());
         assert!(crate::db::node_removal::delete("n1", true).await.unwrap());
         assert!(get_process(p.id).await.unwrap().is_none());
+    }
+
+    /// Startup repair: a database already left with a `failed` Process and a colliding `creating`
+    /// project-copy reservation on a failed Instance (or duplicate `creating` reservations) must
+    /// not crash `fail_unfinished` on `processes_instance_name`.
+    #[laravel::test(app = crate::app::testing)]
+    async fn fail_unfinished_repairs_colliding_creating_project_copies() {
+        insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
+             INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             VALUES (7, 1, 'n1', 'default', 'failed', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');
+             INSERT INTO project_processes (id, project_id, name, environments, spec, created_at, updated_at) VALUES
+               ('uuid-1', 1, 'worker-legacy', '[\"development\"]', '{}', 't', 't'),
+               ('uuid-2', 1, 'worker', '[\"development\"]', '{}', 't', 't'),
+               ('uuid-3', 1, 'dup-old', '[\"development\"]', '{}', 't', 't'),
+               ('uuid-4', 1, 'dup', '[\"development\"]', '{}', 't', 't');",
+        )
+        .unwrap()
+        .unprepared()
+        .await
+        .unwrap();
+        let make_copy = |pp_id: &str, name: &str| NewProcess {
+            node: "n1".into(),
+            instance_id: Some(7),
+            project_process_id: Some(pp_id.into()),
+            name: name.into(),
+            runtime: "systemd".into(),
+            spec: Map::new(),
+            desired_state: "running".into(),
+        };
+        // Existing failed copy named "worker", plus a colliding creating copy named "worker".
+        let failed = insert_process(&make_copy("uuid-1", "worker"), Utc::now())
+            .await
+            .unwrap();
+        set_state(failed.id, "failed", None, None, Utc::now())
+            .await
+            .unwrap();
+        let colliding = insert_process(&make_copy("uuid-2", "worker"), Utc::now())
+            .await
+            .unwrap();
+        // Two duplicate creating project copies named "dup" on the same failed Instance.
+        let dup_old = insert_process(&make_copy("uuid-3", "dup"), Utc::now())
+            .await
+            .unwrap();
+        let dup_new = insert_process(&make_copy("uuid-4", "dup"), Utc::now())
+            .await
+            .unwrap();
+
+        fail_unfinished(Utc::now()).await.unwrap();
+
+        assert_eq!(
+            get_process(failed.id).await.unwrap().unwrap().status,
+            "failed"
+        );
+        assert!(get_process(colliding.id).await.unwrap().is_none());
+        assert!(get_process(dup_old.id).await.unwrap().is_none());
+        assert_eq!(
+            get_process(dup_new.id).await.unwrap().unwrap().status,
+            "failed"
+        );
     }
 }

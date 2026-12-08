@@ -696,12 +696,31 @@ pub async fn abandon_instance_plan(plan: &InstancePlan) -> Result<(), String> {
     Ok(())
 }
 
-/// After a failed create: the Instance is `failed`, and so is each of its Processes.
+/// After a failed create: the Instance is `failed`, and so is each of its Processes. Removed
+/// copies go first and existing project copies park their names before applying planned renames,
+/// so a failed create retry that renamed a Project process and reused its old name never trips
+/// `processes_instance_name`.
 pub async fn fail_instance_plan(plan: &InstancePlan) -> Result<(), String> {
-    for p in &plan.records {
-        set_state(p.id, "failed", None, None).await?;
-    }
-    Ok(())
+    let now = Utc::now();
+    laravel::db::transaction(async |_| {
+        for p in &plan.removing {
+            pdb::delete_process(p.id).await?;
+        }
+        for p in &plan.records {
+            if p.project_copy {
+                pdb::park_name(p.id).await?;
+            }
+        }
+        for p in &plan.records {
+            if p.project_copy {
+                pdb::set_planned(p, now).await?;
+            }
+            pdb::set_state(p.id, "failed", None, None, now).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(db_err)
 }
 
 #[cfg(test)]
@@ -1294,5 +1313,83 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, own.id);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn fail_instance_plan_handles_rename_and_reuse_on_failed_create_retry(app: Application) {
+        let _s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        crate::db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
+             INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             VALUES (9, 1, 'n1', 'default', 'failed', 't', 't');",
+        )
+        .unwrap()
+        .unprepared()
+        .await
+        .unwrap();
+        let save_def = |id: &str, name: &str, cmd: &str| {
+            let def = ProjectProcess {
+                id: id.into(),
+                project_id: 1,
+                name: name.into(),
+                environments: vec!["development".into()],
+                spec: json!({"runtime": "systemd", "command": [cmd]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            };
+            async move {
+                db::projects::save_project_process(&def, Utc::now())
+                    .await
+                    .unwrap()
+            }
+        };
+        let target = InstanceTarget {
+            instance_id: 9,
+            node: "n1".into(),
+            project_id: 1,
+            role: InstanceRole::Default,
+            application: "/srv/workspace".into(),
+            route_domain: None,
+            route_domains: Vec::new(),
+        };
+
+        // First create fails: leaves uuid-1 ("worker") in `failed`.
+        save_def("uuid-1", "worker", "/bin/worker-v1").await;
+        let first = plan_instance_processes(&target).await.unwrap();
+        fail_instance_plan(&first).await.unwrap();
+        let legacy_id = first.records[0].id;
+        assert_eq!(
+            pdb::get_process(legacy_id).await.unwrap().unwrap().status,
+            "failed"
+        );
+
+        // Rename uuid-1 to `worker-legacy` and add uuid-2 named `worker`.
+        save_def("uuid-1", "worker-legacy", "/bin/worker-v1").await;
+        save_def("uuid-2", "worker", "/bin/worker-v2").await;
+        let retry = plan_instance_processes(&target).await.unwrap();
+        let fresh_id = retry
+            .records
+            .iter()
+            .find(|p| p.project_process_id.as_deref() == Some("uuid-2"))
+            .expect("uuid-2 planned")
+            .id;
+
+        // Failing the retry must apply the rename and fail both rows without hitting UNIQUE(instance_id, name).
+        fail_instance_plan(&retry).await.unwrap();
+        let legacy_db = pdb::get_process(legacy_id).await.unwrap().unwrap();
+        let fresh_db = pdb::get_process(fresh_id).await.unwrap().unwrap();
+        assert_eq!(
+            (legacy_db.name.as_str(), legacy_db.status.as_str()),
+            ("worker-legacy", "failed")
+        );
+        assert_eq!(
+            (fresh_db.name.as_str(), fresh_db.status.as_str()),
+            ("worker", "failed")
+        );
+        // Subsequent startup cleanup must succeed cleanly.
+        pdb::fail_unfinished(Utc::now()).await.unwrap();
     }
 }
