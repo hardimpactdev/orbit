@@ -967,6 +967,8 @@ async fn a_tool_write_sends_each_process_health_check(app: Application) {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     let pid = res["data"]["input"]["process"].as_i64().unwrap();
+    // The create ends first (the node is offline), so its outcome never overwrites the state set here.
+    finished(&s, res["data"]["id"].as_str().unwrap()).await;
     db::processes::set_state(pid, "active", None, None, Utc::now())
         .await
         .unwrap();

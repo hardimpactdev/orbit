@@ -8,6 +8,8 @@ use laravel::db::{AnyQuery, AnyRow};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::realtime::{self, Record};
+
 pub mod activities;
 pub mod capacity;
 pub mod conn;
@@ -178,6 +180,7 @@ pub async fn insert_node_with_settings(
         if added == 0 {
             return Ok(false);
         }
+        realtime::created(Record::Node(name)).await?;
         for role in roles {
             sql("INSERT INTO node_roles (node, role, status, created_at) VALUES (?1, ?2, 'pending', ?3)")?
                 .bind(name)
@@ -185,6 +188,9 @@ pub async fn insert_node_with_settings(
                 .bind(&now)
                 .insert()
                 .await?;
+        }
+        if !roles.is_empty() {
+            realtime::updated(Record::Node(name)).await?;
         }
         // Every node has the agent Tool.
         sql("INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
@@ -235,6 +241,7 @@ pub async fn reenroll_node_with_settings(
         .bind(&now)
         .statement()
         .await?;
+        realtime::updated(Record::Node(name)).await?;
         Ok(())
     })
     .await
@@ -263,6 +270,13 @@ pub async fn record_agent_heartbeat(
     seen: DateTime<Utc>,
 ) -> Result<Option<SealKeyRecord>> {
     laravel::db::transaction(async |_| {
+        // Clients hear of a new agent version, never of a heartbeat alone.
+        let new_version = sql("SELECT 1 FROM nodes WHERE name = ?1 AND version IS NOT ?2")?
+            .bind(name)
+            .bind(version)
+            .scalar::<i64>()
+            .await?
+            .is_some();
         let updated = sql(
             "UPDATE nodes SET version = ?2, last_seen = ?3 WHERE name = ?1 AND nats_key IS NOT NULL",
         )?
@@ -275,6 +289,9 @@ pub async fn record_agent_heartbeat(
             return Ok(None);
         }
         let seal = record_seal_key(name, seal_key).await?;
+        if new_version && seal != SealKeyRecord::Recorded {
+            realtime::updated(Record::Node(name)).await?;
+        }
         Ok(Some(seal))
     })
     .await
@@ -344,6 +361,9 @@ pub async fn set_nats_key(name: &str, nats_key: &str) -> Result<bool> {
         .bind(nats_key)
         .update()
         .await?;
+    if n > 0 {
+        realtime::updated(Record::Node(name)).await?;
+    }
     Ok(n > 0)
 }
 
@@ -358,6 +378,9 @@ pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {
     .bind(name)
     .update()
     .await?;
+    if n > 0 {
+        realtime::updated(Record::Node(name)).await?;
+    }
     Ok(n > 0)
 }
 
@@ -391,6 +414,7 @@ pub async fn record_seal_key(name: &str, seal_key: &str) -> Result<SealKeyRecord
         .update()
         .await?;
     if set > 0 {
+        realtime::updated(Record::Node(name)).await?;
         return Ok(SealKeyRecord::Recorded);
     }
     Ok(match node_seal_key(name).await? {
@@ -501,17 +525,22 @@ pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) 
     .bind(ts(now))
     .statement()
     .await?;
-    Ok(())
+    realtime::updated(Record::Node(node)).await
 }
 
 /// Marks each `pending` role of `node` in `roles` as `failed`.
 pub async fn fail_pending_roles(node: &str, roles: &[String]) -> Result<()> {
     for role in roles {
-        sql("UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND role = ?2 AND status = 'pending'")?
-            .bind(node)
-            .bind(role)
-            .statement()
-            .await?;
+        let changed = sql(
+            "UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND role = ?2 AND status = 'pending'",
+        )?
+        .bind(node)
+        .bind(role)
+        .update()
+        .await?;
+        if changed > 0 {
+            realtime::updated(Record::Node(node)).await?;
+        }
     }
     Ok(())
 }
@@ -528,6 +557,9 @@ pub async fn fail_removing_roles(node: &str, roles: &[String]) -> Result<()> {
         .bind(role)
         .update()
         .await?;
+        if changed > 0 {
+            realtime::updated(Record::Node(node)).await?;
+        }
         if changed > 0 && role == "websocket" {
             sql("DELETE FROM websocket_nodes WHERE node = ?1")?
                 .bind(node)
@@ -564,6 +596,7 @@ pub async fn delete_role(node: &str, role: &str) -> Result<()> {
             .bind(role)
             .delete()
             .await?;
+        realtime::updated(Record::Node(node)).await?;
         if role == "websocket" {
             sql("DELETE FROM websocket_nodes WHERE node = ?1")?
                 .bind(node)
@@ -643,7 +676,7 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     .bind(op.finished_at.map(ts))
     .insert()
     .await?;
-    Ok(())
+    realtime::created(Record::Operation(op.id)).await
 }
 
 /// Records an Operation's outcome and forgets its secret ([`put_operation_secret`]), plan ([`put_operation_plan`]) and
@@ -667,6 +700,7 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
                 .update()
                 .await?;
         }
+        realtime::updated(Record::Operation(op.id)).await?;
         for forget in [
             "DELETE FROM operation_secrets WHERE operation = ?1",
             "DELETE FROM operation_plans WHERE operation = ?1",

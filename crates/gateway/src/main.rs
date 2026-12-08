@@ -206,6 +206,8 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    /// Committed record events on their way to clients.
+    pub events: realtime::Outbox,
 }
 
 impl AppState {
@@ -242,6 +244,7 @@ impl AppState {
             gateway_url: config.gateway_url.trim_end_matches('/').into(),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            events: realtime::Outbox::default(),
         })
     }
 }
@@ -286,6 +289,7 @@ impl AppState {
             gateway_url: "http://10.0.0.1:8080".into(),
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
+            events: realtime::Outbox::default(),
         }
     }
 }

@@ -5,6 +5,7 @@
 use chrono::{DateTime, Utc};
 
 use super::{Result, sql, ts};
+use crate::realtime::{self, Record};
 
 /// Why a node cannot be removed: an Orbit error code and its message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,11 +210,17 @@ pub async fn claimed(node: &str) -> Result<bool> {
 pub async fn delete(node: &str, offline: bool) -> Result<bool> {
     laravel::db::transaction(async |_| {
         if offline {
-            sql("DELETE FROM processes WHERE node = ?1")?
-                .bind(node)
-                .statement()
-                .await?;
+            let gone = sql(concat!(
+                "DELETE FROM processes WHERE node = ?1",
+                realtime::process_deleted_returning!()
+            ))?
+            .bind(node)
+            .select()
+            .await?;
+            realtime::processes_deleted_rows(&gone).await?;
         }
+        // A rollback (a record the node still owns) drops the queued event with the delete.
+        realtime::deleted(Record::Node(node)).await?;
         Ok(sql("DELETE FROM nodes WHERE name = ?1")?
             .bind(node)
             .delete()

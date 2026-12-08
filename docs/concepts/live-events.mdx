@@ -85,7 +85,7 @@ Each committed change publishes to `<prefix>.events.<type>` (for example `orbit.
 | `at` | UTC timestamp when the change committed. |
 | `data` | A fixed, secret-free snapshot of the record captured at commit time, or a short identifying snapshot for `*.deleted` events. |
 
-Changes are captured as fixed JSON snapshots in the same database transaction as the write, so rolled-back changes send nothing and committed changes go out in commit order even if a later write updates or deletes the record before delivery. Snapshots never include Operation `input` or `result`, Process `spec` or runtime configuration, Instance `.env` values, or Activity `properties`. Every string value in `data` also runs through secret redaction before publish.
+The Gateway reads each change's fixed JSON snapshot in the same database transaction as the write and publishes it only after that transaction commits. Rolled-back changes send nothing, and committed changes go out in commit order even if a later write updates or deletes the record before delivery. A transaction never waits on NATS. Snapshots never include Operation `input` or `result`, Process `spec` or runtime configuration, Instance `.env` values, or Activity `properties`. Every string value in `data` also runs through secret redaction before publish.
 
 ## Event types
 
@@ -114,7 +114,7 @@ Notes on specific families:
 
 ## No replay
 
-Live events are ephemeral notices with no replay stream; unsent rows older than one hour are dropped. Follow this sequence in clients:
+Live events are ephemeral notices with no replay stream. An event the Gateway could not publish (NATS was unreachable, or the Gateway stopped first) is not sent again. Follow this sequence in clients:
 
 1. Connect and subscribe to `<prefix>.events.>`.
 2. Load current lists over HTTP ([`node:list`](/api/node/list), [`instance:list`](/api/instance/list), [`route:list`](/api/route/list), [`process:list`](/api/process/list), [`operation:list`](/api/operation/list), [`activity:list`](/api/activity/list)).

@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
 
 use super::{Result, encrypt, secret_map, sql, time, ts};
+use crate::realtime::{self, Record};
 use serde_json::{Map, Value};
 
 /// A Process record. `spec` holds environment values, which are secrets: never log it. The column is
@@ -163,6 +164,7 @@ pub async fn insert_process(p: &NewProcess, now: DateTime<Utc>) -> Result<Proces
     .insert_returning_id()
     .await?
     .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+    realtime::created(Record::Process(id)).await?;
     Ok(get_process(id).await?.expect("inserted process"))
 }
 
@@ -187,7 +189,7 @@ pub async fn set_state(
     .bind(ts(now))
     .update()
     .await?;
-    Ok(())
+    realtime::updated(Record::Process(id)).await
 }
 
 /// Replaces the Process's spec. Encrypted like on insert.
@@ -198,7 +200,7 @@ pub async fn set_spec(id: i64, spec: &Map<String, Value>, now: DateTime<Utc>) ->
         .bind(ts(now))
         .update()
         .await?;
-    Ok(())
+    realtime::updated(Record::Process(id)).await
 }
 
 /// Moves an existing Process to a temporary unique name inside an apply transaction so renames,
@@ -208,7 +210,7 @@ pub async fn park_name(id: i64) -> Result<()> {
         .bind(id)
         .update()
         .await?;
-    Ok(())
+    realtime::updated(Record::Process(id)).await
 }
 
 /// Records what a passed deploy installed for a Project process copy: its name, Project process,
@@ -226,7 +228,7 @@ pub async fn set_planned(p: &Process, now: DateTime<Utc>) -> Result<()> {
     .bind(ts(now))
     .update()
     .await?;
-    Ok(())
+    realtime::updated(Record::Process(p.id)).await
 }
 
 /// Records the development-server projection Process `id`'s unit was rendered with (`None`: none).
@@ -263,11 +265,16 @@ pub async fn rendered_projection(id: i64) -> Result<Option<String>> {
 }
 
 pub async fn delete_process(id: i64) -> Result<()> {
-    sql("DELETE FROM processes WHERE id = ?1")?
-        .bind(id)
-        .update()
-        .await?;
-    Ok(())
+    // One transaction, so a failed delete drops its queued event.
+    laravel::db::transaction(async |_| {
+        realtime::deleted(Record::Process(id)).await?;
+        sql("DELETE FROM processes WHERE id = ?1")?
+            .bind(id)
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
 /// The Instance Operations that plan an Instance's Processes and resume after a Gateway restart: their job finishes
@@ -283,22 +290,24 @@ const PLANNING_KINDS: &str =
 /// is marked `failed`.
 pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
     laravel::db::transaction(async |_| {
-        sql(
+        let abandoned = sql(concat!(
             "DELETE FROM processes
              WHERE status = 'creating' AND project_copy = 1 AND instance_id IS NOT NULL
                AND EXISTS (SELECT 1 FROM instances WHERE instances.id = processes.instance_id AND instances.status = 'active')
                AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
                    AND kind IN (SELECT value FROM json_each(?1))
                    AND json_extract(params, '$.instance_id') = processes.instance_id)",
-        )?
+            realtime::process_deleted_returning!()
+        ))?
         .bind(PLANNING_KINDS)
-        .update()
+        .select()
         .await?;
+        realtime::processes_deleted_rows(&abandoned).await?;
         // Startup repair and constraint guard: a stale `creating` project-copy row whose
         // `(instance_id, name)` is already held by another indexed row (for example a `failed`
         // Process from an earlier create whose Project process was renamed and its name reused)
         // cannot transition to `failed` without tripping `processes_instance_name`. Drop it.
-        let repaired_existing = sql(
+        let repaired_existing = sql(concat!(
             "DELETE FROM processes
              WHERE status = 'creating' AND project_copy = 1 AND instance_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
@@ -309,13 +318,15 @@ pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
                      AND other.instance_id = processes.instance_id
                      AND other.name = processes.name
                      AND NOT (other.status = 'creating' AND other.project_copy = 1))",
-        )?
+            realtime::process_deleted_returning!()
+        ))?
         .bind(PLANNING_KINDS)
-        .update()
+        .select()
         .await?;
+        let repaired_existing = realtime::processes_deleted_rows(&repaired_existing).await?;
         // If multiple abandoned `creating` project-copy reservations share `(instance_id, name)`,
         // keep only the newest so transitioning to `failed` never collides with itself.
-        let repaired_duplicate = sql(
+        let repaired_duplicate = sql(concat!(
             "DELETE FROM processes
              WHERE status = 'creating' AND project_copy = 1 AND instance_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
@@ -326,10 +337,12 @@ pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
                      AND other.instance_id = processes.instance_id
                      AND other.name = processes.name
                      AND other.status = 'creating' AND other.project_copy = 1)",
-        )?
+            realtime::process_deleted_returning!()
+        ))?
         .bind(PLANNING_KINDS)
-        .update()
+        .select()
         .await?;
+        let repaired_duplicate = realtime::processes_deleted_rows(&repaired_duplicate).await?;
         if repaired_existing + repaired_duplicate > 0 {
             tracing::warn!(
                 repaired_existing,
@@ -339,17 +352,22 @@ pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
         }
         // A Process whose process.create resumed stays as it is, and so does one of an Instance whose create or deploy
         // resumed: their jobs finish it.
-        sql(
+        let failed = sql(
             "UPDATE processes SET status = 'failed', updated_at = ?1 WHERE status = 'creating'
              AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
                  AND ((kind = 'process.create' AND json_extract(params, '$.process') = processes.id)
                    OR (kind IN (SELECT value FROM json_each(?2))
-                       AND json_extract(params, '$.instance_id') = processes.instance_id)))",
+                       AND json_extract(params, '$.instance_id') = processes.instance_id)))
+             RETURNING id",
         )?
         .bind(ts(now))
         .bind(PLANNING_KINDS)
-        .update()
-        .await?;
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get::<i64>(0))
+        .collect::<Result<Vec<_>>>()?;
+        realtime::processes_updated(&failed).await?;
         Ok(())
     })
     .await

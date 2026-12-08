@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
 
 use super::{Encrypted, Result, encrypt, sql, time, ts};
+use crate::realtime::{self, Record};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -274,6 +275,7 @@ pub async fn insert(n: &NewInstance, now: DateTime<Utc>) -> Result<Instance> {
         for (key, value) in &n.environment {
             put_environment(id, key, value).await?;
         }
+        realtime::created(Record::Instance(id)).await?;
         Ok(id)
     })
     .await?;
@@ -338,7 +340,7 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
         .bind(ts(now))
         .update()
         .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// Records what the create made: the container, its address, the branch and the commit.
@@ -352,7 +354,7 @@ pub async fn set_container(
 ) -> Result<()> {
     sql("UPDATE instances SET container = ?2, address = ?3, branch = ?4, starting_commit = ?5, updated_at = ?6
          WHERE id = ?1")?.bind(id).bind(container).bind(address).bind(branch).bind(commit).bind(ts(now)).update().await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// Marks a new Instance as production, cloned from `candidate` at `commit` on `branch`.
@@ -373,7 +375,7 @@ pub async fn set_production(
     .bind(ts(now))
     .statement()
     .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// What a production Instance's node read back: the serving container and its address, the live and retained commits
@@ -398,7 +400,7 @@ pub async fn set_release(id: i64, r: &Release<'_>, now: DateTime<Utc>) -> Result
     .bind(ts(now))
     .statement()
     .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// Stores a production Instance's deployment settings: the branch override and the shared paths (`None` is the
@@ -416,7 +418,7 @@ pub async fn set_deployment(
         .bind(ts(now))
         .statement()
         .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// Turns automatic deployment on (resuming after deployment history row `resumed_after`) or off.
@@ -433,7 +435,7 @@ pub async fn set_auto_deploy(
         .bind(ts(now))
         .statement()
         .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// Stores the check run whose success gates an automatic deployment; `None` deploys every new head.
@@ -444,7 +446,7 @@ pub async fn set_merge_check(id: i64, merge_check: Option<&str>, now: DateTime<U
         .bind(ts(now))
         .statement()
         .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// Stores the last automatic deployment tick's result. It changes no `updated_at`: the tick reads, it changes nothing.
@@ -509,7 +511,7 @@ pub async fn set_seed(id: i64, snapshot: &str, commit: &str, now: DateTime<Utc>)
     .bind(ts(now))
     .update()
     .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// Replaces the Instance's stored `.env` values.
@@ -531,7 +533,7 @@ pub async fn set_environment(
             .bind(ts(now))
             .update()
             .await?;
-        Ok(())
+        realtime::updated(Record::Instance(id)).await
     })
     .await
 }
@@ -543,7 +545,7 @@ pub async fn set_power(id: i64, power: &str, now: DateTime<Utc>) -> Result<()> {
         .bind(ts(now))
         .update()
         .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// Records a transfer's move: the Instance, its Processes and its Routes now live on `node` in `container` at `address`,
@@ -566,18 +568,25 @@ pub async fn move_to(
         .bind(&now)
         .update()
         .await?;
-        sql("UPDATE processes SET node = ?2, updated_at = ?3 WHERE instance_id = ?1")?
+        realtime::updated(Record::Instance(id)).await?;
+        let processes = sql("UPDATE processes SET node = ?2, updated_at = ?3 WHERE instance_id = ?1 RETURNING id")?
             .bind(id)
             .bind(node)
             .bind(&now)
-            .update()
+            .select()
             .await?;
-        sql("UPDATE routes SET node = ?2, updated_at = ?3 WHERE instance_id = ?1")?
+        for p in &processes {
+            realtime::updated(Record::Process(p.try_get(0)?)).await?;
+        }
+        let routes = sql("UPDATE routes SET node = ?2, updated_at = ?3 WHERE instance_id = ?1 RETURNING id")?
             .bind(id)
             .bind(node)
             .bind(&now)
-            .update()
+            .select()
             .await?;
+        for r in &routes {
+            realtime::updated(Record::Route(r.try_get(0)?)).await?;
+        }
         Ok(())
     })
     .await
@@ -591,7 +600,7 @@ pub async fn set_domain(id: i64, domain: Option<&str>, now: DateTime<Utc>) -> Re
         .bind(ts(now))
         .update()
         .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
 /// Records instance:rename: the branch the checkout follows and the domain of its own Route.
@@ -609,15 +618,29 @@ pub async fn rename(
     .bind(ts(now))
     .update()
     .await?;
-    Ok(())
+    realtime::updated(Record::Instance(id)).await
 }
 
+/// Deletes the Instance and, by its foreign key, its Processes; clients hear of both.
 pub async fn delete(id: i64) -> Result<()> {
-    sql("DELETE FROM instances WHERE id = ?1")?
-        .bind(id)
-        .update()
-        .await?;
-    Ok(())
+    // One transaction, so a failed delete drops its queued events.
+    laravel::db::transaction(async |_| {
+        let processes = sql("SELECT id FROM processes WHERE instance_id = ?1")?
+            .bind(id)
+            .select()
+            .await?
+            .iter()
+            .map(|r| r.try_get::<i64>(0))
+            .collect::<Result<Vec<_>>>()?;
+        realtime::processes_deleted(&processes).await?;
+        realtime::deleted(Record::Instance(id)).await?;
+        sql("DELETE FROM instances WHERE id = ?1")?
+            .bind(id)
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
 /// How many Instances were copied from the default `id`.

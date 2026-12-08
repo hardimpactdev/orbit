@@ -65,6 +65,7 @@ pub async fn record(node: &str, p: &Progress) -> Result<bool> {
     .bind(ts(Utc::now()))
     .statement()
     .await?;
+    crate::realtime::updated(crate::realtime::Record::Operation(id)).await?;
     Ok(true)
 }
 

@@ -3,6 +3,7 @@
 use laravel::db::sqlx::AssertSqlSafe;
 
 use super::{Result, sql};
+use crate::realtime::{self, Record};
 
 /// The node that holds this WireGuard public key, if any.
 pub async fn node_by_wireguard_key(key: &str) -> Result<Option<String>> {
@@ -18,7 +19,7 @@ pub async fn set_platform(node: &str, platform: &str) -> Result<()> {
         .bind(platform)
         .statement()
         .await?;
-    Ok(())
+    realtime::updated(Record::Node(node)).await
 }
 
 pub async fn set_wireguard_key(node: &str, key: &str) -> Result<()> {
@@ -27,7 +28,7 @@ pub async fn set_wireguard_key(node: &str, key: &str) -> Result<()> {
         .bind(key)
         .statement()
         .await?;
-    Ok(())
+    realtime::updated(Record::Node(node)).await
 }
 
 pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> Result<()> {
@@ -89,6 +90,23 @@ pub async fn rename(old: &str, new: &str) -> Result<()> {
         .bind(new)
         .statement()
         .await?;
+    // Clients hear of the node under its new name and of each record that moved with it.
+    realtime::updated(Record::Node(new)).await?;
+    for (table, record) in [
+        ("instances", Record::Instance as fn(i64) -> Record<'static>),
+        ("routes", Record::Route),
+        ("processes", Record::Process),
+    ] {
+        let statement = format!("SELECT id FROM {table} WHERE node = ?1");
+        let rows = laravel::db::default_connection()?
+            .query(AssertSqlSafe(statement))
+            .bind(new)
+            .select()
+            .await?;
+        for r in &rows {
+            realtime::updated(record(r.try_get(0)?)).await?;
+        }
+    }
     Ok(())
 }
 

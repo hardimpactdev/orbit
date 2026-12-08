@@ -148,6 +148,11 @@ pub async fn insert(a: &NewActivity) -> Result<i64> {
     .scalar::<i64>()
     .await?
     .ok_or_else(|| laravel::Error::msg("INSERT RETURNING gave no id"))?;
+    // Clients hear of changes and failures, not of successful reads or of reading the activity log itself.
+    let read = a.status == "succeeded" && matches!(a.method.as_str(), "GET" | "HEAD");
+    if !read && !a.command.starts_with("activity:") {
+        crate::realtime::created(crate::realtime::Record::Activity(id)).await?;
+    }
     Ok(id)
 }
 

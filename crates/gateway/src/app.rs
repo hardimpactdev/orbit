@@ -436,12 +436,55 @@ mod tests {
         list.split('"').skip(1).step_by(2).collect()
     }
 
-    /// As the earlier chain left a database: its extra column and its migration records in place of the schema's.
+    /// The record event triggers the earlier chain made, each on the table it watched.
+    const RECORD_TRIGGERS: &[(&str, &str)] = &[
+        ("record_activity_created", "AFTER INSERT ON activities"),
+        ("record_instance_created", "AFTER INSERT ON instances"),
+        ("record_instance_deleted", "AFTER DELETE ON instances"),
+        ("record_instance_updated", "AFTER UPDATE ON instances"),
+        ("record_node_created", "AFTER INSERT ON nodes"),
+        ("record_node_deleted", "AFTER DELETE ON nodes"),
+        ("record_node_role_added", "AFTER INSERT ON node_roles"),
+        ("record_node_role_changed", "AFTER UPDATE ON node_roles"),
+        ("record_node_role_removed", "AFTER DELETE ON node_roles"),
+        ("record_node_updated", "AFTER UPDATE ON nodes"),
+        ("record_operation_created", "AFTER INSERT ON operations"),
+        (
+            "record_operation_progress_added",
+            "AFTER INSERT ON operation_progress",
+        ),
+        (
+            "record_operation_progress_changed",
+            "AFTER UPDATE ON operation_progress",
+        ),
+        ("record_operation_updated", "AFTER UPDATE ON operations"),
+        ("record_process_created", "AFTER INSERT ON processes"),
+        ("record_process_deleted", "AFTER DELETE ON processes"),
+        ("record_process_updated", "AFTER UPDATE ON processes"),
+        ("record_route_created", "AFTER INSERT ON routes"),
+        ("record_route_deleted", "AFTER DELETE ON routes"),
+        ("record_route_updated", "AFTER UPDATE ON routes"),
+    ];
+
+    /// As the earlier chain left a database: its extra column, its record event outbox and triggers, and its migration
+    /// records in place of the schema's.
     async fn as_the_earlier_chain_left_it(names: &[&str]) {
-        for statement in [
-            "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0",
-            "DELETE FROM migrations",
-        ] {
+        let mut statements = vec![
+            "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
+            "CREATE TABLE record_events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL,
+                record_id TEXT NOT NULL, snapshot TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
+                .to_owned(),
+            "DELETE FROM migrations".to_owned(),
+        ];
+        for (name, on) in RECORD_TRIGGERS {
+            statements.push(format!(
+                "CREATE TRIGGER {name} {on} BEGIN
+                    INSERT INTO record_events (type, record_id) VALUES ('{name}', '');
+                 END"
+            ));
+        }
+        for statement in statements {
+            let statement: &'static str = Box::leak(statement.into_boxed_str());
             crate::db::sql(statement)
                 .unwrap()
                 .statement()

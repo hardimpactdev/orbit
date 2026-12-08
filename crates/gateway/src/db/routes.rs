@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
 
 use super::{Result, sql, time, ts};
+use crate::realtime::{self, Record};
 use serde::Serialize;
 
 /// A Route as the Gateway stores it.
@@ -72,12 +73,16 @@ macro_rules! reserved_by_update {
 
 /// Inserts a pending Route. Returns None when the domain is taken or a running route.update reserves it.
 pub async fn insert(r: &NewRoute, now: DateTime<Utc>) -> Result<Option<i64>> {
-    sql(concat!(
+    let id = sql(concat!(
         "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7 WHERE NOT ",
         reserved_by_update!("8"),
         " ON CONFLICT (domain) DO NOTHING RETURNING id"
-    ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).insert_returning_id().await
+    ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).insert_returning_id().await?;
+    if let Some(id) = id {
+        realtime::created(Record::Route(id)).await?;
+    }
+    Ok(id)
 }
 
 pub async fn get(id: i64) -> Result<Option<Route>> {
@@ -114,7 +119,7 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
         .bind(ts(now))
         .update()
         .await?;
-    Ok(())
+    realtime::updated(Record::Route(id)).await
 }
 
 pub async fn set_instance(id: i64, instance_id: i64, now: DateTime<Utc>) -> Result<()> {
@@ -124,7 +129,7 @@ pub async fn set_instance(id: i64, instance_id: i64, now: DateTime<Utc>) -> Resu
         .bind(ts(now))
         .update()
         .await?;
-    Ok(())
+    realtime::updated(Record::Route(id)).await
 }
 
 /// Records route:update's new domain, publication and web root. Returns false when another Route serves the domain.
@@ -146,6 +151,7 @@ pub async fn update(
         .bind(ts(now))
         .update()
         .await?;
+    realtime::updated(Record::Route(id)).await?;
     Ok(true)
 }
 
@@ -279,11 +285,16 @@ pub async fn publishes_wake(instance_id: i64) -> Result<bool> {
 }
 
 pub async fn delete(id: i64) -> Result<()> {
-    sql("DELETE FROM routes WHERE id = ?1")?
-        .bind(id)
-        .update()
-        .await?;
-    Ok(())
+    // One transaction, so a failed delete drops its queued event.
+    laravel::db::transaction(async |_| {
+        realtime::deleted(Record::Route(id)).await?;
+        sql("DELETE FROM routes WHERE id = ?1")?
+            .bind(id)
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
 /// Whether a running Operation already holds Route publication on `node`:
