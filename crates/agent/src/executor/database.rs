@@ -400,25 +400,71 @@ fn map_server_remove(result: Result<u32, orbit_docker::Failure>) -> Result<bool,
     }
 }
 
+fn destroy_server_containers(
+    prefix: &str,
+    driver: Driver,
+    slug: &str,
+    mut remove: impl FnMut(&str) -> Result<bool, String>,
+    inspect_meta: impl FnOnce(&str) -> Result<Option<orbit_docker::ContainerMeta>, String>,
+) -> Result<bool, String> {
+    let container = format!("{prefix}-db-{slug}");
+    let mut removed = remove(&container)?;
+    if driver == Driver::Pgsql {
+        let legacy = database::legacy_postgres_container(prefix);
+        if let Some(meta) = inspect_meta(&legacy)?
+            && database::legacy_postgres_belongs_to(&meta, prefix, slug)
+        {
+            if !remove(&legacy)? {
+                return Err(format!(
+                    "database.server_remove_incomplete: legacy container {legacy} still exists"
+                ));
+            }
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
 /// Params `{driver: "pgsql"|"mysql"|"redis", slug}`. Removes the server container through
-/// `orbit_docker` and checks it is gone. A container that is already gone counts as removed. The
-/// server's data volume stays, so a server made again under the slug finds its data.
+/// `orbit_docker` and checks it is gone. For PostgreSQL, also removes a pre-rename
+/// `<prefix>-postgres` container owned by this server (never succeeding while it still exists).
+/// The server's data volume stays, so a server made again under the slug finds its data.
 pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
-    if params["driver"].as_str().and_then(Driver::parse).is_none() {
-        return Err("params.driver must be pgsql, mysql or redis".into());
-    }
+    let driver = params["driver"]
+        .as_str()
+        .and_then(Driver::parse)
+        .ok_or("params.driver must be pgsql, mysql or redis")?;
     let slug = str_param(params, "slug")?;
     if !valid_slug(slug) {
         return Err("params.slug is not a valid server slug".into());
     }
     let container = database::container(s, slug);
-    let removed = map_server_remove(orbit_docker::container_ensure(&json!({
-        "name": container,
-        "state": "absent",
-        "force": true,
-        "timeout_seconds": 60,
-    })))?;
+    let removed = destroy_server_containers(
+        &s.prefix,
+        driver,
+        slug,
+        |name| {
+            map_server_remove(orbit_docker::container_ensure(&json!({
+                "name": name,
+                "state": "absent",
+                "force": true,
+                "timeout_seconds": 60,
+            })))
+        },
+        |name| {
+            orbit_docker::container_meta(&json!({
+                "name": name,
+                "timeout_seconds": 30,
+            }))
+            .map_err(|failure| {
+                format!(
+                    "database.server_remove_failed: {}: {}",
+                    failure.code, failure.detail
+                )
+            })
+        },
+    )?;
     Ok(
         json!({"container": container, "removed": removed, "volume": database::volume(s, slug), "backend": "absent"}),
     )
@@ -2345,5 +2391,76 @@ mod tests {
             .expect("valkey server_destroy");
         assert_eq!(srv_del["removed"], true);
         eprintln!("[valkey] server_destroy ok: {srv_del}");
+    }
+
+    #[test]
+    fn server_destroy_removes_matching_legacy_postgres_and_refuses_if_legacy_remains() {
+        use std::collections::BTreeMap;
+
+        let matching = orbit_docker::ContainerMeta {
+            volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
+            labels: BTreeMap::new(),
+        };
+        let other = orbit_docker::ContainerMeta {
+            volume_mounts: vec![("orbit-other-data".into(), "/var/lib/postgresql".into())],
+            labels: BTreeMap::new(),
+        };
+
+        // Missing new container, matching legacy container -> removes legacy and answers removed=true.
+        let mut removed_names = Vec::new();
+        let removed = destroy_server_containers(
+            "orbit",
+            Driver::Pgsql,
+            "main",
+            |name| {
+                removed_names.push(name.to_owned());
+                Ok(name == "orbit-postgres")
+            },
+            |_| Ok(Some(matching.clone())),
+        )
+        .unwrap();
+        assert!(removed);
+        assert_eq!(removed_names, ["orbit-db-main", "orbit-postgres"]);
+
+        // Matching legacy container that fails to disappear -> error (never removed=false).
+        let err = destroy_server_containers(
+            "orbit",
+            Driver::Pgsql,
+            "main",
+            |_| Ok(false),
+            |_| Ok(Some(matching)),
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("database.server_remove_incomplete"),
+            "{err}"
+        );
+
+        // Legacy container owned by a different slug -> untouched, removed=false.
+        let mut untouched = Vec::new();
+        let removed = destroy_server_containers(
+            "orbit",
+            Driver::Pgsql,
+            "main",
+            |name| {
+                untouched.push(name.to_owned());
+                Ok(false)
+            },
+            |_| Ok(Some(other)),
+        )
+        .unwrap();
+        assert!(!removed);
+        assert_eq!(untouched, ["orbit-db-main"]);
+
+        // Non-PostgreSQL driver never touches legacy postgres.
+        let removed = destroy_server_containers(
+            "orbit",
+            Driver::Mysql,
+            "main",
+            |_| Ok(false),
+            |_| panic!("mysql must not inspect legacy postgres"),
+        )
+        .unwrap();
+        assert!(!removed);
     }
 }

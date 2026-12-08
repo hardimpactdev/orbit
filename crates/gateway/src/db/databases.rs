@@ -183,6 +183,17 @@ pub async fn list_servers(after: Option<&str>, limit: usize) -> Result<Vec<Serve
     sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, default_open, created_at, updated_at FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
 }
 
+/// All non-removing database servers recorded on `node`, ordered by slug (for `node:converge`).
+pub async fn list_servers_on_node(node: &str) -> Result<Vec<Server>> {
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, default_open, created_at, updated_at FROM database_servers WHERE node = ?1 AND status <> 'removing' ORDER BY slug")?
+        .bind(node)
+        .select()
+        .await?
+        .iter()
+        .map(server_row)
+        .collect()
+}
+
 /// The server's admin password: `password` the first time, the stored one on a retry, so a rerun logs in to the data
 /// the first start made.
 pub async fn root_password(id: i64, password: &str) -> Result<Encrypted<String>> {

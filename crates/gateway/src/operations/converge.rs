@@ -363,6 +363,17 @@ async fn apply(
         {
             params["settings"] = json!(node.settings);
         }
+        let db_servers = db::databases::list_servers_on_node(&target.node)
+            .await
+            .map_err(db_err)?;
+        if !db_servers.is_empty() {
+            params["database_servers"] = json!(
+                db_servers
+                    .iter()
+                    .map(|s| json!({"slug": s.slug, "driver": s.driver, "port": s.port}))
+                    .collect::<Vec<_>>()
+            );
+        }
         let res = send_order(
             state,
             &target.node,

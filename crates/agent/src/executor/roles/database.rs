@@ -178,6 +178,81 @@ pub fn container(s: &Settings, slug: &str) -> String {
     format!("{}-db-{slug}", s.prefix)
 }
 
+/// Pre-multi-engine PostgreSQL container name (`<prefix>-postgres`), before per-slug containers
+/// (`<prefix>-db-<slug>`). Used only to adopt/rename or remove an existing container cleanly.
+pub fn legacy_postgres_container(prefix: &str) -> String {
+    format!("{prefix}-postgres")
+}
+
+/// Whether `meta` (inspected from `<prefix>-postgres`) belongs to the PostgreSQL server `slug`
+/// under `prefix` (by its dedicated `<prefix>-<slug>-data` volume mount or matching labels).
+pub fn legacy_postgres_belongs_to(
+    meta: &orbit_docker::ContainerMeta,
+    prefix: &str,
+    slug: &str,
+) -> bool {
+    if meta
+        .labels
+        .get("orbit.role")
+        .is_some_and(|v| v != "database")
+        || meta
+            .labels
+            .get("orbit.prefix")
+            .is_some_and(|v| v != prefix)
+        || meta
+            .labels
+            .get("orbit.database.server")
+            .is_some_and(|v| v != slug)
+        || meta
+            .labels
+            .get("orbit.database.driver")
+            .is_some_and(|v| v != "pgsql")
+    {
+        return false;
+    }
+    let expected_volume = format!("{prefix}-{slug}-data");
+    let mounts_server_volume = meta
+        .volume_mounts
+        .iter()
+        .any(|(src, target)| src == &expected_volume && target == Driver::Pgsql.mount_target());
+    let labelled_for_server = meta.labels.get("orbit.role").map(String::as_str) == Some("database")
+        && meta.labels.get("orbit.prefix").map(String::as_str) == Some(prefix)
+        && meta.labels.get("orbit.database.server").map(String::as_str) == Some(slug);
+    mounts_server_volume || labelled_for_server
+}
+
+/// Whether `meta` (inspected from `<prefix>-postgres`) belongs to any PostgreSQL server owned by
+/// this node's `prefix` (for `role.remove("database")`).
+pub fn legacy_postgres_belongs_to_prefix(
+    meta: &orbit_docker::ContainerMeta,
+    prefix: &str,
+) -> bool {
+    if meta
+        .labels
+        .get("orbit.role")
+        .is_some_and(|v| v != "database")
+        || meta
+            .labels
+            .get("orbit.prefix")
+            .is_some_and(|v| v != prefix)
+        || meta
+            .labels
+            .get("orbit.database.driver")
+            .is_some_and(|v| v != "pgsql")
+    {
+        return false;
+    }
+    let prefix_dash = format!("{prefix}-");
+    let legacy_vol = format!("{prefix}-postgres");
+    let mounts_owned_volume = meta.volume_mounts.iter().any(|(src, target)| {
+        target == Driver::Pgsql.mount_target()
+            && ((src.starts_with(&prefix_dash) && src.ends_with("-data")) || src == &legacy_vol)
+    });
+    let labelled = meta.labels.get("orbit.role").map(String::as_str) == Some("database")
+        && meta.labels.get("orbit.prefix").map(String::as_str) == Some(prefix);
+    mounts_owned_volume || labelled
+}
+
 /// Orbit's `DatabaseServerProcess::volume`: each server keeps its data in its own volume, named
 /// after its slug. The volume outlives the server, so a server made again under the same slug
 /// finds its data.
@@ -335,6 +410,10 @@ fn docker(f: orbit_docker::Failure) -> String {
 pub trait Node {
     /// The data volume and the pinned image; answers the number of changes.
     fn prepare(&self, server: &Server) -> Result<u32, String>;
+    /// Adopts a legacy `<prefix>-postgres` container belonging to `server` onto `server.container`
+    /// (renaming it in place when `server.container` is absent, or removing the duplicate legacy
+    /// container when `server.container` already exists).
+    fn adopt_legacy_postgres(&self, server: &Server) -> Result<u32, String>;
     /// The names of the container's environment variables, or `None` when there is no container.
     fn env_names(&self, server: &Server) -> Result<Option<Vec<String>>, String>;
     /// Whether the data volume already holds an initialized cluster.
@@ -345,6 +424,50 @@ pub trait Node {
     fn remove(&self, server: &Server) -> Result<u32, String>;
     /// Waits until the engine answers its protocol at `address`.
     fn ready(&self, driver: Driver, address: SocketAddr) -> Result<(), String>;
+}
+
+/// Adopts a pre-rename `<prefix>-postgres` container belonging to PostgreSQL server `slug` onto
+/// `<prefix>-db-<slug>` (used by both `database_server.create` and `node.converge`).
+pub fn adopt_legacy_postgres_server(prefix: &str, slug: &str) -> Result<u32, String> {
+    if !Path::new("/var/run/docker.sock").exists() {
+        return Ok(0);
+    }
+    let legacy = legacy_postgres_container(prefix);
+    let current = format!("{prefix}-db-{slug}");
+    let Some(meta) = orbit_docker::container_meta(&json!({
+        "name": legacy,
+        "timeout_seconds": 30,
+    }))
+    .map_err(docker)?
+    else {
+        return Ok(0);
+    };
+    if !legacy_postgres_belongs_to(&meta, prefix, slug) {
+        return Ok(0);
+    }
+    let current_exists = orbit_docker::container_meta(&json!({
+        "name": current,
+        "timeout_seconds": 30,
+    }))
+    .map_err(docker)?
+    .is_some();
+    if current_exists {
+        orbit_docker::container_ensure(&json!({
+            "name": legacy,
+            "state": "absent",
+            "force": true,
+            "timeout_seconds": 60,
+        }))
+        .map_err(docker)
+    } else {
+        let renamed = orbit_docker::container_rename(&json!({
+            "name": legacy,
+            "new_name": current,
+            "timeout_seconds": 30,
+        }))
+        .map_err(docker)?;
+        Ok(u32::from(renamed))
+    }
 }
 
 /// The node's own Docker Engine.
@@ -371,6 +494,13 @@ impl Node for Docker {
         }))
         .map_err(docker)?;
         Ok(changes)
+    }
+
+    fn adopt_legacy_postgres(&self, server: &Server) -> Result<u32, String> {
+        if server.driver != Driver::Pgsql {
+            return Ok(0);
+        }
+        adopt_legacy_postgres_server(&server.prefix, &server.slug)
     }
 
     fn env_names(&self, server: &Server) -> Result<Option<Vec<String>>, String> {
@@ -429,6 +559,7 @@ pub fn run_server(
         server.port,
     ));
     let mut changes = node.prepare(server)?;
+    changes += node.adopt_legacy_postgres(server)?;
     let present = match node.env_names(server)? {
         Some(names)
             if names
@@ -541,6 +672,22 @@ pub fn remove_all(prefix: &str, purge: bool) -> Result<bool, String> {
     for name in containers {
         changes += orbit_docker::container_ensure(&json!({
             "name": name,
+            "state": "absent",
+            "force": true,
+            "timeout_seconds": 60,
+        }))
+        .map_err(docker)?;
+    }
+    let legacy = legacy_postgres_container(prefix);
+    if let Some(meta) = orbit_docker::container_meta(&json!({
+        "name": legacy,
+        "timeout_seconds": 30,
+    }))
+    .map_err(docker)?
+        && legacy_postgres_belongs_to_prefix(&meta, prefix)
+    {
+        changes += orbit_docker::container_ensure(&json!({
+            "name": legacy,
             "state": "absent",
             "force": true,
             "timeout_seconds": 60,
@@ -741,6 +888,7 @@ mod tests {
     #[derive(Default)]
     struct FakeNode {
         container: std::cell::RefCell<Option<Vec<String>>>,
+        legacy_postgres: std::cell::RefCell<Option<Vec<String>>>,
         data: std::cell::Cell<bool>,
         fail_ready: std::cell::Cell<bool>,
         calls: std::cell::RefCell<Vec<String>>,
@@ -748,6 +896,20 @@ mod tests {
 
     impl Node for FakeNode {
         fn prepare(&self, _: &Server) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn adopt_legacy_postgres(&self, server: &Server) -> Result<u32, String> {
+            if server.driver != Driver::Pgsql {
+                return Ok(0);
+            }
+            if let Some(legacy) = self.legacy_postgres.borrow_mut().take() {
+                self.calls.borrow_mut().push("adopt legacy".into());
+                let mut current = self.container.borrow_mut();
+                if current.is_none() {
+                    *current = Some(legacy);
+                }
+                return Ok(1);
+            }
             Ok(0)
         }
         fn env_names(&self, _: &Server) -> Result<Option<Vec<String>>, String> {
@@ -859,6 +1021,56 @@ mod tests {
             assert_eq!(*leftover.calls.borrow(), ["remove", "run", "after start"]);
             assert!(!leftover.carries_password(driver));
         }
+    }
+
+    #[test]
+    fn legacy_postgres_container_is_matched_by_volume_and_labels_and_adopted_on_create() {
+        use std::collections::BTreeMap;
+
+        // Pre-rename container had no labels, only the dedicated volume mount.
+        let unlabelled = orbit_docker::ContainerMeta {
+            volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
+            labels: BTreeMap::new(),
+        };
+        assert!(legacy_postgres_belongs_to(&unlabelled, "orbit", "main"));
+        assert!(!legacy_postgres_belongs_to(&unlabelled, "orbit", "other"));
+        assert!(!legacy_postgres_belongs_to(&unlabelled, "orbit-omega", "main"));
+        assert!(legacy_postgres_belongs_to_prefix(&unlabelled, "orbit"));
+        assert!(!legacy_postgres_belongs_to_prefix(
+            &unlabelled,
+            "orbit-omega"
+        ));
+
+        // Conflicting label blocks adoption even if volume matches.
+        let wrong_label = orbit_docker::ContainerMeta {
+            volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
+            labels: BTreeMap::from([("orbit.database.server".into(), "other".into())]),
+        };
+        assert!(!legacy_postgres_belongs_to(&wrong_label, "orbit", "main"));
+
+        // Matching labels identify the server too.
+        let labelled = orbit_docker::ContainerMeta {
+            volume_mounts: vec![],
+            labels: BTreeMap::from([
+                ("orbit.role".into(), "database".into()),
+                ("orbit.prefix".into(), "orbit".into()),
+                ("orbit.database.server".into(), "main".into()),
+            ]),
+        };
+        assert!(legacy_postgres_belongs_to(&labelled, "orbit", "main"));
+        assert!(!legacy_postgres_belongs_to(&labelled, "orbit", "other"));
+
+        // run_server adopts a legacy PostgreSQL container (including scrubbing startup env).
+        let node = FakeNode::default();
+        *node.legacy_postgres.borrow_mut() = Some(vec!["POSTGRES_PASSWORD".into()]);
+        node.data.set(true);
+        assert!(node.create(Driver::Pgsql).unwrap());
+        assert_eq!(
+            *node.calls.borrow(),
+            ["adopt legacy", "remove", "run", "after start"]
+        );
+        assert!(node.legacy_postgres.borrow().is_none());
+        assert!(!node.carries_password(Driver::Pgsql));
     }
 
     #[test]

@@ -347,6 +347,71 @@ pub fn env_names(input: &Value) -> Result<Option<Vec<String>>, Failure> {
     }))
 }
 
+/// Non-secret metadata of an existing container: its named volume mounts (`(source, target)`) and
+/// labels. Environment values never leave [`read_spec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerMeta {
+    /// Named Docker volume mounts on the container as `(source, target)` pairs.
+    pub volume_mounts: Vec<(String, String)>,
+    /// Container labels as key-value pairs.
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Reads the named volume mounts and labels of the container of exactly `name`, or `None` when
+/// Docker holds no such container.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape; `docker.api_failed` for a
+/// request Docker refuses or answers unexpectedly; `docker.timeout` past the budget.
+pub fn container_meta(input: &Value) -> Result<Option<ContainerMeta>, Failure> {
+    let input: EnvNamesInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    Ok(read_spec(&docker, &input.name)?.map(|spec| ContainerMeta {
+        volume_mounts: spec
+            .mounts
+            .into_iter()
+            .filter(|m| m.kind == MountKind::Volume)
+            .map(|m| (m.source, m.target))
+            .collect(),
+        labels: spec.labels,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameInput {
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
+    new_name: String,
+    timeout_seconds: u64,
+}
+
+/// Renames an existing container in place (`POST /containers/{id}/rename?name={new_name}`).
+/// Answers `true` when renamed, or `false` when `name` was not found.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an invalid or identical name; `docker.api_failed` when Docker refuses
+/// the rename; `docker.timeout` past the budget.
+pub fn container_rename(input: &Value) -> Result<bool, Failure> {
+    let input: RenameInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    if !name_ok(&input.new_name) || input.new_name == input.name {
+        return Err(invalid("new_name"));
+    }
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let Some(spec) = read_spec(&docker, &input.name)? else {
+        return Ok(false);
+    };
+    rename(&docker, &spec.id, &input.new_name)?;
+    Ok(true)
+}
+
 fn label_key_ok(key: &str) -> bool {
     (1..=128).contains(&key.len())
         && key

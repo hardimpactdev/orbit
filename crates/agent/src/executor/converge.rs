@@ -19,15 +19,26 @@ use crate::observer::state::observe;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DatabaseServer {
+    slug: String,
+    driver: String,
+    #[allow(dead_code)]
+    port: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Params {
     roles: Vec<String>,
     #[serde(default)]
     full: bool,
     #[serde(default)]
     settings: Option<orbit_proto::RoleSettings>,
+    #[serde(default)]
+    database_servers: Vec<DatabaseServer>,
 }
 
-/// Params `{"roles": [...], "full": bool, "settings"?: {...}}`.
+/// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [...]}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
@@ -39,6 +50,13 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let _lock = role::lock(&ctx.roles)?;
     let s = role::resolve_settings(&ctx.roles, p.settings)?;
+    if p.roles.iter().any(|r| r == "database") {
+        for srv in &p.database_servers {
+            if srv.driver == "pgsql" {
+                roles::database::adopt_legacy_postgres_server(&s.prefix, &srv.slug)?;
+            }
+        }
+    }
     let before = observe(&s, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
     // One run for every role: a path one role changes restarts the services of the roles after it.

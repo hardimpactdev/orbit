@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::{
-    container_ensure, container_env_names, container_names, container_read, container_restart,
-    container_update, image_ensure, volume_ensure, volume_names, volume_path,
+    container_ensure, container_env_names, container_meta, container_names, container_read,
+    container_rename, container_restart, container_update, image_ensure, volume_ensure,
+    volume_names, volume_path, ContainerMeta,
 };
 
 #[derive(Clone)]
@@ -2931,5 +2932,89 @@ fn command_and_working_dir_are_sent_checked_and_trigger_replacement_on_drift() {
     assert_eq!(
         ensure_code(&order(&["valkey-server"], "relative")),
         Err("docker.input_invalid")
+    );
+}
+
+#[test]
+fn container_meta_reads_volume_mounts_and_labels_and_container_rename_moves_in_place() {
+    let fake = Fake::new();
+    hold_image(&fake, "postgres", DIGEST, DIGEST, &[]);
+    let mut order = create_order(&fake, "running");
+    order["name"] = json!("orbit-postgres");
+    order["image"] = json!(format!("postgres@{DIGEST}"));
+    order["mounts"] = json!([{"type": "volume", "source": "orbit-main-data", "target": "/var/lib/postgresql"}]);
+    order["labels"] = json!({"orbit.prefix": "orbit"});
+    assert_eq!(container_ensure(&order), Ok(1));
+
+    let meta = container_meta(&json!({
+        "socket": fake.socket,
+        "name": "orbit-postgres",
+        "timeout_seconds": 5,
+    }))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        meta,
+        ContainerMeta {
+            volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
+            labels: BTreeMap::from([("orbit.prefix".into(), "orbit".into())]),
+        }
+    );
+    assert_eq!(
+        container_meta(&json!({
+            "socket": fake.socket,
+            "name": "missing",
+            "timeout_seconds": 5,
+        }))
+        .unwrap(),
+        None
+    );
+
+    assert_eq!(
+        container_rename(&json!({
+            "socket": fake.socket,
+            "name": "orbit-postgres",
+            "new_name": "orbit-db-main",
+            "timeout_seconds": 5,
+        })),
+        Ok(true)
+    );
+    assert_eq!(
+        container_meta(&json!({
+            "socket": fake.socket,
+            "name": "orbit-postgres",
+            "timeout_seconds": 5,
+        }))
+        .unwrap(),
+        None
+    );
+    assert!(
+        container_meta(&json!({
+            "socket": fake.socket,
+            "name": "orbit-db-main",
+            "timeout_seconds": 5,
+        }))
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(
+        container_rename(&json!({
+            "socket": fake.socket,
+            "name": "orbit-postgres",
+            "new_name": "orbit-db-main",
+            "timeout_seconds": 5,
+        })),
+        Ok(false)
+    );
+    assert_eq!(
+        container_rename(&json!({
+            "socket": fake.socket,
+            "name": "orbit-db-main",
+            "new_name": "orbit-db-main",
+            "timeout_seconds": 5,
+        }))
+        .unwrap_err()
+        .code,
+        "docker.input_invalid"
     );
 }
