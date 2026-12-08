@@ -9,7 +9,7 @@ description: "Lease one clean parallel test database slot from an Instance-owned
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body** (optional; unknown fields are rejected with `422`):
-  - `instance_id`: optional numeric Instance ID using the lease (defaults to the connection's `owner_instance_id`). When provided, `env.DB_HOST` resolves to the container-reachable host (the Instance bridge address on the same node, else the server's private IPv4 address).
+  - `instance_id`: optional numeric Instance ID using the lease (defaults to the connection's owning Instance while that Instance exists; a destroyed Instance no longer owns the connection). When provided, `env.DB_HOST` resolves to the container-reachable host (the Instance bridge address on the same node, else the server's private IPv4 address).
   - `holder`: optional label (`1` to `128` printable characters) identifying the test run; defaults to a generated UUID.
   - `ttl_seconds`: optional lease duration in seconds (`10` to `3600`, default `600`).
 - **Slot allocation**: Atomically claims the lowest unused worker slot (`1..=test_processes`) in SQLite and returns `201 Created` with the lease metadata and non-secret `env` keys (`DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`). Expired leases remain reserved until [`database:test-pool:cleanup`](/api/database/test-pool-cleanup) resets their databases on the server so a new run never inherits stale tables.

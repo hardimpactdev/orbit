@@ -1138,7 +1138,20 @@ pub async fn delete_test_leases(connection_id: i64, lease_ids: &[i64]) -> Result
 }
 
 /// Marks any active leases held by `instance_id` as expired so pool cleanup reclaims and wipes them.
-pub async fn expire_instance_leases(instance_id: i64, now: DateTime<Utc>) -> Result<u64> {
+/// Lets go of everything the destroyed Instance `instance_id` held on databases, in one transaction with the
+/// Instance's own removal: its active test-pool leases expire (pool cleanup reclaims and wipes them) and its databases
+/// stop naming it as owner. The databases themselves stay.
+pub async fn forget_instance(instance_id: i64, now: DateTime<Utc>) -> Result<()> {
+    expire_instance_leases(instance_id, now).await?;
+    sql("UPDATE database_connections SET owner_instance_id = NULL, updated_at = ?2 WHERE owner_instance_id = ?1")?
+        .bind(instance_id)
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(())
+}
+
+async fn expire_instance_leases(instance_id: i64, now: DateTime<Utc>) -> Result<u64> {
     sql("UPDATE database_test_leases SET expires_at = ?2
          WHERE instance_id = ?1 AND expires_at > ?2")?
     .bind(instance_id)

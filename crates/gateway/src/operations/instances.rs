@@ -1009,9 +1009,13 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     .await;
     match res {
         Ok(out) => {
-            // Expire any active test-pool leases held by this Instance so pool cleanup reclaims and wipes them.
-            let _ = ddb::expire_instance_leases(id, Utc::now()).await;
-            idb::delete(id).await.map_err(db_err)?;
+            // The Instance's leases and database ownership go with it, in the same transaction.
+            laravel::db::transaction(async |_| {
+                ddb::forget_instance(id, Utc::now()).await?;
+                idb::delete(id).await
+            })
+            .await
+            .map_err(db_err)?;
             Ok(out)
         }
         Err(e) => {

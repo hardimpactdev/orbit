@@ -286,3 +286,44 @@ async fn the_identical_request_retries_a_failed_create(app: Application) {
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(res["error"]["code"], "database.slug_conflict");
 }
+
+/// Destroying an Instance clears it as owner of its databases in the same transaction, so their test pools keep
+/// leasing.
+#[laravel::test(app = scripted_app)]
+async fn an_instance_destroy_lets_go_of_its_databases(app: Application) {
+    let s = state(&app).await;
+    let inst = pg_with_instance(&s).await;
+    let body =
+        json!({"slug": "orphaned", "server": "pg", "instance_id": inst, "test_processes": 1});
+    assert_eq!(create(&s, body).await["status"], "succeeded");
+
+    let (status, res) = call(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/instances/{inst}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(crate::db::instances::get(inst).await.unwrap().is_none());
+    assert_eq!(
+        ddb::get_database("orphaned")
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_instance_id,
+        None
+    );
+
+    let (status, lease) = call(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/orphaned/test-pool/lease",
+        Some(json!({"holder": "pest-worker-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{lease}");
+    assert_eq!(lease["data"]["database"], "orphaned_test_test_1");
+}

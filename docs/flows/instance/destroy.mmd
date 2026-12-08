@@ -76,6 +76,7 @@ sequenceDiagram
       G->>D: Delete Instance and finish<br/>cascades Processes · Schedules · .env · attachments
       %%> Result:
       %%> - deletes the Instance record (cascading its Processes, Schedules, stored `.env`, and attachments) and marks `instance.destroy` as `succeeded`
+      %%> - in the same transaction, expires the Instance's test-pool leases and clears it as owner of its databases (the databases stay)
     else node offline, Route withdraw fails, or destroy fails
       G->>D: Mark Instance failed<br/>status: failed · Operation failed
       %%> Result:

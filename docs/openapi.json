@@ -5090,7 +5090,7 @@
                   "instance_id": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional Instance ID borrowing the test slot (defaults to the connection's `owner_instance_id`)."
+                    "description": "Optional Instance ID borrowing the test slot (defaults to the connection's owning Instance while that Instance exists)."
                   },
                   "holder": {
                     "type": "string",

@@ -170,15 +170,19 @@ pub(super) async fn lease(
     };
     let d = find(&slug).await?;
     let (test_db, processes) = require_pool(&d)?;
-    let instance_id = body.instance_id.or(d.owner_instance_id);
-    let instance = match instance_id {
+    // A named Instance must exist; the owning Instance counts only while it does.
+    let instance = match body.instance_id {
         Some(id) => Some(
             idb::get(id)
                 .await?
                 .ok_or_else(|| ApiError::not_found(format!("instance {id} not found")))?,
         ),
-        None => None,
+        None => match d.owner_instance_id {
+            Some(id) => idb::get(id).await?,
+            None => None,
+        },
     };
+    let instance_id = instance.as_ref().map(|i| i.id);
     let server = ddb::get_server_by_id(d.server_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
