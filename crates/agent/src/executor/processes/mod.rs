@@ -1289,10 +1289,14 @@ mod tests {
 
     #[test]
     fn params_check_fields_and_targets() {
-        // A target ignores a field it does not know; a unit's create params refuse one, since they shape the unit.
         assert!(parse::<Target>(&json!({"process_id": 1, "name": "web", "extra": 1})).is_ok());
-        let err = parse::<CreateInput>(&json!({
+        let input = parse::<CreateInput>(&json!({
             "process_id": 1, "name": "web", "command": ["true"], "start": true, "user_name": "root"
+        }))
+        .unwrap();
+        assert!(input.user.is_none());
+        let err = parse::<CreateInput>(&json!({
+            "process_id": 1, "name": "web", "start": true
         }))
         .unwrap_err();
         assert!(err.starts_with("process.invalid"), "{err}");

@@ -791,7 +791,7 @@ fn instance_definitions_replace_every_other_schedule() {
 }
 
 #[test]
-fn params_refuse_unknown_fields_and_bad_desired_states() {
+fn params_accept_additive_fields_and_validate_known_fields() {
     let base = json!({
         "instance_id": 1, "schedule_id": ID, "working_directory": "/srv/workspace",
         "calendar": "daily", "command": "true", "timeout_seconds": 60, "desired": "enabled"
@@ -799,7 +799,10 @@ fn params_refuse_unknown_fields_and_bad_desired_states() {
     assert!(parse::<CreateParams>(&base).is_ok());
     let mut extra = base.clone();
     extra["environment"] = json!({"A": "b"});
-    let err = parse::<CreateParams>(&extra).unwrap_err();
+    assert!(parse::<CreateParams>(&extra).is_ok());
+    let mut missing = base.clone();
+    missing.as_object_mut().unwrap().remove("command");
+    let err = parse::<CreateParams>(&missing).unwrap_err();
     assert!(err.starts_with("schedule.invalid"), "{err}");
     let mut desired = base;
     desired["desired"] = json!("running");
