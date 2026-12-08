@@ -1286,8 +1286,8 @@ async fn create_instance_attaches_requested_databases_and_validates_inputs(app: 
         .collect();
     assert_eq!(attaches.len(), 2, "{runs:?}");
     assert!(attaches[0].0 > create_idx && attaches[1].0 > create_idx);
-    assert!(attaches[0].1.order.ends_with(".attach-db-DB"));
-    assert!(attaches[1].1.order.ends_with(".attach-db-ANALYTICS"));
+    assert!(attaches[0].1.order.ends_with(".attach-db-0"));
+    assert!(attaches[1].1.order.ends_with(".attach-db-1"));
 
     let inst = idb::by_name(
         db::projects::get_project("shop").await.unwrap().unwrap().id,

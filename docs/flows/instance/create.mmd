@@ -73,9 +73,9 @@ sequenceDiagram
       %%> - saves container metadata, Processes, Conn environment ID, and seed, and records `create.container` in `operation_steps` (without secrets) so a resume skips completed container setup
       opt databases requested
         loop each database in databases (skip if checkpointed)
-          G->>N: Attach database<br/>instance.connection_environment · attach-db-&lt;prefix&gt;
+          G->>N: Attach database<br/>instance.connection_environment · attach-db-&lt;index&gt;
           %%> What it does:
-          %%> - publishes sealed `<op>.instance.connection-environment.attach-db-<prefix>` with `<PREFIX>_*` keys and the Instance's full network ACL set
+          %%> - publishes sealed `<op>.instance.connection-environment.attach-db-<index>` (the attachment's place in `databases`) with `<PREFIX>_*` keys and the Instance's full network ACL set
           N->>A: Open ACL, write .env, reload units
           A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
           N-->>G: Deliver receipt

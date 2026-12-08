@@ -4224,7 +4224,7 @@ fn instance_create_resumes_mid_attach_after_gateway_restart() {
                     "name": "default",
                     "databases": [
                         "shop",
-                        {"slug": "analytics", "prefix": "ANALYTICS"}
+                        {"slug": "analytics", "prefix": "ANALYTICS_DB"}
                     ]
                 })),
             )
@@ -4242,8 +4242,8 @@ fn instance_create_resumes_mid_attach_after_gateway_restart() {
             let env1 = written(&attaches[1]);
             assert_eq!(env0["DB_DATABASE"], "shop");
             assert_eq!(env0["DB_PASSWORD"], "owner-secret");
-            assert_eq!(env1["ANALYTICS_DATABASE"], "analytics");
-            assert_eq!(env1["ANALYTICS_PASSWORD"], "analytics-owner-secret");
+            assert_eq!(env1["ANALYTICS_DB_DATABASE"], "analytics");
+            assert_eq!(env1["ANALYTICS_DB_PASSWORD"], "analytics-owner-secret");
 
             let proj = db::projects::get_project("crm").await.unwrap().unwrap();
             let inst = idb::by_name(proj.id, "default").await.unwrap().unwrap();
@@ -4259,7 +4259,7 @@ fn instance_create_resumes_mid_attach_after_gateway_restart() {
             assert!(
                 targets
                     .iter()
-                    .any(|t| t.database.id == analytics_db.id && t.prefix == "ANALYTICS")
+                    .any(|t| t.database.id == analytics_db.id && t.prefix == "ANALYTICS_DB")
             );
             assert_operations_hold_none_of(&[
                 "owner-secret",

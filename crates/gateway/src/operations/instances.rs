@@ -605,7 +605,7 @@ async fn create_phases(
     let attach_t = Instant::now();
     if !databases.is_empty() {
         let app_dir = application(&i, &p);
-        for spec in databases {
+        for (index, spec) in databases.iter().enumerate() {
             let step_key = format!("create.attach.{}", spec.prefix);
             if let Some(done) = load_step(&step_key).await? {
                 attached_databases.push(done);
@@ -678,7 +678,9 @@ async fn create_phases(
                 forget: Vec::new(),
                 access,
             };
-            let order_step = format!("attach-db-{}", spec.prefix);
+            // The order is named by the attachment's place in the request: a prefix may hold `_`, which an order id
+            // never does.
+            let order_step = format!("attach-db-{index}");
             let prefix = spec.prefix.clone();
             let connection_id = d.id;
             attach::run_step(

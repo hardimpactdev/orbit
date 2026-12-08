@@ -292,7 +292,9 @@ fn order_id(kind: &str, step: Option<&str>) -> String {
                 },
                 str::to_owned,
             );
-            format!("{}.{}.{step}", s.operation, kind.replace('_', "-"))
+            let id = format!("{}.{}.{step}", s.operation, kind.replace('_', "-"));
+            debug_assert!(orbit_proto::is_order_id(&id), "invalid order id {id}");
+            id
         })
         .unwrap_or_else(|_| Uuid::new_v4().to_string())
 }
@@ -1214,6 +1216,12 @@ pub(crate) async fn send_order(
     params: Value,
     id: String,
 ) -> JobResult {
+    // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
+    if !orbit_proto::is_order_id(&id) {
+        return Err(format!(
+            "operation.order_id_invalid: order id {id} is not 1 to 100 letters, digits, '-' or '.'"
+        ));
+    }
     let timeout = order_timeout(kind, &params);
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
     let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
@@ -1625,6 +1633,49 @@ mod tests {
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+
+    /// An id the agent cannot journal fails the send at once instead of waiting out the order's timeout.
+    #[laravel::test(app = crate::app::testing)]
+    async fn an_order_id_the_agent_would_drop_is_refused_before_sending(app: laravel::Application) {
+        let s = crate::api::tests::state(&app).await;
+        let operation = Uuid::new_v4();
+        for id in [
+            format!("{operation}.instance-connection-environment.attach-db-ANALYTICS_DB"),
+            format!("{operation}.{}", "x".repeat(100)),
+        ] {
+            let err = send_order(
+                &s,
+                "n1",
+                action::INSTANCE_CONNECTION_ENVIRONMENT,
+                json!({}),
+                id,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.starts_with("operation.order_id_invalid:"), "{err}");
+        }
+    }
+
+    /// The longest attach step of `instance:create` still makes an order id the agent accepts.
+    #[tokio::test]
+    async fn every_attach_step_makes_a_valid_order_id() {
+        let operation = Uuid::new_v4();
+        STEPS
+            .scope(
+                Steps {
+                    operation,
+                    sent: Mutex::default(),
+                },
+                async move {
+                    let id = step_order_id(
+                        action::INSTANCE_CONNECTION_ENVIRONMENT,
+                        &format!("attach-db-{}", usize::MAX),
+                    );
+                    assert!(orbit_proto::is_order_id(&id), "{id}");
+                },
+            )
+            .await;
+    }
 
     fn op(kind: &str, input: Value) -> Operation {
         Operation {
