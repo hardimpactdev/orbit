@@ -1,7 +1,7 @@
-//! One change of an Instance's Processes at a time. The agent runs several orders at once, and an Instance's create or
-//! deploy removes every Process unit its order does not list; so a `process.*` order and an Instance phase on the
-//! same Instance run one after the other. The Gateway already holds the second request until the first Operation ends;
-//! this lock is the agent's own defence.
+//! One mutating change of an Instance at a time. The agent runs several orders at once, and Instance lifecycle,
+//! Process, attachment access (ACL, `/etc/hosts`, CA trust), and `.env` / release environment actions rewrite shared
+//! per-Instance state; so they run one after the other on the same Instance. The Gateway already holds the second
+//! request until the first Operation ends; this lock is the agent's own defence.
 
 use std::collections::HashSet;
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
@@ -20,14 +20,20 @@ static HELD: LazyLock<Held> = LazyLock::new(|| Held {
     freed: Condvar::new(),
 });
 
-/// The Instance whose Processes the order changes: an Instance's create, deploy or destroy, and a `process.*` change
-/// of an Instance's Process. None for every other order, and for a node's own Process.
+/// The Instance whose state the order mutates: lifecycle, setup, mail, environment/access changes (including release
+/// environment refreshes), and `process.*` changes of an Instance's Process. None for reads and node-owned Processes.
 pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
     let changes = matches!(
         kind,
         action::INSTANCE_CREATE
             | action::INSTANCE_DEPLOY
             | action::INSTANCE_DESTROY
+            | action::INSTANCE_ROLLBACK
+            | action::INSTANCE_SETUP
+            | action::INSTANCE_MAILPIT_SETUP
+            | action::INSTANCE_CONNECTION_ENVIRONMENT
+            | action::INSTANCE_SYNC_ENVIRONMENT
+            | action::INSTANCE_RELEASE_ENVIRONMENT
             | action::PROCESS_CREATE
             | action::PROCESS_UPDATE
             | action::PROCESS_START
@@ -79,6 +85,16 @@ mod tests {
         assert_eq!(instance_of(action::INSTANCE_DEPLOY, &i), Some(7));
         assert_eq!(instance_of(action::PROCESS_CREATE, &i), Some(7));
         assert_eq!(instance_of(action::PROCESS_STOP, &i), Some(7));
+        assert_eq!(
+            instance_of(action::INSTANCE_CONNECTION_ENVIRONMENT, &i),
+            Some(7)
+        );
+        assert_eq!(instance_of(action::INSTANCE_SYNC_ENVIRONMENT, &i), Some(7));
+        assert_eq!(
+            instance_of(action::INSTANCE_RELEASE_ENVIRONMENT, &i),
+            Some(7)
+        );
+        assert_eq!(instance_of(action::INSTANCE_ROLLBACK, &i), Some(7));
         // A node's own Process and a read hold nothing.
         assert_eq!(
             instance_of(action::PROCESS_CREATE, &json!({"process_id": 3})),

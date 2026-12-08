@@ -20,7 +20,7 @@ use laravel::{container::Inject, routing::Router};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::attachments::settled_instance;
+use super::attachments::settled_instance_tx;
 use super::{find, status};
 use crate::{
     AppState,
@@ -87,20 +87,6 @@ async fn production_ready(i: &idb::Instance) -> ApiResult<()> {
     Ok(())
 }
 
-/// Starts the production sync of Instance `i`.
-async fn production_sync(state: &AppState, i: &idb::Instance) -> ApiResult<Response> {
-    let id = i.id;
-    let op = operations::start(
-        state,
-        &i.node,
-        production::ENV_SYNC,
-        serde_json::json!({"instance_id": id}),
-        move |s| production::sync_environment(s, id),
-    )
-    .await?;
-    Ok(accepted(op))
-}
-
 async fn update(
     state: Inject<AppState>,
     Path((id, key)): Path<(String, String)>,
@@ -108,31 +94,43 @@ async fn update(
 ) -> ApiResult<Response> {
     let value = update_body(body)?;
     let found = find(&id).await?;
-    let i = if found.is_production() {
-        production_ready(&found).await?;
-        found
-    } else {
-        settled_instance(&state, &id).await?.0
-    };
-    let mut after = i.environment.clone();
-    after.insert(key.clone(), Value::String(value));
-    environment::validate(&after).map_err(|e| invalid(&e))?;
-    if i.is_production() {
-        crate::api::transaction(async || {
+    if !found.is_production() {
+        super::wait_for_processes(&state, found.id).await?;
+    }
+    if found.is_production() {
+        let (instance_id, op) = crate::api::transaction(async || {
+            let i = find(&id).await?;
             production_ready(&i).await?;
-            Ok(idb::put_environment(i.id, &key, &after[&key]).await?)
+            let mut after = i.environment.clone();
+            after.insert(key.clone(), Value::String(value.clone()));
+            environment::validate(&after).map_err(|e| invalid(&e))?;
+            idb::put_environment(i.id, &key, &after[&key]).await?;
+            let op = operations::record(
+                &i.node,
+                production::ENV_SYNC,
+                serde_json::json!({"instance_id": i.id}),
+            )
+            .await?;
+            Ok((i.id, op))
         })
         .await?;
-        return production_sync(&state, &i).await;
+        operations::run(&state, op.clone(), move |s| {
+            production::sync_environment(s, instance_id)
+        });
+        return Ok(accepted(op));
     }
     let keys = vec![key];
-    let input = environment::input(i.id, "update", &keys, false);
-    let op = crate::api::transaction(async || {
+    let (instance_id, op) = crate::api::transaction(async || {
+        let (i, _) = settled_instance_tx(&state, &id).await?;
+        let mut after = i.environment.clone();
+        after.insert(keys[0].clone(), Value::String(value.clone()));
+        environment::validate(&after).map_err(|e| invalid(&e))?;
+        let input = environment::input(i.id, "update", &keys, false);
         idb::put_environment(i.id, &keys[0], &after[&keys[0]]).await?;
-        Ok(operations::record(&i.node, environment::KIND, input).await?)
+        let op = operations::record(&i.node, environment::KIND, input).await?;
+        Ok((i.id, op))
     })
     .await?;
-    let instance_id = i.id;
     operations::run(&state, op.clone(), move |s| {
         environment::job(s, instance_id, "update".into(), keys, false)
     });
@@ -155,31 +153,45 @@ async fn sync(
     let SyncBody { force } = crate::api::optional_json(&body)?;
     let found = find(&id).await?;
     if found.is_production() {
-        let i = crate::api::transaction(async || {
+        let (instance_id, op) = crate::api::transaction(async || {
             let i = find(&id).await?;
             production_ready(&i).await?;
-            Ok(i)
+            let op = operations::record(
+                &i.node,
+                production::ENV_SYNC,
+                serde_json::json!({"instance_id": i.id}),
+            )
+            .await?;
+            Ok((i.id, op))
         })
         .await?;
-        return production_sync(&state, &i).await;
+        operations::run(&state, op.clone(), move |s| {
+            production::sync_environment(s, instance_id)
+        });
+        return Ok(accepted(op));
     }
-    let (i, _) = settled_instance(&state, &id).await?;
-    if i.environment.is_empty() {
-        return Err(ApiError::conflict(
-            "env.configuration_missing",
-            format!("instance {} stores no environment configuration", i.id),
-        ));
-    }
-    let keys: Vec<String> = i.environment.keys().cloned().collect();
-    let instance_id = i.id;
-    let op = operations::start(
-        &state,
-        &i.node,
-        environment::KIND,
-        environment::input(i.id, "sync", &keys, force),
-        move |s| environment::job(s, instance_id, "sync".into(), keys, force),
-    )
+    super::wait_for_processes(&state, found.id).await?;
+    let (instance_id, keys, op) = crate::api::transaction(async || {
+        let (i, _) = settled_instance_tx(&state, &id).await?;
+        if i.environment.is_empty() {
+            return Err(ApiError::conflict(
+                "env.configuration_missing",
+                format!("instance {} stores no environment configuration", i.id),
+            ));
+        }
+        let keys: Vec<String> = i.environment.keys().cloned().collect();
+        let op = operations::record(
+            &i.node,
+            environment::KIND,
+            environment::input(i.id, "sync", &keys, force),
+        )
+        .await?;
+        Ok((i.id, keys, op))
+    })
     .await?;
+    operations::run(&state, op.clone(), move |s| {
+        environment::job(s, instance_id, "sync".into(), keys, force)
+    });
     Ok(accepted(op))
 }
 

@@ -50,10 +50,13 @@ pub fn routes(route: &mut Router) {
     );
 }
 
-/// The Instance must be active on an online node, with no other lifecycle or attach Operation running (Orbit's
-/// `env.owner_unavailable` and `instance.lifecycle_busy`). A change of one of its Processes is waited for first.
-pub(super) async fn settled_instance(state: &AppState, id: &str) -> ApiResult<(Instance, String)> {
-    super::wait_for_processes(state, find(id).await?.id).await?;
+/// Inside a database transaction: checks that the Instance is active on an online node, with no other lifecycle,
+/// Process, Schedule or attach Operation running (Orbit's `env.owner_unavailable` and `instance.lifecycle_busy`).
+/// Callers wait for in-flight Processes outside the transaction with [`super::wait_for_processes`] first.
+pub(super) async fn settled_instance_tx(
+    state: &AppState,
+    id: &str,
+) -> ApiResult<(Instance, String)> {
     let i = find(id).await?;
     if i.status != status::ACTIVE {
         return Err(ApiError::conflict(
@@ -83,7 +86,19 @@ pub(super) async fn settled_instance(state: &AppState, id: &str) -> ApiResult<(I
     Ok((i, app))
 }
 
-/// An Instance and its application folder, without the guards of [`settled_instance`].
+/// Outcome of an atomic attachment admission transaction.
+struct Admitted {
+    op: Operation,
+    plan: (Change, Value),
+    target_id: i64,
+}
+
+enum Admit {
+    Unchanged(Response),
+    Start(Box<Admitted>),
+}
+
+/// An Instance and its application folder, without the guards of [`settled_instance_tx`].
 async fn instance(id: i64) -> ApiResult<(Instance, String)> {
     let i = find(&id.to_string()).await?;
     let app = application(&i, &super::project_of(&i).await?);
@@ -217,37 +232,57 @@ async fn database_add(
 ) -> ApiResult<Response> {
     let body: DatabaseAddBody = crate::api::optional_json(&body)?;
     let prefix = prefix(body.prefix.as_deref())?;
-    let (i, application) = settled_instance(&state, &id).await?;
-    let (d, server, host) = attachable(&i, &slug).await?;
-    let values = attach::database_values(&prefix, &d, &server, host);
-    let recorded = ddb::targets(i.id)
-        .await?
-        .into_iter()
-        .find(|t| t.prefix == prefix);
-    if recorded.as_ref().is_some_and(|t| t.database.id == d.id)
-        && attach::stored(&i.environment, &values)
-    {
-        let mut s = database_summary(&i, &d, &prefix, Some((host, server.port)));
-        s["code"] = json!("database.attachment_unchanged");
-        return Ok(unchanged(s, &i));
-    }
-    let conflicts = attach::conflicts(&i.environment, &values);
-    if !body.replace && !conflicts.is_empty() {
-        return Err(ApiError::conflict(
-            "database.environment_conflict",
-            format!(
-                "the attachment would change the stored keys {}; set replace to true to allow it",
-                conflicts.join(", ")
-            ),
-        ));
-    }
-    let plan = database_add_change(&state, &i, application, &d, &server, host, &prefix).await?;
-    let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
-    let op = operations::start(&state, &i.node, kind::DATABASE_ADD, input, move |s| {
-        database_add_run(s, plan, d.id, prefix)
+    super::wait_for_processes(&state, find(&id).await?.id).await?;
+    let admitted = crate::api::transaction(async || {
+        let (i, application) = settled_instance_tx(&state, &id).await?;
+        let (d, server, host) = attachable(&i, &slug).await?;
+        let values = attach::database_values(&prefix, &d, &server, host);
+        let recorded = ddb::targets(i.id)
+            .await?
+            .into_iter()
+            .find(|t| t.prefix == prefix);
+        if recorded.as_ref().is_some_and(|t| t.database.id == d.id)
+            && attach::stored(&i.environment, &values)
+        {
+            let mut s = database_summary(&i, &d, &prefix, Some((host, server.port)));
+            s["code"] = json!("database.attachment_unchanged");
+            return Ok(Admit::Unchanged(unchanged(s, &i)));
+        }
+        let conflicts = attach::conflicts(&i.environment, &values);
+        if !body.replace && !conflicts.is_empty() {
+            return Err(ApiError::conflict(
+                "database.environment_conflict",
+                format!(
+                    "the attachment would change the stored keys {}; set replace to true to allow it",
+                    conflicts.join(", ")
+                ),
+            ));
+        }
+        let plan =
+            database_add_change(&state, &i, application, &d, &server, host, &prefix).await?;
+        let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
+        let op = operations::record(&i.node, kind::DATABASE_ADD, input).await?;
+        Ok(Admit::Start(Box::new(Admitted {
+            op,
+            plan,
+            target_id: d.id,
+        })))
     })
     .await?;
-    Ok(accepted(op))
+    match admitted {
+        Admit::Unchanged(res) => Ok(res),
+        Admit::Start(admitted) => {
+            let Admitted {
+                op,
+                plan,
+                target_id,
+            } = *admitted;
+            operations::run(&state, op.clone(), move |s| {
+                database_add_run(s, plan, target_id, prefix)
+            });
+            Ok(accepted(op))
+        }
+    }
 }
 
 /// What an attachment change reports beside the node's answer.
@@ -324,28 +359,33 @@ async fn database_remove(
 ) -> ApiResult<Response> {
     let body: DatabaseRemoveBody = crate::api::optional_json(&body)?;
     let prefix = prefix(body.prefix.as_deref())?;
-    let (i, application) = settled_instance(&state, &id).await?;
-    let d = database(&slug).await?;
-    let attached = ddb::targets(i.id)
-        .await?
-        .iter()
-        .any(|t| t.prefix == prefix && t.database.id == d.id);
-    if !attached {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "database.attachment_missing",
-            format!(
-                "database {slug} is not attached to instance {} with prefix {prefix}",
-                i.id
-            ),
-        ));
-    }
-    let plan = database_remove_change(&state, &i, application, &d, &prefix).await?;
-    let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
-    let op = operations::start(&state, &i.node, kind::DATABASE_REMOVE, input, move |s| {
-        database_remove_run(s, plan, d.id, prefix)
+    super::wait_for_processes(&state, find(&id).await?.id).await?;
+    let (op, plan, connection_id) = crate::api::transaction(async || {
+        let (i, application) = settled_instance_tx(&state, &id).await?;
+        let d = database(&slug).await?;
+        let attached = ddb::targets(i.id)
+            .await?
+            .iter()
+            .any(|t| t.prefix == prefix && t.database.id == d.id);
+        if !attached {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "database.attachment_missing",
+                format!(
+                    "database {slug} is not attached to instance {} with prefix {prefix}",
+                    i.id
+                ),
+            ));
+        }
+        let plan = database_remove_change(&state, &i, application, &d, &prefix).await?;
+        let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
+        let op = operations::record(&i.node, kind::DATABASE_REMOVE, input).await?;
+        Ok((op, plan, d.id))
     })
     .await?;
+    operations::run(&state, op.clone(), move |s| {
+        database_remove_run(s, plan, connection_id, prefix)
+    });
     Ok(accepted(op))
 }
 
@@ -431,21 +471,41 @@ async fn websocket_add(
             format!("websocket app {name} belongs to the Gateway; create an app for the Instance"),
         ));
     }
-    let (i, application) = settled_instance(&state, &id).await?;
-    let values = attach::reverb_values(&a, &state.domain_suffix);
-    let held = wdb::target(i.id).await?;
-    if held.as_ref().is_some_and(|h| h.id == a.id) && attach::stored(&i.environment, &values) {
-        let mut s = websocket_summary(&i, &a, "attach");
-        s["code"] = json!("websocket.attachment_unchanged");
-        return Ok(unchanged(s, &i));
-    }
-    let plan = websocket_add_change(&state, &i, application, &a).await?;
-    let input = json!({"instance_id": i.id, "name": a.name});
-    let op = operations::start(&state, &i.node, kind::WEBSOCKET_ADD, input, move |s| {
-        websocket_add_run(s, plan, a.id)
+    super::wait_for_processes(&state, find(&id).await?.id).await?;
+    let admitted = crate::api::transaction(async || {
+        let a = app(&name).await?;
+        let (i, application) = settled_instance_tx(&state, &id).await?;
+        let values = attach::reverb_values(&a, &state.domain_suffix);
+        let held = wdb::target(i.id).await?;
+        if held.as_ref().is_some_and(|h| h.id == a.id) && attach::stored(&i.environment, &values) {
+            let mut s = websocket_summary(&i, &a, "attach");
+            s["code"] = json!("websocket.attachment_unchanged");
+            return Ok(Admit::Unchanged(unchanged(s, &i)));
+        }
+        let plan = websocket_add_change(&state, &i, application, &a).await?;
+        let input = json!({"instance_id": i.id, "name": a.name});
+        let op = operations::record(&i.node, kind::WEBSOCKET_ADD, input).await?;
+        Ok(Admit::Start(Box::new(Admitted {
+            op,
+            plan,
+            target_id: a.id,
+        })))
     })
     .await?;
-    Ok(accepted(op))
+    match admitted {
+        Admit::Unchanged(res) => Ok(res),
+        Admit::Start(admitted) => {
+            let Admitted {
+                op,
+                plan,
+                target_id,
+            } = *admitted;
+            operations::run(&state, op.clone(), move |s| {
+                websocket_add_run(s, plan, target_id)
+            });
+            Ok(accepted(op))
+        }
+    }
 }
 
 /// The node's change for attaching app `a`, and its summary. The app's secret comes from its encrypted column.
@@ -492,22 +552,28 @@ async fn websocket_remove(
     state: Inject<AppState>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    let a = app(&name).await?;
-    let (i, application) = settled_instance(&state, &id).await?;
-    let held = wdb::target(i.id).await?;
-    if !held.is_some_and(|h| h.id == a.id) {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "websocket.attachment_missing",
-            format!("websocket app {name} is not on instance {}", i.id),
-        ));
-    }
-    let plan = websocket_remove_change(&state, &i, application, &a).await?;
-    let input = json!({"instance_id": i.id, "name": a.name});
-    let op = operations::start(&state, &i.node, kind::WEBSOCKET_REMOVE, input, move |s| {
-        websocket_remove_run(s, plan, a.id)
+    let _ = app(&name).await?;
+    super::wait_for_processes(&state, find(&id).await?.id).await?;
+    let (op, plan, app_id) = crate::api::transaction(async || {
+        let a = app(&name).await?;
+        let (i, application) = settled_instance_tx(&state, &id).await?;
+        let held = wdb::target(i.id).await?;
+        if !held.is_some_and(|h| h.id == a.id) {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "websocket.attachment_missing",
+                format!("websocket app {name} is not on instance {}", i.id),
+            ));
+        }
+        let plan = websocket_remove_change(&state, &i, application, &a).await?;
+        let input = json!({"instance_id": i.id, "name": a.name});
+        let op = operations::record(&i.node, kind::WEBSOCKET_REMOVE, input).await?;
+        Ok((op, plan, a.id))
     })
     .await?;
+    operations::run(&state, op.clone(), move |s| {
+        websocket_remove_run(s, plan, app_id)
+    });
     Ok(accepted(op))
 }
 
@@ -1131,5 +1197,78 @@ mod tests {
         assert!(db::node_removal::delete("dev", true).await.is_err());
         assert_eq!(wdb::attached_instance_ids(app.id).await.unwrap(), [i.id]);
         assert_eq!(ddb::instance_attachments(did).await.unwrap(), 1);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn concurrent_attachment_changes_admit_only_one_and_refuse_the_rest_as_busy(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let id = fleet().await;
+        let sid = ddb::get_server("pg").await.unwrap().unwrap().id;
+        let second = ddb::insert_database(
+            &NewDatabase {
+                slug: "shop-cache",
+                driver: "pgsql",
+                server_id: sid,
+                database: "shop_cache",
+                locale: None,
+                username: "shop_cache",
+                password: "pw2",
+                acl_rules: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(second, "active", Utc::now())
+            .await
+            .unwrap();
+        wdb::create("shop", "sid", "skey", "ssec", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        db::set_role("dev", "websocket", "active", Utc::now())
+            .await
+            .unwrap();
+        let ws = wdb::get("shop").await.unwrap().unwrap();
+        let registry = wdb::version().await.unwrap();
+        wdb::record_node(&wdb::NodeRecord {
+            node: "dev".into(),
+            epoch: registry.epoch,
+            revision: ws.revision,
+            address: "10.0.0.1".into(),
+            bridge_address: Some("10.253.0.1".into()),
+            certificate: "PEM".into(),
+            applied_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+        let u1 = uri(id, "database-connections/shop-dev");
+        let u2 = uri(id, "database-connections/shop-cache");
+        let u3 = uri(id, "websocket-apps/shop");
+        let (r1, r2, r3) = tokio::join!(
+            call(&s, Method::PUT, &u1, Some(json!({"prefix": "DB"}))),
+            call(&s, Method::PUT, &u2, Some(json!({"prefix": "CACHE"}))),
+            call(&s, Method::PUT, &u3, None),
+        );
+        let results = [r1, r2, r3];
+        let accepted_count = results
+            .iter()
+            .filter(|(st, _)| *st == StatusCode::ACCEPTED)
+            .count();
+        let busy_count = results
+            .iter()
+            .filter(|(st, body)| {
+                *st == StatusCode::CONFLICT && code(body) == "instance.lifecycle_busy"
+            })
+            .count();
+        assert_eq!(
+            (accepted_count, busy_count),
+            (1, 2),
+            "exactly one concurrent attach may be admitted: {results:?}"
+        );
     }
 }
