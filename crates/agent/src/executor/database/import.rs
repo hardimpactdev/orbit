@@ -61,7 +61,6 @@ const STALL: Duration = Duration::from_secs(60);
 /// Where the Gateway put the dump: an object in this node's in-bucket (`bucket`, which the agent reads only through the
 /// Gateway's object relay), its size and its SHA-256 (hex).
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DumpObject {
     bucket: String,
     name: String,
@@ -70,7 +69,6 @@ struct DumpObject {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct StartInput {
     import: String,
     #[serde(default)]
@@ -92,7 +90,6 @@ impl Drop for StartInput {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ReadInput {
     import: String,
 }
@@ -1067,9 +1064,10 @@ mod tests {
             *p.pointer_mut(pointer).unwrap() = value.clone();
             assert!(input(p).is_err(), "{pointer} = {value}");
         }
+        // A field the agent does not know names nothing it reads: it is ignored.
         let mut extra = params();
         extra["path"] = json!("/etc/passwd");
-        assert!(input(extra).is_err());
+        assert!(input(extra).is_ok());
     }
 
     #[test]

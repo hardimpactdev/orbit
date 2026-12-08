@@ -68,7 +68,9 @@ Current version: `758fe8b` (origin/main `758fe8b`), built and started 2026-12-07
 
 ## Update
 
-On Beast, after the new commit passed on a dev copy:
+On Beast, after the new commit passed on a dev copy. Before v1 the Gateway and the agents are one release: restage the
+Gateway with `update`, then update every agent (`node:converge` on each node) at once. There is no mixed-version window to
+plan for: an agent ignores order fields it does not know, but the Gateway never shapes an order for an older agent.
 
 ```
 V=$(~/omega-standing/bin/stage)        # or: stage <branch>
@@ -262,46 +264,8 @@ Update past `ed9bcf9` with these in mind:
       `GET /api/v1/nodes/sabre` and `GET /api/v1/nodes/shark` show `"settings":{"caddy_http_port":8480,"caddy_https_port":8443}`
       and `"health":"healthy"`.
    4. **Enroll Beast** following `dev/beast-node.md`.
-6. **Optional order inputs and agent `features`.** Agents built from `0e40689` up to this change refuse any order
-   parameter they do not know (`deny_unknown_fields`), and the Gateway has since added optional parameters to actions they
-   already run. A current agent names the ones it takes in its heartbeat (`features`, `orbit_proto::feature`); an agent
-   that names none (every standing agent before this change) gets orders without them. Upgrade in this order:
-   1. **Upgrade the standing Gateway first.** Right after its start it has no heartbeat yet and treats every agent as old
-      until the next heartbeat (5 seconds).
-   2. **Update each agent** with `node:converge` (the canary rollout: one node first, the rest after it). The converge
-      that carries the agent update sends the old agent only the parameters it knows, so it runs.
-   3. **Converge `app-dev` nodes once more with `{"roles": ["app-dev"], "full": true}`** so the now-current agent gets
-      `instances` and pins each running container's address.
-
-   While a node still runs an old agent (also indefinitely, when its canary update fails), this degrades on that node:
-   - Wake (visits, `instance:wake`, and every wake before setup, deploy, clone, rename or transfer) sends one
-     `instance.wake` without `hold_marker` and `address`. The stale Process units render after the wake, so a visit can
-     reach a unit rendered for an old domain until its render ends, and a failed render leaves an Instance recorded
-     asleep but serving. A booted container is not held to its recorded address.
-   - Sleep sends no `route` and no `address`: the node always checks the wake handler (an Instance without a Route fails
-     its sleep with `instance.sleep_route_unready`), and reserves no address.
-   - `node:converge` sends no `database_servers` and no `instances`: the node does not narrow its watched database
-     servers to the `active` ones, and pins no container address.
-   - A preset Process unit renders without `UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY`; a docker
-     `process:update` rollback checks the restored container without its earlier health check; a Tool write does not
-     restart or check Processes in production releases.
-   - Refused with `node.agent_outdated` (nothing is sent): a production Instance's `instance:logs`, an `instance:transfer`
-     of a web Project to that node, and an environment write that must remove a line (a Route rollback that withdraws
-     an `APP_URL` the Instance never stored).
-
-   Field by field, with the old agent's behavior without it:
-
-   | Action | Field | Sent when | Without the feature |
-   | --- | --- | --- | --- |
-   | `instance.wake` | `hold_marker` | always (current agent) | one wake, render after |
-   | `instance.wake` | `address` | recorded | left out |
-   | `instance.sleep` | `route` | `false` only | left out: wake handler checked |
-   | `instance.sleep` | `address` | recorded | left out |
-   | `node.converge` | `database_servers` | servers or a `database` role | left out |
-   | `node.converge` | `instances` | `app-dev` converges | left out |
-   | `instance.sync_environment` | `remove` | non-empty | `node.agent_outdated` |
-   | `instance.transfer_import` | `web` | the Project serves web | `node.agent_outdated` at admission |
-   | `instance.logs`, `log.streams_apply` | `flavor` | `production` only | `node.agent_outdated` |
-   | `tool.install`/`update`/`converge` | `processes[].flavor` | `production` only | that Process left out |
-   | `process.create`, `process.install_instance_definitions`, `instance.create`/`deploy` | `unset_environment` | preset units | left out |
-   | `process.update` (docker) | `previous_health_check` | the previous spec had one | left out |
+6. **One order shape (Wave 1C).** The Gateway always sends the current order shape; agents no longer name `features` in
+   their heartbeat, and nothing answers `node.agent_outdated`. Before v1 the Gateway and every agent are restaged together
+   (see "Update"): stage the Gateway, then update each agent with `node:converge` right after. An agent ignores an order
+   field it does not know, so an older agent still runs the converge that updates it; fields that shape a unit, a path or
+   network access stay strict, and such an order fails on an older agent until its update.

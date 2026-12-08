@@ -29,7 +29,6 @@ const BYTE_LIMIT: u64 = 16 << 30;
 const MOVE_SECONDS: u64 = 3600;
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ExportParams {
     instance_id: u64,
     transfer: String,
@@ -38,7 +37,6 @@ struct ExportParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ImportParams {
     instance_id: u64,
     transfer: String,
@@ -248,7 +246,6 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RestoreParams {
     instance_id: u64,
     transfer: String,
@@ -282,7 +279,6 @@ pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> 
 /// A seed archive: the export of a container that becomes a Project's default, read through the Gateway's object relay
 /// from this node's in-bucket, where the Gateway copied it.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct SeedArchive {
     pub name: String,
     pub sha256: String,

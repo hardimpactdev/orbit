@@ -595,7 +595,6 @@ pub fn update(
 
 /// Names a docker Process for `process.start`, `stop`, `restart` and `destroy`.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DockerTarget {
     pub process_id: u64,
     pub name: String,
@@ -605,7 +604,6 @@ pub struct DockerTarget {
 
 /// Names a docker Process for `process.logs`.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DockerLogs {
     pub process_id: u64,
     pub name: String,

@@ -3461,7 +3461,6 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
             sha256: None,
             install: None,
             seal_key: orbit_proto::seal::SealKey::generate().public(),
-            features: Vec::new(),
         };
         let msg = async_nats::Message {
             subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "hub-1").into(),
@@ -3540,7 +3539,6 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
                     sha256: None,
                     install: None,
                     seal_key: agent2.seal_key("hub-2"),
-                    features: Vec::new(),
                 };
                 let msg = async_nats::Message {
                     subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "hub-2").into(),
@@ -4002,7 +4000,6 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
                     sha256: None,
                     install: None,
                     seal_key: agent.seal_key("hub-2"),
-                    features: Vec::new(),
                 };
                 let msg = async_nats::Message {
                     subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "hub-2").into(),
@@ -4180,7 +4177,6 @@ fn credentials_refuses_while_node_add_or_node_operation_runs() {
             sha256: None,
             install: None,
             seal_key: agent.seal_key("app-1"),
-            features: Vec::new(),
         };
         let msg = async_nats::Message {
             subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "app-1").into(),

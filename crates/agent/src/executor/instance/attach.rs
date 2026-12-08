@@ -31,7 +31,6 @@ use crate::executor::roles::{Settings, access, egress};
 use orbit_host::{DotenvPair as Pair, DotenvWritten as Written, dotenv_check, dotenv_edit};
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Params {
     /// `production` for a production Instance; absent for a development container.
     #[serde(default)]
@@ -44,7 +43,6 @@ struct Params {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Environment {
     /// Keys to write. Their values are secrets.
     #[serde(default)]
@@ -529,9 +527,15 @@ mod tests {
     }
 
     #[test]
-    fn params_refuse_unknown_members_and_values_stay_out_of_errors() {
-        let err = parse::<Params>(&json!({"instance_id": 1, "application": "/srv/workspace",
+    fn params_check_members_and_values_stay_out_of_errors() {
+        // The order ignores a field it does not know; the access it grants refuses one.
+        assert!(
+            parse::<Params>(&json!({"instance_id": 1, "application": "/srv/workspace",
             "environment": {"set": []}, "access": {}, "x": 1}))
+            .is_ok()
+        );
+        let err = parse::<Params>(&json!({"instance_id": 1, "application": "/srv/workspace",
+            "environment": {"set": []}, "access": {"x": 1}}))
         .unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
         let ctx = crate::executor::tests::ctx();

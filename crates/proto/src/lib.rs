@@ -222,60 +222,6 @@ pub mod database_limits {
     pub const IMPORT_START: Duration = Duration::from_secs(20);
 }
 
-/// Optional order inputs an agent added to an action it already carried out (Orbit's capability report `features`).
-/// Each agent names the ones it takes in its heartbeat ([`Heartbeat::features`]). An agent refuses an order with a
-/// field it does not know, so the Gateway sends such a field only when its value differs from what the agent does
-/// without it, and only to an agent that names the feature. Without the feature the Gateway does the older thing, or
-/// refuses the order with `node.agent_outdated` where there is none.
-pub mod feature {
-    /// `instance.wake` `hold_marker`: wake and keep the asleep marker.
-    pub const WAKE_HOLD_MARKER: &str = "instance.wake.hold_marker";
-    /// `instance.wake` `address`: reserve the recorded address on the NIC before a boot.
-    pub const WAKE_ADDRESS: &str = "instance.wake.address";
-    /// `instance.sleep` `route: false`: skip the wake-handler check for an Instance without a wake site.
-    pub const SLEEP_ROUTE: &str = "instance.sleep.route";
-    /// `instance.sleep` `address`: reserve the recorded address on the NIC before the sleep.
-    pub const SLEEP_ADDRESS: &str = "instance.sleep.address";
-    /// `node.converge` `database_servers`: the node's database servers and their status.
-    pub const CONVERGE_DATABASE_SERVERS: &str = "node.converge.database_servers";
-    /// `node.converge` `instances`: pin each running development container's NIC to its recorded address.
-    pub const CONVERGE_INSTANCES: &str = "node.converge.instances";
-    /// `instance.sync_environment` `remove`: drop lines Orbit wrote, by fingerprint.
-    pub const SYNC_ENVIRONMENT_REMOVE: &str = "instance.sync_environment.remove";
-    /// `instance.transfer_import` `web`: rewrite the web server's files for the destination's bridge.
-    pub const TRANSFER_IMPORT_WEB: &str = "instance.transfer_import.web";
-    /// `instance.logs` and log streams `flavor: "production"`: read a production Instance's live release log.
-    pub const LOGS_FLAVOR: &str = "instance.logs.flavor";
-    /// A Tool's dependent Process with `flavor: "production"`: check it in a live production release.
-    pub const DEPENDENT_FLAVOR: &str = "tool.dependent.flavor";
-    /// `process.create` `unset_environment`: systemd's `UnsetEnvironment=` for the unit.
-    pub const PROCESS_UNSET_ENVIRONMENT: &str = "process.create.unset_environment";
-    /// A docker `process.update` `previous_health_check`: verify a restored container with its own check.
-    pub const DOCKER_PREVIOUS_HEALTH_CHECK: &str = "process.docker.previous_health_check";
-
-    /// Objects through the node's own buckets ([`crate::object`]): `instance.transfer_export` takes `bucket`, its
-    /// out-bucket; `instance.transfer_import`, a `seed_archive` and a database dump are read through the Gateway's
-    /// object relay.
-    pub const OBJECT_NODE_BUCKETS: &str = "object.node_buckets";
-
-    /// Every feature this build of the agent takes.
-    pub const ALL: &[&str] = &[
-        WAKE_HOLD_MARKER,
-        WAKE_ADDRESS,
-        SLEEP_ROUTE,
-        SLEEP_ADDRESS,
-        CONVERGE_DATABASE_SERVERS,
-        CONVERGE_INSTANCES,
-        SYNC_ENVIRONMENT_REMOVE,
-        TRANSFER_IMPORT_WEB,
-        LOGS_FLAVOR,
-        DEPENDENT_FLAVOR,
-        PROCESS_UNSET_ENVIRONMENT,
-        DOCKER_PREVIOUS_HEALTH_CHECK,
-        OBJECT_NODE_BUCKETS,
-    ];
-}
-
 pub mod action {
     /// Answers with the hostname and uptimes.
     pub const PING: &str = "ping";
@@ -896,9 +842,6 @@ pub struct Heartbeat {
     /// The public half of the node's seal key (base64 X25519). The Gateway records the first one it
     /// gets and seals every order's params to it.
     pub seal_key: String,
-    /// The optional order inputs this agent takes ([`feature`]). An agent that names none takes none of them.
-    #[serde(default)]
-    pub features: Vec<String>,
 }
 
 /// How the last swap of the agent Tool went. The swap writes it; every heartbeat carries it.
@@ -1194,7 +1137,6 @@ mod tests {
                 at: Utc::now(),
             }),
             seal_key: seal::SealKey::generate().public(),
-            features: feature::ALL.iter().map(|f| (*f).to_owned()).collect(),
         };
         let back: Heartbeat = serde_json::from_slice(&serde_json::to_vec(&hb).unwrap()).unwrap();
         assert_eq!(hb, back);
@@ -1214,8 +1156,6 @@ mod tests {
         let hb: Heartbeat = serde_json::from_value(with_key).unwrap();
         assert_eq!(hb.runtime_version, None);
         assert_eq!(hb.install, None);
-        // An agent from before the features names none: it takes no optional input added later.
-        assert!(hb.features.is_empty());
     }
 
     #[test]

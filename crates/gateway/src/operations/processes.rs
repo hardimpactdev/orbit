@@ -9,7 +9,7 @@
 //! installs the Process as recorded, as every release installs the Instance's Processes.
 
 use chrono::Utc;
-use orbit_proto::{action, feature};
+use orbit_proto::action;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -21,7 +21,6 @@ use crate::{
         processes::{self as pdb, NewProcess, Owner, Process},
         projects::ProjectProcess,
     },
-    heartbeats::Features,
     presets,
 };
 
@@ -182,14 +181,7 @@ pub async fn dev_projection(instance_id: i64) -> Result<Option<DevProjection>, S
 
 /// The agent's `process.create` params, with Orbit's development-server environment projected for a development
 /// Instance's Process (`dev`). They hold environment values: never log them.
-///
-/// `unset_environment` goes only to an agent that takes it (`features`): an older agent renders the unit without it.
-pub fn create_params(
-    features: &Features,
-    p: &Process,
-    start: bool,
-    dev: Option<&DevProjection>,
-) -> Value {
+pub fn create_params(p: &Process, start: bool, dev: Option<&DevProjection>) -> Value {
     let is_preset = presets::preset_of(&p.spec).is_some();
     let mut params = Map::new();
     if let Some(i) = p.instance_id {
@@ -225,7 +217,7 @@ pub fn create_params(
             params.insert("environment".into(), Value::Object(env));
         }
     }
-    if is_preset && features.has(feature::PROCESS_UNSET_ENVIRONMENT) {
+    if is_preset {
         if let Some(Value::Object(env)) = params.get_mut("environment") {
             for key in presets::UNSET_ENVIRONMENT {
                 env.remove(key);
@@ -278,10 +270,7 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
             let params = if p.runtime == "docker" {
                 docker_params(p)
             } else {
-                placed(
-                    create_params(&state.features(&p.node), p, start, dev.as_ref()),
-                    at,
-                )
+                placed(create_params(p, start, dev.as_ref()), at)
             };
             send_action(state, &p.node, action::PROCESS_CREATE, params).await
         }
@@ -325,10 +314,7 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
                     &state,
                     &p.node,
                     action::PROCESS_CREATE,
-                    placed(
-                        create_params(&state.features(&p.node), &p, true, Some(&dev)),
-                        at,
-                    ),
+                    placed(create_params(&p, true, Some(&dev)), at),
                 )
                 .await?;
                 mark_rendered(&p, Some(&dev)).await?;
@@ -383,15 +369,10 @@ pub fn docker_params(p: &Process) -> Value {
 
 /// The agent's `process.update` params of a docker Process: `candidate`'s spec plus `previous`'s
 /// `health_check` as `previous_health_check` so a rollback verifies the restored container with
-/// its own health check. They hold environment values: never log them. An agent that does not take
-/// `previous_health_check` (`features`) checks the restored container without it.
-pub fn docker_update_params(features: &Features, previous: &Process, candidate: &Process) -> Value {
+/// its own health check. They hold environment values: never log them.
+pub fn docker_update_params(previous: &Process, candidate: &Process) -> Value {
     let mut params = docker_params(candidate);
-    if let Some(hc) = previous
-        .spec
-        .get("health_check")
-        .filter(|v| !v.is_null() && features.has(feature::DOCKER_PREVIOUS_HEALTH_CHECK))
-    {
+    if let Some(hc) = previous.spec.get("health_check").filter(|v| !v.is_null()) {
         params["previous_health_check"] = hc.clone();
     }
     params
@@ -418,7 +399,7 @@ fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
         normalize(&previous.spec) != normalize(&candidate.spec)
     } else {
         let normalize = |p: &Process| {
-            let mut v = create_params(&Features::all(&p.node), p, p.desired_state == RUNNING, None);
+            let mut v = create_params(p, p.desired_state == RUNNING, None);
             if let Some(m) = v.as_object_mut() {
                 if m.get("environment")
                     .and_then(Value::as_object)
@@ -480,12 +461,7 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
             &p.node,
             action::PROCESS_CREATE,
             placed(
-                create_params(
-                    &state.features(&p.node),
-                    &candidate,
-                    p.desired_state == RUNNING,
-                    dev.as_ref(),
-                ),
+                create_params(&candidate, p.desired_state == RUNNING, dev.as_ref()),
                 at,
             ),
         )
@@ -525,7 +501,7 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
         &state,
         &p.node,
         action::PROCESS_UPDATE,
-        docker_update_params(&state.features(&p.node), &p, &candidate),
+        docker_update_params(&p, &candidate),
     )
     .await;
     let (status, apply) = update_outcome(&p.status, &res);
@@ -724,12 +700,7 @@ pub async fn render_stale_units(
             &i.node,
             action::PROCESS_CREATE,
             &format!("{step_prefix}-{}", p.id),
-            create_params(
-                &state.features(&i.node),
-                p,
-                p.desired_state == RUNNING,
-                Some(&dev),
-            ),
+            create_params(p, p.desired_state == RUNNING, Some(&dev)),
         )
         .await?;
         mark_rendered(p, Some(&dev)).await?;
@@ -1107,15 +1078,11 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
 }
 
 /// The whole action's params for the Instance's Processes: `process.create` params, with `start` the desired state and
-/// `dev` projected onto a development Instance's, for an agent that takes `features`.
-pub fn instance_params(
-    features: &Features,
-    records: &[Process],
-    dev: Option<&DevProjection>,
-) -> Vec<Value> {
+/// `dev` projected onto a development Instance's.
+pub fn instance_params(records: &[Process], dev: Option<&DevProjection>) -> Vec<Value> {
     records
         .iter()
-        .map(|p| create_params(features, p, p.desired_state == RUNNING, dev))
+        .map(|p| create_params(p, p.desired_state == RUNNING, dev))
         .collect()
 }
 
@@ -1339,42 +1306,19 @@ mod tests {
         };
         let old_hc = json!({"command": ["old-check"], "timeout_seconds": 10});
         let new_hc = json!({"command": ["new-check"], "timeout_seconds": 15});
-        let params = docker_update_params(
-            &Features::all("n"),
-            &make(Some(old_hc.clone())),
-            &make(Some(new_hc.clone())),
-        );
+        let params = docker_update_params(&make(Some(old_hc.clone())), &make(Some(new_hc.clone())));
         assert_eq!(params["health_check"], new_hc);
         assert_eq!(params["previous_health_check"], old_hc);
 
         // When previous had no health_check, previous_health_check is omitted.
-        let params = docker_update_params(
-            &Features::all("n"),
-            &make(None),
-            &make(Some(new_hc.clone())),
-        );
+        let params = docker_update_params(&make(None), &make(Some(new_hc.clone())));
         assert_eq!(params["health_check"], new_hc);
         assert!(params.get("previous_health_check").is_none());
 
         // When candidate clears health_check, previous_health_check still travels for rollback.
-        let params = docker_update_params(
-            &Features::all("n"),
-            &make(Some(old_hc.clone())),
-            &make(None),
-        );
+        let params = docker_update_params(&make(Some(old_hc.clone())), &make(None));
         assert!(params.get("health_check").is_none());
         assert_eq!(params["previous_health_check"], old_hc);
-        // An agent from before `previous_health_check` checks the restored container without it.
-        let params = docker_update_params(
-            &Features::of("n", None),
-            &make(Some(old_hc.clone())),
-            &make(Some(new_hc.clone())),
-        );
-        assert!(params.get("previous_health_check").is_none());
-        assert_eq!(
-            crate::bus::fake::old_agent::refusal(action::PROCESS_UPDATE, &params),
-            None
-        );
     }
     use crate::api::tests::state;
     use laravel::Application;
@@ -1454,7 +1398,7 @@ mod tests {
                    "working_directory": "/srv/workspace/app",
                    "environment_file": "/srv/workspace/app/.env"})
         );
-        // Agent process.create params omit health_check (CreateInput uses deny_unknown_fields).
+        // Agent process.create params omit health_check: CreateInput shapes the unit and refuses an unknown field.
         let p = Process {
             id: 9,
             node: "prod".into(),
@@ -1470,11 +1414,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        assert!(
-            create_params(&Features::all("n"), &p, true, None)
-                .get("health_check")
-                .is_none()
-        );
+        assert!(create_params(&p, true, None).get("health_check").is_none());
     }
 
     #[test]
@@ -1545,7 +1485,7 @@ mod tests {
             route_domains: vec!["shop.orbit".into()],
             has_dev_server: true,
         };
-        let agent_params = create_params(&Features::all("n"), &fake_proc, true, Some(&dev));
+        let agent_params = create_params(&fake_proc, true, Some(&dev));
         assert_eq!(
             agent_params["environment"],
             json!({
@@ -1562,7 +1502,7 @@ mod tests {
             ..fake_proc.clone()
         };
         assert_eq!(
-            create_params(&Features::all("n"), &vite_proc, true, Some(&dev))["environment"],
+            create_params(&vite_proc, true, Some(&dev))["environment"],
             json!({
                 "DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
                 "VITE_APP_URL": "https://shop.orbit",
@@ -1577,13 +1517,6 @@ mod tests {
         assert_eq!(
             agent_params["unset_environment"],
             json!(["VITE_DEV_SERVER_CERT", "VITE_DEV_SERVER_KEY"])
-        );
-        // An agent from before `unset_environment` renders the preset's unit without it, as it always did.
-        let old = create_params(&Features::of("n", None), &fake_proc, true, Some(&dev));
-        assert!(old.get("unset_environment").is_none(), "{old}");
-        assert_eq!(
-            crate::bus::fake::old_agent::refusal(action::PROCESS_CREATE, &old),
-            None
         );
         // Default Instance excludes vite and keeps vp-dev.
         let default_planned =
@@ -1625,7 +1558,7 @@ mod tests {
     #[test]
     fn params_carry_only_unit_members_and_the_instance() {
         assert_eq!(
-            create_params(&Features::all("n"), &process(None), true, None),
+            create_params(&process(None), true, None),
             json!({"process_id": 3, "name": "web", "start": true, "command": ["/bin/true"]})
         );
         assert_eq!(
@@ -1634,7 +1567,7 @@ mod tests {
         );
         // An Instance's Process names its Instance, so the agent acts in its container.
         assert_eq!(
-            create_params(&Features::all("n"), &process(Some(9)), false, None),
+            create_params(&process(Some(9)), false, None),
             json!({"instance_id": 9, "process_id": 3, "name": "web", "start": false,
                    "command": ["/bin/true"]})
         );

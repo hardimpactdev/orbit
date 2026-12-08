@@ -215,7 +215,7 @@ async fn plan(
         "environment": render_env(&i.environment),
         "steps": before.into_iter().map(step).collect::<Vec<_>>(),
         "after_steps": after.into_iter().map(step).collect::<Vec<_>>(),
-        "processes": jobs::instance_params(&state.features(&i.node), &prepared.records, prepared.dev.as_ref()),
+        "processes": jobs::instance_params(&prepared.records, prepared.dev.as_ref()),
         "schedules": schedules::release_definitions(i, p).await?,
         "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
     }))

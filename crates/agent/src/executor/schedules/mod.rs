@@ -628,14 +628,12 @@ struct CreateParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TargetParams {
     instance_id: u64,
     schedule_id: String,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DestroyParams {
     instance_id: u64,
     schedule_id: String,
@@ -645,7 +643,6 @@ struct DestroyParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct LogsParams {
     instance_id: u64,
     schedule_id: String,
@@ -653,7 +650,6 @@ struct LogsParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DefinitionsParams {
     instance_id: u64,
     schedules: Vec<Definition>,

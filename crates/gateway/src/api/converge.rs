@@ -301,34 +301,25 @@ mod tests {
         let target = |node: &db::Node| crate::operations::converge::Target::of(node, None);
         let n1 = target(&db::get_node("n1").await.unwrap().unwrap());
 
-        let new = crate::heartbeats::Features::all("n1");
-        let role_params = |features: crate::heartbeats::Features, roles: &[&str]| {
+        let role_params = |roles: &[&str]| {
             let (n1, roles) = (
                 n1.clone(),
                 roles.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>(),
             );
             async move {
-                crate::operations::converge::role_params(&features, &n1, &roles, false)
+                crate::operations::converge::role_params(&n1, &roles, false)
                     .await
                     .unwrap()
             }
         };
-        let params = role_params(new.clone(), &["app-dev"]).await;
+        let params = role_params(&["app-dev"]).await;
         assert_eq!(params["database_servers"], json!([]));
         assert_eq!(
             params["instances"],
             json!([{"id": 3, "address": "10.253.0.30"}, {"id": 4, "address": "10.253.0.40"}])
         );
-        let params = role_params(new, &["websocket"]).await;
+        let params = role_params(&["websocket"]).await;
         assert!(params.get("instances").is_none(), "{params}");
-        // An agent from before `instances` and `database_servers` converges its roles without them, as it always did.
-        let params = role_params(crate::heartbeats::Features::of("n1", None), &["app-dev"]).await;
-        assert!(params.get("instances").is_none(), "{params}");
-        assert!(params.get("database_servers").is_none(), "{params}");
-        assert_eq!(
-            crate::bus::fake::old_agent::refusal(orbit_proto::action::NODE_CONVERGE, &params),
-            None
-        );
     }
 
     #[laravel::test(app = crate::app::testing)]

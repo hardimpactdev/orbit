@@ -887,30 +887,6 @@ async fn a_seed_archive_is_only_for_a_default_and_must_be_whole(app: Application
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
 
-/// The node reads a seed archive through the object relay, which an agent from before it does not: such a create is
-/// refused before anything is recorded.
-#[laravel::test(app = answering_agent)]
-async fn a_seed_archive_create_on_an_old_agent_is_refused(app: Application) {
-    let s = state(&app).await;
-    online_dev(&s).await;
-    s.bus.agent().unwrap().as_old_agent();
-    project(&s, "shop", "laravel-app").await;
-    let (st, body) = create(
-        &s,
-        json!({"project": "shop", "node": "dev", "name": "default", "seed_archive": archive()}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["error"]["code"], "node.agent_outdated", "{body}");
-    assert!(
-        body.to_string()
-            .contains(orbit_proto::feature::OBJECT_NODE_BUCKETS),
-        "{body}"
-    );
-    assert!(idb::by_name(1, "default").await.unwrap().is_none());
-    assert!(s.bus.agent().unwrap().object_moves().is_empty());
-}
-
 /// instance:setup runs the Project's list on an active development Instance and refuses anything else.
 #[laravel::test(app = answering_agent)]
 async fn setup_runs_the_admitted_list_on_an_active_development_instance(app: Application) {

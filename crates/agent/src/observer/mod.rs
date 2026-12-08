@@ -81,10 +81,6 @@ impl Facts {
             sha256: self.sha256.clone(),
             install: install_record(&self.state),
             seal_key: self.seal_key.clone(),
-            features: orbit_proto::feature::ALL
-                .iter()
-                .map(|f| (*f).to_owned())
-                .collect(),
         }
     }
 }

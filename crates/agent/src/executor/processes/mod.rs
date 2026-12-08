@@ -169,7 +169,6 @@ fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String> {
 /// Names the Process: its id and name make its unit name. `instance_id` names the Instance whose
 /// container holds it; without it the unit is on the node.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Target {
     #[serde(default)]
     pub instance_id: Option<u64>,
@@ -568,7 +567,6 @@ fn remove_with_environment<P: Programs, F: Files>(
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LogsInput {
     #[serde(default)]
     pub instance_id: Option<u64>,
@@ -718,7 +716,6 @@ pub fn dependent_targets(
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DefinitionsInput {
     instance_id: u64,
     /// The Instance's Processes, each a [`CreateInput`] without `instance_id`.
@@ -1330,9 +1327,13 @@ mod tests {
     }
 
     #[test]
-    fn params_refuse_unknown_fields_and_bad_targets() {
-        let err =
-            parse::<Target>(&json!({"process_id": 1, "name": "web", "extra": 1})).unwrap_err();
+    fn params_check_fields_and_targets() {
+        // A target ignores a field it does not know; a unit's create params refuse one, since they shape the unit.
+        assert!(parse::<Target>(&json!({"process_id": 1, "name": "web", "extra": 1})).is_ok());
+        let err = parse::<CreateInput>(&json!({
+            "process_id": 1, "name": "web", "command": ["true"], "start": true, "user_name": "root"
+        }))
+        .unwrap_err();
         assert!(err.starts_with("process.invalid"), "{err}");
         let t =
             parse::<Target>(&json!({"instance_id": 4, "process_id": 1, "name": "web"})).unwrap();

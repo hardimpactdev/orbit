@@ -255,13 +255,7 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             action::INSTANCE_WAKE,
             "wake",
             // The address the import reported, which the Instance records once it moved.
-            power::wake_params(
-                &state.features(&plan.destination),
-                &i,
-                power::READY_SECONDS * 4,
-                Some(&address),
-            )
-            .await?,
+            power::wake_params(&i, power::READY_SECONDS * 4, Some(&address)).await?,
         )
         .await?;
         record_step(STEP_WAKE, &json!({})).await?;
@@ -423,13 +417,7 @@ async fn roll_back(
     // releases visitors, then the Instance records what it is now.
     if load_step(STEP_ROLLBACK_WAKE).await?.is_none() {
         let i = load(plan.instance_id).await?;
-        let params = power::wake_params(
-            &state.features(&i.node),
-            &i,
-            power::READY_SECONDS * 4,
-            i.address.as_deref(),
-        )
-        .await?;
+        let params = power::wake_params(&i, power::READY_SECONDS * 4, i.address.as_deref()).await?;
         power::wake_rendered(state, &i, params, Some("rollback-wake"), "rollback-dev-env").await?;
         record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
     }

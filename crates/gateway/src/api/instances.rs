@@ -640,16 +640,6 @@ async fn create(
                 "only a Project's default comes from a seed archive",
             ));
         }
-        // The node reads the archive from its own bucket: its agent must take the bucket's name.
-        if c.seed_archive.is_some() {
-            let features = state.features(&node.name);
-            if !features.has(orbit_proto::feature::OBJECT_NODE_BUCKETS) {
-                return Err(ApiError::conflict(
-                    crate::heartbeats::AGENT_OUTDATED,
-                    features.outdated(orbit_proto::feature::OBJECT_NODE_BUCKETS),
-                ));
-            }
-        }
         if c.domain.is_some() && !ops::serves_web(&p) {
             return Err(ApiError::validation(
                 "domain",

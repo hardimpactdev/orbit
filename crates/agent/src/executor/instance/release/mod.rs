@@ -36,7 +36,6 @@ use node::{Node, Paths};
 /// Params of a production `instance.deploy` or `instance.rollback`. The `.env` content is a secret: it never reaches a
 /// log, a progress report, an error or the journal.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ReleaseParams {
     flavor: String,
     pub instance_id: u64,
@@ -80,7 +79,6 @@ pub struct ReleaseParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RouteSpec {
     pub domain: String,
     pub publication: String,
@@ -198,7 +196,6 @@ pub fn rollback(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct InstanceParams {
     #[serde(default)]
     flavor: Option<String>,
@@ -245,7 +242,6 @@ pub fn release_read(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct EnvironmentParams {
     flavor: String,
     instance_id: u64,
@@ -258,7 +254,6 @@ struct EnvironmentParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProcessRef {
     process_id: u64,
     name: String,
@@ -366,7 +361,7 @@ mod tests {
         }
         let mut p = params();
         p["extra"] = json!(1);
-        assert!(parse::<ReleaseParams>(&p).is_err());
+        assert!(parse::<ReleaseParams>(&p).is_ok());
     }
 
     #[test]

@@ -19,7 +19,6 @@ const MAX_FILE: u64 = 256 * 1024;
 
 /// Params of `project.source`.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SourceParams {
     project_id: u64,
     repository_url: String,

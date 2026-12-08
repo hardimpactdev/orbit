@@ -220,15 +220,6 @@ pub(super) async fn import(
     };
     let import = uuid::Uuid::new_v4().simple().to_string();
     let object = format!("{import}{}", if gzip { ".sql.gz" } else { ".sql" });
-    // The agent reads the dump through the object relay: an older agent reads JetStream itself, which its NATS user
-    // may not.
-    let features = state.features(&server.node);
-    if !features.has(orbit_proto::feature::OBJECT_NODE_BUCKETS) {
-        return Err(ApiError::conflict(
-            crate::heartbeats::AGENT_OUTDATED,
-            features.outdated(orbit_proto::feature::OBJECT_NODE_BUCKETS),
-        ));
-    }
     let bucket = orbit_proto::object::in_bucket(&state.subject_prefix, &server.node);
     if let Err(err) = crate::objects::put_for_node(&state, &server.node, &object, &mut upload).await
     {
@@ -458,24 +449,6 @@ mod tests {
                 crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
             );
         })
-    }
-
-    /// The node reads the dump through the object relay, which an agent from before it does not: the import is refused
-    /// before the dump is stored.
-    #[laravel::test(app = flaky_reads_app)]
-    async fn an_import_to_an_old_agent_is_refused(app: Application) {
-        let s = state(&app).await;
-        super::super::sql::tests::active_database().await;
-        s.bus.agent().unwrap().as_old_agent();
-        let res = s
-            .app
-            .request(Method::POST, "/api/v1/database-connections/shop/import")
-            .token("t")
-            .body(&b"SELECT 1;"[..])
-            .await;
-        assert_eq!(res.status(), StatusCode::CONFLICT, "{}", res.text());
-        assert!(res.text().contains("node.agent_outdated"), "{}", res.text());
-        assert!(!busy(&ddb::get_database("shop").await.unwrap().unwrap()));
     }
 
     /// One failed read neither ends the import nor lets go of the load the agent still runs.

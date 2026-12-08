@@ -45,7 +45,6 @@ const STEP_RECORDS: &str = "/srv/workspace/.git/orbit-deploy-steps/done";
 
 /// Params of `instance.create`.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CreateParams {
     instance_id: u64,
     instance_name: String,
@@ -87,7 +86,6 @@ struct CreateParams {
 
 /// Params of `instance.deploy`.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DeployParams {
     instance_id: u64,
     instance_name: String,
@@ -239,7 +237,6 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 /// Params of `instance.setup`.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SetupParams {
     instance_id: u64,
     instance_name: String,
@@ -269,7 +266,6 @@ pub fn setup(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 /// Params of `instance.source_read`.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SourceParams {
     instance_id: u64,
 }

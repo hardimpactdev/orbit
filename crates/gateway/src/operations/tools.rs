@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use orbit_proto::{Heartbeat, InstallOutcome, action, feature};
+use orbit_proto::{Heartbeat, InstallOutcome, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -26,7 +26,6 @@ use crate::{
         self, Operation,
         tools::{self as tdb, Intent, Tool},
     },
-    heartbeats::Features,
 };
 
 /// Operation kinds.
@@ -59,9 +58,8 @@ pub fn error_code(error: &str) -> &str {
 
 /// The input an agent action takes for `tool`: the Tool, its repository with the login, the
 /// repository's owned packages, and a release pin. `removing` leaves the Tool out of its
-/// repository's packages; a write keeps it in. An agent that does not take a dependent's `flavor` (`features`) gets no
-/// Process of a production release to check, as it never did: the write does not restart those.
-pub async fn input(features: &Features, tool: &Tool, removing: bool) -> Result<Value, String> {
+/// repository's packages; a write keeps it in.
+pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
     let (repository, mut packages) = match tool.apt_repository_id {
         Some(id) => {
             let repo = tdb::get_repository(id)
@@ -92,7 +90,6 @@ pub async fn input(features: &Features, tool: &Tool, removing: bool) -> Result<V
             .await
             .map_err(db_err)?
             .into_iter()
-            .filter(|p| p.get("flavor").is_none() || features.has(feature::DEPENDENT_FLAVOR))
             .collect::<Vec<_>>(),
     });
     if let Some(release) = &tool.release {
@@ -126,15 +123,7 @@ pub async fn write(
         action::TOOL_UPDATE
     };
     let res = match require_online(&state, &tool.node).await {
-        Ok(()) => {
-            send_action(
-                &state,
-                &tool.node,
-                kind,
-                input(&state.features(&tool.node), &tool, false).await?,
-            )
-            .await
-        }
+        Ok(()) => send_action(&state, &tool.node, kind, input(&tool, false).await?).await,
         Err(e) => Err(e),
     };
     let res = match res {
@@ -245,7 +234,7 @@ pub async fn remove(state: AppState, id: i64, claim: Claim) -> JobResult {
                 &state,
                 &tool.node,
                 action::TOOL_REMOVE,
-                input(&state.features(&tool.node), &tool, true).await?,
+                input(&tool, true).await?,
             )
             .await
         }
@@ -262,11 +251,11 @@ pub async fn remove(state: AppState, id: i64, claim: Claim) -> JobResult {
 
 /// The `tool.converge` params for `tools`: each Tool's input, and the repositories they come from
 /// first.
-pub async fn converge_params(features: &Features, tools: &[Tool]) -> Result<Value, String> {
+pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
     let mut inputs = Vec::new();
     let mut repositories: Vec<Value> = Vec::new();
     for tool in tools {
-        let input = input(features, tool, false).await?;
+        let input = input(tool, false).await?;
         if let Some(id) = tool.apt_repository_id
             && !repositories.iter().any(|r| r["id"] == json!(id))
         {
@@ -309,7 +298,7 @@ pub async fn converge_tools(
         state,
         node,
         action::TOOL_CONVERGE,
-        converge_params(&state.features(node), tools).await?,
+        converge_params(tools).await?,
         order,
     )
     .await;
@@ -505,7 +494,6 @@ mod tests {
             sha256: None,
             install,
             seal_key: String::new(),
-            features: Vec::new(),
         }
     }
 

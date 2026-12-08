@@ -22,7 +22,6 @@ use orbit_host::{
 };
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Params {
     instance_id: u64,
     /// The application folder, which holds `.env`.
@@ -346,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn params_refuse_line_breaks_and_unknown_fields() {
+    fn params_refuse_line_breaks_and_ignore_unknown_fields() {
         let ctx_free = |params: Value| -> Result<(), String> {
             let p: Params = parse(&params)?;
             dotenv_check(&p.set, &[])
@@ -359,7 +358,7 @@ mod tests {
         assert!(
             ctx_free(json!({"instance_id": 1, "application": "/srv/workspace",
             "set": [], "other": []}))
-            .is_err()
+            .is_ok()
         );
     }
 }

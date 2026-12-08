@@ -106,7 +106,6 @@ pub(super) fn install(s: &Settings, project: &str, name: &str, token: &str) -> R
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TokenParams {
     instance_id: u64,
     github_token: String,

@@ -52,7 +52,6 @@ fn power(s: &Settings) -> Result<&'static Power, String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SleepParams {
     instance_id: u64,
     /// Whether Caddy publishes a wake site for the Instance. Only then must its loaded configuration send a marked
@@ -94,7 +93,6 @@ pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WakeParams {
     instance_id: u64,
     /// Whether the Instance serves web traffic; without it the wake does not wait for the web port.
@@ -313,7 +311,6 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ActivityParams {
     instance_ids: Vec<u64>,
 }
@@ -417,7 +414,9 @@ mod tests {
         assert!(parse::<WakeParams>(&json!({"instance_id": 3})).unwrap().web);
         let p: WakeParams = parse(&json!({"instance_id": 3, "address": "10.253.0.30"})).unwrap();
         assert_eq!(p.address.as_deref(), Some("10.253.0.30"));
-        assert!(parse::<WakeParams>(&json!({"instance_id": 3, "extra": 1})).is_err());
+        // A field this agent does not know is ignored: a Gateway with a newer order shape still wakes it.
+        assert!(parse::<WakeParams>(&json!({"instance_id": 3, "extra": 1})).is_ok());
+        assert!(parse::<SleepParams>(&json!({"instance_id": 3, "extra": 1})).is_ok());
         let probe = |v: Value| parse::<WakeParams>(&v).unwrap().probe();
         assert_eq!(probe(json!({"instance_id": 3})), WebProbe::Required);
         assert_eq!(

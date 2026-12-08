@@ -240,9 +240,6 @@ async fn write(
         "replace": force,
     });
     if !remove.is_empty() {
-        state
-            .features(&i.node)
-            .require(orbit_proto::feature::SYNC_ENVIRONMENT_REMOVE)?;
         params["remove"] = json!(remove);
     }
     let out = match step {

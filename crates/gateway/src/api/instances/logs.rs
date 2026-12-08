@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use laravel::{container::Inject, routing::Router};
-use orbit_proto::{action, feature};
+use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -56,13 +56,6 @@ async fn logs(
     let p = project_of(&i).await?;
     let app = application(&i, &p);
     let values = redact::values(Some(&i.environment));
-    let features = state.features(&i.node);
-    if i.is_production() && !features.has(feature::LOGS_FLAVOR) {
-        return Err(ApiError::conflict(
-            crate::heartbeats::AGENT_OUTDATED,
-            features.outdated(feature::LOGS_FLAVOR),
-        ));
-    }
     if q.follow == Some(true) {
         let mut source = log_params(&i, &app);
         source["type"] = json!("instance");

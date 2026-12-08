@@ -66,7 +66,6 @@ pub(super) fn foreign_state(name: &str, id: u64) -> bool {
 
 /// What the Gateway sends for the Instance's server.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Conn {
     /// The node's private address the proxy listens on.
     pub listen: Ipv4Addr,
@@ -633,7 +632,6 @@ fn issue(project: &str, name: &str, id: u64, args: &[&str]) -> Result<Issued, St
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct IssueParams {
     instance_id: u64,
     /// The session's subject, one per held session, so a resent order never leaves two.
@@ -678,7 +676,6 @@ pub fn session_issue(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RevokeParams {
     instance_id: u64,
     /// The subjects of the sessions to revoke: the Gateway knows each held session by the subject it issued it under, also

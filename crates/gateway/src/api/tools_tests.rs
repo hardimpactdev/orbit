@@ -295,10 +295,7 @@ async fn a_tool_a_process_runs_is_not_removed(app: Application) {
     .await;
     assert_eq!(shown["data"]["processes"], json!([process.id]));
     // The agent restarts and checks the Processes that run the Tool after a change.
-    let input =
-        crate::operations::tools::input(&crate::heartbeats::Features::all("n1"), &tool, false)
-            .await
-            .unwrap();
+    let input = crate::operations::tools::input(&tool, false).await.unwrap();
     assert_eq!(
         input["processes"],
         json!([{"process_id": process.id, "name": "p"}])
@@ -497,10 +494,9 @@ async fn apt_repositories_keep_their_login_secret_and_their_rules(app: Applicati
 
     // tool.converge publishes the repository first, with its login and owned packages.
     let gh = tdb::find("n1", "apt", "gh").await.unwrap().unwrap();
-    let params =
-        crate::operations::tools::converge_params(&crate::heartbeats::Features::all("n1"), &[gh])
-            .await
-            .unwrap();
+    let params = crate::operations::tools::converge_params(&[gh])
+        .await
+        .unwrap();
     assert_eq!(
         params["repositories"][0]["repository"]["name"],
         "github-cli"
@@ -852,10 +848,7 @@ async fn a_constraint_is_checked_kept_and_sent(app: Application) {
     finished(&state, answer["data"]["id"].as_str().unwrap()).await;
     let jq = tdb::find("n1", "apt", "jq").await.unwrap().unwrap();
     assert_eq!(jq.version_constraint.as_deref(), Some("^1.7"));
-    let input =
-        crate::operations::tools::input(&crate::heartbeats::Features::all("n1"), &jq, false)
-            .await
-            .unwrap();
+    let input = crate::operations::tools::input(&jq, false).await.unwrap();
     assert_eq!(input["version_constraint"], "^1.7");
     assert!(
         crate::converge::desired_tool(&jq)
@@ -977,10 +970,7 @@ async fn a_tool_write_sends_each_process_health_check(app: Application) {
     db::processes::set_state(pid, "active", None, None, Utc::now())
         .await
         .unwrap();
-    let input =
-        crate::operations::tools::input(&crate::heartbeats::Features::all("n1"), &jq, false)
-            .await
-            .unwrap();
+    let input = crate::operations::tools::input(&jq, false).await.unwrap();
     assert_eq!(
         input["processes"],
         json!([{"process_id": pid, "name": "checked",
@@ -1145,33 +1135,12 @@ async fn dependent_processes_are_live_ones_with_production_flavor(app: Applicati
         ids.push(p.id);
     }
 
-    let input =
-        crate::operations::tools::input(&crate::heartbeats::Features::all("n1"), &jq, false)
-            .await
-            .unwrap();
+    let input = crate::operations::tools::input(&jq, false).await.unwrap();
     assert_eq!(
         input["processes"],
         json!([
             {"process_id": ids[0], "name": "dev-worker", "instance_id": dev.id},
             {"process_id": ids[1], "name": "prod-live-worker", "instance_id": prod_live.id, "flavor": "production"},
         ])
-    );
-    // An agent from before the dependent's `flavor` gets no Process of a production release: it would refuse the
-    // whole write, and the converge that updates it.
-    let old =
-        crate::operations::tools::input(&crate::heartbeats::Features::of("n1", None), &jq, false)
-            .await
-            .unwrap();
-    assert_eq!(
-        old["processes"],
-        json!([{"process_id": ids[0], "name": "dev-worker", "instance_id": dev.id}])
-    );
-    assert_eq!(
-        crate::bus::fake::old_agent::refusal(orbit_proto::action::TOOL_UPDATE, &old),
-        None
-    );
-    assert!(
-        crate::bus::fake::old_agent::refusal(orbit_proto::action::TOOL_UPDATE, &input).is_some(),
-        "the old agent refuses the production flavor"
     );
 }

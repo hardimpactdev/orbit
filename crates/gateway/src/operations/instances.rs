@@ -503,9 +503,6 @@ async fn seed_archive_on_node(
     node: &str,
     archive: Value,
 ) -> Result<Value, String> {
-    state
-        .features(node)
-        .require(orbit_proto::feature::OBJECT_NODE_BUCKETS)?;
     let name = archive["name"]
         .as_str()
         .ok_or("seed_archive: no name")?
@@ -568,7 +565,7 @@ async fn create_phases(
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
                 "steps": steps,
                 "web": web(&i, &p),
-                "processes": jobs::instance_params(&state.features(&i.node), &plan.records, plan.dev.as_ref()),
+                "processes": jobs::instance_params(&plan.records, plan.dev.as_ref()),
                 "seed": i.is_default(),
                 "seed_archive": seed_archive,
                 "conn": conn,
@@ -939,7 +936,7 @@ async fn deploy_default(
                 "application": application(&i, &p),
                 "steps": steps,
                 "web": web(&i, &p),
-                "processes": jobs::instance_params(&state.features(&i.node), &plan.records, plan.dev.as_ref()),
+                "processes": jobs::instance_params(&plan.records, plan.dev.as_ref()),
             });
             let answer = async {
                 let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
@@ -1518,7 +1515,6 @@ mod tests {
         // The stored spec keeps no projected key; the unit renders them.
         assert!(def_plan.records[0].spec.get("environment").is_none());
         let rendered = jobs::instance_params(
-            &crate::heartbeats::Features::all("n"),
             &def_plan.records,
             Some(&jobs::DevProjection::planned(
                 &def_target,
@@ -1574,7 +1570,6 @@ mod tests {
             .find(|r| r.name == "vite")
             .expect("copy gets vite preset");
         let rendered = jobs::create_params(
-            &crate::heartbeats::Features::all("n"),
             vite_rec,
             true,
             Some(&jobs::DevProjection::planned(

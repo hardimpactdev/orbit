@@ -5,7 +5,7 @@
 //! the Gateway's runtime activation endpoint. Both actions are safe to repeat: the agent holds one lock per Instance.
 
 use chrono::Utc;
-use orbit_proto::{action, feature};
+use orbit_proto::action;
 use serde_json::{Value, json};
 
 use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
@@ -15,7 +15,6 @@ use crate::{
         instances::{self as idb, Instance, power},
         projects as pdb,
     },
-    heartbeats::Features,
 };
 
 pub const SLEEP: &str = "instance.sleep";
@@ -40,17 +39,15 @@ async fn serves_web(i: &Instance) -> Result<bool, String> {
 }
 
 /// The agent's `instance.wake` params. `address` is the container's recorded upstream: a wake that boots the container
-/// reserves it on the NIC first, so the site keeps reaching it. An agent that does not take it (`features`) wakes
-/// without that reservation.
+/// reserves it on the NIC first, so the site keeps reaching it.
 pub async fn wake_params(
-    features: &Features,
     i: &Instance,
     ready_seconds: u64,
     address: Option<&str>,
 ) -> Result<Value, String> {
     let mut params =
         json!({"instance_id": i.id, "web": serves_web(i).await?, "ready_seconds": ready_seconds});
-    if let Some(address) = address.filter(|_| features.has(feature::WAKE_ADDRESS)) {
+    if let Some(address) = address {
         params["address"] = json!(address);
     }
     Ok(params)
@@ -60,21 +57,17 @@ pub async fn wake_params(
 /// app Route): only then must Caddy's loaded configuration send a marked visit to the wake handler before the sleep.
 /// An Instance without one (a package, or a copy without a domain) has no visit to wake it, so the agent skips that
 /// check (Orbit's `InstanceSleep` `route`). `address` is the container's recorded upstream, which the sleep reserves on
-/// the NIC, so a container the sleep stops boots with it again. Each goes only to an agent that takes it (`features`),
-/// and `route` only when false: an agent checks the wake handler without it.
-pub async fn sleep_params(features: &Features, i: &Instance) -> Result<Value, String> {
+/// the NIC, so a container the sleep stops boots with it again. `route` goes only when false: the agent checks the wake
+/// handler without it.
+pub async fn sleep_params(i: &Instance) -> Result<Value, String> {
     let route = crate::db::routes::publishes_wake(i.id)
         .await
         .map_err(db_err)?;
     let mut params = json!({"instance_id": i.id});
-    if !route && features.has(feature::SLEEP_ROUTE) {
+    if !route {
         params["route"] = json!(false);
     }
-    if let Some(address) = i
-        .address
-        .as_deref()
-        .filter(|_| features.has(feature::SLEEP_ADDRESS))
-    {
+    if let Some(address) = i.address.as_deref() {
         params["address"] = json!(address);
     }
     Ok(params)
@@ -93,7 +86,7 @@ pub async fn sleep(state: AppState, id: i64) -> JobResult {
     }
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
-    let params = sleep_params(&state.features(&i.node), &i).await?;
+    let params = sleep_params(&i).await?;
     let res = if load_step(STEP_SLEEP_ROUTE).await?.is_some() {
         send_step(
             &state,
@@ -180,13 +173,7 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
             &i.node,
             action::INSTANCE_WAKE,
             "rollback-wake",
-            wake_params(
-                &state.features(&i.node),
-                &i,
-                READY_SECONDS,
-                i.address.as_deref(),
-            )
-            .await?,
+            wake_params(&i, READY_SECONDS, i.address.as_deref()).await?,
         )
         .await;
         match woken {
@@ -203,13 +190,7 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
 pub async fn wake(state: AppState, id: i64) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
-    let params = wake_params(
-        &state.features(&i.node),
-        &i,
-        READY_SECONDS,
-        i.address.as_deref(),
-    )
-    .await?;
+    let params = wake_params(&i, READY_SECONDS, i.address.as_deref()).await?;
     let out = wake_rendered(&state, &i, params, None, "wake-dev-env").await?;
     idb::set_power(id, power::AWAKE, Utc::now())
         .await
@@ -222,9 +203,6 @@ pub async fn wake(state: AppState, id: i64) -> JobResult {
 /// marker (`hold_marker`), so Caddy keeps sending visits to the wake handler while the units render; a second wake of
 /// the running container then checks the web and removes the marker. A failed render leaves the marker. With `step`,
 /// the wakes are the steps `<step>` and `<step>-release`. Answers the first wake's receipt.
-///
-/// An agent that does not take `hold_marker` wakes once, then the units render: a visit may reach a unit rendered for
-/// the old domain until its render ends, and a failed render leaves the Instance recorded asleep but serving.
 pub(crate) async fn wake_rendered(
     state: &AppState,
     i: &Instance,
@@ -245,11 +223,6 @@ pub(crate) async fn wake_rendered(
         }
         None => send_action(state, &i.node, action::INSTANCE_WAKE, params).await,
     };
-    if !state.features(&i.node).has(feature::WAKE_HOLD_MARKER) {
-        let out = send("", params).await?;
-        super::processes::render_stale_units(state, i, render_prefix).await?;
-        return Ok(out);
-    }
     let mut held = params.clone();
     held["hold_marker"] = json!(true);
     let out = send("", held).await?;
@@ -273,11 +246,7 @@ pub async fn ensure_awake(
     }
     require_online(state, &i.node).await?;
     let mut params = json!({"instance_id": i.id, "web": false});
-    if let Some(address) = i
-        .address
-        .as_deref()
-        .filter(|_| state.features(&i.node).has(feature::WAKE_ADDRESS))
-    {
+    if let Some(address) = i.address.as_deref() {
         params["address"] = json!(address);
     }
     let prefix = step.map_or_else(|| "wake-dev-env".to_owned(), |s| format!("{s}-dev-env"));

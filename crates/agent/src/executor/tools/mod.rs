@@ -85,7 +85,6 @@ pub fn write_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
 
 /// One Tool as an action names it.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ToolInput {
     /// The Gateway's Tool id; echoed in `tool.converge` results.
     #[serde(default)]
@@ -322,7 +321,6 @@ pub fn apt_repository_add_action(ctx: &Context, params: &Value) -> Result<Value,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RemoveRepositoryInput {
     pub name: String,
 }
@@ -335,7 +333,6 @@ pub fn apt_repository_remove_action(ctx: &Context, params: &Value) -> Result<Val
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ConvergeInput {
     #[serde(default)]
     pub repositories: Vec<RepositoryInput>,

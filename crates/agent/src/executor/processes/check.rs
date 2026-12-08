@@ -204,7 +204,6 @@ pub fn run_health<P: Programs>(programs: &mut P, command: &[String]) -> Result<(
 /// A Process the Gateway names as a user of a Tool: its systemd unit on the node, in a
 /// development Instance container, or in a production Instance's live release (`flavor: "production"`).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Dependent {
     #[serde(default)]
     pub instance_id: Option<u64>,

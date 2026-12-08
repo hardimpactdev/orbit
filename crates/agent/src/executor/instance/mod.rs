@@ -173,7 +173,6 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
 // ---- instance.create ----
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Environment {
     content: String,
     #[serde(default)]
@@ -181,7 +180,6 @@ struct Environment {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Source {
     instance_id: u64,
     snapshot: String,
@@ -689,7 +687,6 @@ fn mail_path(
 // ---- instance.mailpit_setup ----
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MailpitSetupParams {
     instance_id: u64,
     /// The application folder, which holds `.env`.
@@ -760,7 +757,6 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
 // ---- instance.destroy ----
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DestroyParams {
     instance_id: u64,
     /// The Project's teardown steps, run in order before the container goes. Their commands are secrets.
@@ -1116,8 +1112,12 @@ mod tests {
     }
 
     #[test]
-    fn params_refuse_unknown_members() {
-        let err = parse::<DestroyParams>(&json!({"instance_id": 1, "x": 1})).unwrap_err();
+    fn params_ignore_unknown_members_but_steps_refuse_them() {
+        assert!(parse::<DestroyParams>(&json!({"instance_id": 1, "x": 1})).is_ok());
+        let err = parse::<DestroyParams>(&json!({"instance_id": 1, "teardown_steps": [
+            {"name": "a", "command": "true", "timeout_seconds": 5, "shell": "zsh"}
+        ]}))
+        .unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
     }
 }

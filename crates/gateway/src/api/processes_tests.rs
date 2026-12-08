@@ -889,14 +889,9 @@ async fn create_records_a_docker_process_with_orbits_fields(app: Application) {
         Some(&json!({"command": ["/bin/true"], "timeout_seconds": 15}))
     );
     assert!(
-        crate::operations::processes::create_params(
-            &crate::heartbeats::Features::all("n1"),
-            &checked,
-            true,
-            None,
-        )
-        .get("health_check")
-        .is_none(),
+        crate::operations::processes::create_params(&checked, true, None,)
+            .get("health_check")
+            .is_none(),
         "agent CreateInput rejects unknown fields"
     );
 

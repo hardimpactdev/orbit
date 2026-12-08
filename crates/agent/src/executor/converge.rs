@@ -25,7 +25,6 @@ use super::{Context, role, roles};
 use crate::observer::state::observe;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DatabaseServer {
     slug: String,
     driver: String,
@@ -36,14 +35,12 @@ struct DatabaseServer {
 
 /// A development Instance on the node and the address the Gateway records as its upstream.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct DevInstance {
     id: u64,
     address: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Params {
     roles: Vec<String>,
     #[serde(default)]
@@ -239,13 +236,13 @@ mod tests {
     }
 
     #[test]
-    fn refuses_unknown_roles_and_fields() {
+    fn refuses_unknown_roles_and_ignores_unknown_fields() {
         let ctx = ctx();
         assert_eq!(
             converge(&ctx, &json!({"roles": ["nope"]})).unwrap_err(),
             "unknown role: nope"
         );
-        assert!(converge(&ctx, &json!({"roles": [], "base": true})).is_err());
+        assert!(converge(&ctx, &json!({"roles": [], "base": true})).is_ok());
         assert!(converge(&ctx, &json!({})).is_err());
     }
 }

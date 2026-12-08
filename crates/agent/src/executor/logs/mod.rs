@@ -72,7 +72,7 @@ pub fn valid_stream_id(id: &str) -> bool {
 /// A stream's source as the Gateway names it. The agent resolves it to what it reads; the Gateway never names a path
 /// on the node.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum Named {
     /// An Instance's application log: a development container's, or a production Instance's live release's.
     Instance {
@@ -89,7 +89,6 @@ enum Named {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Entry {
     id: String,
     lines: u64,
@@ -177,7 +176,6 @@ pub fn streams_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct InstanceLogsParams {
     instance_id: u64,
     application: String,
