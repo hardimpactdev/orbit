@@ -1,19 +1,25 @@
 # shellcheck shell=bash
 # Copied from orbit-omega-panel-old scripts/mig-slots.sh. The slot folder is the weekend's, so Omega and migration builds share
 # the host's 2 cargo slots.
-# The per-host cargo semaphore: at most MIG_CARGO_SLOTS (default 2) cargo builds or tests at once on a host, as flock slots
-# in $MIG_SLOT_DIR (default /var/lib/orbit-migration/cargo-slots, else ~/.cache/mig-cargo-slots). Sourced by dev/fanout/fanout-build.sh
-# and dev/fanout/fanout-common.sh (the runtime build). A slot is held by an open file descriptor: it goes when the
-# holder exits, however it exits.
+# The per-host cargo semaphore: at most MIG_CARGO_SLOTS (default 3 on >=12-core hosts, else 2) cargo builds or tests
+# at once on a host, as flock slots in $MIG_SLOT_DIR (default /var/lib/orbit-migration/cargo-slots, else
+# ~/.cache/mig-cargo-slots). Sourced by dev/cargo.sh, dev/fanout/fanout-build.sh and dev/fanout/fanout-common.sh
+# (the runtime build). A slot is held by an open file descriptor: it goes when the holder exits, however it exits.
 #
 #   mig_slot_acquire <label>   waits for a free slot (printing who holds them), sets MIG_SLOT_FD and MIG_SLOT
 #   mig_slot_release           closes it
 #   mig_guard_or_refuse <host> exits 11 with the guard's reason when dev/fanout/fanout-guard.sh says pause
 
-MIG_CARGO_SLOTS="${MIG_CARGO_SLOTS:-2}"
+if [ -z "${MIG_CARGO_SLOTS:-}" ]; then
+  _mig_cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  if [ "$_mig_cores" -ge 12 ] 2>/dev/null; then MIG_CARGO_SLOTS=3; else MIG_CARGO_SLOTS=2; fi
+  unset _mig_cores
+fi
 if [ -z "${MIG_SLOT_DIR:-}" ]; then
+  _mig_slot_home="${MIG_REAL_HOME:-${HOME:-}}"
   if [ -d /var/lib/orbit-migration ] && [ -w /var/lib/orbit-migration ]; then MIG_SLOT_DIR=/var/lib/orbit-migration/cargo-slots
-  else MIG_SLOT_DIR="$HOME/.cache/mig-cargo-slots"; fi
+  else MIG_SLOT_DIR="$_mig_slot_home/.cache/mig-cargo-slots"; fi
+  unset _mig_slot_home
 fi
 # Sourcing again (the fixture check inside a held release build) must keep the held slot, or the holder waits for a second
 # slot while holding the first: two such holders deadlock the host's two slots.

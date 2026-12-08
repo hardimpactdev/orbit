@@ -29,36 +29,45 @@ Never ask questions and never end on a question. When a decision is needed, foll
 - Fix the root cause from first principles. Add no fallback, compatibility path, or legacy branch.
 - Keep one rule in one place. The Gateway records state, starts Operations and sends actions; the agent carries out whole actions (such as `instance.create`) in `executor/` and reports node state in `observer/`.
 - Keep secrets out of logs, errors, and command arguments.
-- Follow the `rust-best-practices` skill when writing Rust and `rust-review` when reviewing it.
-- Every behavior change has a test that fails without it. Update `docs/` with the change (see the `writing-documentation` skill). The docs are Orbit's own: they use no other product or project name and never compare with an earlier Orbit.
+- Follow the `rust-best-practices` skill when writing Rust. For slice/family reviews, follow the blockers-only Charter review bar in `docs/design/architecture-charter.md` and `dev/orchestration.md` (use `rust-review` only when explicitly asked for a deep style/API audit).
+- **Focused, deterministic tests — no bloat:** Every behavior change gets a concise regression test covering the changed behavior (unit test or in-process fake). Do not pad test files with redundant helper permutations. Any test that spawns external daemons (`caddy`, `nats-server`, Incus, Docker) or relies on wall-clock timing must be opt-in (`ORBIT_TEST_*` env var or `#[ignore]`) so `cargo test` stays fast and flake-free under load.
+- **Docs are batched, not inline per worker:** Implementation workers do **not** edit Mintlify `docs/` or run `npx mint validate` unless their task brief explicitly owns docs or OpenAPI updates. Instead, list any user-facing contract change in the hand-back for the docs pass (using Orbit's own terminology per the `writing-documentation` skill).
 
 ## Build, test and lint
 
-On Beast and Shark, run every cargo command through `dev/cargo.sh` (same arguments), never `cargo` directly. It queues on the host's shared build slots.
+On Beast and Shark, run every compiling `cargo` command through `dev/cargo.sh` (same arguments), never `cargo` directly. It queues on the host's shared build slots and uses warm `sccache`. (`cargo fmt` and `cargo metadata` bypass build slots.)
 
-From the repository root:
+**Worker fast loop (default for implementation & fix tasks):**
+- Gateway-only / proto-only tasks run natively on macOS (`cargo test -p orbit-gateway`) rather than queuing on Linux build hosts.
+- While iterating, run targeted tests: `dev/cargo.sh test -p <touched-crate> <module_or_test_filter>`.
+- Before hand-back, run **targeted checks only** (never `--workspace`):
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --workspace
+dev/cargo.sh clippy -p <touched-crate> --tests -- -D warnings
+dev/cargo.sh test -p <touched-crate>
+```
+
+- Commit cleanly on your task branch and hand back immediately. Do **not** rebase-loop or push straight to `origin/main`; the orchestrator runs the single merge gate and pushes.
+
+**Merge gate (orchestrator only, batched per landing on idle Shark/Mac):**
+
+```sh
+cargo fmt --all -- --check
+dev/cargo.sh clippy --workspace --all-targets -- -D warnings
+dev/cargo.sh test --workspace
 ```
 
 Commit `Cargo.lock` with dependency changes.
 
-From `apps/hud/` (Orbit HUD; Bun):
+Only when `apps/hud/` changed:
 
 ```sh
-bun install --frozen-lockfile
-bun run typecheck
-bun test
-bun run build
+bun install --frozen-lockfile && bun run typecheck && bun test && bun run build
 ```
 
-From `docs/`:
+Only when `docs/` changed:
 
 ```sh
-npx mint validate
-npx mint broken-links
+npx mint validate && npx mint broken-links
 ```

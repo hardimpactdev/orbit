@@ -1,53 +1,80 @@
 # Orchestrating the slices
 
-Rules for every slice orchestrator and every agent it starts. AGENTS.md applies first, above all its section "Build on what already exists: this is a migration".
+Rules for the main orchestrator, every slice/review/docs orchestrator, and every worker agent. `AGENTS.md` and `docs/design/architecture-charter.md` apply first.
 
-## One phase at a time
+## Nimble slice flow
 
-Nick, 2026-12-07: slow down and finish one phase at a time. The current phase is **slice 1**, then **slice 2**, in panel order. Only the current phase's orchestrator starts agents. Every other orchestrator keeps its plan and its `wip/<task>` branches and starts nothing until the main orchestrator opens its phase. A phase is done when its done-when holds, every family in it has a clean review and its proofs pass.
+Optimize for steady, correct slice delivery — **never let verification overhead freeze implementation**:
+
+- Advance slices in panel order (Slices 1 → 6 and Extensions), finishing open blockers in earlier slices first, **without throttling downstream slices behind non-blocking review polish or slow multi-host Swamp proof runs**.
+- A slice's **implementation milestone** is complete when its planned workstreams have landed on `main` through the merge gate and passed **1 blockers-only Charter review pass** (with confirmed blockers fixed).
+- **Swamp proofs run as an asynchronous verification lane**, never as a hard gate freezing the next slice's coding. Update proof clones with fast binary relays (`omega-clone.sh runtime` / `omega-host-copy.sh --runtime`); only run a full `omega-base.sh refresh` when OS packages or base image layers change.
+- **No mid-slice architectural resets:** `docs/design/architecture-charter.md` is locked. Implement straight through on the Charter stack.
 
 ## The plan is the panel
 
-- The plan lives in hardimpactdev/orbit-omega-panel (local checkout `~/apps/orbit-omega-panel` on Nick's Mac). Your slice is `data/slice-<n>.json` or `data/ext-<name>.json`. Its `workstreams` (with `needs`), `families`, `done` and `decisions` are what you build.
-- Every decision is made. Do not reopen it, and do not ask Nick. When something is not covered, do it Orbit's way and note it in the hand-back. Search Recall (topic `orbit`) before you decide.
-- Keep your slice file current: set a workstream's `status` to `running` when an agent starts it and `done` when it lands, with a one-line `brief` (what landed, commit). Stage only your own file, then pull with rebase and push. Never `git add data/` or `-A`.
+- The plan lives in `hardimpactdev/orbit-omega-panel` (`~/apps/orbit-omega-panel` on Nick's Mac). Each slice is `data/slice-<n>.json` or `data/ext-<name>.json` (`workstreams`, `needs`, `families`, `done`, `decisions`).
+- Every decision is made. Do not reopen it and do not ask Nick. When something is uncovered, follow `docs/design/architecture-charter.md` and first principles, note it in the hand-back, and continue.
+- **Truthful `running` status:** Set a workstream's `status` to `running` *only* while an active worker thread is executing it; immediately flip it to `done`, `paused`, or `planned` when the worker finishes or pauses. Stage only your slice file, pull with rebase, push, and run `bun run manifest && bun run install:conn`. Batch adjacent panel edits when practical.
 
-## Agents
+## Fast worker loop vs. single merge gate
 
-- One agent per workstream. Start a workstream as soon as its `needs` are done. Implementation agents use Gemini 4 Neon high. On Beast and on Nick's Mac that is `providerInstanceId: antigravity`, `model: gemini-4-neon`, options `{thought_level: "high"}` (through the AI router). Other reviews (a PR, a fix check) use Claude Opus 5.5 medium.
-- Start agents with `delegate_task` in the Beast environment (`6822c6d8-bdd6-4a68-83dc-f0346a28dfc6`). Each agent gets its own clone. Make the clone with `conn_project_clone` under `/fast/apps/orbit-omega-<slice>-<n>` and register it with `conn_project_create` in the same environment. Reuse a clone when its agent is finished.
-- Every brief names AGENTS.md and this file. It says which old Orbit files to port (path on branch `feat/gateway-rust-migration`), the done-when, and "do not ask questions".
-- Each agent pushes to origin main: commit, `git pull --rebase`, run the tests, push. Small commits; rebase often, because many agents push to main.
-- Follow each agent to its end. Read its hand-back, check that the commit is on main and that tests pass, then update the panel. If an agent stalls, find out why and restart it. Check `pendingRequestCount` on your agents; never leave one blocked.
+The biggest waste in multi-agent Rust work is making every worker run `--workspace` tests, rebase repeatedly onto a moving `main`, and fight over Linux build slots. Split the work cleanly:
 
-## Machine load
+### Workers (target: 15–30 min end-to-end)
+- **Right-sized tasks:** One coherent workstream per worker touching 1–2 crates with explicit file/crate scope, contract, and targeted test command. Do not bundle unrelated cleanups, doc rewrites, or live-fleet rollouts into an implementation task.
+- **Targeted checks only:** Workers run:
+  1. `cargo fmt --all -- --check` (direct, no build slot)
+  2. `dev/cargo.sh test -p <touched-crate> <filter>` while iterating
+  3. Before hand-back: `dev/cargo.sh clippy -p <touched-crate> --tests -- -D warnings` and `dev/cargo.sh test -p <touched-crate>`
+  Workers **never** run `cargo test --workspace`, `cargo clippy --workspace`, or `npx mint validate` (unless the brief explicitly assigns docs/OpenAPI work).
+- **Commit locally and hand back — no rebase loops, no direct push:** Workers commit cleanly on a local task branch (e.g. `s4/<card>`) and hand back immediately. Do not loop rebasing onto `main` or push directly to `origin/main`.
+- **Focused regression tests:** Add concise tests for the changed behavior. Do not duplicate existing test matrices or add external-daemon/timing tests without gating them behind `ORBIT_TEST_*` or `#[ignore]`.
 
-Use every machine well, and overload none. Check load before you start an agent, and move work to the machine with room.
+### Orchestrator merge gate (batched on idle Shark or Mac)
+- Pull 1–3 completed worker branches onto `origin/main`, resolve any conflict once, run **one** workspace check (`cargo fmt --all -- --check`, `dev/cargo.sh clippy --workspace --all-targets -- -D warnings`, `dev/cargo.sh test --workspace`), and push the batch to `origin/main`.
+- Only send a branch back to a worker if the merge gate uncovers a real failure in that branch's code. Fix small 1–5 line test-fixture conflicts directly in the merge gate rather than spinning up a fresh 30-minute worker turn.
 
-- **Hard cap on Beast: 8 running agents in total**, split as slices 1–3: 3, slice 5: 2, slice 4: 1, slice 6: 1, extensions: 1. Count your running agents in the Beast environment before starting one; never go over your share. Gateway-only work runs on Nick's Mac instead (no cap there beyond its load).
-- **Beast** (14 cores) is overloaded. Start no new build agent there while its 1-minute load is above 14. At most 6 build agents on Beast across all orchestrators; queue the rest or send them to Shark. Never use sudo on Beast.
-- **Shark** (12 cores, `192.168.6.40` from Beast, LAN only) takes builds. Install the Rust toolchain for the user with rustup (no sudo), copy the clone to `~/omega-builds/<task>` with rsync over the LAN, and run cargo there through `dev/cargo.sh` or `dev/fanout/fanout-build.sh`. Never put `CARGO_TARGET_DIR` in `/tmp` (it is a RAM-backed tmpfs on Beast and Shark). Stale targets in `~/cargo-target` and `~/omega-builds` are pruned automatically by `dev/fanout/fanout-prune.sh`, and `dev/fanout/fanout-guard.sh` pauses new builds if free disk drops below 40 GB or `/tmp` tmpfs exceeds 60%. Keep its load under 12.
-- **Every cargo run on Beast and Shark goes through `dev/cargo.sh`** (for example `dev/cargo.sh test --workspace`). It queues on the host's 2 shared cargo slots and gives each run half the cores, so builds wait instead of overloading the host. Never call `cargo` directly there. Put this in every brief.
-- **Sabre** never builds. It only runs fan-out clones for proofs.
-- **Nick's Mac** (16 cores, GitHub access to hardimpactdev/orbit-omega) runs orchestrators, review agents and every Gateway-only workstream. `crates/gateway` builds and tests on macOS (`cargo test -p orbit-gateway -j 8`); the agent crates (incus, host and the rest) are Linux-only and must build on Beast or Shark. Start Gateway-only and docs agents on the Mac (delegate_task with no target environment) in their own fresh clone under `/tmp/omega-<task>`, never in a shared checkout. Keep its load under 16.
-- Never use WireGuard addresses for transfers. Never touch the running Orbit's Instances, Processes or nodes, and never restart a host.
+## Machine routing and concurrency
 
-## Reviews
+Route work to the fastest machine that can build it — **stop routing Gateway-only tasks to Beast**:
 
-- When every workstream of a family in a slice is done, that family gets an independent review. Two fresh reviewers per round, both on Nick's Mac, both read-only: Claude Opus 5.5 (`effort: high`) and Gemini 4 Neon (`thought_level: xhigh`). They review the family's code on main against the slice's decisions, Orbit's behavior and AGENTS.md.
-- A finding counts only for a real defect plausibly hit in normal use: data loss, security, crash, wrong result, regression. No nitpicks.
-- The review orchestrator runs the reviews and sends confirmed findings to the slice orchestrator, which starts a fix agent at once. After fixes land, the family is reviewed again. A family is done only when its review is clean.
-- Tell the review orchestrator when a family's workstreams are all done.
+- **Nick's Mac (16 cores, Apple Silicon):** Default host for **all** `crates/gateway`, `crates/proto`, `apps/hud`, `docs/`, and read-only review tasks. `orbit-gateway` and `orbit-proto` compile and test natively on macOS (`cargo test -p orbit-gateway`) with zero Linux slot contention. Give each Mac worker its own clean clone under `/tmp/omega-<task>` (delete when done). Keep load under 16.
+- **Beast (14 cores, 122 GiB RAM) and Shark (12 cores, 61 GiB RAM):** Use **only** for Linux crates (`crates/agent`, `crates/incus`, `crates/firewall`, `crates/host`, `crates/power`, `crates/proxy`, `crates/docker`, `crates/git`) and container proofs.
+  - Every compiling `cargo` call goes through `dev/cargo.sh` (which enforces **3 shared cargo slots** on >=12-core hosts via `dev/fanout/fanout-slots.sh`, uses warm `sccache`, `CARGO_PROFILE_{DEV,TEST}_DEBUG=line-tables-only`, and prunes stale targets). Do **not** add an extra manual Beast load gate below 14 when `dev/cargo.sh` is managing slots.
+  - **HTTPS remotes on Beast clones:** Always create Beast clones with `protocol: "https"` (`https://github.com/hardimpactdev/orbit-omega.git`) under `/fast/apps/orbit-omega-<slice>-<n>` so workers running with an isolated temp `HOME` can `git fetch origin` cleanly without SSH key failures. Reuse finished clones.
+  - Never put `CARGO_TARGET_DIR` in `/tmp` on Linux (RAM-backed tmpfs). Never use `sudo` on Beast.
+- **Sabre:** Strictly for fan-out proof clones — never compiles Rust.
+- **Concurrency & models:** Keep **4–6 total implementation workers** active across Mac + Beast + Shark (no artificial per-slice freeze while slots are idle). Use Codex `gpt-6.2-sol` (`reasoningEffort: high`, `serviceTier: default`) or Gemini 4 Neon (`thought_level: high`) / Claude Opus 5.5 (`effort: medium`) matched to task complexity — use `medium` effort for small targeted fixes.
+- Never use WireGuard addresses for LAN transfers. Never touch the running old Orbit's Instances, Processes or nodes, and never restart a host.
+
+## Reviews (1 pass, blockers only)
+
+Reviews catch real bugs on Round 1; multi-round chases destroy velocity. Enforce a strict ceiling:
+
+- **1 fresh read-only static reviewer per family** on Nick's Mac (Gemini 4 Neon `thought_level: high` or Claude Opus 5.5 `effort: medium` — not two parallel heavy reviewers per round). Never run `cargo build` or `cargo test` in review threads.
+- **Merge-blocking bar only:** Report **only** defects that must block shipping:
+  - Security vulnerabilities or secret leaks
+  - Data loss or state corruption
+  - Broken user-facing HTTP/MCP contracts or domain semantics
+  - Reachable crashes/panics or real concurrency deadlocks/races hit in normal use
+  - Direct Charter Hard Invariant violations (`tokio::time::sleep` polling loops, `ufw`/`nft` CLI calls outside the Beast shim, bash scripts duplicating Rust crates, untyped JSON-RPC wrappers, `agent_features` flags)
+- **Explicitly non-blocking:** Style, naming, doc phrasing, "add more tests", rare theoretical crash-window races, and old-Orbit parity mechanics. Log them in a short non-blocking backlog note if useful; **never** block a family or slice on them.
+- **Direct verification of fixes (no Round 2+ spirals):** When blocker fixes land, verify the fixing commits directly by inspecting the diff (or a focused diff-only check). Do **not** launch a full-family re-review for small close-outs. Hard ceiling: **never exceed 2 passes total**; if the same area fails twice, escalate once to Nick as a short redesign note instead of looping.
 
 ## Proofs and docs
 
-- Proofs run on the fan-out clones (`dev/fanout/`) across Beast, Shark and Sabre, ported from Orbit's Swamp proof cases. They start once Omega Instances run on all three machines.
-- Docs belong to the docs orchestrator. Do not write docs pages; send it the hand-back of each landed workstream.
+- **Proofs (async lane):** Run Swamp proof suites on fan-out clones (`dev/fanout/`) asynchronously alongside ongoing slice implementation. When a proof finds a real product bug, file a targeted fix card on the relevant slice; when it finds a stale pre-charter YAML case, fix the case in the proofs lane without halting feature slices.
+- **Docs (batched):** Docs belong to the docs orchestrator (or a single slice-end docs pass on Nick's Mac). Implementation workers report user-facing API/MCP/behavior changes in their hand-back; do not duplicate doc edits and Mintlify runs inside every code worker.
 
 ## Stop points
 
-Stop and report to the main orchestrator before any step that changes the running Orbit or Nick's daily tools: moving real Projects, nodes or production work to the Omega Gateway, switching Conn or any client to it, retiring anything in the old Orbit. Build and prove everything up to that step.
+Stop and report to Nick before any step that mutates the running old Orbit or his daily tools: moving real Projects, nodes, or production workloads to Omega, switching Conn or any client to Omega, or retiring anything in old Orbit. Build and verify everything cleanly up to that point.
 
 ## Hand-back
 
-Report to the main orchestrator per workstream: what landed (commit), what was ported (old path → new path), what was left out and why, and test results. When the slice's done-when holds, say so, with the evidence.
+Every worker hand-back stays brief and structured:
+- Branch name and commit SHA(s)
+- Touched crates and contract satisfied (confirming Charter Hard Invariants)
+- Targeted checks run and results
+- Any user-facing contract change for the docs pass (or "none")

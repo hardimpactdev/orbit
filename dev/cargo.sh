@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
 # Run cargo under the host's shared cargo slots, so builds queue instead of overloading the host.
 #
-#   dev/cargo.sh test --workspace
-#   dev/cargo.sh clippy --workspace --all-targets -- -D warnings
+#   dev/cargo.sh test -p orbit-agent <filter>
+#   dev/cargo.sh clippy -p orbit-agent --tests -- -D warnings
 #
-# At most MIG_CARGO_SLOTS (default 2) cargo runs at once per host, shared with dev/fanout and the weekend tooling
-# (dev/fanout/fanout-slots.sh). Each run gets half the host's cores (CARGO_BUILD_JOBS), so two slots fill the host
-# without going over it. Every agent on Beast and Shark runs cargo through this script.
+# At most MIG_CARGO_SLOTS (default 3 on >=12-core hosts, else 2) cargo runs at once per host, shared with dev/fanout
+# (dev/fanout/fanout-slots.sh). Each run gets cores / MIG_CARGO_SLOTS jobs (CARGO_BUILD_JOBS), so builds stay parallel
+# without overloading the host. Every agent on Beast and Shark runs compiling cargo commands through this script.
 #
-# Disk safety on Linux hosts:
+# Disk & build speed hygiene:
 #   - Refuses CARGO_TARGET_DIR inside a tmpfs /tmp (prevents RAM/swap exhaustion).
 #   - Maps builds inside ~/omega-builds/<task> to ~/cargo-target/<task> when CARGO_TARGET_DIR is unset.
-#   - Enables sccache (if installed) and CARGO_INCREMENTAL=0 by default to shrink target dirs.
+#   - Enables sccache (if installed), CARGO_INCREMENTAL=0, and line-tables-only debuginfo for faster dev/test links.
 #   - Runs dev/fanout/fanout-prune.sh --quiet before starting and refuses if free disk < 20 GiB.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# Resolve the login user's real home before sourcing slots so workers with an isolated temp HOME still share
+# cargo slots, toolchain, registry, sccache binary/cache, and ~/omega-builds -> ~/cargo-target mapping.
+real_home="${HOME:-}"
+if command -v getent >/dev/null 2>&1; then
+  passwd_home=$(getent passwd "$(id -u)" 2>/dev/null | awk -F: 'NR==1 {print $6}' || true)
+  [ -n "$passwd_home" ] && real_home="$passwd_home"
+fi
+export MIG_REAL_HOME="${MIG_REAL_HOME:-$real_home}"
 # shellcheck source=dev/fanout/fanout-slots.sh
 . "$here/fanout/fanout-slots.sh"
 
@@ -44,13 +53,6 @@ for arg in "$@"; do
   prev=$arg
 done
 
-# Resolve the login user's real home so workers running with an isolated temp HOME still share
-# the host's toolchain, cargo registry, sccache binary/cache, and ~/omega-builds -> ~/cargo-target mapping.
-real_home="${HOME:-}"
-if command -v getent >/dev/null 2>&1; then
-  passwd_home=$(getent passwd "$(id -u)" 2>/dev/null | awk -F: 'NR==1 {print $6}' || true)
-  [ -n "$passwd_home" ] && real_home="$passwd_home"
-fi
 if [ -n "$real_home" ]; then
   [ -d "$real_home/.cargo" ] && export CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}"
   [ -d "$real_home/.rustup" ] && export RUSTUP_HOME="${RUSTUP_HOME:-$real_home/.rustup}"
@@ -84,6 +86,8 @@ if [ -z "${CARGO_TARGET_DIR:-}" ]; then
 fi
 
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
+export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-line-tables-only}"
 if [ -z "${RUSTC_WRAPPER:-}" ]; then
   sccache_bin=$(command -v sccache 2>/dev/null || true)
   [ -n "$sccache_bin" ] || { [ -x "${HOME:-}/.local/bin/sccache" ] && sccache_bin="$HOME/.local/bin/sccache"; }
