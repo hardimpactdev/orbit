@@ -647,6 +647,12 @@ impl PreviousRun {
     }
 }
 
+/// Whether a container that read `before` runs as before when it reads `now`, after a failed replace put it back
+/// ([`PreviousRun::matches`]): a crash-looping one may run or be between runs, and a paused one comes back stopped.
+pub fn restored_as_before(before: &str, now: &str) -> bool {
+    PreviousRun::of(before).matches(now)
+}
+
 fn restore_run(docker: &NodeSystem, id: &str, previous: PreviousRun) {
     if previous != PreviousRun::Idle {
         let _ = post(docker, &format!("/containers/{id}/start"));

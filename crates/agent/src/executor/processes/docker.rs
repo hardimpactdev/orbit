@@ -478,13 +478,16 @@ pub fn update(
     )) {
         Ok(applied) => applied,
         // The replacement did not read back as ordered, such as a container that exits at once: the replace has put
-        // the previous container back already. Read that it runs as before.
+        // the previous container back already. Read that it runs as before, by the replace's own rule.
         Err(code) if code == READBACK_MISMATCH => {
             if let Some(s) = staged {
                 s.discard(place.environment_dir, input.process_id);
             }
             return Err(match engine.read(&name) {
-                Ok(Some(now)) if now.image == before.image && now.status == before.status => {
+                Ok(Some(now))
+                    if now.image == before.image
+                        && orbit_docker::restored_as_before(&before.status, &now.status) =>
+                {
                     ProcessError::UpgradeRolledBack {
                         detail: format!(
                             "{name} did not run on {} ({code}); it runs {} again",
@@ -871,6 +874,8 @@ mod tests {
         health_runs: RefCell<Vec<(String, Vec<String>)>>,
         /// The code `orbit-docker` refuses the next request with, before any change.
         refuse_with: RefCell<Option<&'static str>>,
+        /// The status the previous container reads after a `refused` replace put it back.
+        restored_as: RefCell<Option<&'static str>>,
     }
 
     struct Fake(Rc<World>);
@@ -929,6 +934,11 @@ mod tests {
                 return Err(code.into());
             }
             if w.refused.borrow().contains(&image) {
+                if let (Some(status), Some(c)) =
+                    (*w.restored_as.borrow(), w.container.borrow_mut().as_mut())
+                {
+                    c.status = status.into();
+                }
                 return Err(READBACK_MISMATCH.into());
             }
             w.log
@@ -1125,6 +1135,43 @@ mod tests {
         );
         assert_eq!(world.container.borrow().as_ref().unwrap().image, OLD);
         assert!(world.log.borrow().ends_with(&["restore".to_string()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The replace stops a crash-looping or paused container before it parks it, and puts it back started (or stopped)
+    /// when the replacement fails its read-back. It then reads as the replace's own rule expects, not as before: a
+    /// crash-looper runs, a paused one has exited. That is a rollback; a running one that comes back exited is not.
+    #[test]
+    fn a_restored_crash_looping_or_paused_container_is_a_rollback() {
+        let dir = std::env::temp_dir().join(format!("orbit-docker-{}", uuid::Uuid::new_v4()));
+        let (prefix, env) = place(&dir);
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        for (before, restored, code) in [
+            ("restarting", "running", "process.upgrade_rolled_back"),
+            ("restarting", "restarting", "process.upgrade_rolled_back"),
+            ("paused", "exited", "process.upgrade_rolled_back"),
+            ("running", "exited", "process.rollback_failed"),
+        ] {
+            let world = Rc::new(World::default());
+            let engine = Fake(world.clone());
+            create(&engine, &place, &input(OLD)).unwrap();
+            world.container.borrow_mut().as_mut().unwrap().status = before.into();
+            world.refused.borrow_mut().push(NEW.into());
+            *world.restored_as.borrow_mut() = Some(restored);
+            let error = update(
+                &engine,
+                &place,
+                &input(NEW),
+                &Counted::default(),
+                Timing::DEFAULT,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), code, "{before} -> {restored}: {error}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

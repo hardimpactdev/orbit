@@ -29,8 +29,8 @@ pub use container::{
     container_ensure, container_names, container_read, container_restart, Container,
 };
 pub use create::{
-    container_meta, container_rename, env_names as container_env_names, update as container_update,
-    ContainerMeta, Held, Update,
+    container_meta, container_rename, env_names as container_env_names, restored_as_before,
+    update as container_update, ContainerMeta, Held, Update,
 };
 pub use image::image_ensure;
 pub use volume::{volume_ensure, volume_names, volume_path};
