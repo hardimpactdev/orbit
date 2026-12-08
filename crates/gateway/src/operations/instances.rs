@@ -30,7 +30,7 @@ use crate::{
         databases as ddb,
         instances::{self as idb, Instance, status},
         projects::{self as pdb, Project},
-        routes as rdb,
+        routes as rdb, websockets as wdb,
     },
 };
 
@@ -784,17 +784,23 @@ async fn plan_attachments(
     Ok(out)
 }
 
-/// The databases attached to a default now, as its deploy sends them: their keys in `.env` with the values stored on
-/// the Instance, and the container's whole access. The node takes them out for the seed it retakes, so seed-<commit>
-/// holds no live credential, and gives them back before the units start. Null for none. Secrets.
+/// The default's database and WebSocket attachment keys and network access. The agent removes them for the seed and
+/// restores them before the units start. Null for an Instance without attachments. Secrets.
 async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, String> {
     let targets = ddb::targets(i.id).await.map_err(db_err)?;
-    if targets.is_empty() {
+    let websocket = wdb::target(i.id).await.map_err(db_err)?.is_some();
+    if targets.is_empty() && !websocket {
         return Ok(Value::Null);
     }
-    let environment: Vec<Value> = targets
+    let mut keys: Vec<String> = targets
         .iter()
         .flat_map(|t| attach::database_keys(&t.prefix))
+        .collect();
+    if websocket {
+        keys.extend(attach::REVERB_KEYS.map(str::to_owned));
+    }
+    let environment: Vec<Value> = keys
+        .into_iter()
         .filter_map(|key| {
             let value = i.environment.get(&key)?;
             Some(json!({"key": key, "value": render_value(value)}))
@@ -1397,6 +1403,112 @@ mod tests {
         ]);
         assert_eq!(best_effort_steps(&steps), json!({"warm": 3}));
         assert_eq!(best_effort_steps(&Value::Null), json!({}));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn default_deploy_detaches_reverb_with_or_without_a_database(app: laravel::Application) {
+        use crate::db::websockets as wdb;
+
+        let s = crate::api::tests::state(&app).await;
+        let now = Utc::now();
+        db::insert_node("dev", "h", &["websocket".into()], now)
+            .await
+            .unwrap();
+        db::set_role("dev", "websocket", "active", now)
+            .await
+            .unwrap();
+        let id =
+            crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", status::ACTIVE)
+                .await;
+        let registry = wdb::create("shop", "shop-id", "shop-key", "test-reverb-secret", now)
+            .await
+            .unwrap()
+            .unwrap();
+        let ws = wdb::get("shop").await.unwrap().unwrap();
+        wdb::record_node(&wdb::NodeRecord {
+            node: "dev".into(),
+            epoch: registry.epoch,
+            revision: registry.revision,
+            address: "10.0.0.1".into(),
+            bridge_address: Some("10.253.0.1".into()),
+            applied_at: now,
+        })
+        .await
+        .unwrap();
+        wdb::set_target(id, ws.id, now).await.unwrap();
+        let mut i = idb::get(id).await.unwrap().unwrap();
+        i.environment.extend(attach::REVERB_KEYS.map(|key| {
+            (
+                key.to_owned(),
+                json!(if key == "REVERB_APP_SECRET" {
+                    "test-reverb-secret"
+                } else {
+                    "value"
+                }),
+            )
+        }));
+
+        let sid = ddb::upsert_server("pg", "pgsql", "dev", "18", 5432, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let did = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "shop-dev",
+                driver: "pgsql",
+                server_id: sid,
+                database: "shop_dev",
+                locale: None,
+                username: "shop_dev",
+                password: "test-db-secret",
+                acl_rules: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for with_db in [false, true] {
+            if with_db {
+                ddb::set_target(id, "DB", did, now).await.unwrap();
+                i.environment.extend([
+                    ("DB_HOST".into(), json!("10.253.0.1")),
+                    ("DB_PORT".into(), json!("5432")),
+                    ("DB_PASSWORD".into(), json!("test-db-secret")),
+                ]);
+            }
+            let detach = deploy_attachments(&s, &i).await.unwrap();
+            let keys = detach["environment"]
+                .as_array()
+                .expect("the seed must detach Reverb");
+            for key in attach::REVERB_KEYS {
+                assert!(
+                    keys.iter().any(|entry| entry["key"] == key),
+                    "{key} with_db={with_db}"
+                );
+            }
+            assert!(
+                keys.contains(&json!({"key": "REVERB_APP_SECRET", "value": "test-reverb-secret"}))
+            );
+            assert_eq!(
+                keys.iter().any(|entry| entry["key"] == "DB_PASSWORD"),
+                with_db
+            );
+            assert_eq!(
+                detach["access"]["hosts"],
+                json!([
+                    {"address": "10.253.0.1", "name": format!("reverb.{}", s.domain_suffix)}
+                ])
+            );
+            let endpoints = detach["access"]["endpoints"].as_array().unwrap();
+            assert!(
+                endpoints.contains(&json!({"address": "10.253.0.1", "port": attach::REVERB_PORT}))
+            );
+            assert_eq!(
+                endpoints.contains(&json!({"address": "10.253.0.1", "port": 5432})),
+                with_db
+            );
+        }
     }
 
     /// A create or clone that fails while its node is offline must not leave a pending Route behind: it fails the Routes

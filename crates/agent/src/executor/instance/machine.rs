@@ -113,7 +113,7 @@ struct DeployParams {
     web: Option<Web>,
     #[serde(default)]
     processes: Vec<Value>,
-    /// The databases attached to the Instance now; none attaches nothing. They stay out of the seed the deploy
+    /// The database and WebSocket attachments. They stay out of the seed the deploy
     /// retakes. Secrets.
     #[serde(default)]
     attachments: Option<super::attach::Attachments>,
@@ -826,7 +826,7 @@ impl Machine for Container<'_> {
         let a = self
             .attachments
             .as_ref()
-            .ok_or("the create attaches no database")?;
+            .ok_or("the Instance has no attachments")?;
         let out = super::attach::apply(&self.ctx.roles, self.id, &self.name, &self.application, a)?;
         if let Some((bytes, owner)) = self.config_cache.take() {
             incus::push_file(
@@ -846,7 +846,7 @@ impl Machine for Container<'_> {
         let a = self
             .attachments
             .as_ref()
-            .ok_or("the create attaches no database")?;
+            .ok_or("the Instance has no attachments")?;
         super::attach::withdraw(&self.ctx.roles, self.id, &self.name, &self.application, a)?;
         let cache = self.config_cache_path();
         if let Some(held) = incus::pull_file(&self.project, &self.name, &cache)? {

@@ -216,8 +216,8 @@ fn edit_env(
     Ok((changed.is_some(), report))
 }
 
-/// The databases `instance.create` attaches: their keys in `.env` and the container's access. They reach the
-/// development container before its setup steps ([`apply`]) and stay out of its seed ([`withdraw`]).
+/// The database and WebSocket keys and network access sent on create and deploy. The agent applies them before steps
+/// and keeps them out of the seed.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Attachments {
@@ -470,6 +470,47 @@ mod tests {
         }))
         .unwrap();
         assert!(bad.check().is_err());
+    }
+
+    #[test]
+    fn seed_omits_reverb_credentials_and_host_with_or_without_database() {
+        let file = b"APP_NAME=Shop\n";
+        let hosts = "127.0.0.1 localhost\n";
+        for with_db in [false, true] {
+            let mut a: Attachments = serde_json::from_value(json!({
+                "environment": [{"key": "REVERB_APP_SECRET", "value": "test-reverb-secret"}],
+                "access": {
+                    "endpoints": [{"address": "10.253.0.1", "port": 8443}],
+                    "hosts": [{"address": "10.253.0.1", "name": "reverb.orbit"}],
+                },
+            }))
+            .unwrap();
+            if with_db {
+                a.environment.push(Pair {
+                    key: "DB_PASSWORD".into(),
+                    value: "test-db-secret".into(),
+                });
+                a.access.endpoints.insert(access::Endpoint {
+                    address: "10.253.0.1".parse().unwrap(),
+                    port: 5432,
+                });
+            }
+            let (live_env, _) = dotenv_edit(file, &a.environment, &[]).unwrap();
+            let live_env = live_env.unwrap();
+            assert!(String::from_utf8_lossy(&live_env).contains("test-reverb-secret"));
+            let (seed_env, _) = dotenv_edit(&live_env, &[], &a.written()).unwrap();
+            assert_eq!(seed_env.unwrap(), file);
+            let live_hosts = hosts_file(hosts, "orbit", &a.access.hosts);
+            assert!(live_hosts.contains("reverb.orbit"));
+            let seed_access = Access::default();
+            assert_eq!(hosts_file(&live_hosts, "orbit", &seed_access.hosts), hosts);
+            let settings = &crate::executor::tests::ctx().roles;
+            assert!(
+                own_acl_order(settings, 7, &seed_access.endpoints)
+                    .egress
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

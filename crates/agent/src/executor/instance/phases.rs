@@ -101,11 +101,11 @@ pub trait Machine {
     /// Sets up the container's mail path to the node's Mailpit and, by the Project's mail setting, the stock mailer
     /// line. Answers `{proxy, mailer}`.
     fn set_up_mail(&mut self) -> Result<Value, String>;
-    /// Gives the container the databases the create attaches: their access and their keys in `.env`, and Laravel's
+    /// Gives the container its attachments: their access and their keys in `.env`, and Laravel's
     /// cached configuration back when [`Machine::detach`] took it. A repeat changes nothing. Answers what changed, by
     /// key name.
     fn attach(&mut self) -> Result<Value, String>;
-    /// Takes the create's attachments out of the container again: their keys from `.env`, Laravel's cached
+    /// Takes the attachments out of the container again: their keys from `.env`, Laravel's cached
     /// configuration, which holds their values, and their access. The seed is taken in between, so it holds no live
     /// credential.
     fn detach(&mut self) -> Result<(), String>;
@@ -329,14 +329,13 @@ pub struct DeployPlan<'a> {
     pub commit: Option<&'a str>,
     pub steps: &'a [Step],
     pub php_index: IndexPolicy,
-    /// The Instance has attached databases: they leave the container for the seed retake and come back before the
-    /// units start again, as on a create.
+    /// The Instance's database or WebSocket attachments leave for the seed retake and come back before units restart.
     pub attachments: bool,
 }
 
 /// `instance.deploy` of a Project's default: start, fetch, probe; then checkout, setup steps, Processes, start, check
-/// and the seed retake. When the workspace is at the commit and the seed holds it, only the Processes converge to the
-/// order's list and start, so a changed Project process applies without a new commit (Orbit's deploy of the default).
+/// and the seed retake. When the workspace and seed are already at the commit, the attachments and Processes still
+/// converge, so a changed Project process applies without a new commit.
 pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, String> {
     let mut phases = Phases::default();
     phases.run("start", || m.start_container().map(Outcome::Done))?;
@@ -375,7 +374,22 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Stri
         Ok(Outcome::Done((head == commit, seeded)))
     })?;
     phases.run("github", || m.configure_github().map(Outcome::Done))?;
-    if current == (true, true) {
+    let cleaned = if current == (true, true) {
+        None
+    } else {
+        Some(phases.run("checkout", || {
+            if current.0 {
+                Ok(Outcome::Skipped(Value::Null))
+            } else {
+                m.deploy_checkout(&commit).map(Outcome::Done)
+            }
+        })?)
+    };
+    if plan.attachments {
+        // A redelivery can find the default still detached after the previous run took its snapshot.
+        phases.run("attach", || m.attach().map(Outcome::Done))?;
+    }
+    let Some(cleaned) = cleaned else {
         let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
         let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
         if let Some(indexed) = php_index(m, &mut phases, plan.instance_id, plan.php_index)? {
@@ -392,14 +406,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Stri
             "started": started["processes"],
             "phases": phases.into_value(),
         }));
-    }
-    let cleaned = phases.run("checkout", || {
-        if current.0 {
-            Ok(Outcome::Skipped(Value::Null))
-        } else {
-            m.deploy_checkout(&commit).map(Outcome::Done)
-        }
-    })?;
+    };
     let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
@@ -526,7 +533,7 @@ fn steps(
 /// `next-<commit>` until it is whole, then the old one of that name goes and the new one takes the name, so a failed take
 /// never leaves half a seed and never removes the old one. A `next-` an earlier run left whole takes the name first.
 /// `retake` takes a new seed although `seed-<commit>` exists (every deploy); a create keeps it. Older seeds go last.
-/// `detach` takes the create's attachments out for the snapshot ([`Machine::detach`]) and gives them back before any
+/// `detach` takes the attachments out for the snapshot ([`Machine::detach`]) and gives them back before any
 /// unit starts again.
 fn seed(
     m: &mut impl Machine,
@@ -569,7 +576,7 @@ fn seed(
             };
             if let Err(b) = back {
                 return Err(format!(
-                    "instance.container_seed_failed: {e}.{old} Attaching the databases again failed too: {b}"
+                    "instance.container_seed_failed: {e}.{old} Restoring the attachments failed too: {b}"
                 ));
             }
             return Err(match m.resume_units(&units) {
@@ -580,7 +587,7 @@ fn seed(
             });
         }
         back.map_err(|e| {
-            format!("instance.container_seed_failed: attaching the databases again failed: {e}")
+            format!("instance.container_seed_failed: restoring the attachments failed: {e}")
         })?;
         let named = (if names.contains(&seed) {
             m.snapshot_delete(&seed)
@@ -637,8 +644,10 @@ mod tests {
         lease: String,
         /// The address its NIC reserves.
         pinned: Option<String>,
-        /// The create's attachments are in the container: their `.env` keys and access.
+        /// The attachment keys are in the container's `.env`.
         attached: bool,
+        /// The attachment rules are in the container's ACL.
+        attachment_access: bool,
         /// Whether the attachments were in the container when each setup step ran.
         steps_attached: Vec<bool>,
         github_configurations: usize,
@@ -723,11 +732,13 @@ mod tests {
         fn attach(&mut self) -> Result<Value, String> {
             self.call("attach")?;
             self.attached = true;
+            self.attachment_access = true;
             Ok(json!({"environment": {"added": ["DB_PASSWORD"]}}))
         }
         fn detach(&mut self) -> Result<(), String> {
             self.call("detach")?;
             self.attached = false;
+            self.attachment_access = false;
             Ok(())
         }
         fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
@@ -1403,8 +1414,40 @@ mod tests {
         let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
         assert!(at("stop_units") < at("detach"));
         assert!(at("detach") < at("snapshot_create:next-c2"));
-        assert!(at("snapshot_create:next-c2") < at("attach"));
-        assert!(at("attach") < at("resume_units"));
+        let restored = m.calls.iter().rposition(|c| c == "attach").unwrap();
+        assert!(at("snapshot_create:next-c2") < restored);
+        assert!(restored < at("resume_units"));
+    }
+
+    #[test]
+    fn a_redelivered_deploy_restores_attachments_before_steps_and_units() {
+        let steps = steps();
+        let mut m = fresh();
+        deployed(&mut m, &steps);
+        // The agent stopped after taking next-c2, with no attachment keys or ACL rules in the default.
+        m.head = Some("c2".into());
+        m.origin = "c2".into();
+        m.snapshots.push("next-c2".into());
+        m.units_active = false;
+        m.attached = false;
+        m.calls.clear();
+        m.steps_attached.clear();
+        let plan = DeployPlan {
+            attachments: true,
+            ..deploy_plan(&steps)
+        };
+        let out = deploy(&mut m, &plan).unwrap();
+        assert_eq!(out["seed"]["snapshot"], "seed-c2");
+        assert_eq!(m.snapshots, ["seed-c2"]);
+        assert!(m.attached, "the running default needs its credentials");
+        assert!(
+            m.attachment_access,
+            "the running default needs its ACL rules"
+        );
+        assert!(!m.steps_attached.is_empty());
+        assert!(m.steps_attached.iter().all(|&attached| attached));
+        let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
+        assert!(at("attach") < at("start_units"));
     }
 
     #[test]
