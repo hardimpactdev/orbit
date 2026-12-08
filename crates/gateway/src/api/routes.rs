@@ -653,7 +653,10 @@ async fn finish_create_rollback(state: &AppState, route: &Route, rollback: &Valu
         }
         operations::record_step(STEP_ROLLBACK_CONVERGE, &json!({})).await?;
     }
-    Err(error)
+    match route.instance_id {
+        Some(instance_id) => Err(rollback_app_url(state, instance_id, error).await?),
+        None => Err(error),
+    }
 }
 
 // ---- list and show ----
@@ -921,6 +924,7 @@ const STEP_APP_URL: &str = "forward.app_url";
 const STEP_ROLLBACK_START: &str = "rollback.start";
 const STEP_ROLLBACK_RECORD: &str = "rollback.record";
 const STEP_ROLLBACK_CONVERGE: &str = "rollback.converge";
+const STEP_ROLLBACK_APP_URL: &str = "rollback.app_url";
 
 /// Records the new domain and publication (and an Instance's own domain with it), then renders the node's Caddy. A
 /// new domain also becomes the target Instance's `APP_URL` (Orbit's route.update step "Write the new APP_URL"), stored
@@ -1050,7 +1054,11 @@ async fn finish_update_rollback(
         }
         operations::record_step(STEP_ROLLBACK_CONVERGE, &json!({})).await?;
     }
-    Err(error)
+    // Only a failed APP_URL write (after Caddy converged) can have reached the Instance's `.env` and units.
+    match app_url.filter(|_| revert_caddy) {
+        Some(instance_id) => Err(rollback_app_url(state, instance_id, error).await?),
+        None => Err(error),
+    }
 }
 
 /// Snapshot of an Instance's recorded `domain` and `APP_URL` before a Route Operation updates
@@ -1359,7 +1367,57 @@ async fn finish_target_rollback(
         }
         operations::record_step(STEP_ROLLBACK_CONVERGE, &json!({})).await?;
     }
-    Err(error)
+    Err(rollback_app_url(state, instance_id, error).await?)
+}
+
+/// The last rollback step after a failed APP_URL write: the forward write may already have put the withdrawn domain in
+/// the Instance's `.env` and units, so the restored `APP_URL` is written again and each unit rendered for the withdrawn
+/// domain renders again. Recorded as `rollback.app_url`, with named orders, so a rollback that runs again after a
+/// Gateway restart neither repeats it nor reuses a forward order's id. Answers the Operation's error, extended when
+/// this write fails too.
+async fn rollback_app_url(
+    state: &AppState,
+    instance_id: i64,
+    error: String,
+) -> Result<String, String> {
+    if operations::load_step(STEP_ROLLBACK_APP_URL)
+        .await?
+        .is_some()
+    {
+        return Ok(error);
+    }
+    let error = match restore_app_url(state, instance_id).await {
+        Ok(()) => error,
+        Err(again) => format!("{error}; writing the previous APP_URL back failed too: {again}"),
+    };
+    operations::record_step(STEP_ROLLBACK_APP_URL, &json!({})).await?;
+    Ok(error)
+}
+
+/// Writes Instance `id`'s restored `APP_URL` to its `.env` and renders again its units rendered for another domain, as
+/// [`write_app_url`] does forward. An Instance with nothing to write to now (not active, asleep, no live release) gets
+/// them on its next deploy, `env:sync` or wake; a development Instance that stores no `APP_URL` has no line to write.
+async fn restore_app_url(state: &AppState, id: i64) -> Result<(), String> {
+    use crate::db::instances as idb;
+    let Some(i) = idb::get(id).await.map_err(db_err)? else {
+        return Ok(());
+    };
+    if i.status != idb::status::ACTIVE || (!i.is_production() && i.power != idb::power::AWAKE) {
+        return Ok(());
+    }
+    if i.is_production() {
+        if i.release_live.is_some() {
+            operations::production::sync_environment_step(state, id, "rollback-env").await?;
+        }
+        return Ok(());
+    }
+    if i.environment.contains_key("APP_URL") {
+        let keys = vec!["APP_URL".to_owned()];
+        operations::environment::write_step(state, id, keys, "rollback-app-url").await?;
+    }
+    operations::processes::sync_dev_server_environment(state, id, "rollback-dev-server-env")
+        .await?;
+    Ok(())
 }
 
 // ---- converge ----

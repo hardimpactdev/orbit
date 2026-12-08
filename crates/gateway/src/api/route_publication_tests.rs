@@ -473,8 +473,150 @@ fn a_failed_app_url_write_puts_the_route_back() {
             [
                 action::ROUTE_CADDY_CONVERGE,
                 action::INSTANCE_SYNC_ENVIRONMENT,
-                action::ROUTE_CADDY_CONVERGE
+                action::ROUTE_CADDY_CONVERGE,
+                action::INSTANCE_SYNC_ENVIRONMENT
             ]
+        );
+        // The rollback writes the previous APP_URL back; here the node refuses that write too.
+        assert_eq!(
+            agent.runs()[3].params["set"],
+            json!([{"key": "APP_URL", "value": "https://shop.orbit"}])
+        );
+        assert!(
+            done.to_string()
+                .contains("writing the previous APP_URL back failed too"),
+            "{done}"
+        );
+    }));
+}
+
+/// When the `.env` write succeeds but a unit fails to render for the new domain, the rollback writes the restored
+/// APP_URL to the `.env` again, so it never names a domain without a Route; a rollback that runs again after a
+/// Gateway restart does the same.
+#[test]
+fn a_route_rollback_writes_the_restored_app_url_back() {
+    // A unit fails to start once it is rendered for the new domain.
+    fn failing_render(kind: &str, params: &Value) -> Result<Value, String> {
+        match kind {
+            action::PROCESS_CREATE
+                if params["environment"]["ORBIT_DEV_SERVER_HOST"] == "new.shop.orbit" =>
+            {
+                Err("process.start_failed: vp dev exited".into())
+            }
+            _ => Ok(json!({})),
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(failing_render);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let i = dev_instance_without_route(&agent).await;
+        idb::put_environment(i, "APP_URL", &json!("https://old.orbit"))
+            .await
+            .unwrap();
+        let vp = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "prod".into(),
+                instance_id: Some(i),
+                project_process_id: None,
+                name: "vp-dev".into(),
+                runtime: "systemd".into(),
+                spec:
+                    json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
+                                         "--base=/__orbit/vite/"],
+                             "preset": "vp-dev", "preset_version": 1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: "running".into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db::processes::set_state(vp.id, "active", None, Some("active"), Utc::now())
+            .await
+            .unwrap();
+        let env_writes = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|r| r.kind == action::INSTANCE_SYNC_ENVIRONMENT)
+                .map(|r| r.params["set"][0]["value"].clone())
+                .collect::<Vec<_>>()
+        };
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "new.shop.orbit", "instance_id": i})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(done.to_string().contains("route.app_url_failed"), "{done}");
+        assert!(
+            !done.to_string().contains("failed too"),
+            "the write back succeeded: {done}"
+        );
+        let inst = idb::get(i).await.unwrap().unwrap();
+        assert_eq!(app_url(&inst), "https://old.orbit");
+        assert_eq!(
+            env_writes(),
+            [json!("https://new.shop.orbit"), json!("https://old.orbit")]
+        );
+
+        // A Gateway restart after the rollback put the records and Caddy back, before the write back: the resumed
+        // rollback writes it with its own order id.
+        let route = rdb::by_domain("new.shop.orbit").await.unwrap().unwrap();
+        let op = crate::operations::record(
+            "prod",
+            "route.create",
+            json!({"route_id": route.id, "node": "prod"}),
+        )
+        .await
+        .unwrap();
+        for (step, result) in [
+            ("forward.converge", json!({})),
+            (
+                "forward.record",
+                json!({"snapshot": {"domain": null, "app_url": "https://old.orbit"}}),
+            ),
+            (
+                "rollback.start",
+                json!({"error": "route.app_url_failed: render failed"}),
+            ),
+            ("rollback.record", json!({})),
+            ("rollback.converge", json!({})),
+        ] {
+            db::put_operation_step(op.id, step, &result, Utc::now())
+                .await
+                .unwrap();
+        }
+        crate::operations::resume(&s).await.unwrap();
+        let resumed = finished(&s, &op.id.to_string()).await;
+        assert_eq!(resumed["status"], "failed", "{resumed}");
+        assert_eq!(
+            env_writes(),
+            [
+                json!("https://new.shop.orbit"),
+                json!("https://old.orbit"),
+                json!("https://old.orbit")
+            ]
+        );
+        let op_prefix = op.id.to_string();
+        assert!(
+            agent
+                .wire_orders()
+                .iter()
+                .any(|w| w.order.id.starts_with(&op_prefix)
+                    && w.order.id.ends_with(".rollback-app-url")),
+            "the resumed rollback sends its named write"
         );
     }));
 }

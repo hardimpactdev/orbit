@@ -12,7 +12,7 @@
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
-use super::{JobResult, db_err, require_online, send_action};
+use super::{JobResult, db_err, require_online, send_action, send_step};
 use crate::{AppState, db::instances as idb};
 
 /// The Operation kind of `env:update` and `env:sync`.
@@ -96,11 +96,33 @@ pub async fn job(
     keys: Vec<String>,
     force: bool,
 ) -> JobResult {
+    write(&state, instance_id, command, keys, force, None).await
+}
+
+/// [`job`]'s `update` of `keys`, sent as the job's named step `step`, so a job that writes the same keys more than
+/// once (a rollback after a forward write) keeps each order's id when it runs again after a Gateway restart.
+pub async fn write_step(
+    state: &AppState,
+    instance_id: i64,
+    keys: Vec<String>,
+    step: &str,
+) -> JobResult {
+    write(state, instance_id, "update".into(), keys, false, Some(step)).await
+}
+
+async fn write(
+    state: &AppState,
+    instance_id: i64,
+    command: String,
+    keys: Vec<String>,
+    force: bool,
+    step: Option<&str>,
+) -> JobResult {
     let i = idb::get(instance_id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {instance_id} was removed"))?;
-    require_online(&state, &i.node).await?;
+    require_online(state, &i.node).await?;
     let project = crate::db::projects::get_project_by_id(i.project_id)
         .await
         .map_err(db_err)?
@@ -123,7 +145,19 @@ pub async fn job(
         "set": set,
         "replace": force,
     });
-    let out = send_action(&state, &i.node, action::INSTANCE_SYNC_ENVIRONMENT, params).await?;
+    let out = match step {
+        Some(step) => {
+            send_step(
+                state,
+                &i.node,
+                action::INSTANCE_SYNC_ENVIRONMENT,
+                step,
+                params,
+            )
+            .await?
+        }
+        None => send_action(state, &i.node, action::INSTANCE_SYNC_ENVIRONMENT, params).await?,
+    };
     Ok(json!({
         "instance_id": instance_id,
         "operation": command,
