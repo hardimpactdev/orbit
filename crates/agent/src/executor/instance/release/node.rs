@@ -1101,8 +1101,8 @@ impl Releases for Node<'_> {
         .map(drop)
     }
 
-    fn digest(&mut self, release: Option<&str>) -> Result<String, String> {
-        let name = release.map_or_else(|| self.prep(), |sha| self.name(sha));
+    fn digest(&mut self) -> Result<String, String> {
+        let name = self.prep();
         // Names, types, modes and link targets, then each file's content; links are hashed as links, so the shared
         // volume does not belong to the artifact (Orbit's `content_digest`).
         let script = r#"cd /srv/workspace
@@ -1534,31 +1534,6 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
     fn units_stable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
         let names = stable_service_units(&self.web_unit(), units);
         stability::check_units(&self.project, &self.name(sha), &names)
-    }
-
-    fn drained(&mut self, sha: &str) -> Result<bool, String> {
-        let name = self.name(sha);
-        if self.status(&name)?.as_deref() != Some("Running") {
-            return Ok(true);
-        }
-        let port = format!("( sport = :{} )", render::WEB_PORT);
-        let Ok(listed) = exec(&self.project, &name, 15, &["ss", "-tanH", &port]) else {
-            return Ok(false);
-        };
-        Ok(!listed.lines().any(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            f.len() > 2
-                && !matches!(f[0], "LISTEN" | "TIME-WAIT")
-                && f[2].parse::<u64>().is_ok_and(|q| q > 0)
-        }))
-    }
-
-    fn now(&mut self) -> i64 {
-        chrono::Utc::now().timestamp()
-    }
-
-    fn pause(&mut self) {
-        std::thread::sleep(Duration::from_secs(1));
     }
 
     fn parked(&mut self, sha: &str) -> Result<bool, String> {

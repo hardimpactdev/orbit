@@ -568,7 +568,6 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
         "old": read["old"],
         "address": read["address"],
         "artifact": read["artifact"],
-        "drain": out["drain"],
         "best_effort_failed": out["best_effort_failed"],
         "processes_removed": removed,
         "phases": phases,

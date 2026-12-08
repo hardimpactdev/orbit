@@ -13,7 +13,6 @@ struct Box_ {
     units: BTreeMap<String, bool>,
     unstable: bool,
     artifact: String,
-    queued: u32,
 }
 
 impl Box_ {
@@ -60,8 +59,8 @@ struct Fake {
     public_down: bool,
     crash_at: Option<String>,
     fail_at: Option<String>,
-    clock: i64,
     calls: Vec<String>,
+    digests: u32,
 }
 
 impl Fake {
@@ -140,11 +139,9 @@ impl Releases for Fake {
             Some(sha) => self.call(&format!("step:{}@{sha}", step.name)),
         }
     }
-    fn digest(&mut self, release: Option<&str>) -> Result<String, String> {
-        Ok(match release {
-            None => artifact(&self.prep_tree),
-            Some(sha) => self.release(sha).artifact.clone(),
-        })
+    fn digest(&mut self) -> Result<String, String> {
+        self.digests += 1;
+        Ok(artifact(&self.prep_tree))
     }
     fn build_bytes(&mut self) -> Result<u64, String> {
         Ok(1000)
@@ -287,20 +284,6 @@ impl Releases for Fake {
         }
         Ok(())
     }
-    fn drained(&mut self, sha: &str) -> Result<bool, String> {
-        let r = self.release(sha);
-        if r.queued == 0 {
-            return Ok(true);
-        }
-        r.queued -= 1;
-        Ok(false)
-    }
-    fn now(&mut self) -> i64 {
-        self.clock
-    }
-    fn pause(&mut self) {
-        self.clock += 1;
-    }
     fn parked(&mut self, sha: &str) -> Result<bool, String> {
         let r = self.release(sha);
         Ok(!r.running && !r.autostart)
@@ -427,21 +410,20 @@ fn a_first_deploy_builds_clones_switches_and_parks_preparation() {
     }
 }
 
-/// The second deploy drains the old live before it stops it, keeps it for rollback, and the third removes the release
-/// before that.
+/// The second deploy stops the old live's web server (which finishes its requests) before it stops the release, keeps
+/// it for rollback, and the third removes the release before that. Nothing waits between the two stops.
 #[test]
 fn a_later_deploy_drains_and_keeps_the_former_live_and_drops_the_one_before() {
     let mut m = node();
     deploy(&mut m, "op1", "c1").unwrap();
-    m.release("c1").queued = 3;
     m.calls.clear();
     let out = deploy(&mut m, "op2", "c2").unwrap();
-    assert_eq!(out["drain"], "drained");
+    assert!(out.get("drain").is_none(), "{out}");
     let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
     assert!(at("route_switch:c2") < at("stop_work:c1"));
     assert!(at("stop_work:c1") < at("enable:c2"));
     assert!(at("public_probe") < at("stop_web:c1"));
-    assert!(at("stop_web:c1") < at("retire:c1"));
+    assert_eq!(at("stop_web:c1") + 1, at("retire:c1"));
     assert_eq!(
         m.inventory,
         Inventory {
@@ -520,20 +502,29 @@ fn a_crash_in_a_build_step_runs_only_that_step_and_the_rest_again() {
     assert_eq!(m.inventory.live.as_deref(), Some("c1"));
 }
 
-/// A crash during the drain keeps its deadline: the resumed drain counts from the first check.
+/// A crash after the web server stopped never stops it again: the resumed retire goes straight to the release's stop.
 #[test]
-fn a_resumed_drain_keeps_its_first_deadline() {
+fn a_resumed_retire_stops_the_web_server_once() {
     let mut m = node();
     deploy(&mut m, "op1", "c1").unwrap();
-    m.release("c1").queued = 10_000;
     m.crash_at = Some("retire:c1".into());
     let p = plan(&mut m, "op2", "c2", Action::Deploy);
     assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
-    assert_eq!(m.clock, DRAIN_SECONDS);
-    let out = run(&mut m, &p).unwrap();
-    assert_eq!(out["drain"], "timeout");
-    assert_eq!(m.clock, DRAIN_SECONDS, "no second wait");
+    m.crash_at = None;
+    run(&mut m, &p).unwrap();
+    let stops = m.calls.iter().filter(|c| *c == "stop_web:c1").count();
+    assert_eq!(stops, 1, "{:?}", m.calls);
     assert!(!m.releases["c1"].autostart && !m.releases["c1"].running);
+}
+
+/// The build is digested once, in preparation. The candidate is a clone of the sealed snapshot and is never digested
+/// again; the artifact it carries is the build's.
+#[test]
+fn a_deploy_digests_the_build_once() {
+    let mut m = node();
+    let out = deploy(&mut m, "op1", "c1").unwrap();
+    assert_eq!(m.digests, 1);
+    assert_eq!(m.releases["c1"].artifact, out["artifact"].as_str().unwrap());
 }
 
 /// A candidate that fails readiness never serves: it and its seal go, preparation parks, the live is untouched, and the

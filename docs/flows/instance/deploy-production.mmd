@@ -58,9 +58,9 @@ sequenceDiagram
     %%> What it does:
     %%> - if a previous Operation's `.release/operation.json` was left unfinished, runs `release_unused` to clean it up first (`recover`)
     %%> - `build`: creates or starts `prepare-instance-{id}` with `/srv/shared` (each wake re-checks its role configuration and the shared volume, repairing a partly created preparation container), fetches mirror and checks first-parent chain (`deployment.commit_not_on_branch`), checks out `commit` keeping `/vendor/` and `/node_modules/`, links shared paths and `public/storage`, writes `.env`, installs FrankenPHP, production Process units, and Schedule timers disabled, runs the Instance's `before_activation` deploy steps (honoring `required: false` best-effort steps), and computes the SHA-256 content digest and build size
-    Note over A: Seal, clone candidate, stop preparation<br/>built-{op} · instance-{id}-{sha12} · digest check
+    Note over A: Seal, clone candidate, stop preparation<br/>built-{op} · instance-{id}-{sha12}
     %%> What it does:
-    %%> - `clone`: sets `user.orbit.release.*` keys, snapshots `built-{op}`, clones `instance-{id}-{sha12}` (`boot.autostart=false`), starts it with its own machine ID, deletes `built-{op}`, and confirms its content digest matches the build (`deployment.selection_invalid`)
+    %%> - `clone`: sets `user.orbit.release.*` keys, snapshots `built-{op}`, clones `instance-{id}-{sha12}` (`boot.autostart=false`), starts it with its own machine ID, and deletes `built-{op}`; the clone of the sealed snapshot is not digested again
     %%> - `park`: stops `prepare-instance-{id}`
     opt Not built yet (production park)
       %% not built yet: freezing preparation container into swap (production sleep and wake)
@@ -86,10 +86,10 @@ sequenceDiagram
       %%> - `after`: runs `after_activation` deploy steps in the new live container
       %%> - a failed required step fails the Operation while the new live keeps serving (still retiring the previous live)
       %%> - a best-effort step (`required: false`) is recorded in `best_effort_failed` and continues; a step interrupted by a crash never runs twice
-      Note over A: Drain, stop previous live, remove earlier old<br/>stop web · TCP Send-Q (600 s) · stop old · discard prior old
+      Note over A: Drain, stop previous live, remove earlier old<br/>stop web · stop old · discard prior old
       %%> What it does:
-      %%> - `retire`: stops the previous live's web server, waits up to 600 s for queued response bytes on port `8080` to clear, stops the previous live as `old`, and deletes the earlier `old` release
-      A-->>N: Publish receipt<br/>commit · artifact · address · drain · phases
+      %%> - `retire`: stops the previous live's web server (which finishes its in-flight requests), stops the previous live as `old`, and deletes the earlier `old` release
+      A-->>N: Publish receipt<br/>commit · artifact · address · phases
     else any phase fails before verification
       Note over A: Switch back and release unused<br/>restore previous live · discard candidate and seal · stop preparation
       %%> What it does:

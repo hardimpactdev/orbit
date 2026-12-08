@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 use super::super::phases::{Outcome, Phases, Step};
 
 /// How long a former live may keep queued response bytes before it stops anyway (Orbit's `RESPONSE_WAIT_SECONDS`).
-pub const DRAIN_SECONDS: i64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -112,8 +111,6 @@ pub struct Journal {
     pub reversed: bool,
     pub verified: bool,
     pub quiesced: bool,
-    pub drain_started: Option<i64>,
-    pub drain: Option<String>,
     pub parked_previous: bool,
     pub retired: bool,
     pub cleaned: bool,
@@ -146,8 +143,9 @@ pub trait Releases {
     fn prepare_checkout(&mut self) -> Result<Vec<Unit>, String>;
     /// Runs a deploy step in preparation (`None`) or in the release `sha`.
     fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), String>;
-    /// The content digest of preparation's build (`None`) or of a release.
-    fn digest(&mut self, release: Option<&str>) -> Result<String, String>;
+    /// The content digest of preparation's build. The candidate is a copy-on-write clone of preparation's sealed
+    /// snapshot, so it holds the same files by construction and is never digested again.
+    fn digest(&mut self) -> Result<String, String>;
     fn build_bytes(&mut self) -> Result<u64, String>;
     /// Seals preparation as `built-<operation>`, clones the candidate from it and starts it.
     fn clone_candidate(&mut self, artifact: &str) -> Result<(), String>;
@@ -174,17 +172,14 @@ pub trait Releases {
     fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String>;
     /// Disables the web server without stopping it, so the candidate keeps serving until Caddy switches away.
     fn disable_web(&mut self, sha: &str) -> Result<(), String>;
-    /// Stops and disables the web server, so in-flight requests finish.
+    /// Stops and disables the web server. The stop returns once FrankenPHP has finished its in-flight requests and
+    /// exited, so the release is drained when it returns.
     fn stop_web(&mut self, sha: &str) -> Result<(), String>;
     fn public_probe(&mut self) -> Result<(), String>;
     fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), String>;
     /// Proves that `sha`'s web unit and running service `units` stay active with unchanged `NRestarts` across the
     /// stability window (`gw:families/instance/stability.rs`).
     fn units_stable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String>;
-    /// Whether the release holds no queued response bytes on its web port.
-    fn drained(&mut self, sha: &str) -> Result<bool, String>;
-    fn now(&mut self) -> i64;
-    fn pause(&mut self);
     /// Stopped with autostart off.
     fn parked(&mut self, sha: &str) -> Result<bool, String>;
     fn running(&mut self, sha: &str) -> Result<bool, String>;
@@ -295,7 +290,6 @@ pub fn run(m: &mut impl Releases, plan: &Plan) -> Result<Value, String> {
         "artifact": j.artifact,
         "address": j.address,
         "previous": j.previous,
-        "drain": j.drain,
         "best_effort_failed": j.failed_steps,
         "phases": phases.into_value(),
     }))
@@ -322,10 +316,6 @@ fn forward(
                     .clone()
                     .ok_or_else(|| invalid("no sealed build"))?;
                 m.clone_candidate(&artifact)?;
-                // Checked before FrankenPHP or a step can change the copy's files.
-                if m.digest(Some(&j.sha))? != artifact {
-                    return Err(invalid("the cloned artifact differs from the build"));
-                }
                 m.candidate_access(&j.sha)?;
                 j.cloned = true;
                 save(m, j).map(Outcome::Done)
@@ -442,7 +432,7 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
         j.completed_steps.push(key);
         save(m, j)?;
     }
-    let artifact = m.digest(None)?;
+    let artifact = m.digest()?;
     if !artifact
         .strip_prefix("sha256:")
         .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -608,33 +598,13 @@ fn public_ready(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, S
     save(m, j).map(Outcome::Done)
 }
 
-/// Waits until `sha` holds no queued response bytes, or [`DRAIN_SECONDS`] since the first check. The start is
-/// journaled, so a resumed drain keeps its deadline.
+/// Stops `sha`'s web server once ([`Releases::stop_web`]), which finishes its in-flight requests.
 fn drain(m: &mut impl Releases, j: &mut Journal, sha: &str) -> Result<(), String> {
-    if !j.quiesced {
-        m.stop_web(sha)?;
-        j.quiesced = true;
-        save(m, j)?;
+    if j.quiesced {
+        return Ok(());
     }
-    let start = match j.drain_started {
-        Some(t) => t,
-        None => {
-            let t = m.now();
-            j.drain_started = Some(t);
-            save(m, j)?;
-            t
-        }
-    };
-    let outcome = loop {
-        if m.drained(sha)? {
-            break "drained";
-        }
-        if m.now() - start >= DRAIN_SECONDS {
-            break "timeout";
-        }
-        m.pause();
-    };
-    j.drain = Some(outcome.into());
+    m.stop_web(sha)?;
+    j.quiesced = true;
     save(m, j)
 }
 

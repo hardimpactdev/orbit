@@ -63,7 +63,7 @@ sequenceDiagram
       Note over A: Drain and stop rolled-away live<br/>becomes the new old · second rollback goes forward
       %%> What it does:
       %%> - `retire`: stops the rolled-away live's web server, waits up to 600 s for queued response bytes on port `8080` to clear, and stops it as the new `old`
-      A-->>N: Publish receipt<br/>commit · artifact · address · drain · phases
+      A-->>N: Publish receipt<br/>commit · artifact · address · phases
     else any phase fails before verification
       Note over A: Switch back and stop old again<br/>live keeps serving · old stays retained
       %%> What it does:
