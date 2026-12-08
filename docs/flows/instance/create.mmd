@@ -41,6 +41,7 @@ sequenceDiagram
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.create` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     G->>D: Record the Instance's Processes<br/>one per development Project process
+    %%> - a copy records a Process `stopped` when its default's copy of the same Project process is `stopped`; every other Process is `running`
     G->>N: Publish instance.create order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (`<op>.instance.create.0`, 30 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via Incus proxy device `conn`)

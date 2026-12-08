@@ -753,6 +753,9 @@ pub struct InstanceTarget {
     pub route_domain: Option<String>,
     /// All active (or reserved pending) Route domains serving the Instance, for Vite's allowed hosts.
     pub route_domains: Vec<String>,
+    /// The default a copy was cloned from; none on a default or a production Instance. A copy keeps a Process stopped
+    /// whose Project process is stopped on purpose there ([`plan_instance_processes`]).
+    pub clone_source: Option<i64>,
 }
 
 /// Places an Instance Process's spec in its container, as Orbit's `ContainerProcesses::placed`,
@@ -917,6 +920,10 @@ pub struct InstancePlan {
 /// Instance's own Process, lets a new Project process take over an unclaimed retired copy of the
 /// same name, and reserves a `creating` record for every remaining new Project process.
 ///
+/// A new or taken-over copy runs, except on a copy whose clone source holds a copy of the same Project process with
+/// desired state `stopped`: then it is recorded `stopped`, and the action installs its unit without starting it, as
+/// Orbit's `desiredFor`. A copy the Instance already has keeps its own desired state.
+///
 /// Planning runs inside one transaction (all-or-nothing: a conflict or DB error leaks no `creating`
 /// rows) and changes one thing only: each new Process is recorded `creating`, because its id names
 /// its unit. Every other change waits for the action's result ([`apply_instance_plan`],
@@ -930,6 +937,20 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
     let planned = plan(&definitions, target.role, &target.application)?;
     laravel::db::transaction(async |_| {
         let existing = pdb::list_processes(&owner, None, usize::MAX >> 1).await?;
+        let stopped_at_source = match target.clone_source {
+            Some(source) => {
+                pdb::list_processes(&Owner::Instance(source), None, usize::MAX >> 1).await?
+            }
+            None => Vec::new(),
+        };
+        let desired_for = |project_process_id: &str| {
+            let stopped = stopped_at_source.iter().any(|p| {
+                p.project_copy
+                    && p.project_process_id.as_deref() == Some(project_process_id)
+                    && p.desired_state == STOPPED
+            });
+            if stopped { STOPPED } else { RUNNING }
+        };
         // Check own-Process name collisions before inserting anything so planning is all-or-nothing.
         for item in &planned {
             if existing
@@ -991,13 +1012,14 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
                     let retired = existing.iter().find(|p| {
                         !claimed.contains(&p.id) && p.project_copy && p.name == item.name
                     });
+                    let desired = desired_for(&item.project_process_id);
                     if let Some(p) = retired {
                         claimed.insert(p.id);
                         Process {
                             project_process_id: Some(item.project_process_id),
                             name: item.name,
                             spec: item.spec,
-                            desired_state: RUNNING.into(),
+                            desired_state: desired.into(),
                             ..p.clone()
                         }
                     } else {
@@ -1009,7 +1031,7 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
                                 name: item.name,
                                 runtime: "systemd".into(),
                                 spec: item.spec,
-                                desired_state: RUNNING.into(),
+                                desired_state: desired.into(),
                             },
                             now,
                         )
@@ -1579,6 +1601,7 @@ mod tests {
             application: "/srv/workspace".into(),
             route_domain: None,
             route_domains: Vec::new(),
+            clone_source: None,
         };
         let get = |id: i64| async move { pdb::get_process(id).await.unwrap() };
         // A new Process is recorded `creating` for its id; an abandoned plan takes it away again.
@@ -1771,6 +1794,7 @@ mod tests {
             application: "/srv/workspace".into(),
             route_domain: None,
             route_domains: Vec::new(),
+            clone_source: None,
         };
 
         // Deploy initial `worker` (uuid-1).
@@ -1901,6 +1925,7 @@ mod tests {
             application: "/srv/workspace".into(),
             route_domain: None,
             route_domains: Vec::new(),
+            clone_source: None,
         };
         let err = plan_instance_processes(&target).await.unwrap_err();
         assert!(err.starts_with("process.name_taken"), "{err}");
@@ -1951,6 +1976,7 @@ mod tests {
             application: "/srv/workspace".into(),
             route_domain: None,
             route_domains: Vec::new(),
+            clone_source: None,
         };
 
         // First create fails: leaves uuid-1 ("worker") in `failed`.
@@ -2130,6 +2156,7 @@ mod tests {
             application: "/srv/workspace".into(),
             route_domain: Some("a.orbit".into()),
             route_domains: vec!["a.orbit".into()],
+            clone_source: None,
         };
         let err = plan_instance_processes(&target).await.unwrap_err();
         assert!(err.starts_with("process.container_port_conflict"), "{err}");

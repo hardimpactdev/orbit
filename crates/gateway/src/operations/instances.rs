@@ -479,6 +479,7 @@ async fn process_target(i: &Instance, p: &Project) -> Result<jobs::InstanceTarge
         application: application(i, p),
         route_domain,
         route_domains,
+        clone_source: i.source_instance_id,
     })
 }
 

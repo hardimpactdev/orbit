@@ -243,6 +243,7 @@ fn target(i: &Instance, p: &Project) -> jobs::InstanceTarget {
         application: application(i, p),
         route_domain: None,
         route_domains: Vec::new(),
+        clone_source: None,
     }
 }
 

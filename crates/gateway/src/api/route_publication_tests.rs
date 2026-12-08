@@ -2952,6 +2952,7 @@ fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
                 application: "/srv/workspace".into(),
                 route_domain: Some("feat-a.shop.orbit".into()),
                 route_domains: vec!["feat-a.shop.orbit".into()],
+                clone_source: None,
             },
         )
         .await

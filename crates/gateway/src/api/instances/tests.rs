@@ -1311,3 +1311,98 @@ async fn create_instance_attaches_requested_databases_and_validates_inputs(app: 
     crate::api::tests::assert_operations_hold_none_of(&["main-db-secret", "analytics-db-secret"])
         .await;
 }
+
+/// A copy keeps a Project process stopped that is stopped on purpose on its default, as Orbit's `desiredFor`: its
+/// record is `stopped`, and the create installs the unit without starting it. Every other Project process runs.
+#[laravel::test(app = answering_agent)]
+async fn a_copy_keeps_a_process_stopped_that_its_default_stopped(app: Application) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    let default = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_seed(default, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    let project = idb::get(default).await.unwrap().unwrap().project_id;
+    for (name, desired) in [("horizon", "stopped"), ("web", "running")] {
+        db::projects::save_project_process(
+            &db::projects::ProjectProcess {
+                id: format!("id-{name}"),
+                project_id: project,
+                name: name.into(),
+                environments: vec!["development".into()],
+                spec: json!({"runtime": "systemd", "command": [format!("/bin/{name}")]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let p = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "dev".into(),
+                instance_id: Some(default),
+                project_process_id: Some(format!("id-{name}")),
+                name: name.into(),
+                runtime: "systemd".into(),
+                spec: json!({"command": [format!("/bin/{name}")]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: desired.into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db::processes::set_state(p.id, "active", None, None, Utc::now())
+            .await
+            .unwrap();
+    }
+
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let copy = body["data"]["input"]["instance_id"].as_i64().unwrap();
+
+    let mut recorded: Vec<_> =
+        db::processes::list_processes(&db::processes::Owner::Instance(copy), None, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.name, p.desired_state))
+            .collect();
+    recorded.sort();
+    assert_eq!(
+        recorded,
+        [
+            ("horizon".to_owned(), "stopped".to_owned()),
+            ("web".to_owned(), "running".to_owned()),
+        ]
+    );
+    let runs = s.bus.agent().unwrap().runs();
+    let mut sent: Vec<_> = runs
+        .iter()
+        .find(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
+        .unwrap()
+        .params["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap().to_owned(), p["start"].clone()))
+        .collect();
+    sent.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sent,
+        [
+            ("horizon".to_owned(), json!(false)),
+            ("web".to_owned(), json!(true)),
+        ]
+    );
+}
