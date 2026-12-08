@@ -1546,3 +1546,341 @@ fn different_route_create_after_failed_create_follows_orbit_rules() {
         );
     }));
 }
+
+#[test]
+fn dev_server_destroy_respects_route_hold_keeps_row_on_failure_and_resumes_converge() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, _| {
+        Ok(match kind {
+            action::PROCESS_DESTROY => json!({"removed": true}),
+            _ => json!({}),
+        })
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let now = Utc::now();
+        db::insert_node("dev", "10.0.0.8", &[], now).await.unwrap();
+        db::set_role("dev", "app-dev", "active", now).await.unwrap();
+        db::record_seal_key("dev", &agent.seal_key("dev"))
+            .await
+            .unwrap();
+        db::record_heartbeat("dev", "0.1.0", now).await.unwrap();
+        let inst =
+            crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", "active").await;
+        idb::set_container(inst, "c1", "10.253.0.30", "main", "abc1234", now)
+            .await
+            .unwrap();
+        let route_id = rdb::insert(
+            &rdb::NewRoute {
+                domain: "shop.orbit".into(),
+                publication: "private".into(),
+                node: "dev".into(),
+                instance_id: Some(inst),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route_id, "active", now).await.unwrap();
+        let proc = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "dev".into(),
+                instance_id: Some(inst),
+                project_process_id: None,
+                name: "vp-dev".into(),
+                runtime: "systemd".into(),
+                spec: json!({
+                    "command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort", "--base=/__orbit/vite/"],
+                    "preset": "vp-dev",
+                    "preset_version": 1,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                desired_state: "running".into(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        db::processes::set_state(proc.id, "active", Some("running"), Some("active"), now)
+            .await
+            .unwrap();
+
+        // (a) While another Route publication holds `dev`, process:destroy fails with
+        //     route.publication_held, does not converge Caddy, and keeps the Process row for retry.
+        let held = s.route_locks.claim(&["dev".into()]).unwrap();
+        let (status, res) = call(
+            &s,
+            Method::DELETE,
+            &format!("/api/v1/processes/{}", proc.id),
+            Some(json!({"instance_id": inst})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("route.publication_held"),
+            "{done}"
+        );
+        assert!(
+            !agent
+                .runs()
+                .iter()
+                .any(|r| r.kind == action::ROUTE_CADDY_CONVERGE),
+            "must not converge while route hold is taken"
+        );
+        let kept = db::processes::get_process(proc.id)
+            .await
+            .unwrap()
+            .expect("process row kept until converge succeeds");
+        assert_eq!(kept.status, "failed");
+        assert_eq!(kept.desired_state, "stopped");
+        drop(held);
+
+        // (b) Simulate a Gateway restart after `forward.destroy_unit` committed, before converge:
+        //     resume must converge without vite_upstream and delete the row without failing "not found".
+        let op = crate::operations::record(
+            "dev",
+            crate::operations::kind::PROCESS_DESTROY,
+            json!({"process": proc.id, "name": proc.name, "instance_id": inst}),
+        )
+        .await
+        .unwrap();
+        db::put_operation_step(
+            op.id,
+            "forward.destroy_unit",
+            &json!({"out": {"removed": true}, "node": "dev", "converge": true}),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        // While this process.destroy runs, route:create on `dev` must be refused with route.publication_held.
+        assert!(rdb::has_running_publication("dev").await.unwrap());
+        crate::operations::resume(&s).await.unwrap();
+        let resumed = finished(&s, &op.id.to_string()).await;
+        assert_eq!(resumed["status"], "succeeded", "{resumed}");
+        let converges: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+            .collect();
+        assert_eq!(converges.len(), 1);
+        let site = &converges[0].params["sites"][0];
+        assert_eq!(site["domain"], "shop.orbit");
+        assert!(
+            site.get("vite_upstream").is_none(),
+            "destroyed dev server must be dropped from Caddy: {site}"
+        );
+        assert!(db::processes::get_process(proc.id).await.unwrap().is_none());
+    }));
+}
+
+#[test]
+fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and_omits_on_failure()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    const FAIL_COMMIT: &str = "0000000000000000000000000000000000000000";
+    let agent = Agent::new(|kind, params| {
+        if kind == action::INSTANCE_DEPLOY {
+            if params["commit"].as_str() == Some(FAIL_COMMIT) {
+                return Err("deploy failed on agent".into());
+            }
+            return Ok(json!({
+                "deployed": true,
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "seed": {"snapshot": "seed-1"},
+                "steps": [],
+                "cleaned": false,
+                "started": [],
+                "phases": {},
+            }));
+        }
+        Ok(json!({}))
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let now = Utc::now();
+        db::insert_node("dev", "10.0.0.8", &[], now).await.unwrap();
+        db::set_role("dev", "app-dev", "active", now).await.unwrap();
+        db::record_seal_key("dev", &agent.seal_key("dev"))
+            .await
+            .unwrap();
+        db::record_heartbeat("dev", "0.1.0", now).await.unwrap();
+        let inst =
+            crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", "active").await;
+        let i = idb::get(inst).await.unwrap().unwrap();
+        idb::set_container(inst, "c1", "10.253.0.30", "main", "abc1234", now)
+            .await
+            .unwrap();
+        let route_id = rdb::insert(
+            &rdb::NewRoute {
+                domain: "shop.orbit".into(),
+                publication: "private".into(),
+                node: "dev".into(),
+                instance_id: Some(inst),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route_id, "active", now).await.unwrap();
+        // Add a vp-dev Project process.
+        db::projects::save_project_process(
+            &db::projects::ProjectProcess {
+                id: "pp-vp".into(),
+                project_id: i.project_id,
+                name: "vp-dev".into(),
+                environments: vec!["development".into()],
+                spec: json!({
+                    "runtime": "systemd",
+                    "preset": "vp-dev",
+                    "preset_version": 1,
+                    "command": ["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}", "--strictPort", "--base=/__orbit/vite/"],
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Finding 6: a failed deploy that added a dev server leaves no creating/failed dev server
+        // and converging the Route omits vite_upstream.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{inst}/deploy"),
+            Some(json!({"commit": FAIL_COMMIT})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(db::processes::dev_server_port(inst).await.unwrap(), None);
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes/converge",
+            Some(json!({"node": "dev"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let first_converge = agent
+            .runs()
+            .into_iter()
+            .find(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+            .expect("route converge");
+        assert!(
+            first_converge.params["sites"][0].get("vite_upstream").is_none(),
+            "failed deploy must not publish vite_upstream"
+        );
+
+        // (a) Succeed deploy on the agent while route_locks is held: deploy commits its checkpoint
+        //     but refuses to converge while the hold is held.
+        let held = s.route_locks.claim(&["dev".into()]).unwrap();
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{inst}/deploy"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let op_id = res["data"]["id"].as_str().unwrap().to_owned();
+        let done = finished(&s, &op_id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("route.publication_held"),
+            "{done}"
+        );
+        drop(held);
+        let deploy_runs_before = agent
+            .runs()
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_DEPLOY)
+            .count();
+
+        // (c) Simulate a Gateway restart after `deploy.committed` committed with `needs_converge: true`
+        //     (before finish_operation ran): resuming the Operation skips INSTANCE_DEPLOY and still
+        //     runs ROUTE_CADDY_CONVERGE with vite_upstream!
+        let resume_op = crate::operations::record(
+            "dev",
+            crate::operations::instances::DEPLOY,
+            json!({"instance_id": inst, "commit": null, "origin": "manual"}),
+        )
+        .await
+        .unwrap();
+        db::put_operation_step(
+            resume_op.id,
+            "deploy.committed",
+            &json!({
+                "needs_converge": true,
+                "result": {
+                    "instance_id": inst,
+                    "deployed": true,
+                    "commit": "0123456789abcdef0123456789abcdef01234567",
+                    "seed": "seed-1",
+                    "steps": [],
+                    "best_effort_steps": {},
+                    "cleaned": false,
+                    "processes_removed": [],
+                    "phases": {},
+                },
+            }),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(rdb::has_running_publication("dev").await.unwrap());
+        crate::operations::resume(&s).await.unwrap();
+        let resumed = finished(&s, &resume_op.id.to_string()).await;
+        assert_eq!(resumed["status"], "succeeded", "{resumed}");
+        let deploy_runs_after = agent
+            .runs()
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_DEPLOY)
+            .count();
+        assert_eq!(
+            deploy_runs_after, deploy_runs_before,
+            "resumed deploy must not re-run INSTANCE_DEPLOY after deploy.committed"
+        );
+        let converges: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+            .collect();
+        assert_eq!(
+            converges.len(),
+            2,
+            "resumed deploy must emit a second ROUTE_CADDY_CONVERGE"
+        );
+        assert_eq!(
+            converges[1].params["sites"][0]["vite_upstream"],
+            "http://10.253.0.30:5173"
+        );
+    }));
+}

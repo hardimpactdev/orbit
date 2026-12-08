@@ -13,7 +13,7 @@ use orbit_proto::action;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{JobResult, db_err, require_online, send_action};
+use super::{JobResult, current_operation, db_err, load_step, require_online, send_action};
 use crate::{
     AppState,
     db::{
@@ -302,42 +302,87 @@ pub fn docker_outcome(res: &JobResult) -> (&'static str, bool) {
     }
 }
 
-/// process.destroy: the agent removes the unit; then the record goes. If a dev-server preset
-/// Process was removed from an Instance with an active Route, Caddy converges so `/__orbit/vite`
-/// follows the Instance's remaining Processes.
+const STEP_DESTROY_UNIT: &str = "forward.destroy_unit";
+const STEP_DESTROY_ROUTE: &str = "forward.destroy_route";
+
+/// process.destroy: the agent removes the unit; if a dev-server preset Process was removed from an
+/// Instance with an active Route, the Process is marked inactive (`failed`/`stopped`) and Caddy
+/// converges under the per-node Route publication hold before the Process row is deleted. Both
+/// steps are checkpointed in `operation_steps` so a Gateway restart mid-converge resumes without
+/// hitting "not found", and a failed converge keeps the Process row for retry.
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
-    let p = load(id).await?;
-    let had_dev_server = p.instance_id.is_some() && presets::dev_server_port(&p.spec).is_some();
-    let at = placement(&p).await?;
-    let out = if at == Placement::Pending {
-        json!({"removed": false, "release": "pending"})
-    } else {
-        require_online(&state, &p.node).await?;
-        send_action(
-            &state,
-            &p.node,
-            action::PROCESS_DESTROY,
-            placed(target(&p), at),
-        )
-        .await?
-    };
-    pdb::delete_process(id).await.map_err(db_err)?;
-    if had_dev_server
-        && let Some(instance_id) = p.instance_id
-        && pdb::dev_server_port(instance_id)
-            .await
-            .map_err(db_err)?
-            .is_none()
-        && db::routes::for_instance(instance_id)
-            .await
-            .map_err(db_err)?
-            .iter()
-            .any(|r| r.status == "active")
-    {
-        crate::api::routes::converge_step(&state, &p.node, &[], None, "route-dev-server")
-            .await
-            .map_err(|e| format!("route: {e}"))?;
+    if let Some(done) = load_step(STEP_DESTROY_ROUTE).await? {
+        pdb::delete_process(id).await.map_err(db_err)?;
+        return Ok(done["out"].clone());
     }
+    let unit_step = match load_step(STEP_DESTROY_UNIT).await? {
+        Some(saved) => saved,
+        None => {
+            let p = load(id).await?;
+            let had_dev_server =
+                p.instance_id.is_some() && presets::dev_server_port(&p.spec).is_some();
+            let at = placement(&p).await?;
+            let out = if at == Placement::Pending {
+                json!({"removed": false, "release": "pending"})
+            } else {
+                require_online(&state, &p.node).await?;
+                send_action(
+                    &state,
+                    &p.node,
+                    action::PROCESS_DESTROY,
+                    placed(target(&p), at),
+                )
+                .await?
+            };
+            let converge = if had_dev_server && let Some(instance_id) = p.instance_id {
+                pdb::dev_server_port_excluding(instance_id, Some(id))
+                    .await
+                    .map_err(db_err)?
+                    .is_none()
+                    && db::routes::for_instance(instance_id)
+                        .await
+                        .map_err(db_err)?
+                        .iter()
+                        .any(|r| r.status == "active")
+            } else {
+                false
+            };
+            let saved = json!({"out": out, "node": p.node, "converge": converge});
+            let now = Utc::now();
+            laravel::db::transaction(async |_| {
+                if converge {
+                    // Stop advertising this dev server before converging Caddy while keeping the
+                    // row until the converge succeeds.
+                    pdb::set_state(id, "failed", Some(STOPPED), None, now).await?;
+                }
+                if let Some(op) = current_operation() {
+                    db::put_operation_step(op, STEP_DESTROY_UNIT, &saved, now).await?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(db_err)?;
+            saved
+        }
+    };
+    if unit_step["converge"].as_bool() == Some(true) {
+        let node = unit_step["node"]
+            .as_str()
+            .ok_or("process.destroy: checkpoint has no node")?;
+        require_online(&state, node).await?;
+        crate::api::routes::converge_held_step(&state, node, "route-dev-server").await?;
+    }
+    let out = unit_step["out"].clone();
+    let now = Utc::now();
+    laravel::db::transaction(async |_| {
+        pdb::delete_process(id).await?;
+        if let Some(op) = current_operation() {
+            db::put_operation_step(op, STEP_DESTROY_ROUTE, &json!({"out": out}), now).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(db_err)?;
     Ok(out)
 }
 

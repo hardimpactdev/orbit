@@ -844,6 +844,9 @@ pub async fn wait_until_free(
     }
 }
 
+const STEP_DEPLOY_COMMITTED: &str = "deploy.committed";
+const STEP_DEPLOY_ROUTE: &str = "deploy.route";
+
 async fn deploy_default(
     state: &AppState,
     i: &Instance,
@@ -853,89 +856,106 @@ async fn deploy_default(
     let started = Instant::now();
     let id = i.id;
     let (i, p) = (i.clone(), p.clone());
-    require_online(state, &i.node).await?;
-    let branch = i
-        .branch
-        .clone()
-        .ok_or("instance.default_missing: the default has no branch yet")?;
-    // As Orbit's deploy-default: the Project's dev deploy steps, not its setup steps.
-    let steps = crate::db::steps::dev_deploy_steps(p.id)
-        .await
-        .map_err(db_err)?;
-    let source_token =
-        crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
-            .await?
-            .map(|t| t.token);
-    let had_dev_server = crate::db::processes::dev_server_port(id)
-        .await
-        .map_err(db_err)?;
-    let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
-    let params = json!({
-        "instance_id": i.id,
-        "instance_name": i.name,
-        "repository_url": p.repository_url,
-        "source_token": source_token,
-        "branch": branch,
-        "commit": commit,
-        "application": application(&i, &p),
-        "steps": steps,
-        "web": web(&i, &p),
-        "processes": jobs::instance_params(&plan.records),
-    });
-    let answer = async {
-        let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
-        let commit = out["commit"]
-            .as_str()
-            .ok_or("deploy: the answer has no commit")?
-            .to_owned();
-        let seed = out["seed"]["snapshot"]
-            .as_str()
-            .or(out["seed"].as_str())
-            .ok_or("deploy: the answer has no seed")?
-            .to_owned();
-        Ok::<_, String>((out, commit, seed))
-    };
-    let (out, commit, seed) = match answer.await {
-        Ok(answer) => answer,
-        Err(e) => {
-            jobs::abandon_instance_plan(&plan).await?;
-            return Err(e);
-        }
-    };
-    let deployed = out["deployed"].as_bool() == Some(true);
-    // Whether or not the default moved, the agent converged its Processes to the plan.
-    let removed = laravel::db::transaction(async |_| {
-        idb::set_seed(id, &seed, &commit, Utc::now()).await?;
-        jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"])).await
-    })
-    .await
-    .map_err(db_err)?;
-    let has_dev_server = crate::db::processes::dev_server_port(id)
-        .await
-        .map_err(db_err)?;
-    if had_dev_server != has_dev_server
-        && rdb::for_instance(id)
+    let committed = match load_step(STEP_DEPLOY_COMMITTED).await? {
+        Some(saved) => saved,
+        None => {
+            require_online(state, &i.node).await?;
+            let branch = i
+                .branch
+                .clone()
+                .ok_or("instance.default_missing: the default has no branch yet")?;
+            // As Orbit's deploy-default: the Project's dev deploy steps, not its setup steps.
+            let steps = crate::db::steps::dev_deploy_steps(p.id)
+                .await
+                .map_err(db_err)?;
+            let source_token =
+                crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
+                    .await?
+                    .map(|t| t.token);
+            let had_dev_server = crate::db::processes::dev_server_port(id)
+                .await
+                .map_err(db_err)?;
+            let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
+            let params = json!({
+                "instance_id": i.id,
+                "instance_name": i.name,
+                "repository_url": p.repository_url,
+                "source_token": source_token,
+                "branch": branch,
+                "commit": commit,
+                "application": application(&i, &p),
+                "steps": steps,
+                "web": web(&i, &p),
+                "processes": jobs::instance_params(&plan.records),
+            });
+            let answer = async {
+                let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
+                let commit = out["commit"]
+                    .as_str()
+                    .ok_or("deploy: the answer has no commit")?
+                    .to_owned();
+                let seed = out["seed"]["snapshot"]
+                    .as_str()
+                    .or(out["seed"].as_str())
+                    .ok_or("deploy: the answer has no seed")?
+                    .to_owned();
+                Ok::<_, String>((out, commit, seed))
+            };
+            let (out, commit, seed) = match answer.await {
+                Ok(answer) => answer,
+                Err(e) => {
+                    jobs::abandon_instance_plan(&plan).await?;
+                    return Err(e);
+                }
+            };
+            let deployed = out["deployed"].as_bool() == Some(true);
+            // Whether or not the default moved, the agent converged its Processes to the plan.
+            // Commit the seed, Processes, and whether Caddy needs a dev-server converge atomically
+            // so a Gateway restart before the converge finishes still converges on resume.
+            let now = Utc::now();
+            laravel::db::transaction(async |_| {
+                idb::set_seed(id, &seed, &commit, now).await?;
+                let removed =
+                    jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"])).await?;
+                let has_dev_server = crate::db::processes::dev_server_port(id).await?;
+                let needs_converge = had_dev_server != has_dev_server
+                    && rdb::for_instance(id)
+                        .await?
+                        .iter()
+                        .any(|r| r.status == "active");
+                let saved = json!({
+                    "needs_converge": needs_converge,
+                    "result": {
+                        "instance_id": i.id,
+                        "deployed": deployed,
+                        "commit": commit,
+                        "seed": seed,
+                        "steps": out["steps"],
+                        "best_effort_steps": best_effort_steps(&out["steps"]),
+                        "cleaned": out["cleaned"],
+                        "processes_removed": removed,
+                        "phases": out["phases"],
+                    },
+                });
+                if let Some(op) = super::current_operation() {
+                    crate::db::put_operation_step(op, STEP_DEPLOY_COMMITTED, &saved, now).await?;
+                }
+                Ok(saved)
+            })
             .await
             .map_err(db_err)?
-            .iter()
-            .any(|r| r.status == "active")
+        }
+    };
+    if committed["needs_converge"].as_bool() == Some(true)
+        && load_step(STEP_DEPLOY_ROUTE).await?.is_none()
     {
-        crate::api::routes::converge_step(state, &i.node, &[], None, "route-dev-server")
-            .await
-            .map_err(|e| format!("route: {e}"))?;
+        require_online(state, &i.node).await?;
+        crate::api::routes::converge_held_step(state, &i.node, "route-dev-server").await?;
+        record_step(STEP_DEPLOY_ROUTE, &json!({})).await?;
     }
-    Ok(json!({
-        "instance_id": i.id,
-        "deployed": deployed,
-        "commit": commit,
-        "seed": seed,
-        "steps": out["steps"],
-        "best_effort_steps": best_effort_steps(&out["steps"]),
-        "cleaned": out["cleaned"],
-        "processes_removed": removed,
-        "phases": out["phases"],
-        "seconds": secs(started),
-    }))
+    let mut result = committed["result"].clone();
+    result["seconds"] = json!(secs(started));
+    Ok(result)
 }
 
 /// instance.destroy: the node deletes the container and the mirror, then the record goes. On failure the Instance is

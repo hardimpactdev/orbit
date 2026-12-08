@@ -1470,6 +1470,29 @@ pub async fn converge_step(
     converge_with(state, node, publishing, retarget, Some(step)).await
 }
 
+/// Converges `node`'s Caddy for an out-of-band Operation (`instance.deploy`, `process.destroy`),
+/// following `power.rs`: claims the per-node in-memory `route_locks` and verifies no other running
+/// Route-publishing Operation holds `node` before calling [`converge_step`].
+pub(crate) async fn converge_held_step(state: &AppState, node: &str, step: &str) -> JobResult {
+    let claim = state
+        .route_locks
+        .claim(std::slice::from_ref(&node.to_owned()))
+        .map_err(|busy| {
+            format!("route.publication_held: another Route publication is running on node {busy}")
+        })?;
+    if rdb::has_running_publication_except(node, operations::current_operation())
+        .await
+        .map_err(db_err)?
+    {
+        return Err(format!(
+            "route.publication_held: another Route publication is running on node {node}"
+        ));
+    }
+    let converged = converge_step(state, node, &[], None, step).await;
+    drop(claim);
+    converged.map_err(|e| format!("route: {e}"))
+}
+
 async fn converge_with(
     state: &AppState,
     node: &str,
