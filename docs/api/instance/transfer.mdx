@@ -27,7 +27,7 @@ The Gateway checks that the Instance is `active` and no lifecycle Operation hold
 Then:
 
 1. The source wakes a sleeping container through its power path (the sleep's memory plan, swap limits and asleep marker go), stops it, and exports it into the Gateway's transfer store.
-2. The destination ensures the Instance's network ACL, imports the container, checks the export's size and SHA-256, and starts the container through its power path.
+2. The destination ensures the Instance's network ACL, imports the container, and checks the export's size and SHA-256. Before the first start it writes its own bridge gateway and Mailpit port into the container's node-bound files: the egress proxy in the runtime environment and apt, FrankenPHP's trusted proxy, and the mail proxies. Then it starts the container through its power path.
 3. The Gateway sends `instance.connection_environment` to the destination to re-render `.env` and container network access (database server ACL rules, Reverb `/etc/hosts` line, and CA trust) for the destination node.
 4. The destination waits until the Instance serves.
 5. The Instance, its updated stored `.env`, its Processes, and its Routes move to the destination; both nodes render their Routes again.

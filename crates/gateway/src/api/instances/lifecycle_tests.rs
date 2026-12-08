@@ -460,6 +460,13 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
         .position(|x| *x == ("b", action::INSTANCE_WAKE))
         .unwrap();
     assert!(import_at < env_at && env_at < wake_at, "{kinds:?}");
+    // The destination writes its own gateway into FrankenPHP's configuration: the import names the web folders.
+    assert_eq!(
+        runs[import_at].params["web"],
+        json!({"root": "/srv/workspace/public", "application": "/srv/workspace"}),
+        "{}",
+        runs[import_at].params
+    );
 
     let env_run = &runs[env_at];
     let set = env_run.params["environment"]["set"].as_array().unwrap();

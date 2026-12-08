@@ -1,0 +1,151 @@
+//! The files inside a development container that name its node: the egress proxy in the runtime environment and apt,
+//! FrankenPHP's trusted proxy, and the mail proxies' target. Each node picks its own Instance bridge subnet and Mailpit
+//! port, so a container imported from another node must have them written for this node before its first start
+//! there. A transfer's import calls [`rewrite`] while the imported container is stopped, so its first boot reads only
+//! this node's values and nothing restarts.
+
+use super::super::roles::{Settings, egress, instances};
+use super::render::{self, Names, Web};
+use super::{FLAVOR, bridge_gateway, incus, mail};
+
+/// One file to write, and whether it is written only over an Orbit-managed file already there (the mail proxies exist
+/// only once the mail path was set up).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct File {
+    pub path: String,
+    pub content: String,
+    pub only_over: Option<&'static str>,
+}
+
+/// Every node-bound file of a container on the node whose bridge gateway is `gateway` and whose Mailpit listens on
+/// `smtp_port`. `web` is the Instance's web server, when it serves web pages.
+pub fn files(s: &Settings, gateway: &str, smtp_port: u16, web: Option<&Web>) -> Vec<File> {
+    let mut files: Vec<File> = instances::node_bound_files(s, FLAVOR, &egress::origin(gateway))
+        .into_iter()
+        .map(|(path, content)| File {
+            path,
+            content,
+            only_over: None,
+        })
+        .collect();
+    if let Some(web) = web {
+        let path = instances::path(s, FLAVOR);
+        let php_bin = instances::php_bin(s, FLAVOR);
+        let names = Names {
+            prefix: &s.prefix,
+            path: &path,
+            php_bin: &php_bin,
+        };
+        files.push(File {
+            path: names.web_config(),
+            content: render::web_config(web, gateway),
+            only_over: None,
+        });
+    }
+    // The mail sockets listen inside the container; only their services name the node's Mailpit.
+    files.extend(
+        mail::units(&s.prefix, gateway, smtp_port)
+            .into_iter()
+            .filter(|(unit, _)| unit.ends_with(".service"))
+            .map(|(unit, content)| File {
+                path: format!("/etc/systemd/system/{unit}"),
+                content,
+                only_over: Some(mail::MARKER),
+            }),
+    );
+    files
+}
+
+/// Writes this node's [`files`] into container `name`.
+pub fn rewrite(s: &Settings, project: &str, name: &str, web: Option<&Web>) -> Result<(), String> {
+    let s = s.effective();
+    let gateway = bridge_gateway(&s)?;
+    for file in files(&s, &gateway, s.mailpit_smtp_port, web) {
+        if let Some(marker) = file.only_over {
+            let managed = incus::pull_file(project, name, &file.path)?
+                .is_some_and(|(bytes, _)| bytes.starts_with(marker.as_bytes()));
+            if !managed {
+                continue;
+            }
+        }
+        incus::push_file(
+            project,
+            name,
+            &file.path,
+            0,
+            0,
+            "0644",
+            file.content.as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::roles::tests::settings;
+
+    /// A container made on node A, whose bridge gateway is 10.10.0.1 and whose Mailpit listens on 1025, is rewritten
+    /// for node B (10.20.0.1, 2025): every node-bound file names B, and none still names A.
+    #[test]
+    fn every_node_bound_file_names_the_destination() {
+        let s = settings("orbit-omega");
+        let web = Web {
+            root: "/srv/workspace/public".into(),
+            application: "/srv/workspace".into(),
+        };
+        let a = files(&s, "10.10.0.1", 1025, Some(&web));
+        let b = files(&s, "10.20.0.1", 2025, Some(&web));
+        let paths = |f: &[File]| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&a), paths(&b));
+        for want in [
+            "/etc/systemd/system.conf.d/90-orbit-omega-runtime.conf",
+            "/etc/profile.d/90-orbit-omega-runtime.sh",
+            "/etc/apt/apt.conf.d/90orbit-omega-egress",
+            "/etc/orbit-omega/frankenphp.Caddyfile",
+        ] {
+            assert!(paths(&b).iter().any(|p| p == want), "{want}");
+        }
+        assert!(
+            b.iter()
+                .any(|f| f.path.ends_with(".service") && f.only_over == Some(mail::MARKER))
+        );
+        for (old, new) in a.iter().zip(&b) {
+            assert!(
+                old.content.contains("10.10.0.1"),
+                "{} names the gateway",
+                old.path
+            );
+            assert!(
+                !new.content.contains("10.10.0.1"),
+                "{} still names node A",
+                new.path
+            );
+            assert!(
+                new.content.contains("10.20.0.1"),
+                "{} names node B",
+                new.path
+            );
+        }
+        let caddy = &b
+            .iter()
+            .find(|f| f.path.ends_with("Caddyfile"))
+            .unwrap()
+            .content;
+        assert!(caddy.contains("trusted_proxies static 10.20.0.1/32"));
+        assert!(caddy.contains("remote_ip 10.20.0.1/32"));
+        let service = b.iter().find(|f| f.path.ends_with(".service")).unwrap();
+        assert!(
+            service.content.contains("10.20.0.1:2025"),
+            "{}",
+            service.content
+        );
+        // An Instance without web pages has no FrankenPHP configuration to write.
+        assert!(
+            !paths(&files(&s, "10.20.0.1", 2025, None))
+                .iter()
+                .any(|p| p.ends_with("Caddyfile"))
+        );
+    }
+}

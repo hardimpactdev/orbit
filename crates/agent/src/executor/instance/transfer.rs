@@ -48,6 +48,8 @@ struct ImportParams {
     /// Where the Instance's Conn Server is published on this node; the export's proxy names the source node.
     #[serde(default)]
     conn: Option<super::conn::Conn>,
+    /// The Instance's web server, when it serves web pages: its FrankenPHP configuration is written for this node.
+    web: Option<super::render::Web>,
 }
 
 /// A transfer's object name: 8 to 64 characters of letters, digits, `-` and `_` (an Operation id).
@@ -226,11 +228,13 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
                 &name,
             ],
         )?;
-        // The imported proxy listens on the source node's address; it moves to this node's before the first start.
-        let published = match &p.conn {
-            Some(conn) => super::conn::publish(&project, &name, conn),
-            None => Ok(()),
-        };
+        // The container names the source node's bridge gateway and Mailpit port: it gets this node's before the first
+        // start, so it boots with them. The imported Conn proxy listens on the source node's address; it moves too.
+        let published = super::rebind::rewrite(&ctx.roles, &project, &name, p.web.as_ref())
+            .and_then(|()| match &p.conn {
+                Some(conn) => super::conn::publish(&project, &name, conn),
+                None => Ok(()),
+            });
         let started = published
             .and_then(|()| super::power::ensure_awake(ctx, p.instance_id))
             .and_then(|()| address(&project, &name));

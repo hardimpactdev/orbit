@@ -175,8 +175,11 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {
+            // The destination writes its own bridge gateway into the container's egress, web and mail files, so it
+            // needs the web server's folders.
             let mut import = json!({"instance_id": id, "transfer": plan.transfer,
-                "sha256": exported["sha256"], "bytes": exported["bytes"]});
+                "sha256": exported["sha256"], "bytes": exported["bytes"],
+                "web": super::instances::web(&i, &p)});
             if let Some(port) = plan.conn_to {
                 import["conn"] =
                     super::instances::conn_publication(&i, &plan.destination, port).await?;

@@ -197,6 +197,40 @@ fn assignments(path: &str, env: &[(&str, String)]) -> String {
     parts.join(" ")
 }
 
+/// The container files that name the node's egress proxy (`http://<gateway>:3128`): the runtime environment of systemd
+/// units and login shells, and apt's proxy. The image prepare script writes the same files when the image is built on
+/// a node; `instance.transfer_import` writes them for the destination node, whose bridge gateway may differ.
+pub fn node_bound_files(s: &Settings, flavor: Flavor, proxy: &str) -> Vec<(String, String)> {
+    let runtime = runtime::root(s, flavor);
+    let env = environment(&vp_home(s), Some(proxy));
+    let shell_path = format!("{}:{runtime}/current/bin:$PATH", php_bin(s, flavor));
+    let mut files = vec![
+        (
+            format!("/etc/systemd/system.conf.d/90-{}-runtime.conf", s.prefix),
+            format!(
+                "# Managed by Orbit.\n[Manager]\nDefaultEnvironment={}\n",
+                assignments(&path(s, flavor), &env)
+            ),
+        ),
+        (
+            format!("/etc/profile.d/90-{}-runtime.sh", s.prefix),
+            format!(
+                "# Managed by Orbit.\nexport {}\n",
+                assignments(&shell_path, &env)
+            ),
+        ),
+    ];
+    if let Some(proxy) = container_proxy(Some(proxy)) {
+        files.push((
+            apt_egress_conf(s),
+            format!(
+                "// Managed by Orbit.\nAcquire::http::Proxy \"{proxy}\";\nAcquire::https::Proxy \"{proxy}\";\n"
+            ),
+        ));
+    }
+    files
+}
+
 /// Renders the image prepare script for explicit container egress `proxy` (`http://<gateway>:3128`).
 fn render_prepare_script(
     prefix: &str,
@@ -1526,6 +1560,36 @@ mod tests {
         let bad = prepare(&s, Flavor::Development);
         assert!(!bad.contains("Acquire::http::Proxy"), "{bad}");
         assert!(!bad.contains("secret"), "{bad}");
+    }
+
+    /// The files a transfer rewrites are exactly what the image prepare script writes for the same proxy.
+    #[test]
+    fn node_bound_files_match_what_the_image_writes() {
+        let mut s = settings("orbit-omega");
+        let proxy = "http://10.253.0.1:3128";
+        s.instance_proxy = Some(proxy.into());
+        let dir = std::env::temp_dir().join(format!("orbit-node-bound-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = prepare(&s, Flavor::Development);
+        let files = node_bound_files(&s, Flavor::Development, proxy);
+        assert_eq!(files.len(), 3);
+        for (path, content) in &files {
+            let local = dir.join(path.trim_start_matches('/').replace('/', "_"));
+            // The prepare lines that write `path` (a printf, and apt's chmod), pointed at a local file.
+            let lines: String = script
+                .lines()
+                .filter(|l| l.starts_with("printf") && l.ends_with(&format!("> {path}")))
+                .map(|l| l.replace(&format!("> {path}"), &format!("> {}", local.display())) + "\n")
+                .collect();
+            assert!(!lines.is_empty(), "the image writes {path}");
+            let status = std::process::Command::new("sh")
+                .args(["-c", &lines])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(&std::fs::read_to_string(&local).unwrap(), content, "{path}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

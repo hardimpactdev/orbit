@@ -34,10 +34,10 @@ The archive is the container's `incus export --instance-only --compression zstd`
 | Kind | Node | Params | Output |
 | --- | --- | --- | --- |
 | `instance.transfer_export` | source | `{"instance_id", "transfer"}` | `{"transfer", "sha256", "bytes"}` |
-| `instance.transfer_import` | destination | `{"instance_id", "transfer", "sha256", "bytes"}` | `{"container", "address"}` |
+| `instance.transfer_import` | destination | `{"instance_id", "transfer", "sha256", "bytes", "web": {"root", "application"}\|null, "conn"?}` | `{"container", "address"}` |
 | `instance.transfer_restore` | source | `{"instance_id", "transfer"}` | `{"container", "address"}` |
 
-`transfer` is 8 to 64 letters, digits, `-` or `_` (use the Operation id). Export stops the container (a frozen one is started first) and drops its sleep state; it stays on the source, stopped. Import refuses an existing container (`instance.transfer_destination_exists`), checks SHA-256 and size (`instance.transfer_archive_mismatch`), imports into the destination's pool, starts it, deletes the object, and deletes only its own container when the start fails. Restore starts the source container and deletes the object; it answers once the container has an address, before its units finish starting.
+`transfer` is 8 to 64 letters, digits, `-` or `_` (use the Operation id). Export stops the container (a frozen one is started first) and drops its sleep state; it stays on the source, stopped. Import refuses an existing container (`instance.transfer_destination_exists`), checks SHA-256 and size (`instance.transfer_archive_mismatch`), imports into the destination's pool, writes this node's bridge gateway and Mailpit port into the container (egress runtime and apt files, FrankenPHP with `web`, mail proxy services) while it is stopped, starts it, deletes the object, and deletes only its own container when the start fails. Restore starts the source container and deletes the object; it answers once the container has an address, before its units finish starting.
 
 Gateway flow, as Orbit's `instance:transfer` chart with Swamp replaced by NATS:
 

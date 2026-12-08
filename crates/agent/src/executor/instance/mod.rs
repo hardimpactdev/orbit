@@ -55,6 +55,7 @@ use release::{SHARED, live_name};
 pub use source::project_source;
 mod copy;
 mod power;
+mod rebind;
 mod rootfs;
 mod transfer;
 pub use github::github_token;

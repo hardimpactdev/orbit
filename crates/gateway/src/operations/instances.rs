@@ -483,7 +483,7 @@ async fn process_target(i: &Instance, p: &Project) -> Result<jobs::InstanceTarge
 }
 
 /// FrankenPHP's root and application folder; none for a Project that serves no web.
-fn web(i: &Instance, p: &Project) -> Value {
+pub(crate) fn web(i: &Instance, p: &Project) -> Value {
     serves_web(p).then(|| web_root(i, p)).flatten().map_or(
         Value::Null,
         |root| json!({"root": root, "application": application(i, p)}),
