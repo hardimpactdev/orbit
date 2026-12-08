@@ -2,7 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use axum::http::{Method, StatusCode};
+use axum::{
+    body::Body,
+    http::{Method, Response, StatusCode, header},
+};
+use futures::{StreamExt, stream};
 use laravel::{Application, testing::MakesHttpRequests};
 use serde_json::{Value, json};
 
@@ -12,6 +16,7 @@ use crate::{
         tests::{SERVING_NODE, path_shape, record_serving},
     },
     db::activities::{self, Filter},
+    mcp::{MAX_RESPONSE_BYTES, response_result, route_input, tool},
 };
 
 include!(concat!(env!("OUT_DIR"), "/commands.rs"));
@@ -123,7 +128,7 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
     }
 
     let (status, reply) = rpc(&app, "tools/list", json!({})).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{reply}");
     let listed = reply["result"]["tools"].as_array().unwrap();
     let visible: Vec<_> = operations
         .iter()
@@ -144,17 +149,6 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
             "{}",
             op.name
         );
-        let path_parameters: Vec<_> = op
-            .path
-            .split('/')
-            .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
-            .collect();
-        assert_eq!(
-            tool["inputSchema"]["required"],
-            json!(path_parameters),
-            "{}",
-            op.name
-        );
     }
     assert!(listed.iter().any(|tool| tool["name"] == "database-tables"));
     assert!(listed.iter().any(|tool| tool["name"] == "database-query"));
@@ -162,9 +156,241 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn each_route_tool_matches_its_openapi_operation(_app: Application) {
+    let openapi: Value = serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    let resolve = |value: &Value| {
+        value["$ref"]
+            .as_str()
+            .map(|reference| {
+                openapi
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .unwrap()
+            })
+            .cloned()
+            .unwrap_or_else(|| value.clone())
+    };
+    for op in api::catalogue().iter().filter(|op| op.tool) {
+        let method = op.method.as_str().to_lowercase();
+        let name = op.name.replace(':', "-");
+        let (path, item, doc) = openapi["paths"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find_map(|(path, item)| {
+                let doc = &item[&method];
+                (doc["operationId"] == name).then_some((path, item, doc))
+            })
+            .unwrap_or_else(|| panic!("{} {} has no OpenAPI operation", op.method, op.path));
+        let mut path = path.clone();
+        let body = &doc["requestBody"]["content"]["application/json"]["schema"];
+        let mut properties = body["properties"].as_object().cloned().unwrap_or_default();
+        let mut required: BTreeSet<_> = body["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect();
+        for parameter in [item, doc]
+            .into_iter()
+            .flat_map(|source| source["parameters"].as_array().into_iter().flatten())
+            .map(&resolve)
+        {
+            if parameter["in"] == "path" || parameter["in"] == "query" {
+                let documented_name = parameter["name"].as_str().unwrap();
+                let name = parameter["x-mcp-argument"]
+                    .as_str()
+                    .unwrap_or(documented_name)
+                    .to_owned();
+                if parameter["in"] == "path" {
+                    path = path.replace(&format!("{{{documented_name}}}"), &format!("{{{name}}}"));
+                }
+                if let Some(schema) = properties.remove(&name) {
+                    let alias = format!("body_{name}");
+                    properties.insert(alias.clone(), schema);
+                    if required.remove(&name) {
+                        required.insert(alias);
+                    }
+                }
+                if parameter["required"] == true {
+                    required.insert(name.clone());
+                }
+                properties.insert(name, parameter["schema"].clone());
+            }
+        }
+        assert_eq!(path, op.path, "{}", op.name);
+        let tool = tool(op).unwrap_or_else(|error| panic!("{}: {}", op.name, error.text()));
+        let input = &tool["inputSchema"];
+        assert_eq!(
+            input["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|name| name.as_str().unwrap().to_owned())
+                .collect::<BTreeSet<_>>(),
+            required,
+            "{}",
+            op.name
+        );
+        assert_eq!(
+            input["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<BTreeSet<_>>(),
+            properties.keys().collect::<BTreeSet<_>>(),
+            "{}",
+            op.name
+        );
+        for (name, schema) in properties {
+            assert_eq!(
+                input["properties"][&name]["type"],
+                resolve(&schema)["type"],
+                "{}.{name}",
+                op.name
+            );
+        }
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tools_list_advertises_http_arguments(app: Application) {
+    let (status, reply) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = reply["result"]["tools"].as_array().unwrap();
+    let schema = |name| &listed.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
+    for (name, required) in [
+        ("instance-create", &["project", "node", "name"][..]),
+        ("database-query", &["database", "sql"]),
+        ("env-update", &["instance", "key", "value"]),
+        ("tool-list", &["node"]),
+        ("tool-scan", &["node"]),
+    ] {
+        let fields: BTreeSet<_> = schema(name)["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(fields, required.iter().copied().collect(), "{name}");
+    }
+    for (name, argument, kind) in [
+        ("instance-show", "instance", "integer"),
+        ("instance-logs", "instance", "integer"),
+        ("process-logs", "process", "integer"),
+        ("node-show", "node", "string"),
+        ("operation-show", "id", "string"),
+        ("database-query", "database", "string"),
+        ("github-app-install", "owner", "string"),
+        ("activity-list", "include_reads", "boolean"),
+        ("operation-list", "status", "string"),
+    ] {
+        assert_eq!(
+            schema(name)["properties"][argument]["type"],
+            kind,
+            "{name}.{argument}"
+        );
+    }
+    assert_eq!(
+        schema("database-query")["properties"]["write"]["default"],
+        false
+    );
+    assert_eq!(
+        schema("database-update")["properties"]["body_database"]["type"],
+        json!(["string", "null"])
+    );
+    assert_eq!(
+        schema("operation-show")["properties"]["id"]["format"],
+        "uuid"
+    );
+    let node = schema("tool-list")["required"][0].as_str().unwrap();
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "tool-list", "arguments": {node: SERVING_NODE}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(tool_body(&reply)["data"], json!([]));
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tools_refuse_log_follow_before_dispatch(app: Application) {
+    let (_, reply) = rpc(&app, "tools/list", json!({})).await;
+    for (name, target) in [("instance-logs", "instance"), ("process-logs", "process")] {
+        let tool = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert!(
+            tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("HTTP API for follow=true")
+        );
+        // These targets do not exist. Reaching the HTTP handler would attempt to look them up.
+        for follow in [json!(true), json!("true")] {
+            let (status, reply) = rpc(
+                &app,
+                "tools/call",
+                json!({"name": name, "arguments": {target: 1, "follow": follow}}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(
+                tool_body(&reply)["error"]["code"],
+                "mcp.streaming_unsupported"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_tool_response_over_the_buffer_limit_is_an_error_result() {
+    let body = Body::from_stream(
+        stream::iter([
+            Ok::<_, std::io::Error>(vec![b'x'; MAX_RESPONSE_BYTES]),
+            Ok(vec![b'x']),
+        ])
+        .chain(stream::once(async {
+            panic!("read past the MCP response limit")
+        })),
+    );
+    let result = response_result(Response::new(body)).await;
+    let error = tool_body(&json!({"result": result}));
+    assert_eq!(result["isError"], true);
+    assert_eq!(error["error"]["code"], "mcp.response_too_large");
+}
+
+#[tokio::test]
+async fn a_streaming_tool_response_is_refused_without_reading_it() {
+    for content_type in [
+        "application/x-ndjson",
+        "application/ndjson",
+        "Text/Event-Stream; charset=utf-8",
+    ] {
+        let stream = stream::poll_fn(|_| -> std::task::Poll<Option<std::io::Result<String>>> {
+            panic!("polled a streaming MCP response");
+        });
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let result = response_result(response).await;
+        let error = tool_body(&json!({"result": result}));
+        assert_eq!(result["isError"], true);
+        assert_eq!(error["error"]["code"], "mcp.streaming_unsupported");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn http_only_operations_refuse_tool_calls(app: Application) {
     for name in [
         "github-app-adopt",
+        "github-token",
         "seed-archive-create",
         "database-import",
         "mcp-tools",
@@ -178,6 +404,29 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         assert_eq!(reply["error"]["code"], -32602, "{name}");
     }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn github_token_keeps_its_required_query_in_openapi(app: Application) {
+    let route = api::catalogue()
+        .iter()
+        .find(|op| op.name == "github:token")
+        .unwrap();
+    let input = route_input(route).unwrap();
+    assert_eq!(input.query, ["project"]);
+    let schema = (input.schema)();
+    assert_eq!(schema["required"], json!(["project"]));
+    assert_eq!(schema["properties"]["project"]["type"], "string");
+
+    let (status, reply) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(
+        reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["name"] != "github-token")
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -218,6 +467,32 @@ async fn a_refused_operation_show_keeps_its_activity_target(app: Application) {
     assert_eq!(row.target_type.as_deref(), Some("operation"));
     assert_eq!(row.target_id.as_deref(), Some(id.as_str()));
     assert_eq!(row.properties["path"], format!("/api/v1/operations/{id}"));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_large_refused_tool_call_keeps_activity_without_arguments(app: Application) {
+    let response = app
+        .post("/mcp")
+        .with_ip([192, 0, 2, 31])
+        .json(tool_request(
+            "github-app-install",
+            json!({"name": "x".repeat(65_536)}),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let rows = activities::list(
+        &Filter {
+            request_id: response.header("x-orbit-request-id"),
+            ..Filter::default()
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].command, "github:app:install");
+    assert_eq!(rows[0].error_code.as_deref(), Some("peer.identity_unknown"));
+    assert!(rows[0].properties["input"].is_null());
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]

@@ -183,6 +183,19 @@ fn no_core_crate_pulls_extension_source_in_by_path() {
 }
 
 #[test]
+fn extensions_expose_tools_through_named_http_routes() {
+    let source = fs::read_to_string(crates_dir().join("extension/src/lib.rs")).unwrap();
+    for line in source.lines() {
+        assert!(
+            !line.trim_start().starts_with("fn tools(")
+                && !names(line, "ToolCall")
+                && !names(line, "ToolResult"),
+            "extension tool dispatch must use the HTTP router: {line}"
+        );
+    }
+}
+
+#[test]
 fn no_core_node_role_names_an_extension_workload() {
     let core_roles = orbit_proto::ROLES
         .iter()

@@ -384,11 +384,32 @@ pub(super) mod tests {
         assert_eq!(status, StatusCode::OK);
         let response = app
             .post("/mcp")
+            .json(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let listing: Value = serde_json::from_str(&response.text()).unwrap();
+        let tool = listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "database-query")
+            .unwrap();
+        let sample = json!({"database": "shop", "sql": query["sql"], "write": query["write"]});
+        let fields = tool["inputSchema"]["properties"].as_object().unwrap();
+        let arguments = sample
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| fields.contains_key(*name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        let response = app
+            .post("/mcp")
             .json(json!({
-                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {
                     "name": "database-query",
-                    "arguments": {"database": "shop", "sql": query["sql"], "write": query["write"]}
+                    "arguments": arguments
                 },
             }))
             .await;
@@ -399,6 +420,28 @@ pub(super) mod tests {
             serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body, http);
         assert_eq!(crate::api::tests::operation_count().await, 0);
+    }
+
+    #[laravel::test(app = reading_agent)]
+    async fn database_update_routes_the_slug_and_database_field_separately(app: Application) {
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        let response = app
+            .post("/mcp")
+            .json(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "database-update",
+                    "arguments": {"database": "shop", "body_database": "changed"}
+                },
+            }))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply: Value = serde_json::from_str(&response.text()).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let body: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "database.server_connection_managed");
     }
 
     #[laravel::test(app = reading_agent)]

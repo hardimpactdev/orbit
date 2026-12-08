@@ -3,16 +3,12 @@
 //! - Stateless JSON-RPC 2.0 over HTTP: no session header, no `GET` event stream, no search endpoint. A notification
 //!   (no `id`) answers `202` with no body.
 //! - `initialize` echoes a protocol version the Gateway speaks, else answers its newest, with the instructions below.
-//! - `tools/list` lists [`api::catalogue`], the same table the HTTP API registers: one tool per operation, named
-//!   `<family>-<verb>` (`node:list` is `node-list`). `GET` tools are read-only, `DELETE` tools destructive. Then come
-//!   the tools of every extension that is on ([`orbit_extension::Extension::tools`]); a disabled extension's tools
-//!   leave the list, and a call to one is refused with 409 `extension.disabled` as an error result. An operation
-//!   registered HTTP only ([`api::Api::http_only`], such as `github:app:adopt`, which takes an App key) has no tool. Every extension's
-//!   tools exist whatever the switches say; only the list and the call check them.
-//! - `tools/call` runs the operation as an inner request through the Gateway's own router, with the authenticated WireGuard caller
-//!   and socket address, so the caller check, validation and redaction apply as they do over HTTP. Path
-//!   parameters come from the arguments of the same name; the other arguments are the query of a `GET` and the JSON
-//!   body of every other method (a `DELETE` sends one only when arguments remain).
+//! - `tools/list` lists the named routes in [`api::catalogue`] using inputs from OpenAPI. Each tool is named
+//!   `<family>-<verb>` (`node:list` is `node-list`). HTTP-only routes have no tool. A disabled extension's tools
+//!   leave the list, and a call to one is refused with 409 `extension.disabled`.
+//! - `tools/call` sends the arguments as path parameters, query parameters, and a JSON body as declared in OpenAPI.
+//!   The Gateway's router applies authorization, validation and redaction using the authenticated WireGuard caller.
+//!   MCP returns a single bounded result, so use HTTP to follow logs.
 //! - A status of 400 or more is an error result whose text is `{"status", "error": {...}}`. A `202` started an
 //!   Operation: the text is `{"operation": {...}, "poll": {"tool": "operation-show", "after_seconds": 2}}`.
 //! - Errors: parse error -32700 (HTTP 400), invalid request -32600 (HTTP 400), unknown tool -32602 (HTTP 400),
@@ -21,26 +17,52 @@
 use std::sync::{Arc, OnceLock};
 use std::{net::SocketAddr, time::Instant};
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{Method, StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use orbit_extension::{Host, Tool};
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt;
 
 use crate::access::Caller;
-use crate::api::{self, ApiError, Operation, audit, extensions as ext};
-use crate::{db, extensions::registry};
+use crate::api::{self, ApiError, Operation, audit};
+use crate::db;
 
 /// The protocol versions the Gateway speaks, newest first.
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
 /// The largest JSON-RPC request the endpoint reads.
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+
+/// The largest HTTP response the MCP adapter buffers for a tool result.
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+struct RouteInput {
+    key: (&'static str, &'static str),
+    path: &'static [&'static str],
+    query: &'static [&'static str],
+    /// MCP-to-HTTP field aliases for a JSON body, when the route takes one.
+    body: Option<&'static [(&'static str, &'static str)]>,
+    schema: fn() -> Value,
+}
+
+include!(concat!(env!("OUT_DIR"), "/mcp_inputs.rs"));
+
+fn route_input(operation: &Operation) -> Result<&'static RouteInput, ApiError> {
+    let key = (operation.method.as_str(), operation.path.as_str());
+    INPUTS.iter().find(|input| input.key == key).ok_or_else(|| {
+        tracing::error!(
+            method = key.0,
+            path = key.1,
+            "MCP route missing OpenAPI input"
+        );
+        internal()
+    })
+}
 
 /// What the server tells a client about its tools when it connects.
 pub const INSTRUCTIONS: &str = "Operate an Orbit fleet through the Gateway. Every tool is one Gateway API operation and returns the API's JSON, usually `{\"data\": ...}` or `{\"data\": [...], \"meta\": {\"next_cursor\": ...}}`.
@@ -74,40 +96,34 @@ fn path_parameters(path: &str) -> impl Iterator<Item = &str> {
         .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
 }
 
+fn log_tool(operation: &Operation) -> bool {
+    matches!(operation.name, "instance:logs" | "process:logs")
+}
+
 /// One tool as `tools/list` shows it.
-pub fn tool(operation: &Operation) -> Value {
-    let parameters: Vec<&str> = path_parameters(&operation.path).collect();
-    let properties: Map<String, Value> = parameters
-        .iter()
-        .map(|name| {
-            (
-                (*name).to_owned(),
-                json!({"type": ["string", "integer"], "description": format!("The `{{{name}}}` of the path.")}),
-            )
-        })
-        .collect();
-    let rest = if operation.method == Method::GET {
-        "Other arguments are sent as the query string."
-    } else {
-        "Other arguments are sent as the JSON body."
-    };
-    json!({
+fn tool(operation: &Operation) -> Result<Value, ApiError> {
+    let input = route_input(operation)?;
+    let mut description = format!(
+        "`{}` {} {}.",
+        operation.name, operation.method, operation.path
+    );
+    if log_tool(operation) {
+        description.push_str(
+            " MCP returns one result and cannot follow a stream. Use the HTTP API for follow=true.",
+        );
+    }
+    Ok(json!({
         "name": tool_name(operation),
         "title": operation.name,
-        "description": format!("`{}` {} {}. {rest}", operation.name, operation.method, operation.path),
-        "inputSchema": {
-            "type": "object",
-            "properties": properties,
-            "required": parameters,
-            "additionalProperties": true,
-        },
+        "description": description,
+        "inputSchema": (input.schema)(),
         "annotations": {
             "readOnlyHint": operation.method == Method::GET,
             "destructiveHint": operation.method == Method::DELETE,
             "idempotentHint": matches!(operation.method, Method::GET | Method::PUT | Method::DELETE),
             "openWorldHint": false,
         },
-    })
+    }))
 }
 
 #[derive(Deserialize)]
@@ -195,8 +211,6 @@ async fn handle_rpc(parts: &Parts, body: Body, request_id: &str) -> Response {
             };
             if let Some(operation) = route_tool(&params.name) {
                 call(operation, &params.arguments, parts, &audit).await
-            } else if let Some((slug, tool)) = extension_tool(&params.name) {
-                call_extension(slug, &tool, params.arguments, &audit).await
             } else {
                 return rpc_error(
                     StatusCode::BAD_REQUEST,
@@ -231,20 +245,10 @@ fn route_tool(name: &str) -> Option<&'static Operation> {
         .find(|op| op.tool && tool_name(op) == name)
 }
 
-fn extension_tool(name: &str) -> Option<(&'static str, Tool)> {
-    registry().iter().find_map(|extension| {
-        extension
-            .tools()
-            .into_iter()
-            .find(|tool| tool.name == name)
-            .map(|tool| (extension.slug(), tool))
-    })
-}
-
-/// Every API operation's tool, then the tools of every extension that is on.
+/// Every API operation's tool, including routes of enabled extensions.
 async fn list() -> Result<Vec<Value>, ApiError> {
     let enabled = db::extensions::enabled().await?;
-    let mut tools: Vec<Value> = api::catalogue()
+    api::catalogue()
         .iter()
         .filter(|op| {
             op.tool
@@ -253,73 +257,7 @@ async fn list() -> Result<Vec<Value>, ApiError> {
                     .is_none_or(|slug| enabled.iter().any(|on| on == slug))
         })
         .map(tool)
-        .collect();
-    for extension in registry().iter() {
-        if !enabled.iter().any(|on| on == extension.slug()) {
-            continue;
-        }
-        tools.extend(extension.tools().into_iter().map(|t| {
-            json!({
-                "name": t.name,
-                "title": t.name,
-                "description": t.description,
-                "inputSchema": t.input_schema,
-                "annotations": {
-                    "readOnlyHint": t.read_only,
-                    "destructiveHint": false,
-                    "idempotentHint": t.read_only,
-                    "openWorldHint": false,
-                },
-            })
-        }));
-    }
-    Ok(tools)
-}
-
-/// Runs an extension's explicitly declared tool when it has no HTTP route.
-async fn call_extension(
-    slug: &str,
-    tool: &Tool,
-    mut arguments: Value,
-    audit: &ToolAudit<'_>,
-) -> Value {
-    if arguments.is_null() {
-        arguments = json!({});
-    }
-    let outcome = async {
-        if !db::extensions::is_enabled(slug).await? {
-            return Err(ext::disabled(slug));
-        }
-        let caller = audit.caller.ok_or_else(internal)?;
-        let host = laravel::container::resolve::<dyn Host>().await?;
-        (tool.call)(host.into(), caller.into(), arguments.clone())
-            .await
-            .map_err(ApiError::from)
-    }
-    .await;
-    let (status, body) = match &outcome {
-        Ok(body) => (StatusCode::OK, body.clone()),
-        Err(err) => (err.status(), err.body()),
-    };
-    let method = if tool.read_only {
-        Method::GET
-    } else {
-        Method::POST
-    };
-    audit
-        .record(
-            tool.name,
-            &method,
-            &format!("/mcp/{}", tool.name),
-            &arguments,
-            (status, &body),
-            None,
-        )
-        .await;
-    match outcome {
-        Ok(body) => tool_result(body.to_string(), false),
-        Err(err) => error_result(&err),
-    }
+        .collect()
 }
 
 fn initialize(params: &Value) -> Value {
@@ -352,6 +290,9 @@ async fn call(
     audit: &ToolAudit<'_>,
 ) -> Value {
     let response: Result<Response, ApiError> = async {
+        if log_tool(operation) && (arguments["follow"] == true || arguments["follow"] == "true") {
+            return Err(streaming_unsupported());
+        }
         let mut request = inner_request(operation, arguments)?;
         let caller = audit.caller.ok_or_else(internal)?;
         request.extensions_mut().insert(caller.clone());
@@ -380,18 +321,57 @@ async fn call(
     }
     .await;
     match response {
-        Ok(response) => {
-            let status = response.status();
-            match axum::body::to_bytes(response.into_body(), usize::MAX).await {
-                Ok(body) => api_result(status, &body),
-                Err(_) => error_result(&internal()),
-            }
-        }
+        Ok(response) => response_result(response).await,
         Err(err) => {
             audit.record_route_refusal(operation, arguments, &err).await;
             error_result(&err)
         }
     }
+}
+
+fn streaming_unsupported() -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "mcp.streaming_unsupported",
+        "MCP returns one result and cannot follow a stream. Use the HTTP API for streaming.",
+    )
+}
+
+async fn response_result(response: Response) -> Value {
+    let (parts, body) = response.into_parts();
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default()
+        .trim();
+    if [
+        "application/x-ndjson",
+        "application/ndjson",
+        "text/event-stream",
+    ]
+    .iter()
+    .any(|stream_type| content_type.eq_ignore_ascii_case(stream_type))
+    {
+        return error_result(&streaming_unsupported());
+    }
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return error_result(&internal());
+        };
+        if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+            return error_result(&ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "mcp.response_too_large",
+                "The tool response exceeds 2 MiB. Narrow the request or use the HTTP API.",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    api_result(parts.status, &bytes)
 }
 
 fn internal() -> ApiError {
@@ -448,51 +428,31 @@ impl ToolAudit<'_> {
                 path = path.replace(&format!("{{{param}}}"), &value);
             }
         }
-        self.record(
-            operation.name,
-            &operation.method,
-            &path,
-            arguments,
-            (error.status(), &error.body()),
-            operation_id.map(|id| ("operation", id)),
-        )
-        .await;
-    }
-
-    async fn record(
-        &self,
-        command: &str,
-        method: &Method,
-        path: &str,
-        arguments: &Value,
-        (status, body): (StatusCode, &Value),
-        target: Option<(&str, &str)>,
-    ) {
         let arguments = if arguments.to_string().len() <= audit::LARGEST_RECORDED_BODY as usize {
             arguments
         } else {
             &Value::Null
         };
-        let (query, input) = if *method == Method::GET {
+        let (query, input) = if operation.method == Method::GET {
             (arguments, &Value::Null)
         } else {
             (&Value::Null, arguments)
         };
         audit::Call {
             request_id: self.request_id,
-            command,
-            method,
-            path,
+            command: operation.name,
+            method: &operation.method,
+            path: &path,
             caller_node: self.caller.map(|caller| caller.node.clone()),
             caller_ip: self.peer.map(|peer| peer.0.ip().to_canonical().to_string()),
-            target,
+            target: operation_id.map(|id| ("operation", id)),
             parent_node: None,
             query,
             input,
             started: self.started,
             created_at: self.created_at,
         }
-        .record(status, body)
+        .record(error.status(), &error.body())
         .await;
     }
 }
@@ -513,40 +473,22 @@ pub(crate) async fn record_refusal(request: laravel::http::Request, error: ApiEr
         started: Instant::now(),
         created_at: Utc::now(),
     };
-    if let Ok(bytes) = axum::body::to_bytes(body, audit::LARGEST_RECORDED_BODY as usize).await
+    if let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await
         && let Ok(request) = serde_json::from_slice::<RpcRequest>(&bytes)
         && request.method == "tools/call"
         && let Ok(params) = serde_json::from_value::<ToolParams>(request.params)
+        && let Some(operation) = route_tool(&params.name)
     {
-        if let Some(operation) = route_tool(&params.name) {
-            audit
-                .record_route_refusal(operation, &params.arguments, &error)
-                .await;
-        } else if let Some((_, tool)) = extension_tool(&params.name) {
-            let method = if tool.read_only {
-                Method::GET
-            } else {
-                Method::POST
-            };
-            audit
-                .record(
-                    tool.name,
-                    &method,
-                    &format!("/mcp/{}", tool.name),
-                    &params.arguments,
-                    (error.status(), &error.body()),
-                    None,
-                )
-                .await;
-        }
+        audit
+            .record_route_refusal(operation, &params.arguments, &error)
+            .await;
     }
     let mut response = error.into_response();
     audit::set_request_id(response.headers_mut(), &request_id);
     response
 }
 
-/// The API request for a tool call: path parameters from their arguments, the rest as the query of a `GET` or the JSON
-/// body of any other method.
+/// Places tool arguments in the HTTP request using the same input as `tools/list`.
 fn inner_request(operation: &Operation, arguments: &Value) -> Result<Request, ApiError> {
     let mut rest = match arguments {
         Value::Object(map) => map.clone(),
@@ -558,8 +500,9 @@ fn inner_request(operation: &Operation, arguments: &Value) -> Result<Request, Ap
             ));
         }
     };
+    let input = route_input(operation)?;
     let mut path = operation.path.clone();
-    for name in path_parameters(&operation.path) {
+    for &name in input.path {
         let value = match rest.remove(name) {
             Some(Value::String(s)) if !s.is_empty() => s,
             Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
@@ -572,30 +515,39 @@ fn inner_request(operation: &Operation, arguments: &Value) -> Result<Request, Ap
         };
         path = path.replace(&format!("{{{name}}}"), &encode(&value));
     }
-    let mut body = None;
-    if operation.method == Method::GET {
-        let mut pairs = Vec::new();
-        for (key, value) in &rest {
+    let mut pairs = Vec::new();
+    let mut body = Map::new();
+    for (key, value) in rest {
+        if input.query.contains(&key.as_str()) {
             let text = match value {
                 Value::Null => continue,
-                Value::String(s) => s.clone(),
+                Value::String(s) => s,
                 Value::Number(n) => n.to_string(),
                 Value::Bool(b) => b.to_string(),
                 Value::Array(_) | Value::Object(_) => {
                     return Err(ApiError::validation(
-                        key,
+                        &key,
                         "must be a string, a number or a boolean",
                     ));
                 }
             };
-            pairs.push(format!("{}={}", encode(key), encode(&text)));
+            pairs.push(format!("{}={}", encode(&key), encode(&text)));
+        } else if let Some(aliases) = input.body {
+            // HTTP owns body validation, including extensions' open-ended request fields.
+            let key = aliases
+                .iter()
+                .find_map(|&(argument, member)| (argument == key).then(|| member.to_owned()))
+                .unwrap_or(key);
+            body.insert(key, value);
+        } else {
+            return Err(ApiError::validation(&key, "is not a supported argument"));
         }
-        if !pairs.is_empty() {
-            path = format!("{path}?{}", pairs.join("&"));
-        }
-    } else if operation.method != Method::DELETE || !rest.is_empty() {
-        body = Some(Value::Object(rest).to_string());
     }
+    if !pairs.is_empty() {
+        path = format!("{path}?{}", pairs.join("&"));
+    }
+    let body = (input.body.is_some() && (operation.method != Method::DELETE || !body.is_empty()))
+        .then(|| Value::Object(body).to_string());
     let builder = axum::http::Request::builder()
         .method(operation.method.clone())
         .uri(path)
@@ -631,7 +583,7 @@ fn tool_result(text: String, is_error: bool) -> Value {
 
 /// The API's answer as a tool result: a status of 400 or more as an error with the envelope, a started Operation with
 /// its poll hint, else the API JSON.
-fn api_result(status: StatusCode, body: &Bytes) -> Value {
+fn api_result(status: StatusCode, body: &[u8]) -> Value {
     let json = serde_json::from_slice::<Value>(body).ok();
     if status.as_u16() >= 400 {
         let text = match json {

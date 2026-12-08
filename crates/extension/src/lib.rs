@@ -120,67 +120,6 @@ impl laravel::http::IntoResponse for Refusal {
     }
 }
 
-/// What an MCP tool call returns: the API's JSON, or a refusal.
-pub type ToolResult = Result<Value, Refusal>;
-
-/// The function an MCP tool runs with the Gateway host, the authenticated caller, and wire arguments.
-pub type ToolCall =
-    Arc<dyn Fn(Arc<dyn Host>, Caller, Value) -> BoxFuture<'static, ToolResult> + Send + Sync>;
-
-/// An MCP tool an extension adds. The Gateway lists it only while the extension is on, and refuses a call while it is
-/// off.
-#[derive(Clone)]
-pub struct Tool {
-    /// The tool name, `<family>-<verb>`.
-    pub name: &'static str,
-    /// What the tool does.
-    pub description: &'static str,
-    /// The JSON Schema of the tool's arguments.
-    pub input_schema: Value,
-    /// Whether the tool only reads.
-    pub read_only: bool,
-    /// Runs the tool.
-    pub call: ToolCall,
-}
-
-impl fmt::Debug for Tool {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Tool")
-            .field("name", &self.name)
-            .field("read_only", &self.read_only)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Tool {
-    /// A tool that runs `call` with its arguments.
-    pub fn new<F, Fut>(
-        name: &'static str,
-        description: &'static str,
-        input_schema: Value,
-        call: F,
-    ) -> Self
-    where
-        F: Fn(Arc<dyn Host>, Caller, Value) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ToolResult> + Send + 'static,
-    {
-        Self {
-            name,
-            description,
-            input_schema,
-            read_only: false,
-            call: Arc::new(move |host, caller, arguments| Box::pin(call(host, caller, arguments))),
-        }
-    }
-
-    /// Marks the tool as one that only reads.
-    #[must_use]
-    pub fn read_only(mut self) -> Self {
-        self.read_only = true;
-        self
-    }
-}
-
 /// An optional Gateway feature behind one switch.
 ///
 /// The switch rules live in [`Registry`]; an extension only declares itself and its parts.
@@ -212,11 +151,6 @@ pub trait Extension: Send + Sync + 'static {
     /// Registers the extension's API routes, relative to `/api/v1`. They always register; the Gateway refuses them
     /// with 409 `extension.disabled` while the switch is off.
     fn routes(&self, _route: &mut Api<'_>) {}
-
-    /// The extension's MCP tools. They always register; the Gateway hides them while the switch is off.
-    fn tools(&self) -> Vec<Tool> {
-        Vec::new()
-    }
 
     /// Migrations for extension-owned tables. The Gateway runs them regardless of the switch.
     /// Use unique names that sort after any migrations they depend on.

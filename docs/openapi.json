@@ -126,10 +126,14 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "name",
-                  "host",
-                  "ssh_host_fingerprint"
+                  "name"
                 ],
+                "if": {
+                  "required": ["agent"],
+                  "properties": { "agent": { "const": false } }
+                },
+                "then": { "required": ["wireguard_ip"] },
+                "else": { "required": ["host", "ssh_host_fingerprint"] },
                 "additionalProperties": false,
                 "properties": {
                   "name": {
@@ -139,6 +143,15 @@
                     "pattern": "^[A-Za-z0-9_-]+$",
                     "description": "Unique node name: 1 to 63 ASCII letters, digits, `-`, or `_`.",
                     "example": "app-dev"
+                  },
+                  "agent": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Set to false to register a WireGuard peer without bootstrapping an agent or assigning roles."
+                  },
+                  "wireguard_ip": {
+                    "type": "string",
+                    "description": "The node's WireGuard IP address. Required when agent is false."
                   },
                   "platform": {
                     "type": "string",
@@ -156,7 +169,7 @@
                   "ssh_host_fingerprint": {
                     "type": "string",
                     "pattern": "^SHA256:[A-Za-z0-9+/]{43}$",
-                    "description": "Required (no default). Pinned SSH host key fingerprint as `SHA256:<base64>` (32-byte digest in unpadded base64, as `ssh-keygen -l` prints it).",
+                    "description": "Required for a node with an agent. Pinned SSH host key fingerprint as `SHA256:<base64>` (32-byte digest in unpadded base64, as `ssh-keygen -l` prints it).",
                     "example": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
                   },
                   "ssh_port": {
@@ -2960,7 +2973,7 @@
         "tags": [
           "Processes"
         ],
-        "description": "Starts a `process.create` Operation that installs a systemd service unit on a node or inside an Instance container.",
+        "description": "Starts a `process.create` Operation that installs a systemd service on a node or an Instance, or runs a Docker Process on a node.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -2976,9 +2989,14 @@
                   "target_type",
                   "target_id",
                   "name",
-                  "runtime",
-                  "command"
+                  "runtime"
                 ],
+                "if": { "properties": { "runtime": { "const": "docker" } } },
+                "then": {
+                  "required": ["image"],
+                  "properties": { "target_type": { "const": "node" } }
+                },
+                "else": { "required": ["command"] },
                 "properties": {
                   "target_type": {
                     "type": "string",
@@ -3018,7 +3036,7 @@
                       "systemd",
                       "docker"
                     ],
-                    "description": "Execution runtime. Only `systemd` is supported; `docker` answers `422 process.target_unsupported`."
+                    "description": "Use `systemd` with a command, or `docker` with a pinned image on a node."
                   },
                   "command": {
                     "type": "array",
@@ -4858,13 +4876,7 @@
         "description": "Returns the parallel test database pool configuration, free slot count, active leases, and expired leases awaiting cleanup. Passwords are never returned.",
         "parameters": [
           {
-            "name": "database_connection",
-            "in": "path",
-            "required": true,
-            "description": "Database connection slug.",
-            "schema": {
-              "type": "string"
-            }
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
           }
         ],
         "responses": {
@@ -4925,13 +4937,7 @@
         "description": "Atomically leases one clean parallel test database slot (`<test_database>_test_<slot>`) from the connection's test pool for an Instance's test run. Expired slots are not reused until cleaned. Never returns the password.",
         "parameters": [
           {
-            "name": "database_connection",
-            "in": "path",
-            "required": true,
-            "description": "Database connection slug.",
-            "schema": {
-              "type": "string"
-            }
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
           }
         ],
         "requestBody": {
@@ -5022,13 +5028,7 @@
         "description": "Starts a `database.test_pool_release` Operation (`202`) that resets the leased test database on the database server and returns the slot to the pool.",
         "parameters": [
           {
-            "name": "database_connection",
-            "in": "path",
-            "required": true,
-            "description": "Database connection slug.",
-            "schema": {
-              "type": "string"
-            }
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
           },
           {
             "name": "lease",
@@ -5087,13 +5087,7 @@
         "description": "Starts a `database.test_pool_cleanup` Operation (`202`) that resets expired leased test databases (or all leased test databases when `force: true`) on the database server and reclaims their slots.",
         "parameters": [
           {
-            "name": "database_connection",
-            "in": "path",
-            "required": true,
-            "description": "Database connection slug.",
-            "schema": {
-              "type": "string"
-            }
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -5284,7 +5278,8 @@
                     "type": [
                       "string",
                       "null"
-                    ]
+                    ],
+                    "description": "Name of the database on its server."
                   },
                   "username": {
                     "type": [
@@ -10490,6 +10485,42 @@
         }
       }
     },
+    "/api/v1/probe": {
+      "get": {
+        "operationId": "probe-ping",
+        "summary": "Check the probe extension",
+        "description": "Available in test builds with the probe extension enabled.",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "The probe extension answers."
+          },
+          "409": {
+            "description": "The probe extension is disabled."
+          }
+        }
+      }
+    },
+    "/api/v1/probe/caller": {
+      "get": {
+        "operationId": "probe-caller",
+        "summary": "Show the probe caller",
+        "description": "Available in test builds with the probe extension enabled.",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "The caller identity seen by the extension."
+          },
+          "409": {
+            "description": "The probe extension is disabled."
+          }
+        }
+      }
+    },
     "/api/v1/extensions": {
       "get": {
         "operationId": "extension-list",
@@ -11784,7 +11815,7 @@
         "description": "Starts an `instance.sleep` Operation. The node freezes the container, or stops it when its memory does not fit in swap. The Instance's sites then send the next visit to the node's agent, which wakes it on the node.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -11833,7 +11864,7 @@
         "description": "Starts an `instance.wake` Operation. The node resumes or boots the container and waits up to 30 s until the web answers.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -11882,7 +11913,7 @@
         "description": "Starts an `instance.transfer` Operation: export on the source, import on the destination, wait until it serves, move the Routes, then delete the source container. A failure before the move finished restores the Instance on the source.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -11951,7 +11982,7 @@
         "description": "Records the branch the Instance's checkout follows, and replaces the domain of the Instance's own Route. A branch-only rename answers 200 with the Instance; a domain change answers 202 with the `route.update` Operation that serves the new domain.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -12039,7 +12070,7 @@
         "description": "Answers the newest lines of the Instance's `storage/logs/laravel.log` (or newest `laravel-*.log`), redacted against its stored `.env` values and the shared secret patterns. With `follow=true` the response is `application/x-ndjson`: one JSON frame per line (`log.lines`, then `log.ended`), first the newest lines, then every new one, until the client closes the response.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "name": "lines",
@@ -12402,18 +12433,6 @@
         },
         "example": "0b6a4f8e-3c1d-4e2a-9f7b-5d8c2a1e6f30"
       },
-      "InstanceRef": {
-        "name": "instance",
-        "in": "path",
-        "required": true,
-        "description": "Instance ID or name.",
-        "schema": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 63
-        },
-        "example": "acme-dev"
-      },
       "SetupStepName": {
         "name": "step",
         "in": "path",
@@ -12429,6 +12448,7 @@
       },
       "DatabaseConnectionSlug": {
         "name": "database_connection",
+        "x-mcp-argument": "database",
         "in": "path",
         "required": true,
         "description": "Database connection slug.",
@@ -12441,6 +12461,7 @@
       },
       "WebSocketAppName": {
         "name": "websocket_app",
+        "x-mcp-argument": "app",
         "in": "path",
         "required": true,
         "description": "WebSocket app name.",
@@ -12476,6 +12497,7 @@
       },
       "DatabaseServerSlug": {
         "name": "database_server",
+        "x-mcp-argument": "server",
         "in": "path",
         "required": true,
         "description": "Database server slug.",
@@ -12489,6 +12511,7 @@
       },
       "ServingNodeId": {
         "name": "serving_node_id",
+        "x-mcp-argument": "node",
         "in": "path",
         "required": true,
         "description": "Name of the serving node whose services are accessed.",
@@ -12499,6 +12522,7 @@
       },
       "ConsumerNodeId": {
         "name": "consumer_node_id",
+        "x-mcp-argument": "consumer",
         "in": "path",
         "required": true,
         "description": "Name of the consumer node granted or revoked access.",
