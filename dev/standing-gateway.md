@@ -1,14 +1,14 @@
 # Standing Omega Gateway (Beast)
 
-Status on 2026-12-08 21:25 UTC: **running** `0f13c6d` (Gateway and every agent). The standing Omega Gateway and its NATS
+Status on 2026-12-08 23:10 UTC: **running** `f902c71` (Gateway and every agent). The standing Omega Gateway and its NATS
 server run on Beast's host (Node 9) as two Processes of the running Orbit, as user `nckrtl`, without sudo. Slice 5 moves the
 Gateway to the gateway node.
 
 | Node | Roles | Agent | Notes |
 | --- | --- | --- | --- |
-| `beast` (10.44.0.7) | `app-dev`, `database` | `0f13c6d` | serving host; dev Instances `nckrtl.omega` (11) and `nckrtl-feature.omega` (14); PostgreSQL 18 server `beast-pg` |
-| `sabre` (10.44.0.10) | `app-dev` | `0f13c6d` | bridge `orbitomegainst0` moved to 10.253.2.1/24 (see "Sabre bridge" below) |
-| `shark` (10.44.0.11) | `app-prod`, `websocket` | `0f13c6d` | production Instance `nckrtl-prod.omega` (15); Reverb `v1.14.0` on 127.0.0.1:8790 |
+| `beast` (10.44.0.7) | `app-dev`, `database` | `f902c71` | serving host; every dev Instance (see "Projects" below); PostgreSQL 18 server `beast-pg` |
+| `sabre` (10.44.0.10) | `app-dev` | `f902c71` | no Instance; bridge `orbitomegainst0` moved to 10.253.2.1/24 (see "Sabre bridge" below) |
+| `shark` (10.44.0.11) | `app-prod`, `websocket` | `f902c71` | production Instance `nckrtl-prod.omega` (15); Reverb `v1.14.0` on 127.0.0.1:8790 |
 | `nick` (10.44.0.6), `mini` (10.44.0.9) | none, no agent | none | operator nodes (macOS), each with a grant to `beast`; health `agentless` |
 
 ## Reach it
@@ -17,9 +17,11 @@ Gateway to the gateway node.
 | --- | --- | --- |
 | Gateway HTTP API | `http://10.44.0.7:8452` (`/health`, `/api/v1/...`) | the caller's WireGuard address: a node, with Gateway authority or a grant (no bearer token) |
 | NATS | `nats://10.44.0.7:4252` | the Gateway's nkey, or a node's nkey through the auth callout; anonymous clients are refused |
+| NATS WebSocket (record events) | `ws://10.44.0.7:8453` (`GET /api/v1/realtime` answers this `url`) | a 15-minute grant from `POST /api/v1/realtime/auth`; grants work only on this listener |
 
 Both listen only on Beast's WireGuard address. Gateway settings: `ORBIT_SUBJECT_PREFIX=omega`, `ORBIT_DOMAIN_SUFFIX=omega`,
-`ORBIT_SERVING_NODE=beast`, `ORBIT_SERVING_ADDRESS=10.44.0.7`, `ORBIT_WIREGUARD_CIDR=10.44.0.0/24`. Calls from Beast itself act as `beast`, the serving host, which
+`ORBIT_SERVING_NODE=beast`, `ORBIT_SERVING_ADDRESS=10.44.0.7`, `ORBIT_WIREGUARD_CIDR=10.44.0.0/24`,
+`ORBIT_REALTIME_URL=ws://10.44.0.7:8453`. Calls from Beast itself act as `beast`, the serving host, which
 has control-plane authority. Nick's Mac (`nick`) and the Mini (`mini`) are nodes without an agent (`node:add` with
 `"agent": false`), each with an access grant to `beast` (`PUT /api/v1/nodes/beast/access/<node>`), so the HUD and scripts
 on them call the API with no token. Any other caller gets `403` (`peer.identity_unknown` or `node_access.required`).
@@ -46,17 +48,19 @@ bin/
   stage [ref]         # build origin/<ref> (default main), put it in runtime/<short sha>, print the name
   update <version>    # swap the Gateway to runtime/<version>, roll back on a failed health check
 etc/                  # mode 0700, every file 0600
-  nats.conf           # listen 10.44.0.7:4252, JetStream in data/nats, `include nats-auth.conf`
+  nats.conf           # listen 10.44.0.7:4252, JetStream in data/nats, `include nats-auth.conf`,
+                      # `websocket { host: "10.44.0.7", port: 8453, no_tls: true }` (WireGuard only)
   nats-auth.conf      # `orbit-gateway nats-config` output: accounts (ORBIT, and SYS for CONNZ/KICK) and auth callout,
                       # public keys only
   gateway.env         # ORBIT_LISTEN, ORBIT_NATS_URL, ORBIT_SUBJECT_PREFIX, ORBIT_DOMAIN_SUFFIX, ORBIT_DB, APP_KEY,
                       # ORBIT_NATS_SEED, ORBIT_NAME_PREFIX, ORBIT_SSH_KEY_DIR, ORBIT_SERVING_NODE, ORBIT_SERVING_ADDRESS,
-                      # ORBIT_WIREGUARD_CIDR (required: the subnet whose addresses are caller identities)
+                      # ORBIT_WIREGUARD_CIDR (required: the subnet whose addresses are caller identities),
+                      # ORBIT_REALTIME_URL (the NATS WebSocket listener)
   app.key             # APP_KEY (base64:, 32 random bytes) for the laravel-rust encrypted columns
   nats.seed           # ORBIT_NATS_SEED (base64:, 32 random bytes): the Gateway's NATS user and the auth callout's issuer
 runtime/
-  current -> 0f13c6d
-  0f13c6d/
+  current -> f902c71
+  f902c71/
     VERSION           # commit, build time, NATS version
     bin/orbit-gateway
     bin/orbit-agent
@@ -75,8 +79,8 @@ Never print `app.key`, `nats.seed` or a `*.nkey` into logs or chat. Keep `app.ke
 encrypted columns cannot be read without `app.key`, and without `nats.seed` every node needs new credentials. Never rotate
 `app.key` without re-encrypting.
 
-Current version: `0f13c6d` (origin/main `0f13c6d`), started 2026-12-08 21:18 UTC (see "Rollout to 0f13c6d" below).
-`5022509` stays in `runtime/` for rollback. Older folders do not open the current database (one schema migration) or speak
+Current version: `f902c71`, started 2026-12-08 22:17 UTC and restarted at 22:49 UTC with the realtime listener (see
+"Rollout to f902c71" below). `0f13c6d` stays in `runtime/` for rollback. Older folders do not open the current database (one schema migration) or speak
 to the current agents (presence on JetStream KV).
 
 ## Update
@@ -128,6 +132,62 @@ older database as well, stop 2973, copy `gateway.db*` from the chosen `backups/`
 
 Both paths were tested on 2026-12-07: a version whose binary exits at once was rolled back (exit 2, healthy on `ed9bcf9`), and a
 swap to a copy of `ed9bcf9` and back succeeded (exit 0). The test versions and their backups were removed.
+
+## Projects (2026-12-08 23:10 UTC)
+
+All dev Instances run on Beast, because clients reach `*.omega` only through running Orbit's Caddy on Beast `:443`
+(`*.omega` forwards to Omega's Caddy on `127.0.0.1:8480`). That Caddy serves a static certificate from running Orbit's
+root, which the Mac trusts. It names `<project>.omega` and `*.<project>.omega` for Nick's Projects, so name a default
+`<project-slug>.omega` and a copy `<name>.<project-slug>.omega`. A bare `*.omega` wildcard is not accepted by clients.
+
+| Project | Instance | Route | Processes | Database (on `beast-pg`) | Seed |
+| --- | --- | --- | --- | --- | --- |
+| `nckrtl` (1) | `default` 11, `feature-pg` 14 (copy), `production` 15 (Shark) | 1 `nckrtl.omega`, 2 `nckrtl-feature.omega`, 3 `nckrtl-prod.omega` | 1, 3 `vp-dev`; 5 `ssr` | 1 `nckrtl`, 2 `nckrtl-prod` | |
+| `conn-radar` (2) | `default` 16, `feature` 19 (copy) | 4 `conn-radar.omega`, 6 `feature.conn-radar.omega` | 6, 12 `queue`; 7, 13 `vp-dev` | 3 `conn-radar` (`conn_radar`) on 16 | `seed-b125bc66…` |
+| `treadmill-website` (3) | `default` 17, `feature` 20 (copy) | 5 `treadmill-website.omega`, 7 `feature.treadmill-website.omega` | 8, 14 `queue`; 9, 15 `vp-dev` | 4 `treadmill` on 17 | `seed-dc00d24f…` |
+
+Both new Projects are Laravel apps with Inertia, React and SSR (`vp` / Vite+), created on SQLite. Each default runs on
+PostgreSQL through `instance:database:add` (`DB_*` keys, host `10.253.2.1`). Their schema came from `php artisan migrate`
+in the Instance (the `migrate` setup step, with `--seed` for conn-radar). Neither held SQLite data worth moving, so no
+pgloader. The copies attach no database: their `.env` holds no `DB_*` or Reverb key and Laravel falls back to SQLite.
+
+How they got here: the cancelled first run made 16 and 17 on Sabre, the two databases, and copy 18. 18 was destroyed,
+16 and 17 moved with `instance:transfer` to Beast (run them one at a time, see the bug below), the treadmill Route got
+its covered name with `route:update`, and a deploy of each default retook its seed after the attach (a transfer leaves a
+default without a seed). Then `instance:create` made the copies: conn-radar 21.7 s, treadmill 314.9 s, of which 290 s
+were one `vp install` stalled on a single npm connection; `instance:setup` on the same copy then took 11.5 s in total
+(`vp install` 4.8 s).
+
+Checked from the Mac over `https://` on `:443` with no `-k`: `/`, `/up` and `/__orbit/vite/@vite/client` answer 200 on
+all four domains. HMR: a WebSocket to `wss://<domain>/__orbit/vite/hmr?token=<wsToken>` (protocol `vite-hmr`) answers
+`connected`, and an edit of `resources/js/pages/Home.tsx` in the container arrives as a `js-update`. Egress: the
+containers have `HTTPS_PROXY=http://10.253.2.1:3128` (`orbit-omega-proxy`, which logs each request). A private target
+gets `403 proxy.deny private_ip`. A connection without the proxy does not get out (no DNS, and a direct IP times out).
+
+Known bug: two `instance:transfer` calls at once to the same node get the same Conn Server port (`db::conn::free_port`
+reads only recorded ports, and a transfer records its port when it ends). The second import fails at the proxy device
+(`address already in use`) and rolls back cleanly.
+
+## Rollout to f902c71 (2026-12-08 22:15 to 22:50 UTC)
+
+From `0f13c6d` to `f902c71` (Schedule run reporter `12d4f7f`..`00eb214`, project import and docs commits). No new
+Gateway setting, and `orbit-gateway nats-config` rendered the same file.
+
+1. **Gateway.** `bin/stage` (the first try was cut off by a session halt before `update`; nothing had changed), then
+   `bin/update f902c71`: exit 0. Backup: `backups/20261208T221740Z-0f13c6d-to-f902c71/`.
+2. **Agents.** Pre-release `orbit-agent-f902c71` (sha256 `b7908684…76eb0a`), then `POST /api/v1/tools/{4,1,2}/update`.
+   Each answered `applied`, with no sudo.
+3. **Converge.** The first `node:converge` on each node loaded Caddy and rebuilt the Instance image (it now installs
+   `curl`, which the container's Schedule reporter uses). No Instance has a Schedule, so no reporter was installed. The
+   second converge answered `unchanged` on all three, and every drift item matches (agent `f902c71`).
+4. **Realtime listener** (for the HUD and Conn). `websocket { host: "10.44.0.7", port: 8453, no_tls: true }` went into
+   `etc/nats.conf` (checked with `nats-server -t`), `ORBIT_REALTIME_URL=ws://10.44.0.7:8453` into `etc/gateway.env`, then
+   `orbit process:restart 2972` and `2973`. Backup of both files: `backups/20261208T224941Z-realtime-ws/`.
+   `GET /api/v1/realtime` answers `"url": "ws://10.44.0.7:8453"`. From the Mac, a WebSocket upgrade on `:8453` answers 101
+   and `POST /api/v1/realtime/auth` answers 200. The listener binds the WireGuard address only, and Beast's ufw already
+   admits the Mac on it (no firewall change).
+5. **Checks.** `nckrtl.omega` and its `/__orbit/vite/@vite/client` answer 200 from the Mac, `nckrtl-prod.omega` (Shark
+   `:8443`) answers 200, and all Instances are `active`. Running Orbit's units and Instances are as they were.
 
 ## Rollout to 0f13c6d (2026-12-08 21:00 to 21:30 UTC)
 

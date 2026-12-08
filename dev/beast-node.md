@@ -11,14 +11,15 @@ Everything Omega creates on Beast uses the `orbit-omega` prefix and the `omega-i
 - **Subject prefix / domain suffix**: `ORBIT_SUBJECT_PREFIX=omega`, `ORBIT_DOMAIN_SUFFIX=omega`
 - **Auth**: since `bbb515e` the API admits callers by WireGuard address. Beast is the serving host (`ORBIT_SERVING_NODE=beast`), so calls from Beast need no token. There is no token any more: `etc/gateway.token` was removed on 2026-12-08.
 
-## State (2026-12-08 21:25 UTC)
+## State (2026-12-08 23:10 UTC)
 
-- Gateway and agent `0f13c6d`. Roles `app-dev` and `database`, both in sync, zero drift.
-- Agent Tool 4 pinned to `0f13c6d` (`https://github.com/hardimpactdev/orbit-omega/releases/download/orbit-agent-0f13c6d/orbit-agent-0f13c6d-linux-x86_64.tar.gz`).
+- Gateway and agent `f902c71`. Roles `app-dev` and `database`, both in sync, zero drift.
+- Agent Tool 4 pinned to `f902c71` (`https://github.com/hardimpactdev/orbit-omega/releases/download/orbit-agent-f902c71/orbit-agent-f902c71-linux-x86_64.tar.gz`).
 - Caddy 2.11.7 on `:8480`/`:8444`, driven over `/run/orbit-omega-caddy/admin.sock` (`--resume`). The PKI is the Fleet Root CA with intermediate `Orbit Node CA beast`. The `nckrtl.omega` leaf served on `:8444` was issued at 18:07 UTC by Caddy's own `Orbit` authority, before the node held the PKI. Caddy keeps that cached leaf until it renews it (it expires 2026-12-09 06:07 UTC). Clients reach `*.omega` through running Orbit's Caddy on `:443`, which the Mac trusts.
 - Egress proxy `orbit-omega-proxy.service` on `10.253.2.1:3128`. No Squid. The netlink firewall runs in coexistence mode (ufw is active), so it keeps no table while there is no operator rule. Allow rules answer `firewall_rule.allow_unavailable`, and deny rules go into `inet orbit_omega_firewall`.
-- Database server `beast-pg`: PostgreSQL 18.7 in the container `orbit-omega-db-beast-pg` (bollard), on `10.44.0.7:5432` and `10.253.2.1:5432`. Databases `nckrtl` (owner Instance 11, test pool `nckrtl_test*`) and `nckrtl-prod` (attached to the production Instance on Shark).
-- Instances: `nckrtl.omega` (11, `default`) and `nckrtl-feature.omega` (14, copy).
+- Database server `beast-pg`: PostgreSQL 18.7 in the container `orbit-omega-db-beast-pg` (bollard), on `10.44.0.7:5432` and `10.253.2.1:5432`. Databases `nckrtl` (owner Instance 11, test pool `nckrtl_test*`), `nckrtl-prod` (attached to the production Instance on Shark), `conn-radar` (attached to 16) and `treadmill` (owner Instance 17, test pool `treadmill_test*`).
+- Instances: `nckrtl.omega` (11, `default`), `nckrtl-feature.omega` (14, copy), `conn-radar.omega` (16, `default`), `feature.conn-radar.omega` (19, copy), `treadmill-website.omega` (17, `default`) and `feature.treadmill-website.omega` (20, copy). 16 and 17 moved here from Sabre, so the Mac reaches them through `:443`. Routes, Processes and databases: "Projects" in `dev/standing-gateway.md`.
+- NATS WebSocket listener `ws://10.44.0.7:8453` for record events (`ORBIT_REALTIME_URL`).
 
 ## Sudo Needs on Beast
 
