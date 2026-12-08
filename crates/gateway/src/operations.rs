@@ -58,6 +58,11 @@ pub const DOCKER_PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(25 * 60)
 /// How long the Gateway waits for `instance.connection_environment`: a device change, a `.env` edit and unit restarts.
 pub const ATTACH_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// The room a production `instance.release_environment` gets above its agent's command waits
+/// ([`orbit_proto::release_limits::environment_worst_case`]): the release inventory, the `.env` write and the
+/// configuration-cache check.
+pub const RELEASE_ENVIRONMENT_MARGIN: Duration = Duration::from_secs(2 * 60);
+
 /// How long the Gateway waits for `database_server.create`: an image pull, the first start, a login and the restart
 /// without the password.
 pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -185,8 +190,19 @@ pub fn order_timeout(kind: &str, params: &Value) -> Duration {
         | action::DATABASE_REGISTER
         | action::DATABASE_TEST_CLEAN
         | action::DATABASE_DESTROY => database_pool_timeout(database_names(params)),
+        action::INSTANCE_RELEASE_ENVIRONMENT => release_environment_timeout(params),
         _ => action_timeout(kind),
     }
+}
+
+/// The budget of a production `instance.release_environment`: the agent's longest wait for the Processes in its
+/// `restart` list, plus [`RELEASE_ENVIRONMENT_MARGIN`].
+fn release_environment_timeout(params: &Value) -> Duration {
+    let units = params
+        .get("restart")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    orbit_proto::release_limits::environment_worst_case(units) + RELEASE_ENVIRONMENT_MARGIN
 }
 
 /// How often node.add checks for the first heartbeat, and a liveness check for the next one.
@@ -1550,6 +1566,31 @@ mod tests {
         assert_eq!(
             action_timeout(action::WEBSOCKET_REGISTRY_APPLY),
             REGISTRY_ACTION_TIMEOUT
+        );
+    }
+
+    /// A production `env:update` or `env:sync` waits for the agent's config cache, web reload and every Process
+    /// restart under the release lock; its budget grows with the Processes it restarts.
+    #[test]
+    fn release_environment_waits_longer_than_agent_worst_case() {
+        for units in [0, 1, 4, 40] {
+            let restart: Vec<Value> = (0..units)
+                .map(|i| json!({"process_id": i + 1, "name": format!("worker-{i}")}))
+                .collect();
+            let budget = order_timeout(
+                action::INSTANCE_RELEASE_ENVIRONMENT,
+                &json!({"flavor": "production", "restart": restart}),
+            );
+            let worst = orbit_proto::release_limits::environment_worst_case(units);
+            assert!(
+                budget > worst,
+                "{units} restarts: budget {budget:?} must exceed agent worst case {worst:?}"
+            );
+        }
+        // One restart costs at least the agent's unit check and restart wait.
+        assert!(
+            orbit_proto::release_limits::environment_worst_case(1)
+                >= Duration::from_secs(60 + 120 + 60 + 30 + 120)
         );
     }
 

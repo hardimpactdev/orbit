@@ -152,6 +152,30 @@ pub fn is_mutable_role(role: &str) -> bool {
     is_role(role) && !IMMUTABLE_ROLES.contains(&role)
 }
 
+/// The waits of a production release's `instance.release_environment` on the agent. The Gateway budgets the action
+/// above [`release_limits::environment_worst_case`].
+pub mod release_limits {
+    use std::time::Duration;
+
+    /// The wait for the Instance's release lock.
+    pub const LOCK: Duration = Duration::from_secs(60);
+    /// `php artisan config:cache` in the live release.
+    pub const CONFIG_CACHE: Duration = Duration::from_secs(120);
+    /// The web server's reload.
+    pub const WEB_RELOAD: Duration = Duration::from_secs(60);
+    /// One Process unit's `systemctl is-active`.
+    pub const UNIT_CHECK: Duration = Duration::from_secs(30);
+    /// One Process unit's restart.
+    pub const UNIT_RESTART: Duration = Duration::from_secs(120);
+
+    /// The longest an environment refresh that restarts `units` Processes waits on its commands.
+    #[must_use]
+    pub fn environment_worst_case(units: usize) -> Duration {
+        let units = u32::try_from(units).unwrap_or(u32::MAX);
+        LOCK + CONFIG_CACHE + WEB_RELOAD + (UNIT_CHECK + UNIT_RESTART).saturating_mul(units)
+    }
+}
+
 /// Action kinds the Gateway sends to an agent.
 /// The limits every wait of a database action stays within on the agent. The Gateway budgets each
 /// database action above the sum of the waits on its longest path.

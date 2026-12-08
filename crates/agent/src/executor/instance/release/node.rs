@@ -132,7 +132,7 @@ fn lock(path: &Path) -> Result<Lock, String> {
     orbit_host::lock_exclusive(
         &orbit_host::NodeSystem::new(),
         path_str,
-        Duration::from_secs(60),
+        orbit_proto::release_limits::LOCK,
     )
     .map_err(|f| match f.code {
         "host.lock_busy" => "deployment.resource_busy: another release holds the Instance".into(),
@@ -594,6 +594,7 @@ impl<'a> Node<'a> {
         environment: &str,
         restart: &[String],
     ) -> Result<Value, String> {
+        use orbit_proto::release_limits as limits;
         let failed = |e: String| format!("env.runtime_refresh_failed: {e}");
         let live = Releases::inventory(self)?
             .live
@@ -618,7 +619,7 @@ impl<'a> Node<'a> {
                 &self.project,
                 &name,
                 application,
-                120,
+                limits::CONFIG_CACHE.as_secs(),
                 &[],
                 &["php", "artisan", "config:cache", "--no-interaction"],
             )
@@ -627,18 +628,28 @@ impl<'a> Node<'a> {
         exec(
             &self.project,
             &name,
-            60,
+            limits::WEB_RELOAD.as_secs(),
             &["systemctl", "reload-or-restart", &self.web_unit()],
         )
         .map_err(|e| failed(format!("web server reload: {e}")))?;
         let mut restarted = Vec::new();
         for unit in restart {
-            let active = exec(&self.project, &name, 30, &["systemctl", "is-active", unit])
+            let active = exec(
+                &self.project,
+                &name,
+                limits::UNIT_CHECK.as_secs(),
+                &["systemctl", "is-active", unit],
+            )
                 .is_ok_and(|o| o.trim() == "active");
             if !active {
                 continue;
             }
-            exec(&self.project, &name, 120, &["systemctl", "restart", unit])
+            exec(
+                &self.project,
+                &name,
+                limits::UNIT_RESTART.as_secs(),
+                &["systemctl", "restart", unit],
+            )
                 .map_err(|e| failed(format!("restart {unit}: {e}")))?;
             restarted.push(unit.clone());
         }
