@@ -20,7 +20,7 @@ sequenceDiagram
   %%> Guards:
   %%> - checks bearer authentication (`401 unauthorized`)
   %%> - validates `process` and `lines` in `1..1000` (`422 validation.failed`)
-  %%> - looks up the Process by numeric ID (`404 not_found`) and refuses a production Instance Process before its first release (`409 process.target_unavailable`)
+  %%> - looks up the Process by numeric ID (`404 not_found`), refuses a production Instance Process before its first release (`409 process.target_unavailable`), and refuses a sleeping or non-`active` Instance (`409 process.target_inactive`)
   %%> - checks the Process's node is online (`503 node.unavailable` or `503 node.liveness_unknown`)
   alt refused or node offline
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
@@ -48,7 +48,7 @@ sequenceDiagram
     %% deviation: NATS JetStream process.logs order with instance_id replaces Orbit's direct SSH incus exec call
     GW->>A: Publish process.logs order<br/>orbit.agent.{node}.orders · instance_id
     A->>N: Read container journal<br/>Incus exec · journalctl --reverse
-    %%> Verifies the container exists (`process.target_unavailable`) and the unit carries `X-Orbit-Process-ID`, applies the same 256 KiB / 1 MiB bounds.
+    %%> Verifies the container exists and is running (`process.target_unavailable` if missing, `process.target_inactive` if frozen or stopped) and the unit carries `X-Orbit-Process-ID`, bounds `journalctl` to 25 s, and applies the same 256 KiB / 1 MiB limits.
     alt log read succeeds
       N-->>A: Container journal entries
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts

@@ -23,7 +23,7 @@ sequenceDiagram
   Note over GW: Merge, validate, and record spec<br/>process:create rules · same runtime
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), non-empty strict JSON object without identity members (`target_type`, `target_id`, `name`) or `start` (`422 validation.failed`)
-  %%> - Process exists (`404 not_found`), `runtime` unchanged (`422 process.target_unsupported`), and no other Operation holds it (`409 operation.target_busy`)
+  %%> - Process exists (`404 not_found`), owning Instance (if any) is `active` and awake (`409 process.target_inactive`), `runtime` unchanged (`422 process.target_unsupported`), and no other Operation holds it (`409 operation.target_busy`)
   %%> - `systemd`: optional `tool` updates the linked Tool (`null` clears); `docker`: pinned `image` (`repository@sha256:<64 hex>`)
   %%> Result:
   %%> - records the merged spec encrypted at rest (retaining replaced environment values for log redaction) and starts a `process.update` Operation
@@ -48,15 +48,16 @@ sequenceDiagram
       %% not built yet: explicit stat pre-check for required_mount_paths before cycling the unit
       GW->>A: Publish process.create order<br/>&lt;op&gt;.process.create.0 on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - for a production Instance before its first release, records the merged spec without node contact (`release: "pending"`)
+      %%> - for a production Instance before its first release, records the merged spec without node contact (`release: "pending"`); when an `active` Process changes only Gateway-side metadata (`restart_on_deploy`, `health_check`, `tool`), records it without contacting the node
       %%> - otherwise checks the node is online and sends the whole merged spec with the Process's current `desired_state` (and `instance_id` for an Instance, plus `"flavor": "production"` for a live production release)
       Note over A: Check account and render unit<br/>orbit-process-{id}-{name}.service
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600
+        %%> Writes values to `/etc/orbit/processes/{id}/{sha256}.env` (mode `0600`), named by its content, keeping any previous container's file intact until the new container is verified and pruning older files only after success (removing only the candidate file written on refusal or rollback).
       end
       A->>N: Stage and verify candidate<br/>systemd-analyze verify
       A->>N: Publish, reload, converge state<br/>cycle if running · stop if stopped
-      %%> Backs up the previous unit, swaps the candidate into `/etc/systemd/system`, runs `systemctl daemon-reload`, cycles the unit when changed and running (or stops it when desired state is stopped), and restores the previous unit on failure.
+      %%> Backs up the previous unit, swaps the candidate into `/etc/systemd/system`, runs `systemctl daemon-reload`, cycles the unit only when it changed or is not yet in its desired state (or stops it when desired state is stopped), and restores the previous unit on failure. Unchanged units already in their desired state skip activation.
       A->>N: Read unit state<br/>systemctl is-active
       alt unit converged
         N-->>A: active or inactive
@@ -72,10 +73,12 @@ sequenceDiagram
       %% deviation: agent parks the current container beside the new one instead of docker rm -f before docker run -d, so failed health checks roll back to the previous container (process.upgrade_rolled_back)
       GW->>A: Publish process.update order<br/>&lt;op&gt;.process.update.0 on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - checks the node is online and sends `image`, `environment`, `mounts`, `ports`, `restart_policy`, `health_check`, `previous_health_check`, and current `start` state
+      %%> - when an `active` Process changes only Gateway-side metadata (`restart_on_deploy` or `health_check`), records it without contacting the node
+      %%> - otherwise checks the node is online and sends `image`, `environment`, `mounts`, `ports`, `restart_policy`, `health_check`, `previous_health_check`, and current `start` state (25-minute Gateway order timeout)
       A->>N: Pull pinned image<br/>repository@sha256 digest
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600
+        %%> Writes values to `/etc/orbit/processes/{id}/{sha256}.env` (mode `0600`), named by its content, keeping any previous container's file intact until the new container is verified and pruning older files only after success (removing only the candidate file written on refusal or rollback).
       end
       A->>N: Park current container and create new<br/>swap · stop if desired state is stopped
       A->>N: Check new container<br/>5 s stability · health_check

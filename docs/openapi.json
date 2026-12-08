@@ -3241,7 +3241,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`process.name_taken`, `process.operation_busy` after waiting up to 30 s for an Instance Operation, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`process.name_taken`, `process.target_inactive` when the target Instance is asleep or not active, `process.operation_busy` after waiting up to 30 s for an Instance Operation, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3297,7 +3297,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds this Process (`operation.target_busy`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), or `Idempotency-Key` belongs to another `process.start` request (`operation.idempotency_conflict`).",
+            "description": "Another Operation holds this Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), or `Idempotency-Key` belongs to another `process.start` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3346,7 +3346,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds this Process (`operation.target_busy`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), or `Idempotency-Key` belongs to another `process.stop` request (`operation.idempotency_conflict`).",
+            "description": "Another Operation holds this Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), or `Idempotency-Key` belongs to another `process.stop` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3395,7 +3395,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds this Process (`operation.target_busy`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), or `Idempotency-Key` belongs to another `process.restart` request (`operation.idempotency_conflict`).",
+            "description": "Another Operation holds this Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), or `Idempotency-Key` belongs to another `process.restart` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3493,7 +3493,7 @@
             }
           },
           "409": {
-            "description": "`follow=true` on an Instance's Process (`process.target_unsupported`), or a production Instance's Process before its first release (`process.target_unavailable`).",
+            "description": "`follow=true` on an Instance's Process (`process.target_unsupported`), a production Instance's Process before its first release (`process.target_unavailable`), or a sleeping or non-active Instance (`process.target_inactive`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3603,7 +3603,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy`, `process.operation_busy`, `process.instance_mismatch`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`operation.target_busy`, `process.target_inactive`, `process.operation_busy`, `process.instance_mismatch`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3623,7 +3623,7 @@
         "tags": [
           "Processes"
         ],
-        "description": "Records the new configuration and starts a `process.update` Operation. A systemd Process's unit converges to the whole new spec. A docker Process's container is replaced with the new spec (pull, replace, check), and the previous container comes back when the new one fails its check. The desired state stays; omitted members keep their stored values and `null` clears an optional one.",
+        "description": "Records the new configuration and starts a `process.update` Operation. When an `active` Process changes only Gateway-side metadata (`restart_on_deploy`, `health_check`, or `tool`), the Gateway records the update without contacting the node. Otherwise a systemd Process's unit converges to the whole new spec and skips activation when unchanged and already in its desired state; a docker Process's container is replaced with the new spec (pull, replace, check), and the previous container comes back when the new one fails its check. The desired state stays; omitted members keep their stored values and `null` clears an optional one.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
@@ -3736,7 +3736,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds the Process (`operation.target_busy`), or `Idempotency-Key` belongs to another `process.update` request (`operation.idempotency_conflict`).",
+            "description": "Another Operation holds the Process (`operation.target_busy`), the owning Instance is asleep or not active (`process.target_inactive`), another Instance or Process Operation held the Instance for the 30 s wait (`process.operation_busy`), or `Idempotency-Key` belongs to another `process.update` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

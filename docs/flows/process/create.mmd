@@ -26,7 +26,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), and strict JSON body (`422 validation.failed`)
   %%> - `docker` runs on a node only (refused for an Instance); target node or Instance exists (`404 not_found`) and `name` is free (`409 process.name_taken`)
-  %%> - for an Instance, waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)
+  %%> - for an Instance, verifies the Instance is `active` and awake (`409 process.target_inactive`) and waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)
   %%> Result:
   %%> - stores the spec encrypted at rest (no secrets in Operation input), defaults `working_directory` to the application folder and `environment_file` to `{application}/.env` for an Instance
   %%> - records the Process as `creating` and starts a `process.create` Operation as `running` (before a production Instance's first release, completes without node contact with `release: "pending"`)
@@ -54,7 +54,7 @@ sequenceDiagram
       %% not built yet: explicit stat pre-check for required_mount_paths before unit start (currently rendered as RequiresMountsFor= in the unit)
       Note over A: Check account and render unit<br/>orbit-process-{id}-{name}.service
       %%> What it does:
-      %%> - verifies the Instance container exists when `instance_id` is set (`process.target_unavailable`)
+      %%> - verifies the Instance container exists and is running when `instance_id` is set (`process.target_unavailable` if missing, `process.target_inactive` if frozen or stopped)
       %%> - checks the account exists (`process.invalid`) and renders the unit with `X-Orbit-Process-ID={id}` (in a container: `www-data`, umask `0007`, container `PATH`)
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600
@@ -70,6 +70,7 @@ sequenceDiagram
       %%> Pulls the exact pinned image digest via Docker Engine.
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600
+        %%> Writes values to `/etc/orbit/processes/{id}/{sha256}.env` (mode `0600`), named by its content, leaving any earlier file alone until the container is created and cleaning up the candidate on failure.
       end
       A->>N: Create and start container<br/>orbit-process-{id}-{name} · labels
       %%> Creates the container with `orbit.managed`, `orbit.container.kind`, and `orbit.process.id` labels, mounts, TCP ports, and `restart_policy`. Starts it when `start` is `true`; leaves it stopped when `start` is `false`.

@@ -21,7 +21,7 @@ sequenceDiagram
   Note over GW: Validate and record Operation<br/>process.restart · record unchanged
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), and positive integer `process` (`422 validation.failed`)
-  %%> - the Process exists (`404 not_found`), no other Operation holds it (`409 operation.target_busy`), and for an Instance waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)
+  %%> - the Process exists (`404 not_found`), its owning Instance (if any) is `active` and awake (`409 process.target_inactive`), no other Operation holds it (`409 operation.target_busy`), and for an Instance waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)
   %%> Result:
   %%> - starts a `process.restart` Operation as `running`; Process `status` and `desired_state` do not change yet (before a production Instance's first release, records `desired_state: "running"` without node contact with `release: "pending"`)
   alt refused
@@ -51,7 +51,7 @@ sequenceDiagram
       %%> Verifies `orbit.managed` and `orbit.process.id` labels, then cycles the container via the Docker Engine API.
     else systemd in Instance container
       A->>N: Enable and cycle in container<br/>Incus exec · process.restart
-      %%> Verifies the container exists (`process.target_unavailable`) and the unit carries the marker, enables the unit, and runs `process.restart` inside the container.
+      %%> Verifies the container exists and is running (`process.target_unavailable` if missing, `process.target_inactive` if frozen or stopped) and the unit carries the marker, enables the unit, and runs `process.restart` inside the container.
     end
     opt Vite dev Process (not built yet)
       %% not built yet: Vite listener check (ss) and awake marker file
