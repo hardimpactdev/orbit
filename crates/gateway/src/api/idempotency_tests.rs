@@ -76,7 +76,9 @@ async fn setup_database_server() -> i64 {
     db::set_role("db", "database", "active", Utc::now())
         .await
         .unwrap();
-    db::test_heartbeat("db", Utc::now()).await.unwrap();
+    db::record_heartbeat("db", "0.1.0", Utc::now())
+        .await
+        .unwrap();
     let server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, Utc::now())
         .await
         .unwrap()
@@ -168,6 +170,7 @@ async fn database_create_replays_same_operation_and_refuses_changed_body(app: Ap
     assert!(ddb::get_database("other").await.unwrap().is_none());
 
     // Without a key, repeating the same slug still gets slug_conflict.
+    finished(&s, &op_id).await;
     let (status, dup) = call(&s, Method::POST, "/api/v1/database-connections", Some(body)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{dup}");
     assert_eq!(dup["error"]["code"], "database.slug_conflict");
