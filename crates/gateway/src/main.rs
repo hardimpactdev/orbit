@@ -106,6 +106,36 @@ fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
     }
 }
 
+fn parse_realtime_url(value: Option<String>) -> anyhow::Result<Option<String>> {
+    let value = value.filter(|url| !url.is_empty());
+    if let Some(url) = &value {
+        anyhow::ensure!(
+            (url.starts_with("ws://") || url.starts_with("wss://"))
+                && !url.contains(|c: char| c.is_whitespace() || c.is_control()),
+            "ORBIT_REALTIME_URL must be a ws:// or wss:// WebSocket URL"
+        );
+    }
+    Ok(value)
+}
+
+#[test]
+fn realtime_url_requires_websocket_transport() {
+    for url in ["ws://nats.example:4223", "wss://nats.example/live"] {
+        assert_eq!(
+            parse_realtime_url(Some(url.into())).unwrap().as_deref(),
+            Some(url)
+        );
+    }
+    for url in ["nats://nats.example:4222", "tls://nats.example:4222"] {
+        let err = parse_realtime_url(Some(url.into())).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ORBIT_REALTIME_URL must be a ws:// or wss:// WebSocket URL"
+        );
+    }
+    assert_eq!(parse_realtime_url(None).unwrap(), None);
+}
+
 impl Config {
     fn from_env() -> anyhow::Result<Self> {
         let var =
@@ -119,9 +149,7 @@ impl Config {
         let prefix = var("ORBIT_NAME_PREFIX", orbit_proto::DEFAULT_NAME_PREFIX);
         let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
         let agent_nats_url = var("ORBIT_AGENT_NATS_URL", &nats_url);
-        let realtime_url = std::env::var("ORBIT_REALTIME_URL")
-            .ok()
-            .filter(|url| !url.is_empty());
+        let realtime_url = parse_realtime_url(std::env::var("ORBIT_REALTIME_URL").ok())?;
         let wireguard_port = match std::env::var("ORBIT_WIREGUARD_PORT") {
             Ok(port) => port
                 .parse()
@@ -175,15 +203,6 @@ impl Config {
             orbit_proto::is_name_prefix(&self.bootstrap.prefix),
             "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
         );
-        if let Some(url) = &self.realtime_url {
-            anyhow::ensure!(
-                ["nats://", "tls://", "ws://", "wss://"]
-                    .iter()
-                    .any(|scheme| url.starts_with(scheme))
-                    && !url.contains(|c: char| c.is_whitespace() || c.is_control()),
-                "ORBIT_REALTIME_URL must be a nats, tls, ws or wss URL"
-            );
-        }
         let url = &self.bootstrap.agent_nats_url;
         anyhow::ensure!(
             ["nats://", "tls://", "ws://", "wss://"]
