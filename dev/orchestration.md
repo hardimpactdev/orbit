@@ -46,14 +46,18 @@ Route work to the fastest machine that can build it — **stop routing Gateway-o
   - **HTTPS remotes on Beast clones:** Always create Beast clones with `protocol: "https"` (`https://github.com/hardimpactdev/orbit-omega.git`) under `/fast/apps/orbit-omega-<slice>-<n>` so workers running with an isolated temp `HOME` can `git fetch origin` cleanly without SSH key failures. Reuse finished clones.
   - Never put `CARGO_TARGET_DIR` in `/tmp` on Linux (RAM-backed tmpfs). Never use `sudo` on Beast.
 - **Sabre:** Strictly for fan-out proof clones — never compiles Rust.
-- **Concurrency & models:** Keep **4–6 total implementation workers** active across Mac + Beast + Shark (no artificial per-slice freeze while slots are idle). Use Codex `gpt-6.2-sol` (`reasoningEffort: high`, `serviceTier: default`) or Gemini 4 Neon (`thought_level: high`) / Claude Opus 5.5 (`effort: medium`) matched to task complexity — use `medium` effort for small targeted fixes.
+- **Concurrency & models:** Keep **4–6 total implementation workers** active across Mac + Beast + Shark (no artificial per-slice freeze while slots are idle). Locked model composition (apply to all new spawns; let running agents finish):
+  - **Main orchestrator:** Antigravity `gemini-4-neon` (`thought_level: xhigh`)
+  - **Sub-orchestrators (slices, reviews, docs, extensions):** Antigravity `gemini-4-neon` (`thought_level: high`)
+  - **Implementer workers:** Codex `gpt-6.2-sol` (`reasoningEffort: high`, `serviceTier: default`)
+  - **Reviewers:** Claude `claude-opus-5-5` (`effort: high`), falling back automatically to Antigravity `gemini-4-neon` (`thought_level: high`) if Claude usage runs out.
 - Never use WireGuard addresses for LAN transfers. Never touch the running old Orbit's Instances, Processes or nodes, and never restart a host.
 
 ## Reviews (1 pass, blockers only)
 
 Reviews catch real bugs on Round 1; multi-round chases destroy velocity. Enforce a strict ceiling:
 
-- **1 fresh read-only static reviewer per family** on Nick's Mac (Gemini 4 Neon `thought_level: high` or Claude Opus 5.5 `effort: medium` — not two parallel heavy reviewers per round). Never run `cargo build` or `cargo test` in review threads.
+- **1 fresh read-only static reviewer per family** on Nick's Mac: Claude `claude-opus-5-5` (`effort: high`), with automatic fallback to Antigravity `gemini-4-neon` (`thought_level: high`) if Claude usage runs out — never two parallel heavy reviewers per round. Never run `cargo build` or `cargo test` in review threads.
 - **Merge-blocking bar only:** Report **only** defects that must block shipping:
   - Security vulnerabilities or secret leaks
   - Data loss or state corruption
