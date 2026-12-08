@@ -1,4 +1,4 @@
-//! `github:token`, source tokens and the refresher against fake GitHub responses.
+//! `github:token` and source tokens against fake GitHub responses.
 
 use std::time::{Duration, Instant};
 
@@ -225,66 +225,4 @@ async fn a_source_token_is_minted_only_where_the_app_covers_the_repository(app: 
             .unwrap()
             .is_none()
     );
-}
-
-/// An agent that takes every order.
-fn with_agent() -> Application {
-    crate::app::testing_with(|s| {
-        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"installed": true})));
-        s.bus = std::sync::Arc::new(
-            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-        );
-    })
-}
-
-#[laravel::test(app = with_agent)]
-async fn the_refresher_keeps_a_fresh_write_token_in_each_running_dev_instance(app: Application) {
-    use crate::api::instances::tests::instance_on;
-    use crate::github::token::{Held, refresh_once};
-    let s = state(&app).await;
-    let agent = s.bus.agent().unwrap().clone();
-    crate::db::insert_node("dev", "h", &["app-dev".into()], Utc::now())
-        .await
-        .unwrap();
-    crate::db::record_seal_key("dev", &agent.seal_key("dev"))
-        .await
-        .unwrap();
-    let mut held = Held::new();
-    let now = Utc::now();
-    let shop = instance_on("dev", "shop", "laravel-app", "active").await;
-    // No App: nothing is minted or sent.
-    assert_eq!(refresh_once(&s, &mut held, now).await, 0);
-
-    store_app(TEST_KEY).await;
-    let _http = client::fake()
-        .with(
-            "api.github.com/repos/a/shop/installation",
-            json!({"id": 5, "permissions": {"contents": "write"}}),
-        )
-        .with(
-            "api.github.com/repos/*/installation",
-            client::response().status(404),
-        )
-        .with(
-            "api.github.com/app/installations/5/access_tokens",
-            minted(json!({"contents": "write", "pull_requests": "write", "metadata": "read"})),
-        )
-        .prevent_stray_requests();
-    // An Instance of a repository the App is not installed on gets nothing; a creating one neither.
-    instance_on("dev", "other", "laravel-app", "active").await;
-    instance_on("dev", "new", "laravel-app", "creating").await;
-    assert_eq!(refresh_once(&s, &mut held, now).await, 1);
-    let runs = agent.runs();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].kind, orbit_proto::action::INSTANCE_GITHUB_TOKEN);
-    assert_eq!(
-        runs[0].params,
-        json!({"instance_id": shop, "github_token": "ghs_minted"})
-    );
-    // A token with most of its hour left stays; one with less than 25 minutes is replaced.
-    let later = now + chrono::TimeDelta::minutes(20);
-    assert_eq!(refresh_once(&s, &mut held, later).await, 0);
-    let later = now + chrono::TimeDelta::minutes(40);
-    assert_eq!(refresh_once(&s, &mut held, later).await, 1);
-    assert_eq!(agent.runs().len(), 2);
 }

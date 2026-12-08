@@ -1,0 +1,307 @@
+use std::{
+    io::{BufRead as _, BufReader, Read as _, Write as _},
+    os::unix::{fs::PermissionsExt as _, net::UnixListener},
+    path::Path,
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+};
+
+use orbit_incus::fake::Fake;
+use serde_json::json;
+use tokio::{io::AsyncWriteExt as _, process::Command};
+
+use super::*;
+use crate::github_credentials::{Credential, serve_connection};
+
+const PREFIX: &str = "orbit-test";
+const PROJECT: &str = "orbit-test-instances";
+const INSTANCE: &str = "instance-42";
+const INSTANCE_API: &str = "/1.0/instances/instance-42?project=orbit-test-instances";
+const STATE_API: &str = "/1.0/instances/instance-42/state?project=orbit-test-instances";
+const GIT_SCRIPT: &str = "%2Fusr%2Flocal%2Flibexec%2Forbit-test-git-credential";
+const GH_SCRIPT: &str = "%2Fusr%2Flocal%2Fbin%2Fgh";
+const OLD_TOKEN: &str = "%2Fvar%2Flib%2Forbit-test%2Fgithub%2Ftoken";
+const OLD_PROFILE: &str = "%2Fetc%2Fprofile.d%2F90-orbit-test-github.sh";
+
+#[derive(Default)]
+struct Guest {
+    files: Mutex<BTreeMap<String, Vec<u8>>>,
+    frozen: AtomicBool,
+}
+
+fn guest_api(socket: &Path) -> Arc<Guest> {
+    let guest = Arc::new(Guest::default());
+    guest.files.lock().unwrap().extend([
+        (OLD_TOKEN.to_owned(), b"ghs_retired".to_vec()),
+        (
+            OLD_PROFILE.to_owned(),
+            b"export GH_TOKEN=ghs_retired".to_vec(),
+        ),
+    ]);
+    let listener = UnixListener::bind(socket).unwrap();
+    let state = Arc::clone(&guest);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap() == 0 {
+                break;
+            }
+            let mut length = 0;
+            let mut mode = String::new();
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" {
+                    break;
+                }
+                let header = header.to_ascii_lowercase();
+                if let Some(value) = header.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if let Some(value) = header.strip_prefix("x-incus-mode:") {
+                    mode = value.trim().to_owned();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let mut line = first.split_whitespace();
+            let method = line.next().unwrap();
+            let target = line.next().unwrap();
+            let (status, headers, response) = if target == STATE_API && method == "PUT" {
+                let order: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                match order["action"].as_str() {
+                    Some("freeze") => state.frozen.store(true, Ordering::SeqCst),
+                    Some("unfreeze") => state.frozen.store(false, Ordering::SeqCst),
+                    _ => panic!("unexpected power action"),
+                }
+                ("200 OK", "", r#"{"type":"sync","metadata":{}}"#)
+            } else {
+                let path = target.split_once("&path=").unwrap().1;
+                let mut files = state.files.lock().unwrap();
+                match method {
+                    "HEAD"
+                        if matches!(path, "%2Fusr%2Flocal%2Flibexec" | "%2Fusr%2Flocal%2Fbin") =>
+                    {
+                        (
+                            "200 OK",
+                            "X-Incus-type: directory\r\nX-Incus-mode: 0755\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\n",
+                            "",
+                        )
+                    }
+                    "DELETE" if files.remove(path).is_some() => ("200 OK", "", ""),
+                    "DELETE" => ("404 Not Found", "", ""),
+                    "POST" => {
+                        assert_eq!(mode, "0755", "the helper must be executable");
+                        files.insert(path.to_owned(), body);
+                        ("200 OK", "", "")
+                    }
+                    _ => panic!("unexpected typed Incus file request: {first}"),
+                }
+            };
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len(),
+            )
+            .unwrap();
+        }
+    });
+    guest
+}
+
+async fn get(script: &Path, operation: &str, path: &str) -> std::process::Output {
+    let mut child = Command::new(script)
+        .arg(operation)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = format!("protocol=https\nhost=github.com\npath={path}\n\n");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .await
+        .unwrap();
+    child.wait_with_output().await.unwrap()
+}
+
+#[tokio::test]
+async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
+    let tmp = tempfile::tempdir().unwrap();
+    let incus_socket = tmp.path().join("incus.sock");
+    let guest = guest_api(&incus_socket);
+    let local = Local::at(incus_socket.to_str().unwrap());
+    remove_pushed_credentials(&local, PREFIX, PROJECT, INSTANCE).unwrap();
+    write_helpers(&local, PREFIX, PROJECT, INSTANCE).unwrap();
+
+    let network = tmp.path().join("credentials.sock");
+    let listener = tokio::net::UnixListener::bind(&network).unwrap();
+    let calls = Arc::new(AtomicU32::new(0));
+    let task = {
+        let calls = Arc::clone(&calls);
+        let guest = Arc::clone(&guest);
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                assert!(
+                    !guest.frozen.load(Ordering::SeqCst),
+                    "a frozen guest cannot run a helper"
+                );
+                let calls = &calls;
+                serve_connection(stream, Some(42), |request| async move {
+                    assert_eq!(request.instance_id, 42);
+                    let number = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    match request.repository_path.as_deref() {
+                        None | Some("a/shop.git") => Credential::Token(format!("ghs_{number}")),
+                        Some(_) => Credential::Denied,
+                    }
+                })
+                .await;
+            }
+        })
+    };
+    let shim = tmp.path().join("real-gh");
+    std::fs::write(&shim, "#!/bin/sh\nprintf '%s\\n' \"$GH_TOKEN\" \"$@\"\n").unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let place = |file: &str, leaf: &str| {
+        let file = guest.files.lock().unwrap()[file].clone();
+        let content = String::from_utf8(file)
+            .unwrap()
+            .replace(
+                &format!("{GUEST_DIRECTORY}/{SOCKET_NAME}"),
+                network.to_str().unwrap(),
+            )
+            .replace("/usr/bin/gh", shim.to_str().unwrap());
+        let path = tmp.path().join(leaf);
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let git = place(GIT_SCRIPT, "git-credential");
+    let gh = place(GH_SCRIPT, "gh");
+    assert_eq!(
+        get(&git, "get", "a/shop.git").await.stdout,
+        b"username=x-access-token\npassword=ghs_1\n\n"
+    );
+    let run_gh = Command::new(&gh)
+        .args(["pr", "view", "a b"])
+        .env("GH_TOKEN", "stale")
+        .output()
+        .await
+        .unwrap();
+    assert!(run_gh.status.success());
+    assert_eq!(run_gh.stdout, b"ghs_2\npr\nview\na b\n");
+    for action in ["store", "erase"] {
+        assert!(get(&git, action, "a/shop.git").await.stdout.is_empty());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for action in ["freeze", "unfreeze"] {
+        local
+            .change(
+                "PUT",
+                STATE_API,
+                Some(&json!({"action": action})),
+                None,
+                Instant::now() + WAIT,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        get(&git, "get", "a/shop.git").await.stdout,
+        b"username=x-access-token\npassword=ghs_3\n\n"
+    );
+    assert!(get(&git, "get", "a/other.git").await.stdout.is_empty());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        4,
+        "the denied path reached the agent"
+    );
+    let files = guest.files.lock().unwrap();
+    assert_eq!(
+        files.keys().map(String::as_str).collect::<Vec<_>>(),
+        [GH_SCRIPT, GIT_SCRIPT]
+    );
+    assert!(
+        files
+            .values()
+            .all(|body| !body.windows(4).any(|window| window == b"ghs_"))
+    );
+    task.abort();
+    // Wake the fake Incus listener so the fixture thread can exit.
+    drop(std::os::unix::net::UnixStream::connect(&incus_socket).unwrap());
+}
+
+#[test]
+fn the_typed_incus_device_mounts_only_the_socket_directory_read_only() {
+    let incus = Fake::new();
+    incus.insert(INSTANCE_API, json!({"devices": {"eth0": {"type": "nic"}}}));
+    mount(PREFIX, PROJECT, INSTANCE, Some(incus.socket())).unwrap();
+    mount(PREFIX, PROJECT, INSTANCE, Some(incus.socket())).unwrap();
+    let container = incus.doc(INSTANCE_API).unwrap();
+    assert_eq!(
+        container["devices"]["orbit-github"],
+        json!({"type": "disk", "path": "/opt/orbit-github-credentials", "source": "/var/lib/orbit-test-github",
+            "readonly": "true", "shift": "false", "required": "false"})
+    );
+    assert_eq!(container["devices"]["eth0"]["type"], "nic");
+    assert_eq!(
+        incus
+            .calls()
+            .iter()
+            .filter(|call| call.method == "PUT")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn origin_is_set_for_both_fetch_and_push_and_repaired_on_repeat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let command = std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            command.status.success(),
+            "git {args:?}: {:?}",
+            command.stderr
+        );
+        String::from_utf8(command.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["remote", "add", "origin", "https://github.com/a/copy.git"]);
+    git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "https://github.com/a/other.git",
+    ]);
+    for url in [
+        "https://github.com/a/shop.git",
+        "https://github.com/a/moved.git",
+    ] {
+        configure_origin(url, |args| {
+            let mut command = vec!["config", "--local"];
+            command.extend_from_slice(args);
+            git(&command);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(git(&["remote", "get-url", "origin"]), url);
+        assert_eq!(git(&["remote", "get-url", "--push", "origin"]), url);
+        assert_eq!(
+            git(&["config", "--get-all", "remote.origin.fetch"]),
+            "+refs/heads/*:refs/remotes/origin/*"
+        );
+    }
+}

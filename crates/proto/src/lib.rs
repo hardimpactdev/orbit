@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod docker;
+pub mod github_credentials;
 pub mod health_check;
 pub mod kv;
 pub mod object;
@@ -356,9 +357,6 @@ pub mod action {
     /// container runs, restarts each running dev server named. A sleeping Instance keeps the file for its next wake.
     /// Answers `{changed, restarted}`, or `{pending: true}` for a sleeping Instance.
     pub const INSTANCE_DEV_ENV: &str = "instance.dev_env";
-    /// Params `{"instance_id", "github_token"}`. Puts a new token of the GitHub App in a running development Instance,
-    /// where its workspace's Git and `gh` read it, as Orbit's refresher timer does.
-    pub const INSTANCE_GITHUB_TOKEN: &str = "instance.github_token";
     /// Params `{"instance_id", "application", "lines"}`. The newest lines of the Instance's application log, redacted.
     pub const INSTANCE_LOGS: &str = "instance.logs";
     /// Params `{"instance_id", "transfer"}`. Wakes a sleeping container through the power path, stops it and sends its
@@ -493,7 +491,6 @@ pub mod action {
         PROCESS_UPDATE,
         INSTANCE_SLEEP,
         INSTANCE_WAKE,
-        INSTANCE_GITHUB_TOKEN,
         INSTANCE_DEV_ENV,
         INSTANCE_LOGS,
         INSTANCE_TRANSFER_EXPORT,
@@ -649,8 +646,8 @@ pub mod subject {
         format!("{prefix}.logs.{node}.{stream}")
     }
 
-    /// `<prefix>.agent.<node>.object`: the node's requests to the Gateway's object relay, one
-    /// [`super::object::ReadRequest`] each. The Gateway answers only on the node's own inbox.
+    /// `<prefix>.agent.<node>.object`: the node's requests to the Gateway for object chunks or GitHub credentials.
+    /// The Gateway answers only on the node's own inbox.
     pub fn object_read(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.object")
     }

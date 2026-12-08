@@ -200,11 +200,11 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
                 std::process::exit(1);
             });
-            let (relay, prefix) = (state.nats.clone(), state.subject_prefix.to_string());
+            let relay = (*state).clone();
             laravel::task::spawn(async move {
-                // Without the object relay no agent can read an object; systemd restarts the Gateway.
-                if let Err(err) = crate::objects::serve(relay, prefix).await {
-                    tracing::error!(%err, "object relay ended");
+                // The relay serves node object reads and GitHub credentials. Systemd restarts the Gateway if it ends.
+                if let Err(err) = crate::objects::serve_node_requests(relay).await {
+                    tracing::error!(%err, "node relay ended");
                 }
                 std::process::exit(1);
             });
@@ -256,9 +256,6 @@ pub fn serve(config: Config) -> ApplicationBuilder {
             });
             // The idle sleep of development containers: one read of each node per sleep interval.
             laravel::task::spawn(operations::idle::run((*state).clone()));
-            let github = (*state).clone();
-            // Keeps the App's token fresh in every running dev Instance; a lost loop loses only freshness.
-            laravel::task::spawn(crate::github::refresh(github));
             let progress = (*state).clone();
             laravel::task::spawn(async move {
                 // Phase reports only add detail; a lost listener loses no Operation.

@@ -4,8 +4,8 @@
 //! disabled: its link in a target's `.wants` folder goes. The unit files stay; the `processes` phase removes the ones the
 //! copy does not keep, and the `processes` and `start` phases enable the copy's own.
 //!
-//! The seed also holds the default's credentials: its GitHub write token and its Conn Server state, with the sessions
-//! that server issued. They go too, so the copy holds only what its own create gives it.
+//! The seed can also hold the default's Conn Server state, with the sessions that server issued. They go too,
+//! so the copy holds only what its own create gives it.
 //!
 //! Ported from Orbit's `swamp/ansible/tasks/instance-container-phase.yml` ("Prepare the copy before its first start").
 
@@ -41,21 +41,9 @@ pub trait Stopped {
     fn remove(&mut self, path: &str) -> Result<(), String>;
 }
 
-/// Removes another Instance's credentials from the copy of Instance `id`: the GitHub token at `token` and every other
-/// Instance's Conn Server state. Answers the paths it removed. A repeat removes nothing.
-pub fn remove_credentials(
-    fs: &mut impl Stopped,
-    token: &str,
-    id: u64,
-) -> Result<Vec<String>, String> {
+/// Removes every other Instance's Conn Server state and reports the paths removed.
+pub fn remove_foreign_conn_state(fs: &mut impl Stopped, id: u64) -> Result<Vec<String>, String> {
     let mut removed = Vec::new();
-    let (dir, file) = token
-        .rsplit_once('/')
-        .ok_or("the token path has no folder")?;
-    if fs.list(dir)?.iter().any(|n| n == file) {
-        fs.remove(token)?;
-        removed.push(token.to_owned());
-    }
     for name in fs.list(conn::STATE_PARENT)? {
         if conn::foreign_state(&name, id) {
             let path = format!("{}/{name}", conn::STATE_PARENT);
@@ -204,24 +192,14 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let removed = remove_credentials(&mut copy, "/var/lib/orbit/github/token", id).unwrap();
+        let removed = remove_foreign_conn_state(&mut copy, id).unwrap();
         println!("removed: {removed:?}");
         assert!(!removed.is_empty());
-        assert!(
-            remove_credentials(&mut copy, "/var/lib/orbit/github/token", id)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(remove_foreign_conn_state(&mut copy, id).unwrap().is_empty());
     }
-
-    const TOKEN: &str = "/var/lib/orbit/github/token";
 
     fn seed_credentials() -> Fake {
         let mut fake = Fake::default();
-        fake.dirs.insert(
-            "/var/lib/orbit/github".into(),
-            ["token", "notes"].map(String::from).into(),
-        );
         fake.dirs.insert(
             conn::STATE_PARENT.into(),
             [
@@ -240,18 +218,16 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_keeps_none_of_the_defaults_credentials() {
+    fn a_copy_keeps_none_of_the_defaults_conn_state() {
         let mut fake = seed_credentials();
-        let removed = remove_credentials(&mut fake, TOKEN, 9).unwrap();
+        let removed = remove_foreign_conn_state(&mut fake, 9).unwrap();
         assert_eq!(
             removed,
             [
-                TOKEN,
                 "/home/agent/.conn/instance-5",
                 "/home/agent/.conn/instance-5.project",
             ]
         );
-        assert_eq!(fake.dirs["/var/lib/orbit/github"], ["notes"]);
         assert_eq!(
             fake.dirs[conn::STATE_PARENT],
             [
@@ -262,9 +238,9 @@ mod tests {
                 "settings.json"
             ]
         );
-        assert!(remove_credentials(&mut fake, TOKEN, 9).unwrap().is_empty());
+        assert!(remove_foreign_conn_state(&mut fake, 9).unwrap().is_empty());
         assert!(
-            remove_credentials(&mut Fake::default(), TOKEN, 9)
+            remove_foreign_conn_state(&mut Fake::default(), 9)
                 .unwrap()
                 .is_empty()
         );

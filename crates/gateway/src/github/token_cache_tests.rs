@@ -57,7 +57,7 @@ impl FakeGitHub {
         Self { api, requests }
     }
 
-    fn mints(&self) -> Vec<Value> {
+    pub(crate) fn mints(&self) -> Vec<Value> {
         self.requests.mints.lock().unwrap().clone()
     }
 }

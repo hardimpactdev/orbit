@@ -6,12 +6,13 @@
 //! JWT and every installation token stay in the Gateway's memory: no log line, error or answer carries them.
 
 pub mod checks;
+pub(crate) mod credentials;
 pub mod repository;
 
 pub mod token;
 
 pub use repository::Repository;
-pub use token::{Access, refresh, source_token};
+pub use token::{Access, source_token};
 
 #[cfg(test)]
 pub(crate) mod tests;

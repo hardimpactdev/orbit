@@ -341,7 +341,6 @@ mod tests {
             ("secret", "ws-secret-canary-6c5b4a"),
             ("previous_secret", "ws-prev-canary-5b4a39"),
             ("token", "gh-token-canary-4a3928"),
-            ("github_token", "gh-inst-canary-4a3929"),
             ("source_token", "gh-src-canary-4a392a"),
             ("private_key", "priv-key-canary-392817"),
             ("auth", "apt-auth-canary-281706"),

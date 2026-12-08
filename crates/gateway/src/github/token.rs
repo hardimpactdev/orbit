@@ -1,6 +1,5 @@
 //! Installation tokens for one repository and the permissions one use needs: `github:token`'s read token, the token a
-//! node fetches a Project's source with, and the write token a dev Instance pushes and opens pull requests with. The
-//! refresher keeps a fresh write token in every running dev Instance, as Orbit's `orbit-github-token` timer does.
+//! node fetches a Project's source with, and the on-demand write token a dev Instance uses for Git and gh.
 //!
 //! Ported from the Rust Gateway's `github_app.rs` (`repository_token`, `read_token_permissions`), generalized from
 //! read-only grants to the write grants a workspace needs.
@@ -335,82 +334,6 @@ async fn public(api: &str, repository: &Repository) -> Result<bool, GitHubError>
         return Ok(false);
     }
     Ok(ok_json(&response)?["private"] == false)
-}
-
-/// How often the refresher looks, and how much life a token in an Instance must still have to stay.
-const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
-const KEEP_ABOVE_MINUTES: i64 = 25;
-
-/// The expiry of the token each Instance holds, as far as this Gateway sent it.
-pub type Held = std::collections::HashMap<i64, DateTime<Utc>>;
-
-/// Keeps a fresh write token in every running dev Instance of a Project the App covers, as Orbit's refresher timer
-/// does in its containers: a token lives an hour and is replaced once it has less than 25 minutes left, so about every
-/// 40 minutes. An Instance that is asleep or on an offline node gets its token at a later look.
-pub async fn refresh(state: crate::AppState) {
-    let mut held = Held::new();
-    loop {
-        refresh_once(&state, &mut held, Utc::now()).await;
-        tokio::time::sleep(REFRESH_EVERY).await;
-    }
-}
-
-/// One look: answers how many Instances got a new token.
-pub async fn refresh_once(state: &crate::AppState, held: &mut Held, now: DateTime<Utc>) -> usize {
-    match db::github::app().await {
-        Ok(Some(_)) => {}
-        Ok(None) => return 0,
-        Err(err) => {
-            tracing::warn!(%err, "github token refresh: read the App");
-            return 0;
-        }
-    }
-    let holders = match db::github::token_holders().await {
-        Ok(h) => h,
-        Err(err) => {
-            tracing::warn!(%err, "github token refresh: list the Instances");
-            return 0;
-        }
-    };
-    held.retain(|id, _| holders.iter().any(|h| h.instance_id == *id));
-    let mut sent = 0;
-    for h in holders {
-        if held
-            .get(&h.instance_id)
-            .is_some_and(|e| (*e - now).num_minutes() > KEEP_ABOVE_MINUTES)
-        {
-            continue;
-        }
-        let Ok(repository) = Repository::parse(&h.repository) else {
-            continue;
-        };
-        let token = match repository_token(&state.github_api, &repository, Access::Write).await {
-            Ok(t) => t,
-            Err(GitHubError::NotInstalled | GitHubError::Missing) => continue,
-            Err(err) => {
-                tracing::warn!(instance = h.instance_id, %err, "github token refresh");
-                continue;
-            }
-        };
-        let params = json!({"instance_id": h.instance_id, "github_token": token.token});
-        match crate::operations::send_action(
-            state,
-            &h.node,
-            orbit_proto::action::INSTANCE_GITHUB_TOKEN,
-            params,
-        )
-        .await
-        {
-            Ok(_) => {
-                held.insert(h.instance_id, token.expires_at);
-                sent += 1;
-            }
-            Err(err) => {
-                tracing::debug!(instance = h.instance_id, %err, "github token refresh: not delivered");
-            }
-        }
-    }
-    sent
 }
 
 #[cfg(test)]

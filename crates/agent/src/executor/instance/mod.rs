@@ -25,7 +25,7 @@ pub(crate) mod conn;
 pub(super) mod dev_env;
 mod env;
 mod environment;
-mod github;
+pub(crate) mod github;
 pub(super) mod incus;
 mod machine;
 pub(super) mod mail;
@@ -62,7 +62,6 @@ mod power;
 mod rebind;
 mod rootfs;
 mod transfer;
-pub use github::github_token;
 pub use power::{power_discard, power_forget, sleep, wake, wake_on_visit, wake_socket};
 pub use rootfs::log_root;
 pub use transfer::{transfer_export, transfer_import, transfer_restore};
@@ -75,7 +74,7 @@ const APP_GID: u32 = 33;
 
 pub(super) const FLAVOR: Flavor = Flavor::Development;
 
-pub(super) fn project(s: &Settings) -> String {
+pub(crate) fn project(s: &Settings) -> String {
     instances::project(s, FLAVOR)
 }
 
@@ -191,7 +190,7 @@ struct Source {
 
 /// The `store` credential line of a GitHub App token for `url`'s host, as `orbit-git` takes it.
 fn credential_line(url: &str, token: &str) -> Result<String, String> {
-    if !github::valid_token(token) {
+    if !orbit_proto::github_credentials::valid_token(token) {
         return Err("params: the GitHub token is not a GitHub token".into());
     }
     let host = url

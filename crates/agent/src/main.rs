@@ -3,6 +3,7 @@
 mod caddy;
 mod credentials;
 mod executor;
+mod github_credentials;
 mod observer;
 mod proxy_cli;
 mod wake;
@@ -284,6 +285,13 @@ async fn serve() -> anyhow::Result<()> {
     };
     // A visit to a sleeping Instance reaches the agent through its Caddy; the agent wakes the Instance itself.
     let wake = tokio::spawn(wake::run(std::sync::Arc::clone(&ctx)));
+    let github_socket =
+        github_credentials::bind(&ctx.roles.prefix).context("bind the GitHub credential socket")?;
+    let github = tokio::spawn(github_credentials::run(
+        github_socket,
+        std::sync::Arc::clone(&ctx),
+        std::sync::Arc::clone(&seal),
+    ));
     let executor = tokio::spawn(executor::bus::run(
         executor::bus::Bus {
             client: client.clone(),
@@ -303,6 +311,7 @@ async fn serve() -> anyhow::Result<()> {
         res = executor => res??,
         res = calls => res??,
         res = wake => res??,
+        res = github => res??,
         res = registry => res??,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }

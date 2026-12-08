@@ -93,6 +93,8 @@ pub trait Machine {
     /// Fetches the branch into the node's mirror and checks it out in a new workspace, then writes the mark. Answers the
     /// branch and commit.
     fn first_checkout(&mut self) -> Result<(String, String), String>;
+    /// Converges the workspace origin and on-demand GitHub credential entry points.
+    fn configure_github(&mut self) -> Result<(), String>;
     /// Merges the Gateway's `.env` into the workspace's. Answers the key names.
     fn write_env(&mut self) -> Result<Value, String>;
     /// Sets up the container's mail path to the node's Mailpit and, by the Project's mail setting, the stock mailer
@@ -233,6 +235,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
             Ok(Outcome::Done((Some(branch), commit)))
         }
     })?;
+    phases.run("github", || m.configure_github().map(Outcome::Done))?;
     // A resumed create reads its branch from the workspace it checked out before.
     let branch = match branch {
         Some(b) => Some(b),
@@ -355,6 +358,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Stri
         let seeded = snapshots.contains(&seed_name) && !snapshots.contains(&next_name);
         Ok(Outcome::Done((head == commit, seeded)))
     })?;
+    phases.run("github", || m.configure_github().map(Outcome::Done))?;
     if current == (true, true) {
         let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
         let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
@@ -588,6 +592,7 @@ mod tests {
         attached: bool,
         /// Whether the attachments were in the container when each setup step ran.
         steps_attached: Vec<bool>,
+        github_configurations: usize,
         /// Whether the attachments were in the container when each snapshot was taken.
         snapshots_attached: Vec<bool>,
         fail_at: Option<String>,
@@ -652,6 +657,10 @@ mod tests {
             self.branch = Some("main".into());
             self.mark = Some(self.origin.clone());
             Ok(("main".into(), self.origin.clone()))
+        }
+        fn configure_github(&mut self) -> Result<(), String> {
+            self.github_configurations += 1;
+            Ok(())
         }
         fn write_env(&mut self) -> Result<Value, String> {
             self.call("write_env")?;
@@ -830,6 +839,20 @@ mod tests {
             attachments: true,
             ..plan(steps)
         }
+    }
+
+    #[test]
+    fn github_configuration_runs_on_create_resume_and_an_unchanged_deploy() {
+        let steps = steps();
+        let mut m = fresh();
+        create(&mut m, &plan(&steps)).unwrap();
+        assert_eq!(m.github_configurations, 1);
+        let resumed = create(&mut m, &plan(&steps)).unwrap();
+        assert_eq!(resumed["phases"]["checkout"]["state"], "skipped");
+        assert_eq!(m.github_configurations, 2);
+        let output = deploy(&mut m, &deploy_plan(&steps)).unwrap();
+        assert_eq!(output["deployed"], false);
+        assert_eq!(m.github_configurations, 3);
     }
 
     /// The attached databases reach the container before the setup steps, so `php artisan migrate` runs against them;

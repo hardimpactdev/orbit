@@ -3,7 +3,7 @@
 //!
 //! - a node writes its Instance exports into its own out-bucket, publish only;
 //! - the Gateway checks such an object and copies it into the receiving node's in-bucket ([`hand_over`]);
-//! - a node reads its in-bucket only through the object relay ([`serve`]), which answers on the node's own inbox.
+//! - a node reads its in-bucket only through the object relay ([`serve_node_requests`]), which answers on the node's own inbox.
 //!
 //! `instance.transfer` hands the source's export to the destination; a seed archive goes from the Gateway's
 //! `<prefix>-seed-archives` bucket to the node that creates the default; `database:import` puts the dump straight into
@@ -18,7 +18,7 @@ use async_nats::jetstream::{
 };
 use async_nats::{HeaderMap, Message};
 use futures::StreamExt as _;
-use orbit_proto::{object, subject};
+use orbit_proto::{github_credentials, object, subject};
 
 use crate::AppState;
 
@@ -247,30 +247,49 @@ async fn drop_object(store: &ObjectStore, name: &str) {
     }
 }
 
-/// The object relay: answers each node's [`object::ReadRequest`]s from that node's in-bucket, one chunk per answer,
-/// until the subscription ends.
+/// The node's publish-scoped Core NATS relay for object chunks and GitHub credentials.
+pub async fn serve_node_requests(state: AppState) -> anyhow::Result<()> {
+    relay(
+        state.nats,
+        state.subject_prefix.as_ref(),
+        Some(&state.github_api),
+    )
+    .await
+}
+
+#[cfg(test)]
 pub async fn serve(nats: async_nats::Client, prefix: String) -> anyhow::Result<()> {
-    let requests = nats.subscribe(subject::object_read_all(&prefix)).await?;
+    relay(nats, &prefix, None).await
+}
+
+async fn relay(
+    nats: async_nats::Client,
+    prefix: &str,
+    github_api: Option<&str>,
+) -> anyhow::Result<()> {
+    let requests = nats.subscribe(subject::object_read_all(prefix)).await?;
     requests
         .for_each_concurrent(RELAY_CONCURRENCY, |msg| {
-            let (nats, prefix) = (nats.clone(), prefix.clone());
+            let nats = nats.clone();
             async move {
-                if let Some((reply, headers, payload)) = answer(&nats, &prefix, &msg).await
+                if let Some((reply, headers, payload)) =
+                    answer(&nats, prefix, github_api, &msg).await
                     && let Err(err) = nats.publish_with_headers(reply, headers, payload).await
                 {
-                    tracing::warn!(%err, "answer an object relay request");
+                    tracing::warn!(%err, "answer a node relay request");
                 }
             }
         })
         .await;
-    anyhow::bail!("object relay subscription ended")
+    anyhow::bail!("node relay subscription ended")
 }
 
 /// The answer to one relay request, or None when it gets none: a subject that names no node, or a reply subject
 /// outside the node's own inbox. The Gateway may publish anywhere, so it never lets a node choose where the bytes go.
-async fn answer(
+pub(crate) async fn answer(
     nats: &async_nats::Client,
     prefix: &str,
+    github_api: Option<&str>,
     msg: &Message,
 ) -> Option<(async_nats::Subject, HeaderMap, axum::body::Bytes)> {
     let node = subject::object_read_node(prefix, &msg.subject)?;
@@ -278,9 +297,32 @@ async fn answer(
     if !own_inbox(node, &reply) {
         tracing::warn!(
             node,
-            "object relay request with a reply subject outside the node's inbox"
+            "node relay request with a reply subject outside the node's inbox"
         );
         return None;
+    }
+    if let Some(version) = msg
+        .headers
+        .as_ref()
+        .and_then(|headers| headers.get(github_credentials::REQUEST_HEADER))
+    {
+        let response = match (
+            github_api,
+            version.as_str() == github_credentials::VERSION,
+            serde_json::from_slice::<github_credentials::Request>(&msg.payload),
+        ) {
+            (Some(api), true, Ok(request)) => {
+                crate::github::credentials::answer(api, node, request).await
+            }
+            _ => github_credentials::Reply::Unavailable,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            github_credentials::REQUEST_HEADER,
+            github_credentials::VERSION,
+        );
+        let payload = serde_json::to_vec(&response).ok()?.into();
+        return Some((reply, headers, payload));
     }
     let status = |s: &str| {
         let mut h = HeaderMap::new();

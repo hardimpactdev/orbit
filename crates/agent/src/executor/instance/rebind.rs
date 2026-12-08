@@ -65,6 +65,7 @@ pub fn files(
 /// Writes this node's [`files`] into container `name`.
 pub fn rewrite(s: &Settings, project: &str, name: &str, web: Option<&Web>) -> Result<(), String> {
     let s = s.effective();
+    super::github::rebind(&s.prefix, project, name)?;
     let gateway = bridge_gateway(&s)?;
     for file in files(&s, &gateway, s.mailpit_smtp_port, web)? {
         if let Some(marker) = file.only_over {

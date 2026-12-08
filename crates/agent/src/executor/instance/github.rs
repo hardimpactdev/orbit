@@ -1,199 +1,267 @@
-//! The GitHub App token in a development Instance, so its workspace clones, pushes branches and opens pull requests as
-//! Orbit's do. The Gateway mints the token and sends it at create and then about every 40 minutes
-//! (`instance.github_token`), as Orbit's `orbit-github-token` timer refreshes its container's token.
-//!
-//! In the container:
-//!
-//! - `/var/lib/<prefix>/github/token`: the token, readable only by `agent`. It is never a command argument.
-//! - `/usr/local/libexec/<prefix>-git-credential`: Git's credential helper for `https://github.com`, set in the system Git
-//!   configuration. It answers `x-access-token` and the token, as GitHub takes App tokens.
-//! - `/etc/profile.d/90-<prefix>-github.sh`: `GH_TOKEN` from the token file for `agent`'s shells, which `gh` reads.
+//! Converges a development workspace's origin and the guest entry points for on-demand credentials.
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
-use super::{AGENT_UID, container_name, exec, incus, parse, project, push_file};
-use crate::executor::Context;
-use crate::executor::roles::Settings;
+use orbit_incus::{DeviceRequest, FileOwner, FilePath, Inner, Local, Session};
 
-/// The token file in the container.
-pub(super) fn token_path(s: &Settings) -> String {
-    format!("/var/lib/{}/github/token", s.prefix)
+use super::{AGENT_UID, WORKSPACE, incus::incus_error};
+
+const GIT_HELPER: &str = "credential.https://github.com.helper";
+const GH_WRAPPER: &str = "/usr/local/bin/gh";
+const WAIT: Duration = Duration::from_secs(60);
+
+/// The mount contains only the listener. It lives in a stable location across agent restarts and Instance transfers.
+pub(crate) fn host_directory(prefix: &str) -> String {
+    format!("/var/lib/{prefix}-github")
 }
 
-/// The credential helper in the container.
-fn helper_path(s: &Settings) -> String {
-    format!("/usr/local/libexec/{}-git-credential", s.prefix)
-}
+const GUEST_DIRECTORY: &str = "/opt/orbit-github-credentials";
+pub(crate) const SOCKET_NAME: &str = "credentials.sock";
+const DEVICE_NAME: &str = "orbit-github";
 
-/// Git's credential helper: on `get`, the token as GitHub's App user. Other operations (`store`, `erase`) do nothing,
-/// so Git never writes the token anywhere.
-fn helper(s: &Settings) -> String {
+fn socket_request(socket: &str, operation: &str) -> String {
     format!(
-        "#!/bin/sh\n# Managed by Orbit. The GitHub App token for https://github.com.\n\
-         [ \"$1\" = get ] || exit 0\n\
-         t={token}\n\
-         [ -r \"$t\" ] || exit 0\n\
-         printf 'username=x-access-token\\npassword=%s\\n' \"$(cat \"$t\")\"\n",
-        token = token_path(s)
+        "/usr/bin/curl -q -fsS --noproxy '*' --max-time 15 --unix-socket '{socket}' \\
+         --data-binary @- 'http://localhost/{operation}'"
     )
 }
 
-/// `GH_TOKEN` for `agent`'s shells, read from the token file when the shell starts.
-fn profile(s: &Settings) -> String {
+fn helper() -> String {
+    let request = socket_request(&format!("{GUEST_DIRECTORY}/{SOCKET_NAME}"), "git");
     format!(
-        "# Managed by Orbit. The GitHub App token for gh.\n\
-         if [ -r {token} ]; then GH_TOKEN=\"$(cat {token})\"; export GH_TOKEN; fi\n",
-        token = token_path(s)
+        r#"#!/bin/sh
+set +x
+[ "$1" = get ] || exit 0
+protocol=
+host=
+path=
+while IFS= read -r line && [ -n "$line" ]; do
+    case "$line" in
+        protocol=*) protocol=${{line#*=}} ;;
+        host=*) host=${{line#*=}} ;;
+        path=*) path=${{line#*=}} ;;
+    esac
+done
+[ "$protocol" = https ] && [ "$host" = github.com ] && [ -n "$path" ] || exit 0
+token=$(printf '%s' "$path" | {request} 2>/dev/null) || exit 0
+printf 'username=x-access-token\npassword=%s\n\n' "$token"
+"#
     )
 }
 
-/// A GitHub token: letters, digits, `_`, `-` and `.` only, so it is safe in a credential line, a file and a quoted shell
-/// word. An installation token is `ghs_` and a signed body of about 400 characters with `-` and `.` in it.
-pub(super) fn valid_token(t: &str) -> bool {
-    (1..=1024).contains(&t.len())
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+fn gh_wrapper() -> String {
+    let request = socket_request(&format!("{GUEST_DIRECTORY}/{SOCKET_NAME}"), "gh");
+    format!(
+        r#"#!/bin/sh
+set +x
+GH_TOKEN=$({request} </dev/null) || exit 1
+export GH_TOKEN
+exec /usr/bin/gh "$@"
+"#
+    )
 }
 
-/// Writes the token, the credential helper and the shell profile into the running container `name`.
-pub(super) fn install(s: &Settings, project: &str, name: &str, token: &str) -> Result<(), String> {
-    if !valid_token(token) {
-        return Err("params.github_token is not a GitHub token".into());
+/// Converges the read-only mount of the agent's socket directory into this development Instance.
+fn mount(prefix: &str, project: &str, name: &str, socket: Option<String>) -> Result<(), String> {
+    orbit_incus::device_ensure(&DeviceRequest {
+        project: project.into(),
+        instance: name.into(),
+        device: DEVICE_NAME.into(),
+        socket,
+        timeout_ms: 60_000,
+        config: Some(BTreeMap::from([
+            ("type".into(), "disk".into()),
+            ("source".into(), host_directory(prefix)),
+            ("path".into(), GUEST_DIRECTORY.into()),
+            // Incus validates the old source at import, before the stopped Instance can rebind it.
+            ("required".into(), "false".into()),
+            ("readonly".into(), "true".into()),
+            ("shift".into(), "false".into()),
+        ])),
+        ..DeviceRequest::default()
+    })
+    .map(drop)
+    .map_err(incus_error)
+}
+
+/// Remaps an imported Instance's configured socket device before boot on this node.
+pub(super) fn rebind(prefix: &str, project: &str, name: &str) -> Result<(), String> {
+    let container =
+        super::incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    if container.expanded_devices.contains_key(DEVICE_NAME) {
+        mount(prefix, project, name, None)?;
     }
-    push_file(
-        project,
-        name,
-        &token_path(s),
-        AGENT_UID,
-        AGENT_UID,
-        "0600",
-        format!("{token}\n").as_bytes(),
-    )?;
-    push_file(
-        project,
-        name,
-        &helper_path(s),
-        0,
-        0,
-        "0755",
-        helper(s).as_bytes(),
-    )?;
-    push_file(
-        project,
-        name,
-        &format!("/etc/profile.d/90-{}-github.sh", s.prefix),
-        0,
-        0,
-        "0644",
-        profile(s).as_bytes(),
-    )?;
-    let helper = helper_path(s);
-    exec(
-        project,
-        name,
-        60,
-        &[
-            "git",
-            "config",
-            "--system",
-            "--replace-all",
-            "credential.https://github.com.helper",
-            &helper,
-        ],
-    )?;
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-struct TokenParams {
-    instance_id: u64,
-    github_token: String,
+/// Clears the old credential files, including those a copy or adopted seed may still contain before boot.
+pub(super) fn remove_pushed_credentials(
+    client: &Local,
+    prefix: &str,
+    project: &str,
+    name: &str,
+) -> Result<(), String> {
+    for old in [
+        format!("/var/lib/{prefix}/github/token"),
+        format!("/etc/profile.d/90-{prefix}-github.sh"),
+    ] {
+        let path = FilePath::new(project, name, &old).map_err(incus_error)?;
+        client
+            .delete_file(path, Instant::now() + WAIT)
+            .map_err(incus_error)?;
+    }
+    Ok(())
 }
 
-/// `instance.github_token`: a new token in a running development Instance. A container that is not running (asleep,
-/// stopped) is refused; the Gateway sends again at a later look.
-pub fn github_token(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: TokenParams = parse(params)?;
-    let project = project(&ctx.roles);
-    let name = container_name(p.instance_id);
-    let status = incus::instance(&project, &name)?
-        .ok_or_else(|| format!("instance.not_found: container {name} not found"))?
-        .status;
-    if status != "Running" {
-        return Err(format!(
-            "instance.not_running: container {name} is {status}"
-        ));
+fn write_helpers(
+    client: &Local,
+    prefix: &str,
+    project: &str,
+    name: &str,
+) -> Result<String, String> {
+    let deadline = Instant::now() + WAIT;
+    for directory in ["/usr/local/libexec", "/usr/local/bin"] {
+        let path = FilePath::new(project, name, directory).map_err(incus_error)?;
+        if client
+            .stat_file(path, deadline)
+            .map_err(incus_error)?
+            .is_none()
+        {
+            client
+                .make_dir(
+                    path,
+                    FileOwner {
+                        uid: 0,
+                        gid: 0,
+                        mode: 0o755,
+                    },
+                    deadline,
+                )
+                .map_err(incus_error)?;
+        }
     }
-    install(&ctx.roles, &project, &name, &p.github_token)?;
-    Ok(json!({"installed": true}))
+    let helper_path = format!("/usr/local/libexec/{prefix}-git-credential");
+    for (path, body) in [(&*helper_path, helper()), (GH_WRAPPER, gh_wrapper())] {
+        let path = FilePath::new(project, name, path).map_err(incus_error)?;
+        client
+            .put_file(
+                path,
+                FileOwner {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                },
+                body.len() as u64,
+                body.as_bytes(),
+                deadline,
+            )
+            .map_err(incus_error)?;
+    }
+    Ok(helper_path)
+}
+
+fn configure_origin(
+    url: &str,
+    mut git: impl FnMut(&[&str]) -> Result<(), String>,
+) -> Result<(), String> {
+    git(&["--replace-all", "remote.origin.url", url])?;
+    git(&["--replace-all", "remote.origin.pushurl", url])?;
+    git(&[
+        "--replace-all",
+        "remote.origin.fetch",
+        "+refs/heads/*:refs/remotes/origin/*",
+    ])
+}
+
+/// Installs the guest entry points and updates origin for create, resumed create and deploy.
+pub(super) fn converge(prefix: &str, project: &str, name: &str, url: &str) -> Result<(), String> {
+    let files = Local::default();
+    remove_pushed_credentials(&files, prefix, project, name)?;
+    let incus = Inner::node(None).map_err(incus_error)?;
+    let workspace = Session {
+        cwd: Some(WORKSPACE),
+        uid: Some(AGENT_UID),
+        gid: Some(AGENT_UID),
+        ..Session::default()
+    };
+    let run = |session: &Session<'_>, argv: &[&str], timeout: Duration| {
+        let argv = argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>();
+        incus
+            .exec_as(project, name, &argv, session, Instant::now() + timeout)
+            .map_err(incus_error)
+    };
+    let root = Session::default();
+    let packages = run(
+        &root,
+        &[
+            "/usr/bin/dpkg-query",
+            "-W",
+            "-f=${db:Status-Status}\\n",
+            "curl",
+            "gh",
+        ],
+        WAIT,
+    )?;
+    if packages.code != 0 || packages.stdout != b"installed\ninstalled\n" {
+        let apt = Session {
+            environment: &[
+                ("DEBIAN_FRONTEND", "noninteractive"),
+                ("NEEDRESTART_MODE", "l"),
+            ],
+            ..root
+        };
+        let timeout = Duration::from_secs(300);
+        let update = run(&apt, &["/usr/bin/apt-get", "-q", "update"], timeout)?;
+        if update.code != 0 {
+            return Err("github.credentials: cannot read the container's package index".into());
+        }
+        let install = run(
+            &apt,
+            &[
+                "/usr/bin/apt-get",
+                "-qy",
+                "install",
+                "--no-install-recommends",
+                "--no-remove",
+                "curl",
+                "gh",
+            ],
+            timeout,
+        )?;
+        if install.code != 0 {
+            return Err("github.credentials: cannot install curl and gh in the container".into());
+        }
+    }
+    mount(prefix, project, name, None)?;
+    let helper_path = write_helpers(&files, prefix, project, name)?;
+    for args in [
+        ["--replace-all", GIT_HELPER, ""],
+        ["--add", GIT_HELPER, helper_path.as_str()],
+        [
+            "--replace-all",
+            "credential.https://github.com.useHttpPath",
+            "true",
+        ],
+    ] {
+        let [option, key, value] = args;
+        let command = ["/usr/bin/git", "config", "--system", option, key, value];
+        if run(&root, &command, WAIT)?.code != 0 {
+            return Err(format!("github.credentials: cannot configure {key}"));
+        }
+    }
+    configure_origin(url, |args| {
+        let mut command = ["/usr/bin/git", "config", "--local"].to_vec();
+        command.extend_from_slice(args);
+        if run(&workspace, &command, WAIT)?.code != 0 {
+            return Err(format!("github.credentials: cannot configure {}", args[1]));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn settings() -> Settings {
-        crate::executor::roles::tests::settings("orbit-omega")
-    }
-
-    #[test]
-    fn only_github_token_characters_pass() {
-        assert!(valid_token("ghs_16C7e42F292c6912E7710c838347Ae178B4a"));
-        // The shape GitHub mints installation tokens in: 390 characters with `-` and `.`.
-        let current = format!(
-            "ghs_{}.{}-{}",
-            "a1B2".repeat(48),
-            "c3D4".repeat(40),
-            "e5_F".repeat(8)
-        );
-        assert_eq!(current.len(), 390);
-        assert!(valid_token(&current));
-        for bad in [
-            "",
-            "a b",
-            "x\ny",
-            "t'oken",
-            "$(id)",
-            "a:b",
-            "a@b",
-            "a/b",
-            "a%b",
-            &"a".repeat(1025),
-        ] {
-            assert!(!valid_token(bad), "{bad:?}");
-        }
-    }
-
-    /// The helper runs as Git runs it: `get` answers the token from the file, any other operation answers nothing.
-    #[test]
-    fn the_helper_answers_get_from_the_token_file_and_nothing_else() {
-        let dir = tempfile::tempdir().unwrap();
-        let token = dir.path().join("token");
-        std::fs::write(&token, "ghs_abc\n").unwrap();
-        let script = helper(&settings()).replace(&token_path(&settings()), token.to_str().unwrap());
-        let run = |op: &str| {
-            let out = std::process::Command::new("sh")
-                .args(["-c", &script, "helper", op])
-                .output()
-                .unwrap();
-            String::from_utf8(out.stdout).unwrap()
-        };
-        assert_eq!(run("get"), "username=x-access-token\npassword=ghs_abc\n");
-        assert_eq!(run("store"), "");
-        assert_eq!(run("erase"), "");
-        std::fs::remove_file(&token).unwrap();
-        assert_eq!(run("get"), "");
-    }
-
-    #[test]
-    fn the_files_live_under_the_prefix() {
-        let s = settings();
-        assert_eq!(token_path(&s), "/var/lib/orbit-omega/github/token");
-        assert_eq!(
-            helper_path(&s),
-            "/usr/local/libexec/orbit-omega-git-credential"
-        );
-        assert!(profile(&s).contains("GH_TOKEN=\"$(cat /var/lib/orbit-omega/github/token)\""));
-    }
-}
+#[path = "github_tests.rs"]
+mod tests;

@@ -49,10 +49,9 @@ struct CreateParams {
     instance_id: u64,
     instance_name: String,
     repository_url: String,
-    /// The GitHub App's write token for the repository: the node fetches with it, and the workspace's Git and `gh`
-    /// get it ([`super::github`]). None for a repository the App does not cover. A secret.
+    /// The GitHub App's read token for the host's source fetch. A secret.
     #[serde(default)]
-    github_token: Option<String>,
+    source_token: Option<String>,
     /// The branch to check out; none means the repository's default branch.
     #[serde(default)]
     branch: Option<String>,
@@ -199,7 +198,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
         a.check()?;
     }
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
-    m.token = p.github_token;
+    m.token = p.source_token;
     m.conn = Some(p.conn);
     m.branch = p.branch;
     m.source = p.source;
@@ -385,21 +384,6 @@ impl<'a> Container<'a> {
         self.branch
             .as_deref()
             .ok_or_else(|| "the Instance has no branch yet".into())
-    }
-
-    /// Git as `agent` in the workspace with hooks and fsmonitor disabled (used only for `remote.origin.*`
-    /// configuration on initial create and step input object-id lookups; deploy and mirror operations go
-    /// through `orbit_git`).
-    fn git(&self, args: &[&str]) -> Result<String, String> {
-        let mut argv = vec![
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-        ];
-        argv.extend_from_slice(args);
-        as_agent(&self.project, &self.name, WORKSPACE, 120, &[], &argv)
     }
 
     /// The Process params as `process.install_instance_definitions` and `process.start` take them.
@@ -693,12 +677,17 @@ impl Machine for Container<'_> {
                     },
                     &self.ctx.roles.prefix,
                 )?;
-                copy::remove_credentials(
+                super::github::remove_pushed_credentials(
+                    &orbit_incus::Local::default(),
+                    &self.ctx.roles.prefix,
+                    &self.project,
+                    &self.name,
+                )?;
+                copy::remove_foreign_conn_state(
                     &mut copy::Container {
                         project: &self.project,
                         name: &self.name,
                     },
-                    &super::github::token_path(&self.ctx.roles),
                     self.id,
                 )?;
                 own_machine_id(&self.project, &self.name)?;
@@ -784,19 +773,13 @@ impl Machine for Container<'_> {
             fetched.as_deref(),
             fresh,
         )?;
-        // As Orbit's workspaces: `origin` is the repository, so the workspace pulls and pushes it.
-        self.git(&["config", "remote.origin.url", &self.url])?;
-        self.git(&[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/*:refs/remotes/origin/*",
-        ])?;
-        if let Some(token) = &self.token {
-            super::github::install(&self.ctx.roles, &self.project, &self.name, token)?;
-        }
         mark_checkout(&self.ctx.roles, &self.project, &self.name, self.id, &commit)?;
         self.branch = Some(branch.clone());
         Ok((branch, commit))
+    }
+
+    fn configure_github(&mut self) -> Result<(), String> {
+        super::github::converge(&self.ctx.roles.prefix, &self.project, &self.name, &self.url)
     }
 
     fn write_env(&mut self) -> Result<Value, String> {
@@ -1345,6 +1328,9 @@ mod tests {
         }
         fn first_checkout(&mut self) -> Result<(String, String), String> {
             unreachable!("deploy tests use an already-checked-out work tree")
+        }
+        fn configure_github(&mut self) -> Result<(), String> {
+            Ok(())
         }
         fn write_env(&mut self) -> Result<Value, String> {
             Ok(json!({}))

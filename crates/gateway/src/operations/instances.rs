@@ -516,10 +516,9 @@ async fn create_phases(
             };
             // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
             let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
-            // The App's write token for the repository: the node fetches with it, and the workspace pushes and opens pull
-            // requests with it until the refresher ([`crate::github::refresh`]) replaces it.
-            let github_token =
-                crate::github::source_token(&state.github_api, &p, crate::github::Access::Write)
+            // The host fetch uses a read grant. The workspace requests its own credentials when needed.
+            let source_token =
+                crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
                     .await?
                     .map(|t| t.token);
             let conn = conn_params(&i, &p).await?;
@@ -532,7 +531,7 @@ async fn create_phases(
                 "instance_id": i.id,
                 "instance_name": i.name,
                 "repository_url": p.repository_url,
-                "github_token": github_token,
+                "source_token": source_token,
                 "branch": i.branch,
                 "source": source,
                 "application": application(&i, &p),
