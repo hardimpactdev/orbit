@@ -2942,7 +2942,8 @@ fn container_meta_reads_volume_mounts_and_labels_and_container_rename_moves_in_p
     let mut order = create_order(&fake, "running");
     order["name"] = json!("orbit-postgres");
     order["image"] = json!(format!("postgres@{DIGEST}"));
-    order["mounts"] = json!([{"type": "volume", "source": "orbit-main-data", "target": "/var/lib/postgresql"}]);
+    order["mounts"] =
+        json!([{"type": "volume", "source": "orbit-main-data", "target": "/var/lib/postgresql"}]);
     order["labels"] = json!({"orbit.prefix": "orbit"});
     assert_eq!(container_ensure(&order), Ok(1));
 
@@ -2988,15 +2989,13 @@ fn container_meta_reads_volume_mounts_and_labels_and_container_rename_moves_in_p
         .unwrap(),
         None
     );
-    assert!(
-        container_meta(&json!({
-            "socket": fake.socket,
-            "name": "orbit-db-main",
-            "timeout_seconds": 5,
-        }))
-        .unwrap()
-        .is_some()
-    );
+    assert!(container_meta(&json!({
+        "socket": fake.socket,
+        "name": "orbit-db-main",
+        "timeout_seconds": 5,
+    }))
+    .unwrap()
+    .is_some());
     assert_eq!(
         container_rename(&json!({
             "socket": fake.socket,

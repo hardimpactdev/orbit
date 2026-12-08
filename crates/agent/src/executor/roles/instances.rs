@@ -1151,10 +1151,7 @@ pub fn admit<S: AsRef<str>>(
 /// Removes every ufw rule whose comment satisfies `matches`. Works when ufw is active
 /// (`status numbered` + `--force delete <n>`, highest first) and when ufw is inactive
 /// (`show added` + `--force delete <spec>`), and returns `Ok(false)` when ufw is absent.
-fn revoke_matching(
-    ufw: &str,
-    matches: impl Fn(&str) -> bool,
-) -> Result<bool, String> {
+fn revoke_matching(ufw: &str, matches: impl Fn(&str) -> bool) -> Result<bool, String> {
     let Ok(Some(numbered)) = run_ufw(ufw, &["status", "numbered"]) else {
         return Ok(false);
     };

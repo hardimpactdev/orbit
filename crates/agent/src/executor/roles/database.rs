@@ -195,10 +195,7 @@ pub fn legacy_postgres_belongs_to(
         .labels
         .get("orbit.role")
         .is_some_and(|v| v != "database")
-        || meta
-            .labels
-            .get("orbit.prefix")
-            .is_some_and(|v| v != prefix)
+        || meta.labels.get("orbit.prefix").is_some_and(|v| v != prefix)
         || meta
             .labels
             .get("orbit.database.server")
@@ -223,18 +220,12 @@ pub fn legacy_postgres_belongs_to(
 
 /// Whether `meta` (inspected from `<prefix>-postgres`) belongs to any PostgreSQL server owned by
 /// this node's `prefix` (for `role.remove("database")`).
-pub fn legacy_postgres_belongs_to_prefix(
-    meta: &orbit_docker::ContainerMeta,
-    prefix: &str,
-) -> bool {
+pub fn legacy_postgres_belongs_to_prefix(meta: &orbit_docker::ContainerMeta, prefix: &str) -> bool {
     if meta
         .labels
         .get("orbit.role")
         .is_some_and(|v| v != "database")
-        || meta
-            .labels
-            .get("orbit.prefix")
-            .is_some_and(|v| v != prefix)
+        || meta.labels.get("orbit.prefix").is_some_and(|v| v != prefix)
         || meta
             .labels
             .get("orbit.database.driver")
@@ -713,8 +704,11 @@ impl Drop for FirstStart {
 /// per-server bridge ufw rule. With `purge`, removes every data volume labelled with the role
 /// and prefix too.
 pub fn remove_all(prefix: &str, purge: bool) -> Result<bool, String> {
-    let mut ufw_changed =
-        instances::revoke_prefix(&instances::bridge_for_prefix(prefix), SERVER_UFW_TAG_PREFIX, "ufw")?;
+    let mut ufw_changed = instances::revoke_prefix(
+        &instances::bridge_for_prefix(prefix),
+        SERVER_UFW_TAG_PREFIX,
+        "ufw",
+    )?;
     // Without Docker there is no server to remove.
     if !Path::new("/var/run/docker.sock").exists() {
         return Ok(ufw_changed);
@@ -955,9 +949,15 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
         assert!(admit_server_ufw(&s, "10.253.0.1", "mysql", Driver::Mysql, 3307, ufw).unwrap());
 
         let after_admit = std::fs::read_to_string(&rules_file).unwrap();
-        assert!(after_admit.contains("port 5432 proto tcp comment 'orbitinst0-database-server-pg-a'"));
-        assert!(after_admit.contains("port 5433 proto tcp comment 'orbitinst0-database-server-pg-b'"));
-        assert!(after_admit.contains("port 3307 proto tcp comment 'orbitinst0-database-server-mysql'"));
+        assert!(
+            after_admit.contains("port 5432 proto tcp comment 'orbitinst0-database-server-pg-a'")
+        );
+        assert!(
+            after_admit.contains("port 5433 proto tcp comment 'orbitinst0-database-server-pg-b'")
+        );
+        assert!(
+            after_admit.contains("port 3307 proto tcp comment 'orbitinst0-database-server-mysql'")
+        );
         // Matching-port legacy pgsql rule (5432) migrated away; non-matching-port mysql (3306) stayed until converge.
         assert!(!after_admit.contains("comment 'orbitinst0-database'\n"));
         assert!(after_admit.contains("comment 'orbitinst0-database-mysql'\n"));
@@ -1183,7 +1183,11 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
         };
         assert!(legacy_postgres_belongs_to(&unlabelled, "orbit", "main"));
         assert!(!legacy_postgres_belongs_to(&unlabelled, "orbit", "other"));
-        assert!(!legacy_postgres_belongs_to(&unlabelled, "orbit-omega", "main"));
+        assert!(!legacy_postgres_belongs_to(
+            &unlabelled,
+            "orbit-omega",
+            "main"
+        ));
         assert!(legacy_postgres_belongs_to_prefix(&unlabelled, "orbit"));
         assert!(!legacy_postgres_belongs_to_prefix(
             &unlabelled,
