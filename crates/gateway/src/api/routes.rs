@@ -946,7 +946,8 @@ const STEP_ROLLBACK_APP_URL: &str = "rollback.app_url";
 /// new domain also becomes the target Instance's `APP_URL` (Orbit's route.update step "Write the new APP_URL"), stored
 /// and written to the Instance's `.env`. A failed render or write records `rollback.start` in `operation_steps` and
 /// puts the records (and Caddy, when already converged) back; a Gateway restart mid-rollback continues the rollback
-/// and never replays the forward path.
+/// and never replays the forward path. While the update runs it reserves the previous domain (`db::routes`), so no
+/// other Route takes it before the rollback can.
 async fn update_job(
     state: AppState,
     route: Route,

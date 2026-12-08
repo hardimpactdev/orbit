@@ -53,10 +53,31 @@ pub struct NewRoute {
     pub upstream: Option<String>,
 }
 
-/// Inserts a pending Route. Returns None when the domain is taken.
+/// A running route.update reserves the domain it moves its Route away from until it ends, so its rollback can always
+/// take the domain back. True when such an update of a Route other than parameter `$except` (NULL: any Route) reserves
+/// domain `?1`. A macro, so each query stays one static string.
+macro_rules! reserved_by_update {
+    ($except:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM operations WHERE status = 'running' AND kind = 'route.update'
+             AND json_extract(params, '$.previous.domain') = ?1
+             AND (?",
+            $except,
+            " IS NULL OR json_extract(params, '$.route_id') != ?",
+            $except,
+            "))"
+        )
+    };
+}
+
+/// Inserts a pending Route. Returns None when the domain is taken or a running route.update reserves it.
 pub async fn insert(r: &NewRoute, now: DateTime<Utc>) -> Result<Option<i64>> {
-    sql("INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7) ON CONFLICT (domain) DO NOTHING RETURNING id")?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).insert_returning_id().await
+    sql(concat!(
+        "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7 WHERE NOT ",
+        reserved_by_update!("8"),
+        " ON CONFLICT (domain) DO NOTHING RETURNING id"
+    ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).insert_returning_id().await
 }
 
 pub async fn get(id: i64) -> Result<Option<Route>> {
@@ -128,16 +149,17 @@ pub async fn update(
     Ok(true)
 }
 
-/// Whether any Route other than `except` serves `domain`.
+/// Whether any Route other than `except` serves `domain`, or a running route.update of another Route reserves it.
 pub async fn domain_taken(domain: &str, except: Option<i64>) -> Result<bool> {
-    Ok(
-        sql("SELECT EXISTS (SELECT 1 FROM routes WHERE domain = ?1 AND (?2 IS NULL OR id != ?2))")?
-            .bind(domain)
-            .bind(except)
-            .scalar()
-            .await?
-            .unwrap_or(false),
-    )
+    Ok(sql(concat!(
+        "SELECT EXISTS (SELECT 1 FROM routes WHERE domain = ?1 AND (?2 IS NULL OR id != ?2)) OR ",
+        reserved_by_update!("2")
+    ))?
+    .bind(domain)
+    .bind(except)
+    .scalar()
+    .await?
+    .unwrap_or(false))
 }
 
 /// What an app Route needs from the Instance it serves.
@@ -311,6 +333,49 @@ pub async fn has_running_publication_except(
 mod tests {
     use super::*;
     use crate::db;
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_running_update_reserves_its_previous_domain() {
+        let now = Utc::now();
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        let new = |domain: &str| NewRoute {
+            domain: domain.into(),
+            publication: "private".into(),
+            node: "n1".into(),
+            instance_id: None,
+            web_root: None,
+            upstream: Some("http://127.0.0.1:9000".into()),
+        };
+        let a = insert(&new("new.orbit"), now).await.unwrap().unwrap();
+        let op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "n1".into(),
+            kind: "route.update".into(),
+            input: serde_json::json!({"route_id": a, "domain": "new.orbit",
+                "previous": {"domain": "old.orbit", "publication": "private"}}),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            created_at: now,
+            finished_at: None,
+        };
+        db::insert_operation(&op).await.unwrap();
+        // No other Route takes the old domain while the update may still roll back to it.
+        assert!(insert(&new("old.orbit"), now).await.unwrap().is_none());
+        assert!(domain_taken("old.orbit", None).await.unwrap());
+        // The updating Route itself takes it back.
+        assert!(!domain_taken("old.orbit", Some(a)).await.unwrap());
+        assert!(update(a, "old.orbit", "private", None, now).await.unwrap());
+        assert!(update(a, "new.orbit", "private", None, now).await.unwrap());
+        // Once the update ends, the domain is free.
+        sql("UPDATE operations SET status = 'succeeded'")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
+        assert!(!domain_taken("old.orbit", None).await.unwrap());
+        assert!(insert(&new("old.orbit"), now).await.unwrap().is_some());
+    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn domains_are_unique_and_served_routes_skip_failed_and_removing() {

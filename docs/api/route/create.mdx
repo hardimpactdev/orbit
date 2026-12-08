@@ -42,7 +42,7 @@ description: "Create a Route and publish it through the node's web proxy."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The named Instance or serving node does not exist. |
 | `409` | `route.target_inactive` | The target Instance is not `active`. |
-| `409` | `route.domain_conflict` | Another Route already serves this domain (or a `failed` Route of another kind holds it), or the domain is a reserved platform hostname. |
+| `409` | `route.domain_conflict` | Another Route already serves this domain (or a `failed` Route of another kind holds it), a running `route:update` moves a Route away from it, or the domain is a reserved platform hostname. |
 | `409` | `route.retry_conflict` | A `failed` Route for this domain already exists with a different Instance, serving node, upstream, or publication. |
 | `409` | `route.target_conflict` | The target Instance serves no web pages, or another Route (including a `failed` or `pending` Route) already serves it. |
 | `409` | `route.publication_held` | Another Route change already runs on the serving node. |

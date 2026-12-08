@@ -38,7 +38,7 @@ sequenceDiagram
     %%> - the Operation ID and poll hint at once
     Note over GW: Record new domain and publication<br/>and Instance domain if own Route
     %%> What it does:
-    %%> - writes the new `domain` and `publication` in SQLite (and updates the Instance's `domain` when the Route is its own Route); previous values are kept in the Operation input so a failed render restores them
+    %%> - writes the new `domain` and `publication` in SQLite (and updates the Instance's `domain` when the Route is its own Route); previous values are kept in the Operation input so a failed render restores them; the previous domain stays reserved until the Operation ends
     %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, per-site CSR signing (operation:direct:certificate-sign), and separate old-site withdrawal (stale route file is pruned atomically after validation)
       GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders
     %%> What it does:
@@ -60,7 +60,7 @@ sequenceDiagram
         %%> What it does:
         %%> - stores `APP_URL=https://{domain}` with the new domain, then writes it: the line on an active, awake development Instance, or the whole `.env` of a production Instance's live release
         %%> - skipped when the Instance is asleep, not active, or has no live release (`app_url_written: false`); its next deploy or `env:sync` writes the stored value
-        %%> - a failed write restores the Route, the Instance's `domain` and `APP_URL`, renders the old domain again, and fails the Operation (`route.app_url_failed`)
+        %%> - a failed write restores the Route, the Instance's `domain` and the `APP_URL` it stored before (saved with the forward record), renders the old domain again, and fails the Operation (`route.app_url_failed`)
       end
       Note over GW: Mark Operation succeeded<br/>Route keeps new values
     else converge fails or times out
