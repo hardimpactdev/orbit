@@ -1,13 +1,12 @@
 //! Read the source Gateway settings and match its defaults to existing Incus snapshots.
 
 use std::collections::BTreeMap;
+#[cfg(any(test, target_os = "linux"))]
+use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use chrono::Utc;
@@ -339,7 +338,7 @@ fn project_gaps(
     gaps
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 pub(super) fn write(plan: &Plan, path: &Path) -> Result<()> {
     use std::{io::Write, os::unix::fs::PermissionsExt};
 
