@@ -71,6 +71,8 @@ Each node carries closed, typed role `settings` set via [`node:add`](/api/node/a
 
 Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` is refused with `409` (`node.role_active`), because changing the project, pool, or dataset underneath an active container host would orphan existing containers. Remove `app-dev` first before changing those three fields. Live-tunable settings (`caddy_http_port`, `caddy_https_port`, `zfs_arc_max`, `mailpit_smtp_port`, `mailpit_ui_port`) can be changed at any time: the Gateway forgets the node's cached state report so [`node:converge`](/api/node/converge) detects the new settings digest and converges the node's roles, and `orbit-agent` persists Gateway-delivered settings at `/var/lib/orbit/agent/role-settings.json`.
 
+A node enrolled before per-node settings existed keeps its Caddy ports: the Gateway fills its `settings` from the ports given at `node:add`, and on its first start without a role-settings file the agent writes that file once from its own environment file. Upgrade the Gateway before the agents so neither side falls back to the default ports.
+
 ### Inspecting and removing nodes
 
 - List nodes with [`node:list`](/api/node/list) (`GET /api/v1/nodes`, cursor-paginated and sorted by name, including each node's `health`).
