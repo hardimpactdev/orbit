@@ -182,6 +182,38 @@ fn a_domain_change_writes_the_new_app_url() {
     }));
 }
 
+/// instance:rename of a domain goes through route:update, so it refuses an own Route that is not active, as
+/// route:update does, and leaves the Instance, its Route and its `.env` as they were.
+#[test]
+fn a_rename_refuses_an_own_route_that_is_not_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, r) = dev_instance_with_route(&agent).await;
+        for status in ["failed", "pending"] {
+            rdb::set_status(r, status, Utc::now()).await.unwrap();
+            let (code, res) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/instances/{i}/rename"),
+                Some(json!({"domain": "store.orbit"})),
+            )
+            .await;
+            assert_eq!(code, StatusCode::CONFLICT, "{status}: {res}");
+            assert_eq!(res["error"]["code"], "route.target_conflict", "{status}");
+        }
+        let inst = idb::get(i).await.unwrap().unwrap();
+        assert_eq!(inst.domain.as_deref(), Some("shop.orbit"));
+        assert_eq!(app_url(&inst), "https://shop.orbit");
+        assert_eq!(rdb::get(r).await.unwrap().unwrap().domain, "shop.orbit");
+        assert!(agent.runs().is_empty(), "nothing reaches the node");
+    }));
+}
+
 /// A domain change while the Instance sleeps renders nothing; its wake renders again every active unit rendered for
 /// the old domain, non-preset Processes included, and a failed Process renders again on its next start.
 #[test]

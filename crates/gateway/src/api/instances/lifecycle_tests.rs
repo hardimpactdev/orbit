@@ -698,7 +698,11 @@ async fn rename_moves_the_own_route_to_the_new_domain(app: Application) {
         web_root: None,
         upstream: None,
     };
-    rdb::insert(&new("shop.orbit"), Utc::now()).await.unwrap();
+    let own = rdb::insert(&new("shop.orbit"), Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    rdb::set_status(own, "active", Utc::now()).await.unwrap();
     rdb::insert(&new("taken.orbit"), Utc::now()).await.unwrap();
     let uri = format!("/api/v1/instances/{id}/rename");
     let (status, res) = post(&s, &uri, Some(json!({"domain": "taken.orbit"}))).await;

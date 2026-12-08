@@ -882,23 +882,13 @@ pub(crate) async fn start_update(
         ));
     }
     assert_domain_available(&domain, &state.domain_suffix)?;
-    if route.status == "removing" {
-        return Err(ApiError::conflict(
-            "route.publication_held",
-            format!("route {} is being removed", route.id),
-        ));
-    }
+    require_active(&route)?;
     serving_node(state, &route.node).await?;
     let (route, op, claim) = super::transaction(async || {
         let route = rdb::get(route.id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
-        if route.status == "removing" {
-            return Err(ApiError::conflict(
-                "route.publication_held",
-                format!("route {} is being removed", route.id),
-            ));
-        }
+        require_active(&route)?;
         let claim = claim_publication(state, std::slice::from_ref(&route.node))?;
         ensure_no_running_publication(&route.node).await?;
         if rdb::domain_taken(&domain, Some(route.id)).await? {
@@ -1167,7 +1157,7 @@ async fn target_set(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     let route = find(&id).await?;
-    retargetable(&route)?;
+    require_active(&route)?;
     let target = rdb::instance_target(body.instance_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("instance {} not found", body.instance_id)))?;
@@ -1175,7 +1165,7 @@ async fn target_set(
     serving_node(&state, &route.node).await?;
     let (route, target_id, unchanged, op, claim) = super::transaction(async || {
         let route = find(&id).await?;
-        retargetable(&route)?;
+        require_active(&route)?;
         let target = rdb::instance_target(body.instance_id)
             .await?
             .ok_or_else(|| {
@@ -1199,9 +1189,10 @@ async fn target_set(
     Ok(accepted(op))
 }
 
-/// Only an active Route changes target, as Orbit's `RouteTargetState`: a Route that never went live, or is being removed,
-/// is not on its node's Caddy, so a new target would serve nothing. A failed Route goes with route:destroy.
-fn retargetable(route: &Route) -> ApiResult<()> {
+/// Only an active Route changes target, domain or publication, as Orbit's `RouteTargetState` and route update plan: a
+/// Route that never went live, or is being removed, is not on its node's Caddy, so the change would publish nothing. A
+/// failed Route goes with route:destroy, or comes back with an identical route:create.
+fn require_active(route: &Route) -> ApiResult<()> {
     if route.status == "active" {
         return Ok(());
     }
@@ -2204,6 +2195,16 @@ mod tests {
             .unwrap();
         rdb::insert(&new("b.orbit"), Utc::now()).await.unwrap();
         let uri = format!("/api/v1/routes/{id}");
+        // Only an active Route changes: a pending, failed or removing one is not on Caddy, so nothing would publish.
+        for status in ["pending", "failed", "removing"] {
+            rdb::set_status(id, status, Utc::now()).await.unwrap();
+            let (code, res) =
+                call(&s, Method::PATCH, &uri, Some(json!({"domain": "c.orbit"}))).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{status}: {res}");
+            assert_eq!(res["error"]["code"], "route.target_conflict", "{status}");
+        }
+        assert_eq!(rdb::get(id).await.unwrap().unwrap().domain, "a.orbit");
+        rdb::set_status(id, "active", Utc::now()).await.unwrap();
         for body in [
             json!({}),
             json!({"target": 1}),
