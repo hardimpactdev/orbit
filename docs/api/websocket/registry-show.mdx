@@ -2,23 +2,14 @@
 title: "websocket:registry:show"
 sidebarTitle: "websocket:registry:show"
 openapi: "/openapi.json GET /api/v1/websocket-registry"
-description: "Show the WebSocket registry's epoch and revision, and the revision each websocket node last applied."
+description: "Show the WebSocket registry version and configured Instance listeners."
 ---
 
-## Behavior
-
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the registry's `epoch` and `revision` plus each recorded `websocket` node's applied `epoch`, `revision`, Reverb listener addresses (`address`, `bridge_address`), and `applied_at`, ordered by node name, and `pending`: the nodes with an active `websocket` role that have not confirmed the current epoch and revision. Makes no node contact and starts no Operation.
-- **Records**: [`websocket:app:create`](/api/websocket/app-create), [`websocket:app:destroy`](/api/websocket/app-destroy), [`websocket:app:rotate`](/api/websocket/app-rotate) and [`websocket:sync`](/api/websocket/sync) send the registry to all online `websocket` nodes at once and update each node's applied revision. A pending node takes the current revision within 30 seconds of being online. A node record never moves backward to a lower revision within the same epoch.
-- **Redaction**: App secrets and the listener's root certificate are never returned.
+Returns the registry's current `epoch` and `revision` and the configured Instance listeners, ordered by node name. Each node record includes its private address, bridge address when present, and when its listener was configured. The node's `epoch` and `revision` refer to that configuration. The `pending` array is empty.
 
 ## Flow
 
 <div className="flow-at" data-chart="websocket/registry-show"></div>
-
-<Accordion title="Changes from Orbit">
-- Replaced the runtime-only registry snapshot pull (`GET /api/v1/websocket-registry` with WireGuard peer check, runtime registry token, `ETag` / `304`, and decrypted app secrets) with an operator-facing status read authenticated by bearer token (`401 unauthorized`) that returns the registry `epoch`, `revision`, and per-node applied revisions without secrets or certificates.
-</Accordion>
 
 ## Error codes
 

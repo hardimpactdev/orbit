@@ -2610,7 +2610,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `operation.target_busy`, `database.environment_conflict`, `websocket.registry_pending`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `operation.target_busy`, `database.environment_conflict`, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2693,7 +2693,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `websocket.registry_pending`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2763,7 +2763,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `websocket.registry_pending`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5657,7 +5657,7 @@
         "tags": [
           "Websockets"
         ],
-        "description": "Starts a `websocket.app_destroy` Operation to remove an unused WebSocket app and publish the updated registry snapshot to online `websocket` nodes.",
+        "description": "Starts a `websocket.app_destroy` Operation that removes an unused WebSocket app from the registry.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WebSocketAppName"
@@ -5706,10 +5706,10 @@
         "tags": [
           "Websockets"
         ],
-        "description": "Returns the registry's epoch and revision, the epoch and revision each websocket node last applied with the addresses of Reverb's listener for Instances, and the websocket nodes that still owe the current revision. Certificates and secrets are never returned.",
+        "description": "Returns the registry’s epoch and revision, plus the configured Instance listeners. Each node’s version records when its listener was configured.",
         "responses": {
           "200": {
-            "description": "The registry and each websocket node's applied revision.",
+            "description": "The registry version and configured Instance listeners.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5777,7 +5777,7 @@
                           "items": {
                             "type": "string"
                           },
-                          "description": "Nodes with an active `websocket` role that have not confirmed the current epoch and revision. Each takes it within 30 seconds of being online."
+                          "description": "An empty array."
                         }
                       }
                     }
@@ -5799,7 +5799,7 @@
         "tags": [
           "Websockets"
         ],
-        "description": "Starts a `websocket.sync` Operation that sends the current registry snapshot to every online `websocket` node at once, with no app change and no new revision. Each node confirms once its Reverb reports that epoch at that revision or a later one. An offline `websocket` node still owes the revision; the Operation names it and fails `websocket.registry_pending`.",
+        "description": "Starts a `websocket.sync` Operation that republishes the registry and prompts connected websocket nodes to fetch it. The revision stays the same.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -11870,7 +11870,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no confirmed listener (`websocket.registry_pending`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

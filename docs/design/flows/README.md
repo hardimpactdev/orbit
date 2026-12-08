@@ -85,6 +85,4 @@ Original 2026-12-07 scope notes (operations & user-facing features to include pe
   single-role convergence).
 - Built: JetStream orders, per-send message IDs, receipts, the agent's results journal, phase progress on
   `<prefix>.agent.<node>.progress`, and startup resume across 53 Operation kinds.
-- Partial: the agent collects Reverb boots and runtime reports (`observer::websocket_runtime`,
-  `<prefix>.agent.<node>.websocket_runtime`, `websocket.runtime_read`), but the Gateway still confirms
-  `websocket.registry_apply` through the agent's Pusher HTTP check rather than waiting on runtime reports.
+- Built: the Gateway publishes sealed websocket app changes to JetStream KV. The agent fetches a snapshot on startup and reconnect and writes live updates to Reverb's mounted registry file.

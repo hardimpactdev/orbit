@@ -68,12 +68,12 @@ sequenceDiagram
       %%> What it does:
       %%> - the other nodes get the agent change only when this node succeeds; otherwise they fail with `not converged`
     end
-    alt everything matches and no websocket registry owed
+    alt everything matches and the listener is configured
       %% path: unchanged
       Note over GW: Skip the node<br/>no order sent
       %%> Result:
       %%> - the node's status is `unchanged`; its roles become `active`
-    else items differ or websocket registry owed, each node in parallel
+    else items differ or listener needs configuration, each node in parallel
       %% path: converge
       GW->>B: Publish node.converge order<br/>&lt;op&gt;.node.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
       B->>N: Pull node.converge order
@@ -95,13 +95,13 @@ sequenceDiagram
         %%> What it does:
         %%> - records each Tool's result; for an agent swap, waits for the presence put that reports it
       end
-      opt websocket node owes current app registry
-        GW->>B: Publish websocket.registry_apply order<br/>&lt;op&gt;.websocket.registry-apply.node-&lt;i&gt; on orbit.agent.{node}.orders
-        B->>N: Pull websocket.registry_apply order
-        N-->>B: Publish receipt<br/>revision · address · certificate
+      opt websocket listener needs configuration
+        GW->>B: Publish websocket.listener order<br/>&lt;op&gt;.websocket.listener.node-&lt;i&gt; on orbit.agent.{node}.orders
+        B->>N: Pull websocket.listener order
+        N-->>B: Publish receipt<br/>listener addresses
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
         %%> What it does:
-        %%> - brings a `websocket` node up to the current app registry revision and includes `registry` in `result.nodes.<node>`
+        %%> - configures the private websocket listener and includes `registry` in `result.nodes.<node>`
       end
       %% not built yet: WireGuard hub and peer network phase during node:converge
       opt recorded network in scope

@@ -100,7 +100,7 @@ sequenceDiagram
         B-->>GW: Deliver receipt
         Note over GW: Record role active<br/>role: active · status: succeeded
         %%> Result:
-        %%> - for `websocket`, first pushes the current app registry (`websocket.registry_apply`) and records `registry` in `result`; a failed push marks the role `failed`
+        %%> - for `websocket`, first configures the Instance listener (`websocket.listener`) and records `registry` in `result`; a failed listener setup marks the role `failed`
         %%> - sets the role to `active` in SQLite only after every step succeeded
         %%> - releases the node lock and marks `node.role_add` as `succeeded`
       else action fails or times out

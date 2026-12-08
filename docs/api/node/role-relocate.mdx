@@ -24,7 +24,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 - **Per-node claim**: Claims both nodes atomically (`409` `operation.target_busy`, `"Another Operation owns this target."`, when another node lifecycle, role, or converge Operation holds either node in memory or in SQLite).
 - **Steps**: The Operation `node.role_relocate` (`input: {"role", "from"}`) holds both nodes, then sends sealed NATS JetStream orders (`orbit.agent.<node>.orders`, step-keyed order IDs `<operation>.<kind>.<step>`) and waits for their journaled receipts (`orbit.agent.<node>.receipts`):
   1. Adds the role on `{node}` (`role.add`, order ID `<operation>.role.add.0`), which becomes `active`.
-  2. For `websocket`, applies the WebSocket app registry on `{node}` (`websocket.registry_apply`, order ID `<operation>.websocket.registry-apply.role-websocket`) and checks that Reverb serves the first app.
+  2. For `websocket`, configures the target’s Instance listener (`websocket.listener`, order ID `<operation>.websocket.listener.role-websocket`). The target agent fetches the registry when it connects.
   3. Removes the role from the source (`role.remove`, order ID `<operation>.role.remove.0`, without purging data).
 - **Failure**: When any step before source removal fails (including validation failure on `{node}`), the source keeps the role `active` and keeps serving. When source removal fails, both nodes hold the role and the source's role returns to `active`; remove it with [`node:role:remove`](/api/node/role-remove).
 - **What moves**: For `gateway`, the role marker only (the Gateway process, its database, and NATS move with a Gateway release).
@@ -35,9 +35,8 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 <div className="flow-at" data-chart="node/role-relocate"></div>
 
 <Accordion title="Changes from Orbit">
-- Copied from Orbit's `node:role:relocate` flow and adapted for `HTTP / MCP` (no CLI prompts or `--json`; accepts the `Idempotency-Key` header), NATS JetStream whole-action orders with `<operation>.<kind>.<step>` order IDs and journaled receipts (`role.add`, `websocket.registry_apply`, `role.remove`, replacing Swamp runs, Ansible phases, and run-folder cleanup), and bearer token authentication (`401 unauthorized`, replacing WireGuard peer identity and SSH management checks).
+- Copied from Orbit's `node:role:relocate` flow and adapted for `HTTP / MCP` (no CLI prompts or `--json`; accepts the `Idempotency-Key` header), NATS JetStream whole-action orders with `<operation>.<kind>.<step>` order IDs and journaled receipts (`role.add`, `websocket.listener`, `role.remove`, replacing Swamp runs, Ansible phases, and run-folder cleanup), and bearer token authentication (`401 unauthorized`, replacing WireGuard peer identity and SSH management checks).
 - `gateway` and `websocket` relocate; dropped `ingress` (Orbit runs its own Caddy on every node and adopts none), `swamp` (`node.role_relocate_swamp_held`) and `metrics` (extension role and `follow_up` reconcile). `from` is a node name and is required when several nodes hold the role.
-- For `websocket`, applies the Gateway app registry via `websocket.registry_apply` instead of copying `APP_KEY` and building a Reverb release via Ansible. For `gateway`, dropped Ansible `dns-route` and `vpn`/`metrics` access grants.
 - Still being built (kept in the flow chart): role certificate publication (`websocket`/`gateway`), opening/closing `websocket`/`gateway` role firewall ports, and private DNS switching + grace wait.
 </Accordion>
 

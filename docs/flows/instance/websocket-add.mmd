@@ -27,7 +27,7 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
   %%> - WebSocket app exists (`404 not_found`) and is not the reserved `gateway` app (`409 websocket.app_reserved`)
   %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
-  %%> - at least one `websocket` node has confirmed the app's last change (`409 websocket.registry_pending`)
+  %%> - an active websocket node has a configured listener (`409 websocket.runtime_unavailable`)
   alt already attached with matching stored values
     G-->>C: 200 OK<br/>changed: false · websocket.attachment_unchanged
     %%> Result:
@@ -88,5 +88,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.registry_pending`, or `operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409 websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
   end

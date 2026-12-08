@@ -32,7 +32,7 @@ The `.env` edit updates existing keys in place, appends missing keys at the end,
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the attachment write from a synchronous Gateway-only record write (deferred to `env:sync`) into a short `instance.database_add` Operation (`202 Accepted`, or `200 OK` when unchanged) that sends a sealed `instance.connection_environment` order over NATS JetStream (`orbit.agent.{node}.orders`) with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while storing the keys for the next release), carries attachment access into every release plan, and waits for running `instance.clone` and `instance.rollback` Operations.
-- Aligned refusal codes (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive`, `operation.target_busy`, `database.environment_conflict`, `websocket.registry_pending`, `database.network_unavailable`, `409 operation.idempotency_conflict`) and `Idempotency-Key` safe retries with `orbit-gateway`.
+- Aligned refusal codes (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive`, `operation.target_busy`, `database.environment_conflict`, `websocket.runtime_unavailable`, `database.network_unavailable`, `409 operation.idempotency_conflict`) and `Idempotency-Key` safe retries with `orbit-gateway`.
 - Being built: `network` (`lan`), `shared` attachments carried to copies, the `sqlite` driver, exact Route domain selector for `{instance}`, and the `instance-database-add` MCP tool.
 </Accordion>
 
@@ -47,7 +47,7 @@ The `.env` edit updates existing keys in place, appends missing keys at the end,
 | `409` | `process.target_inactive` | The development Instance is asleep. The change does not wake it: run [`instance:wake`](/api/instance/wake) first. |
 | `409` | `operation.target_busy` | The database is not `active`. |
 | `409` | `database.environment_conflict` | The add would change keys the Instance stores and `replace` is not `true`. |
-| `409` | `websocket.registry_pending` | The Instance also attaches a WebSocket app, but no websocket node has confirmed the app's last change yet. Run [`websocket:sync`](/api/websocket/sync). |
+| `409` | `websocket.runtime_unavailable` | The Instance also attaches a WebSocket app, but no websocket node has a listener for the app's last change yet. Run [`websocket:sync`](/api/websocket/sync). |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.database_add` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `prefix` is invalid, the body holds an unknown field, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `422` | `database.network_unavailable` | The database server records no address the Instance can reach. |

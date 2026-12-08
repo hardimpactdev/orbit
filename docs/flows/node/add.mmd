@@ -98,8 +98,8 @@ sequenceDiagram
         B-->>GW: Deliver receipt
         Note over GW: Record role status<br/>active or failed
         %%> Result:
-        %%> - for `websocket`, pushes the current app registry (`websocket.registry_apply`) after `role.add` succeeds, before the role is marked
-        %%> - marks the role `active` only when every step succeeded (for `websocket`, the registry push too), or `failed` on error and stops applying further roles
+        %%> - for `websocket`, configures the Instance listener (`websocket.listener`) after `role.add` succeeds, before marking the role active
+        %%> - marks the role `active` only when every step succeeded (for `websocket`, listener setup too), or `failed` on error and stops applying further roles
       end
     end
     %% not built yet: private DNS publication during node:add
