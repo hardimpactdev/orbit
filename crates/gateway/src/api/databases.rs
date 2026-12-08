@@ -63,7 +63,8 @@ pub mod kind {
     pub const TEST_POOL_CLEANUP: &str = "database.test_pool_cleanup";
 
     /// Every kind that holds its server's `database_server:{id}` fence while it runs. A new
-    /// Operation on the server is refused while one of these runs.
+    /// Operation on the server is refused while one of these runs. A read ([`READ`]) holds no
+    /// server fence: reads run side by side and never hold up a server Operation.
     pub const SERVER_FENCED: &[&str] = &[
         SERVER_CREATE,
         SERVER_CLOSE,
@@ -74,7 +75,6 @@ pub mod kind {
         USER_CREATE,
         TEST_POOL_RELEASE,
         TEST_POOL_CLEANUP,
-        READ,
         WRITE,
         IMPORT,
     ];
@@ -483,6 +483,21 @@ pub(super) async fn ensure_no_running_server_op(server_id: i64) -> ApiResult<()>
         ));
     }
     Ok(())
+}
+
+/// Refuses a read while a server Operation holds `server_id` (`409 operation.target_busy`). The
+/// read takes no fence of its own on the server, as Orbit fences each read separately.
+pub(super) async fn ensure_server_free(state: &AppState, server_id: i64) -> ApiResult<()> {
+    if state
+        .database_server_locks
+        .held(&format!("database_server:{server_id}"))
+    {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            "Another Operation owns this target.",
+        ));
+    }
+    ensure_no_running_server_op(server_id).await
 }
 
 async fn server_create(
@@ -2213,8 +2228,8 @@ mod tests {
         assert!(!system_database("shop"));
     }
 
-    /// Every database Operation kind that changes or reads a server holds its fence; only the
-    /// instant `database.update` (recorded already finished) does not.
+    /// Every database Operation kind that changes a server holds its fence. A read does not, and
+    /// neither does the instant `database.update` (recorded already finished).
     #[test]
     fn every_server_operation_kind_is_fenced() {
         let every = [
@@ -2225,7 +2240,6 @@ mod tests {
             kind::DESTROY,
             kind::USER_CREATE,
             kind::SERVER_DESTROY,
-            kind::READ,
             kind::WRITE,
             kind::IMPORT,
             kind::TEST_POOL_RELEASE,
@@ -3053,6 +3067,110 @@ mod tests {
             .await
             .unwrap();
         pg_server
+    }
+
+    /// Reads on one server run side by side and never hold up a server Operation; a read is
+    /// refused only while a server Operation runs (Orbit's per-read `database_read:<id>` fence).
+    #[laravel::test(app = ok_db_agent_app)]
+    async fn reads_run_side_by_side_and_refuse_only_while_a_server_operation_runs(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let pg = active_agent_pg_server(&agent).await;
+        let id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "shop",
+                driver: "pgsql",
+                server_id: pg,
+                database: "shop",
+                locale: None,
+                username: "shop",
+                password: "shop-secret",
+                acl_rules: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(id, "active", Utc::now())
+            .await
+            .unwrap();
+        let read = || {
+            call(
+                &s,
+                Method::POST,
+                "/api/v1/database-connections/shop/query",
+                Some(json!({"sql": "SELECT 1"})),
+            )
+        };
+        let tables = || {
+            call(
+                &s,
+                Method::GET,
+                "/api/v1/database-connections/shop/tables",
+                None,
+            )
+        };
+
+        agent.hold(true);
+        let mut running = Vec::new();
+        for (status, res) in [read().await, read().await, tables().await] {
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            running.push(res["data"]["id"].as_str().unwrap().to_owned());
+        }
+        // A write holds the server fence; running reads do not stop it.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop/query",
+            Some(json!({"sql": "DELETE FROM t", "write": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        running.push(res["data"]["id"].as_str().unwrap().to_owned());
+        // While the write runs, a read is refused.
+        let (status, res) = read().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+        s.bus.release_held();
+        for op in &running {
+            assert_eq!(
+                crate::api::tests::finished(&s, op).await["status"],
+                "succeeded"
+            );
+        }
+
+        // A running read does not hold up a create on the same server.
+        agent.hold(true);
+        let (status, res) = read().await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let read_op = res["data"]["id"].as_str().unwrap().to_owned();
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({"slug": "shop-two", "server": "pg"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let create_op = res["data"]["id"].as_str().unwrap().to_owned();
+        // The running create refuses reads and tables on its server.
+        for (status, res) in [read().await, tables().await] {
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(res["error"]["code"], "operation.target_busy");
+        }
+        s.bus.release_held();
+        for op in [&read_op, &create_op] {
+            assert_eq!(
+                crate::api::tests::finished(&s, op).await["status"],
+                "succeeded"
+            );
+        }
+        let (status, res) = read().await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
     }
 
     #[laravel::test(app = ok_db_agent_app)]

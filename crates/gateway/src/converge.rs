@@ -111,6 +111,11 @@ impl NodeLocks {
             nodes: nodes.to_vec(),
         })
     }
+
+    /// Whether a claim holds `node` now.
+    pub fn held(&self, node: &str) -> bool {
+        self.0.lock().unwrap().contains(node)
+    }
 }
 
 /// Held nodes; dropping it frees them.

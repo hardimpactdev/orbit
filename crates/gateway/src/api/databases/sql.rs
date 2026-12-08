@@ -17,7 +17,7 @@ use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{claim_server, ensure_no_running_server_op, find, kind, settled};
+use super::{claim_server, ensure_no_running_server_op, ensure_server_free, find, kind, settled};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted},
@@ -87,23 +87,19 @@ pub(super) async fn tables(
     let mut params = login(&d, &server)?;
     params["mode"] = json!(mode);
     let node = server.node.clone();
-    let (op, claim) = crate::api::transaction(async || {
-        let claim = claim_server(&state, server.id)?;
-        ensure_no_running_server_op(server.id).await?;
+    let op = crate::api::transaction(async || {
+        ensure_server_free(&state, server.id).await?;
         let input = json!({
             "server_id": server.id,
             "slug": d.slug,
             "database": d.database,
             "mode": mode,
         });
-        let op = operations::record(&node, kind::READ, input).await?;
-        Ok((op, claim))
+        Ok(operations::record(&node, kind::READ, input).await?)
     })
     .await?;
     operations::run(&state, op.clone(), move |s| async move {
-        let res = operations::send_action(&s, &node, action::DATABASE_READ, params).await;
-        drop(claim);
-        res
+        operations::send_action(&s, &node, action::DATABASE_READ, params).await
     });
     Ok(accepted(op))
 }
@@ -150,8 +146,16 @@ pub(super) async fn query(
         (kind::READ, action::DATABASE_READ)
     };
     let (op, claim) = crate::api::transaction(async || {
-        let claim = claim_server(&state, server.id)?;
-        ensure_no_running_server_op(server.id).await?;
+        // A write holds the server fence, as Orbit's `database.write` does; a read only checks that
+        // no server Operation holds it, so reads run side by side.
+        let claim = if write {
+            let claim = claim_server(&state, server.id)?;
+            ensure_no_running_server_op(server.id).await?;
+            Some(claim)
+        } else {
+            ensure_server_free(&state, server.id).await?;
+            None
+        };
         let input = json!({
             "server_id": server.id,
             "slug": d.slug,
