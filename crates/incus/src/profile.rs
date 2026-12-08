@@ -64,8 +64,9 @@ struct ReadInput {
 /// Merge one profile's description and admitted keys, or remove the profile when nothing uses it.
 ///
 /// Present reads the profile and merges the given description, configuration keys and device properties into that
-/// document, under the `ETag` of that read. A key, device property or description the order omits stays. An empty
-/// description clears the one Incus holds. The read-back refuses a profile whose name or project differs. A repeat
+/// document, under the `ETag` of that read. A key, device property or description the order omits stays, except a
+/// host folder mount: the profile's folder disks are exactly the ones the order names, so one the order no longer
+/// names goes. An empty description clears the one Incus holds. The read-back refuses a profile whose name or project differs. A repeat
 /// answers 0.
 ///
 /// # Errors
@@ -393,6 +394,7 @@ fn merged(profile: &Value, input: &EnsureInput, description: &str) -> Result<Val
         config.insert(key.clone(), value.clone());
     }
     let mut devices = device_field(profile.get("devices"))?;
+    devices.retain(|name, device| !stale_folder(name, device, input));
     for (name, device) in &input.devices {
         let slot = devices.entry(name.clone()).or_default();
         for (key, value) in device {
@@ -432,12 +434,26 @@ fn holds(profile: &Value, input: &EnsureInput, description: Option<&str>) -> boo
             .unwrap_or("")
             == wanted
     }) && keys_hold(profile.get("config"), &input.config)
+        && device_field(profile.get("devices")).is_ok_and(|devices| {
+            !devices
+                .iter()
+                .any(|(name, device)| stale_folder(name, device, input))
+        })
         && input.devices.iter().all(|(name, device)| {
             keys_hold(
                 profile.get("devices").and_then(|devices| devices.get(name)),
                 device,
             )
         })
+}
+
+/// A disk that mounts a host folder (an absolute `source`) under a name the order does not give.
+fn stale_folder(name: &str, device: &BTreeMap<String, String>, input: &EnsureInput) -> bool {
+    !input.devices.contains_key(name)
+        && device.get("type").map(String::as_str) == Some("disk")
+        && device
+            .get("source")
+            .is_some_and(|source| source.starts_with('/'))
 }
 
 fn keys_hold(current: Option<&Value>, wanted: &BTreeMap<String, String>) -> bool {
@@ -817,6 +833,43 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A folder mount the order no longer names goes; a device that mounts no host folder stays.
+    #[test]
+    fn a_folder_mount_the_order_drops_goes_and_other_devices_stay() {
+        let fake = Fake::new();
+        owns(&fake);
+        fake.insert(
+            "/1.0/profiles/default?project=proj",
+            json!({
+                "name": "default",
+                "project": "proj",
+                "description": "",
+                "config": {},
+                "devices": {
+                    "root": { "type": "disk", "path": "/", "pool": "default" },
+                    "runtime": { "type": "disk", "source": "/opt/old-runtime", "path": "/opt/old-runtime",
+                        "readonly": "true" },
+                    "eth1": { "type": "nic", "name": "eth1", "network": "other" }
+                },
+                "used_by": []
+            }),
+        );
+        let body = ensure(
+            &fake.socket(),
+            "present",
+            &json!({
+                "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } }
+            }),
+        );
+        assert_eq!(profile_ensure(&body).expect("drop"), 1);
+        let doc = fake
+            .doc("/1.0/profiles/default?project=proj")
+            .expect("stored");
+        assert!(doc["devices"].get("runtime").is_none(), "{doc}");
+        assert_eq!(doc["devices"]["eth1"]["network"], "other");
+        assert_eq!(profile_ensure(&body).expect("again"), 0);
     }
 
     #[test]
