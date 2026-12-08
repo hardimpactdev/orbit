@@ -1600,9 +1600,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let next_def = jobs::plan_instance_processes(&process_target(&def_inst, &p, false).await.unwrap())
-            .await
-            .unwrap();
+        let next_def =
+            jobs::plan_instance_processes(&process_target(&def_inst, &p, false).await.unwrap())
+                .await
+                .unwrap();
         assert!(
             next_def.removing.iter().any(|r| r.id == stale_vite.id),
             "stale vite must be scheduled for removal: {:?}",

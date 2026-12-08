@@ -1465,7 +1465,8 @@ async fn a_copy_keeps_a_process_stopped_that_its_default_stopped(app: Applicatio
 }
 
 /// Fails the first `instance.create` as a Process that did not start; answers every later one.
-static CREATE_FAILED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CREATE_FAILED_ONCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn failing_once_agent() -> Application {
     crate::app::testing_with(|s| {
@@ -1561,7 +1562,9 @@ async fn a_create_retry_reads_the_default_s_desired_state_again(app: Application
         d
     };
     assert!(
-        desired().await.contains(&("horizon".to_owned(), "running".to_owned())),
+        desired()
+            .await
+            .contains(&("horizon".to_owned(), "running".to_owned())),
         "the failed attempt keeps horizon running: {:?}",
         desired().await
     );

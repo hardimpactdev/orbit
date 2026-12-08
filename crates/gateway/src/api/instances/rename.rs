@@ -76,14 +76,14 @@ async fn verify_branch(state: &AppState, i: &idb::Instance, branch: &str) -> Api
     };
     let node = db::get_node(&i.node).await?.ok_or_else(offline)?;
     crate::api::require_online_at_request(state, &node, offline)?;
-    operations::power::ensure_awake(state, i, None)
-        .await
-        .map_err(|err| {
-            ApiError::conflict(
-                "instance.branch_not_checked_out",
-                format!("Orbit can't verify the checkout: {err}"),
-            )
-        })?;
+    // The checkout is read in the running container: an `instance.wake` Operation wakes it first and holds the
+    // Instance meanwhile.
+    super::power::wake_held(state, i).await?.map_err(|err| {
+        ApiError::conflict(
+            "instance.branch_not_checked_out",
+            format!("Orbit can't verify the checkout: {err}"),
+        )
+    })?;
     let source = operations::send_action(
         state,
         &i.node,

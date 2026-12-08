@@ -17,7 +17,7 @@ use serde_json::json;
 use super::{find, settled};
 use crate::{
     AppState,
-    api::{ApiResult, accepted},
+    api::{ApiError, ApiResult, accepted},
     db::{
         self,
         instances::{self as idb, status},
@@ -171,6 +171,55 @@ async fn activation(state: &AppState, caller: IpAddr, id: &str) -> Result<(), St
             }
             db::Status::Running if Instant::now() >= wake_until => {
                 return Err("The Instance is still waking. Reload the page in a moment.".to_owned());
+            }
+            db::Status::Running => tokio::time::sleep(VISIT_POLL).await,
+        }
+    }
+}
+
+/// Wakes sleeping development Instance `i` for a request that needs its container running (`instance:rename` with a
+/// `branch` reads its checkout), as a visit does: an `instance.wake` Operation holds the Instance, so no sleep, visit or
+/// other change of it runs beside the wake. `409 instance.lifecycle_busy` while another Operation holds it. Answers once
+/// the wake ended, with the wake's error when it failed; an awake Instance needs none.
+pub(super) async fn wake_held(
+    state: &AppState,
+    i: &idb::Instance,
+) -> ApiResult<Result<(), String>> {
+    let op = crate::api::transaction(async || {
+        if idb::busy(i.id, &ops::busy_kinds()).await? {
+            return Err(ApiError::conflict(
+                "instance.lifecycle_busy",
+                "The Instance is busy with another lifecycle operation.",
+            ));
+        }
+        let now = idb::get(i.id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("No Instance matches this identifier."))?;
+        if now.power != idb::power::ASLEEP {
+            return Ok(None);
+        }
+        Ok(Some(
+            operations::record(&now.node, power::WAKE, json!({"instance_id": now.id})).await?,
+        ))
+    })
+    .await?;
+    let Some(op) = op else {
+        return Ok(Ok(()));
+    };
+    let (op_id, instance) = (op.id, i.id);
+    operations::run(state, op, move |s| power::wake(s, instance));
+    let wake_until = Instant::now() + Duration::from_secs(power::READY_SECONDS + 15);
+    loop {
+        let op = db::get_operation(op_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("The Gateway lost the wake Operation."))?;
+        match op.status {
+            db::Status::Succeeded => return Ok(Ok(())),
+            db::Status::Failed => return Ok(Err(op.error.unwrap_or_default())),
+            db::Status::Running if Instant::now() >= wake_until => {
+                return Ok(Err(format!(
+                    "the wake (Operation {op_id}) is still running"
+                )));
             }
             db::Status::Running => tokio::time::sleep(VISIT_POLL).await,
         }

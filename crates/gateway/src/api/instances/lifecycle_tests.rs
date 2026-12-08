@@ -910,8 +910,10 @@ async fn sleeping_dev_instance_wakes_through_power_for_deploy_setup_rename_clone
         .unwrap();
     assert!(wake_at < setup_at);
 
-    // 3. instance:rename on sleeping dev Instance wakes first and updates power to awake.
+    // 3. instance:rename on sleeping dev Instance wakes first, through an `instance.wake` Operation that holds the
+    // Instance so no sleep or visit runs beside it, and updates power to awake.
     let before = agent.runs().len();
+    let wakes_before = operations_of("instance.wake").await.len();
     idb::set_power(id, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
@@ -932,6 +934,8 @@ async fn sleeping_dev_instance_wakes_through_power_for_deploy_setup_rename_clone
         .iter()
         .position(|r| r.kind == action::INSTANCE_WAKE && r.params["instance_id"] == id)
         .expect("rename must wake sleeping instance first");
+    let wakes = operations_of("instance.wake").await;
+    assert_eq!(wakes.len(), wakes_before + 1, "{wakes:?}");
     let read_at = sent
         .iter()
         .position(|r| r.kind == action::INSTANCE_SOURCE_READ)

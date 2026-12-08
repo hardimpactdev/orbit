@@ -259,7 +259,7 @@ pub(crate) async fn wake_rendered(
 }
 
 /// Wakes a sleeping development Instance through the power path before an action that needs its container running
-/// (`deploy`, `setup`, `clone`, `rename`, or `destroy` with teardown steps) and updates its recorded `power` to
+/// (`deploy`, `setup`, `clone`, or `destroy` with teardown steps) and updates its recorded `power` to
 /// `awake`. Sends `web: false` because the caller needs the container awake rather than an HTTP app readiness probe.
 /// When `step` is named, the wakes use deterministic step ids within the current Operation. As [`wake`], it renders
 /// stale Process units again before it releases visitors and records the Instance `awake`.
