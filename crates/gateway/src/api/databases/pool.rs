@@ -259,9 +259,7 @@ pub(super) async fn release_job(
 ) -> JobResult {
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
-    let shared_owner = ddb::owner_shared_elsewhere(server.id, d.id, &d.username)
-        .await
-        .map_err(db_err)?;
+    let adopt_owner = owner_adoptable(&d, server.id).await?;
     let params = json!({
         "driver": d.driver,
         "address": address,
@@ -271,7 +269,7 @@ pub(super) async fn release_job(
         "owner": d.username,
         "databases": [database_name],
         "attempt": d.create_attempt,
-        "adopt_owner": shared_owner || d.owner_instance_id.is_some(),
+        "adopt_owner": adopt_owner,
     });
     let out = operations::send_action(&state, &node, action::DATABASE_TEST_CLEAN, params).await?;
     let released = ddb::delete_test_lease(d.id, lease_id)
@@ -355,9 +353,7 @@ pub(super) async fn cleanup_job(
         }));
     }
     let (server, address, root_password) = server_admin(d.server_id).await?;
-    let shared_owner = ddb::owner_shared_elsewhere(server.id, d.id, &d.username)
-        .await
-        .map_err(db_err)?;
+    let adopt_owner = owner_adoptable(&d, server.id).await?;
     let params = json!({
         "driver": d.driver,
         "address": address,
@@ -367,7 +363,7 @@ pub(super) async fn cleanup_job(
         "owner": d.username,
         "databases": databases,
         "attempt": d.create_attempt,
-        "adopt_owner": shared_owner || d.owner_instance_id.is_some(),
+        "adopt_owner": adopt_owner,
     });
     let out = operations::send_action(&state, &node, action::DATABASE_TEST_CLEAN, params).await?;
     let removed = ddb::delete_test_leases(d.id, &lease_ids)
@@ -378,4 +374,13 @@ pub(super) async fn cleanup_job(
         "reclaimed": removed,
         "cleaned": out["cleaned"],
     }))
+}
+
+/// Whether the node may take the pool owner as Orbit's without its create tag: it is shared with another database
+/// of the server, or this database's create adopted it. The same rule as destroy; the owning Instance may be gone.
+async fn owner_adoptable(d: &ddb::Database, server_id: i64) -> Result<bool, String> {
+    let shared = ddb::owner_shared_elsewhere(server_id, d.id, &d.username)
+        .await
+        .map_err(db_err)?;
+    Ok(shared || ddb::owner_adopted(d.id).await.map_err(db_err)?)
 }

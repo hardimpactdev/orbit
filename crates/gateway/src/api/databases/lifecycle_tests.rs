@@ -327,3 +327,73 @@ async fn an_instance_destroy_lets_go_of_its_databases(app: Application) {
     assert_eq!(status, StatusCode::CREATED, "{lease}");
     assert_eq!(lease["data"]["database"], "orphaned_test_test_1");
 }
+
+/// A pool database that adopted its Instance's shared owner keeps adopting it on release and cleanup after the
+/// Instance and the database that made the owner are gone.
+#[laravel::test(app = scripted_app)]
+async fn an_adopted_pool_owner_stays_adopted_after_its_instance_is_destroyed(app: Application) {
+    let s = state(&app).await;
+    let inst = pg_with_instance(&s).await;
+    let main =
+        json!({"slug": "shop-main", "server": "pg", "instance_id": inst, "test_processes": 1});
+    assert_eq!(create(&s, main).await["status"], "succeeded");
+    let billing =
+        json!({"slug": "shop-billing", "server": "pg", "instance_id": inst, "test_processes": 2});
+    assert_eq!(create(&s, billing).await["status"], "succeeded");
+    assert_eq!(last(&s, action::DATABASE_CREATE)["adopt_owner"], true);
+
+    let (status, res) = call(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/instances/{inst}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(
+        finished(&s, res["data"]["id"].as_str().unwrap()).await["status"],
+        "succeeded"
+    );
+    assert_eq!(destroy(&s, "shop-main").await["status"], "succeeded");
+
+    let (status, lease) = call(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/shop-billing/test-pool/lease",
+        Some(json!({"holder": "pest-worker-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{lease}");
+    let lease_id = lease["data"]["id"].clone();
+    let (status, res) = call(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/database-connections/shop-billing/test-pool/leases/{lease_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(last(&s, action::DATABASE_TEST_CLEAN)["adopt_owner"], true);
+
+    let (status, lease) = call(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/shop-billing/test-pool/lease",
+        Some(json!({"holder": "pest-worker-2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{lease}");
+    let (status, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/shop-billing/test-pool/cleanup",
+        Some(json!({"force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(last(&s, action::DATABASE_TEST_CLEAN)["adopt_owner"], true);
+}
