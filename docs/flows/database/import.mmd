@@ -61,6 +61,8 @@ sequenceDiagram
         A->>PG: Load statements<br/>PG: 1 tx + COPY · MySQL: DELIMITER + sql_mode
         %%> Rules:
         %%> - 3,600 s hard limit including rollback/recount; never shells out to `psql` or `mysql`
+        %%> - a dump stream that sends nothing for 60 s, or past the load's deadline, fails the read and the load
+        %%> - a failed `database.import_read` is sent again every 2 s within the 3,720 s budget; the server fence, database hold and dump object stay until the agent reports the end or the budget is spent
         %%> - PostgreSQL: runs the whole dump in one transaction, accepts `COPY ... FROM stdin` and `\restrict`/`\unrestrict`, refuses other meta-commands and explicit transaction control, rechecks OID/postmaster binding before commit, and rolls back and recounts on error
         %%> - MySQL: runs statements on the session (supporting `DELIMITER`, conditional comments, and `SQL_MODE` escape tracking; refusing client commands and `USE` of another database) and recounts tables on error
         A-->>G: Receipt on orbit.agent.{node}.receipts<br/>running · finished · lost

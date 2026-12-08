@@ -321,42 +321,60 @@ async fn job(
     res
 }
 
-/// Starts the load and reads it every [`POLL`] until it ends.
+/// Starts the load and reads it every [`POLL`] until it ends. A read that fails is sent again until [`LOAD_BUDGET`] is
+/// spent (Orbit's read-load resend): the agent keeps loading meanwhile, so the job keeps the server fence, the hold and
+/// the dump until the agent reports the end or the budget runs out.
 async fn load(state: &AppState, node: &str, import: &str, params: Value) -> JobResult {
     let started = Instant::now();
-    let mut answer = operations::send_action(state, node, action::DATABASE_IMPORT, params).await?;
+    let mut answer =
+        Some(operations::send_action(state, node, action::DATABASE_IMPORT, params).await?);
+    let mut read_error = None;
     loop {
-        match answer["state"].as_str() {
-            Some("finished") => return outcome(&answer["result"]),
-            Some("loading" | "running") => {}
-            Some("lost") => {
-                return Err(
-                    "database.import_failed: no agent holds the load (database_state unknown)"
-                        .into(),
-                );
-            }
-            _ => {
-                return Err(
-                    "database.import_failed: the agent's answer is unreadable (database_state unknown)"
-                        .into(),
-                );
+        if let Some(answer) = answer.take() {
+            match answer["state"].as_str() {
+                Some("finished") => return outcome(&answer["result"]),
+                Some("loading" | "running") => {}
+                Some("lost") => {
+                    return Err(
+                        "database.import_failed: no agent holds the load (database_state unknown)"
+                            .into(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "database.import_failed: the agent's answer is unreadable (database_state unknown)"
+                            .into(),
+                    );
+                }
             }
         }
         if started.elapsed() > LOAD_BUDGET {
-            return Err(
-                "database.import_failed: the load did not end in time (database_state unknown)"
-                    .into(),
-            );
+            return Err(match read_error {
+                Some(err) => format!("database.import_failed: {err} (database_state unknown)"),
+                None => {
+                    "database.import_failed: the load did not end in time (database_state unknown)"
+                        .into()
+                }
+            });
         }
         tokio::time::sleep(POLL).await;
-        answer = operations::send_action(
+        match operations::send_action(
             state,
             node,
             action::DATABASE_IMPORT_READ,
             json!({"import": import}),
         )
         .await
-        .map_err(|e| format!("database.import_failed: {e} (database_state unknown)"))?;
+        {
+            Ok(read) => {
+                answer = Some(read);
+                read_error = None;
+            }
+            Err(err) => {
+                tracing::warn!(%err, %import, "read database import; sending again");
+                read_error = Some(err);
+            }
+        }
     }
 }
 
@@ -430,6 +448,52 @@ mod tests {
         assert_eq!(plain.sniff().await, Ok(Some(false)));
         let mut empty = Upload::new(chunks(&[]));
         assert_eq!(empty.sniff().await, Ok(None));
+    }
+
+    /// The agent starts the load, its first read is lost on the way, and the next one reports the end.
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn flaky_reads(kind: &str, _params: &Value) -> Result<Value, String> {
+        match kind {
+            action::DATABASE_IMPORT => Ok(json!({"state": "loading"})),
+            action::DATABASE_IMPORT_READ
+                if READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 =>
+            {
+                Err("node db did not answer in time".into())
+            }
+            action::DATABASE_IMPORT_READ => Ok(json!({
+                "state": "finished",
+                "result": {"outcome": "ok", "database_state": "done", "bytes_read": 9, "tables": 2},
+            })),
+            _ => Ok(json!({})),
+        }
+    }
+
+    fn flaky_reads_app() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(flaky_reads);
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    /// One failed read neither ends the import nor lets go of the load the agent still runs.
+    #[laravel::test(app = flaky_reads_app)]
+    async fn a_failed_read_is_sent_again_while_the_load_runs(app: Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        super::super::tests::active_agent_pg_server(&agent).await;
+        let out = load(&s, "db", "0123456789abcdef0123456789abcdef", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"exit_code": 0, "bytes_read": 9, "tables": 2}));
+        let reads = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::DATABASE_IMPORT_READ)
+            .count();
+        assert_eq!(reads, 2);
     }
 
     #[test]

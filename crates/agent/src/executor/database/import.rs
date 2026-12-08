@@ -56,6 +56,9 @@ const PG_CAP: usize = 256 * 1024 * 1024;
 /// How many object chunks wait between the download and the load.
 const CHUNKS: usize = 16;
 const CHUNK: usize = 1 << 20;
+/// How long the object stream may send no chunk before the load stops: the load reads it on its own thread, where the
+/// load's deadline cannot interrupt a wait.
+const STALL: Duration = Duration::from_secs(60);
 
 /// Where the Gateway put the dump: an object in a JetStream object store, its size and its SHA-256 (hex).
 #[derive(Deserialize)]
@@ -401,12 +404,18 @@ struct ObjectReader {
     /// The end was reached and checked.
     done: bool,
     read: Arc<AtomicU64>,
+    /// No chunk is waited for past this point, and none longer than [`STALL`].
+    deadline: Instant,
 }
 
 impl Read for ObjectReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         while self.at >= self.current.len() {
-            match self.chunks.recv() {
+            let wait = self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(STALL);
+            match self.chunks.recv_timeout(wait) {
                 Ok(Ok(chunk)) => {
                     self.seen += chunk.len() as u64;
                     if self.seen > self.size {
@@ -417,8 +426,14 @@ impl Read for ObjectReader {
                     self.at = 0;
                 }
                 Ok(Err(())) => return Err(std::io::Error::other("the dump download failed")),
-                Err(_) if self.done => return Ok(0),
-                Err(_) => {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the dump download stalled",
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) if self.done => return Ok(0),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let digest: String = std::mem::take(&mut self.digest)
                         .finalize()
                         .iter()
@@ -441,8 +456,12 @@ impl Read for ObjectReader {
 }
 
 /// Opens the object on the agent's runtime and streams it from a thread of its own. Answers once the object is open
-/// and its size is the admitted one.
-fn open_object(nats: &Nats, dump: &DumpObject) -> Result<(ObjectReader, Arc<AtomicU64>), ()> {
+/// and its size is the admitted one. The reader waits for no chunk past `deadline`.
+fn open_object(
+    nats: &Nats,
+    dump: &DumpObject,
+    deadline: Instant,
+) -> Result<(ObjectReader, Arc<AtomicU64>), ()> {
     let (opened, open_result) = mpsc::channel();
     let (sender, chunks) = mpsc::sync_channel(CHUNKS);
     let client = nats.client.clone();
@@ -469,16 +488,16 @@ fn open_object(nats: &Nats, dump: &DumpObject) -> Result<(ObjectReader, Arc<Atom
                 }
                 loop {
                     let mut chunk = vec![0u8; CHUNK];
-                    match object.read(&mut chunk).await {
-                        Ok(0) => return,
-                        Ok(n) => {
+                    match tokio::time::timeout(STALL, object.read(&mut chunk)).await {
+                        Ok(Ok(0)) => return,
+                        Ok(Ok(n)) => {
                             chunk.truncate(n);
                             // A blocking send on this thread of its own; the load stops reading when it ends.
                             if sender.send(Ok(chunk)).is_err() {
                                 return;
                             }
                         }
-                        Err(_) => {
+                        Ok(Err(_)) | Err(_) => {
                             let _ = sender.send(Err(()));
                             return;
                         }
@@ -502,6 +521,7 @@ fn open_object(nats: &Nats, dump: &DumpObject) -> Result<(ObjectReader, Arc<Atom
             digest: Sha256::new(),
             done: false,
             read: Arc::clone(&read),
+            deadline,
         },
         read,
     ))
@@ -808,7 +828,8 @@ fn run_load(
             session.close().await;
             return refuse(Answer::not_empty(before));
         }
-        let Ok((object, read)) = open_object(nats, &input.dump) else {
+        let deadline = load.hard.checked_sub(RECOUNT).unwrap_or(load.hard);
+        let Ok((object, read)) = open_object(nats, &input.dump, deadline) else {
             session.close().await;
             return refuse(file_refused());
         };
@@ -1063,6 +1084,15 @@ mod tests {
             sender.send(Ok(chunk.to_vec())).unwrap();
         }
         drop(sender);
+        open_reader(receiver, size, sha256, Instant::now() + STALL)
+    }
+
+    fn open_reader(
+        receiver: mpsc::Receiver<Result<Vec<u8>, ()>>,
+        size: u64,
+        sha256: String,
+        deadline: Instant,
+    ) -> ObjectReader {
         ObjectReader {
             chunks: receiver,
             current: Vec::new(),
@@ -1073,7 +1103,26 @@ mod tests {
             digest: Sha256::new(),
             done: false,
             read: Arc::new(AtomicU64::new(0)),
+            deadline,
         }
+    }
+
+    /// A stream that stops sending fails the read at the load's deadline instead of blocking the load past it.
+    #[test]
+    fn a_stalled_object_stream_fails_the_read_at_the_deadline() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(Ok(b"SELECT 1;".to_vec())).unwrap();
+        let mut stalled = open_reader(
+            receiver,
+            10,
+            hex(b"SELECT 1;\n"),
+            Instant::now() + Duration::from_millis(200),
+        );
+        let started = Instant::now();
+        let err = stalled.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(sender);
     }
 
     fn hex(bytes: &[u8]) -> String {
