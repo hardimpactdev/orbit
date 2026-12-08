@@ -1463,3 +1463,142 @@ async fn a_copy_keeps_a_process_stopped_that_its_default_stopped(app: Applicatio
         ]
     );
 }
+
+/// Fails the first `instance.create` as a Process that did not start; answers every later one.
+static CREATE_FAILED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn failing_once_agent() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| {
+            if kind == orbit_proto::action::INSTANCE_CREATE
+                && !CREATE_FAILED_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("process.start_failed: horizon exited".into());
+            }
+            Ok(if kind == orbit_proto::action::INSTANCE_CREATE {
+                json!({"container": "instance-1", "address": "10.253.0.30", "branch": "main",
+                    "commit": "0123456789abcdef0123456789abcdef01234567",
+                    "seed": {"snapshot": "seed-0123456789abcdef0123456789abcdef01234567"},
+                    "conn": {"environment_id": "env-1", "version": "0.7.2"},
+                    "phases": {}, "started": []})
+            } else {
+                json!({"steps": []})
+            })
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A create retry takes each Process's desired state from the default again (Orbit's `forCreateRetry`): the failed
+/// attempt recorded horizon running, the default stopped horizon since, so the retry records it stopped and installs
+/// its unit without starting it.
+#[laravel::test(app = failing_once_agent)]
+async fn a_create_retry_reads_the_default_s_desired_state_again(app: Application) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    let default = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_seed(default, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    let project = idb::get(default).await.unwrap().unwrap().project_id;
+    let mut on_default = Vec::new();
+    for name in ["horizon", "web"] {
+        db::projects::save_project_process(
+            &db::projects::ProjectProcess {
+                id: format!("id-{name}"),
+                project_id: project,
+                name: name.into(),
+                environments: vec!["development".into()],
+                spec: json!({"runtime": "systemd", "command": [format!("/bin/{name}")]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let p = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "dev".into(),
+                instance_id: Some(default),
+                project_process_id: Some(format!("id-{name}")),
+                name: name.into(),
+                runtime: "systemd".into(),
+                spec: json!({"command": [format!("/bin/{name}")]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: "running".into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db::processes::set_state(p.id, "active", None, None, Utc::now())
+            .await
+            .unwrap();
+        on_default.push(p.id);
+    }
+    let req = json!({"project": "shop", "node": "dev", "name": "feature"});
+
+    let (st, body) = create(&s, req.clone()).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    let copy = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    let desired = async || {
+        let mut d: Vec<_> =
+            db::processes::list_processes(&db::processes::Owner::Instance(copy), None, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.name, p.desired_state))
+                .collect();
+        d.sort();
+        d
+    };
+    assert!(
+        desired().await.contains(&("horizon".to_owned(), "running".to_owned())),
+        "the failed attempt keeps horizon running: {:?}",
+        desired().await
+    );
+
+    db::processes::set_state(on_default[0], "active", Some("stopped"), None, Utc::now())
+        .await
+        .unwrap();
+    let (st, body) = create(&s, req).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["input"]["instance_id"].as_i64(), Some(copy));
+    let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    assert_eq!(
+        desired().await,
+        [
+            ("horizon".to_owned(), "stopped".to_owned()),
+            ("web".to_owned(), "running".to_owned()),
+        ]
+    );
+    let runs = s.bus.agent().unwrap().runs();
+    let mut sent: Vec<_> = runs
+        .iter()
+        .rfind(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
+        .unwrap()
+        .params["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap().to_owned(), p["start"].clone()))
+        .collect();
+    sent.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sent,
+        [
+            ("horizon".to_owned(), json!(false)),
+            ("web".to_owned(), json!(true)),
+        ]
+    );
+}

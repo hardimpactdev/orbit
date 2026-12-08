@@ -463,8 +463,12 @@ pub(crate) async fn instance_route_domains(
     Ok((primary, domains))
 }
 
-/// Where the Instance's Processes go.
-async fn process_target(i: &Instance, p: &Project) -> Result<jobs::InstanceTarget, String> {
+/// Where the Instance's Processes go, for its create (`for_create`) or a deploy.
+async fn process_target(
+    i: &Instance,
+    p: &Project,
+    for_create: bool,
+) -> Result<jobs::InstanceTarget, String> {
     let role = if i.is_default() {
         jobs::InstanceRole::Default
     } else {
@@ -480,6 +484,7 @@ async fn process_target(i: &Instance, p: &Project) -> Result<jobs::InstanceTarge
         route_domain,
         route_domains,
         clone_source: i.source_instance_id,
+        for_create,
     })
 }
 
@@ -527,7 +532,7 @@ async fn create_phases(
                     .await?
                     .map(|t| t.token);
             let conn = conn_params(&i, &p).await?;
-            let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
+            let plan = jobs::plan_instance_processes(&process_target(&i, &p, true).await?).await?;
             let params = json!({
                 "instance_id": i.id,
                 "instance_name": i.name,
@@ -894,7 +899,7 @@ async fn deploy_default(
                 crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
                     .await?
                     .map(|t| t.token);
-            let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
+            let plan = jobs::plan_instance_processes(&process_target(&i, &p, false).await?).await?;
             let params = json!({
                 "instance_id": i.id,
                 "instance_name": i.name,
@@ -1477,7 +1482,7 @@ mod tests {
         }
 
         // Default Instance: skips `vite`, runs `vp-dev` with dev-server env projection.
-        let def_target = process_target(&def_inst, &p).await.unwrap();
+        let def_target = process_target(&def_inst, &p, false).await.unwrap();
         let def_plan = jobs::plan_instance_processes(&def_target).await.unwrap();
         let def_names: Vec<&str> = def_plan.records.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(def_names, vec!["vp-dev"]);
@@ -1522,7 +1527,7 @@ mod tests {
 
         // Copy Instance with both `vite` and `vp-dev`: refused with process.container_port_conflict.
         let conflict =
-            jobs::plan_instance_processes(&process_target(&copy_inst, &p).await.unwrap())
+            jobs::plan_instance_processes(&process_target(&copy_inst, &p, false).await.unwrap())
                 .await
                 .unwrap_err();
         assert!(
@@ -1532,7 +1537,7 @@ mod tests {
 
         // Removing `vp-dev` leaves only `vite`: copy gets `vite` with VITE_APP_URL and allowed hosts.
         pdb::delete_project_process("pp-vp").await.unwrap();
-        let copy_target = process_target(&copy_inst, &p).await.unwrap();
+        let copy_target = process_target(&copy_inst, &p, false).await.unwrap();
         let copy_plan = jobs::plan_instance_processes(&copy_target).await.unwrap();
         let vite_rec = copy_plan
             .records
@@ -1595,7 +1600,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let next_def = jobs::plan_instance_processes(&process_target(&def_inst, &p).await.unwrap())
+        let next_def = jobs::plan_instance_processes(&process_target(&def_inst, &p, false).await.unwrap())
             .await
             .unwrap();
         assert!(

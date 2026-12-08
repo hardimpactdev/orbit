@@ -786,6 +786,10 @@ pub struct InstanceTarget {
     /// The default a copy was cloned from; none on a default or a production Instance. A copy keeps a Process stopped
     /// whose Project process is stopped on purpose there ([`plan_instance_processes`]).
     pub clone_source: Option<i64>,
+    /// The plan is for `instance.create`, also a retry of one that failed: every copy, also one the failed attempt
+    /// recorded, takes its desired state from the clone source again (Orbit's `forCreateRetry`). A deploy keeps each
+    /// existing copy's own.
+    pub for_create: bool,
 }
 
 /// Places an Instance Process's spec in its container, as Orbit's `ContainerProcesses::placed`,
@@ -952,7 +956,8 @@ pub struct InstancePlan {
 ///
 /// A new or taken-over copy runs, except on a copy whose clone source holds a copy of the same Project process with
 /// desired state `stopped`: then it is recorded `stopped`, and the action installs its unit without starting it, as
-/// Orbit's `desiredFor`. A copy the Instance already has keeps its own desired state.
+/// Orbit's `desiredFor`. A copy the Instance already has keeps its own desired state on a deploy; a create
+/// ([`InstanceTarget::for_create`]) sets it from the clone source again, so a retry follows the default as it is now.
 ///
 /// Planning runs inside one transaction (all-or-nothing: a conflict or DB error leaks no `creating`
 /// rows) and changes one thing only: each new Process is recorded `creating`, because its id names
@@ -1022,9 +1027,15 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
             });
             if let Some(p) = by_id {
                 claimed.insert(p.id);
+                let desired_state = if target.for_create {
+                    desired_for(&item.project_process_id).into()
+                } else {
+                    p.desired_state.clone()
+                };
                 matched.push(Some(Process {
                     name: item.name.clone(),
                     spec: item.spec.clone(),
+                    desired_state,
                     ..p.clone()
                 }));
             } else {
@@ -1670,6 +1681,7 @@ mod tests {
             route_domain: None,
             route_domains: Vec::new(),
             clone_source: None,
+            for_create: false,
         };
         let get = |id: i64| async move { pdb::get_process(id).await.unwrap() };
         // A new Process is recorded `creating` for its id; an abandoned plan takes it away again.
@@ -1863,6 +1875,7 @@ mod tests {
             route_domain: None,
             route_domains: Vec::new(),
             clone_source: None,
+            for_create: false,
         };
 
         // Deploy initial `worker` (uuid-1).
@@ -1994,6 +2007,7 @@ mod tests {
             route_domain: None,
             route_domains: Vec::new(),
             clone_source: None,
+            for_create: false,
         };
         let err = plan_instance_processes(&target).await.unwrap_err();
         assert!(err.starts_with("process.name_taken"), "{err}");
@@ -2045,6 +2059,7 @@ mod tests {
             route_domain: None,
             route_domains: Vec::new(),
             clone_source: None,
+            for_create: false,
         };
 
         // First create fails: leaves uuid-1 ("worker") in `failed`.
@@ -2225,6 +2240,7 @@ mod tests {
             route_domain: Some("a.orbit".into()),
             route_domains: vec!["a.orbit".into()],
             clone_source: None,
+            for_create: false,
         };
         let err = plan_instance_processes(&target).await.unwrap_err();
         assert!(err.starts_with("process.container_port_conflict"), "{err}");
