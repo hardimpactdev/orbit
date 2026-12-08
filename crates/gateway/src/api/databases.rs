@@ -1232,7 +1232,7 @@ async fn create(
             }
         };
 
-    let (op, claim, shared_owner) = super::transaction(async || {
+    let (op, claim, run) = super::transaction(async || {
         let current = find_server(&server.slug).await?;
         if current.status != "active" {
             return Err(ApiError::conflict(
@@ -1242,6 +1242,45 @@ async fn create(
         }
         let claim = claim_server(&state, server.id)?;
         ensure_no_running_server_op(server.id).await?;
+        // The identical request after a failed create runs it again on the same record (Orbit's
+        // RetryDatabaseCreateAction): its names, password and create attempt, so whatever the failed run made is
+        // still provably Orbit's. The per-server fence keeps any other run of the record out.
+        if let Some(existing) = ddb::get_database(&body.slug).await?
+            && existing.status == "failed"
+            && existing.updated_at >= Utc::now() - chrono::TimeDelta::hours(RETRY_HOURS)
+            && existing.server_id == server.id
+            && existing.driver == server.driver
+            && existing.owner_instance_id == owner_instance.as_ref().map(|(i, _)| i.id)
+            && existing.database == database
+            && existing.locale == body.locale
+            && existing.test_database == test_database
+            && existing.test_processes == test_processes
+            && existing.acl_rules == acl_rules
+        {
+            let run = CreateRun {
+                adopt_owner: ddb::owner_adopted(existing.id).await?,
+                reserved: false,
+                repair: false,
+            };
+            ddb::set_database_status(existing.id, "pending", Utc::now()).await?;
+            let input = json!({
+                "server_id": server.id,
+                "slug": existing.slug,
+                "server": server.slug,
+                "driver": server.driver,
+                "database": existing.database,
+                "username": existing.username,
+                "locale": existing.locale,
+                "owner_instance_id": existing.owner_instance_id,
+                "test_database": existing.test_database,
+                "test_processes": existing.test_processes,
+                "adopt_owner": run.adopt_owner,
+                "reserved": false,
+                "retry": true,
+            });
+            let op = operations::record(&server.node, kind::CREATE, input).await?;
+            return Ok((op, claim, run));
+        }
         // One owner per Instance per server (Orbit's `credentials`): an active database of the Instance proved it.
         let shared = match &owner_instance {
             Some((inst, _)) => ddb::owner_for_instance(server.id, inst.id).await?,
@@ -1306,17 +1345,17 @@ async fn create(
             "reserved": true,
         });
         let op = operations::record(&server.node, kind::CREATE, input).await?;
-        Ok((op, claim, shared_owner))
+        let run = CreateRun {
+            adopt_owner: shared_owner,
+            reserved: true,
+            repair: false,
+        };
+        Ok((op, claim, run))
     })
     .await?;
     operations::run(&state, op.clone(), {
         let node = server.node.clone();
         move |s| async move {
-            let run = CreateRun {
-                adopt_owner: shared_owner,
-                reserved: true,
-                repair: false,
-            };
             let res = create_job(s, node, body.slug, run).await;
             drop(claim);
             res
@@ -1324,6 +1363,10 @@ async fn create(
     });
     Ok(accepted(op))
 }
+
+/// How long after a failed create the identical request retries it on the same record (Orbit's
+/// `DatabaseExecutionIntent::RETRY_HOURS`).
+const RETRY_HOURS: i64 = 24;
 
 /// How one `database.create` run treats its record, from the Operation's input.
 #[derive(Clone, Copy, Debug)]

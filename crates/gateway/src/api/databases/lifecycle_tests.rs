@@ -1,6 +1,8 @@
 //! Create, retry, repair and destroy of Instance-owned databases against a scripted agent: what the Gateway records
 //! and which ownership it lets the node assume.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::http::{Method, StatusCode};
 use laravel::Application;
 use serde_json::{Value, json};
@@ -9,7 +11,9 @@ use super::{action, ddb};
 use crate::api::tests::{TestState, call, finished, state};
 
 /// Answers by database name: `taken` is someone else's (`database.name_conflict`), `broken` fails after the name
-/// check, `unrepairable` fails every repair. Everything else succeeds.
+/// check, `unrepairable` fails every repair, `flaky` fails its first run. Everything else succeeds.
+static FLAKY_FAILED: AtomicBool = AtomicBool::new(false);
+
 fn answer(kind: &str, params: &Value) -> Result<Value, String> {
     if kind == action::DATABASE_CREATE {
         match params["database"].as_str() {
@@ -20,6 +24,10 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
             }
             Some("broken") => {
                 return Err("database.query_failed: the database statement failed".into());
+            }
+            // The first run fails; every later one succeeds.
+            Some("flaky") if !FLAKY_FAILED.swap(true, Ordering::SeqCst) => {
+                return Err("database.owner_login_failed: owner identity query failed".into());
             }
             // Its first create makes the owner; a repair adopts it and fails.
             Some("unrepairable") if params["adopt_owner"] == true => {
@@ -224,4 +232,57 @@ async fn a_failed_pool_repair_keeps_the_database_active(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{lease}");
+}
+
+/// The identical request after a failed create retries it on the same record with its names, password and create
+/// attempt; a different request, or one after the retry window, still meets the slug.
+#[laravel::test(app = scripted_app)]
+async fn the_identical_request_retries_a_failed_create(app: Application) {
+    let s = state(&app).await;
+    let inst = pg_with_instance(&s).await;
+    let body = json!({"slug": "flaky", "server": "pg", "instance_id": inst, "test_processes": 2});
+    let done = create(&s, body.clone()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    let failed = ddb::get_database("flaky").await.unwrap().unwrap();
+    assert_eq!(failed.status, "failed");
+    let first = last(&s, action::DATABASE_CREATE);
+
+    // A different request meets the slug.
+    let (status, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections",
+        Some(json!({"slug": "flaky", "server": "pg", "instance_id": inst, "test_processes": 3})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "database.slug_conflict");
+
+    let done = create(&s, body.clone()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["input"]["retry"], true, "{done}");
+    let retried = last(&s, action::DATABASE_CREATE);
+    for key in [
+        "attempt",
+        "password",
+        "username",
+        "databases",
+        "adopt_owner",
+    ] {
+        assert_eq!(retried[key], first[key], "{key}");
+    }
+    let active = ddb::get_database("flaky").await.unwrap().unwrap();
+    assert_eq!((active.id, active.status.as_str()), (failed.id, "active"));
+
+    // Past the retry window a failed record stays until it is destroyed.
+    ddb::set_database_status(
+        active.id,
+        "failed",
+        chrono::Utc::now() - chrono::TimeDelta::hours(25),
+    )
+    .await
+    .unwrap();
+    let (status, res) = call(&s, Method::POST, "/api/v1/database-connections", Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "database.slug_conflict");
 }

@@ -4717,7 +4717,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database.create` Operation (`202`) to create a managed PostgreSQL or MySQL database and owner login, or a scoped Valkey ACL user, on an active database server.",
+        "description": "Starts a `database.create` Operation (`202`) to create a managed PostgreSQL or MySQL database and owner login, or a scoped Valkey ACL user, on an active database server. The identical request within 24 hours of a failed create retries it on the same record with its names, password and create attempt.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -4834,7 +4834,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.slug_conflict`, `database.name_conflict`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.slug_conflict` unless the request retries a create that failed within 24 hours, `database.name_conflict`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
