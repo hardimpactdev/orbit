@@ -14,8 +14,31 @@ use crate::api::tests::{call, finished, state};
 use crate::bus::fake::Agent;
 use crate::db::{self, instances as idb, routes as rdb};
 
-fn answer(_: &str, _: &Value) -> Result<Value, String> {
-    Ok(json!({}))
+fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+    if kind != action::INSTANCE_SYNC_ENVIRONMENT {
+        return Ok(json!({}));
+    }
+
+    // The node confirms the keys it applied without returning their values.
+    let keys = |field: &str| {
+        params[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| entry["key"].as_str().expect("dotenv edit names a key"))
+            .collect::<Vec<_>>()
+    };
+    Ok(json!({
+        "environment": {
+            "status": "changed",
+            "written": keys("set"),
+            "added": [],
+            "kept": [],
+            "unchanged": [],
+            "removed": keys("remove"),
+        },
+        "restarted": [],
+    }))
 }
 
 pub(super) async fn route(domain: &str, instance_id: Option<i64>, status: &str) -> i64 {
@@ -95,11 +118,11 @@ fn a_cloning_production_route_stays_off_other_converges() {
     }));
 }
 
-fn failing_env_write(kind: &str, _: &Value) -> Result<Value, String> {
+fn failing_env_write(kind: &str, params: &Value) -> Result<Value, String> {
     if kind == action::INSTANCE_SYNC_ENVIRONMENT {
         return Err("instance.environment_write_failed: disk full".into());
     }
-    Ok(json!({}))
+    answer(kind, params)
 }
 
 /// An active, awake development Instance on node `prod` whose own Route serves `shop.orbit`.
@@ -303,7 +326,7 @@ fn rollback_restores_the_dev_env_saved_for_wake() {
         if kind == action::INSTANCE_DEV_ENV && params["domain"] == "store.orbit" {
             return Err("dev env failed after saving the domain".into());
         }
-        Ok(json!({}))
+        answer(kind, params)
     });
     let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
@@ -542,7 +565,7 @@ fn a_route_rollback_writes_the_restored_app_url_back() {
             action::INSTANCE_DEV_ENV if params["domain"] == "new.shop.orbit" => {
                 Err("instance.exec_failed: vp dev exited".into())
             }
-            _ => Ok(json!({})),
+            _ => answer(kind, params),
         }
     }
     let dir = tempfile::tempdir().unwrap();
@@ -600,6 +623,12 @@ fn a_route_rollback_writes_the_restored_app_url_back() {
         assert_eq!(done["status"], "failed", "{done}");
         assert!(done.to_string().contains("route.app_url_failed"), "{done}");
         assert!(
+            done["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("vp dev exited")),
+            "{done}"
+        );
+        assert!(
             !done.to_string().contains("failed too"),
             "the write back succeeded: {done}"
         );
@@ -621,7 +650,7 @@ fn a_route_rollback_without_a_previous_app_url_removes_the_line() {
             action::INSTANCE_DEV_ENV if params["domain"] == "new.shop.orbit" => {
                 Err("instance.exec_failed: vp dev exited".into())
             }
-            _ => Ok(json!({})),
+            _ => answer(kind, params),
         }
     }
     let dir = tempfile::tempdir().unwrap();
@@ -667,6 +696,12 @@ fn a_route_rollback_without_a_previous_app_url_removes_the_line() {
         let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "failed", "{done}");
         assert!(done.to_string().contains("route.app_url_failed"), "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("vp dev exited")),
+            "{done}"
+        );
         assert!(!done.to_string().contains("failed too"), "{done}");
         let inst = idb::get(i).await.unwrap().unwrap();
         assert_eq!(inst.environment.get("APP_URL"), None);
@@ -706,7 +741,7 @@ fn a_production_route_rollback_without_a_previous_app_url_renders_no_line() {
             {
                 Err("instance.release_environment_failed: disk full".into())
             }
-            _ => Ok(json!({})),
+            _ => answer(kind, params),
         }
     }
     let dir = tempfile::tempdir().unwrap();
@@ -957,7 +992,7 @@ async fn wait_pending(agent: &Agent, expected: usize) {
     );
 }
 
-fn instance_agent_answer(kind: &str, _: &Value) -> Result<Value, String> {
+fn instance_agent_answer(kind: &str, params: &Value) -> Result<Value, String> {
     match kind {
         action::INSTANCE_CREATE => Ok(json!({
             "container": "instance-10",
@@ -980,7 +1015,7 @@ fn instance_agent_answer(kind: &str, _: &Value) -> Result<Value, String> {
             "container": "instance-20",
             "address": "10.253.1.20",
         })),
-        _ => Ok(json!({})),
+        _ => answer(kind, params),
     }
 }
 
@@ -1500,7 +1535,7 @@ fn failed_route_create_for_active_instance_can_be_destroyed_and_recreated() {
         {
             return Err("caddy validation failed".into());
         }
-        Ok(json!({}))
+        answer(kind, params)
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -1599,7 +1634,7 @@ fn identical_route_create_restarts_failed_route_and_activates_it() {
     static FAILING: AtomicBool = AtomicBool::new(true);
     fn maybe_fail(kind: &str, params: &Value) -> Result<Value, String> {
         if !FAILING.load(Ordering::SeqCst) {
-            return Ok(json!({}));
+            return answer(kind, params);
         }
         if kind == action::INSTANCE_SYNC_ENVIRONMENT {
             return Err("instance.environment_write_failed: disk full".into());
@@ -1611,7 +1646,7 @@ fn identical_route_create_restarts_failed_route_and_activates_it() {
         {
             return Err("caddy reload failed".into());
         }
-        Ok(json!({}))
+        answer(kind, params)
     }
 
     FAILING.store(true, Ordering::SeqCst);
@@ -1889,11 +1924,9 @@ fn different_route_create_after_failed_create_follows_orbit_rules() {
 fn a_rename_rewrites_instance_env_and_a_sleeping_instance_gets_it_on_wake() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(|kind, _| {
-        Ok(match kind {
-            action::PROCESS_CREATE => json!({"state": "active", "changed": true}),
-            _ => json!({}),
-        })
+    let agent = Agent::new(|kind, params| match kind {
+        action::PROCESS_CREATE => Ok(json!({"state": "active", "changed": true})),
+        _ => answer(kind, params),
     });
     let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
