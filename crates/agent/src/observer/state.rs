@@ -3,9 +3,11 @@
 //! digest of the agent settings.
 //!
 //! The observer reads the node again when an action finished, when dpkg's status or the role
-//! marks changed (checked every heartbeat), and at least every [`STATE_INTERVAL_SECS`]. It
-//! publishes when the state changed or was not sent for that interval, the rule of
-//! `FactSender` in `apps/agent/src/facts.rs` (hardimpactdev/orbit `main`).
+//! marks changed (checked every heartbeat), and on the last heartbeat before [`STATE_INTERVAL_SECS`]
+//! pass since its last publish. It publishes when the state changed or on that last heartbeat, the
+//! rule of `FactSender` in `apps/agent/src/facts.rs` (hardimpactdev/orbit `main`). So a publish
+//! follows the one before it within the interval and one read, even when an action woke a read in
+//! between that sent nothing, and the Gateway's wait for a report covers it.
 //!
 //! Role and settings digests are keyed with a random key made at agent start that never leaves
 //! the process. They compare equal only within one message stream, which is all the Gateway
@@ -29,6 +31,10 @@ use crate::executor::role;
 use crate::executor::roles::{self, Settings, check};
 
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
+const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
+/// How long after a read whose state was published the same state is published again: the last heartbeat tick before
+/// [`STATE_INTERVAL`] passes.
+const KEEPALIVE: Duration = STATE_INTERVAL.saturating_sub(HEARTBEAT);
 
 /// The per-process key for reported digests.
 #[derive(Clone)]
@@ -125,25 +131,33 @@ fn tools(
     ])
 }
 
-/// Decides when to publish: a state whose content changed, or any state not sent for
-/// [`STATE_INTERVAL`].
+/// Decides when to read and publish: a state whose content changed, or any state when [`KEEPALIVE`] passed since the
+/// read of the last one published. Only a publish moves that time: a read that sends nothing, or a publish that fails,
+/// never puts the next one off.
 #[derive(Default)]
 struct Sender {
+    /// The content of the last state published and when its read started.
     last: Option<(String, Instant)>,
 }
 
 impl Sender {
-    fn due(&self, state: &NodeState, now: Instant) -> bool {
+    /// Whether a read at `now` is due without a change or a wake: nothing was published yet, or [`KEEPALIVE`] passed.
+    fn stale(&self, now: Instant) -> bool {
+        self.last
+            .as_ref()
+            .is_none_or(|(_, at)| now.duration_since(*at) >= KEEPALIVE)
+    }
+
+    /// Whether `state`, read at `read_at`, is published.
+    fn due(&self, state: &NodeState, read_at: Instant) -> bool {
         match &self.last {
-            Some((digest, at)) => {
-                *digest != content(state) || now.duration_since(*at) >= STATE_INTERVAL
-            }
+            Some((digest, _)) => *digest != content(state) || self.stale(read_at),
             None => true,
         }
     }
 
-    fn sent(&mut self, state: &NodeState, now: Instant) {
-        self.last = Some((content(state), now));
+    fn sent(&mut self, state: &NodeState, read_at: Instant) {
+        self.last = Some((content(state), read_at));
     }
 }
 
@@ -202,31 +216,28 @@ pub async fn run(
     let mut sender = Sender::default();
     let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     let mut last_stamp = None;
-    let mut last_read: Option<Instant> = None;
     loop {
         let woken = tokio::select! {
             _ = tick.tick() => false,
             () = changed.notified() => true,
         };
+        let read_at = Instant::now();
         let s = settings.clone();
         let now_stamp = tokio::task::spawn_blocking(move || stamp(&s)).await?;
-        let stale = last_read.is_none_or(|at| at.elapsed() >= STATE_INTERVAL);
-        if !woken && !stale && last_stamp.as_ref() == Some(&now_stamp) {
+        if !woken && !sender.stale(read_at) && last_stamp.as_ref() == Some(&now_stamp) {
             continue;
         }
         last_stamp = Some(now_stamp);
         let (s, n, k) = (settings.clone(), node.clone(), key.clone());
         let state = tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await?;
-        let now = Instant::now();
-        last_read = Some(now);
-        if !sender.due(&state, now) {
+        if !sender.due(&state, read_at) {
             continue;
         }
         match client
             .publish(subject.clone(), serde_json::to_vec(&state)?.into())
             .await
         {
-            Ok(()) => sender.sent(&state, now),
+            Ok(()) => sender.sent(&state, read_at),
             Err(err) => tracing::warn!(%err, "state publish failed"),
         }
     }
@@ -330,6 +341,39 @@ mod tests {
             .insert("new-package".into(), "1".into());
         assert!(sender.due(&changed, start + Duration::from_secs(10)));
         assert!(sender.due(&later, start + STATE_INTERVAL));
+        fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    /// The Gateway waits [`STATE_INTERVAL`] and a little more for a report. A read an action woke that sends nothing
+    /// must not put the next publish off, so on heartbeat ticks the same state goes out again within the interval.
+    #[test]
+    fn a_woken_read_that_sends_nothing_does_not_put_off_the_next_publish() {
+        let mut sender = Sender::default();
+        let s = settings("keepalive");
+        let state = observe(&s, "n1", &SessionKey::new().unwrap());
+        // Reads start just after each heartbeat tick.
+        let start = Instant::now();
+        let tick =
+            |n: u64| start + HEARTBEAT * u32::try_from(n).unwrap() + Duration::from_millis(5);
+        sender.sent(&state, tick(0));
+
+        // An order wakes a read before the keepalive; the state is the same, so nothing is sent.
+        let woken = start + KEEPALIVE - Duration::from_secs(1);
+        assert!(!sender.due(&state, woken));
+        // A read woken after it sends the same state again.
+        assert!(sender.due(&state, start + STATE_INTERVAL - Duration::from_secs(1)));
+
+        // The first tick on which the publish is due comes before the interval passed.
+        let next = (1..)
+            .map(tick)
+            .find(|at| sender.stale(*at) && sender.due(&state, *at))
+            .unwrap();
+        assert!(
+            next.duration_since(tick(0)) <= STATE_INTERVAL,
+            "{:?}",
+            next.duration_since(tick(0))
+        );
+        assert!(!sender.stale(tick(0) + KEEPALIVE - Duration::from_millis(1)));
         fs::remove_dir_all(&s.state).unwrap();
     }
 }
