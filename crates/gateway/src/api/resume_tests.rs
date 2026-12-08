@@ -4314,11 +4314,14 @@ fn systemd_process_update_resumes_after_restart_and_commits_spec_on_success() {
     );
 }
 
+/// The attachments travel in the `instance.create` order, which the node carries out before the setup steps: a Gateway
+/// that stops while the node attaches resends the same order with the same attachments, and records them once the node
+/// answers.
 #[test]
 fn instance_create_resumes_mid_attach_after_gateway_restart() {
     restart(
         false,
-        Some(action::INSTANCE_CONNECTION_ENVIRONMENT),
+        Some(action::INSTANCE_CREATE),
         async |agent, state| {
             fleet(agent).await;
             let server = ddb::get_server("pg").await.unwrap().unwrap();
@@ -4376,16 +4379,35 @@ fn instance_create_resumes_mid_attach_after_gateway_restart() {
         },
         async |done, runs| {
             assert_eq!(done["status"], "succeeded", "{done}");
-            // Container create ran once and was skipped on resume via create.container checkpoint.
-            assert_eq!(of(&runs, action::INSTANCE_CREATE).len(), 1, "{runs:?}");
-            let attaches = of(&runs, action::INSTANCE_CONNECTION_ENVIRONMENT);
-            assert_eq!(attaches.len(), 2, "{runs:?}");
-            let env0 = written(&attaches[0]);
-            let env1 = written(&attaches[1]);
-            assert_eq!(env0["DB_DATABASE"], "shop");
-            assert_eq!(env0["DB_PASSWORD"], "owner-secret");
-            assert_eq!(env1["ANALYTICS_DB_DATABASE"], "analytics");
-            assert_eq!(env1["ANALYTICS_DB_PASSWORD"], "analytics-owner-secret");
+            assert!(
+                of(&runs, action::INSTANCE_CONNECTION_ENVIRONMENT).is_empty(),
+                "{runs:?}"
+            );
+            let creates: Vec<&Run> = runs
+                .iter()
+                .filter(|r| r.kind == action::INSTANCE_CREATE)
+                .collect();
+            assert!(!creates.is_empty(), "{runs:?}");
+            // A resent order keeps its id and carries the same attachments.
+            assert!(creates.iter().all(|r| r.order == creates[0].order));
+            for c in &creates {
+                let env: Map<String, Value> = c.params["attachments"]["environment"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|kv| (kv["key"].as_str().unwrap().to_owned(), kv["value"].clone()))
+                    .collect();
+                assert_eq!(env["DB_DATABASE"], "shop");
+                assert_eq!(env["DB_PASSWORD"], "owner-secret");
+                assert_eq!(env["ANALYTICS_DB_DATABASE"], "analytics");
+                assert_eq!(env["ANALYTICS_DB_PASSWORD"], "analytics-owner-secret");
+                assert!(
+                    !c.params["attachments"]["access"]["endpoints"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
 
             let proj = db::projects::get_project("crm").await.unwrap().unwrap();
             let inst = idb::by_name(proj.id, "default").await.unwrap().unwrap();
@@ -4402,6 +4424,11 @@ fn instance_create_resumes_mid_attach_after_gateway_restart() {
                 targets
                     .iter()
                     .any(|t| t.database.id == analytics_db.id && t.prefix == "ANALYTICS_DB")
+            );
+            assert_eq!(inst.environment["DB_PASSWORD"], "owner-secret");
+            assert_eq!(
+                inst.environment["ANALYTICS_DB_PASSWORD"],
+                "analytics-owner-secret"
             );
             assert_operations_hold_none_of(&[
                 "owner-secret",

@@ -239,11 +239,10 @@ pub(super) async fn finish_failed_provision_rollback(
 const STEP_CREATE_CONTAINER: &str = "create.container";
 const STEP_CREATE_SCHEDULES: &str = "create.schedules";
 
-/// instance.create: makes the container and its checkout, runs the setup steps, starts the Instance,
-/// seeds a default, attaches any requested databases (writing `.env` and container ACLs as
-/// `instance:database:add` does), installs Schedules, and publishes its Route. Every phase is
-/// checkpointed in `operation_steps` so a Gateway restart resumes where it stopped without
-/// repeating completed orders.
+/// instance.create: makes the container and its checkout, attaches any requested databases (their `.env` keys and
+/// container access, as `instance:database:add` writes them) before the setup steps run, starts the Instance, seeds a
+/// default without the attachments, installs Schedules, and publishes its Route. Every phase is checkpointed in
+/// `operation_steps` so a Gateway restart resumes where it stopped without repeating completed orders.
 pub async fn create(
     state: AppState,
     id: i64,
@@ -553,6 +552,7 @@ async fn create_phases(
                 Some(archive) => Some(seed_archive_on_node(state, &i.node, archive).await?),
                 None => None,
             };
+            let attachments = plan_attachments(state, &i, databases).await?;
             let plan = jobs::plan_instance_processes(&process_target(&i, &p, true).await?).await?;
             let params = json!({
                 "instance_id": i.id,
@@ -568,6 +568,7 @@ async fn create_phases(
                 "processes": jobs::instance_params(&plan.records, plan.dev.as_ref()),
                 "seed": i.is_default(),
                 "seed_archive": seed_archive,
+                "attachments": attachments.order,
                 "conn": conn,
             });
             let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
@@ -612,6 +613,7 @@ async fn create_phases(
                     .await
                     .map_err(db_err)?;
             }
+            attachments.record(id).await?;
             let saved = json!({
                 "container": container,
                 "address": address,
@@ -623,6 +625,7 @@ async fn create_phases(
                 "units": made["units"],
                 "processes": made["started"],
                 "conn_environment_id": environment,
+                "databases": attachments.summaries,
                 "phases": made["phases"],
             });
             record_step(STEP_CREATE_CONTAINER, &saved).await?;
@@ -630,104 +633,10 @@ async fn create_phases(
         }
     };
 
-    // Attach any databases requested on instance:create, writing `.env` and opening container ACLs
-    // identically to `instance:database:add`. Each attachment is checkpointed by prefix so a Gateway
-    // restart mid-attach resumes from the exact in-flight order without repeating earlier ones.
-    let mut attached_databases = Vec::with_capacity(databases.len());
-    let attach_t = Instant::now();
-    if !databases.is_empty() {
-        let app_dir = application(&i, &p);
-        for (index, spec) in databases.iter().enumerate() {
-            let step_key = format!("create.attach.{}", spec.prefix);
-            if let Some(done) = load_step(&step_key).await? {
-                attached_databases.push(done);
-                continue;
-            }
-            let fresh = idb::get(id)
-                .await
-                .map_err(db_err)?
-                .ok_or_else(|| format!("instance {id} was removed"))?;
-            let d = ddb::get_database(&spec.slug)
-                .await
-                .map_err(db_err)?
-                .ok_or_else(|| format!("database {} was removed", spec.slug))?;
-            if d.status != "active" {
-                return Err(format!(
-                    "operation.target_busy: database {} is {}",
-                    d.slug, d.status
-                ));
-            }
-            let server = ddb::get_server_by_id(d.server_id)
-                .await
-                .map_err(db_err)?
-                .ok_or_else(|| format!("database {} has no server", d.slug))?;
-            let host = attach::server_address(
-                &fresh.node,
-                &server.node,
-                server.address.as_deref(),
-                server.bridge_address.as_deref(),
-            )
-            .ok_or_else(|| {
-                format!(
-                    "database.network_unavailable: database server {} records no reachable address",
-                    server.slug
-                )
-            })?;
-            let values = attach::database_values(&spec.prefix, &d, &server, host);
-            let mut after_prefixes: Vec<String> = ddb::targets(fresh.id)
-                .await
-                .map_err(db_err)?
-                .into_iter()
-                .map(|t| t.prefix)
-                .collect();
-            if !after_prefixes.iter().any(|p| p == &spec.prefix) {
-                after_prefixes.push(spec.prefix.clone());
-            }
-            let mut env_after = fresh.environment.clone();
-            env_after.extend(values.clone());
-            let access = attach::access(
-                &fresh.node,
-                &after_prefixes,
-                &env_after,
-                None,
-                &state.domain_suffix,
-            );
-            let summary = json!({
-                "instance_id": fresh.id,
-                "slug": d.slug,
-                "prefix": spec.prefix,
-                "keys": attach::database_keys(&spec.prefix),
-                "host": host.to_string(),
-                "port": server.port,
-                "operation": "attach",
-            });
-            let change = attach::Change {
-                instance_id: fresh.id,
-                node: fresh.node.clone(),
-                production: false,
-                application: app_dir.clone(),
-                set: values,
-                forget: Vec::new(),
-                access,
-            };
-            // The order is named by the attachment's place in the request: a prefix may hold `_`, which an order id
-            // never does.
-            let order_step = format!("attach-db-{index}");
-            let prefix = spec.prefix.clone();
-            let connection_id = d.id;
-            attach::run_step(
-                state.clone(),
-                change,
-                summary.clone(),
-                &order_step,
-                move || async move { ddb::set_target(id, &prefix, connection_id, Utc::now()).await },
-            )
-            .await?;
-            record_step(&step_key, &summary).await?;
-            attached_databases.push(summary);
-        }
-    }
-    let attach_seconds = secs(attach_t);
+    let attached_databases = container_step["databases"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
 
     // As Orbit: the Instance's Schedules come from its Project schedules, timers disabled; the install also removes
     // the Schedules a copy brought from its seed.
@@ -745,9 +654,6 @@ async fn create_phases(
     let t = Instant::now();
     let route = publish_routes(state, &i).await?;
     let mut phases = container_step["phases"].clone();
-    if !databases.is_empty() {
-        phases["databases"] = json!({"state": "done", "seconds": attach_seconds});
-    }
     phases["schedules"] = json!({"state": "done", "seconds": schedules_seconds});
     if route.is_some() {
         phases["route"] = json!({"state": "done", "seconds": secs(t)});
@@ -770,6 +676,119 @@ async fn create_phases(
         "phases": phases,
         "seconds": secs(started),
     }))
+}
+
+/// The databases `instance.create` attaches, read and checked before its order.
+struct Attachments {
+    /// The order's `attachments`: every key to write in `.env` and the container's whole access; null for none.
+    /// Secrets.
+    order: Value,
+    /// What the Gateway stores once the node made the container: each attachment and the `.env` values.
+    targets: Vec<(String, i64)>,
+    values: Map<String, Value>,
+    /// One summary per attachment, key names only.
+    summaries: Vec<Value>,
+}
+
+impl Attachments {
+    /// Records the attachments and stores their values in one transaction, as `instance:database:add` does. A repeat
+    /// changes nothing.
+    async fn record(&self, id: i64) -> Result<(), String> {
+        if self.targets.is_empty() {
+            return Ok(());
+        }
+        laravel::db::transaction(async |_| {
+            let now = Utc::now();
+            for (prefix, connection_id) in &self.targets {
+                ddb::set_target(id, prefix, *connection_id, now).await?;
+            }
+            let mut env = idb::get(id)
+                .await?
+                .ok_or_else(|| laravel::Error::msg(format!("instance {id} was removed")))?
+                .environment;
+            env.extend(self.values.clone());
+            idb::set_environment(id, &env, now).await
+        })
+        .await
+        .map_err(db_err)
+    }
+}
+
+/// Reads each database the create attaches and its server, and works out what the node writes before the setup steps:
+/// each database's keys in `.env` and the container's access to every attached server.
+async fn plan_attachments(
+    state: &AppState,
+    i: &Instance,
+    databases: &[AttachDatabase],
+) -> Result<Attachments, String> {
+    let mut out = Attachments {
+        order: Value::Null,
+        targets: Vec::new(),
+        values: Map::new(),
+        summaries: Vec::new(),
+    };
+    if databases.is_empty() {
+        return Ok(out);
+    }
+    let mut prefixes: Vec<String> = ddb::targets(i.id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|t| t.prefix)
+        .collect();
+    for spec in databases {
+        let d = ddb::get_database(&spec.slug)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| format!("database {} was removed", spec.slug))?;
+        if d.status != "active" {
+            return Err(format!(
+                "operation.target_busy: database {} is {}",
+                d.slug, d.status
+            ));
+        }
+        let server = ddb::get_server_by_id(d.server_id)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| format!("database {} has no server", d.slug))?;
+        let host = attach::server_address(
+            &i.node,
+            &server.node,
+            server.address.as_deref(),
+            server.bridge_address.as_deref(),
+        )
+        .ok_or_else(|| {
+            format!(
+                "database.network_unavailable: database server {} records no reachable address",
+                server.slug
+            )
+        })?;
+        out.values
+            .extend(attach::database_values(&spec.prefix, &d, &server, host));
+        if !prefixes.contains(&spec.prefix) {
+            prefixes.push(spec.prefix.clone());
+        }
+        out.targets.push((spec.prefix.clone(), d.id));
+        out.summaries.push(json!({
+            "instance_id": i.id,
+            "slug": d.slug,
+            "prefix": spec.prefix,
+            "keys": attach::database_keys(&spec.prefix),
+            "host": host.to_string(),
+            "port": server.port,
+            "operation": "attach",
+        }));
+    }
+    let mut env = i.environment.clone();
+    env.extend(out.values.clone());
+    let access = attach::access(&i.node, &prefixes, &env, None, &state.domain_suffix);
+    let environment: Vec<Value> = out
+        .values
+        .iter()
+        .map(|(k, v)| json!({"key": k, "value": render_value(v)}))
+        .collect();
+    out.order = json!({"environment": environment, "access": access});
+    Ok(out)
 }
 
 /// What `instance.create` sends for the Instance's Conn Server: the node address and port reserved at admission, the

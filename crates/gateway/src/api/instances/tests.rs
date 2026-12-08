@@ -1370,20 +1370,43 @@ async fn create_instance_attaches_requested_databases_and_validates_inputs(app: 
     let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
 
+    // The databases travel in the create order, which writes them before the setup steps; no attach follows it.
     let runs = agent.runs();
-    let create_idx = runs
+    assert!(
+        !runs
+            .iter()
+            .any(|r| r.kind == orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT),
+        "{runs:?}"
+    );
+    let create = runs
         .iter()
-        .position(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
+        .find(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
         .expect("instance.create ran");
-    let attaches: Vec<_> = runs
+    let keys: Vec<(&str, &str)> = create.params["attachments"]["environment"]
+        .as_array()
+        .unwrap()
         .iter()
-        .enumerate()
-        .filter(|(_, r)| r.kind == orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT)
+        .map(|kv| (kv["key"].as_str().unwrap(), kv["value"].as_str().unwrap()))
         .collect();
-    assert_eq!(attaches.len(), 2, "{runs:?}");
-    assert!(attaches[0].0 > create_idx && attaches[1].0 > create_idx);
-    assert!(attaches[0].1.order.ends_with(".attach-db-0"));
-    assert!(attaches[1].1.order.ends_with(".attach-db-1"));
+    assert!(
+        keys.contains(&("DB_PASSWORD", "main-db-secret")),
+        "{keys:?}"
+    );
+    assert!(keys.contains(&("DB_HOST", "10.44.0.6")), "{keys:?}");
+    assert!(
+        keys.contains(&("ANALYTICS_PASSWORD", "analytics-db-secret")),
+        "{keys:?}"
+    );
+    assert_eq!(
+        create.params["attachments"]["access"]["endpoints"],
+        json!([{"address": "10.44.0.6", "port": 5432}])
+    );
+    assert!(create.params["steps"].is_array());
+    assert_eq!(
+        done["result"]["databases"].as_array().unwrap().len(),
+        2,
+        "{done}"
+    );
 
     let inst = idb::by_name(
         db::projects::get_project("shop").await.unwrap().unwrap().id,
@@ -1406,6 +1429,35 @@ async fn create_instance_attaches_requested_databases_and_validates_inputs(app: 
     );
     crate::api::tests::assert_operations_hold_none_of(&["main-db-secret", "analytics-db-secret"])
         .await;
+}
+
+/// A create without databases sends no attachments, so the node neither attaches nor detaches around the seed.
+#[laravel::test(app = attach_on_create_app)]
+async fn create_without_databases_sends_no_attachments(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes().await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    db::record_heartbeat("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    project(&s, "shop", "laravel-app").await;
+    let (st, res) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "default"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let create = agent
+        .runs()
+        .into_iter()
+        .find(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
+        .expect("instance.create ran");
+    assert!(create.params["attachments"].is_null(), "{}", create.params);
 }
 
 /// A copy keeps a Project process stopped that is stopped on purpose on its default, as Orbit's `desiredFor`: its

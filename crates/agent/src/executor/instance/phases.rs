@@ -98,6 +98,14 @@ pub trait Machine {
     /// Sets up the container's mail path to the node's Mailpit and, by the Project's mail setting, the stock mailer
     /// line. Answers `{proxy, mailer}`.
     fn set_up_mail(&mut self) -> Result<Value, String>;
+    /// Gives the container the databases the create attaches: their access and their keys in `.env`, and Laravel's
+    /// cached configuration back when [`Machine::detach`] took it. A repeat changes nothing. Answers what changed, by
+    /// key name.
+    fn attach(&mut self) -> Result<Value, String>;
+    /// Takes the create's attachments out of the container again: their keys from `.env`, Laravel's cached
+    /// configuration, which holds their values, and their access. The seed is taken in between, so it holds no live
+    /// credential.
+    fn detach(&mut self) -> Result<(), String>;
 
     /// Fetches the branch into the mirror; with `wanted`, checks that the commit is on its first-parent chain.
     fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String>;
@@ -195,9 +203,12 @@ pub struct CreatePlan<'a> {
     pub steps: &'a [Step],
     /// A Project's default takes its seed.
     pub seed: bool,
+    /// The create attaches databases: they reach the container before the setup steps and stay out of the seed.
+    pub attachments: bool,
 }
 
-/// `instance.create`: container, checkout, `.env`, setup steps, Processes, start and, for a default, the seed.
+/// `instance.create`: container, checkout, `.env`, the attached databases, setup steps, Processes, start and, for a
+/// default, the seed, which holds none of the attachments.
 pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, String> {
     let mut phases = Phases::default();
     let from = phases.run("container", || {
@@ -230,12 +241,18 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
     let environment = phases.run("environment", || m.write_env().map(Outcome::Done))?;
     // Before the setup steps, so a step that sends mail reaches Mailpit; it converges on every run.
     let mail = phases.run("mail", || m.set_up_mail().map(Outcome::Done))?;
+    // Before the setup steps, so a step such as `php artisan migrate` runs against the attached database.
+    let attached = if plan.attachments {
+        Some(phases.run("attach", || m.attach().map(Outcome::Done))?)
+    } else {
+        None
+    };
     let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
     let conn = phases.run("conn", || m.start_conn().map(Outcome::Done))?;
     let seed = if plan.seed {
-        Some(phases.run("seed", || seed(m, &commit, false))?)
+        Some(phases.run("seed", || seed(m, &commit, false, plan.attachments))?)
     } else {
         None
     };
@@ -247,6 +264,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
         "commit": commit,
         "environment": environment,
         "mail": mail,
+        "attached": attached,
         "steps": steps,
         "processes": installed,
         "units": started["units"],
@@ -370,7 +388,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Stri
     let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
     // Before the seed: a deploy whose units fail never replaces the seed (Orbit's chart checks after it).
     phases.run("check", || m.check(&commit).map(Outcome::Done))?;
-    let seed = phases.run("seed", || seed(m, &commit, true))?;
+    let seed = phases.run("seed", || seed(m, &commit, true, false))?;
     Ok(json!({
         "deployed": true,
         "commit": commit,
@@ -469,7 +487,14 @@ fn steps(
 /// `next-<commit>` until it is whole, then the old one of that name goes and the new one takes the name, so a failed take
 /// never leaves half a seed and never removes the old one. A `next-` an earlier run left whole takes the name first.
 /// `retake` takes a new seed although `seed-<commit>` exists (every deploy); a create keeps it. Older seeds go last.
-fn seed(m: &mut impl Machine, commit: &str, retake: bool) -> Result<Outcome<Value>, String> {
+/// `detach` takes the create's attachments out for the snapshot ([`Machine::detach`]) and gives them back before any
+/// unit starts again.
+fn seed(
+    m: &mut impl Machine,
+    commit: &str,
+    retake: bool,
+    detach: bool,
+) -> Result<Outcome<Value>, String> {
     let seed = format!("seed-{commit}");
     let next = format!("next-{commit}");
     let mut names = m.snapshots()?;
@@ -489,25 +514,34 @@ fn seed(m: &mut impl Machine, commit: &str, retake: bool) -> Result<Outcome<Valu
     let take = !finished_earlier && (retake || !names.contains(&seed));
     if take {
         let units = m.stop_units()?;
-        let taken = m
-            .write_manifest(commit)
+        let taken = (if detach { m.detach() } else { Ok(()) })
+            .and_then(|()| m.write_manifest(commit))
             .and_then(|()| m.snapshot_create(&next));
+        // The attachments come back whatever the take did, before any unit starts again.
+        let back = if detach { m.attach().map(drop) } else { Ok(()) };
         if let Err(e) = taken {
             // Only what this take made goes; every older seed stays for the clones.
             let _ = m.snapshot_delete(&next);
-            let resumed = m.resume_units(&units);
             let old = if names.iter().any(|n| n.starts_with("seed-")) {
                 " The old seed stays."
             } else {
                 ""
             };
-            return Err(match resumed {
+            if let Err(b) = back {
+                return Err(format!(
+                    "instance.container_seed_failed: {e}.{old} Attaching the databases again failed too: {b}"
+                ));
+            }
+            return Err(match m.resume_units(&units) {
                 Ok(()) => format!("instance.container_seed_failed: {e}.{old}"),
                 Err(r) => format!(
                     "instance.container_seed_failed: {e}.{old} Starting the units again failed too: {r}"
                 ),
             });
         }
+        back.map_err(|e| {
+            format!("instance.container_seed_failed: attaching the databases again failed: {e}")
+        })?;
         let named = (if names.contains(&seed) {
             m.snapshot_delete(&seed)
         } else {
@@ -558,6 +592,12 @@ mod tests {
         lease: String,
         /// The address its NIC reserves.
         pinned: Option<String>,
+        /// The create's attachments are in the container: their `.env` keys and access.
+        attached: bool,
+        /// Whether the attachments were in the container when each setup step ran.
+        steps_attached: Vec<bool>,
+        /// Whether the attachments were in the container when each snapshot was taken.
+        snapshots_attached: Vec<bool>,
         fail_at: Option<String>,
         calls: Vec<String>,
     }
@@ -629,6 +669,16 @@ mod tests {
             self.call("set_up_mail")?;
             Ok(json!({"proxy": {"status": "applied"}}))
         }
+        fn attach(&mut self) -> Result<Value, String> {
+            self.call("attach")?;
+            self.attached = true;
+            Ok(json!({"environment": {"added": ["DB_PASSWORD"]}}))
+        }
+        fn detach(&mut self) -> Result<(), String> {
+            self.call("detach")?;
+            self.attached = false;
+            Ok(())
+        }
         fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
             self.call("fetch")?;
             Ok(wanted.unwrap_or(&self.origin).to_owned())
@@ -677,7 +727,9 @@ mod tests {
             Ok(())
         }
         fn run_step(&mut self, step: &Step) -> Result<(), String> {
-            self.call(&format!("step:{}", step.name))
+            self.call(&format!("step:{}", step.name))?;
+            self.steps_attached.push(self.attached);
+            Ok(())
         }
         fn install_processes(&mut self) -> Result<Value, String> {
             self.call("install_processes")?;
@@ -715,6 +767,7 @@ mod tests {
         fn snapshot_create(&mut self, name: &str) -> Result<(), String> {
             self.call(&format!("snapshot_create:{name}"))?;
             self.snapshots.push(name.into());
+            self.snapshots_attached.push(self.attached);
             Ok(())
         }
         fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
@@ -776,7 +829,114 @@ mod tests {
             instance_id: 3,
             steps,
             seed: true,
+            attachments: false,
         }
+    }
+
+    fn attaching(steps: &[Step]) -> CreatePlan<'_> {
+        CreatePlan {
+            attachments: true,
+            ..plan(steps)
+        }
+    }
+
+    /// The attached databases reach the container before the setup steps, so `php artisan migrate` runs against them;
+    /// the seed is taken with them out and they come back before the units start again.
+    #[test]
+    fn a_create_attaches_before_the_steps_and_seeds_without_the_attachments() {
+        let steps = steps();
+        let mut m = fresh();
+        let out = create(&mut m, &attaching(&steps)).unwrap();
+        assert_eq!(m.steps_attached, [true, true, true]);
+        assert_eq!(m.snapshots_attached, [false]);
+        assert!(m.attached);
+        assert_eq!(
+            out["attached"]["environment"]["added"],
+            json!(["DB_PASSWORD"])
+        );
+        assert_eq!(out["phases"]["attach"]["state"], "done");
+        assert_eq!(
+            m.calls,
+            [
+                "make_container",
+                "start_container",
+                "own_access",
+                "first_checkout",
+                "write_env",
+                "set_up_mail",
+                "attach",
+                "step:composer",
+                "step:npm",
+                "step:migrate",
+                "install_processes",
+                "start_units",
+                "start_conn",
+                "stop_units",
+                "detach",
+                "write_manifest",
+                "snapshot_create:next-c1",
+                "attach",
+                "snapshot_rename:next-c1:seed-c1",
+                "resume_units",
+            ]
+        );
+    }
+
+    /// The order comes back after the agent died while attaching: the attach runs again and the steps still see it.
+    #[test]
+    fn a_redelivered_create_attaches_again_before_the_steps() {
+        let steps = steps();
+        let mut m = fresh();
+        m.fail_at = Some("attach".into());
+        let err = create(&mut m, &attaching(&steps)).unwrap_err();
+        assert!(err.starts_with("attach: attach broke"), "{err}");
+        assert!(m.steps_attached.is_empty());
+        m.calls.clear();
+        create(&mut m, &attaching(&steps)).unwrap();
+        assert_eq!(m.steps_attached, [true, true, true]);
+        assert_eq!(m.snapshots_attached, [false]);
+        assert!(m.attached);
+    }
+
+    /// A take that fails gives the attachments back before the units start again; a later run takes the seed clean.
+    #[test]
+    fn a_failed_seed_take_attaches_again() {
+        let steps = steps();
+        let mut m = fresh();
+        m.fail_at = Some("snapshot_create:next-c1".into());
+        let err = create(&mut m, &attaching(&steps)).unwrap_err();
+        assert!(err.contains("instance.container_seed_failed"), "{err}");
+        assert!(m.attached && m.units_active);
+        let tail: Vec<&str> = m
+            .calls
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                "snapshot_create:next-c1",
+                "attach",
+                "snapshot_delete:next-c1",
+                "resume_units"
+            ]
+        );
+        create(&mut m, &attaching(&steps)).unwrap();
+        assert_eq!(m.snapshots, ["seed-c1"]);
+        assert_eq!(m.snapshots_attached, [false]);
+    }
+
+    /// Without attachments the create neither attaches nor detaches.
+    #[test]
+    fn a_create_without_attachments_never_attaches() {
+        let steps = steps();
+        let mut m = fresh();
+        let out = create(&mut m, &plan(&steps)).unwrap();
+        assert!(out["attached"].is_null());
+        assert!(!m.calls.iter().any(|c| c == "attach" || c == "detach"));
     }
 
     #[test]
@@ -975,7 +1135,7 @@ mod tests {
         let mut m = fresh();
         m.snapshots = vec!["seed-c0".into()];
         m.fail_at = Some("snapshot_create:next-c1".into());
-        let err = match seed(&mut m, "c1", true) {
+        let err = match seed(&mut m, "c1", true, false) {
             Err(e) => e,
             Ok(_) => panic!("the take failed"),
         };

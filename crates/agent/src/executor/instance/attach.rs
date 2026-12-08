@@ -23,6 +23,8 @@ use std::net::Ipv4Addr;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use sha2::{Digest as _, Sha256};
+
 use super::incus;
 use super::incus::{exec, push_file};
 use super::release;
@@ -224,40 +226,124 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
 
     let reached = converge(s, p.instance_id, &project, &name, &p.access)?;
 
-    let file = format!("{}/.env", p.application);
-    let (bytes, owner) = incus::pull_file(&project, &name, &file)
-        .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?
-        .ok_or_else(|| format!("env.configuration_invalid: {file} is missing"))?;
-    let (changed, report) = dotenv_edit(&bytes, &p.environment.set, &p.environment.remove)
-        .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?;
+    let (changed, report) = edit_env(
+        &project,
+        &name,
+        &p.application,
+        &p.environment.set,
+        &p.environment.remove,
+    )?;
     let mut restarted = Vec::new();
-    if let Some(content) = &changed {
-        push_file(
-            &project,
-            &name,
-            &file,
-            owner.uid,
-            owner.gid,
-            &owner.mode,
-            content,
-        )?;
+    if changed {
         restarted = refresh(s, &project, &name, &p.application)?;
     } else if reached.proxy {
         restarted =
             egress::refresh_container_units(&s.prefix, &s.conn_deferrals(), &project, &name)?;
     }
     let mut environment = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-    environment["status"] = json!(if changed.is_some() {
-        "changed"
-    } else {
-        "unchanged"
-    });
+    environment["status"] = json!(if changed { "changed" } else { "unchanged" });
     Ok(json!({
         "environment": environment,
         "access": {"changed": reached.changed(), "acl": reached.acl, "hosts": reached.hosts,
             "trust": reached.trust, "proxy": reached.proxy, "endpoints": p.access.endpoints.len()},
         "restarted": restarted,
     }))
+}
+
+/// Edits the container's `.env` in `application` with Orbit's `.env` editor and writes it back when it changed, keeping
+/// its owner and mode. Answers whether it changed and what changed, by key name.
+fn edit_env(
+    project: &str,
+    name: &str,
+    application: &str,
+    set: &[Pair],
+    remove: &[Written],
+) -> Result<(bool, orbit_host::DotenvReport), String> {
+    let file = format!("{application}/.env");
+    let (bytes, owner) = incus::pull_file(project, name, &file)
+        .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?
+        .ok_or_else(|| format!("env.configuration_invalid: {file} is missing"))?;
+    let (changed, report) = dotenv_edit(&bytes, set, remove)
+        .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?;
+    if let Some(content) = &changed {
+        push_file(
+            project,
+            name,
+            &file,
+            owner.uid,
+            owner.gid,
+            &owner.mode,
+            content,
+        )?;
+    }
+    Ok((changed.is_some(), report))
+}
+
+/// The databases `instance.create` attaches: their keys in `.env` and the container's access. They reach the
+/// development container before its setup steps ([`apply`]) and stay out of its seed ([`withdraw`]).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Attachments {
+    /// Keys to write. Their values are secrets.
+    environment: Vec<Pair>,
+    access: Access,
+}
+
+impl Attachments {
+    /// The keys' shape and the access, before the container.
+    pub(super) fn check(&self) -> Result<(), String> {
+        dotenv_check(&self.environment, &[])?;
+        check(&self.access)
+    }
+
+    /// The lines [`apply`] wrote, as [`dotenv_edit`] removes them: a line changed since stays.
+    fn written(&self) -> Vec<Written> {
+        self.environment
+            .iter()
+            .map(|p| Written {
+                key: p.key.clone(),
+                fingerprint: format!(
+                    "{:x}",
+                    Sha256::digest(format!("{}={}", p.key, p.value).as_bytes())
+                ),
+            })
+            .collect()
+    }
+}
+
+/// Gives the development container `name` the attachments: its access, then their keys in `.env`. A repeat changes
+/// nothing. Answers what changed, by key name.
+pub(super) fn apply(
+    s: &Settings,
+    instance_id: u64,
+    name: &str,
+    application: &str,
+    a: &Attachments,
+) -> Result<Value, String> {
+    let project = project(s);
+    let reached = converge(s, instance_id, &project, name, &a.access)?;
+    let (changed, report) = edit_env(&project, name, application, &a.environment, &[])?;
+    let mut environment = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    environment["status"] = json!(if changed { "changed" } else { "unchanged" });
+    Ok(json!({
+        "environment": environment,
+        "access": {"changed": reached.changed(), "acl": reached.acl, "hosts": reached.hosts,
+            "trust": reached.trust, "proxy": reached.proxy, "endpoints": a.access.endpoints.len()},
+    }))
+}
+
+/// Takes the attachments out of the development container `name` again: the lines [`apply`] wrote leave `.env`, and
+/// its access allows nothing, as a new Instance's.
+pub(super) fn withdraw(
+    s: &Settings,
+    instance_id: u64,
+    name: &str,
+    application: &str,
+    a: &Attachments,
+) -> Result<(), String> {
+    let project = project(s);
+    edit_env(&project, name, application, &[], &a.written())?;
+    converge(s, instance_id, &project, name, &Access::default()).map(drop)
 }
 
 /// The order for the Instance's own ACL with one rule per attached server. With none it stays, allowing nothing: every
@@ -422,6 +508,35 @@ mod tests {
     use super::*;
 
     const PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+
+    /// The lines a create's attachments wrote are found again by the Gateway's fingerprint of `KEY=value`, so the
+    /// seed's withdraw removes exactly them.
+    #[test]
+    fn attachments_remove_the_lines_they_wrote() {
+        let a: Attachments = serde_json::from_value(json!({
+            "environment": [{"key": "DB_PASSWORD", "value": "s3cret"}, {"key": "DB_PORT", "value": "5432"}],
+            "access": {"endpoints": [{"address": "10.253.0.1", "port": 5432}]},
+        }))
+        .unwrap();
+        a.check().unwrap();
+        let file = b"APP_NAME=Shop\n";
+        let (with, _) = dotenv_edit(file, &a.environment, &[]).unwrap();
+        let with = with.unwrap();
+        assert!(String::from_utf8_lossy(&with).contains("DB_PASSWORD=s3cret"));
+        let (without, report) = dotenv_edit(&with, &[], &a.written()).unwrap();
+        let without = String::from_utf8(without.unwrap()).unwrap();
+        assert!(
+            !without.contains("s3cret") && !without.contains("DB_"),
+            "{without}"
+        );
+        assert_eq!(report.removed, ["DB_PASSWORD", "DB_PORT"]);
+        let bad: Attachments = serde_json::from_value(json!({
+            "environment": [{"key": "DB_PASSWORD", "value": "a\nb"}],
+            "access": {},
+        }))
+        .unwrap();
+        assert!(bad.check().is_err());
+    }
 
     #[test]
     fn access_is_checked_before_the_container() {

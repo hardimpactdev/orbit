@@ -1699,27 +1699,6 @@ mod resume_tests {
         }
     }
 
-    /// The longest attach step of `instance:create` still makes an order id the agent accepts.
-    #[tokio::test]
-    async fn every_attach_step_makes_a_valid_order_id() {
-        let operation = Uuid::new_v4();
-        STEPS
-            .scope(
-                Steps {
-                    operation,
-                    sent: Mutex::default(),
-                },
-                async move {
-                    let id = step_order_id(
-                        action::INSTANCE_CONNECTION_ENVIRONMENT,
-                        &format!("attach-db-{}", usize::MAX),
-                    );
-                    assert!(orbit_proto::is_order_id(&id), "{id}");
-                },
-            )
-            .await;
-    }
-
     fn op(kind: &str, input: Value) -> Operation {
         Operation {
             id: Uuid::new_v4(),

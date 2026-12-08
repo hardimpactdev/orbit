@@ -1936,7 +1936,7 @@
                   "databases": {
                     "type": "array",
                     "maxItems": 16,
-                    "description": "Optional list of active database connections to attach during `instance.create`, writing `.env` keys and opening the container's network ACL inside the same resumable Operation. Each entry is a database slug string (using prefix `DB`) or `{ \"slug\": \"...\", \"prefix\": \"...\" }`.",
+                    "description": "Optional list of active database connections that `instance.create` attaches before the setup steps run, writing `.env` keys and opening the container's network ACL. A `default`'s seed is taken without them, so it holds no live database credential. Each entry is a database slug string (using prefix `DB`) or `{ \"slug\": \"...\", \"prefix\": \"...\" }`.",
                     "items": {
                       "oneOf": [
                         {

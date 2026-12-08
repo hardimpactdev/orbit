@@ -66,6 +66,9 @@ struct CreateParams {
     application: String,
     /// The `.env` the Gateway rendered and how it merges into the file already there. Secrets.
     environment: Environment,
+    /// The databases the create attaches, before the setup steps run; none attaches nothing. Secrets.
+    #[serde(default)]
+    attachments: Option<super::attach::Attachments>,
     #[serde(default)]
     steps: Vec<Step>,
     /// FrankenPHP's root and application folder; none for a Project that serves no web.
@@ -179,6 +182,9 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     check_steps(&p.steps)?;
     check_web(p.web.as_ref())?;
     p.conn.check()?;
+    if let Some(a) = &p.attachments {
+        a.check()?;
+    }
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
     m.token = p.github_token;
     m.conn = Some(p.conn);
@@ -194,7 +200,9 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
         instance_id: p.instance_id,
         steps: &p.steps,
         seed: p.seed,
+        attachments: p.attachments.is_some(),
     };
+    m.attachments = p.attachments;
     let mut out = phases::create(&mut m, &plan)?;
     out["container"] = json!(m.name);
     Ok(out)
@@ -317,6 +325,11 @@ struct Container<'a> {
     mail: mail::Mail,
     /// A create's Conn Server.
     conn: Option<super::conn::Conn>,
+    /// The databases a create attaches.
+    attachments: Option<super::attach::Attachments>,
+    /// Laravel's cached configuration while [`Machine::detach`] holds it out of the container: it holds the
+    /// attachments' values.
+    config_cache: Option<(Vec<u8>, incus::Owner)>,
 }
 
 impl<'a> Container<'a> {
@@ -340,7 +353,14 @@ impl<'a> Container<'a> {
             units: Vec::new(),
             mail: mail::Mail::default(),
             conn: None,
+            attachments: None,
+            config_cache: None,
         }
+    }
+
+    /// Laravel's cached configuration in the application folder.
+    fn config_cache_path(&self) -> String {
+        format!("{}/bootstrap/cache/config.php", self.application)
     }
 
     fn branch(&self) -> Result<&str, String> {
@@ -778,6 +798,40 @@ impl Machine for Container<'_> {
             self.mail,
         )
         .map(|(mail, _)| mail)
+    }
+
+    fn attach(&mut self) -> Result<Value, String> {
+        let a = self
+            .attachments
+            .as_ref()
+            .ok_or("the create attaches no database")?;
+        let out = super::attach::apply(&self.ctx.roles, self.id, &self.name, &self.application, a)?;
+        if let Some((bytes, owner)) = self.config_cache.take() {
+            incus::push_file(
+                &self.project,
+                &self.name,
+                &self.config_cache_path(),
+                owner.uid,
+                owner.gid,
+                &owner.mode,
+                &bytes,
+            )?;
+        }
+        Ok(out)
+    }
+
+    fn detach(&mut self) -> Result<(), String> {
+        let a = self
+            .attachments
+            .as_ref()
+            .ok_or("the create attaches no database")?;
+        super::attach::withdraw(&self.ctx.roles, self.id, &self.name, &self.application, a)?;
+        let cache = self.config_cache_path();
+        if let Some(held) = incus::pull_file(&self.project, &self.name, &cache)? {
+            exec(&self.project, &self.name, 30, &["rm", "-f", "--", &cache])?;
+            self.config_cache = Some(held);
+        }
+        Ok(())
     }
 
     fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
@@ -1287,6 +1341,12 @@ mod tests {
         }
         fn set_up_mail(&mut self) -> Result<Value, String> {
             Ok(json!({}))
+        }
+        fn attach(&mut self) -> Result<Value, String> {
+            unreachable!("deploy tests attach nothing")
+        }
+        fn detach(&mut self) -> Result<(), String> {
+            unreachable!("deploy tests attach nothing")
         }
         fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
             let Some(wanted) = wanted else {
