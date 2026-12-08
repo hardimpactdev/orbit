@@ -3656,7 +3656,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "systemd only."
+                    "description": "systemd only. `null` on an Instance Process runs it in the Instance's application folder again."
                   },
                   "environment": {
                     "type": "object",
