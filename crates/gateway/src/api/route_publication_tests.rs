@@ -778,6 +778,110 @@ fn instance_operations_that_converge_caddy_hold_route_publication_until_finished
     }));
 }
 
+/// A deploy holds no Route publication for its run: while the agent still deploys, an Instance
+/// create with a Route and a Route converge on the same node are admitted.
+#[test]
+fn a_long_deploy_does_not_hold_route_publication_on_its_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    // Each created container gets its own name and address.
+    let agent = Agent::new(|kind, params| {
+        if kind == action::INSTANCE_CREATE {
+            let id = params["instance_id"].as_i64().unwrap_or(0);
+            return Ok(json!({
+                "container": format!("instance-{id}"),
+                "address": format!("10.253.0.{}", 10 + id),
+                "branch": "main",
+                "commit": "abc1234",
+                "conn": {"environment_id": format!("env-{id}")},
+                "volume": format!("vol-{id}"),
+            }));
+        }
+        instance_agent_answer(kind, params)
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        online_node(&agent, "dev", "10.0.0.5", &["app-dev"]).await;
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "slug": "shop",
+                "type": "laravel-app",
+                "repository_url": "https://github.com/acme/shop.git",
+                "root": "public",
+                "default_branch": "main",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{res}");
+        let (st, op) = call(
+            &s,
+            Method::POST,
+            "/api/v1/instances",
+            Some(json!({"project": "shop", "node": "dev", "name": "default", "domain": "shop.orbit"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{op}");
+        let dev_id = op["data"]["input"]["instance_id"].as_i64().unwrap();
+        let done = finished(&s, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "slug": "blog",
+                "type": "laravel-app",
+                "repository_url": "https://github.com/acme/blog.git",
+                "root": "public",
+                "default_branch": "main",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{res}");
+        agent.hold_kind(action::INSTANCE_DEPLOY);
+        let (st, deploy) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{dev_id}/deploy"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{deploy}");
+        wait_pending(&agent, 1).await;
+
+        let (st, create) = call(
+            &s,
+            Method::POST,
+            "/api/v1/instances",
+            Some(json!({"project": "blog", "node": "dev", "name": "default", "domain": "blog.orbit"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{create}");
+        let done = finished(&s, create["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let (st, converge) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes/converge",
+            Some(json!({"node": "dev"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{converge}");
+        let done = finished(&s, converge["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(agent.pending_count(), 1, "the deploy is still running");
+        s.bus.release_held();
+        let done = finished(&s, deploy["data"]["id"].as_str().unwrap()).await;
+        assert_ne!(done["status"], "running", "{done}");
+    }));
+}
+
 /// On Gateway restart, `operations::resume` reclaims the per-node Route publication hold for
 /// running Route operations and Route-publishing Instance operations so concurrent requests
 /// answer 409 `route.publication_held` until the resumed job completes.
@@ -1665,8 +1769,8 @@ fn dev_server_destroy_respects_route_hold_keeps_row_on_failure_and_resumes_conve
         )
         .await
         .unwrap();
-        // While this process.destroy runs, route:create on `dev` must be refused with route.publication_held.
-        assert!(rdb::has_running_publication("dev").await.unwrap());
+        // A running process.destroy holds `dev` only while its own converge runs.
+        assert!(!rdb::has_running_publication("dev").await.unwrap());
         crate::operations::resume(&s).await.unwrap();
         let resumed = finished(&s, &op.id.to_string()).await;
         assert_eq!(resumed["status"], "succeeded", "{resumed}");
@@ -1855,7 +1959,7 @@ fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and
         )
         .await
         .unwrap();
-        assert!(rdb::has_running_publication("dev").await.unwrap());
+        assert!(!rdb::has_running_publication("dev").await.unwrap());
         crate::operations::resume(&s).await.unwrap();
         let resumed = finished(&s, &resume_op.id.to_string()).await;
         assert_eq!(resumed["status"], "succeeded", "{resumed}");

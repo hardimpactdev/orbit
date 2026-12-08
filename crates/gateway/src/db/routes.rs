@@ -219,15 +219,18 @@ pub async fn delete(id: i64) -> Result<()> {
 
 /// Whether a running Operation already holds Route publication on `node`:
 /// any Route-family Operation on `node`, `instance.clone` on `node`, `instance.create` on `node`
-/// that reserved a Route, `instance.destroy` on `node` with a pending/active/removing Route,
-/// `instance.deploy` or `process.destroy` on `node` for an Instance with an active Route, or
+/// that reserved a Route, `instance.destroy` on `node` with a pending/active/removing Route, or
 /// `instance.transfer` whose source or destination is `node`.
+///
+/// `instance.deploy`, `process.destroy` and Process start and stop never hold the node for their
+/// whole run: they converge Caddy through `api::routes::converge_held_step`, which holds the node
+/// only while that converge runs.
 pub async fn has_running_publication(node: &str) -> Result<bool> {
     has_running_publication_except(node, None).await
 }
 
-/// Same as [`has_running_publication`], ignoring Operation `except` when given (so an in-flight
-/// out-of-band converge such as `instance.deploy` or `process.destroy` does not block itself).
+/// Same as [`has_running_publication`], ignoring Operation `except` when given (so a running
+/// Operation that converges Caddy does not block itself).
 pub async fn has_running_publication_except(
     node: &str,
     except: Option<uuid::Uuid>,
@@ -245,9 +248,6 @@ pub async fn has_running_publication_except(
              OR (kind = 'instance.destroy' AND node = ?1
                  AND EXISTS (SELECT 1 FROM routes r WHERE r.instance_id = json_extract(operations.params, '$.instance_id')
                              AND r.status IN ('pending', 'active', 'removing')))
-             OR (kind IN ('instance.deploy', 'process.destroy') AND node = ?1
-                 AND EXISTS (SELECT 1 FROM routes r WHERE r.instance_id = json_extract(operations.params, '$.instance_id')
-                             AND r.status = 'active'))
              OR (kind = 'instance.transfer'
                  AND (node = ?1 OR json_extract(operations.params, '$.destination') = ?1))
            )
@@ -390,32 +390,13 @@ mod tests {
         assert!(!has_running_publication("n1").await.unwrap());
         finish(destroy_op).await;
 
-        // instance.deploy and process.destroy hold only when the Instance has an active Route,
-        // and `has_running_publication_except` ignores the caller's own Operation.
+        // instance.deploy and process.destroy never hold the node for their run, even with an
+        // active Route: they hold it only while their own converge runs.
+        set_status(route_id, "active", now).await.unwrap();
         for kind in ["instance.deploy", "process.destroy"] {
-            set_status(route_id, "pending", now).await.unwrap();
             let op_id = record_running("n1", kind, serde_json::json!({"instance_id": 10})).await;
-            assert!(
-                !has_running_publication("n1").await.unwrap(),
-                "{kind} pending"
-            );
-            set_status(route_id, "active", now).await.unwrap();
-            assert!(
-                has_running_publication("n1").await.unwrap(),
-                "{kind} active"
-            );
-            assert!(
-                !has_running_publication_except("n1", Some(op_id))
-                    .await
-                    .unwrap(),
-                "{kind} except self"
-            );
-            assert!(
-                !has_running_publication("n2").await.unwrap(),
-                "{kind} other node"
-            );
+            assert!(!has_running_publication("n1").await.unwrap(), "{kind}");
             finish(op_id).await;
-            assert!(!has_running_publication("n1").await.unwrap(), "{kind} done");
         }
     }
 }
