@@ -910,8 +910,13 @@ mod unit {
             .iter()
             .all(|(key, _)| !key.to_ascii_lowercase().contains("header")
                 && !key.starts_with("GIT_CONFIG")));
+        // As every call of the crate does, Git runs in a folder of its own and looks for no repository above it: the
+        // test's own folder may be a checkout whose `.git` names a path this host lacks, and Git then stops.
+        let outside = tempfile::tempdir().expect("a folder");
         let mut fill = std::process::Command::new("/usr/bin/git")
+            .current_dir(outside.path())
             .env_clear()
+            .env("GIT_CEILING_DIRECTORIES", outside.path())
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/nonexistent")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -926,6 +931,7 @@ mod unit {
             .args(["-c", "credential.helper=", "credential", "fill"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("git");
         std::io::Write::write_all(
@@ -933,10 +939,13 @@ mod unit {
             b"protocol=https\nhost=example.com:8443\n\n",
         )
         .expect("ask");
-        let out = String::from_utf8(fill.wait_with_output().expect("answer").stdout).expect("text");
+        let answer = fill.wait_with_output().expect("answer");
+        let out = String::from_utf8(answer.stdout).expect("text");
         assert!(
             out.contains("username=x-access-token\n") && out.contains("password=s@cret\n"),
-            "{out}"
+            "{}: {out}{}",
+            answer.status,
+            String::from_utf8_lossy(&answer.stderr)
         );
         assert_eq!(
             credential.masks,
