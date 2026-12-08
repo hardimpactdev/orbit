@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
     ROLES,
     state::{DesiredTool, NodeState, STATE_FRESH_SECS},
@@ -74,6 +75,8 @@ pub struct Desired {
     /// The [`orbit_proto::pki::NodePki::digest`] the node should report, for a node that serves sites. A node whose
     /// reported `pki` differs needs its roles converged. `None` compares nothing.
     pub pki: Option<String>,
+    /// Gateway transport configuration, when planning a converge.
+    pub transport_ports: Option<TransportPorts>,
 }
 
 impl Default for Desired {
@@ -83,6 +86,7 @@ impl Default for Desired {
             tools: Vec::new(),
             role_settings: orbit_proto::RoleSettings::default().digest(),
             pki: None,
+            transport_ports: None,
         }
     }
 }
@@ -113,6 +117,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
             .collect(),
         role_settings: node.settings.digest(),
         pki: None,
+        transport_ports: None,
     }
 }
 
@@ -186,6 +191,9 @@ pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
             drift: reported.map(|r| r.drift.clone()).unwrap_or_default(),
         });
     }
+    if let Some(firewall) = observed.and_then(|state| state.firewall) {
+        out.push(firewall_item(firewall));
+    }
     for (tool, _) in &desired.tools {
         let packages = observed.and_then(|s| s.tools.get(&tool.manager));
         let installed = packages.and_then(|p| p.get(&tool.package));
@@ -200,6 +208,37 @@ pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
         });
     }
     out
+}
+
+fn firewall_item(firewall: FirewallState) -> Item {
+    let mut drift = Vec::new();
+    if firewall
+        .detected_mode
+        .is_some_and(|mode| mode != firewall.mode)
+    {
+        drift.push("firewall.mode_mismatch".into());
+    }
+    if firewall.in_sync == Some(false) {
+        drift.push("firewall.table_drifted".into());
+    }
+    let unverifiable =
+        drift.is_empty() && (firewall.detected_mode.is_none() || firewall.in_sync.is_none());
+    if firewall.detected_mode.is_none() {
+        drift.push("firewall.mode_unknown".into());
+    }
+    Item {
+        family: "firewall",
+        resource: "host".to_owned(),
+        expected: firewall
+            .detected_mode
+            .unwrap_or(firewall.mode)
+            .as_str()
+            .into(),
+        observed: Some(firewall.mode.as_str().into()),
+        matches: drift.is_empty() && !unverifiable,
+        unverifiable,
+        drift,
+    }
 }
 
 /// One word for a node: `offline` (no live presence), `drifted` (an item does not match), `unverified` (an item
@@ -226,13 +265,16 @@ pub struct Plan {
     pub roles: Vec<String>,
     /// `tool.converge` inputs of the Tools to send.
     pub tools: Vec<Value>,
+    /// Whether host firewall configuration or the live table needs converge.
+    #[serde(default)]
+    pub firewall: bool,
     /// Items that match and get no work (`role:<name>`, `tool:<manager>/<package>`).
     pub unchanged: Vec<String>,
 }
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.roles.is_empty() && self.tools.is_empty()
+        self.roles.is_empty() && self.tools.is_empty() && !self.firewall
     }
 }
 
@@ -240,7 +282,19 @@ impl Plan {
 /// or too old) every item needs work; with `full` too.
 pub fn plan(desired: &Desired, observed: Option<&NodeState>, full: bool) -> Plan {
     let observed = observed.filter(|_| !full);
-    let mut out = Plan::default();
+    let firewall = desired.transport_ports.is_some_and(|ports| {
+        observed
+            .and_then(|state| state.firewall)
+            .is_none_or(|firewall| {
+                firewall.transport_ports != Some(ports)
+                    || firewall.detected_mode.is_none()
+                    || firewall.needs_reconcile()
+            })
+    });
+    let mut out = Plan {
+        firewall,
+        ..Plan::default()
+    };
     let settings_match = |s: &NodeState| desired.settings_match(s);
     for role in ROLES
         .iter()
@@ -318,6 +372,48 @@ mod tests {
             tools: vec![tool("jq", Some("1.7")), tool("ripgrep", None)],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn firewall_mode_drift_or_changed_ports_schedule_converge_without_roles() {
+        use std::num::NonZeroU16;
+
+        use orbit_proto::firewall::PolicyMode;
+
+        let ports = TransportPorts::bootstrap(NonZeroU16::new(4253).unwrap());
+        let desired = Desired {
+            transport_ports: Some(ports),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles.clear();
+        let healthy = FirewallState {
+            mode: PolicyMode::Enforce,
+            detected_mode: Some(PolicyMode::Enforce),
+            transport_ports: Some(ports),
+            in_sync: Some(true),
+        };
+        state.firewall = Some(healthy);
+        assert!(plan(&desired, Some(&state), false).is_empty());
+
+        state.firewall = Some(FirewallState {
+            detected_mode: Some(PolicyMode::Coexist),
+            ..healthy
+        });
+        let drift = items(&desired, Some(&state));
+        assert_eq!(drift[0].family, "firewall");
+        assert_eq!(drift[0].expected, "coexist");
+        assert_eq!(drift[0].observed.as_deref(), Some("enforce"));
+        assert_eq!(drift[0].drift, ["firewall.mode_mismatch"]);
+        assert!(plan(&desired, Some(&state), false).firewall);
+
+        state.firewall = Some(FirewallState {
+            transport_ports: Some(TransportPorts::bootstrap(NonZeroU16::new(4254).unwrap())),
+            ..healthy
+        });
+        let work = plan(&desired, Some(&state), false);
+        assert!(work.firewall);
+        assert!(work.roles.is_empty());
     }
 
     #[test]

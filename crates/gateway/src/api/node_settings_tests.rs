@@ -556,6 +556,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         tools: vec![],
         role_settings: rs.digest(),
         pki: None,
+        transport_ports: None,
     };
     let mut observed = orbit_proto::state::NodeState {
         node: "beast".into(),

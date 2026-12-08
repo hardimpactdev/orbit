@@ -350,6 +350,55 @@ mod tests {
         assert!(roles.iter().all(|r| r.status == "active"), "{roles:?}");
     }
 
+    fn with_converge_agent() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"roles": {}})));
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_converge_agent)]
+    async fn changed_ports_send_node_configuration_without_reapplying_roles(app: Application) {
+        use orbit_proto::action;
+        use std::num::NonZeroU16;
+
+        let state = state(&app).await;
+        node("n1", &[("gateway", "active")]).await;
+        let agent = state.bus.agent().unwrap();
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("n1", Utc::now())
+            .await
+            .unwrap();
+        report(&state, "n1", &[("gateway", true)]).await;
+        let mut observed = state.node_states.fresh("n1", Utc::now()).unwrap();
+        observed
+            .firewall
+            .as_mut()
+            .unwrap()
+            .transport_ports
+            .as_mut()
+            .unwrap()
+            .agent_nats = NonZeroU16::new(4422).unwrap();
+        state.node_states.record(observed, Utc::now());
+
+        let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let runs = agent.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].kind, action::NODE_CONVERGE);
+        assert_eq!(runs[0].params["roles"], json!([]));
+        assert_eq!(
+            runs[0].params["transport_ports"],
+            json!(state.firewall_ports.transport())
+        );
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn a_node_that_differs_gets_work_and_full_ignores_the_state(app: Application) {
         let state = state(&app).await;
@@ -515,6 +564,8 @@ mod tests {
                  "observed": "changed", "matches": false, "unverifiable": false},
                 {"family": "role", "resource": "websocket", "expected": "in_sync",
                  "observed": "in_sync", "matches": true, "unverifiable": false},
+                {"family": "firewall", "resource": "host", "expected": "enforce",
+                 "observed": "enforce", "matches": true, "unverifiable": false},
             ])
         );
         report(&state, "n1", &[("websocket", true), ("database", true)]).await;

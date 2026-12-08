@@ -210,6 +210,16 @@ pub enum PolicyMode {
     Enforce,
 }
 
+impl PolicyMode {
+    /// The mode's name in node state and drift.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coexist => "coexist",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
 /// One public host or role port allowed by Orbit's floor in [`PolicyMode::Enforce`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ServicePort {

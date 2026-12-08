@@ -263,6 +263,7 @@ async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepar
             .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
             .collect(),
         role_settings: node.settings.digest(),
+        transport_ports: Some(state.firewall_ports.transport()),
         pki: node_pki(&node, &state.domain_suffix)
             .await?
             .map(|p| p.digest()),
@@ -331,7 +332,7 @@ async fn apply(
         out["status"] = json!("converged");
     }
     let mut role_outcomes = None;
-    if !work.roles.is_empty() {
+    if !work.roles.is_empty() || work.firewall {
         let params = role_params(target, &work.roles, full, &state.domain_suffix).await?;
         let res = send_order(
             state,
