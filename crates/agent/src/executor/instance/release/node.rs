@@ -33,7 +33,7 @@ const FLAVOR: Flavor = Flavor::Production;
 /// Each release container's identity, as Orbit's `user.orbit.release.*` keys.
 const KEY: &str = "user.orbit.release.";
 /// Where the shared volume is mounted in every release container.
-const SHARED: &str = "/srv/shared";
+pub const SHARED: &str = "/srv/shared";
 /// The answer of a production Route before its first release.
 const UNAVAILABLE: &str = "respond \"Orbit Route unavailable\" 503\n";
 
@@ -640,7 +640,7 @@ impl<'a> Node<'a> {
                 limits::UNIT_CHECK.as_secs(),
                 &["systemctl", "is-active", unit],
             )
-                .is_ok_and(|o| o.trim() == "active");
+            .is_ok_and(|o| o.trim() == "active");
             if !active {
                 continue;
             }
@@ -650,7 +650,7 @@ impl<'a> Node<'a> {
                 limits::UNIT_RESTART.as_secs(),
                 &["systemctl", "restart", unit],
             )
-                .map_err(|e| failed(format!("restart {unit}: {e}")))?;
+            .map_err(|e| failed(format!("restart {unit}: {e}")))?;
             restarted.push(unit.clone());
         }
         Ok(json!({

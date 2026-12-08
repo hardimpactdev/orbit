@@ -20,7 +20,8 @@ const VITE_PLUS_LOCK: &str =
 
 /// app-dev uses the development folder, app-prod the production one (Orbit leaves the
 /// `dev_only` tools out of it; PHP, Composer, Node and Vite+ belong to both).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Flavor {
     Development,
     Production,

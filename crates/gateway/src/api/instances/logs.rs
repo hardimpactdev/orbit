@@ -1,6 +1,7 @@
 //! instance:logs: the newest lines of the Instance's Laravel log, redacted against its stored `.env` values. With
 //! `follow=true` the response streams them and every new line until the client closes it (Orbit's
-//! `InstanceLogsController`; the three log-stream endpoints are folded into `follow`).
+//! `InstanceLogsController`; the three log-stream endpoints are folded into `follow`). The agent reads a development
+//! Instance's container, and a production Instance's live release with its shared volume (`flavor`).
 
 use axum::{
     extract::{Path, Query, rejection::QueryRejection},
@@ -56,7 +57,8 @@ async fn logs(
     let app = application(&i, &p);
     let values = redact::values(Some(&i.environment));
     if q.follow == Some(true) {
-        let source = json!({"type": "instance", "instance_id": i.id, "application": app});
+        let mut source = log_params(&i, &app);
+        source["type"] = json!("instance");
         return crate::logs::follow(
             &state,
             &i.node,
@@ -67,14 +69,19 @@ async fn logs(
         )
         .await;
     }
-    let out = operations::send_action(
-        &state,
-        &i.node,
-        action::INSTANCE_LOGS,
-        json!({"instance_id": i.id, "application": app, "lines": lines}),
-    )
+    let out = operations::send_action(&state, &i.node, action::INSTANCE_LOGS, {
+        let mut params = log_params(&i, &app);
+        params["lines"] = json!(lines);
+        params
+    })
     .await
     .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, "instance.logs_failed", m))?;
     let text = redact::log_text(out["logs"].as_str().unwrap_or_default(), &values);
     Ok(data(json!({"id": i.id, "name": i.name, "lines": lines, "logs": text})).into_response())
+}
+
+/// What names the log on the agent: the Instance, its application folder, and whether it is a development container or
+/// a production Instance's live release.
+fn log_params(i: &crate::db::instances::Instance, application: &str) -> serde_json::Value {
+    json!({"instance_id": i.id, "application": application, "flavor": i.kind})
 }

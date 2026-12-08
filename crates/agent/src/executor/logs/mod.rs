@@ -26,6 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Context;
+use super::roles::runtime::Flavor;
 use laravel::{LaravelTail, Unavailable};
 use orbit_redact::Redactor;
 
@@ -39,9 +40,11 @@ pub const MAX_LINES: u64 = 1_000;
 /// What one stream reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// An Instance's application log, inside its container's root folder on this node.
+    /// An Instance's application log, inside its container's root folder on this node (a production release's
+    /// shared volume through `mount`).
     Laravel {
         root: String,
+        mount: Option<laravel::Mount>,
         application: String,
         forbidden: Vec<u32>,
     },
@@ -71,10 +74,11 @@ pub fn valid_stream_id(id: &str) -> bool {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Named {
-    /// A development Instance's application log.
+    /// An Instance's application log: a development container's, or a production Instance's live release's.
     Instance {
         instance_id: u64,
         application: String,
+        flavor: Flavor,
     },
     /// A Process's journal.
     Process { process_id: u64, name: String },
@@ -95,13 +99,14 @@ fn resolve(ctx: &Context, named: Named) -> Result<Source, String> {
         Named::Instance {
             instance_id,
             application,
+            flavor,
         } => {
-            let (root, forbidden) =
-                super::instance::container_root(ctx, instance_id, &application)?;
+            let at = super::instance::log_root(ctx, instance_id, &application, flavor)?;
             Ok(Source::Laravel {
-                root,
+                root: at.root,
+                mount: at.mount,
                 application,
-                forbidden,
+                forbidden: at.forbidden,
             })
         }
         Named::Process { process_id, name } => Ok(Source::Journal {
@@ -174,6 +179,7 @@ pub fn streams_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
 struct InstanceLogsParams {
     instance_id: u64,
     application: String,
+    flavor: Flavor,
     lines: u64,
 }
 
@@ -187,8 +193,9 @@ pub fn instance_logs(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err("params.lines is 1 to 1,000".into());
     }
     let lines = usize::try_from(p.lines).map_err(|e| e.to_string())?;
-    let (root, forbidden) = super::instance::container_root(ctx, p.instance_id, &p.application)?;
-    let raw = LaravelTail::new(&root, &p.application, forbidden)
+    let at = super::instance::log_root(ctx, p.instance_id, &p.application, p.flavor)?;
+    let raw = LaravelTail::new(&at.root, &p.application, at.forbidden)
+        .mounted(at.mount)
         .start(lines)
         .map_err(|Unavailable(what)| format!("instance.log_unreadable: {what}"))?;
     Ok(json!({"lines": p.lines, "logs": redacted_text(raw)}))

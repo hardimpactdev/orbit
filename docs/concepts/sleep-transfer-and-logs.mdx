@@ -50,9 +50,10 @@ Orbit reads two kinds of log on a node, with one rule for every line: each line 
 | Source | What is read |
 | --- | --- |
 | Development Instance | `storage/logs/laravel.log` in the application folder, or the newest `laravel-*.log` when that file is absent. |
+| Production Instance | The same file in the live release, whose `storage` lies on the Instance's shared volume. |
 | Process | The Process unit's journal, each entry cut at 256 KiB as [`process:logs`](/api/process/logs) does. |
 
-The agent reads an Instance's log from the node without entering the container. Links in the application folder resolve inside the container, never on the node, and a log file owned by `root` is refused.
+The agent reads an Instance's log from the node without entering the container. Links in the application folder resolve inside the container, never on the node; a link into a production release's shared volume continues inside that volume, and a log file owned by `root` is refused.
 
 ### Live log streams
 

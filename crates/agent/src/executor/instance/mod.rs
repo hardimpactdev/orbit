@@ -51,6 +51,7 @@ pub use conn::{session_issue, session_revoke};
 pub use environment::sync_environment;
 pub use machine::{setup, source_read};
 pub use release::{Live, capacity_read, live, release_environment, release_read, rollback};
+use release::{SHARED, live_name};
 pub use source::project_source;
 mod copy;
 mod power;
@@ -58,7 +59,7 @@ mod rootfs;
 mod transfer;
 pub use github::github_token;
 pub use power::{activity, power_discard, power_forget, sleep, wake};
-pub use rootfs::container_root;
+pub use rootfs::log_root;
 pub use transfer::{transfer_export, transfer_import, transfer_restore};
 
 /// The workspace inside the container.

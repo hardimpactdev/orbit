@@ -54,10 +54,10 @@ A failure in steps 3 to 5 runs `instance.transfer_restore` on the source (and `i
 
 | Kind | Params | Output |
 | --- | --- | --- |
-| `instance.logs` | `{"instance_id", "application", "lines": 1..1000}` | `{"lines", "logs"}`: newest lines of `storage/logs/laravel.log` (or the newest `laravel-*.log`) from at most the last 256 KiB, each cut to 8 KiB and redacted, newline-joined |
+| `instance.logs` | `{"instance_id", "application", "flavor": "development"\|"production", "lines": 1..1000}` (production: the live release, `storage` through the shared volume) | `{"lines", "logs"}`: newest lines of `storage/logs/laravel.log` (or the newest `laravel-*.log`) from at most the last 256 KiB, each cut to 8 KiB and redacted, newline-joined |
 | `log.streams_apply` | `{"streams": [{"id", "lines", "source"}]}` | `{"streams": [{"id", "state": "running"\|"ending"\|"ended", "reason"?}], "refused": [{"id", "reason"}]}` |
 
-`process.logs` stays as it is. Stream sources: `{"type": "instance", "instance_id", "application"}` (the agent reads the container's root folder; links resolve inside the container) and `{"type": "process", "process_id", "name"}` (the unit must carry the Process marker). Stream ids are 32 lowercase hex characters. At most 16 streams; invalid entries are refused one by one.
+`process.logs` stays as it is. Stream sources: `{"type": "instance", "instance_id", "application", "flavor"}` (the agent reads the container's root folder; links resolve inside the container) and `{"type": "process", "process_id", "name"}` (the unit must carry the Process marker). Stream ids are 32 lowercase hex characters. At most 16 streams; invalid entries are refused one by one.
 
 `log.streams_apply` carries the whole list the node should serve. The Gateway sends it when a viewer opens, renews or closes a stream, and at least every 15 seconds while any stream is open; after 60 seconds without a list the agent ends every stream with `list_unavailable`. A stream the list still names after it ended is not read again; its end is sent again.
 

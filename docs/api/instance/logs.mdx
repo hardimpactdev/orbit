@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/instances/{instance}/logs"
 description: "Read or follow an Instance's Laravel log, with its secrets redacted."
 ---
 
-Reads the newest lines of an Instance's Laravel log (`storage/logs/laravel.log`, or the newest `laravel-*.log`) in its application folder. With `follow=true` the response stays open and streams every new line until you close it.
+Reads the newest lines of an Instance's Laravel log (`storage/logs/laravel.log`, or the newest `laravel-*.log`) in its application folder. A development Instance's log is read in its container; a production Instance's log is read in its live release, where `storage` lies on the Instance's shared volume, so the log keeps its lines across releases. With `follow=true` the response stays open and streams every new line until you close it.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/instances/12/logs?lines=50"
@@ -53,7 +53,7 @@ The first frames carry the newest lines; `first_done: true` marks their end. `dr
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Instance matches this identifier. |
-| `409` | `instance.lifecycle_conflict` | The Instance has no container yet. |
+| `409` | `instance.lifecycle_conflict` | The Instance has no container yet, such as a production Instance before its first release. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `lines` is outside 1 to 1000, or `follow` is not `true` or `false` (per-field messages in `error.details`). |
 | `502` | `instance.logs_failed` | The node could not read the log, refused the stream, or did not answer. |
 | `503` | `node.unavailable` | The Instance's node is offline. |

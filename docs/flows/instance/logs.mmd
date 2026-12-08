@@ -26,8 +26,10 @@ sequenceDiagram
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
   else bounded snapshot (follow=false)
-    GW->>A: instance.logs order<br/>orbit.agent.{node}.orders · application · lines
+    GW->>A: instance.logs order<br/>orbit.agent.{node}.orders · application · flavor · lines
     A->>N: Tail laravel.log (last 256 KiB, 8 KiB/line)
+    %%> What it does:
+    %%> - `flavor: development` reads the Instance's container; `flavor: production` reads the live release, and follows its `storage` link into the shared volume (`/srv/shared`) where the node keeps it
     A-->>GW: Journaled receipt<br/>orbit.agent.{node}.receipts
     Note over GW: Redact stored .env values<br/>and shared secret patterns
     GW-->>C: 200 OK<br/>id · name · lines · logs

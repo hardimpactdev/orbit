@@ -3,6 +3,8 @@
 //! Ported from the old Orbit agent's `apps/agent/src/logs/laravel.rs` (ADR 0153). An Omega Instance's application
 //! lives in its container, so the agent reads it through the container's root folder on the node: the application
 //! folder and `storage` may be links, and they resolve inside that root (`RESOLVE_IN_ROOT`), never on the node.
+//! A production release mounts its shared volume (`/srv/shared`) inside the container, and its `storage` links there; a
+//! [`Mount`] names where that volume lies on the node, and a link into it continues inside the volume.
 //! `logs` and the file are opened relative to their parent directory without following a link. The file must be a
 //! regular file that no forbidden owner (the node's and the container's `root`) owns. Reads use `pread`; the agent
 //! never writes.
@@ -66,30 +68,108 @@ fn missing(error: Errno) -> bool {
     error == Errno::NOENT
 }
 
-/// Opens `{checkout}/storage/logs` inside `root`. `Ok(None)` means it does not exist yet.
-fn open_logs_dir(root: &str, checkout: &str) -> Result<Option<OwnedFd>, Unavailable> {
-    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let root = match fs::open(
+/// A volume the container mounts at `at`, found on the node at `host`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub at: String,
+    pub host: String,
+}
+
+impl Mount {
+    /// The path inside the volume that the container path `target` names, when it lies in the mount.
+    fn inner<'a>(&self, target: &'a str) -> Option<&'a str> {
+        let rest = target.strip_prefix(self.at.trim_end_matches('/'))?;
+        (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+    }
+}
+
+fn open_root(root: &str) -> Result<Option<OwnedFd>, Unavailable> {
+    match fs::open(
         root,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
-        Ok(fd) => fd,
-        Err(error) if missing(error) => return Ok(None),
-        Err(_) => return Err(Unavailable("root")),
-    };
-    // Links in the application folder and `storage` resolve as the container sees them, never above its root.
-    let storage = format!("{}/storage", checkout.trim_start_matches('/'));
-    let storage = match fs::openat2(
-        &root,
-        storage.as_str(),
-        directory,
+        Ok(fd) => Ok(Some(fd)),
+        Err(error) if missing(error) => Ok(None),
+        Err(_) => Err(Unavailable("root")),
+    }
+}
+
+/// Opens `path` inside `root`; links resolve as the container sees them, never above its root.
+fn open_in(root: &OwnedFd, path: &str, flags: OFlags) -> Result<Option<OwnedFd>, Errno> {
+    let path = if path.is_empty() { "." } else { path };
+    match fs::openat2(
+        root,
+        path,
+        flags,
         Mode::empty(),
         ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
     ) {
-        Ok(fd) => fd,
-        Err(error) if missing(error) => return Ok(None),
-        Err(_) => return Err(Unavailable("storage")),
+        Ok(fd) => Ok(Some(fd)),
+        Err(error) if missing(error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens the folder `path` inside `root`. When a link on the way points into `mount`, the rest of the path continues
+/// inside the mounted volume on the node, as the container sees it. `Ok(None)` means it does not exist.
+fn open_dir(
+    root: &OwnedFd,
+    path: &str,
+    mount: Option<&Mount>,
+) -> Result<Option<OwnedFd>, Unavailable> {
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if let Some(mount) = mount {
+        for (at, name) in parts.iter().enumerate() {
+            let parent = match open_in(
+                root,
+                &parts[..at].join("/"),
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            ) {
+                Ok(Some(fd)) => fd,
+                Ok(None) => return Ok(None),
+                Err(_) => return Err(Unavailable("storage")),
+            };
+            let target = match fs::readlinkat(&parent, *name, Vec::new()) {
+                Ok(target) => target,
+                // EINVAL: not a link; resolution goes on with the next part.
+                Err(Errno::INVAL) => continue,
+                Err(error) if missing(error) => return Ok(None),
+                Err(_) => return Err(Unavailable("storage")),
+            };
+            let target = target.to_str().map_err(|_| Unavailable("storage"))?;
+            let Some(inner) = mount.inner(target) else {
+                continue;
+            };
+            let Some(volume) = open_root(&mount.host)? else {
+                return Ok(None);
+            };
+            let rest = std::iter::once(inner.trim_start_matches('/'))
+                .chain(parts[at + 1..].iter().copied())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("/");
+            return open_in(&volume, &rest, directory).map_err(|_| Unavailable("storage"));
+        }
+    }
+    open_in(root, &parts.join("/"), directory).map_err(|_| Unavailable("storage"))
+}
+
+/// Opens `{checkout}/storage/logs` inside `root`, `storage` through `mount` when it links there. `Ok(None)` means it
+/// does not exist yet.
+fn open_logs_dir(
+    root: &str,
+    mount: Option<&Mount>,
+    checkout: &str,
+) -> Result<Option<OwnedFd>, Unavailable> {
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let Some(root) = open_root(root)? else {
+        return Ok(None);
+    };
+    let storage = format!("{}/storage", checkout.trim_start_matches('/'));
+    let Some(storage) = open_dir(&root, &storage, mount)? else {
+        return Ok(None);
     };
     match fs::openat(
         &storage,
@@ -182,6 +262,7 @@ pub struct Output {
 /// The synchronous state of one `laravel` source. The async driver calls it from a blocking thread.
 pub struct LaravelTail {
     root: String,
+    mount: Option<Mount>,
     checkout: String,
     forbidden: Vec<u32>,
     current: Option<Current>,
@@ -197,6 +278,7 @@ impl LaravelTail {
     pub fn new(root: &str, checkout: &str, forbidden: Vec<u32>) -> Self {
         Self {
             root: root.into(),
+            mount: None,
             checkout: checkout.into(),
             forbidden,
             current: None,
@@ -206,9 +288,16 @@ impl LaravelTail {
         }
     }
 
+    /// Reads links into `mount` inside the volume it names on the node.
+    #[must_use]
+    pub fn mounted(mut self, mount: Option<Mount>) -> Self {
+        self.mount = mount;
+        self
+    }
+
     /// Opens the current file and returns its last `lines` lines from at most its last 256 KiB.
     pub fn start(&mut self, lines: usize) -> Result<Vec<String>, Unavailable> {
-        let Some(logs) = open_logs_dir(&self.root, &self.checkout)? else {
+        let Some(logs) = open_logs_dir(&self.root, self.mount.as_ref(), &self.checkout)? else {
             return Ok(Vec::new());
         };
         let Some((name, _)) = choose_file(&logs)? else {
@@ -287,7 +376,7 @@ impl LaravelTail {
 
     /// Switches to a newer file. Returns whether it switched.
     fn rescan(&mut self, out: &mut Output) -> Result<bool, Unavailable> {
-        let Some(logs) = open_logs_dir(&self.root, &self.checkout)? else {
+        let Some(logs) = open_logs_dir(&self.root, self.mount.as_ref(), &self.checkout)? else {
             return Ok(false);
         };
         let Some((name, m)) = choose_file(&logs)? else {
@@ -567,6 +656,46 @@ mod tests {
             vec![other_uid(&root)],
         );
         assert_eq!(t.start(10).unwrap(), ["container line"]);
+    }
+
+    /// A production release's `storage` links into the shared volume it mounts at `/srv/shared`: the read continues
+    /// inside that volume on the node, and a link that leaves the volume stays inside it.
+    #[test]
+    fn storage_linked_into_the_shared_mount_is_read_from_the_volume() {
+        let root = TempDir::new();
+        let app = root.0.join("srv/workspace/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.0.join("srv/shared")).unwrap();
+        std::os::unix::fs::symlink("/srv/shared/app/storage", app.join("storage")).unwrap();
+        let volume = TempDir::new();
+        let logs = volume.0.join("app/storage/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        append(&logs.join("laravel.log"), b"release line\n");
+        let forbidden = vec![other_uid(&root)];
+        let mount = Mount {
+            at: "/srv/shared".into(),
+            host: volume.checkout().into(),
+        };
+
+        // Without the mount the link names the empty mount point in the release's root: nothing is read.
+        let mut t = LaravelTail::new(root.checkout(), "/srv/workspace/app", forbidden.clone());
+        assert!(t.start(10).unwrap().is_empty());
+
+        let mut t = LaravelTail::new(root.checkout(), "/srv/workspace/app", forbidden.clone())
+            .mounted(Some(mount.clone()));
+        assert_eq!(t.start(10).unwrap(), ["release line"]);
+        append(&logs.join("laravel.log"), b"next\n");
+        assert_eq!(t.poll(false).unwrap().lines, ["next"]);
+
+        // A link inside the volume resolves inside the volume, never on the node.
+        let outside = TempDir::new();
+        append(&outside.logs().join("laravel.log"), b"node secret\n");
+        std::fs::remove_dir_all(volume.0.join("app/storage")).unwrap();
+        std::os::unix::fs::symlink(outside.0.join("storage"), volume.0.join("app/storage"))
+            .unwrap();
+        let mut t =
+            LaravelTail::new(root.checkout(), "/srv/workspace/app", forbidden).mounted(Some(mount));
+        assert!(t.start(10).unwrap().is_empty());
     }
 
     #[test]

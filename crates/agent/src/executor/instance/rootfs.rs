@@ -1,38 +1,92 @@
 //! An Instance container's root folder on the node, where the agent reads the application log without entering the
-//! container.
+//! container. A production Instance's log is in its live release, whose `storage` links into the shared volume the
+//! release mounts at `/srv/shared`; the agent reads that volume where the node keeps it.
 
 use serde_json::Value;
 
-use super::{Context, container_name, in_workspace, incus, project};
+use super::super::logs::laravel::Mount;
+use super::super::roles::runtime::Flavor;
+use super::{Context, SHARED, container_name, in_workspace, incus, live_name, project};
 
 /// Where Incus mounts its storage pools.
 const POOLS: &str = "/var/lib/incus/storage-pools";
 
-/// The container root of Instance `id` and the owners whose files a log read refuses: the node's `root` and the
-/// container's `root` as the node sees it. `application` must lie inside the workspace.
-pub fn container_root(
+/// Where an Instance's application log is read on the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogRoot {
+    /// The container's root folder.
+    pub root: String,
+    /// The owners whose files a read refuses: the node's `root` and the container's `root` as the node sees it.
+    pub forbidden: Vec<u32>,
+    /// The shared volume of a production release.
+    pub mount: Option<Mount>,
+}
+
+/// The log root of Instance `id`: its development container, or the live release of a production Instance with its
+/// shared volume. `application` must lie inside the workspace.
+pub fn log_root(
     ctx: &Context,
     id: u64,
     application: &str,
-) -> Result<(String, Vec<u32>), String> {
+    flavor: Flavor,
+) -> Result<LogRoot, String> {
     if id == 0 {
         return Err("params.instance_id must be positive".into());
     }
     if !in_workspace(application) {
         return Err("params.application must be inside the workspace".into());
     }
-    let project = project(&ctx.roles);
-    let name = container_name(id);
+    let (project, name) = match flavor {
+        Flavor::Development => (project(&ctx.roles), container_name(id)),
+        Flavor::Production => live_name(ctx, id)?.ok_or_else(|| {
+            format!("instance.release_unavailable: instance {id} has no live release")
+        })?,
+    };
     let instance =
         incus::read(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
-    root_of(&instance, &project, &name)
+    let (root, forbidden) = root_of(&instance, &project, &name)?;
+    let mount = match flavor {
+        Flavor::Development => None,
+        Flavor::Production => Some(shared_mount(&instance, &project, &name)?),
+    };
+    Ok(LogRoot {
+        root,
+        forbidden,
+        mount,
+    })
+}
+
+/// A plain Incus name: a pool or a volume.
+fn plain(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\0']) && name != ".." && name != "."
+}
+
+/// The release's shared volume, as the disk device at `/srv/shared` names it, where the node keeps it.
+fn shared_mount(instance: &Value, project: &str, name: &str) -> Result<Mount, String> {
+    let device = instance
+        .get("expanded_devices")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|d| d.values())
+        .find(|d| d["type"] == "disk" && d["path"] == SHARED)
+        .ok_or_else(|| format!("container {name} mounts no shared volume"))?;
+    let (Some(pool), Some(volume)) = (
+        device["pool"].as_str().filter(|p| plain(p)),
+        device["source"].as_str().filter(|v| plain(v)),
+    ) else {
+        return Err(format!("container {name} has an invalid shared volume"));
+    };
+    Ok(Mount {
+        at: SHARED.into(),
+        host: format!("{POOLS}/{pool}/custom/{project}_{volume}"),
+    })
 }
 
 fn root_of(instance: &Value, project: &str, name: &str) -> Result<(String, Vec<u32>), String> {
     let pool = instance
         .pointer("/expanded_devices/root/pool")
         .and_then(Value::as_str)
-        .filter(|p| !p.is_empty() && !p.contains(['/', '\0']) && *p != "..")
+        .filter(|p| plain(p))
         .ok_or_else(|| format!("container {name} has no root pool"))?;
     let mut forbidden = vec![0];
     if let Some(host) = root_host_uid(instance)? {
@@ -89,5 +143,26 @@ mod tests {
         assert_eq!(root_of(&unmapped, "x", "instance-1").unwrap().1, vec![0]);
         let bad = json!({"expanded_devices": {"root": {"pool": "../etc"}}});
         assert!(root_of(&bad, "x", "instance-1").is_err());
+    }
+
+    /// A production release's log root carries its shared volume where Incus keeps it on the node.
+    #[test]
+    fn the_shared_volume_lies_in_the_pool_of_the_releases_project() {
+        let release = json!({"expanded_devices": {
+            "root": {"type": "disk", "path": "/", "pool": "orbit-releases"},
+            "shared": {"type": "disk", "path": "/srv/shared", "pool": "orbit-releases", "source": "instance-4-shared"},
+        }});
+        assert_eq!(
+            shared_mount(&release, "orbit-releases", "instance-4-0123456789ab").unwrap(),
+            Mount {
+                at: "/srv/shared".into(),
+                host: "/var/lib/incus/storage-pools/orbit-releases/custom/orbit-releases_instance-4-shared".into(),
+            }
+        );
+        let none =
+            json!({"expanded_devices": {"root": {"type": "disk", "path": "/", "pool": "p"}}});
+        assert!(shared_mount(&none, "p", "instance-4-x").is_err());
+        let bad = json!({"expanded_devices": {"shared": {"type": "disk", "path": "/srv/shared", "pool": "p", "source": "../x"}}});
+        assert!(shared_mount(&bad, "p", "instance-4-x").is_err());
     }
 }

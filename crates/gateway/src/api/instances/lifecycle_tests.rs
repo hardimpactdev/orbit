@@ -1148,5 +1148,73 @@ async fn a_running_clone_holds_its_candidate(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
-    assert!(idb::busy(id, &operations::instances::busy_kinds()).await.unwrap());
+    assert!(
+        idb::busy(id, &operations::instances::busy_kinds())
+            .await
+            .unwrap()
+    );
+}
+
+fn logs_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::INSTANCE_LOGS if params["flavor"] == "production" => {
+                Ok(json!({"lines": params["lines"], "logs": "release line\n"}))
+            }
+            action::INSTANCE_LOGS => Err("container instance-1 not found".into()),
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// A deployed production Instance's log is read from its live release: the agent learns the flavor, so it does not
+/// look for a development container.
+#[laravel::test(app = logs_app)]
+async fn logs_of_a_production_instance_name_its_flavor(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    db::insert_node("prod", "10.9.0.6", &["app-prod".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("prod", "app-prod", "active", Utc::now())
+        .await
+        .unwrap();
+    db::record_heartbeat("prod", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    db::record_seal_key("prod", &agent.seal_key("prod"))
+        .await
+        .unwrap();
+    let id = instance_on("prod", "shop", "laravel-app", "active").await;
+    idb::set_production(id, id, "main", "abc", Utc::now())
+        .await
+        .unwrap();
+    idb::set_container(
+        id,
+        &format!("instance-{id}-0123456789ab"),
+        "10.241.0.2",
+        "main",
+        "abc",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let (status, res) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{id}/logs?lines=5"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["logs"], "release line\n");
+    let read = agent
+        .runs()
+        .into_iter()
+        .find(|r| r.kind == action::INSTANCE_LOGS)
+        .unwrap();
+    assert_eq!(read.params["flavor"], "production");
+    assert_eq!(read.params["instance_id"], id);
 }

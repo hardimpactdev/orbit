@@ -30,7 +30,7 @@ use super::super::Context;
 use super::phases::Step;
 use super::render::Web;
 use super::{in_workspace, parse, valid_branch};
-pub use node::{Lock, capacity_read};
+pub use node::{Lock, SHARED, capacity_read};
 use node::{Node, Paths};
 
 /// Params of a production `instance.deploy` or `instance.rollback`. The `.env` content is a secret: it never reaches a
@@ -225,6 +225,15 @@ pub fn live(ctx: &Context, id: u64) -> Result<Option<Live>, String> {
         project,
         name,
     }))
+}
+
+/// The releases project and the container the live link of production Instance `id` names, without the release lock:
+/// a reader that only looks at the release. `None` when no release serves yet.
+pub fn live_name(ctx: &Context, id: u64) -> Result<Option<(String, String)>, String> {
+    if !Paths::new(&ctx.roles, id).private.is_dir() {
+        return Ok(None);
+    }
+    Node::new(ctx, id, None)?.live_container()
 }
 
 /// `instance.release_read`: Orbit's readback. Answers `{live, old, address, artifact}`.

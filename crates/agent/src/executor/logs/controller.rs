@@ -182,10 +182,12 @@ pub fn spawn_stream(spec: StreamSpec, queue: Arc<StreamQueue>) -> JoinHandle<()>
             let result = match spec.source {
                 Source::Laravel {
                     root,
+                    mount,
                     application,
                     forbidden,
                 } => {
-                    laravel::run(LaravelTail::new(&root, &application, forbidden), &mut sink).await
+                    let tail = LaravelTail::new(&root, &application, forbidden).mounted(mount);
+                    laravel::run(tail, &mut sink).await
                 }
                 Source::Journal { unit } => journal::run(unit, &mut sink).await,
                 Source::Docker {
