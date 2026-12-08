@@ -745,7 +745,7 @@ impl<'a> Node<'a> {
         let bundle = format!("/tmp/{prep}-{}.bundle", std::process::id());
         let made = orbit_git::bundle_ensure(
             &orbit_git::NodeSystem::new(),
-            &json!({"repository": mirror, "ref": refname, "path": bundle, "mode": "0600"}),
+            &orbit_git::BundleInput::new(&mirror, &refname, &bundle).map_err(git_error)?,
         )
         .map_err(git_error);
         let pushed = made.and_then(|_| {

@@ -3,19 +3,17 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::{
-    full_ref, invalid, parse, path, resolve, BlobRef, Failure, NodeSystem, REMOTE_SECONDS,
-};
+use crate::{full_ref, invalid, path, resolve, BlobRef, Failure, NodeSystem, REMOTE_SECONDS};
 
 const CODE: &str = "git.fetch_failed";
 /// The fixed askpass program: it prints the environment entry named by the prompt Git passes it as its one argument.
 const ASKPASS: &str = "/usr/bin/printenv";
 
+/// A fetch of one full ref from an HTTPS remote or bundle.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FetchInput {
+pub struct FetchInput {
     repository: String,
     source: Source,
     /// The ref the source holds, such as `refs/heads/main`.
@@ -41,6 +39,76 @@ struct FetchInput {
     /// Mirror every source head into the corresponding origin tracking ref and prune absent heads.
     #[serde(default)]
     tracking_heads: bool,
+}
+
+impl FetchInput {
+    /// Mirrors one remote HTTPS ref in a bare repository, creating the repository if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid repository path, URL or ref.
+    pub fn mirror(
+        repository: &str,
+        url: &str,
+        reference: &str,
+        credential: Option<BlobRef>,
+    ) -> Result<Self, Failure> {
+        https(url)?;
+        let source = Source::Url {
+            url: url.into(),
+            credential,
+            private_credential: None,
+        };
+        let mut request = Self::new(repository, source, reference, reference, None)?;
+        request.create = true;
+        Ok(request)
+    }
+
+    /// Fetches a ref from a local bundle file into an existing repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid path or ref.
+    pub fn bundle(
+        repository: &str,
+        file: &str,
+        reference: &str,
+        into: &str,
+        guest: Option<crate::At>,
+    ) -> Result<Self, Failure> {
+        path(file, "bundle path")?;
+        Self::new(
+            repository,
+            Source::Bundle { path: file.into() },
+            reference,
+            into,
+            guest,
+        )
+    }
+
+    fn new(
+        repository: &str,
+        source: Source,
+        reference: &str,
+        into: &str,
+        at: Option<crate::At>,
+    ) -> Result<Self, Failure> {
+        path(repository, "repository")?;
+        full_ref(reference)?;
+        full_ref(into)?;
+        Ok(Self {
+            repository: repository.into(),
+            source,
+            reference: reference.into(),
+            into: Some(into.into()),
+            create: false,
+            layout: None,
+            at,
+            account: None,
+            user: None,
+            tracking_heads: false,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,7 +187,7 @@ pub struct Fetched {
 ///
 /// `git.input_invalid`, `git.credential_missing`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`
 /// or `git.fetch_failed`. No detail holds the credential, and a credentialed call keeps none of Git's own messages.
-pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
+pub fn fetch(system: &NodeSystem, input: &FetchInput) -> Result<Fetched, Failure> {
     fetch_with_private(system, input, |_| None)
 }
 
@@ -134,10 +202,9 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
 )]
 pub fn fetch_with_private(
     system: &NodeSystem,
-    input: &Value,
+    input: &FetchInput,
     private: impl Fn(&str) -> Option<zeroize::Zeroizing<Vec<u8>>>,
 ) -> Result<Fetched, Failure> {
-    let input: FetchInput = parse(input)?;
     let repository = path(&input.repository, "repository")?;
     crate::trustable(input.at.as_ref(), &repository)?;
     let reference = full_ref(&input.reference)?;
@@ -885,12 +952,14 @@ mod unit {
         });
         let system = NodeSystem::new();
         assert_eq!(
-            fetch(&system, &input).unwrap_err().code,
+            git_fixture!(fetch, &system, &input).unwrap_err().code,
             "git.credential_missing"
         );
-        let failure = fetch_with_private(&system, &input, |_| {
-            Some(zeroize::Zeroizing::new(b"wrong credential digest".to_vec()))
-        })
+        let failure = fetch_with_private(
+            &system,
+            &crate::parse(&input).expect("valid fixture"),
+            |_| Some(zeroize::Zeroizing::new(b"wrong credential digest".to_vec())),
+        )
         .unwrap_err();
         assert_eq!(failure.code, "git.credential_missing");
         assert!(!failure.detail.contains("wrong credential digest"));

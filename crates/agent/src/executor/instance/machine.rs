@@ -424,11 +424,14 @@ pub(super) fn mirror_has_first_parent(
     let refname = format!("refs/heads/{branch}");
     let history = orbit_git::history_read(
         &orbit_git::NodeSystem::new(),
-        &json!({
-            "repository": mirror,
-            "budget_ms": 10_000,
-            "queries": [{"first_parent": {"ref": refname, "commit": wanted}}],
-        }),
+        &orbit_git::HistoryInput::new(
+            mirror,
+            vec![orbit_git::HistoryQuery::FirstParent {
+                reference: refname.to_string(),
+                commit: wanted.to_string(),
+            }],
+        )
+        .map_err(git_error)?,
     )
     .map_err(git_error)?;
     match history.answers.as_slice() {
@@ -448,11 +451,11 @@ fn mirror_relation(mirror: &str, head: &str, commit: &str) -> Result<Relation, S
     let system = orbit_git::NodeSystem::new();
     let held = orbit_git::history_read(
         &system,
-        &json!({
-            "repository": mirror,
-            "budget_ms": 10_000,
-            "queries": [{"holds": [head]}],
-        }),
+        &orbit_git::HistoryInput::new(
+            mirror,
+            vec![orbit_git::HistoryQuery::Holds(vec![head.to_string()])],
+        )
+        .map_err(git_error)?,
     )
     .map_err(git_error)?;
     let has_head = matches!(held.answers.as_slice(), [Answer::Commits(found)] if !found.is_empty());
@@ -462,14 +465,14 @@ fn mirror_relation(mirror: &str, head: &str, commit: &str) -> Result<Relation, S
     }
     let ancestry = orbit_git::history_read(
         &system,
-        &json!({
-            "repository": mirror,
-            "budget_ms": 10_000,
-            "queries": [
-                {"is_ancestor": [head, commit]},
-                {"is_ancestor": [commit, head]},
+        &orbit_git::HistoryInput::new(
+            mirror,
+            vec![
+                orbit_git::HistoryQuery::IsAncestor([head.to_string(), commit.to_string()]),
+                orbit_git::HistoryQuery::IsAncestor([commit.to_string(), head.to_string()]),
             ],
-        }),
+        )
+        .map_err(git_error)?,
     )
     .map_err(git_error)?;
     match ancestry.answers.as_slice() {
@@ -490,12 +493,9 @@ struct WorktreeState {
 fn read_worktree(
     system: &orbit_git::NodeSystem,
     worktree: &str,
-    at: Option<&Value>,
+    at: Option<&orbit_git::At>,
 ) -> Result<WorktreeState, String> {
-    let mut input = json!({"worktree": worktree, "counts_only": true});
-    if let Some(at) = at {
-        input["at"] = at.clone();
-    }
+    let input = orbit_git::WorktreeInput::counts(worktree, at.cloned()).map_err(git_error)?;
     let read = orbit_git::worktree_read(system, &input).map_err(git_error)?;
     match read {
         Worktree::Counted {
@@ -520,18 +520,19 @@ fn read_worktree(
 fn worktree_is_ancestor(
     system: &orbit_git::NodeSystem,
     worktree: &str,
-    at: Option<&Value>,
+    at: Option<&orbit_git::At>,
     ancestor: &str,
     descendant: &str,
 ) -> Result<bool, String> {
-    let mut input = json!({
-        "repository": worktree,
-        "budget_ms": 10_000,
-        "queries": [{"is_ancestor": [ancestor, descendant]}],
-    });
-    if let Some(at) = at {
-        input["at"] = at.clone();
-    }
+    let input = orbit_git::HistoryInput::new(
+        worktree,
+        vec![orbit_git::HistoryQuery::IsAncestor([
+            ancestor.to_owned(),
+            descendant.to_owned(),
+        ])],
+    )
+    .map_err(git_error)?
+    .at(at.cloned());
     let history = orbit_git::history_read(system, &input).map_err(git_error)?;
     match history.answers.as_slice() {
         [Answer::Bool(ok)] => Ok(*ok),
@@ -545,7 +546,7 @@ struct WorktreeTarget<'a> {
     worktree: &'a str,
     lock_file: &'a str,
     lock_wait_ms: u64,
-    at: Option<Value>,
+    at: Option<orbit_git::At>,
 }
 
 /// Container/work-tree branch wrapper for deploy (ported from `apps/agent/crates/instance/src/checkout.rs`
@@ -589,18 +590,11 @@ fn checkout_worktree(
             "deployment.branch_diverged: the commit does not fast-forward the workspace".into(),
         );
     }
-    let mut order = json!({
-        "worktree": target.worktree,
-        "branch": branch,
-        "start": commit,
-        "recreate": true,
-        "lock_file": target.lock_file,
-        "lock_wait_ms": target.lock_wait_ms,
-        "from_checkout": {"branch": branch, "head": before_head},
-    });
-    if let Some(at) = &target.at {
-        order["at"] = at.clone();
-    }
+    let order = orbit_git::CheckoutInput::on_branch(target.worktree, branch, target.at.clone())
+        .and_then(|input| input.starting_at(commit))
+        .and_then(|input| input.recreating(branch, &before_head))
+        .and_then(|input| input.under_lock(target.lock_file, target.lock_wait_ms))
+        .map_err(git_error)?;
     let checked = orbit_git::checkout(system, &order).map_err(|failure| match failure.code {
         "git.checkout_changed" => format!("deployment.checkout_dirty: {}", failure.detail),
         "git.checkout_busy" => format!("instance.lifecycle_busy: {}", failure.detail),
@@ -622,17 +616,14 @@ fn checkout_worktree(
             after.workspace.head, after.workspace.branch
         ));
     }
-    let mut clean_order = json!({
-        "worktree": target.worktree,
-        "branch": branch,
-        "clean": true,
-        "destructive": true,
-        "lock_file": target.lock_file,
-        "lock_wait_ms": target.lock_wait_ms,
-    });
-    if let Some(at) = &target.at {
-        clean_order["at"] = at.clone();
-    }
+    let clean_order =
+        orbit_git::CheckoutInput::on_branch(target.worktree, branch, target.at.clone())
+            .and_then(|input| {
+                input
+                    .cleaning()
+                    .under_lock(target.lock_file, target.lock_wait_ms)
+            })
+            .map_err(git_error)?;
     let cleaned =
         orbit_git::checkout(system, &clean_order).map_err(|failure| match failure.code {
             "git.checkout_busy" => format!("instance.lifecycle_busy: {}", failure.detail),
@@ -873,7 +864,7 @@ impl Machine for Container<'_> {
     }
 
     fn workspace(&mut self) -> Result<Workspace, String> {
-        let at = git_at(&self.project, &self.name);
+        let at = git_at(&self.project, &self.name)?;
         Ok(read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?.workspace)
     }
 
@@ -891,11 +882,13 @@ impl Machine for Container<'_> {
         let bundle = format!("/tmp/{}-{tag}.bundle", self.name);
         let guest_bundle = format!("/tmp/workspace-{tag}.bundle");
         let system = orbit_git::NodeSystem::new();
-        let at = git_at(&self.project, &self.name);
+        let at = git_at(&self.project, &self.name)?;
         let made = orbit_git::bundle_ensure(
             &system,
-            &json!({"repository": self.mirror, "ref": refname, "path": bundle, "mode": "0600",
-                "exclude": head.into_iter().collect::<Vec<_>>()}),
+            &orbit_git::BundleInput::new(&self.mirror, &refname, &bundle)
+                .map_err(git_error)?
+                .excluding(head.into_iter().collect::<Vec<_>>())
+                .map_err(git_error)?,
         )
         .map_err(git_error);
         let pushed = made.and_then(|_| {
@@ -911,13 +904,14 @@ impl Machine for Container<'_> {
         pushed?;
         let fetched = orbit_git::fetch(
             &system,
-            &json!({
-                "repository": WORKSPACE,
-                "source": {"bundle": {"path": guest_bundle}},
-                "ref": refname,
-                "into": remote,
-                "at": at,
-            }),
+            &orbit_git::FetchInput::bundle(
+                WORKSPACE,
+                &guest_bundle,
+                &refname,
+                &remote,
+                Some(at.clone()),
+            )
+            .map_err(git_error)?,
         )
         .map_err(git_error);
         incus::remove_file(&self.project, &self.name, &guest_bundle)?;
@@ -1237,7 +1231,7 @@ impl Machine for Container<'_> {
     }
 
     fn write_manifest(&mut self, commit: &str) -> Result<(), String> {
-        let at = git_at(&self.project, &self.name);
+        let at = git_at(&self.project, &self.name)?;
         let state = read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?;
         let clean = !state.workspace.dirty && state.untracked == 0;
         let manifest = json!({
@@ -1370,11 +1364,11 @@ mod tests {
                 let refname = format!("refs/heads/{}", self.branch);
                 let history = orbit_git::history_read(
                     &orbit_git::NodeSystem::new(),
-                    &json!({
-                        "repository": self.mirror,
-                        "budget_ms": 10_000,
-                        "queries": [{"ref": refname}],
-                    }),
+                    &orbit_git::HistoryInput::new(
+                        &self.mirror,
+                        vec![orbit_git::HistoryQuery::Ref(refname.to_string())],
+                    )
+                    .map_err(git_error)?,
                 )
                 .map_err(git_error)?;
                 return match history.answers.as_slice() {
@@ -1411,23 +1405,16 @@ mod tests {
             let system = orbit_git::NodeSystem::new();
             orbit_git::bundle_ensure(
                 &system,
-                &json!({
-                    "repository": self.mirror,
-                    "ref": refname,
-                    "path": bundle,
-                    "mode": "0600",
-                    "exclude": head.into_iter().collect::<Vec<_>>(),
-                }),
+                &orbit_git::BundleInput::new(&self.mirror, &refname, &bundle)
+                    .map_err(git_error)?
+                    .excluding(head.into_iter().collect::<Vec<_>>())
+                    .map_err(git_error)?,
             )
             .map_err(git_error)?;
             let fetched = orbit_git::fetch(
                 &system,
-                &json!({
-                    "repository": self.worktree,
-                    "source": {"bundle": {"path": bundle}},
-                    "ref": refname,
-                    "into": remote,
-                }),
+                &orbit_git::FetchInput::bundle(&self.worktree, &bundle, &refname, &remote, None)
+                    .map_err(git_error)?,
             )
             .map_err(git_error);
             let _ = std::fs::remove_file(&bundle);
@@ -1911,7 +1898,7 @@ mod tests {
         );
         let mirror_str = mirror_path.display().to_string();
         let system = orbit_git::NodeSystem::new();
-        let at = git_at(&project, &name);
+        let at = git_at(&project, &name).expect("Git instance");
 
         let _ = Command::new("/usr/bin/incus")
             .args([
@@ -1938,21 +1925,36 @@ mod tests {
         let init_bundle = dir.path().join("init.bundle");
         orbit_git::bundle_ensure(
             &system,
-            &json!({"repository": mirror_str, "ref": "refs/heads/main", "path": init_bundle, "mode": "0600"}),
+            &orbit_git::BundleInput::new(
+                &mirror_str,
+                "refs/heads/main",
+                init_bundle.to_str().expect("UTF-8 path"),
+            )
+            .expect("valid Git inputs"),
         )
         .expect("init bundle");
         push_guest(&init_bundle, "/tmp/init.bundle", "0600");
         orbit_git::fetch(
             &system,
-            &json!({"repository": WORKSPACE, "source": {"bundle": {"path": "/tmp/init.bundle"}},
-                "ref": "refs/heads/main", "into": "refs/remotes/origin/main", "at": at}),
+            &orbit_git::FetchInput::bundle(
+                WORKSPACE,
+                "/tmp/init.bundle",
+                "refs/heads/main",
+                "refs/remotes/origin/main",
+                Some(at.clone()),
+            )
+            .expect("valid Git inputs"),
         )
         .expect("init fetch");
         delete_guest("/tmp/init.bundle");
         let seeded = orbit_git::checkout(
             &system,
-            &json!({"worktree": WORKSPACE, "branch": "main", "start": "refs/remotes/origin/main",
-                "reset": c1, "destructive": true, "at": at}),
+            &orbit_git::CheckoutInput::on_branch(WORKSPACE, "main", Some(at.clone()))
+                .expect("valid Git inputs")
+                .starting_at("refs/remotes/origin/main")
+                .expect("valid Git inputs")
+                .resetting_to(&c1)
+                .expect("valid Git inputs"),
         )
         .expect("init checkout");
         assert_eq!(seeded.head.as_deref(), Some(c1.as_str()));
@@ -2011,16 +2013,28 @@ mod tests {
             let guest_bundle = format!("/tmp/workspace-{tag}.bundle");
             orbit_git::bundle_ensure(
                 &system,
-                &json!({"repository": mirror_str, "ref": "refs/heads/main", "path": host_bundle, "mode": "0600",
-                    "exclude": [head]}),
+                &orbit_git::BundleInput::new(
+                    &mirror_str,
+                    "refs/heads/main",
+                    host_bundle.to_str().expect("UTF-8 path"),
+                )
+                .expect("valid Git inputs")
+                .excluding(vec![head.to_string()])
+                .expect("valid Git inputs"),
             )
             .map_err(git_error)?;
             push_guest(&host_bundle, &guest_bundle, "0600");
             let _ = std::fs::remove_file(&host_bundle);
             let fetched = orbit_git::fetch(
                 &system,
-                &json!({"repository": WORKSPACE, "source": {"bundle": {"path": guest_bundle}},
-                    "ref": "refs/heads/main", "into": "refs/remotes/origin/main", "at": at}),
+                &orbit_git::FetchInput::bundle(
+                    WORKSPACE,
+                    &guest_bundle,
+                    "refs/heads/main",
+                    "refs/remotes/origin/main",
+                    Some(at.clone()),
+                )
+                .expect("valid Git inputs"),
             )
             .map_err(git_error);
             delete_guest(&guest_bundle);

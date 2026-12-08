@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{
-    ancestors, below, branch, commit, entries, full_ref, head_branch, invalid, parse, path,
+    ancestors, below, branch, commit, entries, full_ref, head_branch, invalid, path,
     require_repository, resolve, Failure, NodeSystem, LOCAL_SECONDS,
 };
 
@@ -22,9 +21,10 @@ const WALK_LIMIT: usize = 1_000_000;
 /// Maximum lock wait in milliseconds (5 minutes).
 const MAX_LOCK_WAIT_MS: u64 = 300_000;
 
-#[derive(Debug, Deserialize)]
+/// A requested change to the checked-out branch.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CheckoutInput {
+pub struct CheckoutInput {
     worktree: String,
     /// The branch the work tree must be on. Left out with `detach`, `add` or `remove`.
     #[serde(default, deserialize_with = "crate::given")]
@@ -83,6 +83,98 @@ struct CheckoutInput {
     /// The repository that owns the linked work tree `remove` drops.
     #[serde(default, deserialize_with = "crate::given")]
     repository: Option<String>,
+}
+
+impl CheckoutInput {
+    /// Selects the work tree and the branch to check out.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid path or branch.
+    pub fn on_branch(
+        worktree: &str,
+        name: &str,
+        guest: Option<crate::At>,
+    ) -> Result<Self, Failure> {
+        path(worktree, "worktree")?;
+        branch(name)?;
+        Ok(Self {
+            worktree: worktree.into(),
+            branch: Some(name.into()),
+            at: guest,
+            ..Self::default()
+        })
+    }
+
+    /// Starts a missing branch at a full ref or commit ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid revision.
+    pub fn starting_at(mut self, revision: &str) -> Result<Self, Failure> {
+        start_revision(revision)?;
+        self.start = Some(revision.into());
+        Ok(self)
+    }
+
+    /// Resets the branch and tracked files to an exact commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid commit ID.
+    pub fn resetting_to(mut self, id: &str) -> Result<Self, Failure> {
+        commit(id)?;
+        self.reset = Some(id.into());
+        self.destructive = LocalChanges::Discard;
+        Ok(self)
+    }
+
+    /// Moves an existing branch to its start revision if its clean checkout still matches `head`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid previous commit ID.
+    pub fn recreating(mut self, name: &str, head: &str) -> Result<Self, Failure> {
+        branch(name)?;
+        commit(head)?;
+        self.recreate = true;
+        self.from_checkout = Some(CheckoutRevision {
+            branch: name.into(),
+            head: head.into(),
+        });
+        Ok(self)
+    }
+
+    /// Removes untracked, non-ignored paths in the selected work tree.
+    #[must_use]
+    pub fn cleaning(mut self) -> Self {
+        self.clean = true;
+        self.destructive = LocalChanges::Discard;
+        self
+    }
+
+    /// Serializes the checkout under a host lock file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid path or wait duration.
+    pub fn under_lock(mut self, lock_file: &str, wait_ms: u64) -> Result<Self, Failure> {
+        path(lock_file, "lock_file")?;
+        if !(1..=MAX_LOCK_WAIT_MS).contains(&wait_ms) {
+            return Err(invalid("lock_wait_ms is outside 1..=300000"));
+        }
+        self.lock_file = Some(lock_file.into());
+        self.lock_wait_ms = Some(wait_ms);
+        Ok(self)
+    }
+}
+
+fn start_revision(value: &str) -> Result<&str, Failure> {
+    if value.starts_with("refs/") {
+        full_ref(value)
+    } else {
+        commit(value)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,8 +325,7 @@ pub struct CheckedOut {
     clippy::too_many_lines,
     reason = "The checkout modes share the same validation and worktree lock"
 )]
-pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failure> {
-    let input: CheckoutInput = parse(input)?;
+pub fn checkout(system: &NodeSystem, input: &CheckoutInput) -> Result<CheckedOut, Failure> {
     let tree = path(&input.worktree, "worktree")?;
     crate::trustable(input.at.as_ref(), &tree)?;
     let system = &system.checkout_account(input.account.as_ref(), input.at.as_ref())?;
@@ -315,7 +406,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     } else {
         system
     };
-    if let Some(done) = special(system, &input, &tree)? {
+    if let Some(done) = special(system, input, &tree)? {
         return Ok(done);
     }
     let wanted = branch(
@@ -324,20 +415,10 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
             .as_deref()
             .ok_or_else(|| invalid("branch is required"))?,
     )?;
-    let start = input
-        .start
-        .as_deref()
-        .map(|start| {
-            if start.starts_with("refs/") {
-                full_ref(start)
-            } else {
-                commit(start)
-            }
-        })
-        .transpose()?;
+    let start = input.start.as_deref().map(start_revision).transpose()?;
     let rename_from = input.rename_from.as_deref().map(branch).transpose()?;
     let reset = input.reset.as_deref().map(commit).transpose()?;
-    let excludes_file = row_two(&input)?;
+    let excludes_file = row_two(input)?;
     if (reset.is_some() || input.clean) && input.destructive == LocalChanges::Keep {
         return Err(Failure::new(
             "git.destructive_not_allowed",
@@ -364,7 +445,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     // No step runs while another repository sits anywhere below the work tree's root.
     nested_repositories(system, &tree)?;
     // `recreate` reads its destination and its start before anything changes.
-    let recreated = recreate_plan(system, &tree, &input, wanted, start, reset)?;
+    let recreated = recreate_plan(system, &tree, input, wanted, start, reset)?;
     if let Some(revision) = &input.from_checkout {
         let plan = recreated
             .as_ref()
@@ -383,7 +464,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         Some(plan) => recreate(system, &tree, wanted, plan)?,
         None => switch(system, &tree, wanted, start, rename_from)?,
     };
-    after_switch(system, &tree, wanted, reset, expected, &input, changes)
+    after_switch(system, &tree, wanted, reset, expected, input, changes)
 }
 
 fn check_checkout_revision(
@@ -1977,7 +2058,8 @@ mod lock_tests {
         let held = super::checkout_file_lock(&lock, None).expect("first holder");
 
         // Without waiting, a competing checkout fails immediately with git.checkout_busy.
-        let busy = super::checkout(
+        let busy = git_fixture!(
+            super::checkout,
             &crate::NodeSystem::new(),
             &json!({
                 "worktree": tree,
@@ -1998,7 +2080,8 @@ mod lock_tests {
             std::thread::sleep(Duration::from_millis(150));
             drop(held);
         });
-        let done = super::checkout(
+        let done = git_fixture!(
+            super::checkout,
             &crate::NodeSystem::new(),
             &json!({
                 "worktree": tree,
@@ -2041,7 +2124,8 @@ mod lock_tests {
 
         // Wrong observed head refuses git.checkout_changed.
         let wrong = "2222222222222222222222222222222222222222";
-        let err = super::checkout(
+        let err = git_fixture!(
+            super::checkout,
             &system,
             &json!({
                 "worktree": tree,
@@ -2059,7 +2143,8 @@ mod lock_tests {
         std::fs::write(tree.join("a.txt"), "staged\n").expect("write");
         git(&tree, &["add", "a.txt"]);
         std::fs::write(tree.join("a.txt"), "one\n").expect("restore worktree");
-        let err = super::checkout(
+        let err = git_fixture!(
+            super::checkout,
             &system,
             &json!({
                 "worktree": tree,

@@ -4,20 +4,18 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::{
-    commit, full_ref, invalid, parse, path, require_repository, resolve, Failure, NodeSystem,
-};
+use crate::{commit, full_ref, invalid, path, require_repository, resolve, Failure, NodeSystem};
 
 const CODE: &str = "git.bundle_failed";
 /// How many commits the bundle may assume the receiver holds.
 const EXCLUDE: usize = 16;
 const MAX_GUEST_BYTES: usize = 16 * 1024 * 1024;
 
+/// A bundle from one ref to a private file on the node.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BundleInput {
+pub struct BundleInput {
     repository: String,
     /// The full ref the bundle carries.
     #[serde(rename = "ref")]
@@ -31,6 +29,40 @@ struct BundleInput {
     mode: String,
     #[serde(default, deserialize_with = "crate::given")]
     guest: Option<GuestExport>,
+}
+
+impl BundleInput {
+    /// Bundle `reference` from `repository` into `target` with mode 0600.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for invalid paths or a ref outside `refs/`.
+    pub fn new(repository: &str, reference: &str, target: &str) -> Result<Self, Failure> {
+        path(repository, "repository")?;
+        path(target, "path")?;
+        full_ref(reference)?;
+        Ok(Self {
+            repository: repository.into(),
+            reference: reference.into(),
+            path: target.into(),
+            mode: "0600".into(),
+            exclude: Vec::new(),
+            guest: None,
+        })
+    }
+
+    /// Excludes commits the receiving repository already holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` when a commit ID is invalid.
+    pub fn excluding(mut self, commits: Vec<String>) -> Result<Self, Failure> {
+        for value in &commits {
+            commit(value)?;
+        }
+        self.exclude = commits;
+        Ok(self)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,8 +113,7 @@ pub struct Head {
     clippy::too_many_lines,
     reason = "Keep validation, execution, and settlement of this primitive together"
 )]
-pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Failure> {
-    let input: BundleInput = parse(input)?;
+pub fn bundle_ensure(system: &NodeSystem, input: &BundleInput) -> Result<Bundled, Failure> {
     let repository = path(&input.repository, "repository")?;
     let reference = full_ref(&input.reference)?;
     if input.exclude.len() > EXCLUDE {
@@ -200,7 +231,7 @@ pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Fail
         1
     };
     Ok(Bundled {
-        path: input.path,
+        path: input.path.clone(),
         sha256,
         bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         heads,

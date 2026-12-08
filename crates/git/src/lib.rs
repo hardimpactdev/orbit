@@ -16,7 +16,14 @@
 //! could redirect a transport or run a program is refused before anything runs, unless a fixed setting of the same key
 //! overrides that configuration on every call.
 
-mod blob;
+// JSON fixtures still exercise validation on the typed inputs. Only the test crate builds this adapter.
+#[cfg(test)]
+macro_rules! git_fixture {
+    ($run:path, $system:expr, $input:expr $(,)?) => {
+        $crate::parse($input).and_then(|input| $run($system, &input))
+    };
+}
+
 mod bundle;
 mod checkout;
 mod fetch;
@@ -24,7 +31,6 @@ mod history;
 mod read;
 #[cfg(test)]
 mod tests;
-mod tree;
 
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -34,15 +40,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-pub use blob::blob_read;
-pub use bundle::bundle_ensure;
-pub use checkout::{checkout, CheckedOut};
-pub use fetch::{askpass_env, fetch, fetch_with_private, remote_head, Fetched};
-pub use history::{history_read, Answer, History};
-pub use read::{worktree_read, Worktree};
-pub use tree::tree_read;
+pub use bundle::{bundle_ensure, BundleInput};
+pub use checkout::{checkout, CheckedOut, CheckoutInput};
+pub use fetch::{askpass_env, fetch, fetch_with_private, remote_head, FetchInput, Fetched};
+pub use history::{history_read, Answer, History, HistoryInput, Query as HistoryQuery};
+pub use read::{worktree_read, ReadInput as WorktreeInput, Worktree};
 
 const GIT: &str = "/usr/bin/git";
 const TIMEOUT: &str = "/usr/bin/timeout";
@@ -198,7 +202,7 @@ pub(crate) struct HostAccount {
 /// `at` in an order: one Incus instance on this host and a non-root user in it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct At {
+pub struct At {
     instance: AtInstance,
     user: String,
 }
@@ -208,6 +212,25 @@ pub(crate) struct At {
 struct AtInstance {
     project: String,
     name: String,
+}
+
+impl At {
+    /// A named Incus instance and a non-root user in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid instance, project or user name.
+    pub fn new(project: &str, instance: &str, user: &str) -> Result<Self, Failure> {
+        let at = Self {
+            instance: AtInstance {
+                project: project.into(),
+                name: instance.into(),
+            },
+            user: user.into(),
+        };
+        at.checked()?;
+        Ok(at)
+    }
 }
 
 /// A checked `at`.
@@ -445,28 +468,6 @@ impl NodeSystem {
         system
     }
 
-    /// The same system, opening Git and file reads beneath `root`.
-    #[must_use]
-    pub(crate) fn beneath(&self, root: impl Into<PathBuf>) -> Self {
-        let mut system = self.clone();
-        system.root = Some(root.into());
-        system
-    }
-
-    /// The admitted directory opened once. A system that already holds it keeps that handle.
-    ///
-    /// # Errors
-    ///
-    /// `git.run_failed` when the directory cannot be opened, or `git.input_invalid` when the path is not a normal directory.
-    pub(crate) fn pin_directory(&self, root: &Path) -> Result<Self, Failure> {
-        if self.opened.is_some() {
-            return Ok(self.clone());
-        }
-        let mut system = self.clone();
-        system.opened = Some(Arc::new(open_directory(root)?));
-        Ok(system)
-    }
-
     /// The same system, keeping at most `limit` bytes of one call's standard error.
     pub(crate) fn limit_stderr(&self, limit: usize) -> Self {
         let mut system = self.clone();
@@ -632,7 +633,7 @@ impl NodeSystem {
     }
 
     /// Holds `content` for this system's primitives and answers the reference an input names it by.
-    pub fn blob_of(&mut self, content: impl Into<Vec<u8>>) -> serde_json::Value {
+    pub fn blob_of(&mut self, content: impl Into<Vec<u8>>) -> BlobRef {
         use sha2::Digest as _;
         let content = content.into();
         let digest = sha2::Sha256::digest(&content).iter().fold(
@@ -643,7 +644,9 @@ impl NodeSystem {
             },
         );
         self.blobs.insert(digest.clone(), content);
-        serde_json::json!({"blob": {"sha256": digest}})
+        BlobRef {
+            blob: BlobDigest { sha256: digest },
+        }
     }
 
     /// The admitted directory and the repository, opened from the handle kept at bind. `None` when this system has no
@@ -1594,13 +1597,13 @@ fn drop_to(uid: u32, gid: u32) -> std::io::Result<()> {
 }
 
 /// A blob reference in an order: `{"blob": {"sha256": "…"}}`. The executor fetched and hash-checked it before the run.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BlobRef {
+pub struct BlobRef {
     pub(crate) blob: BlobDigest,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BlobDigest {
     pub(crate) sha256: String,
@@ -1645,9 +1648,8 @@ impl BlobRef {
 
 /// Parses an order's input into its typed form; an unknown field refuses. Serde's message is dropped: it can echo a value,
 /// and a value may be a secret someone put in the wrong field.
-pub(crate) fn parse<T: serde::de::DeserializeOwned>(
-    input: &serde_json::Value,
-) -> Result<T, Failure> {
+#[cfg(test)]
+fn parse<T: serde::de::DeserializeOwned>(input: &serde_json::Value) -> Result<T, Failure> {
     serde_json::from_value(input.clone())
         .map_err(|_| invalid("the input does not match the action's typed shape"))
 }

@@ -76,7 +76,7 @@ fn tree_entry(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Read-only Git call in the Project mirror for blob listing and content (up to `MAX_FILE`, with mode and object id,
-/// which `orbit_git::blob_read`'s 4 KiB cap does not return).
+/// which can exceed 4 KiB).
 fn source_git(mirror: &str, args: &[&str]) -> Result<(i32, String), String> {
     let out = Command::new("timeout")
         .args([
@@ -137,11 +137,11 @@ fn commit_on_branch(mirror: &str, branch: &str, commit: &str) -> Result<bool, St
     let system = orbit_git::NodeSystem::new();
     let held = orbit_git::history_read(
         &system,
-        &json!({
-            "repository": mirror,
-            "budget_ms": 10_000,
-            "queries": [{"holds": [commit]}],
-        }),
+        &orbit_git::HistoryInput::new(
+            mirror,
+            vec![orbit_git::HistoryQuery::Holds(vec![commit.to_string()])],
+        )
+        .map_err(git_error)?,
     )
     .map_err(git_error)?;
     if !matches!(held.answers.as_slice(), [Answer::Commits(found)] if !found.is_empty()) {
@@ -150,11 +150,14 @@ fn commit_on_branch(mirror: &str, branch: &str, commit: &str) -> Result<bool, St
     let refname = format!("refs/heads/{branch}");
     let ancestry = orbit_git::history_read(
         &system,
-        &json!({
-            "repository": mirror,
-            "budget_ms": 10_000,
-            "queries": [{"is_ancestor": [commit, refname]}],
-        }),
+        &orbit_git::HistoryInput::new(
+            mirror,
+            vec![orbit_git::HistoryQuery::IsAncestor([
+                commit.to_string(),
+                refname.to_string(),
+            ])],
+        )
+        .map_err(git_error)?,
     )
     .map_err(git_error)?;
     Ok(matches!(ancestry.answers.as_slice(), [Answer::Bool(true)]))

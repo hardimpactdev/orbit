@@ -142,8 +142,8 @@ fn git_error(failure: orbit_git::Failure) -> String {
 }
 
 /// Git as `agent` inside the container.
-fn git_at(project: &str, name: &str) -> Value {
-    json!({"instance": {"project": project, "name": name}, "user": "agent"})
+fn git_at(project: &str, name: &str) -> Result<orbit_git::At, String> {
+    orbit_git::At::new(project, name, "agent").map_err(git_error)
 }
 
 /// Whether an order is for a production Instance's release containers (`"flavor": "production"`).
@@ -228,14 +228,12 @@ fn fetch(
     }
     let refname = format!("refs/heads/{branch}");
     let mut system = orbit_git::NodeSystem::new();
-    let source = match token {
-        None => json!({"url": url}),
-        Some(t) => json!({"url": url, "credential": system.blob_of(credential_line(url, t)?)}),
-    };
+    let credential = token
+        .map(|token| credential_line(url, token).map(|line| system.blob_of(line)))
+        .transpose()?;
     let fetched = orbit_git::fetch(
         &system,
-        &json!({"repository": mirror, "source": {"url": source}, "ref": refname, "into": refname,
-            "create": true}),
+        &orbit_git::FetchInput::mirror(mirror, url, &refname, credential).map_err(git_error)?,
     )
     .map_err(git_error)?;
     match fetched.commit {
@@ -447,7 +445,7 @@ fn checkout(
     fresh: bool,
 ) -> Result<String, String> {
     let system = orbit_git::NodeSystem::new();
-    let at = git_at(project, name);
+    let at = git_at(project, name)?;
     // A fresh workspace starts on an unborn placeholder branch: `orbit-git` makes the real branch at its commit and refuses
     // a `HEAD` that already names the wanted branch without one. The placeholder never holds a commit, so it leaves no ref.
     if fresh {
@@ -467,7 +465,7 @@ fn checkout(
             let bundle = format!("/tmp/{name}-{}.bundle", std::process::id());
             let made = orbit_git::bundle_ensure(
                 &system,
-                &json!({"repository": mirror, "ref": refname, "path": bundle, "mode": "0600"}),
+                &orbit_git::BundleInput::new(mirror, &refname, &bundle).map_err(git_error)?,
             )
             .map_err(git_error);
             let pushed = made.and_then(|_| {
@@ -483,28 +481,41 @@ fn checkout(
             pushed?;
             let into = orbit_git::fetch(
                 &system,
-                &json!({"repository": WORKSPACE, "source": {"bundle": {"path": "/tmp/workspace.bundle"}},
-                    "ref": refname, "into": remote, "at": at}),
+                &orbit_git::FetchInput::bundle(
+                    WORKSPACE,
+                    "/tmp/workspace.bundle",
+                    &refname,
+                    &remote,
+                    Some(at.clone()),
+                )
+                .map_err(git_error)?,
             )
             .map_err(git_error);
             incus::remove_file(project, name, "/tmp/workspace.bundle")?;
             if into?.commit.as_deref() != Some(commit) {
                 return Err(format!("the bundle did not bring {commit}"));
             }
-            json!({"worktree": WORKSPACE, "branch": branch, "start": remote, "reset": commit,
-                "destructive": true, "at": at})
+            orbit_git::CheckoutInput::on_branch(WORKSPACE, branch, Some(at))
+                .and_then(|input| input.starting_at(&remote))
+                .and_then(|input| input.resetting_to(commit))
+                .map_err(git_error)?
         }
         None => {
             let read = orbit_git::worktree_read(
                 &system,
-                &json!({"worktree": WORKSPACE, "counts_only": true, "at": at}),
+                &orbit_git::WorktreeInput::counts(WORKSPACE, Some(at.clone()))
+                    .map_err(git_error)?,
             )
             .map_err(git_error)?;
-            let head = serde_json::to_value(read).map_err(|e| e.to_string())?["head"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or("the seed's workspace has no commit")?;
-            json!({"worktree": WORKSPACE, "branch": branch, "start": head, "at": at})
+            let orbit_git::Worktree::Counted {
+                head: Some(head), ..
+            } = read
+            else {
+                return Err("the seed's workspace has no commit".into());
+            };
+            orbit_git::CheckoutInput::on_branch(WORKSPACE, branch, Some(at))
+                .and_then(|input| input.starting_at(&head))
+                .map_err(git_error)?
         }
     };
     let done = orbit_git::checkout(&system, &order).map_err(git_error)?;

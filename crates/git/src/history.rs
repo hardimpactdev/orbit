@@ -9,19 +9,19 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{
-    commit, full_ref, invalid, parse, path, require_repository, resolve, Failure, Kind, NodeSystem,
+    commit, full_ref, invalid, path, require_repository, resolve, Failure, Kind, NodeSystem,
 };
 
 const CODE: &str = "git.read_failed";
 const QUERIES: usize = 64;
 const COMMITS: usize = 5000;
 
+/// Queries that share one repository and read deadline.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HistoryInput {
+pub struct HistoryInput {
     repository: String,
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
@@ -32,14 +32,47 @@ struct HistoryInput {
     queries: Vec<Query>,
 }
 
+impl HistoryInput {
+    /// Reads the repository's history within ten seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid path or query operand.
+    pub fn new(repository: &str, queries: Vec<Query>) -> Result<Self, Failure> {
+        path(repository, "repository")?;
+        for query in &queries {
+            check(query)?;
+        }
+        Ok(Self {
+            repository: repository.into(),
+            at: None,
+            account: None,
+            budget_ms: 10_000,
+            queries,
+        })
+    }
+
+    /// Runs the read in a guest when specified.
+    #[must_use]
+    pub fn at(mut self, guest: Option<crate::At>) -> Self {
+        self.at = guest;
+        self
+    }
+}
+
 /// One question about the graph. A commit is a full object id; a revision is a full object id or a full ref.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-enum Query {
+pub enum Query {
     /// Which of these commits the repository holds.
     Holds(Vec<String>),
     /// How many commits `to` reaches that `from` does not.
-    Count { from: String, to: String },
+    Count {
+        /// The revision to exclude.
+        from: String,
+        /// The revision to count from.
+        to: String,
+    },
     /// The best common ancestor of two revisions, or none.
     MergeBase([String; 2]),
     /// Whether the first revision is an ancestor of the second.
@@ -48,8 +81,10 @@ enum Query {
     Ref(String),
     /// Whether `commit` lies on `reference`'s first-parent chain.
     FirstParent {
+        /// The full ref or commit ID where the walk starts.
         #[serde(rename = "ref")]
         reference: String,
+        /// The commit the walk looks for.
         commit: String,
     },
 }
@@ -83,9 +118,8 @@ pub struct History {
 ///
 /// `git.input_invalid`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`, `git.read_failed`,
 /// `git.read_timeout`, `git.instance_unavailable` or `git.instance_unreachable`.
-pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failure> {
+pub fn history_read(system: &NodeSystem, input: &HistoryInput) -> Result<History, Failure> {
     let since = std::time::Instant::now();
-    let input: HistoryInput = parse(input)?;
     let repository = path(&input.repository, "repository")?;
     crate::trustable(input.at.as_ref(), &repository)?;
     if input.queries.is_empty() || input.queries.len() > QUERIES {
@@ -318,7 +352,8 @@ mod tests {
 
         let missing = "1111111111111111111111111111111111111111";
         let system = NodeSystem::new();
-        let out = history_read(
+        let out = git_fixture!(
+            history_read,
             &system,
             &json!({
                 "repository": repo,
@@ -371,7 +406,8 @@ mod tests {
         );
 
         let system = NodeSystem::new();
-        let err = history_read(
+        let err = git_fixture!(
+            history_read,
             &system,
             &json!({
                 "repository": repo,
@@ -383,7 +419,8 @@ mod tests {
         assert_eq!(err.code, "git.ref_symbolic");
 
         git(repo, &["config", "diff.external", "/bin/true"]);
-        let err = history_read(
+        let err = git_fixture!(
+            history_read,
             &system,
             &json!({
                 "repository": repo,

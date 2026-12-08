@@ -91,7 +91,7 @@ fn fetch_from_a_bundle_makes_the_repository_then_repeats_with_no_change() {
     let input = json!({"repository": repository, "source": {"bundle": {"path": bundle}}, "ref": "refs/heads/main", "into": "refs/remotes/origin/main", "create": true});
 
     assert_eq!(
-        fetch(&s.system, &input),
+        git_fixture!(fetch, &s.system, &input),
         Ok(fetch::Fetched {
             commit: Some(second.clone()),
             changes: 2
@@ -102,7 +102,7 @@ fn fetch_from_a_bundle_makes_the_repository_then_repeats_with_no_change() {
         second
     );
     assert_eq!(
-        fetch(&s.system, &input),
+        git_fixture!(fetch, &s.system, &input),
         Ok(fetch::Fetched {
             commit: Some(second),
             changes: 0
@@ -112,7 +112,7 @@ fn fetch_from_a_bundle_makes_the_repository_then_repeats_with_no_change() {
 
     let lacking = json!({"repository": repository, "source": {"bundle": {"path": bundle}}, "ref": "refs/heads/gone", "into": "refs/heads/gone"});
     assert_eq!(
-        fetch(&s.system, &lacking),
+        git_fixture!(fetch, &s.system, &lacking),
         Ok(fetch::Fetched {
             commit: None,
             changes: 0
@@ -136,7 +136,8 @@ fn fetch_refuses_options_other_transports_and_missing_repositories() {
         "-https://x",
     ] {
         assert_eq!(
-            code(fetch(
+            code(git_fixture!(
+                fetch,
                 &s.system,
                 &with(
                     json!({"url": {"url": url}}),
@@ -159,7 +160,8 @@ fn fetch_refuses_options_other_transports_and_missing_repositories() {
         "refs/.hidden/x",
     ] {
         assert_eq!(
-            code(fetch(
+            code(git_fixture!(
+                fetch,
                 &s.system,
                 &with(
                     json!({"bundle": {"path": "/tmp/b"}}),
@@ -171,7 +173,8 @@ fn fetch_refuses_options_other_transports_and_missing_repositories() {
             "{reference}"
         );
         assert_eq!(
-            code(fetch(
+            code(git_fixture!(
+                fetch,
                 &s.system,
                 &with(
                     json!({"bundle": {"path": "/tmp/b"}}),
@@ -185,7 +188,8 @@ fn fetch_refuses_options_other_transports_and_missing_repositories() {
     }
     for bad in ["relative", "/a/../b", "/a/./b", "/a//b", "/a/"] {
         assert_eq!(
-            code(fetch(
+            code(git_fixture!(
+                fetch,
                 &s.system,
                 &with(
                     json!({"bundle": {"path": bad}}),
@@ -198,7 +202,8 @@ fn fetch_refuses_options_other_transports_and_missing_repositories() {
         );
     }
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &s.system,
             &json!({"repository": repository, "source": {"bundle": {"path": "/b"}}, "ref": "refs/heads/m", "into": "refs/heads/m", "argv": ["x"]})
         )),
@@ -207,7 +212,8 @@ fn fetch_refuses_options_other_transports_and_missing_repositories() {
     );
     let credential = json!({"url": {"url": "https://example.com/r.git", "credential": "https://u:token@example.com"}});
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &s.system,
             &with(credential, "refs/heads/main", "refs/heads/main")
         )),
@@ -216,7 +222,8 @@ fn fetch_refuses_options_other_transports_and_missing_repositories() {
     );
     let missing = json!({"url": {"url": "https://example.com/r.git", "credential": {"blob": {"sha256": "a".repeat(64)}}}});
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &s.system,
             &with(missing, "refs/heads/main", "refs/heads/main")
         )),
@@ -229,10 +236,16 @@ fn fetch_refuses_a_missing_bundle_and_a_missing_repository_without_create() {
     let s = scratch();
     let repository = s.at("mirror.git");
     let no_bundle = json!({"repository": repository, "source": {"bundle": {"path": "/nonexistent.bundle"}}, "ref": "refs/heads/main", "into": "refs/heads/main", "create": true});
-    assert_eq!(code(fetch(&s.system, &no_bundle)), "git.fetch_failed");
+    assert_eq!(
+        code(git_fixture!(fetch, &s.system, &no_bundle)),
+        "git.fetch_failed"
+    );
     std::fs::write(s.at("plain"), "x").expect("plain");
     let absent = json!({"repository": repository, "source": {"bundle": {"path": s.at("plain")}}, "ref": "refs/heads/main", "into": "refs/heads/main"});
-    assert_eq!(code(fetch(&s.system, &absent)), "git.repository_missing");
+    assert_eq!(
+        code(git_fixture!(fetch, &s.system, &absent)),
+        "git.repository_missing"
+    );
     assert!(!repository.exists(), "nothing was made");
 }
 
@@ -254,20 +267,29 @@ fn fetch_refuses_a_folder_that_is_no_repository_top_a_folder_as_bundle_and_an_un
         ],
     );
     let inner = json!({"repository": tree.join("inner"), "source": {"bundle": {"path": bundle}}, "ref": "refs/heads/main", "into": "refs/heads/x"});
-    assert_eq!(code(fetch(&s.system, &inner)), "git.fetch_failed");
+    assert_eq!(
+        code(git_fixture!(fetch, &s.system, &inner)),
+        "git.fetch_failed"
+    );
     // A repository folder given as the bundle is no plain file.
     let folder = json!({"repository": tree, "source": {"bundle": {"path": tree}}, "ref": "refs/heads/main", "into": "refs/heads/x"});
-    assert_eq!(code(fetch(&s.system, &folder)), "git.input_invalid");
+    assert_eq!(
+        code(git_fixture!(fetch, &s.system, &folder)),
+        "git.input_invalid"
+    );
     // An unreachable https remote fails; the credential file never stays.
     let remote = json!({"repository": tree, "source": {"url": {"url": "https://127.0.0.1:9/r.git"}}, "ref": "refs/heads/main", "into": "refs/heads/x"});
-    assert_eq!(code(fetch(&s.system, &remote)), "git.fetch_failed");
+    assert_eq!(
+        code(git_fixture!(fetch, &s.system, &remote)),
+        "git.fetch_failed"
+    );
 }
 
 #[test]
 fn checkout_renames_switches_creates_resets_and_cleans_then_repeats_with_no_change() {
     let s = scratch();
     let (tree, first, second) = work(&s);
-    let order = |value: serde_json::Value| checkout(&s.system, &value);
+    let order = |value: serde_json::Value| git_fixture!(checkout, &s.system, &value);
 
     let renamed = order(json!({"worktree": tree, "branch": "task-1", "rename_from": "main"}))
         .expect("renamed");
@@ -341,14 +363,16 @@ fn checkout_refuses_destruction_without_its_flag_and_options_as_values() {
     let (tree, first, _) = work(&s);
     std::fs::write(tree.join("keep.txt"), "mine\n").expect("untracked");
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "main", "clean": true})
         )),
         "git.destructive_not_allowed"
     );
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "main", "reset": first})
         )),
@@ -357,7 +381,8 @@ fn checkout_refuses_destruction_without_its_flag_and_options_as_values() {
     assert!(tree.join("keep.txt").exists(), "nothing was removed");
     for name in ["-f", "--orphan", "a..b", "HEAD@{1}", "x.lock", "a b"] {
         assert_eq!(
-            code(checkout(
+            code(git_fixture!(
+                checkout,
                 &s.system,
                 &json!({"worktree": tree, "branch": name})
             )),
@@ -365,7 +390,8 @@ fn checkout_refuses_destruction_without_its_flag_and_options_as_values() {
             "{name}"
         );
         assert_eq!(
-            code(checkout(
+            code(git_fixture!(
+                checkout,
                 &s.system,
                 &json!({"worktree": tree, "branch": "x", "rename_from": name})
             )),
@@ -375,7 +401,8 @@ fn checkout_refuses_destruction_without_its_flag_and_options_as_values() {
     }
     for start in ["--detach", "HEAD", "main", "abc"] {
         assert_eq!(
-            code(checkout(
+            code(git_fixture!(
+                checkout,
                 &s.system,
                 &json!({"worktree": tree, "branch": "x", "start": start})
             )),
@@ -384,7 +411,8 @@ fn checkout_refuses_destruction_without_its_flag_and_options_as_values() {
         );
     }
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "missing"})
         )),
@@ -392,7 +420,8 @@ fn checkout_refuses_destruction_without_its_flag_and_options_as_values() {
         "no start for a missing branch"
     );
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "x", "force": true})
         )),
@@ -434,7 +463,8 @@ fn worktree_read_counts_changes_heads_stashes_and_ahead_behind_and_writes_nothin
     let before = snapshot(&tree.join(".git"));
     std::thread::sleep(std::time::Duration::from_millis(20));
 
-    let read = worktree_read(
+    let read = git_fixture!(
+        worktree_read,
         &s.system,
         &json!({"worktree": tree, "against": "refs/remotes/origin/main"}),
     )
@@ -492,11 +522,13 @@ fn worktree_read_counts_changes_heads_stashes_and_ahead_behind_and_writes_nothin
         "the read wrote nothing under .git"
     );
 
-    let clean = worktree_read(&s.system, &json!({"worktree": s.at("none")})).expect("absent");
+    let clean =
+        git_fixture!(worktree_read, &s.system, &json!({"worktree": s.at("none")})).expect("absent");
     assert_eq!(clean, read::Worktree::Absent);
     std::fs::create_dir(tree.join("sub")).expect("sub");
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": tree.join("sub")})
         )),
@@ -504,7 +536,8 @@ fn worktree_read_counts_changes_heads_stashes_and_ahead_behind_and_writes_nothin
         "not the work tree's own folder"
     );
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": tree, "against": "--all"})
         )),
@@ -521,13 +554,21 @@ fn worktree_read_refuses_a_split_index_and_symbolic_branches() {
         &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
     );
     assert_eq!(
-        code(worktree_read(&s.system, &json!({"worktree": tree}))),
+        code(git_fixture!(
+            worktree_read,
+            &s.system,
+            &json!({"worktree": tree})
+        )),
         "git.ref_symbolic"
     );
     git(&tree, &["symbolic-ref", "--delete", "refs/heads/alias"]);
     git(&tree, &["update-index", "--split-index"]);
     assert_eq!(
-        code(worktree_read(&s.system, &json!({"worktree": tree}))),
+        code(git_fixture!(
+            worktree_read,
+            &s.system,
+            &json!({"worktree": tree})
+        )),
         "git.repository_refused",
         "a shared index file refuses"
     );
@@ -631,7 +672,8 @@ fn checkout_never_overwrites_ignored_or_untracked_paths_nor_removes_a_nested_rep
     std::fs::write(tree.join(".git/info/exclude"), "build.log\n").expect("exclude");
     std::fs::write(tree.join("build.log"), "mine\n").expect("ignored");
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "other"})
         )),
@@ -643,7 +685,8 @@ fn checkout_never_overwrites_ignored_or_untracked_paths_nor_removes_a_nested_rep
     );
     let other = git(&tree, &["rev-parse", "other"]);
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "main", "reset": other, "destructive": true})
         )),
@@ -658,7 +701,8 @@ fn checkout_never_overwrites_ignored_or_untracked_paths_nor_removes_a_nested_rep
     git(&nested, &["init", "--quiet"]);
     std::fs::write(nested.join("keep"), "x").expect("nested file");
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true})
         )),
@@ -675,7 +719,8 @@ fn checkout_reset_refuses_submodules_and_skip_worktree_and_an_unborn_branch() {
     let (tree, first, _) = work(&s);
     git(&tree, &["update-index", "--skip-worktree", "a.txt"]);
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "main", "reset": first, "destructive": true})
         )),
@@ -684,7 +729,8 @@ fn checkout_reset_refuses_submodules_and_skip_worktree_and_an_unborn_branch() {
     git(&tree, &["update-index", "--no-skip-worktree", "a.txt"]);
     git(&tree, &["update-index", "--assume-unchanged", "a.txt"]);
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true})
         )),
@@ -701,7 +747,8 @@ fn checkout_reset_refuses_submodules_and_skip_worktree_and_an_unborn_branch() {
         ],
     );
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "main", "reset": first, "destructive": true})
         )),
@@ -713,7 +760,8 @@ fn checkout_reset_refuses_submodules_and_skip_worktree_and_an_unborn_branch() {
     std::fs::create_dir(&empty).expect("empty");
     git(&empty, &["init", "--quiet"]);
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": empty, "branch": "main"})
         )),
@@ -747,7 +795,7 @@ fn a_fetch_reads_the_source_first_and_makes_its_repository_in_the_source_format(
 
     let lacking = json!({"repository": repository, "create": true, "source": {"bundle": {"path": bundle}}, "ref": "refs/heads/gone", "into": "refs/heads/gone"});
     assert_eq!(
-        fetch(&s.system, &lacking),
+        git_fixture!(fetch, &s.system, &lacking),
         Ok(fetch::Fetched {
             commit: None,
             changes: 0
@@ -759,7 +807,7 @@ fn a_fetch_reads_the_source_first_and_makes_its_repository_in_the_source_format(
     );
 
     let wanted = json!({"repository": repository, "create": true, "source": {"bundle": {"path": bundle}}, "ref": "refs/heads/main", "into": "refs/heads/main"});
-    let fetched = fetch(&s.system, &wanted).expect("fetched");
+    let fetched = git_fixture!(fetch, &s.system, &wanted).expect("fetched");
     assert_eq!(
         (fetched.commit.as_deref().map(str::len), fetched.changes),
         (Some(64), 2)
@@ -778,7 +826,7 @@ fn credentials_never_reach_a_file_an_error_or_a_url() {
     let credential = s.system.blob_of(line.to_vec());
     let before = snapshot(&tree);
     let order = json!({"repository": tree, "source": {"url": {"url": "https://127.0.0.1:9/r.git", "credential": credential}}, "ref": "refs/heads/main", "into": "refs/heads/x"});
-    let failure = fetch(&s.system, &order).expect_err("unreachable");
+    let failure = git_fixture!(fetch, &s.system, &order).expect_err("unreachable");
     assert_eq!(failure.code, "git.fetch_failed");
     assert!(
         !failure.detail.contains("hunter2secret"),
@@ -793,7 +841,7 @@ fn credentials_never_reach_a_file_an_error_or_a_url() {
 
     let other = json!({"repository": tree, "source": {"url": {"url": "https://example.com/r.git", "credential": credential}}, "ref": "refs/heads/main", "into": "refs/heads/x"});
     assert_eq!(
-        code(fetch(&s.system, &other)),
+        code(git_fixture!(fetch, &s.system, &other)),
         "git.input_invalid",
         "a credential for another host refuses"
     );
@@ -804,12 +852,12 @@ fn credentials_never_reach_a_file_an_error_or_a_url() {
         "https://example.com/%2e%2e/r.git",
     ] {
         let order = json!({"repository": tree, "source": {"url": {"url": url}}, "ref": "refs/heads/main", "into": "refs/heads/x"});
-        let failure = fetch(&s.system, &order).expect_err("refused");
+        let failure = git_fixture!(fetch, &s.system, &order).expect_err("refused");
         assert_eq!(failure.code, "git.input_invalid", "{url}");
         assert!(!failure.detail.contains("secret"), "{}", failure.detail);
     }
     let inline = json!({"repository": tree, "source": {"url": {"url": "https://example.com/r.git", "credential": "https://u:inlinesecret@example.com"}}, "ref": "refs/heads/main", "into": "refs/heads/x"});
-    let failure = fetch(&s.system, &inline).expect_err("refused");
+    let failure = git_fixture!(fetch, &s.system, &inline).expect_err("refused");
     assert!(
         !failure.detail.contains("inlinesecret"),
         "serde's echo is dropped: {}",
@@ -834,7 +882,10 @@ fn a_reset_never_removes_a_folder_or_repository_that_replaced_a_tracked_file() {
     git(&nested, &["add", "work.txt"]);
     git(&nested, &["commit", "--quiet", "-m", "committed work"]);
     let order = json!({"worktree": tree, "branch": "main", "reset": first, "destructive": true});
-    assert_eq!(code(checkout(&s.system, &order)), "git.nested_repository");
+    assert_eq!(
+        code(git_fixture!(checkout, &s.system, &order)),
+        "git.nested_repository"
+    );
     assert!(
         nested.join("work.txt").exists() && nested.join(".git").exists(),
         "the nested repository stays"
@@ -844,7 +895,10 @@ fn a_reset_never_removes_a_folder_or_repository_that_replaced_a_tracked_file() {
     std::fs::remove_dir_all(&nested).expect("reset fixture");
     std::fs::create_dir(&nested).expect("folder");
     std::fs::write(nested.join("note"), "mine\n").expect("note");
-    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_refused");
+    assert_eq!(
+        code(git_fixture!(checkout, &s.system, &order)),
+        "git.checkout_refused"
+    );
     assert!(nested.join("note").exists());
 }
 
@@ -860,7 +914,7 @@ fn a_clean_refuses_a_bare_repository_or_a_deeper_nested_one_before_removing_anyt
     );
     let order = json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true});
     assert_eq!(
-        code(checkout(&s.system, &order)),
+        code(git_fixture!(checkout, &s.system, &order)),
         "git.nested_repository",
         "a bare repository"
     );
@@ -875,7 +929,7 @@ fn a_clean_refuses_a_bare_repository_or_a_deeper_nested_one_before_removing_anyt
     git(&deep, &["init", "--quiet"]);
     std::fs::write(tree.join("outer/file"), "x").expect("file");
     assert_eq!(
-        code(checkout(&s.system, &order)),
+        code(git_fixture!(checkout, &s.system, &order)),
         "git.nested_repository",
         "a deeper nested repository"
     );
@@ -884,8 +938,18 @@ fn a_clean_refuses_a_bare_repository_or_a_deeper_nested_one_before_removing_anyt
         "nothing was removed"
     );
     std::fs::remove_dir_all(tree.join("outer")).expect("gone");
-    assert_eq!(checkout(&s.system, &order).expect("clean").changes, 1);
-    assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &order)
+            .expect("clean")
+            .changes,
+        1
+    );
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &order)
+            .expect("repeat")
+            .changes,
+        0
+    );
 }
 
 #[test]
@@ -900,8 +964,12 @@ fn a_switch_beside_an_untracked_sibling_in_a_shared_folder_succeeds() {
     git(&tree, &["switch", "--quiet", "main"]);
     std::fs::create_dir_all(tree.join("share")).expect("share");
     std::fs::write(tree.join("share/local"), "mine\n").expect("local");
-    let switched =
-        checkout(&s.system, &json!({"worktree": tree, "branch": "other"})).expect("switch");
+    let switched = git_fixture!(
+        checkout,
+        &s.system,
+        &json!({"worktree": tree, "branch": "other"})
+    )
+    .expect("switch");
     assert_eq!(switched.changes, 1);
     assert!(tree.join("share/local").exists() && tree.join("share/upstream").exists());
 }
@@ -917,28 +985,35 @@ fn checkout_validates_the_branch_head_names_itself_not_its_referent() {
     git(&tree, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
     let main = git(&tree, &["rev-parse", "refs/heads/main"]);
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "main"})
         )),
         "git.ref_symbolic"
     );
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "main", "reset": first, "destructive": true})
         )),
         "git.ref_symbolic"
     );
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "renamed", "rename_from": "main"})
         )),
         "git.ref_symbolic"
     );
     assert_eq!(
-        code(worktree_read(&s.system, &json!({"worktree": tree}))),
+        code(git_fixture!(
+            worktree_read,
+            &s.system,
+            &json!({"worktree": tree})
+        )),
         "git.ref_symbolic"
     );
     assert_eq!(
@@ -965,7 +1040,10 @@ fn a_reset_to_a_commit_with_a_submodule_refuses_before_any_change() {
     let with = git(&tree, &["rev-parse", "HEAD"]);
     git(&tree, &["reset", "--quiet", "--hard", &second]);
     let order = json!({"worktree": tree, "branch": "main", "reset": with, "destructive": true});
-    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_refused");
+    assert_eq!(
+        code(git_fixture!(checkout, &s.system, &order)),
+        "git.checkout_refused"
+    );
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), second, "nothing moved");
 }
 
@@ -996,7 +1074,7 @@ fn a_fetch_that_makes_a_child_of_a_repository_never_reads_that_repository_config
     let child = tree.join("mirror.git");
     let order = json!({"repository": child, "create": true, "source": {"bundle": {"path": bundle}}, "ref": "refs/heads/main", "into": "refs/heads/main"});
     assert_eq!(
-        fetch(&s.system, &order),
+        git_fixture!(fetch, &s.system, &order),
         Ok(fetch::Fetched {
             commit: Some(second),
             changes: 2
@@ -1012,7 +1090,7 @@ fn a_read_returns_every_branch_by_its_full_name_and_refuses_only_an_active_split
     let read::Worktree::Present {
         heads: read::Heads::Mapped(heads),
         ..
-    } = worktree_read(&s.system, &json!({"worktree": tree})).expect("read")
+    } = git_fixture!(worktree_read, &s.system, &json!({"worktree": tree})).expect("read")
     else {
         panic!("present")
     };
@@ -1025,20 +1103,28 @@ fn a_read_returns_every_branch_by_its_full_name_and_refuses_only_an_active_split
 
     git(&tree, &["update-index", "--split-index"]);
     assert_eq!(
-        code(worktree_read(&s.system, &json!({"worktree": tree}))),
+        code(git_fixture!(
+            worktree_read,
+            &s.system,
+            &json!({"worktree": tree})
+        )),
         "git.repository_refused"
     );
     git(&tree, &["update-index", "--no-split-index"]);
     git(&tree, &["config", "core.splitIndex", "false"]);
     assert!(
-        worktree_read(&s.system, &json!({"worktree": tree})).is_ok(),
+        git_fixture!(worktree_read, &s.system, &json!({"worktree": tree})).is_ok(),
         "a leftover shared index file and splitIndex=false read"
     );
 
     std::fs::write(tree.join(std::ffi::OsStr::from_bytes(b"raw-\xff")), "x")
         .expect("a name that is not UTF-8");
     assert_eq!(
-        code(worktree_read(&s.system, &json!({"worktree": tree}))),
+        code(git_fixture!(
+            worktree_read,
+            &s.system,
+            &json!({"worktree": tree})
+        )),
         "git.read_failed",
         "a path is never changed"
     );
@@ -1052,7 +1138,7 @@ fn a_read_returns_every_path_up_to_its_bound_and_says_when_it_truncates() {
     for index in 0..400 {
         std::fs::write(tree.join(format!("{index:03}-{}\"q", "x".repeat(195))), "x").expect("file");
     }
-    let read = worktree_read(&s.system, &json!({"worktree": tree})).expect("read");
+    let read = git_fixture!(worktree_read, &s.system, &json!({"worktree": tree})).expect("read");
     assert!(
         read::embedded(&read) <= read::ANSWER_BYTES,
         "the embedded answer fits: {}",
@@ -1106,7 +1192,7 @@ fn checkout_refuses_any_repository_below_the_work_tree_before_any_change() {
             json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true}),
         ] {
             assert_eq!(
-                code(checkout(&s.system, &order)),
+                code(git_fixture!(checkout, &s.system, &order)),
                 "git.nested_repository",
                 "{what}: {order}"
             );
@@ -1126,9 +1212,13 @@ fn checkout_refuses_any_repository_below_the_work_tree_before_any_change() {
     git(&outside, &["init", "--quiet"]);
     std::os::unix::fs::symlink(&outside, tree.join("link")).expect("link");
     assert_eq!(
-        checkout(&s.system, &json!({"worktree": tree, "branch": "main"}))
-            .expect("no walk through a link")
-            .changes,
+        git_fixture!(
+            checkout,
+            &s.system,
+            &json!({"worktree": tree, "branch": "main"})
+        )
+        .expect("no walk through a link")
+        .changes,
         0
     );
 }
@@ -1144,7 +1234,7 @@ fn clean_runs_only_as_its_own_order_on_the_current_branch() {
         json!({"worktree": tree, "branch": "other", "clean": true, "destructive": true}),
     ] {
         assert_eq!(
-            code(checkout(&s.system, &order)),
+            code(git_fixture!(checkout, &s.system, &order)),
             "git.input_invalid",
             "{order}"
         );
@@ -1170,7 +1260,11 @@ fn the_split_index_check_reads_the_index_header_and_writes_nothing() {
     let before = snapshot(&tree.join(".git"));
     std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(
-        code(worktree_read(&s.system, &json!({"worktree": tree}))),
+        code(git_fixture!(
+            worktree_read,
+            &s.system,
+            &json!({"worktree": tree})
+        )),
         "git.repository_refused"
     );
     assert_eq!(
@@ -1192,7 +1286,7 @@ fn the_split_index_check_reads_the_index_header_and_writes_nothing() {
     assert_eq!(read::linked(&index(&tree), 20), Some(false));
     let before = snapshot(&tree.join(".git"));
     std::thread::sleep(std::time::Duration::from_millis(20));
-    assert!(worktree_read(&s.system, &json!({"worktree": tree})).is_ok());
+    assert!(git_fixture!(worktree_read, &s.system, &json!({"worktree": tree})).is_ok());
     assert_eq!(
         snapshot(&tree.join(".git")),
         before,
@@ -1407,7 +1501,8 @@ fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
             "",
         ),
     ]);
-    let read = worktree_read(
+    let read = git_fixture!(
+        worktree_read,
         &system,
         &json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 2000}),
     )
@@ -1530,7 +1625,11 @@ fn names_incus_admits_pass_and_reach_the_instance_query() {
         let system = recording(&[("incus query", Some(0), r#"{"status": "Stopped"}"#, "")]);
         let at = json!({"instance": {"project": project, "name": name}, "user": "agent"});
         assert_eq!(
-            code(worktree_read(&system, &json!({"worktree": "/w", "at": at}))),
+            code(git_fixture!(
+                worktree_read,
+                &system,
+                &json!({"worktree": "/w", "at": at})
+            )),
             "git.instance_unavailable"
         );
         assert_eq!(calls(&system)[0][2], url);
@@ -1573,7 +1672,8 @@ fn the_budget_kills_the_process_group_at_its_deadline() {
     let spent = s.system.targeted(None, Some(1)).expect("budget");
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &spent,
             &json!({"worktree": tree.display().to_string()})
         )),
@@ -1593,8 +1693,12 @@ fn a_bundle_round_trips_through_fetch_and_repeats_with_no_change() {
     let (tree, first, second) = work(&s);
     let file = s.at("main.bundle");
     let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
-    let made =
-        bundle_ensure(&s.system, &bundle_input(&tree, &file, &[&first, missing])).expect("bundle");
+    let made = git_fixture!(
+        bundle_ensure,
+        &s.system,
+        &bundle_input(&tree, &file, &[&first, missing])
+    )
+    .expect("bundle");
     let made = serde_json::to_value(&made).expect("json");
     assert_eq!(made["changes"], 1);
     assert_eq!(
@@ -1612,7 +1716,12 @@ fn a_bundle_round_trips_through_fetch_and_repeats_with_no_change() {
         0o640
     );
     let again = serde_json::to_value(
-        bundle_ensure(&s.system, &bundle_input(&tree, &file, &[&first])).expect("again"),
+        git_fixture!(
+            bundle_ensure,
+            &s.system,
+            &bundle_input(&tree, &file, &[&first])
+        )
+        .expect("again"),
     )
     .expect("json");
     assert_eq!(again["changes"], 0);
@@ -1645,7 +1754,8 @@ fn a_bundle_round_trips_through_fetch_and_repeats_with_no_change() {
             &format!("{first}:refs/heads/base"),
         ],
     );
-    let fetched = fetch(
+    let fetched = git_fixture!(
+        fetch,
         &s.system,
         &json!({"repository": receiver.display().to_string(), "ref": "refs/heads/main",
         "into": "refs/heads/main", "source": {"bundle": {"path": file.display().to_string()}}}),
@@ -1661,14 +1771,22 @@ fn a_bundle_refuses_bad_input_a_missing_ref_and_a_symbolic_ref() {
     let file = s.at("b.bundle");
     let mut input = bundle_input(&tree, &file, &[]);
     input["mode"] = json!("644");
-    assert_eq!(code(bundle_ensure(&s.system, &input)), "git.input_invalid");
+    assert_eq!(
+        code(git_fixture!(bundle_ensure, &s.system, &input)),
+        "git.input_invalid"
+    );
     let many: Vec<&str> = std::iter::repeat_n(first.as_str(), 17).collect();
     assert_eq!(
-        code(bundle_ensure(&s.system, &bundle_input(&tree, &file, &many))),
+        code(git_fixture!(
+            bundle_ensure,
+            &s.system,
+            &bundle_input(&tree, &file, &many)
+        )),
         "git.input_invalid"
     );
     assert_eq!(
-        code(bundle_ensure(
+        code(git_fixture!(
+            bundle_ensure,
             &s.system,
             &bundle_input(&s.at("none"), &file, &[])
         )),
@@ -1676,16 +1794,23 @@ fn a_bundle_refuses_bad_input_a_missing_ref_and_a_symbolic_ref() {
     );
     let mut input = bundle_input(&tree, &file, &[]);
     input["ref"] = json!("refs/heads/gone");
-    assert_eq!(code(bundle_ensure(&s.system, &input)), "git.ref_missing");
+    assert_eq!(
+        code(git_fixture!(bundle_ensure, &s.system, &input)),
+        "git.ref_missing"
+    );
     git(
         &tree,
         &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
     );
     input["ref"] = json!("refs/heads/alias");
-    assert_eq!(code(bundle_ensure(&s.system, &input)), "git.ref_symbolic");
+    assert_eq!(
+        code(git_fixture!(bundle_ensure, &s.system, &input)),
+        "git.ref_symbolic"
+    );
     let head = git(&tree, &["rev-parse", "HEAD"]);
     assert_eq!(
-        code(bundle_ensure(
+        code(git_fixture!(
+            bundle_ensure,
             &s.system,
             &bundle_input(&tree, &file, &[&head])
         )),
@@ -1720,7 +1845,8 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
         ("--show-object-format", Some(0), "sha1\n", ""),
         ("fetch --quiet", Some(0), "", ""),
     ]);
-    let fetched = fetch(
+    let fetched = git_fixture!(
+        fetch,
         &system,
         &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/sync",
         "source": {"bundle": {"path": "/tmp/sync.bundle"}}, "at": at()}),
@@ -1781,7 +1907,8 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
         ),
     ]);
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &nested,
             &json!({"worktree": "/srv/workspace", "branch": "main", "at": at()})
         )),
@@ -1794,7 +1921,7 @@ fn a_fetch_refuses_a_linked_bundle_and_a_dangling_repository_is_missing() {
     let s = scratch();
     let (tree, _, _) = work(&s);
     let file = s.at("main.bundle");
-    bundle_ensure(&s.system, &bundle_input(&tree, &file, &[])).expect("bundle");
+    git_fixture!(bundle_ensure, &s.system, &bundle_input(&tree, &file, &[])).expect("bundle");
     let link = s.at("link.bundle");
     std::os::unix::fs::symlink(&file, &link).expect("link");
     let receiver = s.at("receiver.git");
@@ -1812,14 +1939,14 @@ fn a_fetch_refuses_a_linked_bundle_and_a_dangling_repository_is_missing() {
             "source": {"bundle": {"path": bundle.display().to_string()}}})
     };
     assert_eq!(
-        code(fetch(&s.system, &input(&receiver, &link))),
+        code(git_fixture!(fetch, &s.system, &input(&receiver, &link))),
         "git.input_invalid"
     );
     assert_eq!(git(&receiver, &["for-each-ref"]), "", "no ref moved");
     let dangling = s.at("dangling.git");
     std::os::unix::fs::symlink(s.at("nowhere"), &dangling).expect("link");
     assert_eq!(
-        code(fetch(&s.system, &input(&dangling, &file))),
+        code(git_fixture!(fetch, &s.system, &input(&dangling, &file))),
         "git.repository_missing"
     );
 }
@@ -1832,9 +1959,9 @@ fn an_equal_bundle_takes_the_exact_mode_with_no_change_and_a_new_one_never_shows
     let file = s.at("main.bundle");
     let mut input = bundle_input(&tree, &file, &[]);
     input["mode"] = json!("0600");
-    bundle_ensure(&s.system, &input).expect("bundle");
+    git_fixture!(bundle_ensure, &s.system, &input).expect("bundle");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o4644)).expect("chmod");
-    let again = bundle_ensure(&s.system, &input).expect("again");
+    let again = git_fixture!(bundle_ensure, &s.system, &input).expect("again");
     assert_eq!(again.changes, 0, "the same bytes are no change");
     assert_eq!(
         std::fs::metadata(&file).expect("file").permissions().mode() & 0o7777,
@@ -1875,8 +2002,12 @@ fn a_bundle_whose_prerequisite_subject_is_not_utf8_is_read() {
     std::fs::write(tree.join("d.txt"), "d\n").expect("file");
     git(&tree, &["add", "d.txt"]);
     git(&tree, &["commit", "--quiet", "-m", "d"]);
-    let bundled = bundle_ensure(&s.system, &bundle_input(&tree, &s.at("b.bundle"), &[&base]))
-        .expect("bundle");
+    let bundled = git_fixture!(
+        bundle_ensure,
+        &s.system,
+        &bundle_input(&tree, &s.at("b.bundle"), &[&base])
+    )
+    .expect("bundle");
     assert_eq!(bundled.prerequisites, [base]);
     assert_ne!(first, bundled.prerequisites[0]);
 }
@@ -1886,7 +2017,7 @@ fn a_repository_below_a_file_or_through_a_link_loop_is_missing_as_on_the_base() 
     let s = scratch();
     let (tree, _, _) = work(&s);
     let file = s.at("main.bundle");
-    bundle_ensure(&s.system, &bundle_input(&tree, &file, &[])).expect("bundle");
+    git_fixture!(bundle_ensure, &s.system, &bundle_input(&tree, &file, &[])).expect("bundle");
     std::fs::write(s.at("plain"), "x").expect("file");
     std::os::unix::fs::symlink(s.at("loop-b"), s.at("loop-a")).expect("link");
     std::os::unix::fs::symlink(s.at("loop-a"), s.at("loop-b")).expect("link");
@@ -1896,12 +2027,16 @@ fn a_repository_below_a_file_or_through_a_link_loop_is_missing_as_on_the_base() 
                 "create": create, "source": {"bundle": {"path": file.display().to_string()}}})
         };
         assert_eq!(
-            code(fetch(&s.system, &input("refs/heads/main", false))),
+            code(git_fixture!(
+                fetch,
+                &s.system,
+                &input("refs/heads/main", false)
+            )),
             "git.repository_missing",
             "{repository:?}"
         );
-        let fetched =
-            fetch(&s.system, &input("refs/heads/gone", true)).expect("a source without the ref");
+        let fetched = git_fixture!(fetch, &s.system, &input("refs/heads/gone", true))
+            .expect("a source without the ref");
         assert_eq!((fetched.commit, fetched.changes), (None, 0));
     }
 }
@@ -1930,8 +2065,12 @@ fn inside_an_instance_a_folder_is_compared_as_exact_bytes() {
             "fatal: 'refs/stash' - not a valid ref",
         ),
     ]);
-    let read =
-        worktree_read(&system, &json!({"worktree": "/home/agent/ws ", "at": at()})).expect("read");
+    let read = git_fixture!(
+        worktree_read,
+        &system,
+        &json!({"worktree": "/home/agent/ws ", "at": at()})
+    )
+    .expect("read");
     assert_eq!(
         serde_json::to_value(read).expect("json")["state"],
         "present"
@@ -1942,7 +2081,8 @@ fn inside_an_instance_a_folder_is_compared_as_exact_bytes() {
         ("--show-toplevel", Some(0), "/home/agent/ws\n", ""),
     ]);
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &other,
             &json!({"worktree": "/home/agent/ws ", "at": at()})
         )),
@@ -2008,24 +2148,31 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
         };
         let actions: [(&str, &Action); 4] = [
             ("worktree.read", &|system| {
-                worktree_read(system, &json!({"worktree": "/srv/workspace", "at": at()})).map(drop)
+                git_fixture!(
+                    worktree_read,
+                    system,
+                    &json!({"worktree": "/srv/workspace", "at": at()})
+                )
+                .map(drop)
             }),
             ("worktree.read renames", &|system| {
-                worktree_read(
+                git_fixture!(
+                    worktree_read,
                     system,
                     &json!({"worktree": "/srv/workspace", "renames": true, "at": at()}),
                 )
                 .map(drop)
             }),
             ("checkout", &|system| {
-                checkout(
+                git_fixture!(
+                    checkout,
                     system,
                     &json!({"worktree": "/srv/workspace", "branch": "main", "at": at()}),
                 )
                 .map(drop)
             }),
             ("fetch", &|system| {
-                fetch(system, &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/x",
+                git_fixture!(fetch, system, &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/x",
                     "source": {"url": {"url": "https://example.com/r.git"}}, "at": at()})).map(drop)
             }),
         ];
@@ -2069,7 +2216,8 @@ fn a_call_killed_before_the_deadline_is_a_read_failure_and_only_a_passed_deadlin
             ),
         ]);
         assert_eq!(
-            code(worktree_read(
+            code(git_fixture!(
+                worktree_read,
                 &system,
                 &json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 5000})
             )),
@@ -2115,7 +2263,8 @@ fn a_probe_reads_the_reason_alone_so_a_path_named_like_one_never_reads_as_missin
             ])
         };
         assert_eq!(
-            code(worktree_read(
+            code(git_fixture!(
+                worktree_read,
                 &system(),
                 &json!({"worktree": path, "at": at(), "budget_ms": 5000})
             )),
@@ -2128,7 +2277,8 @@ fn a_probe_reads_the_reason_alone_so_a_path_named_like_one_never_reads_as_missin
                 ("-printf %y%Y", Some(1), "", denied.as_str()),
             ]);
             assert_eq!(
-                code(fetch(
+                code(git_fixture!(
+                    fetch,
                     &fetch_system,
                     &json!({"repository": repository, "ref": "refs/heads/x", "into": "refs/heads/x",
                         "source": {"bundle": {"path": bundle}}, "at": at()})
@@ -2147,7 +2297,8 @@ fn a_probe_reads_the_reason_alone_so_a_path_named_like_one_never_reads_as_missin
             std::os::unix::fs::PermissionsExt::from_mode(0o000),
         )
         .expect("chmod");
-        let read = worktree_read(
+        let read = git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": private.join(name).display().to_string()}),
         );
@@ -2169,7 +2320,12 @@ fn a_probe_reads_the_reason_alone_so_a_path_named_like_one_never_reads_as_missin
         ),
     ]);
     let read = serde_json::to_value(
-        worktree_read(&system, &json!({"worktree": "/srv/gone", "at": at()})).expect("absent"),
+        git_fixture!(
+            worktree_read,
+            &system,
+            &json!({"worktree": "/srv/gone", "at": at()})
+        )
+        .expect("absent"),
     )
     .expect("json");
     assert_eq!(read, json!({"state": "absent"}));
@@ -2201,7 +2357,11 @@ fn names_follow_the_incus_rules_as_the_host_family_does() {
         let system = recording(&[("incus query", Some(0), r#"{"status": "Stopped"}"#, "")]);
         let at = json!({"instance": {"project": project, "name": name}, "user": "agent"});
         assert_eq!(
-            code(worktree_read(&system, &json!({"worktree": "/w", "at": at}))),
+            code(git_fixture!(
+                worktree_read,
+                &system,
+                &json!({"worktree": "/w", "at": at})
+            )),
             "git.instance_unavailable",
             "{project:?} {name:?}"
         );
@@ -2241,7 +2401,11 @@ fn names_follow_the_incus_rules_as_the_host_family_does() {
         let system = recording(&[]);
         let at = json!({"instance": {"project": project, "name": name}, "user": "agent"});
         assert_eq!(
-            code(worktree_read(&system, &json!({"worktree": "/w", "at": at}))),
+            code(git_fixture!(
+                worktree_read,
+                &system,
+                &json!({"worktree": "/w", "at": at})
+            )),
             "git.input_invalid",
             "{project:?} {name:?}"
         );
@@ -2272,7 +2436,8 @@ fn a_probe_takes_the_reason_from_the_line_end_whatever_find_does_to_the_path() {
         ])
     };
     let read = |stderr: &str, path: &str| {
-        worktree_read(
+        git_fixture!(
+            worktree_read,
             &probed(stderr),
             &json!({"worktree": path, "at": at(), "budget_ms": 5000}),
         )
@@ -2295,7 +2460,8 @@ fn a_probe_takes_the_reason_from_the_line_end_whatever_find_does_to_the_path() {
                 stderr,
             ),
         ]);
-        fetch(
+        git_fixture!(
+            fetch,
             &system,
             &json!({"repository": repository, "ref": "refs/heads/x", "into": "refs/heads/x",
                 "source": {"bundle": {"path": bundle}}, "at": at()}),
@@ -2424,7 +2590,8 @@ fn only_a_fetch_reaches_a_transport_and_only_the_one_its_order_names() {
         ("fetch --quiet", Some(0), "", ""),
     ]);
     // The recording never moves the ref, so the read-back fails after every call has run.
-    let fetched = fetch(
+    let fetched = git_fixture!(
+        fetch,
         &bundle,
         &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/sync",
         "source": {"bundle": {"path": "/tmp/sync.bundle"}}, "at": at()}),
@@ -2455,7 +2622,8 @@ fn only_a_fetch_reaches_a_transport_and_only_the_one_its_order_names() {
         ("--show-object-format", Some(0), "sha1\n", ""),
         ("fetch --quiet", Some(0), "", ""),
     ]);
-    let _ = fetch(
+    let _ = git_fixture!(
+        fetch,
         &url,
         &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/sync",
         "source": {"url": {"url": "https://example.com/r.git"}}, "at": at()}),
@@ -2500,8 +2668,12 @@ fn keys_that_only_look_like_a_partial_clone_read_as_on_main() {
         let s = scratch();
         let (tree, _, _) = work(&s);
         git(&tree, &["config", key, value]);
-        let read =
-            worktree_read(&s.system, &json!({"worktree": tree.display().to_string()})).expect(key);
+        let read = git_fixture!(
+            worktree_read,
+            &s.system,
+            &json!({"worktree": tree.display().to_string()})
+        )
+        .expect(key);
         assert_eq!(
             serde_json::to_value(read).expect("json")["state"],
             "present",
@@ -2520,7 +2692,8 @@ fn keys_that_only_look_like_a_partial_clone_read_as_on_main() {
         let (tree, _, _) = work(&s);
         git(&tree, &["config", key, "x"]);
         assert_eq!(
-            code(worktree_read(
+            code(git_fixture!(
+                worktree_read,
                 &s.system,
                 &json!({"worktree": tree.display().to_string()})
             )),
@@ -2598,7 +2771,7 @@ fn a_fetch_without_into_imports_the_objects_and_writes_no_ref_or_fetch_head() {
     let import =
         json!({"repository": copy, "source": {"bundle": {"path": on}}, "ref": "refs/heads/main"});
     assert_eq!(
-        fetch(&s.system, &import),
+        git_fixture!(fetch, &s.system, &import),
         Ok(fetch::Fetched {
             commit: Some(second.clone()),
             changes: 1
@@ -2607,7 +2780,7 @@ fn a_fetch_without_into_imports_the_objects_and_writes_no_ref_or_fetch_head() {
     assert_eq!(refs_of(&copy), before, "no ref and no FETCH_HEAD");
     git(&copy, &["cat-file", "-e", &format!("{second}^{{commit}}")]);
     assert_eq!(
-        fetch(&s.system, &import),
+        git_fixture!(fetch, &s.system, &import),
         Ok(fetch::Fetched {
             commit: Some(second),
             changes: 0
@@ -2615,7 +2788,8 @@ fn a_fetch_without_into_imports_the_objects_and_writes_no_ref_or_fetch_head() {
         "a repeat changes nothing"
     );
     assert_eq!(
-        fetch(
+        git_fixture!(
+            fetch,
             &s.system,
             &json!({"repository": copy, "source": {"bundle": {"path": on}}, "ref": "refs/heads/gone"})
         ),
@@ -2638,7 +2812,8 @@ fn a_fetch_without_into_imports_the_objects_and_writes_no_ref_or_fetch_head() {
     };
     let held = objects();
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &s.system,
             &json!({"repository": empty, "source": {"bundle": {"path": on}}, "ref": "refs/heads/main"})
         )),
@@ -2653,17 +2828,25 @@ fn a_fetch_without_into_imports_the_objects_and_writes_no_ref_or_fetch_head() {
         json!({"repository": copy, "source": {"url": {"url": "https://example.com/r.git"}}, "ref": "refs/heads/main"}),
         json!({"repository": copy, "source": {"bundle": {"path": on}}, "ref": "main"}),
     ] {
-        assert_eq!(code(fetch(&s.system, &bad)), "git.input_invalid", "{bad}");
+        assert_eq!(
+            code(git_fixture!(fetch, &s.system, &bad)),
+            "git.input_invalid",
+            "{bad}"
+        );
     }
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &s.system,
             &json!({"repository": s.at("gone"), "source": {"bundle": {"path": on}}, "ref": "refs/heads/main"})
         )),
         "git.repository_missing"
     );
     git(&copy, &["config", "url.ext::x.insteadOf", "file://"]);
-    assert_eq!(code(fetch(&s.system, &import)), "git.repository_refused");
+    assert_eq!(
+        code(git_fixture!(fetch, &s.system, &import)),
+        "git.repository_refused"
+    );
 }
 
 #[test]
@@ -2693,7 +2876,8 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
         ),
         ("fetch --quiet", Some(0), "", ""),
     ]);
-    let fetched = fetch(
+    let fetched = git_fixture!(
+        fetch,
         &system,
         &json!({"repository": "/srv/workspace", "ref": "refs/orbit/task-base-7",
         "source": {"bundle": {"path": "/var/tmp/orbit-task-base-7/base.bundle"}}, "at": at()}),
@@ -2788,7 +2972,8 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
         ),
     ]);
     assert_eq!(
-        fetch(
+        git_fixture!(
+            fetch,
             &lacking,
             &json!({"repository": "/srv/workspace", "ref": "refs/orbit/task-base-7",
             "source": {"bundle": {"path": "/var/tmp/orbit-task-base-7/base.bundle"}}, "at": at()}),
@@ -2823,7 +3008,8 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
         ),
     ]);
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &unknown,
             &json!({"repository": "/srv/workspace", "ref": "refs/orbit/task-base-7",
             "source": {"bundle": {"path": "/var/tmp/orbit-task-base-7/base.bundle"}}, "at": at()}),
@@ -2853,7 +3039,8 @@ fn a_fetch_without_into_verifies_prerequisites_before_every_answer() {
     std::fs::create_dir(&empty).expect("empty");
     git(&empty, &["init", "--quiet"]);
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &s.system,
             &json!({"repository": empty, "source": {"bundle": {"path": on}}, "ref": "refs/heads/gone"})
         )),
@@ -2889,7 +3076,8 @@ fn a_fetch_without_into_verifies_prerequisites_before_every_answer() {
         ("fetch --quiet", Some(0), "", ""),
     ]);
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &held,
             &json!({"repository": "/srv/workspace", "ref": "refs/orbit/task-base-7",
             "source": {"bundle": {"path": "/var/tmp/b.bundle"}}, "at": at()})
@@ -2945,7 +3133,7 @@ fn a_fetch_without_into_refuses_a_ref_that_names_no_commit() {
         json!({"repository": copy, "source": {"bundle": {"path": trees}}, "ref": "refs/tree"});
     for attempt in ["first", "repeat"] {
         assert_eq!(
-            code(fetch(&s.system, &import)),
+            code(git_fixture!(fetch, &s.system, &import)),
             "git.fetch_failed",
             "{attempt}: a tree is no commit"
         );
@@ -2980,7 +3168,7 @@ fn a_fetch_without_into_imports_a_tag_of_a_commit_then_repeats_with_no_change() 
     let before = refs_of(&empty);
     let import = json!({"repository": empty, "source": {"bundle": {"path": tagged}}, "ref": "refs/tags/annotated"});
     assert_eq!(
-        fetch(&s.system, &import),
+        git_fixture!(fetch, &s.system, &import),
         Ok(fetch::Fetched {
             commit: Some(tag.clone()),
             changes: 1
@@ -2992,7 +3180,7 @@ fn a_fetch_without_into_imports_a_tag_of_a_commit_then_repeats_with_no_change() 
         second
     );
     assert_eq!(
-        fetch(&s.system, &import),
+        git_fixture!(fetch, &s.system, &import),
         Ok(fetch::Fetched {
             commit: Some(tag),
             changes: 0
@@ -3041,7 +3229,8 @@ fn read_json(s: &Scratch, tree: &Path, renames: Option<bool>) -> serde_json::Val
     if let Some(renames) = renames {
         input["renames"] = json!(renames);
     }
-    serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
+    serde_json::to_value(git_fixture!(worktree_read, &s.system, &input).expect("read"))
+        .expect("json")
 }
 
 #[test]
@@ -3165,14 +3354,16 @@ fn renames_counts_a_staged_rename_once_as_porcelain_v1_and_without_it_the_answer
     let s = scratch();
     let (tree, _, _) = work(&s);
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": tree, "renames": null})
         )),
         "git.input_invalid"
     );
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": tree, "renames": "true"})
         )),
@@ -3394,7 +3585,8 @@ fn guest_rename(renames: Option<bool>) -> (serde_json::Value, Vec<Vec<String>>) 
     if let Some(renames) = renames {
         input["renames"] = json!(renames);
     }
-    let read = serde_json::to_value(worktree_read(&system, &input).expect("read")).expect("json");
+    let read = serde_json::to_value(git_fixture!(worktree_read, &system, &input).expect("read"))
+        .expect("json");
     (read, calls(&system))
 }
 
@@ -3497,7 +3689,8 @@ fn counted_json(s: &Scratch, tree: &Path, renames: Option<bool>) -> serde_json::
     if let Some(renames) = renames {
         input["renames"] = json!(renames);
     }
-    serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
+    serde_json::to_value(git_fixture!(worktree_read, &s.system, &input).expect("read"))
+        .expect("json")
 }
 
 #[test]
@@ -3510,7 +3703,8 @@ fn source_identity_matches_origin_without_disclosing_it_and_counts_gitlinks() {
             "counts_only": true,
             "source_identity": "github.com/Example/Repo",
         });
-        serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
+        serde_json::to_value(git_fixture!(worktree_read, &s.system, &input).expect("read"))
+            .expect("json")
     };
 
     assert_eq!(read()["origin_matches"], false);
@@ -3645,7 +3839,7 @@ fn counts_only_reads_what_the_listing_refuses_as_main_sync_counts_it() {
         git(&tree, &["add", "a.txt"]);
         setup(&tree, &first);
         assert!(
-            worktree_read(&s.system, &json!({"worktree": tree})).is_err(),
+            git_fixture!(worktree_read, &s.system, &json!({"worktree": tree})).is_err(),
             "{case}: the full read refuses"
         );
         let read = counted_json(&s, &tree, Some(true));
@@ -3703,7 +3897,8 @@ fn head_tree_with_counts_binds_the_tree_to_the_observed_head_without_writing_the
     let index = tree.join(".git/index");
     let before = std::fs::read(&index).expect("index");
     let answer = serde_json::to_value(
-        worktree_read(
+        git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": tree, "counts_only": true, "head_tree": true}),
         )
@@ -3720,7 +3915,12 @@ fn head_tree_with_counts_binds_the_tree_to_the_observed_head_without_writing_the
         .as_object()
         .unwrap()
         .contains_key("head_tree"));
-    assert!(worktree_read(&s.system, &json!({"worktree": tree, "head_tree": true})).is_err());
+    assert!(git_fixture!(
+        worktree_read,
+        &s.system,
+        &json!({"worktree": tree, "head_tree": true})
+    )
+    .is_err());
 }
 
 #[test]
@@ -3780,7 +3980,8 @@ fn counts_only_reads_detached_unborn_and_symbolic_heads_and_refuses_against() {
     );
     git(&tree, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": tree, "counts_only": true})
         )),
@@ -3791,7 +3992,7 @@ fn counts_only_reads_detached_unborn_and_symbolic_heads_and_refuses_against() {
         json!({"worktree": tree, "counts_only": null}),
     ] {
         assert_eq!(
-            code(worktree_read(&s.system, &input)),
+            code(git_fixture!(worktree_read, &s.system, &input)),
             "git.input_invalid",
             "{input}"
         );
@@ -3804,11 +4005,16 @@ fn without_counts_only_the_answer_is_unchanged() {
     let (tree, _, _) = work(&s);
     std::fs::write(tree.join("a.txt"), "three\n").expect("change");
     std::fs::write(tree.join("u.txt"), "x").expect("untracked");
-    let plain =
-        serde_json::to_string(&worktree_read(&s.system, &json!({"worktree": tree})).expect("read"))
-            .expect("json");
-    let off =
-        worktree_read(&s.system, &json!({"worktree": tree, "counts_only": false})).expect("read");
+    let plain = serde_json::to_string(
+        &git_fixture!(worktree_read, &s.system, &json!({"worktree": tree})).expect("read"),
+    )
+    .expect("json");
+    let off = git_fixture!(
+        worktree_read,
+        &s.system,
+        &json!({"worktree": tree, "counts_only": false})
+    )
+    .expect("read");
     assert_eq!(serde_json::to_string(&off).expect("json"), plain);
     // Both texts come from the same struct serialization, whose field order serde_json's `preserve_order` does not change; the
     // listing is checked as a value.
@@ -3864,7 +4070,8 @@ fn with_at_counts_only_reads_the_configuration_first_and_lists_no_branch() {
         ("status --porcelain=v2", Some(0), status.as_str(), ""),
     ]);
     let input = json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 2000, "counts_only": true, "renames": true});
-    let read = serde_json::to_value(worktree_read(&system, &input).expect("read")).expect("json");
+    let read = serde_json::to_value(git_fixture!(worktree_read, &system, &input).expect("read"))
+        .expect("json");
     assert_eq!(
         read,
         json!({"state": "present", "head": oid, "branch": "heads/task-6485", "branch_exists": true,
@@ -4003,7 +4210,8 @@ fn raw_git(tree: &Path, args: &[&std::ffi::OsStr]) {
 }
 
 fn worktree_json(s: &Scratch, input: &serde_json::Value) -> serde_json::Value {
-    serde_json::to_value(worktree_read(&s.system, input).expect("read")).expect("json")
+    serde_json::to_value(git_fixture!(worktree_read, &s.system, input).expect("read"))
+        .expect("json")
 }
 
 #[test]
@@ -4014,15 +4222,16 @@ fn the_new_options_refuse_counts_only_and_null_and_change_nothing_when_off() {
     std::fs::write(tree.join("u.txt"), "x").expect("untracked");
     git(&tree, &["stash", "--quiet", "--include-untracked"]);
     std::fs::write(tree.join("v.txt"), "x").expect("untracked");
-    let plain =
-        serde_json::to_string(&worktree_read(&s.system, &json!({"worktree": tree})).expect("read"))
-            .expect("json");
+    let plain = serde_json::to_string(
+        &git_fixture!(worktree_read, &s.system, &json!({"worktree": tree})).expect("read"),
+    )
+    .expect("json");
     for off in [
         json!({"worktree": tree, "lossy_names": false}),
         json!({"worktree": tree, "untracked_except": []}),
         json!({"worktree": tree, "untracked_except": ["absent.txt"]}),
     ] {
-        let read = worktree_read(&s.system, &off).expect("read");
+        let read = git_fixture!(worktree_read, &s.system, &off).expect("read");
         assert_eq!(serde_json::to_string(&read).expect("json"), plain, "{off}");
     }
     // The texts come from one struct serialization, whose order `preserve_order` does not change; the shape is a value.
@@ -4038,13 +4247,14 @@ fn the_new_options_refuse_counts_only_and_null_and_change_nothing_when_off() {
         json!({"worktree": tree, "untracked_except": [1]}),
     ] {
         assert_eq!(
-            code(worktree_read(&s.system, &input)),
+            code(git_fixture!(worktree_read, &s.system, &input)),
             "git.input_invalid",
             "{input}"
         );
     }
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": tree, "untracked_except": {"blob": {"sha256": "a".repeat(64)}}})
         )),
@@ -4096,7 +4306,8 @@ fn with_at_the_new_options_read_the_configuration_first_and_take_only_the_fixed_
     ]);
     let input = json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 2000, "lossy_names": true,
         "untracked_except": ["base.txt"], "heads_bound": {"first": 1, "heads": ["refs/heads/task-1"], "stashes": [other]}});
-    let read = serde_json::to_value(worktree_read(&system, &input).expect("read")).expect("json");
+    let read = serde_json::to_value(git_fixture!(worktree_read, &system, &input).expect("read"))
+        .expect("json");
     assert_eq!(read["branch"], "task-1");
     assert_eq!(
         read["untracked"],
@@ -4181,7 +4392,8 @@ fn every_branch_the_read_lists_round_trips_through_the_heads_bound_selector() {
         json!(["main"]),
     ] {
         assert_eq!(
-            code(worktree_read(
+            code(git_fixture!(
+                worktree_read,
                 &s.system,
                 &json!({"worktree": tree, "heads_bound": {"first": 0, "heads": heads}})
             )),
@@ -4212,7 +4424,8 @@ fn lossy_names_refuses_a_non_utf8_symbolic_head_branch_existing_or_dangling() {
             ],
         );
         assert_eq!(
-            code(worktree_read(
+            code(git_fixture!(
+                worktree_read,
                 &s.system,
                 &json!({"worktree": tree, "lossy_names": true})
             )),
@@ -4257,14 +4470,16 @@ fn without_the_options_branches_are_read_before_stashes_as_before() {
         ],
     );
     // The branch name fails first, as the read without options always answered; the symbolic stash is never reached.
-    let failure = worktree_read(&s.system, &json!({"worktree": tree})).expect_err("refused");
+    let failure =
+        git_fixture!(worktree_read, &s.system, &json!({"worktree": tree})).expect_err("refused");
     assert_eq!(
         (failure.code, failure.detail.as_str()),
         ("git.read_failed", "a branch name is not UTF-8")
     );
     // With `lossy_names` the branch reads, and the symbolic stash refuses.
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": tree, "lossy_names": true})
         )),
@@ -4295,12 +4510,17 @@ fn repositories_whose_configuration_can_redirect_or_run_a_program_refuse() {
         let (tree, _, _) = work(&s);
         git(&tree, &["config", key, value]);
         assert_eq!(
-            code(worktree_read(&s.system, &json!({"worktree": tree}))),
+            code(git_fixture!(
+                worktree_read,
+                &s.system,
+                &json!({"worktree": tree})
+            )),
             "git.repository_refused",
             "{key}"
         );
         assert_eq!(
-            code(checkout(
+            code(git_fixture!(
+                checkout,
                 &s.system,
                 &json!({"worktree": tree, "branch": "main"})
             )),
@@ -4368,7 +4588,8 @@ fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding
             input
         };
         let system = real_system(placement, &[]);
-        let read = worktree_read(
+        let read = git_fixture!(
+            worktree_read,
             &system,
             &with_at(json!({"worktree": path, "budget_ms": 5000})),
         )
@@ -4378,7 +4599,8 @@ fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding
 
         let system = real_system(placement, &[]);
         let branch = if guest { "main" } else { "other" };
-        let switched = checkout(
+        let switched = git_fixture!(
+            checkout,
             &system,
             &with_at(json!({"worktree": path, "branch": branch})),
         )
@@ -4392,7 +4614,8 @@ fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding
 
         let system = real_system(placement, &[]);
         let into = format!("refs/heads/bundled-{guest}");
-        let fetched = fetch(
+        let fetched = git_fixture!(
+            fetch,
             &system,
             &with_at(
                 json!({"repository": path, "ref": "refs/heads/main", "into": into,
@@ -4412,7 +4635,7 @@ fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding
         );
 
         let system = real_system(placement, &remote);
-        let fetched = fetch(&system, &with_at(json!({"repository": path, "ref": "refs/heads/main", "into": "refs/remotes/origin/main",
+        let fetched = git_fixture!(fetch, &system, &with_at(json!({"repository": path, "ref": "refs/heads/main", "into": "refs/remotes/origin/main",
             "source": {"url": {"url": "https://example.invalid/r.git"}}})))
         .expect("URL fetch");
         assert_eq!(
@@ -4430,7 +4653,8 @@ fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding
     // `git.bundle.ensure` takes no `at`: it writes a bundle on the Node only.
     let system = real_system(Place::Node, &[]);
     let written = s.at("written.bundle");
-    bundle_ensure(
+    git_fixture!(
+        bundle_ensure,
         &system,
         &json!({"repository": path, "ref": "refs/heads/main", "path": written, "mode": "0644"}),
     )
@@ -4473,11 +4697,11 @@ fn at_refuses_bad_names_and_root_before_anything_runs() {
             json!({"repository": "/r", "ref": "refs/heads/x", "into": "refs/heads/x", "source": {"bundle": {"path": "/b"}}, "at": bad}),
         ] {
             let failure = if input.get("into").is_some() {
-                fetch(&system, &input).map(|_| ())
+                git_fixture!(fetch, &system, &input).map(|_| ())
             } else if input.get("branch").is_some() {
-                checkout(&system, &input).map(|_| ())
+                git_fixture!(checkout, &system, &input).map(|_| ())
             } else {
-                worktree_read(&system, &input).map(|_| ())
+                git_fixture!(worktree_read, &system, &input).map(|_| ())
             };
             assert_eq!(code(failure), "git.input_invalid", "{input}");
         }
@@ -4486,7 +4710,8 @@ fn at_refuses_bad_names_and_root_before_anything_runs() {
     let system = recording(&[]);
     for budget in [json!(0), json!(10_001), json!(null)] {
         assert_eq!(
-            code(worktree_read(
+            code(git_fixture!(
+                worktree_read,
                 &system,
                 &json!({"worktree": "/srv/workspace", "budget_ms": budget})
             )),
@@ -4494,7 +4719,8 @@ fn at_refuses_bad_names_and_root_before_anything_runs() {
         );
     }
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &system,
             &json!({"repository": "/r", "ref": "refs/heads/x", "into": "refs/heads/x", "create": true,
             "source": {"bundle": {"path": "/b"}}, "at": at()})
@@ -4508,7 +4734,8 @@ fn at_refuses_bad_names_and_root_before_anything_runs() {
 fn a_stopped_instance_is_unavailable_and_an_exec_failure_is_unreachable() {
     let stopped = recording(&[("incus query", Some(0), r#"{"status": "Stopped"}"#, "")]);
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &stopped,
             &json!({"worktree": "/w", "at": at()})
         )),
@@ -4521,7 +4748,8 @@ fn a_stopped_instance_is_unavailable_and_an_exec_failure_is_unreachable() {
     );
     let missing = recording(&[("incus query", Some(1), "", "Error: Instance not found")]);
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &missing,
             &json!({"worktree": "/w", "at": at()})
         )),
@@ -4532,66 +4760,12 @@ fn a_stopped_instance_is_unavailable_and_an_exec_failure_is_unreachable() {
         ("exec", Some(1), "", "runuser: user agent does not exist"),
     ]);
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &refused,
             &json!({"worktree": "/w", "branch": "main", "at": at()})
         )),
         "git.instance_unreachable"
-    );
-}
-
-#[test]
-fn blob_read_ignores_replace_refs_and_reads_only_the_requested_range() {
-    let s = scratch();
-    let (tree, first, second) = work(&s);
-    git(&tree, &["replace", &first, &second]);
-    let input = |revision: &str, file: &str| {
-        json!({
-            "repository": tree,
-            "commit": revision,
-            "path": file,
-            "offset": 1,
-            "max_bytes": 2,
-            "budget_ms": 10_000,
-        })
-    };
-
-    let blob = blob_read(&s.system, &input(&first, "a.txt")).expect("immutable blob");
-    let blob = serde_json::to_value(blob).expect("serializable evidence");
-    assert_eq!(blob["text"], "ne");
-    assert_eq!(blob["size"], 4);
-    assert_eq!(
-        blob["sha256"],
-        "2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806"
-    );
-    assert!(blob_read(&s.system, &input("HEAD", "a.txt")).is_err());
-    assert!(blob_read(&s.system, &input(&first, "../a.txt")).is_err());
-    assert!(blob_read(&s.system, &input(&first, "missing")).is_err());
-}
-
-#[test]
-fn commit_tree_pages_preserve_non_utf8_and_line_breaks_in_directories() {
-    use std::os::unix::ffi::OsStrExt as _;
-    let s = scratch();
-    let (tree, _, _) = work(&s);
-    for bytes in [b"new\nline".as_slice(), b"raw-\xff".as_slice()] {
-        let path = tree.join(std::ffi::OsStr::from_bytes(bytes));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("tracked"), "tracked").unwrap();
-    }
-    git(&tree, &["add", "-A"]);
-    git(&tree, &["commit", "--quiet", "-m", "paths"]);
-    let head = git(&tree, &["rev-parse", "HEAD"]);
-    let input = |skip| json!({"repository": tree, "commit": head, "budget_ms": 5000, "limit": 1, "skip": skip});
-    let first = serde_json::to_value(tree_read(&s.system, &input(0)).unwrap()).unwrap();
-    let second = serde_json::to_value(tree_read(&s.system, &input(1)).unwrap()).unwrap();
-    assert_eq!(
-        first,
-        json!({"directories_hex": ["6e65770a6c696e65"], "next_skip": 1})
-    );
-    assert_eq!(
-        second,
-        json!({"directories_hex": ["7261772dff"], "next_skip": null})
     );
 }
 
@@ -4623,73 +4797,43 @@ fn host_checkout_pins_the_account_and_refuses_a_held_worktree_lock() {
     // SAFETY: the live directory descriptor belongs to this test.
     let locked = unsafe { libc::flock(hold.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     assert_eq!(locked, 0);
-    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_busy");
+    assert_eq!(
+        code(git_fixture!(checkout, &s.system, &order)),
+        "git.checkout_busy"
+    );
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
     drop(hold);
 
     let stored_home = order["account"]["home"].clone();
     order["account"]["home"] = json!("/does-not-match");
-    assert_eq!(code(checkout(&s.system, &order)), "git.account_changed");
+    assert_eq!(
+        code(git_fixture!(checkout, &s.system, &order)),
+        "git.account_changed"
+    );
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
 
     order["account"]["home"] = stored_home;
     let current_branch = git(&tree, &["branch", "--show-current"]);
     order["recreate"] = json!(true);
     order["from_checkout"] = json!({"branch": current_branch, "head": first});
-    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_changed");
+    assert_eq!(
+        code(git_fixture!(checkout, &s.system, &order)),
+        "git.checkout_changed"
+    );
     order["from_checkout"]["head"] = json!(before);
     std::fs::write(tree.join("a.txt"), "a local change\n").unwrap();
-    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_changed");
+    assert_eq!(
+        code(git_fixture!(checkout, &s.system, &order)),
+        "git.checkout_changed"
+    );
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
     git(&tree, &["restore", "--", "a.txt"]);
 
-    let done = checkout(&s.system, &order).unwrap();
+    let done = git_fixture!(checkout, &s.system, &order).unwrap();
     assert_eq!(done.head.as_deref(), Some(first.as_str()));
-    assert_eq!(checkout(&s.system, &order).unwrap().changes, 0);
-}
-
-#[test]
-fn untracked_directory_pages_include_ignored_entries_and_preserve_original_bytes() {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let s = scratch();
-    let (tree, _, _) = work(&s);
-    // SAFETY: geteuid reads the effective user ID of this test process.
-    let uid = unsafe { libc::geteuid() };
-    let account = Command::new(GETENT)
-        .args(["passwd", &uid.to_string()])
-        .output()
-        .unwrap();
-    assert!(account.status.success());
-    let account = String::from_utf8(account.stdout).unwrap();
-    let fields = account
-        .trim_end_matches('\n')
-        .split(':')
-        .collect::<Vec<_>>();
-    std::fs::write(tree.join(".git/info/exclude"), "ignored/\n").unwrap();
-    std::fs::create_dir(tree.join("ignored")).unwrap();
-    std::fs::write(tree.join("ignored/file"), "ignored").unwrap();
-    std::fs::write(tree.join(std::ffi::OsStr::from_bytes(b"raw\n\xff")), "").unwrap();
-    let order = |skip| {
-        json!({
-            "worktree": tree, "budget_ms": 5000,
-            "account": {"name": fields[0], "uid": fields[2].parse::<u32>().unwrap(), "gid": fields[3].parse::<u32>().unwrap(), "home": fields[5]},
-            "others_page": {"skip": skip, "limit": 1}
-        })
-    };
-    let page =
-        |skip| serde_json::to_value(worktree_read(&s.system, &order(skip)).unwrap()).unwrap();
     assert_eq!(
-        page(0),
-        json!({"state": "others", "entries_hex": ["69676e6f7265642f"], "next_skip": 1})
-    );
-    assert_eq!(
-        page(1),
-        json!({"state": "others", "entries_hex": ["7261770aff"], "next_skip": null})
-    );
-    assert_eq!(
-        page(2),
-        json!({"state": "others", "entries_hex": [], "next_skip": null})
+        git_fixture!(checkout, &s.system, &order).unwrap().changes,
+        0
     );
 }
 
@@ -4698,7 +4842,8 @@ fn counts_only_reports_hidden_index_flags_when_asked() {
     let s = scratch();
     let (tree, _, _) = work(&s);
     let input = json!({"worktree": tree, "counts_only": true, "index_flags": true});
-    let read = || serde_json::to_value(worktree_read(&s.system, &input).unwrap()).unwrap();
+    let read =
+        || serde_json::to_value(git_fixture!(worktree_read, &s.system, &input).unwrap()).unwrap();
 
     assert_eq!(read()["hidden_index_flags"], false);
     for (set, clear) in [
@@ -4713,7 +4858,12 @@ fn counts_only_reports_hidden_index_flags_when_asked() {
     assert!(counted_json(&s, &tree, None)
         .get("hidden_index_flags")
         .is_none());
-    assert!(worktree_read(&s.system, &json!({"worktree": tree, "index_flags": true})).is_err());
+    assert!(git_fixture!(
+        worktree_read,
+        &s.system,
+        &json!({"worktree": tree, "index_flags": true})
+    )
+    .is_err());
 }
 
 #[test]
@@ -4725,7 +4875,8 @@ fn worktree_read_tracked_answers_only_whether_the_index_holds_each_path() {
     git(&tree, &["add", "app/.env.testing"]);
     git(&tree, &["commit", "--quiet", "-m", "testing env"]);
     std::fs::write(tree.join(".env.testing"), "UNTRACKED=1\n").expect("file");
-    let read = worktree_read(
+    let read = git_fixture!(
+        worktree_read,
         &s.system,
         &json!({"worktree": tree, "tracked": [".env.testing", "app/.env.testing", "a*"]}),
     )
@@ -4742,7 +4893,8 @@ fn worktree_read_tracked_answers_only_whether_the_index_holds_each_path() {
         json!(["a/./b"]),
     ] {
         assert_eq!(
-            code(worktree_read(
+            code(git_fixture!(
+                worktree_read,
                 &s.system,
                 &json!({"worktree": tree, "tracked": bad})
             )),
@@ -4750,14 +4902,16 @@ fn worktree_read_tracked_answers_only_whether_the_index_holds_each_path() {
         );
     }
     assert_eq!(
-        code(worktree_read(
+        code(git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": tree, "tracked": ["a.txt"], "counts_only": true})
         )),
         "git.input_invalid"
     );
     assert_eq!(
-        worktree_read(
+        git_fixture!(
+            worktree_read,
             &s.system,
             &json!({"worktree": s.at("none"), "tracked": ["a.txt"]})
         )

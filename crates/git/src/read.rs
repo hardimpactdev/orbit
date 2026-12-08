@@ -4,11 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{
-    entries, full_ref, head_branch, head_branch_decoded, parse, path, resolve, BlobRef, Decoding,
-    Failure, NodeSystem,
+    entries, full_ref, head_branch, head_branch_decoded, path, resolve, BlobRef, Decoding, Failure,
+    NodeSystem,
 };
 
 const CODE: &str = "git.read_failed";
@@ -21,9 +20,10 @@ const FIRST: usize = 100;
 const NAMED_HEADS: usize = 16;
 const NAMED_STASHES: usize = 256;
 
-#[derive(Debug, Deserialize)]
+/// A read of one work tree, on the node or in an instance.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadInput {
+pub struct ReadInput {
     worktree: String,
     /// A full ref to count `ahead` and `behind` against.
     #[serde(default)]
@@ -68,9 +68,6 @@ struct ReadInput {
     /// Stash commits whose entries `stashes` leaves out, before any bound: a list, or a blob of a JSON list.
     #[serde(default, deserialize_with = "crate::given")]
     stashes_except: Option<Except>,
-    /// A page of all untracked paths, including ignored entries, with directory markers and original bytes.
-    #[serde(default, deserialize_with = "crate::given")]
-    others_page: Option<OthersPage>,
     /// Paths relative to the work tree whose index entry the read answers, 1 to 16 (feature `git.worktree.tracked`): only
     /// whether Git tracks each, with no other read.
     #[serde(default, deserialize_with = "crate::given")]
@@ -79,6 +76,23 @@ struct ReadInput {
     /// `git.worktree.excludes_file`).
     #[serde(default, deserialize_with = "crate::given")]
     excludes_file: Option<String>,
+}
+
+impl ReadInput {
+    /// Reads HEAD, branch, and the counts of modified and untracked paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid work tree path.
+    pub fn counts(worktree: &str, guest: Option<crate::At>) -> Result<Self, Failure> {
+        path(worktree, "worktree")?;
+        Ok(Self {
+            worktree: worktree.into(),
+            counts_only: true,
+            at: guest,
+            ..Self::default()
+        })
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -104,14 +118,6 @@ fn name_decoding<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<De
     } else {
         Decoding::Exact
     })
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OthersPage {
-    #[serde(default)]
-    skip: usize,
-    limit: usize,
 }
 
 /// The paths of `untracked_except`, or the commits of `stashes_except`.
@@ -214,13 +220,6 @@ pub enum Worktree {
         /// Whether Git's index tracks each requested path.
         tracked: BTreeMap<String, bool>,
     },
-    /// One page of the untracked entries as named by Git.
-    Others {
-        /// Each untracked entry's raw bytes, lowercase hex encoded.
-        entries_hex: Vec<String>,
-        /// Next offset to request, or `None` when the listing is complete.
-        next_skip: Option<usize>,
-    },
     /// A work tree is there.
     Present {
         /// The commit `HEAD` names, `None` before the first commit.
@@ -299,8 +298,7 @@ pub enum Worktree {
     clippy::too_many_lines,
     reason = "Keep validation, execution, and settlement of this primitive together"
 )]
-pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Failure> {
-    let input: ReadInput = parse(input)?;
+pub fn worktree_read(system: &NodeSystem, input: &ReadInput) -> Result<Worktree, Failure> {
     let tree = path(&input.worktree, "worktree")?;
     crate::trustable(input.at.as_ref(), &tree)?;
     let against = input.against.as_deref().map(full_ref).transpose()?;
@@ -328,25 +326,11 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
             || input.counts_only
             || input.renames
             || input.optioned()
-            || input.others_page.is_some()
             || input.excludes_file.is_some()
         {
             return Err(crate::invalid(
                 "tracked: 1 to 16 relative paths, and no other read options",
             ));
-        }
-    }
-    if let Some(page) = input.others_page.as_ref() {
-        if !(1..=128).contains(&page.limit)
-            || input.account.is_none()
-            || input.budget_ms.is_none()
-            || input.against.is_some()
-            || input.counts_only
-            || input.renames
-            || input.optioned()
-            || input.excludes_file.is_some()
-        {
-            return Err(crate::invalid("others_page requires a host account and budget, a limit from 1 to 128, and no other read options"));
         }
     }
     let user;
@@ -356,7 +340,7 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     } else {
         system
     };
-    let (except, stashes_except) = options(system, &input)?;
+    let (except, stashes_except) = options(system, input)?;
     let system = &system
         .checkout_account(input.account.as_ref(), input.at.as_ref())?
         .targeted(input.at.as_ref(), input.budget_ms)?
@@ -374,24 +358,14 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     if let Some(paths) = &input.tracked {
         return tracked(system, &tree, paths);
     }
-    if let Some(page) = input.others_page {
-        let system = system.capped(crate::tree::MAX_CAPTURE);
-        let bytes = system.bytes(CODE, &tree, &["ls-files", "-z", "--others", "--directory"])?;
-        let (entries_hex, next_skip) =
-            crate::tree::page(&system, &bytes, page.skip, page.limit, CODE)?;
-        return Ok(Worktree::Others {
-            entries_hex,
-            next_skip,
-        });
-    }
     if input.counts_only {
-        return counted(system, &tree, &input);
+        return counted(system, &tree, input);
     }
     let decoding = input.lossy_names;
     let branch = head_branch_decoded(system, CODE, &tree, decoding)?;
     // With `renames`, the status read takes no rename flag, so Git applies the repository's own `status.renames`, then
     // `diff.renames`, then its default (renames, no copies), exactly as `git status --porcelain=v1` does.
-    let status = system.bytes(CODE, &tree, &status_args(&input))?;
+    let status = system.bytes(CODE, &tree, &status_args(input))?;
     let Status {
         head,
         staged,
@@ -409,7 +383,7 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     let heads = heads(system, &tree, decoding)?;
     let mut stashes = stashes(system, &tree)?;
     stashes.retain(|stash| !stashes_except.contains(&stash.commit));
-    let (heads, stashes) = shaped(heads, stashes, &input)?;
+    let (heads, stashes) = shaped(heads, stashes, input)?;
     let (ahead, behind) = match (against, &head) {
         (Some(against), Some(_)) => counts(system, &tree, against)?,
         _ => (None, None),

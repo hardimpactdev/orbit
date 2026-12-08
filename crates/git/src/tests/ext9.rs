@@ -38,7 +38,7 @@ fn detach_checks_out_a_revision_and_a_repeat_moves_no_ref() {
     git(&tree, &["branch", "kept", &second]);
     let before = tips(&tree);
     let order = json!({"worktree": tree, "detach": first});
-    let done = checkout(&s.system, &order).expect("detached");
+    let done = git_fixture!(checkout, &s.system, &order).expect("detached");
     assert_eq!(done.changes, 1);
     assert_eq!(done.branch, None);
     assert_eq!(done.head.as_deref(), Some(first.as_str()));
@@ -49,15 +49,25 @@ fn detach_checks_out_a_revision_and_a_repeat_moves_no_ref() {
         "the branch stays"
     );
     assert_eq!(tips(&tree), before);
-    assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &order)
+            .expect("repeat")
+            .changes,
+        0
+    );
     assert_eq!(tips(&tree), before);
     // A full ref peels to the same commit and is a repeat.
     let by_ref = json!({"worktree": tree, "detach": "refs/heads/main"});
-    let moved = checkout(&s.system, &by_ref).expect("detached at main");
+    let moved = git_fixture!(checkout, &s.system, &by_ref).expect("detached at main");
     assert_eq!(moved.changes, 1);
     assert_eq!(moved.head.as_deref(), Some(second.as_str()));
     assert_eq!(git(&tree, &["rev-parse", "kept"]), second);
-    assert_eq!(checkout(&s.system, &by_ref).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &by_ref)
+            .expect("repeat")
+            .changes,
+        0
+    );
 }
 
 #[test]
@@ -66,7 +76,8 @@ fn detach_without_destructive_keeps_a_change_it_cannot_carry() {
     let (tree, first, second) = work(&s);
     std::fs::write(tree.join("a.txt"), "local\n").expect("edit");
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "detach": first})
         )),
@@ -78,7 +89,8 @@ fn detach_without_destructive_keeps_a_change_it_cannot_carry() {
         "local\n"
     );
     assert!(!detached(&tree));
-    let forced = checkout(
+    let forced = git_fixture!(
+        checkout,
         &s.system,
         &json!({"worktree": tree, "detach": first, "destructive": true}),
     )
@@ -91,7 +103,8 @@ fn detach_without_destructive_keeps_a_change_it_cannot_carry() {
     );
     assert_eq!(git(&tree, &["rev-parse", "main"]), second);
     assert_eq!(
-        checkout(
+        git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "detach": first, "destructive": true})
         )
@@ -111,13 +124,14 @@ fn detach_refuses_a_missing_revision_and_a_branch_in_the_same_order() {
         json!({"worktree": tree, "detach": null}),
     ] {
         assert_eq!(
-            code(checkout(&s.system, &order)),
+            code(git_fixture!(checkout, &s.system, &order)),
             "git.input_invalid",
             "{order}"
         );
     }
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "detach": "refs/heads/missing-branch"})
         )),
@@ -147,7 +161,7 @@ fn worktree_add_and_remove_leave_other_worktrees_and_refs() {
     let before = tips(&tree);
     let add =
         json!({"worktree": linked, "add": {"repository": tree, "start": first, "checkout": true}});
-    let made = checkout(&s.system, &add).expect("added");
+    let made = git_fixture!(checkout, &s.system, &add).expect("added");
     assert_eq!(made.changes, 1);
     assert_eq!(made.head.as_deref(), Some(first.as_str()));
     assert!(detached(&linked));
@@ -157,29 +171,50 @@ fn worktree_add_and_remove_leave_other_worktrees_and_refs() {
     );
     assert_eq!(tips(&tree), before);
     assert!(sibling.join("a.txt").exists(), "the other work tree stays");
-    assert_eq!(checkout(&s.system, &add).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &add)
+            .expect("repeat")
+            .changes,
+        0
+    );
     assert_eq!(tips(&tree), before);
 
     let no_checkout = s.at("bare-link");
     let registered = json!({"worktree": no_checkout, "add": {"repository": tree, "start": second}});
     assert_eq!(
-        checkout(&s.system, &registered)
+        git_fixture!(checkout, &s.system, &registered)
             .expect("registered")
             .changes,
         1
     );
     assert!(!no_checkout.join("a.txt").exists(), "files stay unchecked");
-    assert_eq!(checkout(&s.system, &registered).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &registered)
+            .expect("repeat")
+            .changes,
+        0
+    );
 
     let remove = json!({"worktree": linked, "remove": true, "repository": tree});
-    assert_eq!(checkout(&s.system, &remove).expect("removed").changes, 1);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &remove)
+            .expect("removed")
+            .changes,
+        1
+    );
     assert!(!linked.exists());
     assert!(sibling.exists());
     assert!(no_checkout.exists());
     assert_eq!(tips(&tree), before);
-    assert_eq!(checkout(&s.system, &remove).expect("repeat").changes, 0);
     assert_eq!(
-        code(checkout(
+        git_fixture!(checkout, &s.system, &remove)
+            .expect("repeat")
+            .changes,
+        0
+    );
+    assert_eq!(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "remove": true, "repository": tree})
         )),
@@ -197,14 +232,15 @@ fn worktree_remove_without_destructive_keeps_a_dirty_tree() {
     let s = scratch();
     let (tree, _, second) = work(&s);
     let linked = s.at("linked");
-    checkout(
+    git_fixture!(checkout,
         &s.system,
         &json!({"worktree": linked, "add": {"repository": tree, "start": second, "checkout": true}}),
     )
     .expect("added");
     std::fs::write(linked.join("mine.txt"), "keep\n").expect("untracked");
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": linked, "remove": true, "repository": tree})
         )),
@@ -212,7 +248,8 @@ fn worktree_remove_without_destructive_keeps_a_dirty_tree() {
     );
     assert!(linked.join("mine.txt").exists());
     assert_eq!(
-        checkout(
+        git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": linked, "remove": true, "repository": tree, "destructive": true})
         )
@@ -242,7 +279,7 @@ fn fetch_create_can_init_a_worktree_and_a_repeat_changes_nothing() {
     );
     let repository = s.at("copy");
     let input = json!({"repository": repository, "source": {"bundle": {"path": bundle}}, "ref": "refs/heads/main", "into": "refs/remotes/origin/main", "create": true, "layout": "worktree"});
-    let fetched = fetch(&s.system, &input).expect("created");
+    let fetched = git_fixture!(fetch, &s.system, &input).expect("created");
     assert_eq!(fetched.changes, 2);
     assert_eq!(fetched.commit.as_deref(), Some(second.as_str()));
     assert_eq!(
@@ -254,11 +291,17 @@ fn fetch_create_can_init_a_worktree_and_a_repeat_changes_nothing() {
         second
     );
     git(&repository, &["update-ref", "refs/heads/kept", &second]);
-    assert_eq!(fetch(&s.system, &input).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(fetch, &s.system, &input)
+            .expect("repeat")
+            .changes,
+        0
+    );
     assert_eq!(git(&repository, &["rev-parse", "refs/heads/kept"]), second);
     assert_eq!(git(&tree, &["rev-parse", "refs/heads/side"]), second);
     assert_eq!(
-        code(fetch(
+        code(git_fixture!(
+            fetch,
             &s.system,
             &json!({"repository": repository, "source": {"bundle": {"path": bundle}}, "ref": "refs/heads/main", "into": "refs/remotes/origin/main", "layout": "worktree"})
         )),
@@ -274,7 +317,8 @@ fn worktree_add_refuses_a_path_that_is_not_its_worktree() {
     std::fs::create_dir(&linked).expect("dir");
     std::fs::write(linked.join("keep.txt"), "stay\n").expect("file");
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": linked, "add": {"repository": tree, "start": second}})
         )),
@@ -312,25 +356,43 @@ fn worktree_add_replay_and_remove_on_a_bare_repository() {
     );
     let linked = s.at("linked");
     let add = json!({"worktree": linked, "add": {"repository": bare, "start": first}});
-    let made = checkout(&s.system, &add).expect("added");
+    let made = git_fixture!(checkout, &s.system, &add).expect("added");
     assert_eq!(made.changes, 1);
     assert_eq!(made.head.as_deref(), Some(first.as_str()));
     assert!(detached(&linked));
     assert!(!linked.join("a.txt").exists(), "files stay unchecked");
     assert!(porcelain(&bare).contains("bare"));
-    assert_eq!(checkout(&s.system, &add).expect("replay").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &add)
+            .expect("replay")
+            .changes,
+        0
+    );
     assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), second);
     // No checkout leaves the tracked files deleted, so Git keeps the work tree unless removal is destructive.
     let remove = json!({"worktree": linked, "remove": true, "repository": bare});
-    assert_eq!(code(checkout(&s.system, &remove)), "git.checkout_failed");
+    assert_eq!(
+        code(git_fixture!(checkout, &s.system, &remove)),
+        "git.checkout_failed"
+    );
     assert!(linked.exists());
     let forced =
         json!({"worktree": linked, "remove": true, "repository": bare, "destructive": true});
-    assert_eq!(checkout(&s.system, &forced).expect("removed").changes, 1);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &forced)
+            .expect("removed")
+            .changes,
+        1
+    );
     assert!(!linked.exists());
     assert!(porcelain(&bare).contains("bare"));
     assert!(!porcelain(&bare).contains(linked.to_str().expect("path")));
-    assert_eq!(checkout(&s.system, &remove).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &remove)
+            .expect("repeat")
+            .changes,
+        0
+    );
     assert_eq!(git(&bare, &["rev-parse", "--is-bare-repository"]), "true");
 }
 
@@ -340,11 +402,16 @@ fn worktree_replay_refuses_a_missing_tree_and_removal_refuses_another_checkout()
     let (tree, _, second) = work(&s);
     let linked = s.at("linked");
     let add = json!({"worktree": linked, "add": {"repository": tree, "start": second}});
-    assert_eq!(checkout(&s.system, &add).expect("added").changes, 1);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &add)
+            .expect("added")
+            .changes,
+        1
+    );
     std::fs::remove_dir_all(&linked).expect("drop the tree");
     let stale = porcelain(&tree);
     assert_eq!(
-        code(checkout(&s.system, &add)),
+        code(git_fixture!(checkout, &s.system, &add)),
         "git.checkout_refused",
         "a missing tree is not a successful replay"
     );
@@ -358,7 +425,8 @@ fn worktree_replay_refuses_a_missing_tree_and_removal_refuses_another_checkout()
     let foreign = git(&linked, &["rev-parse", "HEAD"]);
     let occupied = porcelain(&tree);
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": linked, "add": {"repository": tree, "start": second, "checkout": true}})
         )),
@@ -370,7 +438,8 @@ fn worktree_replay_refuses_a_missing_tree_and_removal_refuses_another_checkout()
     );
     assert_eq!(git(&linked, &["rev-parse", "HEAD"]), foreign);
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": linked, "remove": true, "repository": tree, "destructive": true})
         )),
@@ -416,7 +485,8 @@ fn worktree_add_refused_by_a_submodule_drops_only_its_registration() {
     let registered = registrations(&tree);
     let linked = s.at("linked");
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": linked, "add": {"repository": tree, "start": sub, "checkout": true}})
         )),
@@ -458,7 +528,12 @@ fn replay_population_and_removal_require_the_owners_administrative_directory() {
     let (tree, _, second) = work(&s);
     let linked = s.at("linked");
     let add = json!({"worktree": linked, "add": {"repository": tree, "start": second}});
-    assert_eq!(checkout(&s.system, &add).expect("added").changes, 1);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &add)
+            .expect("added")
+            .changes,
+        1
+    );
     let admin = std::path::PathBuf::from(git(&linked, &["rev-parse", "--absolute-git-dir"]));
     let owner_gitdir = std::fs::read_to_string(admin.join("gitdir")).expect("gitdir");
     let forged = s.at("forged");
@@ -487,12 +562,13 @@ fn replay_population_and_removal_require_the_owners_administrative_directory() {
     );
     let occupied = porcelain(&tree);
     assert_eq!(
-        code(checkout(&s.system, &add)),
+        code(git_fixture!(checkout, &s.system, &add)),
         "git.checkout_refused",
         "replay"
     );
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": linked, "add": {"repository": tree, "start": second, "checkout": true}})
         )),
@@ -504,7 +580,8 @@ fn replay_population_and_removal_require_the_owners_administrative_directory() {
         "a different administrative directory is not checked out"
     );
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": linked, "remove": true, "repository": tree, "destructive": true})
         )),
@@ -530,9 +607,15 @@ fn replay_population_and_removal_require_the_owners_administrative_directory() {
         format!("gitdir: {}\n", admin.display()),
     )
     .expect("restore");
-    assert_eq!(checkout(&s.system, &add).expect("replay").changes, 0);
     assert_eq!(
-        checkout(
+        git_fixture!(checkout, &s.system, &add)
+            .expect("replay")
+            .changes,
+        0
+    );
+    assert_eq!(
+        git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": linked, "remove": true, "repository": tree, "destructive": true})
         )
@@ -587,7 +670,8 @@ fn a_failed_rollback_returns_the_removal_and_keeps_the_new_registration() {
         ..Script::default()
     });
     let linked = s.at("linked");
-    let error = checkout(
+    let error = git_fixture!(
+        checkout,
         &system,
         &json!({"worktree": linked, "add": {"repository": tree, "start": sub, "checkout": true}}),
     )
@@ -668,7 +752,8 @@ fn a_failed_read_after_add_removes_only_the_new_registration() {
         ..Script::default()
     });
     let linked = s.at("linked");
-    let error = checkout(
+    let error = git_fixture!(
+        checkout,
         &system,
         &json!({"worktree": linked, "add": {"repository": tree, "start": second}}),
     )
@@ -695,7 +780,8 @@ fn an_unidentified_post_add_registration_is_removed_and_older_ones_stay() {
     std::os::unix::fs::symlink(&real, s.at("via")).expect("via");
     // Git records the resolved path, so the owner's list does not name the order's path.
     let linked = s.at("via").join("linked");
-    let error = checkout(
+    let error = git_fixture!(
+        checkout,
         &s.system,
         &json!({"worktree": linked, "add": {"repository": tree, "start": second}}),
     )
@@ -730,7 +816,8 @@ fn a_post_add_recovery_that_cannot_finish_is_reported() {
         real: Some(Vec::new()),
         ..Script::default()
     });
-    let error = checkout(
+    let error = git_fixture!(
+        checkout,
         &system,
         &json!({"worktree": linked, "add": {"repository": tree, "start": second}}),
     )

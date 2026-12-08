@@ -45,7 +45,7 @@ fn recreate_makes_an_existing_branch_again_at_start_carrying_local_changes_and_r
     std::fs::write(tree.join("staged.txt"), "staged\n").expect("staged");
     git(&tree, &["add", "staged.txt"]);
     let order = json!({"worktree": tree, "branch": "other", "start": second, "recreate": true});
-    let done = checkout(&s.system, &order).expect("recreated");
+    let done = git_fixture!(checkout, &s.system, &order).expect("recreated");
     assert_eq!(
         (done.branch.as_deref(), done.head.as_deref(), done.changes),
         (Some("other"), Some(second.as_str()), 1)
@@ -60,23 +60,38 @@ fn recreate_makes_an_existing_branch_again_at_start_carrying_local_changes_and_r
         "the staged file carries over"
     );
     // A repeat at `start` answers 0, and a full ref as start resolves to the same commit.
-    assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &order)
+            .expect("repeat")
+            .changes,
+        0
+    );
     let by_ref =
         json!({"worktree": tree, "branch": "other", "start": "refs/heads/main", "recreate": true});
     assert_eq!(
-        checkout(&s.system, &by_ref).expect("repeat by ref").changes,
+        git_fixture!(checkout, &s.system, &by_ref)
+            .expect("repeat by ref")
+            .changes,
         0
     );
     // On the branch already, recreate at another commit moves it, as `checkout -B` does.
     git(&tree, &["reset", "--quiet"]);
     std::fs::remove_file(tree.join("staged.txt")).expect("gone");
     let back = json!({"worktree": tree, "branch": "other", "start": first, "recreate": true});
-    assert_eq!(checkout(&s.system, &back).expect("moved").changes, 1);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &back)
+            .expect("moved")
+            .changes,
+        1
+    );
     assert_eq!(head_of(&tree), first);
     // A missing branch is made at start.
     let fresh = json!({"worktree": tree, "branch": "fresh", "start": second, "recreate": true});
     assert_eq!(
-        checkout(&s.system, &fresh).expect("made").head.as_deref(),
+        git_fixture!(checkout, &s.system, &fresh)
+            .expect("made")
+            .head
+            .as_deref(),
         Some(second.as_str())
     );
 }
@@ -89,7 +104,8 @@ fn recreate_never_discards_a_local_change_git_cannot_carry() {
     // `a.txt` differs between the commits, so a local edit of it cannot carry to the second.
     std::fs::write(tree.join("a.txt"), "local\n").expect("edit");
     assert_eq!(
-        code(checkout(
+        code(git_fixture!(
+            checkout,
             &s.system,
             &json!({"worktree": tree, "branch": "other", "start": second, "recreate": true})
         )),
@@ -116,7 +132,7 @@ fn recreate_needs_start_and_takes_no_rename_from() {
         json!({"worktree": tree, "branch": "other", "recreate": "yes", "start": first}),
     ] {
         assert_eq!(
-            code(checkout(&s.system, &order)),
+            code(git_fixture!(checkout, &s.system, &order)),
             "git.input_invalid",
             "{order}"
         );
@@ -134,16 +150,31 @@ fn a_clean_with_excludes_file_keeps_what_that_file_hides() {
     std::fs::write(tree.join("keep.local"), "mine\n").expect("hidden");
     std::fs::write(tree.join("junk"), "x").expect("junk");
     let order = json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true, "excludes_file": ignore});
-    assert_eq!(checkout(&s.system, &order).expect("cleaned").changes, 1);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &order)
+            .expect("cleaned")
+            .changes,
+        1
+    );
     assert!(
         tree.join("keep.local").exists(),
         "the excludes file hides it"
     );
     assert!(!tree.join("junk").exists());
-    assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &order)
+            .expect("repeat")
+            .changes,
+        0
+    );
     // Without the option the same clean removes it.
     let plain = json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true});
-    assert_eq!(checkout(&s.system, &plain).expect("cleaned").changes, 1);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &plain)
+            .expect("cleaned")
+            .changes,
+        1
+    );
     assert!(!tree.join("keep.local").exists());
     for bad in [
         json!({"worktree": tree, "branch": "main", "excludes_file": ignore}),
@@ -151,7 +182,7 @@ fn a_clean_with_excludes_file_keeps_what_that_file_hides() {
         json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true, "excludes_file": null}),
     ] {
         assert_eq!(
-            code(checkout(&s.system, &bad)),
+            code(git_fixture!(checkout, &s.system, &bad)),
             "git.input_invalid",
             "{bad}"
         );
@@ -168,7 +199,8 @@ fn a_read_with_excludes_file_leaves_out_what_that_file_hides() {
     std::fs::write(tree.join("seen"), "x").expect("seen");
     let untracked = |input: serde_json::Value| {
         let read =
-            serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json");
+            serde_json::to_value(git_fixture!(worktree_read, &s.system, &input).expect("read"))
+                .expect("json");
         read["untracked"]["paths"].clone()
     };
     assert_eq!(
@@ -183,11 +215,19 @@ fn a_read_with_excludes_file_leaves_out_what_that_file_hides() {
         json!({"worktree": tree, "excludes_file": "x"}),
         json!({"worktree": tree, "excludes_file": null}),
     ] {
-        assert_eq!(code(worktree_read(&s.system, &bad)), "git.input_invalid");
+        assert_eq!(
+            code(git_fixture!(worktree_read, &s.system, &bad)),
+            "git.input_invalid"
+        );
     }
     // Each call of the read carries exactly the one setting after the fixed ones.
     let node = real_node();
-    worktree_read(&node, &json!({"worktree": tree, "excludes_file": ignore})).expect("read");
+    git_fixture!(
+        worktree_read,
+        &node,
+        &json!({"worktree": tree, "excludes_file": ignore})
+    )
+    .expect("read");
     let setting = format!("core.excludesFile={}", ignore.display());
     for argv in calls(&node)
         .iter()
@@ -217,7 +257,7 @@ fn without_the_options_a_checkout_runs_mains_calls_byte_for_byte() {
         json!({"worktree": path, "branch": "main", "reset": second, "destructive": true}),
         json!({"worktree": path, "branch": "main", "clean": true, "destructive": true}),
     ] {
-        checkout(&node, &order).expect("ran");
+        git_fixture!(checkout, &node, &order).expect("ran");
     }
     // Main's argv: `timeout 60 git --no-optional-locks`, then exactly the fixed settings, then `-C <path>`.
     let mut head: Vec<String> = [
@@ -280,7 +320,7 @@ fn recreate_refuses_a_symbolic_or_dangling_destination_before_anything_moves() {
         // HEAD is on main, so the destination is not the current branch.
         let order = json!({"worktree": tree, "branch": branch, "start": second, "recreate": true});
         assert_eq!(
-            code(checkout(&s.system, &order)),
+            code(git_fixture!(checkout, &s.system, &order)),
             "git.ref_symbolic",
             "{branch}"
         );
@@ -305,12 +345,17 @@ fn recreate_compares_with_the_peeled_commit_so_an_annotated_tag_repeats_with_no_
     git(&tree, &["tag", "-a", "v1", "-m", "v1", &first]);
     let order =
         json!({"worktree": tree, "branch": "main", "start": "refs/tags/v1", "recreate": true});
-    let done = checkout(&s.system, &order).expect("recreated");
+    let done = git_fixture!(checkout, &s.system, &order).expect("recreated");
     assert_eq!(
         (done.head.as_deref(), done.changes),
         (Some(first.as_str()), 1)
     );
-    assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &order)
+            .expect("repeat")
+            .changes,
+        0
+    );
     // A start that names no ref, or no commit, refuses before anything moves.
     for start in [
         json!("refs/tags/none"),
@@ -318,7 +363,7 @@ fn recreate_compares_with_the_peeled_commit_so_an_annotated_tag_repeats_with_no_
     ] {
         let order = json!({"worktree": tree, "branch": "main", "start": start, "recreate": true});
         assert_eq!(
-            code(checkout(&s.system, &order)),
+            code(git_fixture!(checkout, &s.system, &order)),
             "git.checkout_failed",
             "{start}"
         );
@@ -337,7 +382,10 @@ fn recreate_at_a_remote_tracking_start_sets_its_upstream_as_git_does() {
     );
     let order = json!({"worktree": tree, "branch": "feature", "start": "refs/remotes/origin/feature", "recreate": true});
     assert_eq!(
-        checkout(&s.system, &order).expect("made").head.as_deref(),
+        git_fixture!(checkout, &s.system, &order)
+            .expect("made")
+            .head
+            .as_deref(),
         Some(second.as_str())
     );
     assert_eq!(
@@ -345,7 +393,12 @@ fn recreate_at_a_remote_tracking_start_sets_its_upstream_as_git_does() {
         "refs/heads/feature"
     );
     assert_eq!(git(&tree, &["config", "branch.feature.remote"]), "origin");
-    assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &order)
+            .expect("repeat")
+            .changes,
+        0
+    );
 }
 
 #[test]
@@ -357,7 +410,7 @@ fn recreate_with_a_reset_to_another_commit_refuses_before_any_change() {
         let order = json!({"worktree": tree, "branch": "other", "start": start, "recreate": true,
             "reset": second, "destructive": true});
         assert_eq!(
-            code(checkout(&s.system, &order)),
+            code(git_fixture!(checkout, &s.system, &order)),
             "git.input_invalid",
             "{start}"
         );
@@ -370,24 +423,30 @@ fn recreate_with_a_reset_to_another_commit_refuses_before_any_change() {
     let order = json!({"worktree": tree, "branch": "other", "start": tag_object, "recreate": true,
         "reset": second, "destructive": true});
     assert_eq!(
-        code(checkout(&s.system, &order)),
+        code(git_fixture!(checkout, &s.system, &order)),
         "git.input_invalid",
         "a tag object id"
     );
     assert_eq!(git(&tree, &["rev-parse", "refs/heads/other"]), first);
     let order = json!({"worktree": tree, "branch": "other", "start": tag_object, "recreate": true,
         "reset": first, "destructive": true});
-    let done = checkout(&s.system, &order).expect("a tag object id with its own commit");
+    let done =
+        git_fixture!(checkout, &s.system, &order).expect("a tag object id with its own commit");
     assert_eq!(
         (done.head.as_deref(), done.changes),
         (Some(first.as_str()), 1)
     );
-    assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
+    assert_eq!(
+        git_fixture!(checkout, &s.system, &order)
+            .expect("repeat")
+            .changes,
+        0
+    );
     // A reset to start's own commit goes with it.
     let order = json!({"worktree": tree, "branch": "other", "start": "refs/tags/v1", "recreate": true,
         "reset": first, "destructive": true});
     assert_eq!(
-        checkout(&s.system, &order)
+        git_fixture!(checkout, &s.system, &order)
             .expect("recreated")
             .head
             .as_deref(),
