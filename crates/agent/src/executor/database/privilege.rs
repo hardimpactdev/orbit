@@ -1,6 +1,7 @@
 //! Orbit's one rule for a login it may own: no privilege beyond its own databases. `database.import` proves it from the
-//! owner's own session (`import.rs`, ported from Orbit `sql_load.rs`); `database.create`, `database.register` and
-//! `database.destroy` read the same rule through the admin session here.
+//! owner's own session (`import.rs`, ported from Orbit `sql_load.rs`) through [`my_session_elevated`] and
+//! [`pg_elevated!`] over `pg_roles`; `database.create`, `database.register`, `database.destroy` and
+//! `database_user.create` read the same rule through the admin session here.
 //!
 //! - PostgreSQL: no `SUPERUSER`, `CREATEDB`, `CREATEROLE` or `BYPASSRLS` attribute, and no membership in any role. A
 //!   membership counts whatever the role is: `pg_execute_server_program`, `pg_read_server_files`,
@@ -12,7 +13,7 @@
 
 use sqlx::MySqlConnection;
 
-/// SQL boolean over `pg_catalog.pg_authid r`: the role holds an elevated attribute or belongs to any role. A macro, so
+/// SQL boolean over `pg_catalog.pg_authid r` (admin) or `pg_catalog.pg_roles r` (the login's own session): the role holds an elevated attribute or belongs to any role. A macro, so
 /// constant queries can `concat!` it.
 macro_rules! pg_elevated {
     () => {
@@ -52,6 +53,25 @@ pub(super) async fn my_elevated(conn: &mut MySqlConnection, user: &str) -> Resul
     Ok(wide != 0)
 }
 
+/// The same global rule, as the account's own session sees itself: an account reads its own rows in
+/// `USER_PRIVILEGES` (static and dynamic privileges, with `IS_GRANTABLE` for the grant option, also on `USAGE`) and
+/// its granted roles in `APPLICABLE_ROLES`, but not `mysql.*`.
+const MY_SESSION_SQL: &str = "SELECT \
+     (SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = ? \
+        AND (PRIVILEGE_TYPE <> 'USAGE' OR IS_GRANTABLE = 'YES')) \
+     + (SELECT COUNT(*) FROM information_schema.APPLICABLE_ROLES)";
+
+/// Whether the session's own account `'<user>'@'%'` holds any global privilege besides `USAGE`, the global grant
+/// option or any role. `None` when the session cannot read its privileges.
+pub(super) async fn my_session_elevated(conn: &mut MySqlConnection, user: &str) -> Option<bool> {
+    let wide: i64 = sqlx::query_scalar(MY_SESSION_SQL)
+        .bind(format!("'{user}'@'%'"))
+        .fetch_one(conn)
+        .await
+        .ok()?;
+    Some(wide != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +93,13 @@ mod tests {
             "mysql.default_roles",
         ] {
             assert!(MY_GLOBAL_SQL.contains(source), "{source}");
+        }
+        for source in [
+            "information_schema.USER_PRIVILEGES WHERE GRANTEE = ?",
+            "PRIVILEGE_TYPE <> 'USAGE' OR IS_GRANTABLE = 'YES'",
+            "information_schema.APPLICABLE_ROLES",
+        ] {
+            assert!(MY_SESSION_SQL.contains(source), "{source}");
         }
     }
 }

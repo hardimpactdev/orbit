@@ -593,11 +593,10 @@ pub async fn user_create_async(
                 "database.name_conflict: the server already holds a login named {user}"
             ));
         }
-        let existing: Option<(Option<String>, String, i64, i64)> = sqlx::query_as(
+        let existing: Option<(Option<String>, String, i64)> = sqlx::query_as(
             "SELECT JSON_UNQUOTE(JSON_EXTRACT(a.ATTRIBUTE, '$.attempt')) AS tag, \
                     u.plugin, \
-                    CAST(u.account_locked = 'N' AS SIGNED) AS open, \
-                    CAST(u.Super_priv = 'N' AND u.Create_user_priv = 'N' AND u.Grant_priv = 'N' AND u.Repl_slave_priv = 'N' AS SIGNED) AS plain \
+                    CAST(u.account_locked = 'N' AS SIGNED) AS open \
              FROM mysql.user u \
              LEFT JOIN information_schema.USER_ATTRIBUTES a \
                ON BINARY a.USER = BINARY u.User AND a.HOST = u.Host \
@@ -609,9 +608,9 @@ pub async fn user_create_async(
         .map_err(|_| "database.query_failed: failed to inspect MySQL user".to_owned())?;
         // Orbit's one privilege rule (global and dynamic privileges, grant option, roles), before anything changes.
         let existing = match existing {
-            Some((tag, plugin, open, plain)) => {
+            Some((tag, plugin, open)) => {
                 let elevated = super::privilege::my_elevated(&mut conn, user).await?;
-                Some((tag, plugin, open, i64::from(plain == 1 && !elevated)))
+                Some((tag, plugin, open, i64::from(!elevated)))
             }
             None => None,
         };

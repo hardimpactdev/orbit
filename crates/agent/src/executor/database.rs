@@ -1451,6 +1451,23 @@ mod tests {
             }),
         )
         .unwrap();
+        // database.import proves Orbit's privilege rule from the owner's own session: any membership refuses.
+        let import_owner = || {
+            session::block_on(import::owner_proven(
+                Driver::Pgsql,
+                t.address,
+                t.ctx.roles.postgres_port,
+                "shop",
+                "owner-pw",
+                "shop",
+            ))
+            .unwrap()
+        };
+        assert!(import_owner(), "a plain owner passes the import check");
+        t.admin_exec("postgres", "GRANT pg_read_all_data TO shop;\n");
+        assert!(!import_owner(), "an owner with a membership is refused");
+        t.admin_exec("postgres", "REVOKE pg_read_all_data FROM shop;\n");
+        assert!(import_owner());
         t.login_exec(
             "shop",
             "owner-pw",
@@ -1981,6 +1998,19 @@ mod tests {
             }),
         )
         .expect("mysql database.create retry");
+        // The owner Orbit made passes database.import's owner check from its own session.
+        assert!(
+            session::block_on(import::owner_proven(
+                Driver::Mysql,
+                address,
+                port,
+                "shop_app",
+                owner_pw,
+                "shop_app"
+            ))
+            .unwrap(),
+            "a plain owner passes database.import's owner check"
+        );
         // Different attempt is refused with database.name_conflict.
         let conflict = create(
             &ctx,
@@ -2611,6 +2641,19 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.starts_with("database.role_elevated:"), "{user}: {err}");
+            // database.import proves the same rule from the owner's own session before it runs any dump SQL.
+            assert!(
+                !session::block_on(import::owner_proven(
+                    Driver::Mysql,
+                    address,
+                    port,
+                    user,
+                    pw,
+                    db
+                ))
+                .unwrap(),
+                "{user}: database.import must refuse an elevated owner"
+            );
         }
 
         // A foreign owner and its database: the create refuses before any change and a lenient destroy keeps both.

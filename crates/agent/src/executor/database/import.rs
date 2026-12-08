@@ -35,7 +35,7 @@ use zeroize::Zeroize as _;
 use super::super::roles::database::Driver;
 use super::super::{Context, Nats};
 use super::dump::{Dialect, Escapes, Item, Refusal, Source, Splitter};
-use super::{session, valid_name_max};
+use super::{privilege, session, valid_name_max};
 
 /// The largest dump the Gateway may store for one import, compressed or not.
 pub const DUMP_MAX: u64 = 4 * 1024 * 1024 * 1024;
@@ -534,6 +534,40 @@ struct Target {
     port: u16,
 }
 
+/// The PostgreSQL owner's identity from its own session: user, database, database OID, ownership, Orbit's privilege
+/// rule (over `pg_roles`; an owner is no replication login either) and postmaster start.
+const PG_IDENTITY_SQL: &str = concat!(
+    "SELECT current_user::text, current_database()::text, d.oid::int8, d.datdba = r.oid, \
+            NOT (r.rolreplication OR ",
+    privilege::pg_elevated!(),
+    "), (extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::int8 \
+     FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.rolname = current_user \
+     WHERE d.datname = current_database()",
+);
+
+/// Whether the owner's own session proves the import's identity check, as `database.import` runs it before a load.
+#[cfg(test)]
+pub(super) async fn owner_proven(
+    driver: Driver,
+    address: std::net::Ipv4Addr,
+    port: u16,
+    owner: &str,
+    password: &str,
+    database: &str,
+) -> bool {
+    let target = Target {
+        driver,
+        address,
+        port,
+    };
+    let Ok(mut session) = Session::open(target, owner, password, database).await else {
+        return false;
+    };
+    let proven = session.identity(owner, database).await.is_some();
+    session.close().await;
+    proven
+}
+
 enum Session {
     Pg(PgConnection),
     My(MySqlConnection),
@@ -592,25 +626,19 @@ impl Session {
     async fn identity(&mut self, owner: &str, database: &str) -> Option<Identity> {
         match self {
             Self::Pg(connection) => {
-                let row = sqlx::query_as::<_, (String, String, i64, bool, bool, bool, i64)>(
-                    "SELECT current_user::text, current_database()::text, d.oid::int8, d.datdba = r.oid,
-                            NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls),
-                            NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid),
-                            (extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::int8
-                     FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.rolname = current_user
-                     WHERE d.datname = current_database()",
-                )
-                .fetch_optional(connection)
-                .await
-                .ok()??;
-                let (user, name, oid, owns, plain, alone, started) = row;
-                (user == owner && name == database && owns && plain && alone && oid >= 16384).then(
-                    || Identity {
+                let row =
+                    sqlx::query_as::<_, (String, String, i64, bool, bool, i64)>(PG_IDENTITY_SQL)
+                        .fetch_optional(connection)
+                        .await
+                        .ok()??;
+                let (user, name, oid, owns, plain, started) = row;
+                (user == owner && name == database && owns && plain && oid >= 16384).then(|| {
+                    Identity {
                         binding: format!("{oid}:{started}"),
                         packet: PG_CAP,
                         escapes: Escapes::Plain,
-                    },
-                )
+                    }
+                })
             }
             Self::My(connection) => {
                 let row = sqlx::query_as::<_, (String, Option<String>, String, i64, String, String)>(
@@ -621,17 +649,11 @@ impl Session {
                 .await
                 .ok()?;
                 let (user, name, uuid, packet, mode, role) = row;
-                let wide = sqlx::query_scalar::<_, i64>(
-                    "SELECT (SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE <> 'USAGE')
-                          + (SELECT COUNT(*) FROM information_schema.APPLICABLE_ROLES)",
-                )
-                .fetch_one(&mut *connection)
-                .await
-                .ok()?;
+                let elevated = privilege::my_session_elevated(connection, owner).await?;
                 (user == format!("{owner}@%")
                     && name.as_deref() == Some(database)
                     && role == "NONE"
-                    && wide == 0)
+                    && !elevated)
                     .then(|| Identity {
                         binding: format!("mysql:{uuid}"),
                         packet: usize::try_from(packet)
@@ -996,6 +1018,13 @@ mod tests {
         json!({"import": "0123456789abcdef0123456789abcdef", "address": "10.0.0.5", "database": "shop", "username": "shop",
             "password": "pw", "dump": {"bucket": "orbit-database-dumps", "name": "shop.sql.gz", "size": 10,
             "sha256": "ab".repeat(32)}})
+    }
+
+    #[test]
+    fn the_owner_check_is_orbits_privilege_rule() {
+        assert!(PG_IDENTITY_SQL.contains(privilege::PG_ELEVATED));
+        assert!(PG_IDENTITY_SQL.contains("NOT (r.rolreplication OR "));
+        assert!(PG_IDENTITY_SQL.contains("JOIN pg_catalog.pg_roles r"));
     }
 
     #[test]
