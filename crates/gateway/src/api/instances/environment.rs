@@ -285,6 +285,25 @@ mod tests {
         })
     }
 
+    fn keeping_agent() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = Agent::new(|kind, params| {
+                let mut out = answer(kind, params)?;
+                let written = out["environment"]["written"].as_array_mut().unwrap();
+                written.retain(|key| key != "MAIL_FROM_ADDRESS");
+                if written.is_empty() {
+                    out["environment"]["status"] = json!("unchanged");
+                    out["restarted"] = json!([]);
+                }
+                // The node kept MAIL_FROM_ADDRESS="hello@${APP_DOMAIN}".
+                out["environment"]["kept"] = json!(["MAIL_FROM_ADDRESS"]);
+                Ok(out)
+            });
+            s.bus =
+                Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        })
+    }
+
     /// Node `dev` online with the fake agent's seal key, and an active Instance on it storing `APP_KEY=k`.
     async fn fleet(s: &crate::api::tests::TestState) -> i64 {
         db::insert_node("dev", "10.0.0.7", &[], Utc::now())
@@ -451,6 +470,54 @@ mod tests {
         let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(runs(&s)[2].params["replace"], true);
+    }
+
+    #[laravel::test(app = keeping_agent)]
+    async fn a_kept_reference_fails_update_without_changing_the_store(app: Application) {
+        let s = state(&app).await;
+        let id = fleet(&s).await;
+        idb::put_environment(id, "MAIL_FROM_ADDRESS", &json!("hello@shop.test"))
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("/api/v1/instances/{id}/environment/MAIL_FROM_ADDRESS"),
+            Some(json!({"value": SECRET})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(done.to_string().contains("MAIL_FROM_ADDRESS"));
+        assert!(!done.to_string().contains(SECRET));
+        let stored = idb::get(id).await.unwrap().unwrap().environment;
+        assert_eq!(stored["MAIL_FROM_ADDRESS"], "hello@shop.test");
+    }
+
+    #[laravel::test(app = keeping_agent)]
+    async fn sync_reports_a_kept_reference_outside_the_applied_keys(app: Application) {
+        let s = state(&app).await;
+        let id = fleet(&s).await;
+        idb::put_environment(id, "MAIL_FROM_ADDRESS", &json!(SECRET))
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/environment/sync"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["keys"], json!(["APP_KEY"]));
+        assert_eq!(
+            done["result"]["environment"]["kept"],
+            json!(["MAIL_FROM_ADDRESS"])
+        );
+        assert!(!done.to_string().contains(SECRET));
     }
 
     #[laravel::test(app = with_agent)]

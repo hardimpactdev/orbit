@@ -4,8 +4,8 @@
 //! Operation kind, `instance.sync_environment`: the node writes the named keys' lines into `.env` and leaves every other
 //! line as it is ([`action::INSTANCE_SYNC_ENVIRONMENT`]). The Operation's input holds key names only. `env:sync` reads
 //! the values from the store when it runs; `env:update` holds its new value in the running task ([`update`]) and
-//! stores it after the node confirms the write. A Gateway restart fails these short Operations. The result names
-//! keys and never a value.
+//! stores it after the node confirms the value is in the file. A kept reference fails an explicit update. A Gateway
+//! restart fails these short Operations. The result names keys and never a value.
 //!
 //! Admission checks the stored configuration as Orbit's `InstanceEnvironmentValidator` does: key names, value size, the
 //! number of keys and the size of the file they make. Omega stores each value as written, so a value holds no
@@ -109,8 +109,8 @@ pub async fn job(
     .await
 }
 
-/// `env:update`'s job: writes `set`, the values by key, into the Instance's `.env`, then stores them. A failed write
-/// stores nothing, so the store and the file never disagree. The values live only in this task until they are stored.
+/// `env:update`'s job: writes `set` into the Instance's `.env`, then stores the values the node confirmed. A failed
+/// write or a kept reference stores nothing. The values live only in this task until they are stored.
 pub async fn update(state: AppState, instance_id: i64, set: Map<String, Value>) -> JobResult {
     let keys: Vec<String> = set.keys().cloned().collect();
     let edit = Edit {
@@ -221,7 +221,7 @@ async fn write(
             "env.configuration_missing: instance {instance_id} stores none of the keys to write"
         ));
     }
-    let written: Vec<&str> = set.iter().filter_map(|l| l["key"].as_str()).collect();
+    let requested: Vec<&str> = set.iter().filter_map(|l| l["key"].as_str()).collect();
     let mut params = json!({
         "instance_id": instance_id,
         "application": super::instances::application(&i, &project),
@@ -244,14 +244,39 @@ async fn write(
         }
         None => send_action(state, &i.node, action::INSTANCE_SYNC_ENVIRONMENT, params).await?,
     };
+    let report = &out["environment"];
+    let reports = |field: &str, key: &str| {
+        report[field]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|entry| entry.as_str() == Some(key)))
+    };
+    for key in pending.keys() {
+        if reports("kept", key) {
+            return Err(format!(
+                "env.write_failed: the application .env kept the existing line for {key}"
+            ));
+        }
+        if !["written", "added", "unchanged"]
+            .iter()
+            .any(|field| reports(field, key))
+        {
+            return Err(format!(
+                "env.write_failed: the node did not confirm the value of {key}"
+            ));
+        }
+    }
+    let applied: Vec<&str> = requested
+        .into_iter()
+        .filter(|key| !reports("kept", key))
+        .collect();
     Ok(json!({
         "instance_id": instance_id,
         "operation": command,
         "force": force,
-        "keys": written,
+        "keys": applied,
         "key_count": environment.len(),
-        "changed": out["environment"]["status"] == "changed",
-        "environment": out["environment"],
+        "changed": report["status"] == "changed",
+        "environment": report,
         "restarted": out["restarted"],
     }))
 }
