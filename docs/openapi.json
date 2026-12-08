@@ -16024,10 +16024,6 @@
         "type": "string",
         "enum": [
           "ping",
-          "tls.certificate_request",
-          "cluster.router_prepare",
-          "cluster.router_probe",
-          "cluster.router_withdraw",
           "database.import_read",
           "instance.sleep",
           "instance.wake",

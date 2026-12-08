@@ -128,7 +128,7 @@ fn check(p: &ReleaseParams) -> Result<(), String> {
     }
     if p.routes.is_empty()
         || p.routes.iter().any(|r| {
-            !crate::executor::tls::valid_domain(&r.domain)
+            !crate::executor::route::valid_domain(&r.domain)
                 || !matches!(r.publication.as_str(), "private" | "public")
         })
     {

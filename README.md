@@ -159,8 +159,6 @@ Roles are gateway, app-dev, app-prod, database, websocket and vpn. In slice 1, t
 
 Tools are optional host packages (`apt`) and binary releases such as the Conn Server (`release`); the agent actions are `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `tool.scan` and `tool.manager_list` (see `docs/concepts/tools.mdx`). Host primitives the actions call live in `crates/host`.
 
-The Cluster Router's node work is `tls.certificate_request`, `cluster.router_prepare`, `cluster.router_publish`, `cluster.router_probe` and `cluster.router_withdraw`; the Gateway's order and the DNS handoff are in `dev/cluster-contract.md`.
-
 To add an agent action, write one function in `crates/agent/src/executor/` and add one arm to `executor::dispatch`. Role installs go in `crates/agent/src/executor/role.rs`.
 
 ## Gateway database

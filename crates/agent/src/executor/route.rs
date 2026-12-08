@@ -17,11 +17,6 @@
 //! and rewrites it under the routing lock, and this render only adds the `import` line (Orbit's production Route). Until
 //! the Instance's create writes that file the site is skipped and named in the answer's `skipped`; the node's other sites
 //! are served all the same.
-//!
-//! Behind a Cluster Router (`cluster.rs`) a Route's site carries a Gateway-signed certificate (`"tls": "orbit"`), so the
-//! Router can check it with the Orbit root, and its Router's addresses (`router_sources`): the site then answers only
-//! the Router and sends every other visitor a 421. Both go away when the Gateway sends the site without them
-//! (`cluster:router:unset`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -31,12 +26,11 @@ use std::path::Path;
 use orbit_host::{CaddyReload, FileLock, NodeSystem};
 use serde_json::{Value, json};
 
-use super::{Context, process, roles::caddy, tls};
+use super::{Context, process, roles::caddy};
 
 /// Holds Orbit's root-owned Caddy publication lock (`/run/lock/<prefix>/caddy.lock`), a 0600 file in a 0700
-/// root-owned directory, until the guard drops. Every writer of Caddy configuration, certificates, or reloads
-/// (Routes, Cluster Router, websocket registry/listener, role install/converge/remove, adoption, production release
-/// switches, and TLS) shares this lock.
+/// root-owned directory, until the guard drops. Every writer of Caddy configuration or reloads (Routes, websocket
+/// registry/listener, role install/converge/remove, and production release switches) shares this lock.
 pub(super) fn lock(s: &super::roles::Settings) -> Result<FileLock, String> {
     caddy::lock(s)
 }
@@ -55,10 +49,6 @@ pub struct Site {
     pub vite_upstream: Option<String>,
     /// The wake handler of a development Instance's Route.
     pub wake: Option<Wake>,
-    /// Serve the Gateway-signed certificate of the domain (`"tls": "orbit"`), not one from Caddy's internal authority.
-    pub orbit_certificate: bool,
-    /// The Cluster Router's addresses. When set, only they reach the site; everyone else gets a 421.
-    pub router_sources: Vec<String>,
 }
 
 /// Where the site sends its visits.
@@ -150,27 +140,6 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
             if !token(domain) || matches!(&upstream, Upstream::Url(u) if !token(u)) {
                 return Err(format!("site {domain:?} has an invalid domain or upstream"));
             }
-            let orbit_certificate = match v["tls"].as_str() {
-                None if v["tls"].is_null() => false,
-                Some("internal") => false,
-                Some("orbit") if !public => true,
-                _ => {
-                    return Err(
-                        "site.tls must be internal or orbit, and orbit only on a private Route"
-                            .into(),
-                    );
-                }
-            };
-            if orbit_certificate && !tls::valid_domain(domain) {
-                return Err(format!("site {domain:?} cannot hold an Orbit certificate"));
-            }
-            let router_sources = match &v["router_sources"] {
-                Value::Null => Vec::new(),
-                other => tls::sources(other, 1).map_err(|e| format!("site.router_sources: {e}"))?,
-            };
-            if !router_sources.is_empty() && !orbit_certificate {
-                return Err("site.router_sources needs \"tls\": \"orbit\"".into());
-            }
             let vite_upstream = match &v["vite_upstream"] {
                 Value::Null => None,
                 Value::String(u)
@@ -198,11 +167,25 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
                 upstream,
                 vite_upstream,
                 wake,
-                orbit_certificate,
-                router_sources,
             })
         })
         .collect()
+}
+
+/// A lowercase DNS name of two or more labels, optionally a one-label wildcard (`*.old.test`), as Orbit's `DOMAIN`.
+pub fn valid_domain(domain: &str) -> bool {
+    let name = domain.strip_prefix("*.").unwrap_or(domain);
+    let labels: Vec<&str> = name.split('.').collect();
+    domain.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 /// `route-<domain>.caddy`; a wildcard's `*` becomes `_wildcard_`.
@@ -218,31 +201,18 @@ pub fn file_name(domain: &str) -> String {
 /// authority (Orbit uses its own); a public one listens on the bare domain with
 /// `tls force_automate`. The proxy streams (`flush_interval -1`) and allows long requests.
 /// `hibernation` is the folder of the asleep markers and access logs.
-/// `certificates` is the folder of the Gateway-signed pairs ([`tls::certificates`]).
 /// `production` is the folder of the production Instances' release files ([`production`]).
 #[cfg(test)]
-pub fn render(site: &Site, hibernation: &str, certificates: &str, production: &str) -> String {
-    render_for(site, hibernation, certificates, production, false)
+pub fn render(site: &Site, hibernation: &str, production: &str) -> String {
+    render_for(site, hibernation, production, false)
 }
 
 /// Renders one site file. When `local_http` is true (Caddy serves a non-80 `http_port` behind a
-/// front Caddy on the same host), a private site without an Orbit Router certificate also gets a
-/// loopback-only `http://<domain>` block so the front Caddy can terminate TLS and forward over
+/// front Caddy on the same host), a private site also gets a loopback-only `http://<domain>` block so the front Caddy can terminate TLS and forward over
 /// `127.0.0.1:<http_port>` without triggering an HTTP->HTTPS redirect loop.
-pub fn render_for(
-    site: &Site,
-    hibernation: &str,
-    certificates: &str,
-    production: &str,
-    local_http: bool,
-) -> String {
+pub fn render_for(site: &Site, hibernation: &str, production: &str, local_http: bool) -> String {
     let (address, tls) = if site.public {
         (site.domain.clone(), "tls force_automate".to_string())
-    } else if site.orbit_certificate {
-        (
-            format!("https://{}", site.domain),
-            tls::directive(certificates, &site.domain),
-        )
     } else {
         (
             format!("https://{}", site.domain),
@@ -258,24 +228,16 @@ pub fn render_for(
         None => application,
         Some(vite) => with_development_server(&application, vite),
     };
-    let mut handlers = match &site.wake {
+    let handlers = match &site.wake {
         None => routed,
         Some(wake) => container_wake(wake, hibernation, &routed),
     };
-    if !site.router_sources.is_empty() {
-        // `handle` runs before `route` and the proxy, so a visitor that is not the Router never reaches them.
-        handlers = format!(
-            "@orbit_direct not remote_ip {sources}\n    handle @orbit_direct {{\n        \
-             respond \"Orbit Route served by the Cluster Router\" 421\n    }}\n    {handlers}",
-            sources = site.router_sources.join(" "),
-        );
-    }
     let mut out = format!(
         "# Managed by Orbit: route {id}. route.caddy_converge rewrites this file.\n\
          {address} {{\n    {tls}\n    {handlers}\n}}\n",
         id = site.id,
     );
-    if local_http && !site.public && !site.orbit_certificate {
+    if local_http && !site.public {
         out.push_str(&format!(
             "\nhttp://{domain} {{\n    @orbit_not_local not remote_ip 127.0.0.1 ::1\n    \
              handle @orbit_not_local {{\n        redir https://{{host}}{{uri}} permanent\n    }}\n    \
@@ -364,12 +326,10 @@ fn parse_guard(v: &Value) -> Result<Option<String>, String> {
 }
 
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let certificates = tls::parse_certificates(&params["certificates"])?;
     let guard = parse_guard(&params["guard"])?;
     let effective = ctx.roles.effective();
     let s = &effective;
     let hibernation = caddy::hibernation(s);
-    let folder = tls::certificates(s);
     let production = production(s);
     let (sites, skipped) = ready(parse(params)?, &production);
     let local_http = s.http_port != 80;
@@ -378,7 +338,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
         if desired
             .insert(
                 file_name(&site.domain),
-                render_for(site, &hibernation, &folder, &production, local_http),
+                render_for(site, &hibernation, &production, local_http),
             )
             .is_some()
         {
@@ -386,23 +346,14 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
         }
     }
     let lock = lock(s)?;
-    let gid = group_id(&caddy::server(s).group)?;
-    let installed = tls::install(s, &certificates, gid, &lock)?;
-    // Caddy reads certificate files when it loads its configuration.
-    let reload = if installed.is_empty() {
-        CaddyReload::IfChanged
-    } else {
-        CaddyReload::Always
-    };
     let mut out = publish_sites(
         s,
         ROUTE_FILE_PREFIX,
         &desired,
         guard.as_deref(),
-        reload,
+        CaddyReload::IfChanged,
         &lock,
     )?;
-    out["certificates_changed"] = json!(installed);
     out["skipped"] = json!(skipped);
     Ok(out)
 }
@@ -595,7 +546,6 @@ pub(super) fn write(path: &str, content: &[u8], gid: u32) -> Result<(), String> 
 mod tests {
     use super::*;
 
-    const CERTS: &str = "/etc/orbit/caddy/certificates";
     const PROD: &str = "/var/lib/orbit/production";
 
     #[test]
@@ -604,12 +554,12 @@ mod tests {
         let site = parse(&params).unwrap().remove(0);
         assert_eq!(site.upstream, Upstream::Release(12));
         assert_eq!(
-            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD),
+            render(&site, "/var/lib/orbit/caddy/hibernation", PROD),
             "# Managed by Orbit: route 9. route.caddy_converge rewrites this file.\n\
              https://shop.orbit {\n    tls internal\n    import /var/lib/orbit/production/12/upstream.caddy\n}\n"
         );
         let public = json!({"sites": [{"id": 9, "domain": "shop.example", "publication": "public", "release": 12}]});
-        let text = render(&parse(&public).unwrap()[0], "/h", CERTS, PROD);
+        let text = render(&parse(&public).unwrap()[0], "/h", PROD);
         assert!(
             text.contains("\nshop.example {\n    tls force_automate\n    import "),
             "{text}"
@@ -634,11 +584,9 @@ mod tests {
             upstream: Upstream::Url("http://127.0.0.1:9000".into()),
             vite_upstream: None,
             wake: None,
-            orbit_certificate: false,
-            router_sources: Vec::new(),
         };
         assert_eq!(
-            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD),
+            render(&site, "/var/lib/orbit/caddy/hibernation", PROD),
             "# Managed by Orbit: route 3. route.caddy_converge rewrites this file.\n\
              https://docs.orbit {\n    tls internal\n    reverse_proxy http://127.0.0.1:9000 {\n        \
              flush_interval -1\n        transport http {\n            read_timeout 1h\n            \
@@ -650,7 +598,6 @@ mod tests {
                 ..site
             },
             "/var/lib/orbit/caddy/hibernation",
-            CERTS,
             PROD,
         );
         assert!(public.contains("\ndocs.orbit {\n    tls force_automate\n"));
@@ -671,10 +618,8 @@ mod tests {
                 origin: "http://10.0.0.1:8080".into(),
                 host: Some("gateway.orbit".into()),
             }),
-            orbit_certificate: false,
-            router_sources: Vec::new(),
         };
-        let text = render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD);
+        let text = render(&site, "/var/lib/orbit/caddy/hibernation", PROD);
         assert_eq!(
             text,
             "# Managed by Orbit: route 4. route.caddy_converge rewrites this file.\n\
@@ -706,42 +651,21 @@ mod tests {
     }
 
     #[test]
-    fn behind_a_router_a_site_serves_its_orbit_certificate_to_the_router_only() {
-        let params = json!({"sites": [{"id": 5, "domain": "shop.test", "publication": "private",
-            "upstream": "http://10.0.3.7:8080", "tls": "orbit", "router_sources": ["10.0.0.1", "10.6.0.1"]}]});
-        let site = parse(&params).unwrap().remove(0);
-        assert!(site.orbit_certificate);
-        assert_eq!(
-            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD),
-            "# Managed by Orbit: route 5. route.caddy_converge rewrites this file.\n\
-             https://shop.test {\n    \
-             tls /etc/orbit/caddy/certificates/shop.test/cert.pem /etc/orbit/caddy/certificates/shop.test/key.pem\n    \
-             @orbit_direct not remote_ip 10.0.0.1 10.6.0.1\n    \
-             handle @orbit_direct {\n        respond \"Orbit Route served by the Cluster Router\" 421\n    }\n    \
-             reverse_proxy http://10.0.3.7:8080 {\n        flush_interval -1\n        transport http {\n            \
-             read_timeout 1h\n            response_header_timeout 1h\n            network_proxy none\n        }\n    }\n}\n"
-        );
-        // Unset: the same Route without them is served directly again, with Caddy's own certificate.
-        let direct = parse(
-            &json!({"sites": [{"id": 5, "domain": "shop.test", "publication": "private",
-            "upstream": "http://10.0.3.7:8080"}]}),
-        )
-        .unwrap()
-        .remove(0);
-        let text = render(&direct, "/var/lib/orbit/caddy/hibernation", CERTS, PROD);
-        assert!(text.contains("tls internal") && !text.contains("orbit_direct"));
+    fn domains_follow_orbit_shapes() {
+        for good in ["shop.test", "*.old.test", "a-1.b.test"] {
+            assert!(valid_domain(good), "{good}");
+        }
         for bad in [
-            json!({"tls": "orbit", "publication": "public"}),
-            json!({"tls": "acme"}),
-            json!({"router_sources": ["10.0.0.1"]}),
-            json!({"tls": "orbit", "router_sources": []}),
-            json!({"tls": "orbit", "router_sources": ["10.0.0.1 {"]}),
+            "test",
+            "Shop.test",
+            "*.test",
+            "a..test",
+            "-a.test",
+            "a.test {",
+            "a.*.test",
+            "",
         ] {
-            let mut site = json!({"id": 5, "domain": "shop.test", "publication": "private", "upstream": "http://x"});
-            for (k, v) in bad.as_object().unwrap() {
-                site[k] = v.clone();
-            }
-            assert!(parse(&json!({"sites": [site]})).is_err(), "{bad}");
+            assert!(!valid_domain(bad), "{bad}");
         }
     }
 
@@ -756,7 +680,7 @@ mod tests {
             "wake": {"instance_id": 7, "activation_origin": "http://10.0.0.1:8080"}
         }]});
         let site = parse(&params).unwrap().remove(0);
-        let text = render(&site, "/var/lib/orbit/caddy/hibernation", CERTS, PROD);
+        let text = render(&site, "/var/lib/orbit/caddy/hibernation", PROD);
         assert!(text.contains("@orbit_vite {\n"), "{text}");
         assert!(
             text.contains("path /__orbit/vite /__orbit/vite/*\n"),
@@ -834,14 +758,12 @@ mod tests {
             upstream: Upstream::Url("http://10.253.2.15:8080".into()),
             vite_upstream: None,
             wake: None,
-            orbit_certificate: false,
-            router_sources: vec![],
         };
-        let plain = render_for(&site, "/h", "/c", "/p", false);
+        let plain = render_for(&site, "/h", "/p", false);
         assert!(plain.contains("https://nckrtl.omega {"));
         assert!(!plain.contains("http://nckrtl.omega {"));
 
-        let local = render_for(&site, "/h", "/c", "/p", true);
+        let local = render_for(&site, "/h", "/p", true);
         assert!(local.contains("https://nckrtl.omega {"));
         assert!(local.contains("http://nckrtl.omega {"));
         assert!(local.contains("@orbit_not_local not remote_ip 127.0.0.1 ::1"));
@@ -858,7 +780,7 @@ mod tests {
             public: true,
             ..site
         };
-        let pub_rendered = render_for(&public, "/h", "/c", "/p", true);
+        let pub_rendered = render_for(&public, "/h", "/p", true);
         assert!(!pub_rendered.contains("http://nckrtl.omega {"));
     }
 

@@ -238,26 +238,10 @@ pub mod action {
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
     /// and the node's fresh state digest.
     pub const NODE_CONVERGE: &str = "node.converge";
-    /// Params `{"sites": [{"id", "domain", "publication", "upstream", "vite_upstream"?, "wake"?, "tls"?,
-    /// "router_sources"?}], "certificates"?: [{"domain", "certificate"}]}`: every Route the node's Caddy serves. The
-    /// agent installs the certificates, writes one site file per Route, validates, swaps and reloads. A site with
-    /// `"vite_upstream"` proxies `/__orbit/vite` and `/__orbit/vite/*` to the Instance's dev server; a site with
-    /// `"tls": "orbit"` serves its Gateway-signed certificate; with `router_sources` it answers only the Cluster Router.
+    /// Params `{"sites": [{"id", "domain", "publication", "upstream", "vite_upstream"?, "wake"?}]}`: every Route the
+    /// node's Caddy serves. The agent writes one site file per Route, validates, swaps and reloads. A site with
+    /// `"vite_upstream"` proxies `/__orbit/vite` and `/__orbit/vite/*` to the Instance's dev server.
     pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
-    /// Params `{"domains"}`. Makes each domain's key once (it never leaves the node) and answers
-    /// `{"requests": [{"domain", "csr"}]}` for the Gateway to sign with the Orbit CA.
-    pub const TLS_CERTIFICATE_REQUEST: &str = "tls.certificate_request";
-    /// No params. Installs Caddy on a Cluster Router candidate, as the roles do.
-    pub const CLUSTER_ROUTER_PREPARE: &str = "cluster.router_prepare";
-    /// Params `{"cluster_id", "root_ca", "sources", "sites": [{"id", "domain", "upstreams", "forward_suffix"?}],
-    /// "certificates"}`. The Router serves exactly these Cluster Routes, forwarding each over HTTPS to its members; only
-    /// `sources` (the members) reach them. `cluster:activate` and `:deactivate` send it with every site, or none.
-    pub const CLUSTER_ROUTER_PUBLISH: &str = "cluster.router_publish";
-    /// Params `{"probes": [{"domain", "address"}]}`. From the Router, a TLS handshake with each address that must
-    /// present a certificate the Orbit root accepts for the domain.
-    pub const CLUSTER_ROUTER_PROBE: &str = "cluster.router_probe";
-    /// No params. Removes every Router site and the certificates no Route of the node still serves.
-    pub const CLUSTER_ROUTER_WITHDRAW: &str = "cluster.router_withdraw";
     /// Params `{"unit"?}`. Read only: the node's own Caddy (unit, Caddyfile split into preamble and sites, the
     /// certificates in its storage) before or after Orbit adopted it.
     pub const CADDY_ADOPT_INSPECT: &str = "caddy.adopt_inspect";
@@ -483,11 +467,6 @@ pub mod action {
         NODE_SETUP,
         NODE_CONVERGE,
         ROUTE_CADDY_CONVERGE,
-        TLS_CERTIFICATE_REQUEST,
-        CLUSTER_ROUTER_PREPARE,
-        CLUSTER_ROUTER_PUBLISH,
-        CLUSTER_ROUTER_PROBE,
-        CLUSTER_ROUTER_WITHDRAW,
         CADDY_ADOPT_INSPECT,
         CADDY_ADOPT,
         CADDY_ADOPTED_PUBLISH,
@@ -1036,15 +1015,6 @@ mod tests {
     #[test]
     fn instance_mailpit_setup_kind() {
         assert_eq!(action::INSTANCE_MAILPIT_SETUP, "instance.mailpit_setup");
-    }
-
-    #[test]
-    fn cluster_router_kinds() {
-        assert_eq!(action::TLS_CERTIFICATE_REQUEST, "tls.certificate_request");
-        assert_eq!(action::CLUSTER_ROUTER_PREPARE, "cluster.router_prepare");
-        assert_eq!(action::CLUSTER_ROUTER_PUBLISH, "cluster.router_publish");
-        assert_eq!(action::CLUSTER_ROUTER_PROBE, "cluster.router_probe");
-        assert_eq!(action::CLUSTER_ROUTER_WITHDRAW, "cluster.router_withdraw");
     }
 
     #[test]

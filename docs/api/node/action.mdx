@@ -12,9 +12,8 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Allow-list**: `kind` must be one of the 18 allow-listed debug actions:
+- **Allow-list**: `kind` must be one of the 14 allow-listed debug actions:
   - Diagnostics: `ping`
-  - TLS and Cluster Router: `tls.certificate_request`, `cluster.router_prepare`, `cluster.router_probe`, `cluster.router_withdraw`
   - Databases: `database.import_read`
   - Instances: `instance.sleep`, `instance.wake`, `instance.activity`
   - Schedules: `schedule.enable`, `schedule.disable`, `schedule.run`

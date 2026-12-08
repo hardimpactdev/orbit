@@ -7,7 +7,6 @@ mod accounts;
 mod adopt;
 pub mod agent_install;
 pub mod bus;
-mod cluster;
 mod converge;
 mod database;
 pub mod firewall;
@@ -25,7 +24,6 @@ pub(crate) mod role;
 pub mod roles;
 mod route;
 pub mod schedules;
-mod tls;
 pub mod tools;
 pub mod vpn;
 mod websocket;
@@ -78,11 +76,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_SETUP => node_setup::node_setup(ctx, &req.params),
         action::NODE_CONVERGE => converge::converge(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => route::converge(ctx, &req.params),
-        action::TLS_CERTIFICATE_REQUEST => tls::request(ctx, &req.params),
-        action::CLUSTER_ROUTER_PREPARE => cluster::prepare(ctx, &req.params),
-        action::CLUSTER_ROUTER_PUBLISH => cluster::publish(ctx, &req.params),
-        action::CLUSTER_ROUTER_PROBE => cluster::probe(ctx, &req.params),
-        action::CLUSTER_ROUTER_WITHDRAW => cluster::withdraw(ctx, &req.params),
         action::CADDY_ADOPT_INSPECT => adopt::inspect(ctx, &req.params),
         action::CADDY_ADOPT => adopt::adopt(ctx, &req.params),
         action::CADDY_ADOPTED_PUBLISH => adopt::publish(ctx, &req.params),
@@ -382,41 +375,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn cluster_router_kinds_reach_their_actions() {
-        let ctx = ctx();
-        for (kind, params, error) in [
-            (
-                "tls.certificate_request",
-                json!({}),
-                "route.input_invalid: params.domains must list 1 to 256 domains",
-            ),
-            (
-                "cluster.router_prepare",
-                json!({"x": 1}),
-                "route.input_invalid: cluster.router_prepare takes no params",
-            ),
-            (
-                "cluster.router_publish",
-                json!({}),
-                "route.input_invalid: params.cluster_id must be a positive integer",
-            ),
-            (
-                "cluster.router_probe",
-                json!({}),
-                "route.input_invalid: params.probes must list 1 to 256 probes",
-            ),
-            (
-                "cluster.router_withdraw",
-                json!({"x": 1}),
-                "route.input_invalid: cluster.router_withdraw takes no params",
-            ),
-        ] {
-            let res = dispatch(&ctx, &req_with(kind, params));
-            assert_eq!(res.error.as_deref(), Some(error), "{kind}");
-        }
-    }
-
-    #[test]
     fn vpn_kinds_reach_their_actions() {
         let ctx = ctx();
         let res = dispatch(&ctx, &req("vpn.converge"));
@@ -654,7 +612,6 @@ pub(crate) mod tests {
     #[test]
     fn ok_data_results_stay_intact_through_finalize() {
         let digest = "a".repeat(64);
-        let csr = "-----BEGIN CERTIFICATE REQUEST-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE REQUEST-----\n";
         let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
         let site_text = "api.example.com {\n    reverse_proxy https://backend.internal {\n        header_up Authorization \"Bearer upstream-secret-token-12345\"\n    }\n}\n";
 
@@ -686,13 +643,6 @@ pub(crate) mod tests {
             assert_eq!(adopt.output["served"]["shop.test"], digest, "{kind}");
             assert_eq!(adopt.output["sites"][0]["text"], site_text, "{kind}");
         }
-
-        let tls = finalize(
-            Uuid::new_v4(),
-            action::TLS_CERTIFICATE_REQUEST,
-            Ok(json!({"requests": [{"domain": "shop.test", "csr": csr}]})),
-        );
-        assert_eq!(tls.output["requests"][0]["csr"], csr);
 
         let ws = finalize(
             Uuid::new_v4(),
