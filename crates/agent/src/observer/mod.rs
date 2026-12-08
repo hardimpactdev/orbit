@@ -90,16 +90,19 @@ fn install_record(state: &Path) -> Option<InstallRecord> {
 
 /// Puts a heartbeat on the node's presence key subject `subject` every `HEARTBEAT_INTERVAL_SECS` seconds. After each
 /// heartbeat the presence bucket stored, it writes the health file an `agent.install` swap waits for.
-pub async fn run(
-    js: async_nats::jetstream::Context,
-    subject: String,
-    facts: Facts,
-) -> anyhow::Result<()> {
+pub async fn run(js: async_nats::jetstream::Context, subject: String, facts: Facts) {
     let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     loop {
         tick.tick().await;
         let hb = facts.heartbeat();
-        match orbit_proto::kv::put(&js, subject.clone(), serde_json::to_vec(&hb)?).await {
+        let payload = match serde_json::to_vec(&hb) {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::warn!(%err, "encode heartbeat");
+                continue;
+            }
+        };
+        match orbit_proto::kv::put(&js, subject.clone(), payload).await {
             Ok(()) => {
                 let health = Health {
                     pid: std::process::id(),

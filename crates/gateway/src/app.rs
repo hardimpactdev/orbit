@@ -211,6 +211,16 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 crate::access::record_serving(serving).await?;
             }
             let state = app.resolve::<AppState>().await?;
+            // Agents can request a snapshot as soon as the auth callout admits them.
+            let requests = crate::websocket_apps::start(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("websocket registry: {err:#}")))?;
+            let websocket = (*state).clone();
+            laravel::task::spawn(async move {
+                crate::websocket_apps::serve(websocket, requests).await;
+                tracing::error!("websocket snapshot subscription ended");
+                std::process::exit(1);
+            });
             let callout = (*state).clone();
             laravel::task::spawn(async move {
                 // Without the callout no agent can connect; systemd restarts the Gateway.
@@ -288,15 +298,6 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
             laravel::task::spawn(async move {
                 // Automatic deployment of production Instances, every minute at second 30.
                 operations::auto_deploy::run(deploys).await;
-            });
-            let requests = crate::websocket_apps::start(&state)
-                .await
-                .map_err(|err| laravel::Error::msg(format!("websocket registry: {err:#}")))?;
-            let websocket = (*state).clone();
-            laravel::task::spawn(async move {
-                crate::websocket_apps::serve(websocket, requests).await;
-                tracing::error!("websocket snapshot subscription ended");
-                std::process::exit(1);
             });
             crate::websocket_apps::sync(&state).await.map_err(|err| {
                 laravel::Error::msg(format!("publish websocket registry: {err:#}"))

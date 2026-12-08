@@ -213,7 +213,7 @@ pub async fn run(
     node: String,
     key: SessionKey,
     changed: Arc<tokio::sync::Notify>,
-) -> anyhow::Result<()> {
+) {
     let settings = Arc::new(settings);
     let mut sender = Sender::default();
     let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
@@ -225,26 +225,46 @@ pub async fn run(
         };
         let read_at = Instant::now();
         let s = settings.clone();
-        let now_stamp = tokio::task::spawn_blocking(move || stamp(&s)).await?;
+        let now_stamp = match tokio::task::spawn_blocking(move || stamp(&s)).await {
+            Ok(stamp) => stamp,
+            Err(err) => {
+                tracing::warn!(%err, "read node state stamp");
+                continue;
+            }
+        };
         if !woken && !sender.stale(read_at) && last_stamp.as_ref() == Some(&now_stamp) {
             continue;
         }
-        last_stamp = Some(now_stamp);
         let (s, n, k) = (settings.clone(), node.clone(), key.clone());
-        let state = tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await?;
+        let state = match tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await {
+            Ok(state) => state,
+            Err(err) => {
+                tracing::warn!(%err, "read node state");
+                continue;
+            }
+        };
         if state.firewall.is_some_and(|state| state.needs_reconcile()) {
             let settings = settings.clone();
-            if let Err(error) =
-                tokio::task::spawn_blocking(move || firewall::reconcile(&settings, None)).await?
-            {
-                tracing::warn!(%error, "firewall reconciliation failed");
+            match tokio::task::spawn_blocking(move || firewall::reconcile(&settings, None)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "firewall reconciliation failed"),
+                Err(error) => tracing::warn!(%error, "firewall reconciliation task failed"),
             }
         }
-        if sender.due(&state, read_at) {
-            match orbit_proto::kv::put(&js, subject.clone(), serde_json::to_vec(&state)?).await {
-                Ok(()) => sender.sent(&state, read_at),
-                Err(err) => tracing::warn!(%err, "state put failed"),
+        last_stamp = Some(now_stamp);
+        if !sender.due(&state, read_at) {
+            continue;
+        }
+        let payload = match serde_json::to_vec(&state) {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::warn!(%err, "encode node state");
+                continue;
             }
+        };
+        match orbit_proto::kv::put(&js, subject.clone(), payload).await {
+            Ok(()) => sender.sent(&state, read_at),
+            Err(err) => tracing::warn!(%err, "state put failed"),
         }
     }
 }

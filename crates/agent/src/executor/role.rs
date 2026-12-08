@@ -22,6 +22,9 @@ use super::{
     roles::{self, Settings, Step, check},
 };
 
+// An interrupted teardown must stay disabled when the agent starts again.
+const REMOVING: &str = "removing";
+
 /// Parses optional `params.settings` as validated [`orbit_proto::RoleSettings`].
 pub(crate) fn parse_settings(params: &Value) -> Result<Option<orbit_proto::RoleSettings>, String> {
     match params.get("settings") {
@@ -204,9 +207,17 @@ pub fn apply(
 
 /// The plan digest of the role's last successful apply, if its mark holds one.
 pub fn applied(s: &Settings, role: &str) -> Option<String> {
-    let digest = fs::read_to_string(format!("{}/{role}", s.role_marks())).ok()?;
-    let digest = digest.trim();
-    (!digest.is_empty()).then(|| digest.to_string())
+    read_mark(s, role).filter(|mark| !mark.is_empty() && mark != REMOVING)
+}
+
+fn read_mark(s: &Settings, role: &str) -> Option<String> {
+    let mark = fs::read_to_string(format!("{}/{role}", s.role_marks())).ok()?;
+    Some(mark.trim().to_owned())
+}
+
+/// Whether a websocket teardown reached the point where it can change the host.
+pub(crate) fn websocket_removal_started(s: &Settings) -> bool {
+    read_mark(s, "websocket").as_deref() == Some(REMOVING)
 }
 
 /// Records `digest` as the plan digest of `role`'s last successful apply. The caller holds the role lock.
@@ -246,8 +257,15 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
         .into_iter()
         .filter(|r| r != role)
         .collect::<Vec<_>>();
-    let steps = roles::run(&roles::uninstall(role, &remaining, purge, s))?;
     let mark = format!("{}/{role}", s.role_marks());
+    if role == "websocket" {
+        prepare_websocket_removal(&ctx.websocket_enabled, || {
+            roles::websocket::check_removable(s)?;
+            fs::create_dir_all(s.role_marks()).map_err(|e| format!("create role records: {e}"))?;
+            write_mark(&mark, REMOVING)
+        })?;
+    }
+    let steps = roles::run(&roles::uninstall(role, &remaining, purge, s))?;
     match fs::remove_file(&mark) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -266,6 +284,18 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     out["purged"] = json!(purge);
     out["kept_for"] = json!(remaining);
     Ok(out)
+}
+
+fn prepare_websocket_removal(
+    enabled: &tokio::sync::watch::Sender<bool>,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let was_enabled = enabled.send_replace(false);
+    if let Err(err) = check() {
+        enabled.send_replace(was_enabled);
+        return Err(format!("websocket.removal_refused: {err}"));
+    }
+    Ok(())
 }
 
 /// Takes the node's role lock; it holds until the returned guard drops.
@@ -305,6 +335,31 @@ fn role_param(params: &Value) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_removal_pauses_before_teardown_and_restores_only_on_refusal() {
+        let enabled = tokio::sync::watch::Sender::new(true);
+        let refusal = prepare_websocket_removal(&enabled, || {
+            assert!(!*enabled.borrow(), "the registry must stop before removal");
+            Err("container ownership could not be verified".into())
+        })
+        .unwrap_err();
+        assert!(refusal.starts_with("websocket.removal_refused:"));
+        assert!(
+            *enabled.borrow(),
+            "the untouched role must keep its watcher"
+        );
+
+        prepare_websocket_removal(&enabled, || {
+            assert!(!*enabled.borrow(), "the registry must stop before removal");
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !*enabled.borrow(),
+            "teardown or partial failure must keep the watcher disabled"
+        );
+    }
 
     #[test]
     fn installed_roles_reads_only_known_roles() {

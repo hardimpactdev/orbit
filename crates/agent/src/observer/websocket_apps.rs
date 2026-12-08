@@ -7,6 +7,7 @@ use std::{
     os::unix::fs::OpenOptionsExt as _,
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context as _, ensure};
@@ -41,6 +42,16 @@ struct ReverbApp<'a> {
 }
 
 impl Registry {
+    fn write_if_enabled(&self, dir: &Path, enabled: &watch::Receiver<bool>) -> anyhow::Result<()> {
+        // Keep the read guard until the rename. Disabling the watch then waits for any write
+        // in progress, and no new write can start while the executor removes the directory.
+        let enabled = enabled.borrow();
+        if *enabled {
+            self.write(dir).context("write apps.json")?;
+        }
+        Ok(())
+    }
+
     fn write(&self, dir: &Path) -> anyhow::Result<()> {
         #[derive(Serialize)]
         struct Snapshot<'a> {
@@ -133,7 +144,8 @@ impl Registry {
                 return Ok(Update::Snapshot);
             };
             let plaintext = Zeroizing::new(seal.open_sealed(sealed)?);
-            let app: wire::App = serde_json::from_slice(&plaintext)?;
+            let app: wire::App = serde_json::from_slice(&plaintext)
+                .map_err(|_| anyhow::anyhow!("invalid sealed registry app"))?;
             ensure!(app.app_id == key, "registry entry names another app");
             self.apps.insert(app.app_id.clone(), app);
         }
@@ -156,7 +168,8 @@ async fn snapshot(client: &Client, topic: &str, seal: &SealKey) -> anyhow::Resul
             .request(topic.to_owned(), serde_json::to_vec(&request)?.into())
             .await?;
         let plaintext = Zeroizing::new(seal.open_sealed(std::str::from_utf8(&reply.payload)?)?);
-        let page: wire::Page = serde_json::from_slice(&plaintext)?;
+        let page: wire::Page = serde_json::from_slice(&plaintext)
+            .map_err(|_| anyhow::anyhow!("invalid sealed registry snapshot"))?;
         if request.after.is_some()
             && (registry.epoch != page.epoch || registry.revision != page.revision)
         {
@@ -177,7 +190,11 @@ async fn snapshot(client: &Client, topic: &str, seal: &SealKey) -> anyhow::Resul
     }
 }
 
-async fn watch_registry(config: &Config, seal: &SealKey) -> anyhow::Result<()> {
+async fn watch_registry(
+    config: &Config,
+    seal: &SealKey,
+    enabled: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
     let (connected, reconnect) = watch::channel(0_u64);
     // This connection is opened at role activation, so its auth callout sees the new role.
     let client =
@@ -203,6 +220,7 @@ async fn watch_registry(config: &Config, seal: &SealKey) -> anyhow::Result<()> {
         seal,
         Path::new(&dir),
         reconnect,
+        &enabled,
     )
     .await
 }
@@ -214,6 +232,7 @@ async fn watch_connection(
     seal: &SealKey,
     dir: &Path,
     mut reconnect: watch::Receiver<u64>,
+    enabled: &watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     reconnect.wait_for(|generation| *generation > 0).await?;
     let topic = wire::snapshot_subject(subject_prefix, node);
@@ -223,24 +242,24 @@ async fn watch_connection(
     client.flush().await?;
     reconnect.borrow_and_update();
     let mut registry = snapshot(client, &topic, seal).await?;
-    registry.write(dir)?;
+    registry.write_if_enabled(dir, enabled)?;
     loop {
         tokio::select! {
             biased;
             res = reconnect.changed() => {
                 res?;
                 registry = snapshot(client, &topic, seal).await?;
-                registry.write(dir)?;
+                registry.write_if_enabled(dir, enabled)?;
             }
             msg = changes.next() => {
                 let Some(msg) = msg else { anyhow::bail!("websocket KV subscription ended") };
                 let Some(key) = msg.subject.strip_prefix(&prefix) else { continue };
                 match registry.update(node, seal, key, &msg)? {
                     Update::Ignore => {}
-                    Update::Write => registry.write(dir)?,
+                    Update::Write => registry.write_if_enabled(dir, enabled)?,
                     Update::Snapshot => {
                         registry = snapshot(client, &topic, seal).await?;
-                        registry.write(dir)?;
+                        registry.write_if_enabled(dir, enabled)?;
                     }
                 }
             }
@@ -248,23 +267,38 @@ async fn watch_connection(
     }
 }
 
-pub(crate) async fn run(
-    config: Config,
-    seal: Arc<SealKey>,
+/// Keeps the Reverb registry current whenever this node serves the websocket role.
+pub(crate) async fn run(config: Config, seal: Arc<SealKey>, enabled: watch::Receiver<bool>) {
+    run_enabled(enabled, |enabled| watch_registry(&config, &seal, enabled)).await;
+}
+
+async fn run_enabled<F>(
     mut enabled: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    loop {
-        enabled.wait_for(|enabled| *enabled).await?;
-        // Cancel pending connection and snapshot requests as soon as the role goes away.
+    mut observe: impl FnMut(watch::Receiver<bool>) -> F,
+) where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+    while enabled.wait_for(|enabled| *enabled).await.is_ok() {
+        let observing = enabled.clone();
+        let role_changed = enabled.changed();
         tokio::select! {
-            _ = enabled.wait_for(|enabled| !*enabled) => {}
-            res = watch_registry(&config, &seal) => {
-                if let Err(err) = res {
-                    tracing::warn!(%err, "write Reverb registry");
-                    // On an I/O failure, let systemd restart the watcher with a fresh snapshot.
-                    return Err(err);
+            biased;
+            result = role_changed => {
+                if result.is_err() {
+                    break;
                 }
             }
+            () = async {
+                loop {
+                    if let Err(err) = observe(observing.clone()).await {
+                        tracing::warn!(%err, "refresh Reverb registry");
+                    }
+                    // A fresh subscription and snapshot repair a failed apply or request.
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+            } => {}
         }
     }
 }
@@ -344,7 +378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nats_reconnect_fetches_a_new_snapshot_without_a_live_update() {
+    async fn failed_snapshot_recovers_and_reconnect_fetches_a_fresh_snapshot() {
         let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
             return;
         };
@@ -382,10 +416,27 @@ mod tests {
         gateway.flush().await.unwrap();
         let seal = SealKey::generate();
         let public = seal.public();
+        let dir = path.path().join("registry");
+        let setup_dir = dir.clone();
         let revision = Arc::new(std::sync::atomic::AtomicI64::new(1));
         let current = Arc::clone(&revision);
         let answers = tokio::spawn(async move {
+            // The first request receives an unreadable reply. The observer must stay alive
+            // and take another snapshot even when no KV update or reconnect follows.
+            let failed = requests.next().await.unwrap();
+            gateway
+                .publish(failed.reply.unwrap(), Default::default())
+                .await
+                .unwrap();
+            gateway.flush().await.unwrap();
+            let mut first_valid_reply = true;
             while let Some(request) = requests.next().await {
+                // Leave the directory absent for the first valid reply to exercise the I/O retry.
+                if first_valid_reply {
+                    first_valid_reply = false;
+                } else {
+                    fs::create_dir_all(&setup_dir).unwrap();
+                }
                 let revision = current.load(std::sync::atomic::Ordering::SeqCst);
                 let page = wire::Page {
                     epoch: "test-epoch".into(),
@@ -420,8 +471,9 @@ mod tests {
             .connect(&url)
             .await
             .unwrap();
+        let apps = dir.join("apps.json");
         let wait_write = |revision| {
-            let file = path.path().join("apps.json");
+            let file = apps.clone();
             async move {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
@@ -439,14 +491,22 @@ mod tests {
             }
         };
         let test_client = client.clone();
-        let dir = path.path().to_owned();
+        let (_enabled, enable) = watch::channel(true);
         let watcher = tokio::spawn(async move {
-            watch_connection(&test_client, "orbit", "ws", &seal, &dir, reconnect).await
+            run_enabled(enable, |enabled| {
+                let (client, seal, dir) = (&test_client, &seal, &dir);
+                let reconnect = reconnect.clone();
+                async move {
+                    watch_connection(client, "orbit", "ws", seal, dir, reconnect, &enabled).await
+                }
+            })
+            .await;
         });
         assert_eq!(wait_write(1).await["apps"][0]["key"], "first");
         revision.store(2, std::sync::atomic::Ordering::SeqCst);
         client.force_reconnect().await.unwrap();
         assert_eq!(wait_write(2).await["apps"][0]["key"], "reconnected");
+        assert!(!watcher.is_finished());
         watcher.abort();
         answers.abort();
         server.kill().await.unwrap();

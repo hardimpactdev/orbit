@@ -220,7 +220,7 @@ async fn serve() -> anyhow::Result<()> {
 
     // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
     let js = async_nats::jetstream::new(client.clone());
-    let observer = tokio::spawn(observer::run(
+    tokio::spawn(observer::run(
         js.clone(),
         orbit_proto::kv::presence_subject(&config.subject_prefix, &config.node),
         observer::Facts::read(&config.node, started_at, &config.roles, seal.public()),
@@ -231,10 +231,10 @@ async fn serve() -> anyhow::Result<()> {
             subject::log_stream(&prefix, &node, stream)
         })
     };
-    let enabled =
-        std::path::Path::new(&executor::roles::websocket::apps_dir(&config.roles)).is_dir();
+    let enabled = !executor::role::websocket_removal_started(&config.roles)
+        && std::path::Path::new(&executor::roles::websocket::apps_dir(&config.roles)).is_dir();
     let (websocket_enabled, enable) = tokio::sync::watch::channel(enabled);
-    let registry = tokio::spawn(observer::websocket_apps::run(
+    tokio::spawn(observer::websocket_apps::run(
         config.clone(),
         std::sync::Arc::clone(&seal),
         enable,
@@ -254,7 +254,7 @@ async fn serve() -> anyhow::Result<()> {
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let changed = std::sync::Arc::new(tokio::sync::Notify::new());
-    let state = tokio::spawn(observer::state::run(
+    tokio::spawn(observer::state::run(
         js,
         orbit_proto::kv::node_state_subject(&config.subject_prefix, &config.node),
         config.roles.clone(),
@@ -330,13 +330,10 @@ async fn serve() -> anyhow::Result<()> {
     ));
 
     tokio::select! {
-        res = observer => res??,
-        res = state => res??,
         res = executor => res??,
         res = calls => res??,
         res = wake => res??,
         res = github => res??,
-        res = registry => res??,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
     Ok(())

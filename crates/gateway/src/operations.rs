@@ -97,8 +97,7 @@ pub const DATABASE_POOL_ACTION_BASE: Duration = Duration::from_secs(15 * 60);
 /// limit.
 pub const DATABASE_POOL_ACTION_PER_NAME: Duration = Duration::from_secs(5 * 60);
 
-/// How long the Gateway waits for `websocket.listener`: Reverb's 25 s check, and Caddy's reload of the listener
-/// for Instances with its local authority.
+/// How long the Gateway waits for the agent to bind the Instance listener through Caddy.
 pub const WEBSOCKET_LISTENER_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long instance.sleep or instance.wake may take: a sleep reclaims the container's memory, and a wake waits up to
@@ -872,7 +871,11 @@ pub(crate) fn role_remove_params(role: &str, purge: bool) -> Value {
 /// stopped services or deleted files) leaves the host partially removed and must mark the role
 /// `failed` and drop its routing record.
 fn role_remove_unchanged_refusal(error: &str) -> bool {
-    const CODES: &[&str] = &["instance.host_busy", "host.lock_busy"];
+    const CODES: &[&str] = &[
+        "instance.host_busy",
+        "host.lock_busy",
+        "websocket.removal_refused",
+    ];
     const PHRASES: &[&str] = &[
         "seal the order for node ",
         "order expired before the node ran it",

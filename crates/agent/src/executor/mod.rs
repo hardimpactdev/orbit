@@ -75,13 +75,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     let result = match req.kind.as_str() {
         action::PING => ping::ping(ctx, &req.params),
         action::ROLE_ADD => role::add(ctx, &req.params),
-        action::ROLE_REMOVE => {
-            let removed = role::remove(ctx, &req.params);
-            if removed.is_ok() && req.params["role"] == "websocket" {
-                ctx.websocket_enabled.send_replace(false);
-            }
-            removed
-        }
+        action::ROLE_REMOVE => role::remove(ctx, &req.params),
         action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
         action::NODE_SETUP => node_setup::node_setup(ctx, &req.params),
         action::NODE_CONVERGE => converge::converge(ctx, &req.params),

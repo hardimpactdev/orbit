@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Duration;
 
-use orbit_docker::{ContainerMeta, Failure, Mount, MountKind, Port, Restart, Spec};
+use orbit_docker::{Client, ContainerMeta, Failure, Mount, MountKind, Port, Restart, Spec};
 
 use crate::executor::docker;
 
@@ -134,17 +134,14 @@ pub fn converge(wanted: &Container) -> Result<bool, String> {
         return Err("Reverb image must be pinned by digest".into());
     }
     docker::run(Duration::from_secs(120), async |client| {
-        let existing = client.inspect(&wanted.name).await?;
-        if let Some(info) = &existing {
-            if !owns(info) {
-                return Err(Failure::new("websocket.container_not_owned"));
+        let existing = inspect_owned(&client, &wanted.name).await?;
+        if let Some(info) = &existing
+            && wanted.matches(info)
+        {
+            if info.status == "running" {
+                return Ok(false);
             }
-            if wanted.matches(info) {
-                if info.status == "running" {
-                    return Ok(false);
-                }
-                return client.start(&info.id).await;
-            }
+            return client.start(&info.id).await;
         }
         client.ensure_image(&wanted.image).await?;
         if let Some(info) = existing {
@@ -156,17 +153,34 @@ pub fn converge(wanted: &Container) -> Result<bool, String> {
     .map_err(|error| error.to_string())
 }
 
+async fn inspect_owned(client: &Client, name: &str) -> Result<Option<ContainerMeta>, Failure> {
+    let found = client.inspect(name).await?;
+    if found.as_ref().is_some_and(|info| !owns(info)) {
+        return Err(Failure::new("websocket.container_not_owned"));
+    }
+    Ok(found)
+}
+
+/// Checks before teardown that Orbit can inspect the container and that it owns it.
+pub(in crate::executor) fn check_removable(s: &Settings) -> Result<(), String> {
+    if !Path::new(orbit_docker::SOCKET).exists() {
+        return Ok(());
+    }
+    let name = name(s);
+    docker::run(Duration::from_secs(30), async |client| {
+        inspect_owned(&client, &name).await.map(|_| ())
+    })
+    .map_err(|error| error.to_string())
+}
+
 pub fn remove(name: &str) -> Result<bool, String> {
     if !Path::new(orbit_docker::SOCKET).exists() {
         return Ok(false);
     }
     docker::run(Duration::from_secs(60), async |client| {
-        let Some(info) = client.inspect(name).await? else {
+        let Some(info) = inspect_owned(&client, name).await? else {
             return Ok(false);
         };
-        if !owns(&info) {
-            return Err(Failure::new("websocket.container_not_owned"));
-        }
         client.remove(&info).await
     })
     .map_err(|error| error.to_string())

@@ -46,7 +46,12 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
 pub fn listener(ctx: &Context, params: &Value) -> Result<Value, String> {
     let listener: Listener = serde_json::from_value(params["listener"].clone())
         .map_err(|err| format!("params.listener: {err}"))?;
+    let _lock = super::role::lock(&ctx.roles)?;
     let result = converge_listener(ctx, &listener)?;
-    ctx.websocket_enabled.send_replace(true);
+    ctx.websocket_enabled.send_if_modified(|enabled| {
+        let changed = !*enabled;
+        *enabled = true;
+        changed
+    });
     Ok(json!({"listener": result}))
 }
