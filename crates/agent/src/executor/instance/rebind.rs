@@ -1,8 +1,9 @@
 //! The files inside a development container that name its node: the egress proxy in the runtime environment and apt,
 //! FrankenPHP's trusted proxy, and the mail proxies' target. Each node picks its own Instance bridge subnet and Mailpit
-//! port, so a container imported from another node must have them written for this node before its first start
-//! there. A transfer's import calls [`rewrite`] while the imported container is stopped, so its first boot reads only
-//! this node's values and nothing restarts.
+//! port, and the Instance image bakes the values of the node it was built on, so a container made or imported
+//! elsewhere names another node. [`rewrite`] writes them for this node while the container is stopped, before each
+//! boot of a development container (create, a wake that boots, a transfer's import) and with the web folders on a
+//! transfer's import and a seed archive's first start, so a boot reads only this node's values and nothing restarts.
 
 use super::super::roles::{Settings, egress, instances};
 use super::render::{self, Names, Web};

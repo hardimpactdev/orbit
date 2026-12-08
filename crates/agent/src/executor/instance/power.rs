@@ -143,6 +143,9 @@ fn wake_container(
         || {
             let project = project(&ctx.roles);
             let name = container_name(instance_id);
+            // A boot reads the container's node-bound files: they name this node's gateway, wherever the container
+            // or its image was made.
+            super::rebind::rewrite(&ctx.roles, &project, &name, None)?;
             start_container(&project, &name, None)?;
             if probe == WebProbe::Required {
                 address(&project, &name)?;

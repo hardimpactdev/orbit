@@ -664,6 +664,15 @@ impl Machine for Container<'_> {
                     super::conn::prepare_copy(&self.project, &self.name, self.id, conn)?;
                 }
             }
+            // A seed archive may come from another node: its first boot reads this node's gateway.
+            if self.seed_archive.is_some() {
+                super::rebind::rewrite(
+                    &self.ctx.roles,
+                    &self.project,
+                    &self.name,
+                    self.web.as_ref(),
+                )?;
+            }
             start_container(&self.project, &self.name, unshift.as_deref())
         } else {
             super::power::ensure_awake(self.ctx, self.id)
