@@ -9,9 +9,9 @@
 //! the change: no Operation `input` or `result`, no Process `spec`/`runtime_config`, no Instance `.env`, and no Activity
 //! `properties`. A `*.deleted` event carries a short identifying snapshot, read before the row goes.
 //!
-//! A transaction never waits on NATS: queuing only registers after-commit work, which hands the event to the
-//! publisher's channel without blocking. Events are live notices, not a log: one queued while no publisher runs, or
-//! lost with the process, is gone; a client reads the lists again after it reconnects.
+//! Queuing registers after-commit work. When a node record goes away, the Gateway runs the access removal hooks
+//! after the commit and before handing the event to the publisher. Events are live notices: clients read the lists
+//! again after reconnecting.
 
 use std::time::Duration;
 
@@ -264,6 +264,15 @@ async fn queue(kind: &'static str, data: EventData) -> db::Result<()> {
     laravel::db::after_commit(move || async move {
         // A tool run of the Gateway binary has no state and no clients.
         if let Ok(state) = laravel::container::resolve::<AppState>().await {
+            if event.kind == "node.deleted"
+                && let EventData::Core { record_id, .. } = &event.data
+            {
+                for hook in state.access_hooks.iter() {
+                    if let Err(err) = hook.node_removed(&state, record_id).await {
+                        tracing::warn!(%err, node = record_id, "revoke access for deleted node");
+                    }
+                }
+            }
             state.events.send(event);
         }
         Ok(())
@@ -1372,7 +1381,7 @@ mod tests {
             .await
             .expect("the Gateway connects to nats-server");
         let requests = crate::nats_auth::subscribe(&live.nats).await.unwrap();
-        tokio::spawn(crate::nats_auth::serve(live.clone(), requests));
+        laravel::task::spawn(crate::nats_auth::serve(live.clone(), requests));
 
         let peer = crate::api::tests::SERVING_IP;
         let response = s.app.post("/api/v1/realtime/auth").with_ip(peer).await;
@@ -1509,5 +1518,122 @@ mod tests {
             .expect("NATS disconnects the client at grant expiry")
             .unwrap();
         server.kill().await.unwrap();
+    }
+
+    fn live_app() -> Application {
+        use crate::nats_auth::tests::Live;
+
+        crate::app::testing_builder(|_| {})
+            .with_services(|services| {
+                services.singleton(|_| async { Ok(Live::boot().await) });
+                services.singleton(|services| async move {
+                    crate::api::tests::seed_serving().await?;
+                    let mut state = AppState::offline().await;
+                    if let Some(live) = services.resolve::<Option<Live>>().await?.as_ref() {
+                        state.nats = live.gateway.clone();
+                    }
+                    Ok(crate::app::with_realtime_access_hook(state))
+                });
+            })
+            .create()
+    }
+
+    #[laravel::test(app = live_app)]
+    async fn revoked_and_deleted_nodes_lose_open_websockets_and_cannot_reuse_grants(
+        app: Application,
+    ) {
+        use async_nats::{ConnectOptions, Event};
+        use laravel::testing::MakesHttpRequests;
+
+        use crate::{api::tests::SERVING_NODE, db::access as adb, nats_auth};
+
+        let fixture = app.resolve::<Option<nats_auth::tests::Live>>().await;
+        let Some(live) = (*fixture).as_ref() else {
+            return;
+        };
+        let s = state(&app).await;
+        let admin = [127, 0, 0, 2];
+        adb::set_address(SERVING_NODE, Some("127.0.0.2"))
+            .await
+            .unwrap();
+        adb::insert_operator_node("laptop", "127.0.0.1", "macos", Utc::now())
+            .await
+            .unwrap();
+        let requests = nats_auth::subscribe(&s.nats).await.unwrap();
+        s.nats
+            .request("$JS.API.INFO", Default::default())
+            .await
+            .unwrap();
+        let callout = laravel::task::spawn(nats_auth::serve((*s).clone(), requests));
+
+        for delete_node in [false, true] {
+            assert!(
+                adb::add_grant("laptop", SERVING_NODE, Utc::now())
+                    .await
+                    .unwrap()
+            );
+            let response = app
+                .post("/api/v1/realtime/auth")
+                .with_ip([127, 0, 0, 1])
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = serde_json::from_str(&response.text()).unwrap();
+            let token = body["data"]["token"].as_str().unwrap();
+
+            if !delete_node {
+                adb::set_address("laptop", Some("127.0.0.3")).await.unwrap();
+                let wrong_peer = ConnectOptions::with_token(token.into())
+                    .connect(&live.websocket_url)
+                    .await;
+                assert!(
+                    wrong_peer.is_err(),
+                    "NATS admitted a grant from a former peer address"
+                );
+                adb::set_address("laptop", Some("127.0.0.1")).await.unwrap();
+            }
+
+            let (send, mut disconnected) = mpsc::unbounded_channel();
+            let _client = ConnectOptions::with_token(token.into())
+                .max_reconnects(0)
+                .event_callback(move |event| {
+                    if matches!(event, Event::Disconnected) {
+                        let _ = send.send(());
+                    }
+                    std::future::ready(())
+                })
+                .connect(&live.websocket_url)
+                .await
+                .unwrap();
+
+            if delete_node {
+                let response = app
+                    .delete("/api/v1/nodes/laptop")
+                    .with_ip(admin)
+                    .json(json!({"offline": true, "force": true}))
+                    .await;
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+            } else {
+                let response = app
+                    .delete(format!("/api/v1/nodes/{SERVING_NODE}/access/laptop"))
+                    .with_ip(admin)
+                    .await;
+                assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
+                assert!(db::get_node("laptop").await.unwrap().is_some());
+            }
+
+            tokio::time::timeout(Duration::from_secs(5), disconnected.recv())
+                .await
+                .expect("NATS disconnects the open realtime socket on removal")
+                .unwrap();
+            if delete_node {
+                assert!(db::get_node("laptop").await.unwrap().is_none());
+            }
+            let reconnect = ConnectOptions::with_token(token.into())
+                .connect(&live.websocket_url)
+                .await;
+            assert!(reconnect.is_err(), "NATS admitted a grant after removal");
+        }
+        callout.abort();
+        assert!(callout.await.unwrap_err().is_cancelled());
     }
 }

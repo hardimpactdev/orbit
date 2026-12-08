@@ -4,7 +4,7 @@
 //! its nkey and receives a user JWT scoped to that node's subjects for an hour.
 //!
 //! WebSocket clients present a peer-bound grant from `POST /api/v1/realtime/auth` and may only
-//! subscribe to record events until the grant expires.
+//! subscribe to record events until their access is removed or the grant expires.
 //!
 //! Ported from Orbit's `NatsCredentials.php` (nkeys, JWTs in `nsc`'s format) and
 //! `NodeBusAccess.php` (the callout's answer and a node's permissions).
@@ -21,13 +21,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{AppState, db};
+use crate::{AppState, access, db};
 
 /// The account the Gateway and every node user join: the one that holds the streams.
 pub const ACCOUNT: &str = "ORBIT";
 
 /// The subject `nats-server` sends authorization requests on.
 const AUTH_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
+const SERVER_REQUEST: &str = "$SYS.REQ.SERVER";
 
 /// How long a node's user JWT lasts. The server then disconnects it and its reconnect asks the
 /// callout again, so a removed node or a rotated key loses the bus within this time.
@@ -41,6 +42,7 @@ pub struct Keys {
     issuer: KeyPair,
     gateway: KeyPair,
     realtime_grant: [u8; 32],
+    realtime_admission: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Keys {
@@ -69,6 +71,7 @@ impl Keys {
             issuer: nkey("orbit-nats-account:issuer", KeyPairType::Account)?,
             gateway: nkey("orbit-nats-user:gateway", KeyPairType::User)?,
             realtime_grant: derive("orbit-nats-realtime:grant:v1"),
+            realtime_admission: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -83,7 +86,19 @@ impl Keys {
         format!(
             "# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed\n\
              # stays in the Gateway's environment (ORBIT_NATS_SEED).\n\
-             accounts {{\n  {ACCOUNT} {{ jetstream: enabled, users: [ {{ nkey: {gateway}, allowed_connection_types: [ STANDARD ] }} ] }}\n}}\n\
+             system_account: SYS\n\
+             accounts {{\n\
+               SYS {{ exports: [\n\
+                 {{ service: \"{SERVER_REQUEST}.*.CONNZ\", accounts: [{ACCOUNT}] }}\n\
+                 {{ service: \"{SERVER_REQUEST}.*.KICK\", accounts: [{ACCOUNT}] }}\n\
+               ] }}\n\
+               {ACCOUNT} {{ jetstream: enabled, users: [ {{ nkey: {gateway}, allowed_connection_types: [ STANDARD ] }} ]\n\
+                 imports: [\n\
+                   {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.CONNZ\" }} }}\n\
+                   {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.KICK\" }} }}\n\
+                 ]\n\
+               }}\n\
+             }}\n\
              # The Gateway admits node nkeys and short-lived realtime WebSocket grants.\n\
              authorization {{ auth_callout {{ issuer: {issuer}, account: {ACCOUNT}, auth_users: [ {gateway} ] }} }}\n"
         )
@@ -137,7 +152,7 @@ impl Keys {
         peer: Option<IpAddr>,
         prefix: &str,
         now: i64,
-    ) -> Option<Admitted> {
+    ) -> Option<RealtimeGrant> {
         let (body, signature) = token.split_once('.')?;
         let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
         mac(&self.realtime_grant, body.as_bytes())
@@ -145,12 +160,8 @@ impl Keys {
             .ok()?;
         let body = URL_SAFE_NO_PAD.decode(body).ok()?;
         let grant: RealtimeGrant = serde_json::from_slice(&body).ok()?;
-        (peer == Some(grant.peer) && prefix == grant.prefix && now < grant.expires_at).then_some(
-            Admitted::Realtime {
-                node: grant.node,
-                expires_at: grant.expires_at,
-            },
-        )
+        (peer == Some(grant.peer) && prefix == grant.prefix && now < grant.expires_at)
+            .then_some(grant)
     }
 }
 
@@ -305,7 +316,7 @@ impl Keys {
                 now + LIFETIME_SECS,
             ),
             Admitted::Realtime { node, expires_at } => (
-                format!("realtime-{node}"),
+                realtime_user(node),
                 (Vec::new(), vec![subject::events_all(prefix)]),
                 None,
                 *expires_at,
@@ -359,7 +370,7 @@ impl Keys {
         let response = authorize(
             self,
             prefix,
-            req.as_bytes(),
+            &request(req.as_bytes()).expect("readable auth request"),
             chrono::Utc::now().timestamp(),
             async |key: String| {
                 db::node_by_nats_key(&key)
@@ -368,9 +379,9 @@ impl Keys {
                     .flatten()
                     .map(|node| (node, false))
             },
+            async |_, _| false,
         )
-        .await
-        .expect("readable auth request is answered");
+        .await;
         claims(response.as_bytes()).expect("response jwt claims")
     }
 
@@ -401,6 +412,7 @@ async fn identify<F, Fut>(
     prefix: &str,
     now: i64,
     node_for: F,
+    realtime_allowed: impl AsyncFnOnce(&str, IpAddr) -> bool,
 ) -> Result<Admitted, &'static str>
 where
     F: FnOnce(String) -> Fut,
@@ -408,9 +420,16 @@ where
 {
     if req.websocket_client {
         let token = req.token.as_deref().ok_or("nats.grant_required")?;
-        return keys
+        let grant = keys
             .verify_realtime_grant(token, req.peer, prefix, now)
-            .ok_or("nats.grant_invalid");
+            .ok_or("nats.grant_invalid")?;
+        if !realtime_allowed(&grant.node, grant.peer).await {
+            return Err("nats.grant_invalid");
+        }
+        return Ok(Admitted::Realtime {
+            node: grant.node,
+            expires_at: grant.expires_at,
+        });
     }
     if !req.plain_client || req.token.is_some() {
         return Err("nats.connection_refused");
@@ -427,21 +446,20 @@ where
         .ok_or("nats.node_unknown")
 }
 
-/// The callout's answer to one authorization request, or None for a request it cannot read (the
-/// server then times out and refuses the connection).
-pub(crate) async fn authorize<F, Fut>(
+/// The callout's signed answer to a parsed authorization request.
+async fn authorize<F, Fut>(
     keys: &Keys,
     prefix: &str,
-    payload: &[u8],
+    req: &Request,
     now: i64,
     node_for: F,
-) -> Option<String>
+    realtime_allowed: impl AsyncFnOnce(&str, IpAddr) -> bool,
+) -> String
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Option<(String, bool)>>,
 {
-    let req = request(payload)?;
-    let answer = match identify(&req, keys, prefix, now, node_for).await {
+    let answer = match identify(req, keys, prefix, now, node_for, realtime_allowed).await {
         Ok(who) => {
             tracing::debug!(?who, "NATS connection admitted");
             Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now))
@@ -451,7 +469,151 @@ where
             Err(error)
         }
     };
-    Some(keys.response(&req.user_nkey, &req.server, now, answer))
+    keys.response(&req.user_nkey, &req.server, now, answer)
+}
+
+async fn realtime_allowed(state: &AppState, node: &str, peer: IpAddr) -> db::Result<bool> {
+    if !access::caller(peer)
+        .await?
+        .is_some_and(|caller| caller.node == node)
+    {
+        return Ok(false);
+    }
+    // realtime:auth uses the same Gateway authority rule through Scope::Gateway.
+    access::has_gateway_authority(state, node).await
+}
+
+fn realtime_user(node: &str) -> String {
+    format!("realtime-{node}")
+}
+
+#[derive(Deserialize)]
+struct SystemReply<T> {
+    data: Option<T>,
+    error: Option<SystemError>,
+}
+
+#[derive(Deserialize)]
+struct SystemError {
+    code: u16,
+    description: String,
+}
+
+#[derive(Serialize)]
+struct ConnectionQuery<'a> {
+    acc: &'a str,
+    auth: bool,
+    user: &'a str,
+    limit: usize,
+}
+
+#[derive(Deserialize)]
+struct Connections {
+    connections: Vec<Connection>,
+}
+
+#[derive(Deserialize)]
+struct Connection {
+    cid: u64,
+}
+
+#[derive(Serialize)]
+struct Kick {
+    cid: u64,
+}
+
+async fn system_request<T: serde::de::DeserializeOwned>(
+    client: &async_nats::Client,
+    subject: String,
+    request: &impl Serialize,
+) -> anyhow::Result<SystemReply<T>> {
+    let payload = serde_json::to_vec(request)?;
+    let response = client.request(subject, payload.into()).await?;
+    Ok(serde_json::from_slice(&response.payload)?)
+}
+
+async fn disconnect_realtime(state: &AppState, node: &str) -> anyhow::Result<()> {
+    let _admission = state.nats_keys.realtime_admission.lock().await;
+    let server = state.nats.server_info().server_id;
+    let server_subject = format!("{SERVER_REQUEST}.{server}");
+    let username = realtime_user(node);
+    let query = ConnectionQuery {
+        acc: ACCOUNT,
+        auth: true,
+        user: &username,
+        limit: 128,
+    };
+
+    // Each batch removes its own IDs, so the remaining connections move to the first page.
+    loop {
+        let response =
+            system_request::<Connections>(&state.nats, format!("{server_subject}.CONNZ"), &query)
+                .await?;
+        let Some(data) = response.data else {
+            anyhow::bail!("NATS CONNZ failed");
+        };
+        let last_page = data.connections.len() < query.limit;
+        futures::future::try_join_all(data.connections.into_iter().map(|connection| {
+            let subject = format!("{server_subject}.KICK");
+            let client = &state.nats;
+            async move {
+                let response = system_request::<()>(
+                    client,
+                    subject,
+                    &Kick {
+                        cid: connection.cid,
+                    },
+                )
+                .await?;
+                if let Some(error) = response.error {
+                    // A client may close on its own between CONNZ and KICK.
+                    anyhow::ensure!(
+                        error.description == "no such client or leafnode id",
+                        "NATS KICK failed ({})",
+                        error.code
+                    );
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+        }))
+        .await?;
+        if last_page {
+            return Ok(());
+        }
+    }
+}
+
+/// Ends WebSocket sessions whose Gateway authority has been removed.
+pub(crate) struct AccessRemoval;
+
+impl access::AccessRemovalHook for AccessRemoval {
+    fn removed<'a>(&'a self, _consumer: &'a str, _serving: &'a str) -> access::HookFuture<'a> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        state: &'a AppState,
+        consumer: &'a str,
+        serving: &'a str,
+    ) -> access::HookFuture<'a> {
+        Box::pin(async move {
+            if access::gateway_node(state).await?.as_deref() == Some(serving)
+                && !access::has_gateway_authority(state, consumer).await?
+            {
+                self.node_removed(state, consumer).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn node_removed<'a>(&'a self, state: &'a AppState, node: &'a str) -> access::HookFuture<'a> {
+        Box::pin(async move {
+            disconnect_realtime(state, node)
+                .await
+                .map_err(|err| laravel::Error::msg(err.to_string()))
+        })
+    }
 }
 
 /// Registers the callout before accepting connections that need it.
@@ -475,6 +637,16 @@ pub(crate) async fn serve(
 ) -> anyhow::Result<()> {
     while let Some(msg) = requests.next().await {
         let Some(reply) = msg.reply else { continue };
+        let Some(req) = request(&msg.payload) else {
+            continue;
+        };
+        // Both replies and revocation requests use state.nats. NATS applies an auth reply
+        // before processing the CONNZ request that follows it on the same connection.
+        let _admission = if req.websocket_client {
+            Some(state.nats_keys.realtime_admission.lock().await)
+        } else {
+            None
+        };
         let now = chrono::Utc::now().timestamp();
         let node_for = async |key: String| match db::node_by_nats_key(&key).await {
             Ok(Some(node)) => {
@@ -492,16 +664,23 @@ pub(crate) async fn serve(
                 None
             }
         };
-        if let Some(answer) = authorize(
+        let answer = authorize(
             &state.nats_keys,
             &state.subject_prefix,
-            &msg.payload,
+            &req,
             now,
             node_for,
+            async |node, peer| {
+                realtime_allowed(&state, node, peer)
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::error!(%err, "look up realtime Gateway access");
+                        false
+                    })
+            },
         )
-        .await
-            && let Err(err) = state.nats.publish(reply, answer.into()).await
-        {
+        .await;
+        if let Err(err) = state.nats.publish(reply, answer.into()).await {
             tracing::warn!(%err, "answer an authorization request");
         }
     }
@@ -523,7 +702,7 @@ pub(crate) mod tests {
     pub(crate) struct Live {
         _server: tokio::process::Child,
         pub url: String,
-        websocket_url: String,
+        pub(crate) websocket_url: String,
         pub gateway: async_nats::Client,
         pub log: std::path::PathBuf,
         _dir: tempfile::TempDir,
@@ -539,6 +718,37 @@ pub(crate) mod tests {
         }
 
         async fn with_websocket_roles(nodes: &[(&str, &KeyPair, bool)]) -> Option<Self> {
+            let live = Self::boot().await?;
+            let known: std::collections::HashMap<_, _> = nodes
+                .iter()
+                .map(|(node, key, websocket)| (key.public_key(), ((*node).to_owned(), *websocket)))
+                .collect();
+            let mut requests = subscribe(&live.gateway).await.unwrap();
+            let answers = live.gateway.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = requests.next().await {
+                    let Some(reply) = msg.reply else { continue };
+                    let Some(req) = request(&msg.payload) else {
+                        continue;
+                    };
+                    let now = chrono::Utc::now().timestamp();
+                    let answer = authorize(
+                        &keys(),
+                        "omega",
+                        &req,
+                        now,
+                        async |k| known.get(&k).cloned(),
+                        async |_, _| true,
+                    )
+                    .await;
+                    let _ = answers.publish(reply, answer.into()).await;
+                }
+            });
+            synced(&live.gateway, "$JS.API.INFO".into()).await;
+            Some(live)
+        }
+
+        pub(crate) async fn boot() -> Option<Self> {
             let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
                 eprintln!("ORBIT_TEST_NATS_SERVER is not set; skipping the nats-server run");
                 return None;
@@ -581,29 +791,6 @@ pub(crate) mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             let gateway = gateway.expect("the Gateway connects to nats-server");
-            let known: std::collections::HashMap<_, _> = nodes
-                .iter()
-                .map(|(node, key, websocket)| (key.public_key(), ((*node).to_owned(), *websocket)))
-                .collect();
-            let mut requests = gateway.subscribe(AUTH_SUBJECT).await.unwrap();
-            let answers = gateway.clone();
-            tokio::spawn(async move {
-                while let Some(msg) = requests.next().await {
-                    let Some(reply) = msg.reply else { continue };
-                    let known = known.clone();
-                    let now = chrono::Utc::now().timestamp();
-                    if let Some(answer) =
-                        authorize(&keys(), "omega", &msg.payload, now, async |k| {
-                            known.get(&k).cloned()
-                        })
-                        .await
-                    {
-                        let _ = answers.publish(reply, answer.into()).await;
-                    }
-                }
-            });
-            // Nodes connect on their own connections: the callout must be registered first.
-            synced(&gateway, "$JS.API.INFO".into()).await;
             Some(Self {
                 _server: server,
                 url,
@@ -1323,11 +1510,15 @@ pub(crate) mod tests {
 
     async fn answer(payload: &[u8], node: &KeyPair) -> Value {
         let public = node.public_key();
-        let response = authorize(&keys(), "omega", payload, 1000, async |key: String| {
-            (key == public).then(|| ("a".to_owned(), false))
-        })
-        .await
-        .expect("a readable request is answered");
+        let response = authorize(
+            &keys(),
+            "omega",
+            &request(payload).expect("a readable request"),
+            1000,
+            async |key: String| (key == public).then(|| ("a".to_owned(), false)),
+            async |_, _| true,
+        )
+        .await;
         verified(&keys().issuer, &response)
     }
 
@@ -1450,15 +1641,9 @@ pub(crate) mod tests {
         assert_eq!(response["nats"]["error"], "nats.grant_required");
     }
 
-    #[tokio::test]
-    async fn an_unreadable_request_gets_no_answer() {
-        assert!(
-            authorize(&keys(), "omega", b"not a jwt", 0, async |_| {
-                Some(("a".to_owned(), false))
-            })
-            .await
-            .is_none()
-        );
+    #[test]
+    fn an_unreadable_request_gets_no_answer() {
+        assert!(request(b"not a jwt").is_none());
     }
 
     #[test]

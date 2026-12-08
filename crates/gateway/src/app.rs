@@ -193,7 +193,7 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                     let state = AppState::connect(&config)
                         .await
                         .map_err(|err| laravel::Error::msg(format!("{err:#}")))?;
-                    Ok(with_access_hooks(state))
+                    Ok(with_realtime_access_hook(with_access_hooks(state)))
                 }
             });
         })
@@ -312,6 +312,11 @@ fn with_access_hooks(mut state: AppState) -> AppState {
     state
 }
 
+pub(crate) fn with_realtime_access_hook(mut state: AppState) -> AppState {
+    Arc::make_mut(&mut state.access_hooks).insert(0, Arc::new(crate::nats_auth::AccessRemoval));
+    state
+}
+
 /// A test application: an in-memory database that each test migrates and rolls back, a fresh
 /// `APP_KEY`, and a NATS client that never reaches a server.
 #[cfg(test)]
@@ -336,7 +341,7 @@ pub fn testing_mcp_with(change: fn(&mut AppState)) -> Application {
 }
 
 #[cfg(test)]
-fn testing_builder(change: fn(&mut AppState)) -> ApplicationBuilder {
+pub(crate) fn testing_builder(change: fn(&mut AppState)) -> ApplicationBuilder {
     use laravel::crypt::{Cipher, Encrypter};
 
     let env = Env::from_iter([

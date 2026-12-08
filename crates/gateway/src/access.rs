@@ -250,6 +250,11 @@ pub trait AccessRemovalHook: Send + Sync {
         consumer: &'a str,
         serving: &'a str,
     ) -> HookFuture<'a>;
+
+    /// After a node record is deleted, end anything held by that identity.
+    fn node_removed<'a>(&'a self, _state: &'a AppState, _node: &'a str) -> HookFuture<'a> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// The hooks a removal runs, in order.
