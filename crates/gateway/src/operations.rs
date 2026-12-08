@@ -50,6 +50,11 @@ pub const TRANSFER_ACTION_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// timeout before it starts it again.
 pub const PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// How long the Gateway waits for a Docker Process create or update: up to 600 s image pull,
+/// 180 s container change, 155 s readiness and health check, and on a failed update up to 180 s
+/// rollback plus 155 s restored-container check (1300 s worst case).
+pub const DOCKER_PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(25 * 60);
+
 /// How long the Gateway waits for `instance.connection_environment`: a device change, a `.env` edit and unit restarts.
 pub const ATTACH_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -101,7 +106,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::SCHEDULE_DISABLE
         | action::SCHEDULE_DESTROY
         | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => PROCESS_ACTION_TIMEOUT,
-        action::PROCESS_UPDATE => PROCESS_ACTION_TIMEOUT,
+        action::PROCESS_UPDATE => DOCKER_PROCESS_ACTION_TIMEOUT,
         action::INSTANCE_SLEEP | action::INSTANCE_WAKE => POWER_ACTION_TIMEOUT,
         // Restarting the Instance's units may take up to 2 minutes.
         action::INSTANCE_CONNECTION_ENVIRONMENT | action::INSTANCE_SYNC_ENVIRONMENT => {
@@ -111,6 +116,18 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::WEBSOCKET_REGISTRY_APPLY => REGISTRY_ACTION_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
+}
+
+/// The answer timeout for an order of `kind` with `params`. Docker `process.create` pulls an image
+/// and creates the container on the agent, so it uses [`DOCKER_PROCESS_ACTION_TIMEOUT`] while
+/// systemd `process.create` keeps [`PROCESS_ACTION_TIMEOUT`].
+pub fn order_timeout(kind: &str, params: &Value) -> Duration {
+    if kind == action::PROCESS_CREATE
+        && params.get("runtime").and_then(Value::as_str) == Some("docker")
+    {
+        return DOCKER_PROCESS_ACTION_TIMEOUT;
+    }
+    action_timeout(kind)
 }
 
 /// How often node.add checks for the first heartbeat, and a liveness check for the next one.
@@ -1122,7 +1139,7 @@ pub(crate) async fn send_order(
     params: Value,
     id: String,
 ) -> JobResult {
-    let timeout = action_timeout(kind);
+    let timeout = order_timeout(kind, &params);
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
     let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
         None => return Err(format!("node {node} not found")),
@@ -1382,7 +1399,7 @@ mod tests {
         assert_eq!(action_timeout(action::PROCESS_LOGS), ACTION_TIMEOUT);
         assert_eq!(
             action_timeout(action::PROCESS_UPDATE),
-            PROCESS_ACTION_TIMEOUT
+            DOCKER_PROCESS_ACTION_TIMEOUT
         );
         assert_eq!(action_timeout(action::INSTANCE_WAKE), POWER_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::INSTANCE_SLEEP), POWER_ACTION_TIMEOUT);
@@ -1403,6 +1420,33 @@ mod tests {
         assert_eq!(
             action_timeout(action::WEBSOCKET_REGISTRY_APPLY),
             REGISTRY_ACTION_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn docker_process_actions_wait_longer_than_agent_worst_case() {
+        // Agent worst case for Docker update: read (30 s) + pull (600 s) + apply (180 s)
+        // + forward check (30 + 5 + 120 = 155 s) + restore (180 s) + rollback check (155 s).
+        let worst_case = Duration::from_secs(30 + 600 + 180 + 155 + 180 + 155);
+        assert!(
+            action_timeout(action::PROCESS_UPDATE) > worst_case,
+            "process.update timeout {:?} must exceed agent worst case {:?}",
+            action_timeout(action::PROCESS_UPDATE),
+            worst_case
+        );
+        assert_eq!(
+            order_timeout(action::PROCESS_CREATE, &json!({"runtime": "docker"})),
+            DOCKER_PROCESS_ACTION_TIMEOUT
+        );
+        assert!(order_timeout(action::PROCESS_CREATE, &json!({"runtime": "docker"})) > worst_case);
+        // Systemd process.create keeps PROCESS_ACTION_TIMEOUT (5 min).
+        assert_eq!(
+            order_timeout(action::PROCESS_CREATE, &json!({"command": ["/bin/true"]})),
+            PROCESS_ACTION_TIMEOUT
+        );
+        assert_eq!(
+            action_timeout(action::PROCESS_CREATE),
+            PROCESS_ACTION_TIMEOUT
         );
     }
 }
