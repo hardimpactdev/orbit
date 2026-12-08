@@ -7009,7 +7009,7 @@
         "tags": [
           "Operations"
         ],
-        "description": "Asks a running Operation to stop at a safe point. Returns the Operation after it stops and releases its locks. Progress phases still running become cancelled. An Operation that finishes before it can stop returns 409.",
+        "description": "Requests a safe stop and returns the running Operation immediately. Use operation-show after poll_after_seconds to follow the outcome. When cancellation settles, Orbit releases the Operation's locks and marks any remaining running progress cancelled. The Operation can finish before the stop takes effect.",
         "parameters": [
           {
             "name": "operation",
@@ -7023,8 +7023,8 @@
           }
         ],
         "responses": {
-          "200": {
-            "description": "The cancelled Operation record.",
+          "202": {
+            "description": "Cancellation requested. The running Operation includes poll_after_seconds.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7040,7 +7040,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Operation already finished (operation.already_finished) or could not be stopped safely (operation.cancel_unavailable).",
+            "description": "The Operation already finished (operation.already_finished) or has no runner available to receive the cancellation request (operation.cancel_unavailable).",
             "content": {
               "application/json": {
                 "schema": {

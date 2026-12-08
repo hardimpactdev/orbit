@@ -30,7 +30,6 @@ pub(crate) struct Runs(Mutex<HashMap<Uuid, Arc<Run>>>);
 #[derive(Default)]
 pub(super) struct Run {
     requested: watch::Sender<bool>,
-    done: watch::Sender<bool>,
     stopped: AtomicBool,
 }
 
@@ -48,12 +47,13 @@ impl Runs {
         }
     }
 
-    pub(crate) async fn request(&self, id: Uuid) -> bool {
-        let run = self.0.lock().expect("operation runs").get(&id).cloned();
-        let Some(run) = run else { return false };
-        let mut done = run.done.subscribe();
+    /// Signals the registered runner and returns as soon as the request is recorded in memory.
+    pub(crate) fn request(&self, id: Uuid) -> bool {
+        let runs = self.0.lock().expect("operation runs");
+        let Some(run) = runs.get(&id) else {
+            return false;
+        };
         run.requested.send_replace(true);
-        let _ = done.wait_for(|done| *done).await;
         true
     }
 }
@@ -67,7 +67,6 @@ pub(super) struct Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         self.runs.0.lock().expect("operation runs").remove(&self.id);
-        self.run.done.send_replace(true);
     }
 }
 

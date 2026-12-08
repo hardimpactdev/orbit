@@ -13,7 +13,7 @@ Not every API call starts a background job:
 
 - **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`, `process:logs`), Gateway-only record mutations (`project:*`, `project:process:*`, `project:schedule:*`, `instance:setup-step:*`, `instance:teardown-step:*`, `instance:deploy-step:*`, `github:*`, `extension:*`), and unchanged attachment repeats finish inside the HTTP request.
 - **Recorded synchronously (`202 Accepted`).** [Add a firewall rule](/api/firewall-rule/create) records `outcome: "rule_exists"` when the request repeats an Orbit-protected port.
-- **Asynchronous (`202 Accepted`).** Any request that contacts a node agent or changes running infrastructure records a `running` Operation, spawns its background job, and returns immediately with the Operation record.
+- **Asynchronous (`202 Accepted`).** A request that starts an Operation records it as `running`, spawns its background job, and returns immediately with the Operation record. Cancellation returns the record of the existing Operation.
 
 ## Admission with `202 Accepted`
 
@@ -26,7 +26,9 @@ When you call an asynchronous endpoint—such as [`node:add`](/api/node/add) or 
 
 ## Cancel an Operation
 
-Call `POST /api/v1/operations/{operation}/cancel` or the `operation-cancel` MCP tool with the Operation UUID. Orbit stops the work at a safe point and releases the Operation's locks when it finishes cleaning up. The response has status `cancelled`, and any progress phases still running become `cancelled`. If the Operation has already finished, Orbit returns `409 operation.already_finished`.
+Call `POST /api/v1/operations/{operation}/cancel` or the `operation-cancel` MCP tool with the Operation UUID. HTTP returns `202 Accepted` immediately with the running Operation and `poll_after_seconds`. MCP returns the same Operation with an `operation-show` poll hint. Follow the Operation until it reaches a terminal status.
+
+Orbit stops at a safe point and releases the Operation's locks after cleanup. When cancellation succeeds, the Operation and any progress phases still running become `cancelled`. The work can finish before the stop takes effect. If the Operation has already finished when you request cancellation, Orbit returns `409 operation.already_finished`.
 
 ## Concurrency and holds
 
@@ -44,7 +46,7 @@ Every HTTP endpoint under `/api/v1` that starts an Operation accepts an optional
 - **Matching replay.** Repeat the same HTTP request—same key, target, query, and body—to receive HTTP `202 Accepted` with the original Operation (its current view), even after the Operation finishes. Concurrent retries sharing the same caller and key are serialized so a racing retry replays the first admission rather than hitting a target conflict. Use a new `Idempotency-Key` to start a new run or explicitly retry after a failure.
 - **Conflicting reuse.** Reusing a key for the same Operation kind with a different target or input returns HTTP `409` `operation.idempotency_conflict`. For WebSocket registry operations (`websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate`, `websocket.sync`), reusing a key across different WebSocket kinds returns HTTP `409` `websocket.idempotency_conflict`.
 - **Scoping and durability.** Keys are scoped per calling node identity (WireGuard address and node creation timestamp) and per Operation kind. Stored keys are persisted in SQLite alongside the Operation, never expire, and survive Gateway downtime. Requests that accept secrets exclude those fields from the plain fingerprint and verify them through an encrypted verifier. Only admissions that return `202 Accepted` store a key.
-- **Endpoints that ignore it.** Endpoints that start no Operation—such as synchronous reads, Gateway-only mutations, MCP (`POST /mcp`), the GitHub webhook (`POST /api/v1/github/webhook`), and [`conn:environment:session`](/api/conn/environment-session) (which deduplicates via its open `conn.session_hold` Operation)—ignore `Idempotency-Key`.
+- **Endpoints that ignore it.** Commands that start no Operation ignore `Idempotency-Key`. These include synchronous reads, Gateway-only mutations, `operation:cancel`, MCP (`POST /mcp`), the GitHub webhook (`POST /api/v1/github/webhook`), and [`conn:environment:session`](/api/conn/environment-session) (which deduplicates via its open `conn.session_hold` Operation).
 
 ## Orders, receipts, and the results journal
 

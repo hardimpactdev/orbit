@@ -869,12 +869,12 @@ fn openapi_and_middleware_cover_every_operation_starting_endpoint() {
     assert_eq!(param["name"].as_str(), Some("Idempotency-Key"));
     assert_eq!(param["in"].as_str(), Some("header"));
 
-    // Non-operation-starting 202 routes (MCP notifications, GitHub webhook, and held-session GET which
-    // explicitly ignores Idempotency-Key in Orbit).
+    // These routes can return 202 without starting an Operation. Cancellation signals an existing runner.
     let excluded = [
         ("POST", "/mcp"),
         ("POST", "/api/v1/github/webhook"),
         ("GET", "/api/v1/conn/environments/{}/session"),
+        ("POST", "/api/v1/operations/{}/cancel"),
     ];
 
     let mut openapi_endpoints = Vec::new();

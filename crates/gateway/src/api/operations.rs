@@ -6,14 +6,17 @@
 //! `caller_node_id`, `caller_node_name`, `overdue_since`, `hold_wait_reason`, `assistance`, `steps`);
 //! Omega exposes live phases under `progress`.
 
-use axum::extract::{Path, Query, rejection::QueryRejection};
+use axum::{
+    extract::{Path, Query, rejection::QueryRejection},
+    response::Response,
+};
 use chrono::{DateTime, Utc};
 use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit};
+use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
 use crate::db::{self, Operation, OperationFilter, OperationSummary, Status};
 
 /// Minimum seconds a caller waits before reading a running Operation again.
@@ -198,7 +201,7 @@ async fn show(Path(id): Path<String>) -> ApiResult {
     Ok(data(record(&id).await?))
 }
 
-async fn cancel(state: Inject<crate::AppState>, Path(id): Path<String>) -> ApiResult {
+async fn cancel(state: Inject<crate::AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     let op = find(&id).await?;
     let finished = || {
         ApiError::conflict(
@@ -209,19 +212,17 @@ async fn cancel(state: Inject<crate::AppState>, Path(id): Path<String>) -> ApiRe
     if op.status != Status::Running {
         return Err(finished());
     }
-    let requested = state.operation_runs.request(op.id).await;
-    let op = find(&id).await?;
-    match op.status {
-        Status::Cancelled if requested => {
-            let progress = crate::operations::progress::list(op.id).await?;
-            Ok(data(summary(op, progress)))
-        }
-        Status::Running => Err(ApiError::conflict(
-            "operation.cancel_unavailable",
-            "The Operation could not be stopped safely.",
-        )),
-        _ => Err(finished()),
+    if state.operation_runs.request(op.id) {
+        return Ok(accepted(op));
     }
+    // The runner may have finished between the first read and the signal.
+    if find(&id).await?.status != Status::Running {
+        return Err(finished());
+    }
+    Err(ApiError::conflict(
+        "operation.cancel_unavailable",
+        "The Operation could not be stopped safely.",
+    ))
 }
 
 /// The Operation as `operation:show` shows it, with its compact input, backoff, and progress.
@@ -487,9 +488,11 @@ mod tests {
     }
 
     #[laravel::test(app = cancellation_app)]
-    async fn cancellation_waits_for_the_agent_then_settles_progress_and_releases_locks(
+    async fn cancellation_returns_before_the_agent_settles_progress_and_releases_locks(
         app: Application,
     ) {
+        use std::time::Duration;
+
         use crate::operations::{self, instances::instance_key, progress};
         use orbit_proto::{
             Progress, action,
@@ -529,27 +532,55 @@ mod tests {
         let key = instance_key(instance);
         let id = op.id;
         let path = format!("/api/v1/operations/{id}/cancel");
-        let (reply, ()) = tokio::join!(call(&s, Method::POST, &path, None), async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), CANCEL_SIGNAL.notified())
+        let wait = Duration::from_secs(5);
+        let (status, body) = tokio::time::timeout(wait, call(&s, Method::POST, &path, None))
+            .await
+            .expect("HTTP returns while the receipt is held");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["data"]["id"], id.to_string());
+        assert_eq!(body["data"]["status"], "running");
+        assert!(body["data"]["poll_after_seconds"].as_u64().unwrap() > 0);
+
+        let args = json!({"operation": id});
+        let (error, body) =
+            tokio::time::timeout(wait, mcp_tool(&s, "operation-cancel", args.clone()))
                 .await
-                .unwrap();
-            assert!(s.locks.held(&key));
-            assert_eq!(
-                db::get_operation(id).await.unwrap().unwrap().status,
-                Status::Running
-            );
-            assert_eq!(
-                crate::realtime::drain(&s, |_, _| std::future::ready(true)).await,
-                0
-            );
-            s.bus.release_held();
-        });
-        let (status, body) = reply;
+                .expect("MCP returns while the receipt is held");
+        assert!(!error, "{body}");
+        assert_eq!(body["operation"]["id"], id.to_string());
+        assert_eq!(body["operation"]["status"], "running");
+        assert_eq!(body["poll"]["tool"], "operation-show");
+        assert_eq!(
+            body["poll"]["after_seconds"],
+            body["operation"]["poll_after_seconds"]
+        );
+        assert!(body["poll"]["after_seconds"].as_u64().unwrap() > 0);
+
+        tokio::time::timeout(wait, CANCEL_SIGNAL.notified())
+            .await
+            .unwrap();
+        assert!(s.locks.held(&key));
+        assert_eq!(
+            db::get_operation(id).await.unwrap().unwrap().status,
+            Status::Running
+        );
+        crate::realtime::drain(&s, |subject, _| {
+            assert_ne!(subject, "orbit.events.operation.updated");
+            std::future::ready(true)
+        })
+        .await;
+
+        s.bus.release_held();
+        let _claim = s
+            .locks
+            .claim([key], Some(wait))
+            .await
+            .expect("cancellation releases the lock");
+        let (status, body) = call(&s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["status"], "cancelled");
         assert_eq!(body["data"]["poll_after_seconds"], Value::Null);
         assert_eq!(body["data"]["progress"][0]["state"], "cancelled");
-        assert!(s.locks.try_claim([key]).is_ok());
         assert!(!progress::record(node, &pending).await.unwrap());
         let requests = agent.runs();
         assert_eq!(requests.len(), 2);
@@ -557,20 +588,6 @@ mod tests {
         assert_eq!(
             requests[1].params,
             json!({"id": order, "kind": action::INSTANCE_SETUP})
-        );
-
-        let mut events = Vec::new();
-        crate::realtime::drain(&s, |subject, body| {
-            events.push((subject, serde_json::from_slice::<Value>(&body).unwrap()));
-            std::future::ready(true)
-        })
-        .await;
-        assert_eq!(events[0].0, "orbit.events.operation.updated");
-        assert_eq!(events[0].1["data"]["status"], "cancelled");
-        assert_eq!(events[0].1["data"]["progress"][0]["state"], "cancelled");
-        assert_eq!(
-            db::get_operation(id).await.unwrap().unwrap().status,
-            Status::Cancelled
         );
 
         let (_, activity) = call(
@@ -582,8 +599,9 @@ mod tests {
         .await;
         assert_eq!(activity["data"][0]["target_type"], "operation");
         assert_eq!(activity["data"][0]["target_id"], id.to_string());
+        assert_eq!(activity["data"][0]["operation_id"], id.to_string());
         assert_eq!(activity["data"][0]["status"], "succeeded");
-        let (error, refusal) = mcp_tool(&s, "operation-cancel", json!({"operation": id})).await;
+        let (error, refusal) = mcp_tool(&s, "operation-cancel", args).await;
         assert!(error, "{refusal}");
         assert_eq!(refusal["status"], 409);
         assert_eq!(refusal["error"]["code"], "operation.already_finished");
