@@ -35,12 +35,12 @@ cases:
     batch: fresh-fleet
     read_only: true
     covers: [refused, validation]
-    summary: Omitting node returns 422 validation_failed and naming an unknown node returns 404 not_found.
+    summary: Omitting node returns 422 validation.failed and naming an unknown node returns 404 not_found.
     act:
       - api:
           method: GET
           path: tools
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: GET
           path: tools

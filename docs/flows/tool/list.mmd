@@ -15,7 +15,7 @@ sequenceDiagram
   Note over G: Check WireGuard peer and access and query<br/>WireGuard peer · node
   %%> Guards:
   %%> - requires WireGuard peer identity and node access (`403`)
-  %%> - `node` is required and no other parameter is allowed (`422 validation_failed`)
+  %%> - `node` is required and no other parameter is allowed (`422 validation.failed`)
   alt allowed
     G->>D: Read the records<br/>tools · apt_repositories
     %%> What it does:

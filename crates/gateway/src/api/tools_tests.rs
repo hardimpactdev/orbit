@@ -80,6 +80,20 @@ fn definition() -> Value {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn list_requires_the_node_query_parameter(app: Application) {
+    let state = state(&app).await;
+    let (status, body) = call(&state, Method::GET, "/api/v1/tools", None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation.failed");
+    assert!(
+        body["error"]["details"]["query"][0]
+            .as_str()
+            .is_some_and(|message| message.contains("missing field `node`")),
+        "{body}"
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn every_node_has_the_agent_tool_and_it_cannot_be_removed(app: Application) {
     let state = state(&app).await;
     node("n1").await;

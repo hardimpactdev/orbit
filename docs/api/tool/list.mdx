@@ -15,7 +15,7 @@ curl "https://gateway.example/api/v1/tools?node=web-1"
 
 | Parameter | Required | Description |
 | --- | --- | --- |
-| `node` | yes | The node name. Any other parameter is refused (`422 validation_failed`). |
+| `node` | yes | The name of the node whose Tools to list. |
 
 ## Response
 
@@ -56,5 +56,5 @@ A Tool whose removal failed (`status: "failed"`, `failed_operation: "remove"`) s
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
-| `422` | `validation_failed` | `node` is missing, or the query has another parameter. |
+| `422` | `validation.failed` | `node` is missing, or the query has another parameter. See `error.details.query` for the validation message. |
 | `500` | `internal` | Internal database error. |
