@@ -20,6 +20,7 @@ const TARGET_KINDS: &[&str] = &[
     "process",
     "route",
     "project",
+    "cluster",
     "operation",
     "database_connection",
     "database_server",

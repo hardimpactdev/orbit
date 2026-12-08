@@ -93,6 +93,12 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
             "The Node still owns Processes.",
         )));
     }
+    if !super::clusters::referencing_node(node).await?.is_empty() {
+        return Ok(Some(refusal(
+            "node.has_cluster",
+            "Detach the Node from its Cluster and clear any Router assignment first.",
+        )));
+    }
     Ok(None)
 }
 

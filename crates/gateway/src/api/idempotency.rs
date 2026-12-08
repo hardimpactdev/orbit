@@ -1,4 +1,4 @@
-//! Shared `Idempotency-Key` replay middleware for every Operation-starting endpoint.
+//! Shared `Idempotency-Key` replay for Operation starts and synchronous Cluster changes.
 //!
 //! Ported from Orbit's `apps/gateway-rust/src/public_http.rs` (`select_idempotency_key`,
 //! `decode_unique_json`, `operation_fingerprint`, `operation_replay`) and
@@ -51,11 +51,13 @@ const CONFLICT_MESSAGE: &str =
 const WEBSOCKET_CONFLICT_MESSAGE: &str =
     "This Idempotency-Key already belongs to another WebSocket registry change.";
 
-/// How an Operation-starting endpoint selects its idempotency scope (Operation kind).
+/// How an endpoint selects its idempotency scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
     /// One fixed Operation kind for the endpoint.
     Fixed(&'static str),
+    /// One synchronous Cluster command and its success status.
+    Cluster(&'static str, StatusCode),
     /// `POST /api/v1/database-connections/{}/query`: `write` truthy -> `database.write`; a read starts no Operation and
     /// takes no key.
     DatabaseQuery,
@@ -64,10 +66,10 @@ pub(crate) enum Scope {
 }
 
 impl Scope {
-    /// The Operation kind the request starts, or None when it starts none.
+    /// The command's replay scope, or None for a read-only request.
     fn resolve(self, parsed_body: Option<&Value>) -> Option<&'static str> {
         Some(match self {
-            Self::Fixed(kind) => kind,
+            Self::Fixed(kind) | Self::Cluster(kind, _) => kind,
             Self::DatabaseQuery => {
                 let write = parsed_body
                     .and_then(|v| v.as_object())
@@ -98,7 +100,7 @@ impl Scope {
     }
 }
 
-/// One Operation-starting HTTP endpoint covered by `Idempotency-Key` replay.
+/// One HTTP endpoint covered by `Idempotency-Key` replay.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Endpoint {
     pub method: &'static str,
@@ -120,6 +122,64 @@ const fn endpoint(method: &'static str, path: &'static str, kind: &'static str) 
         streaming: false,
     }
 }
+
+const fn cluster_endpoint(
+    method: &'static str,
+    path: &'static str,
+    kind: &'static str,
+    status: StatusCode,
+) -> Endpoint {
+    Endpoint {
+        scope: Scope::Cluster(kind, status),
+        ..endpoint(method, path, kind)
+    }
+}
+
+/// Cluster mutations return records synchronously. Their receipts commit with those records.
+pub(crate) const CLUSTER_ENDPOINTS: &[Endpoint] = &[
+    cluster_endpoint(
+        "POST",
+        "/api/v1/clusters",
+        "cluster.create",
+        StatusCode::CREATED,
+    ),
+    cluster_endpoint(
+        "PATCH",
+        "/api/v1/clusters/{}",
+        "cluster.update",
+        StatusCode::OK,
+    ),
+    cluster_endpoint(
+        "DELETE",
+        "/api/v1/clusters/{}",
+        "cluster.destroy",
+        StatusCode::OK,
+    ),
+    cluster_endpoint(
+        "POST",
+        "/api/v1/clusters/{}/activate",
+        "cluster.activate",
+        StatusCode::OK,
+    ),
+    cluster_endpoint(
+        "POST",
+        "/api/v1/clusters/{}/deactivate",
+        "cluster.deactivate",
+        StatusCode::OK,
+    ),
+    cluster_endpoint(
+        "PUT",
+        "/api/v1/clusters/{}/nodes/{}",
+        "cluster.node_add",
+        StatusCode::OK,
+    ),
+    cluster_endpoint(
+        "DELETE",
+        "/api/v1/clusters/{}/nodes/{}",
+        "cluster.node_remove",
+        StatusCode::OK,
+    ),
+];
 
 const fn secret_endpoint(
     method: &'static str,
@@ -349,6 +409,7 @@ fn find_endpoint(method: &str, uri: &str) -> Option<&'static Endpoint> {
     let path = normalize(uri);
     ENDPOINTS
         .iter()
+        .chain(CLUSTER_ENDPOINTS)
         .find(|e| e.method == method && e.path == path)
 }
 
@@ -385,7 +446,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Decodes JSON while rejecting duplicate top-level keys (ported from Orbit's `decode_unique_json`).
-fn decode_unique_json(content: &[u8]) -> Option<Value> {
+pub(super) fn decode_unique_json(content: &[u8]) -> Option<Value> {
     use serde::de::{Deserializer, MapAccess, Visitor};
 
     struct Fields;
@@ -684,6 +745,32 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
         request_fingerprints(endpoint, &target, &query, &bytes, parsed.as_ref());
 
     let _guard = acquire_key(&caller, &key).await;
+
+    if let Scope::Cluster(_, status) = endpoint.scope {
+        let receipt = idb::ClusterKey {
+            caller,
+            scope,
+            key,
+            fingerprint,
+        };
+        match receipt.find().await {
+            Ok(Some((saved, response))) if saved == receipt.fingerprint => {
+                return (status, axum::Json(response)).into_response();
+            }
+            Ok(Some(_)) => {
+                return ApiError::conflict(
+                    "cluster.idempotency_conflict",
+                    "This Cluster command already has the Idempotency-Key with another target or input.",
+                )
+                .into_response();
+            }
+            Ok(None) => {
+                http.extensions_mut().insert(receipt);
+                return next.run(Request::from_http(http)).await;
+            }
+            Err(err) => return ApiError::from(err).into_response(),
+        }
+    }
 
     match idb::find(&caller, scope, &key).await {
         Ok(Some(existing)) => {

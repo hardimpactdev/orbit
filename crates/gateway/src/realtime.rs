@@ -41,6 +41,9 @@ pub const EVENT_TYPES: &[&str] = &[
     "route.created",
     "route.updated",
     "route.deleted",
+    "cluster.created",
+    "cluster.updated",
+    "cluster.deleted",
     "process.created",
     "process.updated",
     "process.deleted",
@@ -309,6 +312,36 @@ async fn changed(record: Record<'_>, change: &str) -> db::Result<()> {
     .await
 }
 
+#[derive(Clone, Copy)]
+pub enum ClusterChange {
+    Created,
+    Updated,
+    Deleted,
+}
+
+/// Queues a Cluster snapshot with the same commit that changed the record.
+pub async fn cluster_changed(
+    cluster: &db::clusters::Cluster,
+    change: ClusterChange,
+) -> db::Result<()> {
+    let (kind, snapshot) = match change {
+        ClusterChange::Created => ("cluster.created", json!(cluster)),
+        ClusterChange::Updated => ("cluster.updated", json!(cluster)),
+        ClusterChange::Deleted => (
+            "cluster.deleted",
+            json!({"id": cluster.id, "name": cluster.name}),
+        ),
+    };
+    queue(
+        kind,
+        EventData::Core {
+            record_id: cluster.id.to_string(),
+            snapshot: snapshot.to_string(),
+        },
+    )
+    .await
+}
+
 /// `<record>.deleted`, with the short snapshot read now. Call it before the delete, in the same transaction.
 pub async fn deleted(record: Record<'_>) -> db::Result<()> {
     let Some(statement) = record.deleted_sql() else {
@@ -504,6 +537,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
         return serde_json::from_str::<Value>(snapshot).ok();
     }
     match kind {
+        "cluster.created" | "cluster.updated" => serde_json::from_str(snapshot).ok(),
         "node.created" | "node.updated" => {
             let n: StoredNode = serde_json::from_str(snapshot).ok()?;
             let now = Utc::now();
@@ -1049,6 +1083,20 @@ mod tests {
                 "updated_at",
             ],
             "route.deleted" => vec!["id", "domain", "node"],
+            "cluster.created" | "cluster.updated" => vec![
+                "id",
+                "name",
+                "tld",
+                "state",
+                "router",
+                "router_status",
+                "retiring_router",
+                "old_orbit",
+                "nodes",
+                "created_at",
+                "updated_at",
+            ],
+            "cluster.deleted" => vec!["id", "name"],
             "process.created" | "process.updated" => vec![
                 "id",
                 "node",
@@ -1092,10 +1140,7 @@ mod tests {
         keys
     }
 
-    /// Each change the record triggers once announced still sends its event, with the same `type`, `id` and `data`
-    /// keys: a node's insert, update, role add, role change, role removal and delete; an Instance's, Route's and
-    /// Process's insert, update and delete; an Operation's insert, a phase report, a phase change and its end; and an
-    /// Activity.
+    /// Every core record event carries its fixed envelope and snapshot.
     #[laravel::test(app = crate::app::testing)]
     async fn every_former_trigger_still_sends_its_event_with_the_same_shape(app: Application) {
         use crate::db::{activities, instances, processes, routes};
@@ -1230,6 +1275,31 @@ mod tests {
         .await
         .unwrap();
         expected.push(("activity.created", json!(activity)));
+
+        use crate::db::clusters;
+        let cluster_id = db::transaction(async |_| {
+            let id = clusters::insert(
+                &clusters::Fields {
+                    name: "test fleet".into(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await?;
+            cluster_changed(&clusters::get(id).await?.unwrap(), ClusterChange::Created).await?;
+            clusters::set_state(id, clusters::State::Active, now).await?;
+            let cluster = clusters::get(id).await?.unwrap();
+            cluster_changed(&cluster, ClusterChange::Updated).await?;
+            clusters::delete(id).await?;
+            cluster_changed(&cluster, ClusterChange::Deleted).await?;
+            Ok(id)
+        })
+        .await
+        .unwrap();
+        expected.extend(
+            ["cluster.created", "cluster.updated", "cluster.deleted"]
+                .map(|kind| (kind, json!(cluster_id))),
+        );
 
         // The deletes (record_*_deleted); an Instance's delete takes its Processes with it.
         routes::delete(route).await.unwrap();

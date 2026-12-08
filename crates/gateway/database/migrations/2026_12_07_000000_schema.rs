@@ -649,7 +649,53 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     ensure_conn_held_sessions(tx).await?;
     ensure_operation_error_code(tx).await?;
     ensure_gateway_releases(tx).await?;
+    ensure_clusters(tx).await?;
     ensure_audit_scrub(tx).await
+}
+
+/// Adds Cluster records to both new Gateways and databases with the schema already recorded.
+async fn ensure_clusters(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    let has_lan_ip = tx
+        .query("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'lan_ip'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if !has_lan_ip {
+        tx.query("ALTER TABLE nodes ADD COLUMN lan_ip TEXT")
+            .statement()
+            .await?;
+    }
+    for statement in [
+        "CREATE TABLE IF NOT EXISTS clusters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            tld TEXT UNIQUE,
+            state TEXT NOT NULL DEFAULT 'inactive' CHECK (state IN ('inactive', 'active')),
+            router TEXT REFERENCES nodes (name),
+            router_status TEXT,
+            retiring_router TEXT REFERENCES nodes (name),
+            old_orbit_upstream TEXT CHECK (old_orbit_upstream IS NULL OR tld IS NOT NULL),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS cluster_nodes (
+            node TEXT NOT NULL PRIMARY KEY REFERENCES nodes (name),
+            cluster_id INTEGER NOT NULL REFERENCES clusters (id),
+            created_at TEXT NOT NULL
+        )",
+        "CREATE INDEX IF NOT EXISTS cluster_nodes_cluster ON cluster_nodes (cluster_id, node)",
+        "CREATE TABLE IF NOT EXISTS cluster_idempotency_keys (
+            caller TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            key TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            response TEXT NOT NULL,
+            PRIMARY KEY (caller, scope, key)
+        )",
+    ] {
+        tx.query(statement).statement().await?;
+    }
+    Ok(())
 }
 
 /// Adds the failure code to an existing Operation record without interpreting its diagnostic text.

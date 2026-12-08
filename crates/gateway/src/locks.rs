@@ -31,6 +31,8 @@ use uuid::Uuid;
 pub enum ResourceKind {
     /// A node a converge, a role change, node add or remove, or a Tool change works on.
     Node,
+    /// One Cluster's membership, settings or activation state (named by id).
+    Cluster,
     /// A Route a running Operation publishes, changes or withdraws (`409 operation.target_busy`).
     Route,
     /// A node's Route sends: one converge at a time computes its sites and sends them, so the node applies them in the

@@ -6,9 +6,49 @@
 
 use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::{Encrypted, Result, encrypt, sql, time, ts};
+
+/// A pending receipt for a synchronous Cluster command.
+#[derive(Clone)]
+pub struct ClusterKey {
+    pub caller: String,
+    pub scope: &'static str,
+    pub key: String,
+    pub fingerprint: String,
+}
+
+impl ClusterKey {
+    pub async fn find(&self) -> Result<Option<(String, Value)>> {
+        sql("SELECT fingerprint, response FROM cluster_idempotency_keys
+             WHERE caller = ?1 AND scope = ?2 AND key = ?3")?
+        .bind(&self.caller)
+        .bind(self.scope)
+        .bind(&self.key)
+        .select_one()
+        .await?
+        .map(|r| Ok((r.try_get(0)?, super::json(&r, 1)?)))
+        .transpose()
+    }
+
+    /// Called within the transaction that produced the response.
+    pub async fn save(&self, response: &Value) -> Result<()> {
+        sql(
+            "INSERT INTO cluster_idempotency_keys (caller, scope, key, fingerprint, response)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .bind(&self.caller)
+        .bind(self.scope)
+        .bind(&self.key)
+        .bind(&self.fingerprint)
+        .bind(response.to_string())
+        .statement()
+        .await?;
+        Ok(())
+    }
+}
 
 /// One recorded `Idempotency-Key` receipt for an admitted Operation.
 #[derive(Clone)]

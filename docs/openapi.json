@@ -859,7 +859,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`; a node whose such role is not `active` and that never checked in is removed with `offline` and `force`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
+            "description": "Another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal, or `node.has_cluster` for Cluster membership or a Router assignment), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`; a node whose such role is not `active` and that never checked in is removed with `offline` and `force`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1506,6 +1506,587 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/clusters": {
+      "get": {
+        "operationId": "cluster-list",
+        "summary": "List Clusters",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Lists Clusters by name with their member Nodes and Router records. Requires Gateway authority.",
+        "responses": {
+          "200": {
+            "description": "Clusters in name order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Cluster"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "post": {
+        "operationId": "cluster-create",
+        "summary": "Create a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Creates an inactive Cluster with no members. Names and TLDs are unique. Requires Gateway authority.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 255,
+                    "minLength": 1
+                  },
+                  "tld": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "One DNS label other than orbit. Leading and trailing whitespace is removed and letters are lowercased. An empty string or null clears the TLD."
+                  },
+                  "old_orbit_upstream": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "A lowercase DNS name or IPv4 address followed by a port from 1 to 65535. Requires a TLD. An empty string or null clears it."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The Cluster record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "Conflict codes are `cluster.idempotency_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}": {
+      "get": {
+        "operationId": "cluster-show",
+        "summary": "Show a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Shows one Cluster by its numeric ID. Requires Gateway authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Cluster record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "cluster-update",
+        "summary": "Update a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Updates the name, TLD or old Orbit upstream. Omitted fields keep their values. Clearing the TLD also requires clearing any old Orbit upstream. A repeated update returns the current record with meta.skipped. Requires Gateway authority.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 255,
+                    "minLength": 1
+                  },
+                  "tld": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "One DNS label other than orbit. Leading and trailing whitespace is removed and letters are lowercased. An empty string or null clears the TLD."
+                  },
+                  "old_orbit_upstream": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "A lowercase DNS name or IPv4 address followed by a port from 1 to 65535. Requires a TLD. An empty string or null clears it."
+                  }
+                },
+                "minProperties": 1
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Cluster record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes are `cluster.router_busy`, `cluster.router_required`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "cluster-destroy",
+        "summary": "Destroy a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Deletes an empty Cluster and returns its last record. Clear any Router assignment before deletion. Requires Gateway authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The deleted Cluster record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes are `cluster.router_busy`, `cluster.not_empty`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/activate": {
+      "post": {
+        "operationId": "cluster-activate",
+        "summary": "Activate a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Activates a Cluster without a TLD or private Routes on its members. Activating a Cluster that has either requires Router coordination. A Cluster already in the requested state returns meta.skipped. Requires Gateway authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Cluster record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes are `cluster.router_busy`, `cluster.router_required`, `route.router_required`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/deactivate": {
+      "post": {
+        "operationId": "cluster-deactivate",
+        "summary": "Deactivate a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Marks a Cluster without a Router inactive. A Cluster already in the requested state returns meta.skipped. Requires Gateway authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Cluster record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes are `cluster.router_busy`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/nodes/{node}": {
+      "put": {
+        "operationId": "cluster-node-add",
+        "summary": "Add a node to a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Adds an enrolled Node to one Cluster. Repeating the same membership returns the current record. An active Cluster needs Router coordination if its members serve private Routes. Requires Gateway authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Cluster record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "cluster-node-remove",
+        "summary": "Remove a node from a Cluster",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Detaches a member Node with explicit force consent. Clear the Router before detaching its Node. An active Cluster with a Router requires Router coordination. Requires Gateway authority.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "force"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "description": "Must be true.",
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Cluster record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -12928,6 +13509,16 @@
   },
   "components": {
     "parameters": {
+      "ClusterId": {
+        "name": "cluster",
+        "in": "path",
+        "required": true,
+        "description": "Numeric Cluster ID.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
       "NodeName": {
         "name": "node",
         "in": "path",
@@ -13234,7 +13825,7 @@
         "name": "Idempotency-Key",
         "in": "header",
         "required": false,
-        "description": "Optional replay key (1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`). Replaying the same key, target, and input returns HTTP 202 with the original Operation. Reusing a key with a different target or input returns HTTP 409 (`operation.idempotency_conflict`, or `websocket.idempotency_conflict` across WebSocket registry operations).",
+        "description": "Optional replay key (1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`). Replaying the same key, command, target and input returns the original Operation (HTTP 202) or Cluster response (HTTP 200 or 201). Reusing a key with a different target or input returns HTTP 409. WebSocket registry commands also refuse reuse across commands.",
         "schema": {
           "type": "string",
           "minLength": 1,
@@ -13303,6 +13894,103 @@
           "online": {
             "type": "integer",
             "description": "Nodes that made a presence put within the last 15 seconds."
+          }
+        }
+      },
+      "Cluster": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "tld",
+          "state",
+          "router",
+          "router_status",
+          "retiring_router",
+          "old_orbit",
+          "nodes",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string"
+          },
+          "tld": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One lowercase DNS label."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "inactive",
+              "active"
+            ]
+          },
+          "router": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "router_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "pending",
+              "active",
+              "retiring",
+              "failed",
+              null
+            ]
+          },
+          "retiring_router": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "old_orbit": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "upstream": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "domain",
+              "upstream"
+            ]
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Member Node names in sorted order."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },
@@ -15787,6 +16475,7 @@
       "TargetKind": {
         "type": "string",
         "enum": [
+          "cluster",
           "database_connection",
           "database_server",
           "firewall_rule",
@@ -17372,7 +18061,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Event types, such as `instance.updated`. The subject of each event is `<prefix>.events.<type>`."
+            "description": "Event types include `instance.updated`, `cluster.created`, `cluster.updated` and `cluster.deleted`. The subject of each event is `<prefix>.events.<type>`."
           }
         }
       },

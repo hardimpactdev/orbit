@@ -2,6 +2,7 @@
 
 pub(crate) mod activity;
 pub(crate) mod audit;
+mod clusters;
 pub(crate) mod conn;
 pub(crate) mod converge;
 pub(crate) mod databases;
@@ -104,6 +105,7 @@ pub fn routes(route: &mut Router) {
         .group(|route| {
             let route = &mut Api::new(route, &mut operations, PREFIX);
             activity::routes(route);
+            clusters::routes(route);
             realtime::routes(route);
             gateway::routes(route);
             gateway_releases::routes(route);

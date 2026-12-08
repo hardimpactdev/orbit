@@ -33,6 +33,7 @@ const TARGET_PARAMS: &[(&str, &str)] = &[
     ("process", "process"),
     ("route", "route"),
     ("project", "project"),
+    ("cluster", "cluster"),
     ("database", "database_connection"),
     ("database_connection", "database_connection"),
     ("server", "database_server"),
@@ -55,6 +56,9 @@ pub(crate) fn request_id(sent: Option<&str>) -> String {
 
 /// Approved scalar request fields, shared by capture and scrubbing.
 const INPUT_FIELDS: &[(&str, &[&str])] = &[
+    ("cluster:create", &["name", "tld"]),
+    ("cluster:update", &["name", "tld"]),
+    ("cluster:node:remove", &["force"]),
     ("node:add", &["name", "platform"]),
     ("node:update", &["name", "platform"]),
     ("node:action", &["kind"]),
@@ -199,11 +203,13 @@ pub(crate) fn error_message(command: &str, method: &str, message: Option<&str>) 
 }
 
 fn target(uri: &str, params: &[(String, String)]) -> Option<(&'static str, String)> {
-    // Project-scoped definitions have local names, so their globally identifiable target is the Project.
+    // Project definitions are scoped to a Project, and a membership change is scoped to a Cluster.
     let project_definition = uri.starts_with("/api/v1/projects/{project}/");
+    let cluster_membership = uri.starts_with("/api/v1/clusters/{cluster}/nodes/");
     uri.rsplit('/')
         .filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'))
         .filter(|name| !project_definition || *name == "project")
+        .filter(|name| !cluster_membership || *name == "cluster")
         .find_map(|name| {
             let (_, kind) = TARGET_PARAMS.iter().find(|(param, _)| *param == name)?;
             let (_, id) = params.iter().find(|(param, _)| param == name)?;
@@ -395,7 +401,8 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     };
     let status = response.status();
     let mut body = Value::Null;
-    if status.as_u16() >= 400 || status == StatusCode::ACCEPTED {
+    let cluster_created = command == "cluster:create" && status == StatusCode::CREATED;
+    if status.as_u16() >= 400 || status == StatusCode::ACCEPTED || cluster_created {
         let (parts, stream) = response.into_parts();
         let bytes = axum::body::to_bytes(stream, usize::MAX)
             .await
@@ -404,7 +411,14 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
         response = axum::http::Response::from_parts(parts, Body::from(bytes));
     }
 
-    let target = target(&uri, &params);
+    let target = target(&uri, &params).or_else(|| {
+        if cluster_created {
+            return body["data"]["id"]
+                .as_i64()
+                .map(|id| ("cluster", id.to_string()));
+        }
+        None
+    });
     let parent_node = params.into_iter().find_map(|(name, value)| {
         matches!(name.as_str(), "node" | "serving_node_id").then_some(value)
     });

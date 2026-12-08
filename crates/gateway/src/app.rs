@@ -844,6 +844,42 @@ mod tests {
     }
 
     #[test]
+    fn cluster_schema_is_added_to_an_already_migrated_database() {
+        let (dir, app) = scratch("cluster-upgrade");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db;
+
+            migrate().await.unwrap();
+            let fresh = schema().await;
+            db::insert_node("existing", "10.0.0.8", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            for statement in [
+                "DROP TABLE cluster_idempotency_keys",
+                "DROP TABLE cluster_nodes",
+                "DROP TABLE clusters",
+                "ALTER TABLE nodes DROP COLUMN lan_ip",
+                "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
+            ] {
+                db::sql(statement).unwrap().statement().await.unwrap();
+            }
+            migrate().await.unwrap();
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+            assert!(db::get_node("existing").await.unwrap().is_some());
+            let batch = db::sql(
+                "SELECT batch FROM migrations WHERE migration = '2026_12_07_000000_schema'",
+            )
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap();
+            assert_eq!(batch, Some(42));
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn upgrading_the_previous_schema_assigns_only_unique_wireguard_hosts() {
         let (dir, app) = scratch("wireguard-upgrade");
         laravel::testing::__run(app.scope(async || {

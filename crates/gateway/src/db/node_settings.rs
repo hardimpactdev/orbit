@@ -114,6 +114,12 @@ pub async fn rename(old: &str, new: &str) -> Result<()> {
             realtime::updated(record(r.try_get(0)?)).await?;
         }
     }
+    for id in super::clusters::referencing_node(new).await? {
+        super::clusters::touch(id, chrono::Utc::now()).await?;
+        if let Some(cluster) = super::clusters::get(id).await? {
+            realtime::cluster_changed(&cluster, realtime::ClusterChange::Updated).await?;
+        }
+    }
     Ok(())
 }
 

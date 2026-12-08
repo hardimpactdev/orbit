@@ -1,0 +1,263 @@
+//! Stored Clusters and their exclusive node memberships.
+
+use chrono::{DateTime, Utc};
+use laravel::db::AnyRow;
+use serde::Serialize;
+
+use super::{Result, json, sql, time, ts};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Inactive,
+    Active,
+}
+
+impl State {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Active => "active",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OldOrbit {
+    domain: String,
+    upstream: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Cluster {
+    pub id: i64,
+    pub name: String,
+    pub tld: Option<String>,
+    pub state: State,
+    pub router: Option<String>,
+    pub router_status: Option<String>,
+    pub retiring_router: Option<String>,
+    pub old_orbit: Option<OldOrbit>,
+    pub nodes: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Cluster {
+    /// Whether a Router change could be needed to apply a new state.
+    pub fn has_router(&self) -> bool {
+        self.router.is_some() || self.retiring_router.is_some()
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Fields {
+    pub name: String,
+    pub tld: Option<String>,
+    pub old_orbit_upstream: Option<String>,
+}
+
+impl From<&Cluster> for Fields {
+    fn from(cluster: &Cluster) -> Self {
+        Self {
+            name: cluster.name.clone(),
+            tld: cluster.tld.clone(),
+            old_orbit_upstream: cluster.old_orbit.as_ref().map(|old| old.upstream.clone()),
+        }
+    }
+}
+
+async fn read(id: Option<i64>) -> Result<Vec<Cluster>> {
+    sql(
+        "SELECT c.id, c.name, c.tld, c.state, c.router, c.router_status,
+                c.retiring_router, c.old_orbit_upstream, c.created_at, c.updated_at,
+                (SELECT json_group_array(node) FROM
+                    (SELECT node FROM cluster_nodes WHERE cluster_id = c.id ORDER BY node))
+         FROM clusters c WHERE ?1 IS NULL OR c.id = ?1 ORDER BY c.name, c.id",
+    )?
+    .bind(id)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
+}
+
+fn row(row: &AnyRow) -> Result<Cluster> {
+    let tld: Option<String> = row.try_get(2)?;
+    let upstream: Option<String> = row.try_get(7)?;
+    let old_orbit = upstream.zip(tld.as_ref()).map(|(upstream, tld)| OldOrbit {
+        domain: format!("*.old.{tld}"),
+        upstream,
+    });
+    let state = match row.try_get::<String>(3)?.as_str() {
+        "inactive" => State::Inactive,
+        "active" => State::Active,
+        _ => return Err(laravel::Error::msg("invalid stored Cluster state")),
+    };
+    Ok(Cluster {
+        id: row.try_get(0)?,
+        name: row.try_get(1)?,
+        tld,
+        state,
+        router: row.try_get(4)?,
+        router_status: row.try_get(5)?,
+        retiring_router: row.try_get(6)?,
+        old_orbit,
+        nodes: json(row, 10)?,
+        created_at: time(row, 8)?,
+        updated_at: time(row, 9)?,
+    })
+}
+
+pub async fn list() -> Result<Vec<Cluster>> {
+    read(None).await
+}
+
+pub async fn get(id: i64) -> Result<Option<Cluster>> {
+    Ok(read(Some(id)).await?.pop())
+}
+
+/// Checks unique fields in the same transaction that will write them.
+pub async fn conflicts(fields: &Fields, except: Option<i64>) -> Result<(bool, bool)> {
+    let row = sql("SELECT
+        EXISTS (SELECT 1 FROM clusters WHERE name = ?1 AND (?3 IS NULL OR id <> ?3)),
+        EXISTS (SELECT 1 FROM clusters WHERE tld = ?2 AND (?3 IS NULL OR id <> ?3))")?
+    .bind(&fields.name)
+    .bind(&fields.tld)
+    .bind(except)
+    .select_one()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("Cluster conflict check returned no row"))?;
+    Ok((row.try_get::<i64>(0)? != 0, row.try_get::<i64>(1)? != 0))
+}
+
+pub async fn insert(fields: &Fields, now: DateTime<Utc>) -> Result<i64> {
+    sql(
+        "INSERT INTO clusters (name, tld, old_orbit_upstream, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?4) RETURNING id",
+    )?
+    .bind(&fields.name)
+    .bind(&fields.tld)
+    .bind(&fields.old_orbit_upstream)
+    .bind(ts(now))
+    .insert_returning_id()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("insert cluster returned no id"))
+}
+
+pub async fn update(id: i64, fields: &Fields, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE clusters SET name = ?2, tld = ?3, old_orbit_upstream = ?4, updated_at = ?5 WHERE id = ?1")?
+        .bind(id)
+        .bind(&fields.name)
+        .bind(&fields.tld)
+        .bind(&fields.old_orbit_upstream)
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+pub async fn delete(id: i64) -> Result<()> {
+    sql("DELETE FROM clusters WHERE id = ?1")?
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+pub async fn set_state(id: i64, state: State, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE clusters SET state = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(state.as_str())
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+pub async fn touch(id: i64, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE clusters SET updated_at = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct Membership {
+    pub cluster_id: Option<i64>,
+    pub lan_ip: Option<String>,
+}
+
+pub async fn membership(node: &str) -> Result<Option<Membership>> {
+    sql("SELECT m.cluster_id, n.lan_ip FROM nodes n
+         LEFT JOIN cluster_nodes m ON m.node = n.name WHERE n.name = ?1")?
+    .bind(node)
+    .select_one()
+    .await?
+    .map(|r| {
+        Ok(Membership {
+            cluster_id: r.try_get(0)?,
+            lan_ip: r.try_get(1)?,
+        })
+    })
+    .transpose()
+}
+
+pub async fn lan_ip_holder(id: i64, node: &str, ip: &str) -> Result<Option<String>> {
+    sql(
+        "SELECT n.name FROM cluster_nodes m JOIN nodes n ON n.name = m.node
+         WHERE m.cluster_id = ?1 AND n.name <> ?2 AND n.lan_ip = ?3 ORDER BY n.name LIMIT 1",
+    )?
+    .bind(id)
+    .bind(node)
+    .bind(ip)
+    .scalar::<String>()
+    .await
+}
+
+/// Includes pending Routes so a publication in progress is subject to the same guard.
+pub async fn has_private_routes(id: i64, candidate: Option<&str>) -> Result<bool> {
+    let found = sql("SELECT 1 FROM routes r WHERE r.publication = 'private'
+         AND r.status IN ('pending', 'active') AND (r.node = ?2 OR EXISTS
+           (SELECT 1 FROM cluster_nodes m WHERE m.cluster_id = ?1 AND m.node = r.node))
+         LIMIT 1")?
+    .bind(id)
+    .bind(candidate)
+    .scalar::<i64>()
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Cluster records whose membership or Router names refer to this node.
+pub async fn referencing_node(node: &str) -> Result<Vec<i64>> {
+    sql("SELECT cluster_id FROM cluster_nodes WHERE node = ?1
+         UNION SELECT id FROM clusters WHERE router = ?1 OR retiring_router = ?1 ORDER BY 1")?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect()
+}
+
+pub async fn add_member(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("INSERT INTO cluster_nodes (node, cluster_id, created_at) VALUES (?1, ?2, ?3)")?
+        .bind(node)
+        .bind(id)
+        .bind(ts(now))
+        .statement()
+        .await?;
+    touch(id, now).await
+}
+
+pub async fn remove_member(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("DELETE FROM cluster_nodes WHERE cluster_id = ?1 AND node = ?2")?
+        .bind(id)
+        .bind(node)
+        .statement()
+        .await?;
+    touch(id, now).await
+}
