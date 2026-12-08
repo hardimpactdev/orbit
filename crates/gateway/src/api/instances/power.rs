@@ -4,8 +4,6 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use tokio::time::Instant;
-
 use axum::{
     extract::{ConnectInfo, Path},
     http::{StatusCode, header},
@@ -97,9 +95,6 @@ enum Admission {
     Started(Box<db::Operation>),
 }
 
-/// How often a visit reads the Instance's Operations again while it waits.
-const VISIT_POLL: Duration = Duration::from_millis(250);
-
 /// Orbit's `InstanceWake::activate`: a visit admits an `instance.wake` Operation the way `instance:wake` does, so it never
 /// runs beside a transfer, sleep, deploy or other change of the Instance. While another Operation holds the Instance the
 /// visit admits again until its wait ends; when that Operation left the Instance awake, the visit is let through. The
@@ -118,7 +113,8 @@ async fn activation(state: &AppState, caller: IpAddr, id: &str) -> Result<(), St
     if !node_addresses(&node.host).await.contains(&caller) {
         return Err(refused());
     }
-    let admit_until = Instant::now() + state.process_admission_wait;
+    // Waits on the lock map: the end of the Operation holding the Instance wakes it to try again.
+    let mut releases = state.locks.releases(Some(state.process_admission_wait));
     let mut waited = false;
     let op = loop {
         let admission = crate::api::transaction(async || {
@@ -141,19 +137,22 @@ async fn activation(state: &AppState, caller: IpAddr, id: &str) -> Result<(), St
             Admission::Inactive(s) => return Err(format!("The Instance is {s}, not active.")),
             Admission::Awake => return Ok(()),
             Admission::Started(op) => break *op,
-            Admission::Busy if Instant::now() + VISIT_POLL >= admit_until => {
-                return Err("The Instance is busy with other work. Try again shortly.".to_owned());
-            }
             Admission::Busy => {
                 waited = true;
-                tokio::time::sleep(VISIT_POLL).await;
+                if !releases.next().await {
+                    return Err(
+                        "The Instance is busy with other work. Try again shortly.".to_owned()
+                    );
+                }
             }
         }
     };
     let (op_id, instance) = (op.id, i.id);
+    // The wake's own wait for the web, and time for its order to reach the node and answer. Its end is a release.
+    let mut ended = state
+        .locks
+        .releases(Some(Duration::from_secs(power::READY_SECONDS + 15)));
     operations::run(state, op, move |s| power::wake(s, instance));
-    // The wake's own wait for the web, and time for its order to reach the node and answer.
-    let wake_until = Instant::now() + Duration::from_secs(power::READY_SECONDS + 15);
     loop {
         let op = db::get_operation(op_id)
             .await
@@ -169,10 +168,13 @@ async fn activation(state: &AppState, caller: IpAddr, id: &str) -> Result<(), St
                     "The wake failed ({code}). Reload the page to try again."
                 ));
             }
-            db::Status::Running if Instant::now() >= wake_until => {
-                return Err("The Instance is still waking. Reload the page in a moment.".to_owned());
+            db::Status::Running => {
+                if !ended.next().await {
+                    return Err(
+                        "The Instance is still waking. Reload the page in a moment.".to_owned()
+                    );
+                }
             }
-            db::Status::Running => tokio::time::sleep(VISIT_POLL).await,
         }
     }
 }
@@ -207,8 +209,11 @@ pub(super) async fn wake_held(
         return Ok(Ok(()));
     };
     let (op_id, instance) = (op.id, i.id);
+    // The wake's end is a release of the lock map.
+    let mut ended = state
+        .locks
+        .releases(Some(Duration::from_secs(power::READY_SECONDS + 15)));
     operations::run(state, op, move |s| power::wake(s, instance));
-    let wake_until = Instant::now() + Duration::from_secs(power::READY_SECONDS + 15);
     loop {
         let op = db::get_operation(op_id)
             .await?
@@ -216,12 +221,13 @@ pub(super) async fn wake_held(
         match op.status {
             db::Status::Succeeded => return Ok(Ok(())),
             db::Status::Failed => return Ok(Err(op.error.unwrap_or_default())),
-            db::Status::Running if Instant::now() >= wake_until => {
-                return Ok(Err(format!(
-                    "the wake (Operation {op_id}) is still running"
-                )));
+            db::Status::Running => {
+                if !ended.next().await {
+                    return Ok(Err(format!(
+                        "the wake (Operation {op_id}) is still running"
+                    )));
+                }
             }
-            db::Status::Running => tokio::time::sleep(VISIT_POLL).await,
         }
     }
 }

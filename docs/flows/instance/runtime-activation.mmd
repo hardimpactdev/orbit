@@ -37,7 +37,7 @@ sequenceDiagram
       loop while another Operation holds the Instance, up to 30 s
         GW->>D: Check busy and record instance.wake<br/>one transaction
         %%> Rules:
-        %%> - a transfer, sleep, deploy, Process or Schedule change, or another wake holds the Instance: wait 250 ms and check again
+        %%> - a transfer, sleep, deploy, Process or Schedule change, or another wake holds the Instance: wait until it ends, then check again
         %%> - the holding Operation left the Instance `awake`: answer `204` with no new wake
         %%> - still held after 30 s: `503 The Instance is busy with other work. Try again shortly.`
       end

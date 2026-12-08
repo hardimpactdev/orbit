@@ -237,6 +237,9 @@ pub async fn revoke_access(state: &AppState, consumer: &str, serving: &str) -> R
         return Ok(());
     }
     let (c, s) = (consumer.to_owned(), serving.to_owned());
+    let wait = super::action_timeout(action::CONN_SESSION_REVOKE) + Duration::from_secs(30);
+    // The revoke's end is a release of the lock map; listen before it starts.
+    let mut ended = state.locks.releases(Some(wait));
     let op = super::start(
         state,
         serving,
@@ -246,15 +249,11 @@ pub async fn revoke_access(state: &AppState, consumer: &str, serving: &str) -> R
     )
     .await
     .map_err(db_err)?;
-    let wait = super::action_timeout(action::CONN_SESSION_REVOKE) + Duration::from_secs(30);
-    let deadline = tokio::time::Instant::now() + wait;
     loop {
         let now = db::get_operation(op.id).await.map_err(db_err)?;
         match now.as_ref().map(|o| o.status) {
             Some(db::Status::Succeeded) => return Ok(()),
-            Some(db::Status::Running) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            Some(db::Status::Running) if ended.next().await => {}
             Some(db::Status::Running) => {
                 return Err(format!(
                     "operation {} did not finish within {}s",
