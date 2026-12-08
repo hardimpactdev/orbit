@@ -886,7 +886,7 @@ mod tests {
         use std::net::{Ipv4Addr, SocketAddr};
 
         use super::super::super::roles::database;
-        use super::super::{create, destroy, read};
+        use super::super::{create, destroy, read, user_create};
         use crate::executor::process;
 
         let address: Ipv4Addr = std::env::var("ORBIT_PROOF_ADDRESS")
@@ -1575,5 +1575,34 @@ mod tests {
         eprintln!(
             "[pg-proof] 4. foreign owner refused and kept by a lenient destroy; failed create retried with its attempt"
         );
+
+        // 5. database_user.create applies Orbit's privilege rule before it changes anything: a recorded user that
+        // gained a role membership keeps its password, and the create is refused.
+        admin_exec(
+            "postgres",
+            "CREATE ROLE member_user LOGIN PASSWORD 'member-old-pw-1234'; \
+             GRANT CONNECT ON DATABASE retry_app TO member_user; \
+             GRANT pg_read_all_data TO member_user",
+        );
+        let err = user_create(
+            &ctx,
+            &json!({
+                "driver": "pgsql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "retry_app",
+                "owner": "retry_owner",
+                "username": "member_user",
+                "password": "orbit-would-set-this-pw",
+                "read_only": true,
+                "known_user": true,
+            }),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("database.name_conflict:"), "{err}");
+        login_exec("member_user", "member-old-pw-1234", "retry_app", "SELECT 1")
+            .expect("member_user keeps its password");
+        eprintln!("[pg-proof] 5. user create refuses a role member before any change");
     }
 }

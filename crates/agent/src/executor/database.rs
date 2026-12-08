@@ -849,6 +849,13 @@ impl UserSpec<'_> {
 /// Whether an existing role may be updated by `database_user.create`: elevated roles are never
 /// Orbit users, and an unknown user may proceed only when its stored verifier matches `verifier`
 /// (a retry of a user create before the Gateway recorded it).
+/// The stored password and whether Orbit's privilege rule finds the role elevated, read under the catalog lock.
+const PG_USER_EXISTING_SQL: &str = concat!(
+    "SELECT r.rolpassword, ",
+    privilege::pg_elevated!(),
+    " FROM pg_catalog.pg_authid r WHERE r.rolname = $1::name"
+);
+
 fn user_allowed(existing: Option<(Option<&str>, bool)>, known: bool, verifier: &str) -> bool {
     match existing {
         None => true,
@@ -924,14 +931,12 @@ async fn user_create_async(
             .execute(&mut conn)
             .await
             .map_err(|_| "database.query_failed: failed to lock role catalog".to_owned())?;
-        let existing: Option<(Option<String>, bool)> = sqlx::query_as(
-            "SELECT rolpassword, rolsuper OR rolcreatedb OR rolcreaterole OR rolbypassrls \
-             FROM pg_catalog.pg_authid WHERE rolname = $1::name",
-        )
-        .bind(spec.user)
-        .fetch_optional(&mut conn)
-        .await
-        .map_err(|_| "database.query_failed: failed to read role catalog".to_owned())?;
+        // Orbit's one privilege rule, before anything changes: an elevated attribute or any role membership.
+        let existing: Option<(Option<String>, bool)> = sqlx::query_as(PG_USER_EXISTING_SQL)
+            .bind(spec.user)
+            .fetch_optional(&mut conn)
+            .await
+            .map_err(|_| "database.query_failed: failed to read role catalog".to_owned())?;
         let stored_pw = existing
             .as_ref()
             .and_then(|(pw, _)| pw.as_deref())
@@ -983,18 +988,18 @@ async fn user_create_async(
         Some(ADMIN_TIMEOUT),
     );
     let mut user_conn = session::pg_connect(&user_options).await?;
-    let checked: Result<bool, _> = sqlx::query_scalar(
+    let checked: Result<bool, _> = sqlx::query_scalar(concat!(
         "SELECT current_user::text = $1 \
             AND current_database()::text = $2 \
             AND has_database_privilege(current_database(), 'CONNECT') \
             AND has_schema_privilege('public', 'USAGE') \
             AND ( \
-                SELECT rolreplication = $3 \
-                   AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolbypassrls) \
-                FROM pg_catalog.pg_roles \
-                WHERE rolname = current_user \
+                SELECT r.rolreplication = $3 AND NOT ",
+        privilege::pg_elevated!(),
+        " FROM pg_catalog.pg_roles r \
+                WHERE r.rolname = current_user \
             )",
-    )
+    ))
     .bind(spec.user)
     .bind(spec.database)
     .bind(spec.replication)
@@ -1242,6 +1247,12 @@ pub(super) mod pg_test {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_create_reads_the_shared_privilege_rule() {
+        assert!(PG_USER_EXISTING_SQL.contains(privilege::PG_ELEVATED));
+        assert!(PG_USER_EXISTING_SQL.contains("pg_auth_members"));
+    }
 
     #[test]
     fn scram_matches_postgres() {
@@ -2556,11 +2567,16 @@ mod tests {
             "GRANT 'admin_role' TO 'role_owner'@'%'",
             "CREATE DATABASE role_db",
             "GRANT ALL PRIVILEGES ON `role_db`.* TO 'role_owner'@'%'",
+            "CREATE USER 'grant_owner'@'%' IDENTIFIED BY 'grant-owner-pw-1234'",
+            "GRANT USAGE ON *.* TO 'grant_owner'@'%' WITH GRANT OPTION",
+            "CREATE DATABASE grant_db",
+            "GRANT ALL PRIVILEGES ON `grant_db`.* TO 'grant_owner'@'%'",
         ]);
         for (db, user, pw) in [
             ("sys_db", "sys_owner", "sys-owner-pw-1234"),
             ("global_db", "global_owner", "global-owner-pw-1234"),
             ("role_db", "role_owner", "role-owner-pw-1234"),
+            ("grant_db", "grant_owner", "grant-owner-pw-1234"),
         ] {
             let err = register(
                 &ctx,
@@ -2677,7 +2693,53 @@ mod tests {
             "retry_app_test_test_1",
         )
         .expect("retried owner logs in");
-        eprintln!("[mysql] register privilege refusals, foreign owner kept, create retry ok");
+        // database_user.create applies the same rule before it changes anything: an account carrying this attempt's
+        // tag but holding a role, a dynamic privilege or the global grant option keeps its password and grants.
+        let tagged = r#"{"attempt":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#;
+        let mut seed = Vec::new();
+        for (user, grant) in [
+            ("tagged_role", "GRANT 'admin_role' TO 'tagged_role'@'%'"),
+            (
+                "tagged_dynamic",
+                "GRANT SYSTEM_USER ON *.* TO 'tagged_dynamic'@'%'",
+            ),
+            (
+                "tagged_grant",
+                "GRANT USAGE ON *.* TO 'tagged_grant'@'%' WITH GRANT OPTION",
+            ),
+        ] {
+            seed.push(format!(
+                "CREATE USER '{user}'@'%' IDENTIFIED BY 'tagged-old-pw-1234' ATTRIBUTE '{tagged}'"
+            ));
+            seed.push(grant.to_owned());
+            seed.push(format!("GRANT SELECT ON `retry_app`.* TO '{user}'@'%'"));
+        }
+        my_admin(&seed.iter().map(String::as_str).collect::<Vec<_>>());
+        for user in ["tagged_role", "tagged_dynamic", "tagged_grant"] {
+            let err = user_create(
+                &ctx,
+                &json!({
+                    "driver": "mysql",
+                    "address": address.to_string(),
+                    "port": port,
+                    "root_password": root_pw_2,
+                    "database": "retry_app",
+                    "owner": "retry_owner",
+                    "username": user,
+                    "password": "orbit-would-set-this-pw",
+                    "read_only": false,
+                    "attempt": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                }),
+            )
+            .unwrap_err();
+            assert!(err.starts_with("database.name_conflict:"), "{user}: {err}");
+            my_login(user, "tagged-old-pw-1234", "retry_app")
+                .unwrap_or_else(|e| panic!("{user} keeps its password: {e}"));
+        }
+        eprintln!(
+            "[mysql] register privilege and grant-option refusals, user create refuses elevated accounts unchanged, \
+             foreign owner kept, create retry ok"
+        );
 
         // 6. database_server.destroy removes container.
         let srv_del = server_destroy(&ctx, &json!({"driver": "mysql", "slug": slug}))

@@ -607,6 +607,14 @@ pub async fn user_create_async(
         .fetch_optional(&mut conn)
         .await
         .map_err(|_| "database.query_failed: failed to inspect MySQL user".to_owned())?;
+        // Orbit's one privilege rule (global and dynamic privileges, grant option, roles), before anything changes.
+        let existing = match existing {
+            Some((tag, plugin, open, plain)) => {
+                let elevated = super::privilege::my_elevated(&mut conn, user).await?;
+                Some((tag, plugin, open, i64::from(plain == 1 && !elevated)))
+            }
+            None => None,
+        };
 
         let rollback: Option<(String, Zeroizing<String>, bool)> = if let Some((
             tag,

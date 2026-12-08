@@ -7,7 +7,8 @@
 //!   `pg_write_server_files`, `pg_read_all_data`, `pg_write_all_data` and any role holding an attribute all reach
 //!   beyond the login's databases. Callers decide about `REPLICATION` (a replication user has it on purpose).
 //! - MySQL: no global privilege besides `USAGE` (static `mysql.user` privileges and dynamic ones such as
-//!   `SYSTEM_USER` or `ROLE_ADMIN`), and no granted or default role.
+//!   `SYSTEM_USER` or `ROLE_ADMIN`), no global grant option (`Grant_priv`, which `GRANT USAGE ON *.* ... WITH GRANT
+//!   OPTION` sets alone), and no granted or default role.
 
 use sqlx::MySqlConnection;
 
@@ -24,18 +25,22 @@ pub(super) use pg_elevated;
 /// [`pg_elevated!`] as a constant.
 pub(super) const PG_ELEVATED: &str = pg_elevated!();
 
-/// Global privileges and roles of `'<user>'@'%'`, as the admin reads them.
+/// Global privileges, grant option and roles of `'<user>'@'%'`, as the admin reads them.
 const MY_GLOBAL_SQL: &str = "SELECT \
-     (SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = ? AND PRIVILEGE_TYPE <> 'USAGE') \
+     (SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = ? \
+        AND (PRIVILEGE_TYPE <> 'USAGE' OR IS_GRANTABLE = 'YES')) \
+     + (SELECT COUNT(*) FROM mysql.user WHERE User = ? AND Host = '%' AND Grant_priv = 'Y') \
      + (SELECT COUNT(*) FROM mysql.global_grants WHERE USER = ? AND HOST = '%') \
      + (SELECT COUNT(*) FROM mysql.role_edges WHERE TO_USER = ? AND TO_HOST = '%') \
      + (SELECT COUNT(*) FROM mysql.default_roles WHERE USER = ? AND HOST = '%')";
 
-/// Whether the MySQL account `'<user>'@'%'` holds any global privilege besides `USAGE` or any role.
+/// Whether the MySQL account `'<user>'@'%'` holds any global privilege besides `USAGE`, the global grant option or any
+/// role.
 pub(super) async fn my_elevated(conn: &mut MySqlConnection, user: &str) -> Result<bool, String> {
     let grantee = format!("'{user}'@'%'");
     let wide: i64 = sqlx::query_scalar(MY_GLOBAL_SQL)
         .bind(&grantee)
+        .bind(user)
         .bind(user)
         .bind(user)
         .bind(user)
@@ -52,7 +57,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_rule_counts_every_membership_and_every_global_privilege() {
+    fn the_rule_counts_every_membership_global_privilege_and_grant_option() {
         // Any membership, not only one in a role with an attribute.
         assert!(PG_ELEVATED.contains("FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)"));
         assert!(
@@ -61,7 +66,8 @@ mod tests {
         );
         for source in [
             "information_schema.USER_PRIVILEGES",
-            "PRIVILEGE_TYPE <> 'USAGE'",
+            "PRIVILEGE_TYPE <> 'USAGE' OR IS_GRANTABLE = 'YES'",
+            "Grant_priv = 'Y'",
             "mysql.global_grants",
             "mysql.role_edges",
             "mysql.default_roles",

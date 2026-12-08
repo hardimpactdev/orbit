@@ -54,7 +54,8 @@ sequenceDiagram
       A->>PG: Set role, verifier and exact grants<br/>sqlx · SCRAM-SHA-256 · schema public
       %%> What it does:
       %%> - connects over `sqlx` on the server's private address with `root_password` and computes a SCRAM-SHA-256 verifier installed via `set_config` so the plaintext password never enters SQL
-      %%> - when `known_user` is `false`, refuses an existing role whose stored SCRAM verifier does not match the password (`database.name_conflict`); the new verifier reuses the stored salt and iterations, so a retry with the same password passes
+      %%> - refuses an existing role with an elevated attribute or membership in any role before any change (`database.name_conflict`)
+  %%> - when `known_user` is `false`, refuses an existing role whose stored SCRAM verifier does not match the password (`database.name_conflict`); the new verifier reuses the stored salt and iterations, so a retry with the same password passes
       %%> - creates or updates the unprivileged `LOGIN` role (`REPLICATION` or `NOREPLICATION`), revokes prior grants, and grants `CONNECT`, `USAGE` on `public`, and exact `read_only` (`SELECT`, always for a replication user) or read-write table, sequence, and default privileges for `owner`
       A->>PG: Verify login and grants over TCP<br/>sqlx · current_user · CONNECT · USAGE
       %%> What it does:
@@ -62,7 +63,7 @@ sequenceDiagram
     else MySQL (mysql)
       A->>PG: Set account and exact grants<br/>sqlx TLS · '&lt;user&gt;'@'%' · SELECT or ALL PRIVILEGES
       %%> What it does:
-      %%> - connects over `sqlx` (TLS required) with session logging silenced, refuses non-`%` host rows or elevated/non-standard existing accounts (`database.name_conflict`), and when `known_user` is `false` allows an existing account only if `password` logs in
+      %%> - connects over `sqlx` (TLS required) with session logging silenced, refuses non-`%` host rows or non-standard existing accounts, and before any change existing accounts with any global privilege besides `USAGE`, the global grant option, a dynamic privilege or a role (`database.name_conflict`), and when `known_user` is `false` allows an existing account only if `password` logs in
       %%> - saves the previous `(plugin, authentication_string)` on known-user rotation, creates new accounts locked (`ACCOUNT LOCK`) or alters existing ones, applies exact `SELECT` or `ALL PRIVILEGES` on the wildcard-escaped database, and unlocks
       A->>PG: Verify login and SHOW GRANTS over TCP<br/>sqlx TLS · wrong-password refusal · exact grants
       %%> What it does:
