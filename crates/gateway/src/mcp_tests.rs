@@ -341,6 +341,10 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         schema("operation-show")["properties"]["id"]["format"],
         "uuid"
     );
+    let update = &schema("process-update")["properties"];
+    assert_eq!(update["ports"]["items"]["type"], "string");
+    assert_eq!(update["tool"]["type"], json!(["string", "null"]));
+    assert_eq!(schema("project-update")["additionalProperties"], true);
     let node = schema("tool-list")["required"][0].as_str().unwrap();
     let (status, reply) = rpc(
         &app,

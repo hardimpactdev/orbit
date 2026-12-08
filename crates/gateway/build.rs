@@ -175,10 +175,12 @@ fn mcp_inputs(openapi: &Value) -> String {
             } else {
                 format!("Some(&{body_aliases:?})")
             };
+            let schema = resolve_refs(openapi, &Value::Object(schema));
+            check_array_items(&schema, &format!("{method} {route_path}"));
             writeln!(
                 out,
                 "    RouteInput {{ key: ({method:?}, {route_path:?}), path: &{path_parameters:?}, query: &{query_parameters:?}, body: {body}, schema: || json!({}) }},",
-                rust_json(&resolve_refs(openapi, &Value::Object(schema))),
+                rust_json(&schema),
             )
             .expect("write MCP input to string");
         }
@@ -188,6 +190,33 @@ fn mcp_inputs(openapi: &Value) -> String {
 }
 
 /// An OpenAPI path label can differ from the router's existing MCP argument name.
+fn check_array_items(schema: &Value, path: &str) {
+    match schema {
+        Value::Object(fields) => {
+            let kind = &schema["type"];
+            if kind == "array"
+                || kind
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "array"))
+            {
+                assert!(
+                    fields.get("items").is_some_and(|items| !items.is_null()),
+                    "generated MCP schema {path} declares an array without items"
+                );
+            }
+            for (field, child) in fields {
+                check_array_items(child, &format!("{path}/{field}"));
+            }
+        }
+        Value::Array(values) => {
+            for (index, child) in values.iter().enumerate() {
+                check_array_items(child, &format!("{path}/{index}"));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn mcp_argument(parameter: &Value) -> &str {
     parameter["x-mcp-argument"]
         .as_str()

@@ -586,10 +586,10 @@
                     ]
                   },
                   "wireguard_ip": {
-                  "type": "string",
-                  "description": "A unique host address within the Gateway's WireGuard CIDR. Updating the address requires Gateway access. Set the Gateway serving node's address through its configuration."
-                },
-                "wireguard_public_key": {
+                    "type": "string",
+                    "description": "A unique host address within the Gateway's WireGuard CIDR. Updating the address requires Gateway access. Set the Gateway serving node's address through its configuration."
+                  },
+                  "wireguard_public_key": {
                     "type": "string",
                     "description": "Canonical base64 of 32 bytes. Only for an operator device (`macos` or `ipados`); unique across nodes."
                   },
@@ -1419,7 +1419,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Updates one or more fields on a Project.",
+        "description": "Updates one or more fields on a Project. Accepts Project settings owned by enabled extensions.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -1431,7 +1431,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "additionalProperties": false,
+                "additionalProperties": true,
                 "properties": {
                   "name": {
                     "type": "string",
@@ -3788,7 +3788,17 @@
                   },
                   "ports": {
                     "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
                     "description": "docker only."
+                  },
+                  "tool": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The Tool a systemd Process runs. Send `null` to clear it."
                   },
                   "health_check": {
                     "type": [
@@ -6263,7 +6273,7 @@
         "tags": [
           "MCP"
         ],
-        "description": "Stateless JSON-RPC 2.0 MCP endpoint (`initialize`, `tools/list`, `tools/call`) authorized by the calling node\u2019s WireGuard identity. Recognized tool calls follow the HTTP audit rules. Lists core extension switch tools and enabled extensions' tools; disabled extensions' tools are omitted from `tools/list` and return an MCP tool error (`isError: true`, status `409`, `extension.disabled`) when called directly.",
+        "description": "Stateless JSON-RPC 2.0 MCP endpoint (`initialize`, `tools/list`, `tools/call`) authorized by the calling node\u2019s WireGuard identity. Recognized tool calls follow the HTTP audit rules. Lists tools derived from Gateway API routes, including enabled extensions' tools; disabled extensions' tools are omitted from `tools/list` and return an MCP tool error (`isError: true`, status `409`, `extension.disabled`) when called directly.",
         "requestBody": {
           "required": true,
           "content": {

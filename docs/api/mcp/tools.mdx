@@ -23,19 +23,17 @@ curl -s -X POST -H "Content-Type: application/json" \
 - **Handshake (`initialize`)**:
   - Speaks MCP protocol versions `2025-11-25`, `2025-06-18`, and `2025-03-26`. Returns the requested `protocolVersion` if supported, otherwise `2025-11-25`.
   - Declares `capabilities.tools.listChanged: false` and `serverInfo.name: "Orbit Gateway"`. Does not push list-change notifications.
-- **Tool catalog (`tools/list`)**:
-  - Returns core tools and the tools of every enabled [extension](/concepts/extensions) in registration order.
-  - Today the built catalog exposes the core tools `extension-list` (read-only), `extension-enable`, `extension-disable`, `activity-list` and `activity-show` (read-only), `operation-list` and `operation-show` (read-only; `operation-show` takes the Operation UUID as `id`), `websocket-sync`, and `github-app-show`, `github-app-install`, `github-app-sync` and `github-app-destroy`, plus the tools declared by any enabled extension. `operation-list` and `operation-show` return the same shapes as [`operation:list`](/api/operation/list) and [`operation:show`](/api/operation/show). Other core API families are not wired into `POST /mcp` yet.
-  - Each tool entry includes `name`, `description`, `inputSchema`, and `annotations.readOnlyHint`.
-  - **Disabled extensions are hidden**: tools belonging to a disabled extension are omitted from `tools/list`. Clients see switch changes the next time they call `tools/list`.
-- **Tool invocation (`tools/call`).**
-  - Recognized tool calls follow the HTTP audit rules for caller identity, approved fields, failures, and read sampling. See [Activity](/api/activity/list).
-  - Every tool stays registered regardless of extension switches so unknown tool names stay distinct from disabled extensions.
-  - Calling an unknown tool returns HTTP `400` with JSON-RPC error `-32602`.
-  - Calling a tool that belongs to a disabled extension returns HTTP `200` with an MCP tool error (`isError: true`) whose text content carries `{"status": 409, "error": {"code": "extension.disabled", "message": "The <slug> extension is disabled."}}`.
-  - Calling a core tool or an enabled extension's tool runs the handler with `params.arguments` (defaulting to `{}`) and returns HTTP `200` with `content: [{"type": "text", "text": "..."}]`:
-    - On success: `isError: false` with the API JSON (`{"data": ...}`).
-    - On refusal or error: `isError: true` with `{"status": <http_status>, "error": {"code", "message", ...}}`.
+### Tool catalogue
+
+`tools/list` returns the full Gateway tool catalogue in route registration order. Tools come from core API routes and routes registered by enabled [extensions](/concepts/extensions). Each entry includes its name, description, OpenAPI-derived input schema, and annotations. Credentials and other HTTP-only routes stay on the HTTP API.
+
+### Tool calls
+
+`tools/call` runs the API handler with `params.arguments` and applies the same [Activity](/api/activity/list) audit rules. An unknown tool returns HTTP `400` with JSON-RPC error `-32602`. A tool from a disabled extension returns `409 extension.disabled` in the tool result.
+
+Tool results return HTTP `200` with a JSON string in `result.content[0].text`. A successful call sets `result.isError` to `false` and returns the API JSON. When an API handler returns `202 Accepted` for an Operation, the tool wraps it as `{"operation": {...}, "poll": {"tool": "operation-show", "after_seconds": 2}}`. Wait for `poll.after_seconds` and call `operation-show` with the Operation's `id`. Continue using `poll_after_seconds` from each reply until the Operation ends.
+
+A tool error sets `result.isError` to `true` and includes the API status and error envelope in the text content.
 
 ## Flow
 
@@ -52,3 +50,9 @@ curl -s -X POST -H "Content-Type: application/json" \
 | `500` | `-32603` | JSON-RPC internal error while reading the tool catalog. |
 
 Tool-level refusals (such as `409 extension.disabled`, `409 extension.dependency_disabled`, `409 extension.required`, or `422 validation.failed`) return HTTP `200` with `result.isError: true` and the API error envelope plus HTTP `status` inside `result.content[0].text`.
+
+
+| Tool status | Code | Meaning |
+| --- | --- | --- |
+| `422` | `mcp.streaming_unsupported` | A tool returns one result per call. Use the HTTP API to follow logs or read a streaming response. |
+| `502` | `mcp.response_too_large` | The response exceeds 2 MiB. Narrow the request or use the HTTP API. |
