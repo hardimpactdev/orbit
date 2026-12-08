@@ -841,16 +841,17 @@ mod tests {
             return;
         };
         let s = state(&app).await;
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let dir = tempfile::tempdir().unwrap();
         let conf = dir.path().join("nats.conf");
+        let ports = dir.path().join("ports");
+        std::fs::create_dir(&ports).unwrap();
         std::fs::write(
             &conf,
-            format!("listen: 127.0.0.1:{port}\n{}", s.nats_keys.server_config()),
+            format!(
+                "listen: \"127.0.0.1:-1\"\nports_file_dir: {}\n{}",
+                serde_json::Value::from(ports.to_string_lossy()),
+                s.nats_keys.server_config()
+            ),
         )
         .unwrap();
         let mut server = tokio::process::Command::new(binary)
@@ -859,7 +860,7 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let url = format!("nats://127.0.0.1:{port}");
+        let url = crate::bus::nats_test_url(&ports).await;
         let mut gateway = None;
         for _ in 0..50 {
             tokio::time::sleep(Duration::from_millis(100)).await;

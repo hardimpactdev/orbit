@@ -506,6 +506,34 @@ pub mod fake {
     }
 }
 
+/// The client URL a test's `nats-server` listens on. The server runs with port `-1`, so it binds a port of its own
+/// choosing, and with `ports_file_dir` set to `dir`, where it writes the ports it bound once it listens. A port picked
+/// in the test and freed before the server binds it could be taken by another test meanwhile.
+#[cfg(test)]
+pub(crate) async fn nats_test_url(dir: &std::path::Path) -> String {
+    for _ in 0..100 {
+        let ports = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "ports")
+            });
+        if let Some(ports) = ports
+            && let Ok(bytes) = std::fs::read(ports.path())
+            && let Ok(ports) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(url) = ports["nats"][0].as_str()
+        {
+            return url.to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("nats-server wrote no ports file in {}", dir.display());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,7 +568,7 @@ mod tests {
         ));
     }
 
-    /// A `nats-server -js` on a free port for one test, stopped when dropped. `None` when no
+    /// A `nats-server -js` on a port it picks for one test, stopped when dropped. `None` when no
     /// `nats-server` is found (`NATS_SERVER`, else the `PATH`).
     struct Nats {
         child: std::process::Child,
@@ -551,34 +579,25 @@ mod tests {
     impl Nats {
         async fn start() -> Option<Self> {
             let bin = std::env::var("NATS_SERVER").unwrap_or_else(|_| "nats-server".into());
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
             let store = tempfile::tempdir().unwrap();
+            let ports = store.path().join("ports");
+            std::fs::create_dir(&ports).unwrap();
             let child = std::process::Command::new(bin)
-                .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string(), "-sd"])
-                .arg(store.path())
+                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+                .arg(store.path().join("store"))
+                .arg("--ports_file_dir")
+                .arg(&ports)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .ok()?;
-            let nats = Self {
+            let mut nats = Self {
                 child,
-                url: format!("nats://127.0.0.1:{port}"),
+                url: String::new(),
                 _store: store,
             };
-            for _ in 0..100 {
-                if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_ok()
-                {
-                    return Some(nats);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("nats-server did not listen on {port}");
+            nats.url = super::nats_test_url(&ports).await;
+            Some(nats)
         }
 
         async fn connect(&self) -> async_nats::Client {

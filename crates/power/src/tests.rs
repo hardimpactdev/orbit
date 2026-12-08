@@ -1394,21 +1394,54 @@ fn a_stalled_reader_ends_the_wake_partial_and_holds_back_the_next_sleep() {
     });
 }
 
-/// An app that listens only `start` after the call, then reads each full request and answers 200 after `answer`.
-fn late_web(start: Duration, answer: Duration) -> u16 {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-    let port = probe.local_addr().expect("address").port();
-    let listener = if start.is_zero() {
-        Some(probe)
-    } else {
-        drop(probe);
-        None
+/// A TCP socket bound to a free loopback port the kernel picks, which does not listen yet: it holds the port, and a
+/// connection to it is refused, as to an app that is not up.
+fn bound_port() -> (std::os::fd::OwnedFd, u16) {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    // SAFETY: socket returns a new descriptor or -1, checked before it is owned.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+    // SAFETY: fd is a fresh descriptor this function owns.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let mut address = libc::sockaddr_in {
+        sin_family: libc::sa_family_t::try_from(libc::AF_INET).expect("family"),
+        sin_port: 0,
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be(),
+        },
+        sin_zero: [0; 8],
     };
+    let mut length =
+        libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_in>()).expect("length");
+    // SAFETY: address is a valid sockaddr_in of `length` bytes for both calls.
+    unsafe {
+        assert_eq!(
+            libc::bind(fd.as_raw_fd(), (&raw const address).cast(), length),
+            0,
+            "bind: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            libc::getsockname(fd.as_raw_fd(), (&raw mut address).cast(), &raw mut length),
+            0,
+            "getsockname: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    (fd, u16::from_be(address.sin_port))
+}
+
+/// An app that listens only `start` after the call, then reads each full request and answers 200 after `answer`. Its
+/// port stays bound from the call on, so no other test takes it before the app listens.
+fn late_web(start: Duration, answer: Duration) -> u16 {
+    use std::os::fd::AsRawFd as _;
+    let (socket, port) = bound_port();
     std::thread::spawn(move || {
-        let listener = listener.unwrap_or_else(|| {
-            std::thread::sleep(start);
-            std::net::TcpListener::bind(("127.0.0.1", port)).expect("late listener")
-        });
+        std::thread::sleep(start);
+        // SAFETY: socket is a bound TCP socket this thread owns.
+        let listening = unsafe { libc::listen(socket.as_raw_fd(), 128) };
+        assert_eq!(listening, 0, "listen: {}", std::io::Error::last_os_error());
+        let listener = std::net::TcpListener::from(socket);
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let mut request = [0; 256];
