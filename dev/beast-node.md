@@ -29,7 +29,7 @@ Root-level resources created by `node:add` + `role.add app-dev` on Beast (all is
 | System users | `orbit-omega-caddy`, `orbit-omega-mailpit`, `orbit-omega-egress` | `caddy`, `orbit-mailpit`, `proxy` |
 | Incus project & ZFS pool | Project `omega-instances`, pool `omega-instances` on new dataset `fast/omega-instances` (`user.orbit-omega.instance-host=true`) | Project `orbit-instances`, pool `orbit-instances` on `fast/orbit-instances` |
 | Bridge & guard ACL | Bridge `orbitomegainst0` (auto-picked free `/24` in `10.253.0.0/16`, e.g. `10.253.2.1/24`, `raw.dnsmasq=port=0`), ACL `orbit-omega-instances`, UFW comments `orbitomegainst0-*` | Bridge `orbitinst0` (`10.253.0.1/24`), ACL `orbit-instances` |
-| Egress proxy | `/etc/squid/orbit-omega-instance-egress.conf`, `/etc/orbit-omega/instance-egress/egress.nft`, nftables table `inet orbit_omega_instance_egress` (verified with `nft list table`, `PartOf`/`ReloadPropagatedFrom=nftables.service`, stock `squid.service` stays masked to `/dev/null`), base `NO_PROXY=localhost,127.0.0.1,::1,<gateway>` plus per-Instance attached hosts and private names | `/etc/squid/orbit-instance-egress.conf`, table `inet orbit_instance_egress` |
+| Egress proxy | `/etc/squid/orbit-omega-instance-egress.conf`, `/etc/orbit-omega/instance-egress/egress.nft`, nftables table `inet orbit_omega_instance_egress` (verified with `nft list table`, `PartOf`/`ReloadPropagatedFrom=nftables.service`, stock `squid.service` stays masked to `/dev/null`), static `NO_PROXY=localhost,127.0.0.1,::1,<gateway>,.orbit,.omega,.test,.prod` | `/etc/squid/orbit-instance-egress.conf`, table `inet orbit_instance_egress` |
 | Caddy ports | `caddy_http_port: 8480`, `caddy_https_port: 8444` (loopback-trusted behind old Orbit Caddy) | `:80`, `:443` (and Reverb `:8443`) |
 | Mailpit ports | `mailpit_smtp_port: 1125`, `mailpit_ui_port: 8125` | `0.0.0.0:1025`, `127.0.0.1:8025` |
 | ZFS ARC cap | `/etc/modprobe.d/orbit-omega-instances-zfs.conf` (default keeps Beast's running `16466888192` bytes) | Existing host ARC cap (`16466888192`) |
@@ -221,7 +221,7 @@ curl -fsS -X POST http://10.44.0.7:8452/api/v1/nodes/beast/converge \
   -d '{}'
 ```
 
-`node:converge` detects bridge `raw.dnsmasq`, default profile `NO_PROXY`, and egress table/unit/config drift automatically (including `NeedDaemonReload` and stale Squid configs even when files on disk already match), repairs the bridge and egress table/units in place, updates the default profile and existing Instances' `NO_PROXY` (leaving a container untouched and failing the converge on any ACL or `/etc/hosts` read error), and keeps Beast's owned `fast/omega-instances` ZFS pool intact.
+`node:converge` detects bridge `raw.dnsmasq`, default profile `NO_PROXY`, and egress table/unit/config drift automatically (including `NeedDaemonReload` and stale Squid configs even when files on disk already match), repairs the bridge and egress table/units in place, updates the default profile's static `NO_PROXY`, and keeps Beast's owned `fast/omega-instances` ZFS pool intact.
 
 ## Rollback
 

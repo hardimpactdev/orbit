@@ -29,7 +29,7 @@ use super::incus;
 use super::incus::{exec, push_file};
 use super::release;
 use super::{Context, container_name, in_workspace, parse, project};
-use crate::executor::roles::{Settings, access, egress};
+use crate::executor::roles::{Settings, access};
 use orbit_host::{DotenvPair as Pair, DotenvWritten as Written, dotenv_check, dotenv_edit};
 
 #[derive(Debug, Deserialize)]
@@ -132,32 +132,17 @@ pub(super) struct Reached {
     pub acl: bool,
     pub hosts: bool,
     pub trust: bool,
-    pub proxy: bool,
 }
 
 impl Reached {
     pub fn changed(self) -> bool {
-        self.acl || self.hosts || self.trust || self.proxy
+        self.acl || self.hosts || self.trust
     }
 }
 
-/// Composes the container's `NO_PROXY` / `no_proxy` bypass list from the bridge `gateway`, its
-/// attached endpoint hosts, and its private hostnames (`InstanceNodeServiceTargets::proxyEnvironment`).
-pub(super) fn compose_access_no_proxy(gateway: &str, wanted: &Access) -> String {
-    let hosts: Vec<String> = wanted
-        .endpoints
-        .iter()
-        .map(|e| e.address.to_string())
-        .chain(wanted.hosts.iter().map(|h| h.address.to_string()))
-        .collect();
-    let names: Vec<&str> = wanted.hosts.iter().map(|h| h.name.as_str()).collect();
-    egress::compose_no_proxy(gateway, hosts.iter().map(String::as_str), names)
-}
-
 /// Checks `wanted` and converges the container's access to it: its own ACL and NIC, the managed
-/// hosts lines, the trusted authorities, and its `NO_PROXY` / `no_proxy` bypass (container config,
-/// systemd/profile drop-ins, and live systemd manager environment). The release build calls it for
-/// every release container it installs.
+/// hosts lines, and the trusted authorities. The release build calls it for every release container
+/// it installs.
 pub(super) fn converge(
     s: &Settings,
     instance_id: u64,
@@ -166,17 +151,10 @@ pub(super) fn converge(
     wanted: &Access,
 ) -> Result<Reached, String> {
     check(wanted)?;
-    let (acl, gateway) = converge_acl(s, instance_id, project, name, &wanted.endpoints)?;
+    let acl = converge_acl(s, instance_id, project, name, &wanted.endpoints)?;
     let hosts = converge_hosts(&s.prefix, project, name, &wanted.hosts)?;
     let trust = converge_trust(&s.prefix, project, name, &wanted.trust)?;
-    let no_proxy = compose_access_no_proxy(&gateway.to_string(), wanted);
-    let proxy = egress::converge_container_proxy(&s.prefix, project, name, &no_proxy, true)?;
-    Ok(Reached {
-        acl,
-        hosts,
-        trust,
-        proxy,
-    })
+    Ok(Reached { acl, hosts, trust })
 }
 
 /// The container a change lands in: the development container, or the production Instance's live release (with its
@@ -211,7 +189,7 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     let Some((project, name, _live)) = target(ctx, &p)? else {
         return Ok(json!({
             "environment": {"status": "deferred"},
-            "access": {"changed": false, "acl": false, "hosts": false, "trust": false, "proxy": false,
+            "access": {"changed": false, "acl": false, "hosts": false, "trust": false,
                 "endpoints": p.access.endpoints.len()},
             "restarted": [],
         }));
@@ -233,19 +211,17 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
         &p.environment.set,
         &p.environment.remove,
     )?;
-    let mut restarted = Vec::new();
-    if changed {
-        restarted = refresh(s, &project, &name, &p.application)?;
-    } else if reached.proxy {
-        restarted =
-            egress::refresh_container_units(&s.prefix, &s.conn_deferrals(), &project, &name)?;
-    }
+    let restarted = if changed {
+        refresh(s, &project, &name, &p.application)?
+    } else {
+        Vec::new()
+    };
     let mut environment = serde_json::to_value(&report).map_err(|e| e.to_string())?;
     environment["status"] = json!(if changed { "changed" } else { "unchanged" });
     Ok(json!({
         "environment": environment,
         "access": {"changed": reached.changed(), "acl": reached.acl, "hosts": reached.hosts,
-            "trust": reached.trust, "proxy": reached.proxy, "endpoints": p.access.endpoints.len()},
+            "trust": reached.trust, "endpoints": p.access.endpoints.len()},
         "restarted": restarted,
     }))
 }
@@ -328,7 +304,7 @@ pub(super) fn apply(
     Ok(json!({
         "environment": environment,
         "access": {"changed": reached.changed(), "acl": reached.acl, "hosts": reached.hosts,
-            "trust": reached.trust, "proxy": reached.proxy, "endpoints": a.access.endpoints.len()},
+            "trust": reached.trust, "endpoints": a.access.endpoints.len()},
     }))
 }
 
@@ -377,14 +353,14 @@ pub(super) fn own_acl(
 }
 
 /// The Instance's own ACL, then the container's NIC ([`nic_order`]). Answers whether anything
-/// changed and the bridge gateway IPv4 address.
+/// changed.
 fn converge_acl(
     s: &Settings,
     instance_id: u64,
     project: &str,
     name: &str,
     endpoints: &BTreeSet<access::Endpoint>,
-) -> Result<(bool, Ipv4Addr), String> {
+) -> Result<bool, String> {
     let gateway = access::bridge_gateway(s)?
         .ok_or("instance.host_unavailable: the node has no Instance bridge")?;
     let guard = access::guard_acl(s);
@@ -401,7 +377,7 @@ fn converge_acl(
     changes += own_acl(s, instance_id, endpoints)?;
     changes += orbit_incus::device_ensure(&nic_order(s, instance_id, project, name))
         .map_err(incus::incus_error)?;
-    Ok((changes > 0, gateway))
+    Ok(changes > 0)
 }
 
 /// The hosts file with Orbit's managed lines replaced by `hosts`.
@@ -490,8 +466,9 @@ fn converge_trust(
     Ok(changed)
 }
 
-/// Removes Laravel's cached configuration (what `config:clear` removes) and restarts the Instance's running units, as
-/// Orbit's refresh does after a changed `.env`. Answers the restarted units.
+/// Removes Laravel's cached configuration (what `config:clear` removes) and restarts the Instance's
+/// active `<prefix>-*.service` units, as Orbit's refresh does after a changed `.env`. Answers the
+/// restarted unit names.
 pub(super) fn refresh(
     s: &Settings,
     project: &str,
@@ -500,7 +477,32 @@ pub(super) fn refresh(
 ) -> Result<Vec<String>, String> {
     let cached = format!("{application}/bootstrap/cache/config.php");
     exec(project, name, 30, &["rm", "-f", "--", &cached])?;
-    egress::refresh_container_units(&s.prefix, &s.conn_deferrals(), project, name)
+    let pattern = format!("{}-*.service", s.prefix);
+    let listed = exec(
+        project,
+        name,
+        30,
+        &[
+            "systemctl",
+            "list-units",
+            "--plain",
+            "--no-legend",
+            "--state=active",
+            "--",
+            &pattern,
+        ],
+    )?;
+    let units: Vec<String> = listed
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_owned)
+        .collect();
+    if !units.is_empty() {
+        let mut argv = vec!["systemctl", "try-restart", "--"];
+        argv.extend(units.iter().map(String::as_str));
+        exec(project, name, 120, &argv)?;
+    }
+    Ok(units)
 }
 
 #[cfg(test)]
@@ -634,7 +636,7 @@ mod tests {
         assert_eq!(
             connection_environment(&ctx, &params("production")).unwrap(),
             json!({"environment": {"status": "deferred"},
-                "access": {"changed": false, "acl": false, "hosts": false, "trust": false, "proxy": false, "endpoints": 1},
+                "access": {"changed": false, "acl": false, "hosts": false, "trust": false, "endpoints": 1},
                 "restarted": []})
         );
         let err = connection_environment(&ctx, &params("staging")).unwrap_err();
@@ -668,80 +670,5 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("inside the workspace"), "{err}");
-    }
-
-    #[test]
-    fn attach_composes_no_proxy_for_websocket_and_remote_database_and_parses_managed_hosts() {
-        let access: Access = serde_json::from_value(json!({
-            "endpoints": [
-                {"address": "10.253.2.1", "port": 8443},
-                {"address": "10.44.0.8", "port": 5432},
-            ],
-            "hosts": [
-                {"address": "10.253.2.1", "name": "reverb.omega"},
-            ],
-            "trust": [{"name": "reverb", "certificate": PEM}],
-        }))
-        .unwrap();
-        assert_eq!(
-            compose_access_no_proxy("10.253.2.1", &access),
-            "localhost,127.0.0.1,::1,10.253.2.1,10.44.0.8,reverb.omega"
-        );
-        // Detaching everything returns to the base NO_PROXY with the bridge gateway.
-        assert_eq!(
-            compose_access_no_proxy("10.253.2.1", &Access::default()),
-            "localhost,127.0.0.1,::1,10.253.2.1"
-        );
-
-        let hosts_text = "127.0.0.1 localhost\n10.253.2.1 reverb.omega # orbit-omega\n10.0.0.9 reverb.orbit # orbit\n";
-        assert_eq!(
-            egress::managed_hosts_entries(hosts_text, "orbit-omega"),
-            vec![("10.253.2.1".to_owned(), "reverb.omega".to_owned())]
-        );
-
-        let no_proxy = "localhost,127.0.0.1,::1,10.253.2.1,reverb.omega";
-        assert!(!egress::manager_env_matches(
-            "NO_PROXY=localhost,127.0.0.1\nno_proxy=localhost,127.0.0.1\n",
-            no_proxy
-        ));
-        assert!(egress::manager_env_matches(
-            &format!("PATH=/usr/bin\nNO_PROXY={no_proxy}\nno_proxy={no_proxy}\n"),
-            no_proxy
-        ));
-
-        // Composed NO_PROXY (including ::1, remote DB IP, and reverb.omega) is accepted by
-        // orbit_incus::config_ensure and patches an existing container idempotently.
-        let fake = orbit_incus::fake::Fake::new();
-        fake.insert(
-            "/1.0/instances/instance-7?project=omega-instances",
-            json!({
-                "name": "instance-7",
-                "config": {"environment.NO_PROXY": "localhost,127.0.0.1"}
-            }),
-        );
-        let composed = compose_access_no_proxy("10.253.2.1", &access);
-        let req = json!({
-            "socket": fake.socket(),
-            "project": "omega-instances",
-            "instance": "instance-7",
-            "config": {
-                "environment.NO_PROXY": composed,
-                "environment.no_proxy": composed,
-            },
-            "timeout_ms": 5_000,
-        });
-        assert_eq!(orbit_incus::config_ensure(&req), Ok(1));
-        assert_eq!(orbit_incus::config_ensure(&req), Ok(0));
-        let doc = fake
-            .doc("/1.0/instances/instance-7?project=omega-instances")
-            .expect("instance");
-        assert_eq!(
-            doc["config"]["environment.NO_PROXY"],
-            "localhost,127.0.0.1,::1,10.253.2.1,10.44.0.8,reverb.omega"
-        );
-        assert_eq!(
-            doc["config"]["environment.no_proxy"],
-            "localhost,127.0.0.1,::1,10.253.2.1,10.44.0.8,reverb.omega"
-        );
     }
 }

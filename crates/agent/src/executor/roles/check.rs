@@ -55,9 +55,6 @@ pub struct Facts {
     pub bridges: BTreeMap<String, BridgeFact>,
     /// Project default profile configs read from Incus, by project name.
     pub profiles: BTreeMap<String, BTreeMap<String, String>>,
-    /// Containers whose Conn Server restart a running session deferred, by project
-    /// ([`crate::executor::instance::conn::record_deferral`]).
-    pub conn_deferred: BTreeMap<String, BTreeSet<String>>,
     /// Development containers app-dev could not pin, with the problem, by project and container
     /// ([`super::instances::address_problems`]).
     pub address_problems: BTreeMap<String, BTreeMap<String, String>>,
@@ -127,7 +124,6 @@ impl Facts {
         let mut tables: BTreeSet<&str> = BTreeSet::new();
         let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
         let mut projects: BTreeSet<&str> = BTreeSet::new();
-        let mut conn_deferred: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut address_problems: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut database_prefixes: BTreeMap<&str, &str> = BTreeMap::new();
         for step in plans.iter().flat_map(|steps| steps.iter()) {
@@ -145,13 +141,6 @@ impl Facts {
                     tables.insert(host.egress.table.as_str());
                     bridge_names.insert(host.bridge.as_str());
                     projects.insert(host.project.as_str());
-                    conn_deferred.insert(
-                        host.project.clone(),
-                        crate::executor::instance::conn::deferred(
-                            &host.conn_deferrals,
-                            &host.project,
-                        ),
-                    );
                     address_problems.insert(
                         host.project.clone(),
                         super::instances::address_problems(&host.address_problems, &host.project),
@@ -209,7 +198,6 @@ impl Facts {
             nft_tables,
             bridges,
             profiles,
-            conn_deferred,
             address_problems,
             clock: Clock::now(),
         }
@@ -410,10 +398,6 @@ fn instance_host_drift(
     owner_group: &str,
 ) -> Vec<String> {
     let mut drifted = Vec::new();
-    // A Conn Server still runs with an old `NO_PROXY`: the role is not in sync until a converge restarts it.
-    for name in facts.conn_deferred.get(&host.project).into_iter().flatten() {
-        drifted.push(format!("conn-server {name} NO_PROXY deferred"));
-    }
     // A development container app-dev could not pin: the problem names it, and the next converge reads it again.
     for problem in facts
         .address_problems
@@ -495,7 +479,7 @@ fn instance_host_drift(
         if !check_file(&host.egress.config_path, &want_squid) {
             drifted.push(format!("file {}", host.egress.config_path));
         }
-        let want_no_proxy = super::egress::base_no_proxy(gateway);
+        let want_no_proxy = super::egress::no_proxy(gateway);
         let profile_ok = facts.profiles.get(&host.project).is_some_and(|cfg| {
             cfg.get("environment.NO_PROXY").map(String::as_str) == Some(want_no_proxy.as_str())
                 && cfg.get("environment.no_proxy").map(String::as_str)
@@ -1051,11 +1035,11 @@ mod tests {
                 [
                     (
                         "environment.NO_PROXY".to_owned(),
-                        "localhost,127.0.0.1,::1,10.253.2.1".to_owned(),
+                        "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod".to_owned(),
                     ),
                     (
                         "environment.no_proxy".to_owned(),
-                        "localhost,127.0.0.1,::1,10.253.2.1".to_owned(),
+                        "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod".to_owned(),
                     ),
                 ]
                 .into(),
@@ -1067,43 +1051,6 @@ mod tests {
         let unit_dir_str = unit_dir.display().to_string();
         assert_eq!(
             instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),
-            Vec::<String>::new()
-        );
-
-        // 0. A Conn Server restart a session deferred keeps the role drifted until a refresh restarts it once idle.
-        let deferrals = dir.join("conn-deferred").display().to_string();
-        use crate::executor::instance::conn::{self, ProxyRefresh};
-        conn::record_deferral(
-            &deferrals,
-            &host.project,
-            "instance-7",
-            ProxyRefresh::Deferred,
-        )
-        .unwrap();
-        let mut deferred = healthy.clone();
-        deferred.conn_deferred = [(
-            host.project.clone(),
-            conn::deferred(&deferrals, &host.project),
-        )]
-        .into();
-        assert_eq!(
-            instance_host_drift(&host, &deferred, &unit_dir_str, &user, &group),
-            vec!["conn-server instance-7 NO_PROXY deferred".to_owned()]
-        );
-        conn::record_deferral(
-            &deferrals,
-            &host.project,
-            "instance-7",
-            ProxyRefresh::Restarted,
-        )
-        .unwrap();
-        deferred.conn_deferred = [(
-            host.project.clone(),
-            conn::deferred(&deferrals, &host.project),
-        )]
-        .into();
-        assert_eq!(
-            instance_host_drift(&host, &deferred, &unit_dir_str, &user, &group),
             Vec::<String>::new()
         );
 
@@ -1172,13 +1119,16 @@ mod tests {
             vec![format!("bridge {} dnsmasq", host.bridge)]
         );
 
-        // 4. Stale default profile NO_PROXY (missing ::1 and gateway) shows as drift.
+        // 4. Stale default profile NO_PROXY (missing private TLDs) shows as drift.
         let mut stale_profile = healthy.clone();
         stale_profile
             .profiles
             .get_mut(&host.project)
             .unwrap()
-            .insert("environment.NO_PROXY".into(), "localhost,127.0.0.1".into());
+            .insert(
+                "environment.NO_PROXY".into(),
+                "localhost,127.0.0.1,::1,10.253.2.1".into(),
+            );
         assert_eq!(
             instance_host_drift(&host, &stale_profile, &unit_dir_str, &user, &group),
             vec![format!("profile {}/default", host.project)]

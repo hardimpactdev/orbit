@@ -104,233 +104,15 @@ pub fn proxy_host(proxy: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// The base `NO_PROXY` / `no_proxy` bypass list every container starts with
-/// (`InstanceEgress::environment`): loopback and the bridge's gateway address.
-pub fn base_no_proxy(gateway: &str) -> String {
-    format!("localhost,127.0.0.1,::1,{gateway}")
-}
-
-/// Composes a container's `NO_PROXY` / `no_proxy` value (`InstanceNodeServiceTargets::proxyEnvironment`):
-/// the base list (`localhost,127.0.0.1,::1,<gateway>`), plus any distinct attached server hosts,
-/// plus any distinct private hostnames (such as `reverb.omega`).
-pub fn compose_no_proxy<'a>(
-    gateway: &str,
-    hosts: impl IntoIterator<Item = &'a str>,
-    private_names: impl IntoIterator<Item = &'a str>,
-) -> String {
-    let mut entries = vec![
-        "localhost".to_owned(),
-        "127.0.0.1".to_owned(),
-        "::1".to_owned(),
-        gateway.to_owned(),
-    ];
-    for item in hosts.into_iter().chain(private_names) {
-        if !item.is_empty() && !entries.iter().any(|existing| existing == item) {
-            entries.push(item.to_owned());
-        }
+/// The static `NO_PROXY` / `no_proxy` bypass list baked into every container: loopback, the
+/// bridge gateway address, and Orbit's private routing TLDs.
+pub fn no_proxy(gateway: &str) -> String {
+    let mut list = format!("localhost,127.0.0.1,::1,{gateway}");
+    for domain in DEFAULT_PRIVATE_DOMAINS {
+        list.push_str(",.");
+        list.push_str(domain);
     }
-    entries.join(",")
-}
-
-/// The two container drop-ins that override the image's base `NO_PROXY` / `no_proxy` for systemd
-/// units and login shells (Orbit's `instance_node_services.py` `proxy_files` and `start.rs`
-/// `manager_proxy`), sorting after `90-<prefix>-runtime.*`.
-pub fn container_proxy_files(prefix: &str, no_proxy: &str) -> [(String, String); 2] {
-    let marker = "# Managed by Orbit: instance egress proxy bypass.\n";
-    let assignments = format!("NO_PROXY={no_proxy} no_proxy={no_proxy}");
-    [
-        (
-            format!("/etc/systemd/system.conf.d/99-{prefix}-egress-proxy.conf"),
-            format!("{marker}[Manager]\nDefaultEnvironment={assignments}\n"),
-        ),
-        (
-            format!("/etc/profile.d/99-{prefix}-egress-proxy.sh"),
-            format!("{marker}export {assignments}\n"),
-        ),
-    ]
-}
-
-/// Parses Orbit-managed `/etc/hosts` lines (`<address> <name> # <prefix>`) into `(address, name)`
-/// pairs, for re-composing `NO_PROXY` on existing containers during converge.
-pub fn managed_hosts_entries(content: &str, prefix: &str) -> Vec<(String, String)> {
-    let marker = format!(" # {prefix}");
-    content
-        .lines()
-        .filter_map(|line| {
-            let body = line.strip_suffix(&marker)?;
-            let mut parts = body.split_whitespace();
-            let addr = parts.next()?;
-            let name = parts.next()?;
-            Some((addr.to_owned(), name.to_owned()))
-        })
-        .collect()
-}
-
-/// Updates one container's `NO_PROXY` / `no_proxy` bypass everywhere processes read it:
-/// 1. Incus container `environment.NO_PROXY` / `environment.no_proxy` (for `incus exec`),
-/// 2. `/etc/systemd/system.conf.d/99-<prefix>-egress-proxy.conf` and `/etc/profile.d/99-<prefix>-egress-proxy.sh`,
-/// 3. when `running`, systemd's live manager environment (`systemctl set-environment`).
-///
-/// Answers whether anything changed.
-pub fn converge_container_proxy(
-    prefix: &str,
-    project: &str,
-    name: &str,
-    no_proxy: &str,
-    running: bool,
-) -> Result<bool, String> {
-    use crate::executor::instance::incus;
-
-    let mut changed = orbit_incus::config_ensure(&json!({
-        "project": project,
-        "instance": name,
-        "config": {
-            "environment.NO_PROXY": no_proxy,
-            "environment.no_proxy": no_proxy,
-        },
-        "timeout_ms": 60_000,
-    }))
-    .map_err(incus::incus_error)?
-        > 0;
-    for (path, content) in container_proxy_files(prefix, no_proxy) {
-        if incus::push_file_changed(project, name, &path, 0, 0, "0644", content.as_bytes())? {
-            changed = true;
-        }
-    }
-    if running {
-        let shown = incus::exec(project, name, 30, &["systemctl", "show-environment"])?;
-        if !manager_env_matches(&shown, no_proxy) {
-            let upper = format!("NO_PROXY={no_proxy}");
-            let lower = format!("no_proxy={no_proxy}");
-            incus::exec(
-                project,
-                name,
-                30,
-                &["systemctl", "set-environment", &upper, &lower],
-            )?;
-            changed = true;
-        }
-    }
-    Ok(changed)
-}
-
-/// The `NO_PROXY` value a container's systemd drop-in (`99-<prefix>-egress-proxy.conf`) sets, if any.
-pub fn dropin_no_proxy(dropin: &str) -> Option<&str> {
-    dropin
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("DefaultEnvironment="))?
-        .split_whitespace()
-        .find_map(|assignment| assignment.strip_prefix("NO_PROXY="))
-}
-
-/// After a wake, brings a container's systemd manager environment and active `<prefix>-*` units up to its egress proxy
-/// drop-in. A converge cannot `incus exec` in a frozen container, so it rewrites only the drop-in; unfreezing does not
-/// make systemd read it again (Orbit's wake-time checks in `instance-container-wake.sh`). Answers whether it refreshed.
-pub fn refresh_woken_container(
-    prefix: &str,
-    deferrals: &str,
-    project: &str,
-    name: &str,
-) -> Result<bool, String> {
-    use crate::executor::instance::incus;
-
-    let [(dropin_path, _), _] = container_proxy_files(prefix, "");
-    refresh_woken_container_with(
-        || {
-            incus::pull_file(project, name, &dropin_path)
-                .map(|found| found.map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned()))
-        },
-        || incus::exec(project, name, 30, &["systemctl", "show-environment"]),
-        |no_proxy| {
-            let upper = format!("NO_PROXY={no_proxy}");
-            let lower = format!("no_proxy={no_proxy}");
-            incus::exec(
-                project,
-                name,
-                30,
-                &["systemctl", "set-environment", &upper, &lower],
-            )
-            .map(drop)
-        },
-        || refresh_container_units(prefix, deferrals, project, name).map(drop),
-    )
-}
-
-pub(crate) fn refresh_woken_container_with(
-    read_dropin: impl FnOnce() -> Result<Option<String>, String>,
-    show_environment: impl FnOnce() -> Result<String, String>,
-    set_environment: impl FnOnce(&str) -> Result<(), String>,
-    refresh_units: impl FnOnce() -> Result<(), String>,
-) -> Result<bool, String> {
-    let Some(dropin) = read_dropin()? else {
-        return Ok(false);
-    };
-    let Some(no_proxy) = dropin_no_proxy(&dropin) else {
-        return Ok(false);
-    };
-    if manager_env_matches(&show_environment()?, no_proxy) {
-        return Ok(false);
-    }
-    set_environment(no_proxy)?;
-    refresh_units()?;
-    Ok(true)
-}
-
-pub(crate) fn manager_env_matches(show_environment: &str, no_proxy: &str) -> bool {
-    let upper = format!("NO_PROXY={no_proxy}");
-    let lower = format!("no_proxy={no_proxy}");
-    let mut has_upper = false;
-    let mut has_lower = false;
-    for line in show_environment.lines() {
-        if line == upper {
-            has_upper = true;
-        } else if line == lower {
-            has_lower = true;
-        }
-    }
-    has_upper && has_lower
-}
-
-/// Try-restarts every active `<prefix>-*.service` unit in a running container so units pick up
-/// updated environment or proxy settings, and the Conn Server when its `NO_PROXY` is stale and no session runs in it
-/// ([`crate::executor::instance::conn::refresh_proxy`]). Answers the restarted unit names.
-pub fn refresh_container_units(
-    prefix: &str,
-    deferrals: &str,
-    project: &str,
-    name: &str,
-) -> Result<Vec<String>, String> {
-    use crate::executor::instance::{conn, incus};
-
-    let pattern = format!("{prefix}-*.service");
-    let listed = incus::exec(
-        project,
-        name,
-        30,
-        &[
-            "systemctl",
-            "list-units",
-            "--plain",
-            "--no-legend",
-            "--state=active",
-            "--",
-            &pattern,
-        ],
-    )?;
-    let mut units: Vec<String> = listed
-        .lines()
-        .filter_map(|l| l.split_whitespace().next())
-        .map(str::to_owned)
-        .collect();
-    if !units.is_empty() {
-        let mut argv = vec!["systemctl", "try-restart", "--"];
-        argv.extend(units.iter().map(String::as_str));
-        incus::exec(project, name, 120, &argv)?;
-    }
-    if conn::refresh_proxy(deferrals, project, name)? == conn::ProxyRefresh::Restarted {
-        units.push(conn::UNIT.to_owned());
-    }
-    Ok(units)
+    list
 }
 
 /// An upstream parent proxy for nested fleet nodes (`http://<ip>:<port>`).
@@ -1244,37 +1026,13 @@ mod tests {
     }
 
     #[test]
-    fn no_proxy_composition_includes_loopback_gateway_attached_hosts_and_private_names() {
+    fn static_no_proxy_includes_loopback_gateway_and_private_tlds() {
         assert_eq!(proxy_host("http://10.253.2.1:3128"), Some("10.253.2.1"));
         assert_eq!(proxy_host("http://user:pass@10.253.2.1:3128"), None);
         assert_eq!(
-            base_no_proxy("10.253.2.1"),
-            "localhost,127.0.0.1,::1,10.253.2.1"
+            no_proxy("10.253.2.1"),
+            "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod"
         );
-        // Local gateway endpoints deduplicate; remote hosts and private websocket names append once.
-        assert_eq!(
-            compose_no_proxy(
-                "10.253.2.1",
-                ["10.253.2.1", "10.44.0.8", "10.44.0.8"],
-                ["reverb.omega", "reverb.omega"],
-            ),
-            "localhost,127.0.0.1,::1,10.253.2.1,10.44.0.8,reverb.omega"
-        );
-        let files = container_proxy_files(
-            "orbit-omega",
-            "localhost,127.0.0.1,::1,10.253.2.1,reverb.omega",
-        );
-        assert_eq!(
-            files[0].0,
-            "/etc/systemd/system.conf.d/99-orbit-omega-egress-proxy.conf"
-        );
-        assert!(files[0].1.contains(
-            "DefaultEnvironment=NO_PROXY=localhost,127.0.0.1,::1,10.253.2.1,reverb.omega no_proxy=localhost,127.0.0.1,::1,10.253.2.1,reverb.omega"
-        ));
-        assert_eq!(files[1].0, "/etc/profile.d/99-orbit-omega-egress-proxy.sh");
-        assert!(files[1].1.contains(
-            "export NO_PROXY=localhost,127.0.0.1,::1,10.253.2.1,reverb.omega no_proxy=localhost,127.0.0.1,::1,10.253.2.1,reverb.omega"
-        ));
     }
 
     #[test]
@@ -1464,21 +1222,5 @@ mod tests {
         assert_eq!(*reloads.borrow(), 1);
         assert!(run(&new, true), "full re-applies anyway");
         assert_eq!(*reloads.borrow(), 2);
-    }
-
-    #[test]
-    fn dropin_no_proxy_reads_the_systemd_drop_in() {
-        let [(_, dropin), (_, profile)] =
-            container_proxy_files("orbit-omega", "localhost,10.253.2.1");
-        assert_eq!(dropin_no_proxy(&dropin), Some("localhost,10.253.2.1"));
-        assert_eq!(dropin_no_proxy(&profile), None);
-        // A missing drop-in or one without NO_PROXY refreshes nothing.
-        let none = refresh_woken_container_with(
-            || Ok(None),
-            || panic!("no read without a drop-in"),
-            |_| panic!("no set"),
-            || panic!("no refresh"),
-        );
-        assert_eq!(none, Ok(false));
     }
 }

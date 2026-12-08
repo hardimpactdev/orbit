@@ -20,7 +20,7 @@ use orbit_power::{Paths, Power, WebProbe};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::super::roles::{Settings, caddy, egress};
+use super::super::roles::{Settings, caddy};
 use super::{Context, address, container_name, parse, project, start_container, wait_systemd};
 
 /// The restore pool's size: the smallest the power family allows.
@@ -132,20 +132,16 @@ fn yes() -> bool {
 /// container, or discards stale sleep state and boots a Stopped one, then finishes the wake to close swap limits and
 /// remove the asleep marker. Either way the running container passes `check` (its recorded address) before the wake
 /// stands; a container that fails it is parked (`park`: stopped, its marker back) so it never serves at a wrong address
-/// and the next wake boots and checks it again. A resumed container then runs `after_resume`: it thawed without a boot,
-/// so what a converge wrote while it was frozen still has to reach its running units. Answers
-/// `("resumed"|"booted", receipt)`.
+/// and the next wake boots and checks it again. Answers `("resumed"|"booted", receipt)`.
 fn wake_with<T>(
     mut wake_once: impl FnMut() -> Result<T, String>,
     boot: impl FnOnce() -> Result<(), String>,
     check: impl FnOnce() -> Result<(), String>,
     park: impl FnOnce(),
-    after_resume: impl FnOnce(),
 ) -> Result<(&'static str, T), String> {
     match wake_once() {
         Ok(receipt) => {
             check().inspect_err(|_| park())?;
-            after_resume();
             Ok(("resumed", receipt))
         }
         // Sleep stopped a container whose memory did not fit in swap: boot it, then finish the wake.
@@ -207,26 +203,6 @@ fn wake_container(
             }
             if asleep && let Err(error) = std::fs::write(&marker, b"") {
                 tracing::warn!(container = %name, %error, "asleep marker restore failed");
-            }
-        },
-        // As Orbit's wake runs its maintenance after the outcome: a failure is logged, the wake stands, and the next
-        // converge that finds the container running repairs the manager environment.
-        || {
-            let s = &ctx.roles;
-            let deferrals = s.conn_deferrals();
-            match egress::refresh_woken_container(&s.prefix, &deferrals, &project, &name) {
-                Ok(true) => {
-                    tracing::info!(container = %name, "egress NO_PROXY refreshed after wake")
-                }
-                // The manager is current, but a restart an earlier attach or converge deferred may still be due.
-                Ok(false) => {
-                    if let Err(error) = super::conn::refresh_proxy(&deferrals, &project, &name) {
-                        tracing::warn!(container = %name, %error, "conn-server NO_PROXY refresh after wake failed");
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(container = %name, %error, "egress NO_PROXY refresh after wake failed");
-                }
             }
         },
     )
@@ -507,8 +483,8 @@ mod tests {
 
     #[test]
     fn wake_with_resumes_frozen_without_booting_and_boots_stopped_then_finishes_wake() {
-        // Frozen (or already Running): power.wake succeeds on the first call; boot is never called, the address is
-        // checked, and the resumed container runs its after-resume refresh once.
+        // Frozen (or already Running): power.wake succeeds on the first call; boot is never called
+        // and the address is checked.
         let events = std::cell::RefCell::new(Vec::new());
         let (how, receipt) = wake_with(
             || Ok("complete"),
@@ -521,11 +497,10 @@ mod tests {
                 Ok(())
             },
             || events.borrow_mut().push("park"),
-            || events.borrow_mut().push("refresh"),
         )
         .unwrap();
         assert_eq!((how, receipt), ("resumed", "complete"));
-        assert_eq!(*events.borrow(), ["check", "refresh"]);
+        assert_eq!(*events.borrow(), ["check"]);
 
         // Stopped-asleep: first wake discards stale plan and returns instance.container_stopped;
         // boot starts the container, the address is checked, and the second wake clears the asleep marker.
@@ -551,7 +526,6 @@ mod tests {
                 Ok(())
             },
             || events.borrow_mut().push("park"),
-            || events.borrow_mut().push("refresh"),
         )
         .unwrap();
         assert_eq!((how, receipt), ("booted", "not_needed"));
@@ -570,7 +544,6 @@ mod tests {
             },
             || panic!("a failed wake checks nothing"),
             || panic!("a failed wake parks nothing"),
-            || panic!("a failed wake never refreshes"),
         )
         .unwrap_err();
         assert_eq!(err, "instance.container_frozen_unmanaged");
@@ -602,13 +575,12 @@ mod tests {
             },
             changed,
             || events.borrow_mut().push("park"),
-            || events.borrow_mut().push("refresh"),
         )
         .unwrap_err();
         assert!(err.starts_with("instance.address_changed"), "{err}");
         assert_eq!(*events.borrow(), ["wake", "boot", "park"]);
 
-        // Running path: a container that already runs is checked too, and parked without its refresh.
+        // Running path: a container that already runs is checked too, and parked.
         let events = std::cell::RefCell::new(Vec::new());
         let err = wake_with(
             || {
@@ -618,7 +590,6 @@ mod tests {
             || panic!("a running container is not booted"),
             changed,
             || events.borrow_mut().push("park"),
-            || events.borrow_mut().push("refresh"),
         )
         .unwrap_err();
         assert!(err.starts_with("instance.address_changed"), "{err}");

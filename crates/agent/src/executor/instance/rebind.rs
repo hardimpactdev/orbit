@@ -129,6 +129,21 @@ mod tests {
                 new.path
             );
         }
+        let runtime_conf = &b
+            .iter()
+            .find(|f| f.path.ends_with("90-orbit-omega-runtime.conf"))
+            .unwrap()
+            .content;
+        assert!(
+            runtime_conf
+                .contains("NO_PROXY=localhost,127.0.0.1,::1,10.20.0.1,.orbit,.omega,.test,.prod"),
+            "{runtime_conf}"
+        );
+        assert!(
+            runtime_conf
+                .contains("no_proxy=localhost,127.0.0.1,::1,10.20.0.1,.orbit,.omega,.test,.prod"),
+            "{runtime_conf}"
+        );
         let caddy = &b
             .iter()
             .find(|f| f.path.ends_with("Caddyfile"))
