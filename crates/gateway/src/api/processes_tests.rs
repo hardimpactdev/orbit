@@ -1058,4 +1058,22 @@ async fn process_update_refuses_preset_processes(app: Application) {
     let kept = db::processes::get_process(p.id).await.unwrap().unwrap();
     assert_eq!(kept.spec.get("preset"), Some(&json!("vp-dev")));
     assert_eq!(kept.spec.get("preset_version"), Some(&json!(1)));
+
+    // Creating or updating another Process on the same Instance to use port 5173 is refused with
+    // 409 process.container_port_conflict.
+    let (status, res) = call(
+        &s,
+        Method::POST,
+        P,
+        Some(json!({
+            "target_type": "instance",
+            "target_id": 5,
+            "name": "other-dev",
+            "runtime": "systemd",
+            "command": ["/usr/bin/node", "srv.js", "--port=5173"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "process.container_port_conflict");
 }

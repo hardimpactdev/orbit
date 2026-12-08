@@ -501,6 +501,9 @@ async fn create(
                 "another Process of this owner already uses this name",
             ));
         }
+        if let Owner::Instance(i) = body.owner {
+            check_instance_port_conflict(i, None, &body.spec).await?;
+        }
         let (target_type, target_id, instance_id) = match &body.owner {
             Owner::Node(n) => ("node", json!(n), None),
             Owner::Instance(i) => ("instance", json!(i), Some(*i)),
@@ -608,6 +611,35 @@ fn log_secrets(p: &Process, instance: Option<&Map<String, Value>>) -> Vec<String
 
 /// The fields that name a Process; process:update cannot change them (Orbit's `UpdateProcessRequest`).
 const IDENTITY: &[&str] = &["target_type", "target_id", "name"];
+
+/// Refuses `process:create` or `process:update` on Instance `instance_id` when the candidate spec
+/// binds the container dev-server port (`5173`) already owned by a dev-server preset Process on
+/// the same Instance (Orbit's `ContainerProcesses::devServer`, `409 process.container_port_conflict`).
+async fn check_instance_port_conflict(
+    instance_id: i64,
+    except_id: Option<i64>,
+    spec: &Map<String, Value>,
+) -> ApiResult<()> {
+    let existing =
+        pdb::list_processes(&Owner::Instance(instance_id), None, usize::MAX >> 1).await?;
+    for other in existing {
+        if Some(other.id) == except_id {
+            continue;
+        }
+        if let Some(port) = crate::presets::dev_server_port(&other.spec)
+            && crate::presets::uses_container_port(spec, port)
+        {
+            return Err(ApiError::conflict(
+                "process.container_port_conflict",
+                format!(
+                    "port {port} conflicts with dev-server preset Process {}",
+                    other.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// The checked update of a systemd Process: its whole new spec, through process:create's rules.
 fn systemd_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<String, Value>> {
@@ -742,6 +774,9 @@ async fn update(
                 _ => systemd_update(&p, &body)?,
             },
         );
+        if let Some(i) = p.instance_id {
+            check_instance_port_conflict(i, Some(p.id), &spec).await?;
+        }
         if pdb::process_busy(id).await? {
             return Err(busy());
         }

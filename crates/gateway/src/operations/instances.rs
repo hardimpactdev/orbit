@@ -1393,7 +1393,18 @@ mod tests {
             Some(crate::presets::CONTAINER_PORT)
         );
 
-        // Copy Instance: runs both `vite` and `vp-dev`; `vite` gets VITE_APP_URL and allowed hosts.
+        // Copy Instance with both `vite` and `vp-dev`: refused with process.container_port_conflict.
+        let conflict =
+            jobs::plan_instance_processes(&process_target(&copy_inst, &p).await.unwrap())
+                .await
+                .unwrap_err();
+        assert!(
+            conflict.starts_with("process.container_port_conflict"),
+            "{conflict}"
+        );
+
+        // Removing `vp-dev` leaves only `vite`: copy gets `vite` with VITE_APP_URL and allowed hosts.
+        pdb::delete_project_process("pp-vp").await.unwrap();
         let copy_plan =
             jobs::plan_instance_processes(&process_target(&copy_inst, &p).await.unwrap())
                 .await
@@ -1440,9 +1451,10 @@ mod tests {
         let next_def = jobs::plan_instance_processes(&process_target(&def_inst, &p).await.unwrap())
             .await
             .unwrap();
-        assert_eq!(
-            next_def.removing.iter().map(|r| r.id).collect::<Vec<_>>(),
-            vec![stale_vite.id]
+        assert!(
+            next_def.removing.iter().any(|r| r.id == stale_vite.id),
+            "stale vite must be scheduled for removal: {:?}",
+            next_def.removing
         );
         jobs::apply_instance_plan(&next_def, &json!([]))
             .await

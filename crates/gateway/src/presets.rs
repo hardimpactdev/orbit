@@ -62,6 +62,31 @@ pub fn dev_server_port(spec: &Map<String, Value>) -> Option<u16> {
         .filter(|&port| in_dev_port_band(port))
 }
 
+/// Whether a Process spec binds `port` through its `PORT` / `ORBIT_DEV_SERVER_PORT` environment
+/// variables or a `--port=<port>` / `--port <port>` command argument (ported from Orbit's
+/// `ContainerProcesses::devServer` and `gw:route_publication/container_site.rs`).
+pub fn uses_container_port(spec: &Map<String, Value>, port: u16) -> bool {
+    let port_text = port.to_string();
+    if let Some(env) = spec.get("environment").and_then(Value::as_object)
+        && (env.get("PORT").and_then(Value::as_str) == Some(port_text.as_str())
+            || env.get(ORBIT_DEV_SERVER_PORT).and_then(Value::as_str) == Some(port_text.as_str()))
+    {
+        return true;
+    }
+    let flag = format!("--port={port_text}");
+    let args: Vec<&str> = spec
+        .get("command")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    args.contains(&flag.as_str())
+        || args
+            .windows(2)
+            .any(|pair| pair == ["--port", port_text.as_str()])
+}
+
 /// `https://<domain>/__orbit/vite` (`DevelopmentServerEndpoint::origin`).
 pub fn dev_server_origin(domain: &str) -> String {
     format!("https://{domain}{DEV_SERVER_PATH}")

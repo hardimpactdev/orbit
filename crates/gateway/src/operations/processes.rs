@@ -481,6 +481,37 @@ pub fn plan(
             docker.join(", ")
         ));
     }
+    // Check dev-server container port conflicts before project_environment writes
+    // ORBIT_DEV_SERVER_PORT onto non-preset development Processes (Orbit's
+    // ContainerProcesses::devServer / gw:route_publication/container_site.rs).
+    let dev_presets: Vec<(usize, &ProjectProcess)> = matching
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| presets::preset_of(&d.spec).is_some())
+        .map(|(i, d)| (i, *d))
+        .collect();
+    if dev_presets.len() > 1 {
+        let names: Vec<&str> = dev_presets.iter().map(|(_, d)| d.name.as_str()).collect();
+        return Err(format!(
+            "process.container_port_conflict: multiple dev-server preset Processes share port {}: {}",
+            presets::CONTAINER_PORT,
+            names.join(", ")
+        ));
+    }
+    if let Some((preset_idx, preset_def)) = dev_presets.first().copied() {
+        for (idx, other) in matching.iter().enumerate() {
+            if idx != preset_idx
+                && presets::uses_container_port(&other.spec, presets::CONTAINER_PORT)
+            {
+                return Err(format!(
+                    "process.container_port_conflict: Process {} conflicts with dev-server preset {} on port {}",
+                    other.name,
+                    preset_def.name,
+                    presets::CONTAINER_PORT
+                ));
+            }
+        }
+    }
     let has_vp_dev = matching
         .iter()
         .any(|d| presets::preset_of(&d.spec) == Some(presets::VP_DEV));
@@ -599,6 +630,25 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
                     "process.name_taken: the Instance already has a Process named {}",
                     item.name
                 )));
+            }
+        }
+        // Check dev-server port 5173 conflicts against the Instance's own Processes before
+        // inserting any creating rows so planning stays all-or-nothing.
+        if let Some(preset_item) = planned
+            .iter()
+            .find(|item| presets::dev_server_port(&item.spec).is_some())
+        {
+            for own in existing.iter().filter(|p| !p.project_copy) {
+                if presets::preset_of(&own.spec).is_some()
+                    || presets::uses_container_port(&own.spec, presets::CONTAINER_PORT)
+                {
+                    return Ok(Err(format!(
+                        "process.container_port_conflict: Process {} conflicts with dev-server preset {} on port {}",
+                        own.name,
+                        preset_item.name,
+                        presets::CONTAINER_PORT
+                    )));
+                }
             }
         }
         let mut claimed = std::collections::BTreeSet::new();
@@ -1530,5 +1580,144 @@ mod tests {
         );
         // Subsequent startup cleanup must succeed cleanly.
         pdb::fail_unfinished(Utc::now()).await.unwrap();
+    }
+
+    #[test]
+    fn plan_refuses_two_dev_servers_or_port_5173_collision() {
+        let vp = definition(
+            "vp-dev",
+            &["development"],
+            json!({
+                "runtime": "systemd",
+                "preset": "vp-dev",
+                "preset_version": 1,
+                "command": presets::definition_command("vp-dev").unwrap(),
+            }),
+        );
+        let vite = definition(
+            "vite",
+            &["development"],
+            json!({
+                "runtime": "systemd",
+                "preset": "vite",
+                "preset_version": 1,
+                "command": presets::definition_command("vite").unwrap(),
+            }),
+        );
+        // Copy cannot run both `vite` and `vp-dev`.
+        let err = plan(
+            &[vite.clone(), vp.clone()],
+            InstanceRole::Copy,
+            "/srv/workspace",
+            Some("feat.shop.orbit"),
+            &["feat.shop.orbit".into()],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("process.container_port_conflict"), "{err}");
+
+        // Default skips `vite`, so `vp-dev` + normal worker succeeds (projected ORBIT_DEV_SERVER_PORT
+        // must not trigger a false port conflict).
+        let worker = definition(
+            "queue",
+            &["development"],
+            json!({"runtime": "systemd", "command": ["php", "artisan", "queue:work"]}),
+        );
+        let ok = plan(
+            &[vp.clone(), worker],
+            InstanceRole::Default,
+            "/srv/workspace",
+            Some("shop.orbit"),
+            &["shop.orbit".into()],
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+
+        // Another Project process binding port 5173 by env or flag is refused.
+        for colliding in [
+            json!({"runtime": "systemd", "command": ["node", "srv.js", "--port=5173"]}),
+            json!({"runtime": "systemd", "command": ["node", "srv.js", "--port", "5173"]}),
+            json!({"runtime": "systemd", "command": ["node", "srv.js"], "environment": {"PORT": "5173"}}),
+            json!({"runtime": "systemd", "command": ["node", "srv.js"], "environment": {"ORBIT_DEV_SERVER_PORT": "5173"}}),
+        ] {
+            let other = definition("custom", &["development"], colliding.clone());
+            let err = plan(
+                &[vp.clone(), other],
+                InstanceRole::Default,
+                "/srv/workspace",
+                Some("shop.orbit"),
+                &["shop.orbit".into()],
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("process.container_port_conflict"),
+                "{colliding}: {err}"
+            );
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn plan_instance_processes_refuses_own_process_port_5173_without_leaking(
+        app: Application,
+    ) {
+        let _s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        crate::db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
+             INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
+        )
+        .unwrap()
+        .unprepared()
+        .await
+        .unwrap();
+        let own = pdb::insert_process(
+            &NewProcess {
+                node: "n1".into(),
+                instance_id: Some(9),
+                project_process_id: None,
+                name: "custom-dev".into(),
+                runtime: "systemd".into(),
+                spec: json!({"command": ["/usr/bin/node", "dev.js", "--port=5173"]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: RUNNING.into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db::projects::save_project_process(
+            &definition(
+                "vp-dev",
+                &["development"],
+                json!({
+                    "runtime": "systemd",
+                    "preset": "vp-dev",
+                    "preset_version": 1,
+                    "command": presets::definition_command("vp-dev").unwrap(),
+                }),
+            ),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let target = InstanceTarget {
+            instance_id: 9,
+            node: "n1".into(),
+            project_id: 1,
+            role: InstanceRole::Default,
+            application: "/srv/workspace".into(),
+            route_domain: Some("a.orbit".into()),
+            route_domains: vec!["a.orbit".into()],
+        };
+        let err = plan_instance_processes(&target).await.unwrap_err();
+        assert!(err.starts_with("process.container_port_conflict"), "{err}");
+        let remaining = pdb::list_processes(&Owner::Instance(9), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, own.id);
     }
 }
