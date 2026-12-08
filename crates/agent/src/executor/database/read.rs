@@ -1,4 +1,5 @@
-//! `database.read` and `database.write`: one bounded statement as the connection's own login, through sqlx.
+//! The calls `database.tables`, `database.schema` and `database.query` ([`orbit_proto::rpc`]) and the order
+//! `database.write`: one bounded statement as the connection's own login, through sqlx.
 //!
 //! Ported from the old Orbit agent's `sql_read.rs` (the session, the catalog queries and the row limits) and the old
 //! Rust Gateway's `families/database/read.rs` (`shape`: PHP's result for each mode, its JSON limits and the password
@@ -9,6 +10,11 @@
 //! affected row count.
 
 use futures::TryStreamExt as _;
+use orbit_proto::rpc::{
+    Column, DatabaseLogin, DatabaseQuery, DatabaseSchema, DatabaseTables, QueryRows, SchemaTable,
+    SchemaTables, SqlDriver, TableNames,
+};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::mysql::{MySqlConnection, MySqlDatabaseError, MySqlRow};
 use sqlx::postgres::{PgConnection, PgRow};
@@ -18,7 +24,6 @@ use sqlx::{
 };
 use zeroize::Zeroize as _;
 
-use super::super::Context;
 use super::super::roles::database::Driver;
 use super::{session, sql, valid_name_max};
 
@@ -29,8 +34,6 @@ const OUTPUT_LIMIT: usize = 65_536;
 /// PHP's limits on what a read answers (DatabaseRead): the rows' JSON and the whole result's JSON.
 const ROWS_JSON_LIMIT: usize = 11_000;
 const RESULT_JSON_LIMIT: usize = 15_000;
-/// The longest table name `describe` takes.
-const TABLE_MAX: usize = 64;
 /// The server's statement limit, in milliseconds ([`orbit_proto::database_limits::SQL_STATEMENT`]).
 const STATEMENT_TIMEOUT: &str = "25000";
 
@@ -39,7 +42,6 @@ enum Mode {
     Query,
     Tables,
     Schema,
-    Describe,
 }
 
 /// The login an action uses: the server's driver, address, port and the connection's database, user and password.
@@ -58,28 +60,22 @@ impl Drop for Login {
     }
 }
 
-fn login(ctx: &Context, params: &Value) -> Result<Login, String> {
-    let driver = session::driver(params)?;
-    if driver == Driver::Redis {
-        return Err(
-            "database.driver_unsupported: Valkey connections do not support SQL inspection.".into(),
-        );
-    }
-    let text = |key: &str| {
-        params[key]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("params.{key} is required"))
+fn login(input: &DatabaseLogin) -> Result<Login, String> {
+    let driver = match input.driver {
+        SqlDriver::Pgsql => Driver::Pgsql,
+        SqlDriver::Mysql => Driver::Mysql,
     };
-    let address = session::address(params)?;
-    let port = session::port(ctx, driver, params)?;
+    let address = session::private_address(&input.address)?;
+    if input.port == 0 {
+        return Err("params.port must be between 1 and 65535".into());
+    }
     let login = Login {
         driver,
         address,
-        port,
-        database: text("database")?,
-        user: text("username")?,
-        password: text("password")?,
+        port: input.port,
+        database: input.database.clone(),
+        user: input.username.clone(),
+        password: input.password.clone(),
     };
     if !valid_name_max(&login.database, driver.database_name_max()) {
         return Err("params.database is not a valid name".into());
@@ -98,18 +94,6 @@ fn login(ctx: &Context, params: &Value) -> Result<Login, String> {
     Ok(login)
 }
 
-/// A letter or underscore, then letters, digits or underscores, at most [`TABLE_MAX`] bytes: Orbit's table rule.
-fn table_name(table: &str) -> bool {
-    (1..=TABLE_MAX).contains(&table.len())
-        && table
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-        && table
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
 const PG_TABLES: &str = "SELECT tablename AS name FROM pg_catalog.pg_tables WHERE schemaname = current_schema() ORDER BY tablename";
 const MY_TABLES: &str = "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME";
 
@@ -120,70 +104,34 @@ fn tables_sql(driver: Driver) -> &'static str {
     }
 }
 
-/// One catalog query for one table (describe) or every table (schema), in column order.
-fn columns(driver: Driver, table: Option<&str>) -> String {
+/// One catalog query for every table's columns, in column order.
+fn columns(driver: Driver) -> &'static str {
     match driver {
-        Driver::Mysql => format!(
+        Driver::Mysql => {
             "SELECT c.TABLE_NAME AS table_name, c.COLUMN_NAME AS name, c.COLUMN_TYPE AS type, \
              c.IS_NULLABLE = 'YES' AS nullable, c.COLUMN_DEFAULT AS default_value, \
              c.COLUMN_KEY = 'PRI' AS is_primary \
              FROM information_schema.COLUMNS c JOIN information_schema.TABLES t \
              ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME AND t.TABLE_TYPE = 'BASE TABLE' \
-             WHERE c.TABLE_SCHEMA = DATABASE(){} ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
-            table.map_or_else(String::new, |table| format!(
-                " AND c.TABLE_NAME = '{table}'"
-            ))
-        ),
-        Driver::Pgsql | Driver::Redis => format!(
+             WHERE c.TABLE_SCHEMA = DATABASE() ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION"
+        }
+        Driver::Pgsql | Driver::Redis => {
             "SELECT c.relname AS table_name, a.attname AS name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, \
              NOT a.attnotnull AS nullable, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_value, \
              COALESCE(i.indisprimary, false) AS is_primary FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c \
              ON c.oid = a.attrelid AND c.relkind IN ('r', 'p') AND c.relnamespace = pg_catalog.to_regnamespace(current_schema()) \
              LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
              LEFT JOIN pg_catalog.pg_index i ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) AND i.indisprimary \
-             WHERE a.attnum > 0 AND NOT a.attisdropped{} ORDER BY c.relname, a.attnum",
-            table.map_or_else(String::new, |table| format!(" AND c.relname = '{table}'"))
-        ),
+             WHERE a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum"
+        }
     }
 }
 
-/// The mode, the statement it runs and, for describe, its table.
-fn statement(driver: Driver, params: &Value) -> Result<(Mode, String, String), String> {
-    let mode = match params["mode"].as_str() {
-        Some("query") => Mode::Query,
-        Some("tables") => Mode::Tables,
-        Some("schema") => Mode::Schema,
-        Some("describe") => Mode::Describe,
-        _ => return Err("params.mode must be query, tables, schema or describe".into()),
-    };
-    let sql = params["sql"].as_str();
-    let table = params["table"].as_str();
-    match mode {
-        Mode::Query => {
-            if table.is_some() {
-                return Err("a query takes no table".into());
-            }
-            let sql =
-                sql::validate(driver, sql.unwrap_or_default(), false).map_err(|r| r.to_string())?;
-            let sql = sql.trim_end();
-            let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end();
-            Ok((mode, sql.to_owned(), String::new()))
-        }
-        Mode::Tables | Mode::Schema if sql.is_some() || table.is_some() => {
-            Err("a catalog read takes no SQL or table".into())
-        }
-        Mode::Tables => Ok((mode, tables_sql(driver).to_owned(), String::new())),
-        Mode::Schema => Ok((mode, columns(driver, None), String::new())),
-        Mode::Describe => {
-            let table = table
-                .filter(|table| table_name(table))
-                .ok_or("params.table is not one identifier")?;
-            if sql.is_some() {
-                return Err("a catalog read takes no SQL".into());
-            }
-            Ok((mode, columns(driver, Some(table)), table.to_owned()))
-        }
-    }
+/// A caller's read-only statement, checked by the SQL rules, without its trailing `;`.
+fn query_statement(driver: Driver, sql: &str) -> Result<String, String> {
+    let sql = sql::validate(driver, sql, false).map_err(|r| r.to_string())?;
+    let sql = sql.trim_end();
+    Ok(sql.strip_suffix(';').unwrap_or(sql).trim_end().to_owned())
 }
 
 /// What a read found: its column names and rows as text, in column order.
@@ -422,10 +370,9 @@ async fn read_rows_my(
     }
 }
 
-pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let login = login(ctx, params)?;
-    let (mode, statement, table) = statement(login.driver, params)?;
-    let rows = match login.driver {
+/// Runs `statement` in `mode` as the login, in a READ ONLY transaction that is rolled back.
+fn read(login: &Login, mode: Mode, statement: &str) -> Result<Rows, String> {
+    match login.driver {
         Driver::Pgsql => {
             let options = session::pg_options(
                 login.address,
@@ -437,10 +384,10 @@ pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
             );
             session::block_on(async {
                 let mut connection = session::pg_connect(&options).await?;
-                let rows = read_rows(&mut connection, &statement, mode).await;
+                let rows = read_rows(&mut connection, statement, mode).await;
                 let _ = connection.close().await;
                 rows
-            })??
+            })?
         }
         Driver::Mysql => {
             let options = session::my_options(
@@ -452,34 +399,54 @@ pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
             );
             session::block_on(async {
                 let mut connection = session::my_connect(&options).await?;
-                let rows = read_rows_my(&mut connection, &statement, mode).await;
+                let rows = read_rows_my(&mut connection, statement, mode).await;
                 let _ = connection.close().await;
                 rows
-            })??
+            })?
         }
-        Driver::Redis => unreachable!(),
-    };
-    let result =
-        shape(mode, &table, rows).map_err(|code| format!("{code}: the read answered no result"))?;
-    let result = redact(result, &login.password);
-    if php_json_len(&result) > RESULT_JSON_LIMIT {
+        Driver::Redis => unreachable!("a login is SQL"),
+    }
+}
+
+/// Refuses a result past PHP's whole-result JSON limit.
+fn within_limit<T: serde::Serialize>(result: T) -> Result<T, String> {
+    let size = serde_json::to_value(&result).map_or(usize::MAX, |value| php_json_len(&value));
+    if size > RESULT_JSON_LIMIT {
         return Err("database.query_failed: the result is larger than a read answers".into());
     }
     Ok(result)
 }
 
-/// The rows as Orbit's result: rows for a query, names for tables, columns for describe and schema.
-fn shape(mode: Mode, table: &str, rows: Rows) -> Result<Value, &'static str> {
-    let Rows {
-        columns,
-        rows,
-        truncated,
-        ..
-    } = rows;
-    let records: Vec<Map<String, Value>> = rows
-        .into_iter()
+/// `database.tables`: the database's table names.
+pub fn tables(call: &DatabaseTables) -> Result<TableNames, String> {
+    let login = login(&call.login)?;
+    let rows = read(&login, Mode::Tables, tables_sql(login.driver))?;
+    within_limit(table_names(&records(rows), &cleaner(&login.password)))
+}
+
+/// `database.schema`: every table with its columns.
+pub fn schema(call: &DatabaseSchema) -> Result<SchemaTables, String> {
+    let login = login(&call.login)?;
+    let rows = read(&login, Mode::Schema, columns(login.driver))?;
+    within_limit(schema_tables(&records(rows), &cleaner(&login.password)))
+}
+
+/// `database.query`: one read-only statement; at most 500 rows within the read limits.
+pub fn query(call: &DatabaseQuery) -> Result<QueryRows, String> {
+    let login = login(&call.login)?;
+    let statement = query_statement(login.driver, &call.sql)?;
+    let rows = read(&login, Mode::Query, &statement)?;
+    let (columns, truncated) = (rows.columns.clone(), rows.truncated);
+    let shaped = query_rows(&columns, records(rows), truncated)
+        .map_err(|code| format!("{code}: the read answered no result"))?;
+    within_limit(redact_rows(shaped, &cleaner(&login.password)))
+}
+
+/// Each row as a column name → value record. As PHP's `array_combine`, a repeated column name keeps its last value.
+fn records(rows: Rows) -> Vec<Map<String, Value>> {
+    let Rows { columns, rows, .. } = rows;
+    rows.into_iter()
         .map(|values| {
-            // As PHP's array_combine: a repeated column name keeps its last value.
             columns
                 .iter()
                 .cloned()
@@ -490,18 +457,7 @@ fn shape(mode: Mode, table: &str, rows: Rows) -> Result<Value, &'static str> {
                 )
                 .collect()
         })
-        .collect();
-    Ok(match mode {
-        Mode::Query => query_rows(&columns, records, truncated)?,
-        Mode::Tables => {
-            json!({"tables": records.iter().map(|record| text(record, "name")).collect::<Vec<_>>()})
-        }
-        Mode::Describe if records.is_empty() => return Err("database.table_missing"),
-        Mode::Describe => {
-            json!({"table": table, "columns": records.iter().map(column).collect::<Vec<_>>()})
-        }
-        Mode::Schema => json!({"tables": schema(&records)}),
-    })
+        .collect()
 }
 
 /// A query's rows, within PHP's row count and rows-JSON limits; beyond them the result says `truncated`.
@@ -509,13 +465,12 @@ fn query_rows(
     columns: &[String],
     records: Vec<Map<String, Value>>,
     mut truncated: bool,
-) -> Result<Value, &'static str> {
+) -> Result<QueryRows, &'static str> {
     if columns.len() > ROW_LIMIT {
         return Err("database.query_failed");
     }
-    let mut kept: Vec<Value> = Vec::new();
+    let mut kept: Vec<Map<String, Value>> = Vec::new();
     for record in records {
-        let record = Value::Object(record);
         if kept.len() >= ROW_LIMIT
             || php_json_len(&json!([columns, kept, record])) > ROWS_JSON_LIMIT
         {
@@ -524,7 +479,12 @@ fn query_rows(
         }
         kept.push(record);
     }
-    Ok(json!({"columns": columns, "row_count": kept.len(), "rows": kept, "truncated": truncated}))
+    Ok(QueryRows {
+        columns: columns.to_vec(),
+        row_count: kept.len(),
+        rows: kept,
+        truncated,
+    })
 }
 
 fn text(record: &Map<String, Value>, name: &str) -> String {
@@ -535,32 +495,51 @@ fn text(record: &Map<String, Value>, name: &str) -> String {
         .to_owned()
 }
 
+/// The table names of a `tables` catalog read.
+fn table_names(records: &[Map<String, Value>], clean: &impl Fn(&str) -> String) -> TableNames {
+    TableNames {
+        tables: records
+            .iter()
+            .map(|record| clean(&text(record, "name")))
+            .collect(),
+    }
+}
+
 /// One catalog row as Orbit's column: PostgreSQL answers `t`/`true`, MySQL answers `1`.
-fn column(record: &Map<String, Value>) -> Value {
+fn column(record: &Map<String, Value>, clean: &impl Fn(&str) -> String) -> Column {
     let truth = |name: &str| {
         matches!(
             record.get(name).and_then(Value::as_str),
             Some("t" | "true" | "1")
         )
     };
-    json!({"name": text(record, "name"), "type": text(record, "type"), "nullable": truth("nullable"),
-        "default": record.get("default_value").cloned().unwrap_or(Value::Null), "primary": truth("is_primary")})
+    Column {
+        name: clean(&text(record, "name")),
+        kind: clean(&text(record, "type")),
+        nullable: truth("nullable"),
+        default: record
+            .get("default_value")
+            .and_then(Value::as_str)
+            .map(clean),
+        primary: truth("is_primary"),
+    }
 }
 
 /// Every table's columns, in the order the catalog answered them.
-fn schema(records: &[Map<String, Value>]) -> Vec<Value> {
-    let mut tables: Vec<(String, Vec<Value>)> = Vec::new();
+fn schema_tables(records: &[Map<String, Value>], clean: &impl Fn(&str) -> String) -> SchemaTables {
+    let mut tables: Vec<SchemaTable> = Vec::new();
     for record in records {
-        let name = text(record, "table_name");
-        match tables.iter_mut().find(|(table, _)| *table == name) {
-            Some((_, columns)) => columns.push(column(record)),
-            None => tables.push((name, vec![column(record)])),
+        let name = clean(&text(record, "table_name"));
+        let column = column(record, clean);
+        match tables.iter_mut().find(|table| table.name == name) {
+            Some(table) => table.columns.push(column),
+            None => tables.push(SchemaTable {
+                name,
+                columns: vec![column],
+            }),
         }
     }
-    tables
-        .into_iter()
-        .map(|(name, columns)| json!({"name": name, "columns": columns}))
-        .collect()
+    SchemaTables { tables }
 }
 
 /// The length of PHP's `json_encode` of the value: serde's JSON, plus PHP's escaped slashes and its `\uXXXX` for every
@@ -578,29 +557,40 @@ fn php_json_len(value: &Value) -> usize {
     encoded.len() + extra
 }
 
-/// Redacts a result as Orbit's `families/database/read.rs` does: the connection's password, then
-/// [`orbit_redact::redact_text`], in every key and string. Unlike command output, 64-hex values
-/// (such as Sanctum SHA-256 hashes in `personal_access_tokens`) stay intact.
-fn redact(value: Value, password: &str) -> Value {
-    let clean = |text: &str| {
+/// Redacts a result's text as Orbit's `families/database/read.rs` does: the connection's password, then
+/// [`orbit_redact::redact_text`]. Unlike command output, 64-hex values (such as Sanctum SHA-256 hashes in
+/// `personal_access_tokens`) stay intact.
+fn cleaner(password: &str) -> impl Fn(&str) -> String + '_ {
+    move |text: &str| {
         let text = if password.is_empty() {
             text.to_owned()
         } else {
             text.replace(password, orbit_redact::REDACTED)
         };
         orbit_redact::redact_text(&text)
-    };
-    match value {
-        Value::String(text) => Value::String(clean(&text)),
-        Value::Array(values) => {
-            Value::Array(values.into_iter().map(|v| redact(v, password)).collect())
-        }
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, value)| (clean(&key), redact(value, password)))
-                .collect(),
-        ),
-        other => other,
+    }
+}
+
+/// A query's rows with every column name, key and text value redacted.
+fn redact_rows(rows: QueryRows, clean: &impl Fn(&str) -> String) -> QueryRows {
+    QueryRows {
+        columns: rows.columns.iter().map(|c| clean(c)).collect(),
+        rows: rows
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            Value::String(text) => Value::String(clean(&text)),
+                            other => other,
+                        };
+                        (clean(&key), value)
+                    })
+                    .collect()
+            })
+            .collect(),
+        ..rows
     }
 }
 
@@ -641,15 +631,21 @@ async fn mysql_write_statement(connection: &mut MySqlConnection, sql: &str) -> R
         .map_err(|error| write_error(&error))
 }
 
+/// The params of a `database.write` order.
+#[derive(Deserialize)]
+struct WriteInput {
+    #[serde(flatten)]
+    login: DatabaseLogin,
+    sql: String,
+}
+
 /// `database.write`: one statement as the connection's login; the result is the affected row count, never rows.
-pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let login = login(ctx, params)?;
-    let sql = sql::validate(
-        login.driver,
-        params["sql"].as_str().unwrap_or_default(),
-        true,
-    )
-    .map_err(|r| r.to_string())?;
+pub fn write(params: &Value) -> Result<Value, String> {
+    let input: WriteInput = serde_json::from_value(params.clone()).map_err(|_| {
+        "params must hold driver, address, port, database, username, password and sql".to_owned()
+    })?;
+    let login = login(&input.login)?;
+    let sql = sql::validate(login.driver, &input.sql, true).map_err(|r| r.to_string())?;
     let sql = sql.trim_end();
     let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end().to_owned();
     let count = match login.driver {
@@ -706,6 +702,24 @@ pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
     Ok(json!({"row_count": count, "truncated": false}))
 }
 
+/// Tests: one read by its `mode` (`tables`, `schema` or `query`) from JSON params, as the live database tests write
+/// them, answered as JSON.
+#[cfg(test)]
+pub(crate) fn read_json(params: &Value) -> Result<Value, String> {
+    let login: DatabaseLogin =
+        serde_json::from_value(params.clone()).map_err(|e| format!("params: {e}"))?;
+    let json = |reply: Result<Value, serde_json::Error>| reply.map_err(|e| e.to_string());
+    match params["mode"].as_str() {
+        Some("tables") => json(serde_json::to_value(tables(&DatabaseTables { login })?)),
+        Some("schema") => json(serde_json::to_value(schema(&DatabaseSchema { login })?)),
+        Some("query") => json(serde_json::to_value(query(&DatabaseQuery {
+            login,
+            sql: params["sql"].as_str().unwrap_or_default().to_owned(),
+        })?)),
+        other => Err(format!("no read mode {other:?}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,46 +746,55 @@ mod tests {
         }
     }
 
+    fn keep(text: &str) -> String {
+        text.to_owned()
+    }
+
     #[test]
     fn a_query_answers_rows_keyed_by_column_with_nulls() {
-        let result = shape(
-            Mode::Query,
-            "",
-            rows(
-                &["id", "note"],
-                vec![vec![Some("1"), None], vec![Some("2"), Some("x")]],
-                false,
-            ),
-        )
-        .unwrap();
+        let read = rows(
+            &["id", "note"],
+            vec![vec![Some("1"), None], vec![Some("2"), Some("x")]],
+            false,
+        );
+        let columns = read.columns.clone();
+        let result = query_rows(&columns, records(read), false).unwrap();
         assert_eq!(
-            result,
+            serde_json::to_value(result).unwrap(),
             json!({"columns":["id","note"],"rows":[{"id":"1","note":null},{"id":"2","note":"x"}],"row_count":2,"truncated":false})
         );
     }
 
     #[test]
     fn a_query_keeps_the_servers_truncation_and_cuts_at_the_rows_json_limit() {
-        let truncated = shape(Mode::Query, "", rows(&["v"], vec![vec![Some("a")]], true)).unwrap();
-        assert_eq!(truncated["truncated"], true);
+        let one = rows(&["v"], vec![vec![Some("a")]], true);
+        let truncated = query_rows(&["v".to_owned()], records(one), true).unwrap();
+        assert!(truncated.truncated);
         let long = "x".repeat(4_000);
-        let three = vec![vec![Some(long.as_str())]; 3];
-        let cut = shape(Mode::Query, "", rows(&["v"], three, false)).unwrap();
+        let three = rows(&["v"], vec![vec![Some(long.as_str())]; 3], false);
+        let cut = query_rows(&["v".to_owned()], records(three), false).unwrap();
+        assert_eq!((cut.row_count, cut.truncated), (2, true));
+        let wide: Vec<String> = (0..=ROW_LIMIT).map(|n| format!("c{n}")).collect();
         assert_eq!(
-            (cut["row_count"].as_u64(), cut["truncated"].as_bool()),
-            (Some(2), Some(true))
+            query_rows(&wide, Vec::new(), false),
+            Err("database.query_failed")
         );
     }
 
     #[test]
-    fn catalog_modes_answer_orbits_shapes() {
-        let tables = shape(
-            Mode::Tables,
-            "",
-            rows(&["name"], vec![vec![Some("a")], vec![Some("b")]], false),
-        )
-        .unwrap();
-        assert_eq!(tables, json!({"tables":["a","b"]}));
+    fn catalog_reads_answer_orbits_shapes() {
+        let tables = table_names(
+            &records(rows(
+                &["name"],
+                vec![vec![Some("a")], vec![Some("b")]],
+                false,
+            )),
+            &keep,
+        );
+        assert_eq!(
+            serde_json::to_value(tables).unwrap(),
+            json!({"tables":["a","b"]})
+        );
         let names = [
             "table_name",
             "name",
@@ -806,30 +829,15 @@ mod tests {
                 Some("t"),
             ],
         ];
-        let describe = shape(
-            Mode::Describe,
-            "orders",
-            rows(&names, catalog[..2].to_vec(), false),
-        )
-        .unwrap();
+        let schema = schema_tables(&records(rows(&names, catalog, false)), &keep);
         assert_eq!(
-            describe,
-            json!({"table":"orders","columns":[
+            serde_json::to_value(&schema.tables[0]).unwrap(),
+            json!({"name":"orders","columns":[
                 {"name":"id","type":"integer","nullable":false,"default":null,"primary":true},
                 {"name":"note","type":"text","nullable":true,"default":"'x'::text","primary":false}]})
         );
-        let schema = shape(Mode::Schema, "", rows(&names, catalog, false)).unwrap();
-        assert_eq!(schema["tables"][1]["name"], "users");
-        assert_eq!(
-            shape(Mode::Describe, "gone", rows(&names, vec![], false)),
-            Err("database.table_missing")
-        );
-        let wide: Vec<String> = (0..=ROW_LIMIT).map(|n| format!("c{n}")).collect();
-        let wide: Vec<&str> = wide.iter().map(String::as_str).collect();
-        assert_eq!(
-            shape(Mode::Query, "", rows(&wide, vec![], false)),
-            Err("database.query_failed")
-        );
+        assert_eq!(schema.tables[1].name, "users");
+        assert!(columns(Driver::Mysql).contains("c.TABLE_SCHEMA = DATABASE()"));
     }
 
     #[test]
@@ -853,177 +861,122 @@ mod tests {
     }
 
     #[test]
-    fn the_password_never_leaves_in_a_result() {
-        assert_eq!(
-            redact(
-                json!({"rows":[{"pw-123 key":"it is pw-123 and more","url":"https://user:pw@host/x"}]}),
-                "pw-123"
-            ),
-            json!({"rows":[{"[REDACTED] key":"it is [REDACTED] and more","url":"https://[REDACTED]@host/x"}]})
-        );
-    }
-
-    #[test]
-    fn database_read_keeps_64_hex_tokens_intact_through_finalize() {
+    fn the_password_never_leaves_in_a_result_and_64_hex_tokens_stay() {
         let sanctum_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let shaped = shape(
-            Mode::Query,
-            "",
-            rows(
-                &["token", "note"],
+        let read = rows(
+            &["pw-123 key", "token", "url"],
+            vec![vec![
+                Some("it is pw-123 and more"),
+                Some(sanctum_hash),
+                Some("https://user:pw@host/x"),
+            ]],
+            false,
+        );
+        let columns = read.columns.clone();
+        let shaped = query_rows(&columns, records(read), false).unwrap();
+        let redacted = redact_rows(shaped, &cleaner("pw-123"));
+        assert_eq!(
+            serde_json::to_value(redacted).unwrap(),
+            json!({"columns":["[REDACTED] key","token","url"],"row_count":1,"truncated":false,"rows":[
+                {"[REDACTED] key":"it is [REDACTED] and more","token":sanctum_hash,"url":"https://[REDACTED]@host/x"}]})
+        );
+        let schema = schema_tables(
+            &records(rows(
+                &["table_name", "name", "type", "default_value"],
                 vec![vec![
-                    Some(sanctum_hash),
-                    Some("pw-123 https://u:p@example.com/db"),
+                    Some("t"),
+                    Some("c"),
+                    Some("text"),
+                    Some("'pw-123'::text"),
                 ]],
                 false,
-            ),
-        )
-        .unwrap();
-        let redacted = redact(shaped, "pw-123");
-        let finalized = crate::executor::finalize(
-            uuid::Uuid::new_v4(),
-            orbit_proto::action::DATABASE_READ,
-            Ok(redacted),
+            )),
+            &cleaner("pw-123"),
         );
-        assert!(finalized.ok);
-        assert_eq!(finalized.output["rows"][0]["token"], sanctum_hash);
         assert_eq!(
-            finalized.output["rows"][0]["note"],
-            "[REDACTED] https://[REDACTED]@example.com/db"
+            schema.tables[0].columns[0].default.as_deref(),
+            Some("'[REDACTED]'::text")
         );
     }
 
     fn base() -> Value {
-        json!({"address": "10.0.0.5", "database": "shop", "username": "shop", "password": "pw"})
+        json!({"driver": "pgsql", "address": "10.0.0.5", "port": 5432, "database": "shop", "username": "shop", "password": "pw"})
+    }
+
+    fn typed(value: Value) -> DatabaseLogin {
+        serde_json::from_value(value).unwrap()
     }
 
     #[test]
-    fn statements_follow_the_mode() {
-        let with = |driver: Driver, extra: Value| {
-            let mut p = base();
-            p.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            statement(driver, &p)
-        };
+    fn a_query_follows_the_read_rules() {
         assert_eq!(
-            with(Driver::Pgsql, json!({"mode": "query", "sql": "SELECT 1;"}))
-                .unwrap()
-                .1,
+            query_statement(Driver::Pgsql, "SELECT 1;").unwrap(),
             "SELECT 1"
         );
+        assert_eq!(tables_sql(Driver::Pgsql), PG_TABLES);
+        assert_eq!(tables_sql(Driver::Mysql), MY_TABLES);
         assert_eq!(
-            with(Driver::Pgsql, json!({"mode": "tables"})).unwrap().1,
-            PG_TABLES
-        );
-        assert_eq!(
-            with(Driver::Mysql, json!({"mode": "tables"})).unwrap().1,
-            MY_TABLES
-        );
-        assert!(
-            with(
-                Driver::Pgsql,
-                json!({"mode": "describe", "table": "orders"})
-            )
-            .unwrap()
-            .1
-            .contains("c.relname = 'orders'")
-        );
-        assert!(
-            with(
-                Driver::Mysql,
-                json!({"mode": "describe", "table": "orders"})
-            )
-            .unwrap()
-            .1
-            .contains("c.TABLE_NAME = 'orders'")
-        );
-        assert!(
-            with(
-                Driver::Pgsql,
-                json!({"mode": "describe", "table": "o'rders"})
-            )
-            .is_err()
-        );
-        assert!(with(Driver::Pgsql, json!({"mode": "tables", "sql": "SELECT 1"})).is_err());
-        assert!(with(Driver::Pgsql, json!({"mode": "other"})).is_err());
-        assert_eq!(
-            with(
-                Driver::Pgsql,
-                json!({"mode": "query", "sql": "DELETE FROM orders"})
-            )
-            .unwrap_err(),
+            query_statement(Driver::Pgsql, "DELETE FROM orders").unwrap_err(),
             "database.write_required: Write SQL requires the write flag."
         );
         assert_eq!(
-            with(
-                Driver::Pgsql,
-                json!({"mode": "query", "sql": "SELECT lo_unlink(1)"})
-            )
-            .unwrap_err(),
+            query_statement(Driver::Pgsql, "SELECT lo_unlink(1)").unwrap_err(),
             "database.query_refused: The read calls a statement, verb or function that a read may not use."
         );
     }
 
     #[test]
     fn logins_are_checked_and_never_admin() {
-        let ctx = crate::executor::tests::ctx();
-        assert!(login(&ctx, &base()).is_ok());
+        assert!(login(&typed(base())).is_ok());
         let mut p = base();
         p["username"] = json!("postgres");
-        assert!(login(&ctx, &p).is_err());
+        assert!(login(&typed(p)).is_err());
         let mut my = base();
         my["driver"] = json!("mysql");
         my["port"] = json!(3306);
-        assert!(login(&ctx, &my).is_ok());
+        assert!(login(&typed(my.clone())).is_ok());
         my["username"] = json!("root");
-        assert!(login(&ctx, &my).is_err());
-        let mut vk = base();
-        vk["driver"] = json!("redis");
-        assert!(
-            login(&ctx, &vk)
-                .err()
-                .expect("redis must be refused")
-                .starts_with("database.driver_unsupported:")
-        );
+        assert!(login(&typed(my)).is_err());
         let mut p = base();
         p["password"] = json!("");
-        assert!(login(&ctx, &p).is_err());
+        assert!(login(&typed(p)).is_err());
         let mut p = base();
         p["database"] = json!("a;b");
-        assert!(login(&ctx, &p).is_err());
+        assert!(login(&typed(p)).is_err());
+        let mut p = base();
+        p["port"] = json!(0);
+        assert!(login(&typed(p)).is_err());
         // The server never publishes on loopback or a public address.
-        for address in [
-            json!(null),
-            json!("127.0.0.1"),
-            json!("8.8.8.8"),
-            json!("x"),
-        ] {
+        for address in ["127.0.0.1", "8.8.8.8", "x"] {
             let mut p = base();
-            p["address"] = address;
-            assert!(login(&ctx, &p).is_err());
+            p["address"] = json!(address);
+            assert!(login(&typed(p)).is_err());
         }
+        // A Valkey connection is no SQL login.
+        let mut vk = base();
+        vk["driver"] = json!("redis");
+        assert!(serde_json::from_value::<DatabaseLogin>(vk).is_err());
     }
 
     #[test]
     fn a_write_refuses_more_than_one_statement_before_it_logs_in() {
-        let ctx = crate::executor::tests::ctx();
         let mut p = base();
         p["sql"] = json!("UPDATE t SET a = 1; DROP TABLE t");
         assert_eq!(
-            write(&ctx, &p).unwrap_err(),
+            write(&p).unwrap_err(),
             "database.sql_multiple_statements: Database inspection accepts one SQL statement."
         );
         // MySQL executable comment & backslash-escape stacking refused before login.
         let mut my = base();
         my["driver"] = json!("mysql");
+        my["port"] = json!(3306);
         for stacked in [
             "INSERT INTO t VALUES (1) /*! ; DROP TABLE t */",
             r"INSERT INTO t VALUES ('a\''); DROP TABLE t",
         ] {
             my["sql"] = json!(stacked);
             assert_eq!(
-                write(&ctx, &my).unwrap_err(),
+                write(&my).unwrap_err(),
                 "database.sql_multiple_statements: Database inspection accepts one SQL statement.",
                 "{stacked}"
             );

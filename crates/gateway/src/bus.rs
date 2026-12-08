@@ -3,6 +3,9 @@
 //! receipt on the receipts stream. Both streams keep a message until it is acknowledged, so an
 //! order waits for a node that is down and a receipt waits for a Gateway that restarts.
 //!
+//! A fast read that changes nothing on the node is a call instead ([`Bus::call`], [`orbit_proto::rpc`]): Core NATS
+//! request/reply on `<prefix>.agent.<node>.rpc`, nothing stored.
+//!
 //! The Gateway reads every receipt through one durable consumer and hands it to the job waiting
 //! for that order. A receipt nobody waits for yet, because the Gateway restarted and the job of
 //! its running Operation has not asked again, goes back to the stream and comes again shortly.
@@ -13,7 +16,7 @@ use std::time::Duration;
 
 use async_nats::jetstream::{self, AckKind, consumer, stream as js_stream};
 use futures::StreamExt as _;
-use orbit_proto::{ActionResult, Order, Receipt, stream, subject};
+use orbit_proto::{ActionResult, Order, Receipt, rpc, stream, subject};
 use tokio::sync::oneshot;
 
 /// How long the stream keeps an order no agent pulled.
@@ -33,6 +36,7 @@ struct Waiter {
 
 /// The Gateway's end of the orders and receipts streams.
 pub struct Bus {
+    client: async_nats::Client,
     js: jetstream::Context,
     prefix: String,
     waiters: Mutex<HashMap<String, Waiter>>,
@@ -45,7 +49,8 @@ pub struct Bus {
 impl Bus {
     pub fn new(client: async_nats::Client, prefix: &str) -> Self {
         Self {
-            js: jetstream::new(client),
+            js: jetstream::new(client.clone()),
+            client,
             prefix: prefix.to_owned(),
             waiters: Mutex::default(),
             consumers: Mutex::default(),
@@ -179,6 +184,38 @@ impl Bus {
                 "node {node} did not answer within {}s",
                 wait.as_secs()
             )),
+        }
+    }
+
+    /// Sends `call` to `node`, sealed to `recipient` (the node's public seal key), and waits up to `wait` for its
+    /// answer. Nothing is stored: a node that is down answers at once that no agent listens.
+    pub async fn call<C: rpc::Call>(
+        &self,
+        node: &str,
+        recipient: &str,
+        call: &C,
+        wait: Duration,
+    ) -> Result<C::Reply, String> {
+        let expires_at = chrono::Utc::now()
+            + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::days(1));
+        let request = rpc::request(call, node, recipient, expires_at)
+            .map_err(|err| format!("seal the call for node {node}: {err}"))?;
+        #[cfg(test)]
+        if let Some(agent) = &self.agent {
+            return agent.call::<C>(node, &request);
+        }
+        match rpc::send::<C>(&self.client, &self.prefix, node, &request, wait).await {
+            Ok(answer) => answer.into_result(),
+            Err(rpc::CallError::NoResponders) => {
+                Err(format!("node {node} has no agent that answers calls"))
+            }
+            Err(rpc::CallError::TimedOut) => Err(format!(
+                "node {node} did not answer within {}s",
+                wait.as_secs()
+            )),
+            Err(rpc::CallError::Failed(err)) => {
+                Err(format!("call {} on node {node}: {err}", C::KIND))
+            }
         }
     }
 
@@ -359,6 +396,19 @@ pub mod fake {
         objects: Mutex<Vec<String>>,
     }
 
+    /// An empty reply to a call of `kind`.
+    fn empty_reply(kind: &str) -> Value {
+        use orbit_proto::rpc::kind;
+        match kind {
+            kind::PROCESS_LOGS => serde_json::json!({"unit": "unit", "output": ""}),
+            kind::TOOL_SCAN => serde_json::json!({"managers": []}),
+            kind::DATABASE_QUERY => {
+                serde_json::json!({"columns": [], "row_count": 0, "rows": [], "truncated": false})
+            }
+            _ => serde_json::json!({"tables": []}),
+        }
+    }
+
     impl Agent {
         pub fn new(answer: Answer) -> Arc<Self> {
             Arc::new(Self {
@@ -441,6 +491,39 @@ pub mod fake {
         /// Number of receipts currently waiting to be released.
         pub fn pending_count(&self) -> usize {
             self.pending.lock().unwrap().len()
+        }
+
+        /// Answers one call as the agent's call server does: opens it with the node's key and runs [`Answer`] on its kind
+        /// and params. A call takes no journal and is never held.
+        pub(super) fn call<C: orbit_proto::rpc::Call>(
+            &self,
+            node: &str,
+            request: &Order,
+        ) -> Result<C::Reply, String> {
+            let params = {
+                let keys = self.keys.lock().unwrap();
+                let key = keys.get(node).expect("the node has a seal key");
+                request
+                    .open(node, key)
+                    .expect("the call opens with the node's key")
+            };
+            self.wire.lock().unwrap().push(WireOrder {
+                node: node.to_owned(),
+                order: request.clone(),
+            });
+            let outcome = (self.answer)(&request.kind, &params);
+            self.runs.lock().unwrap().push(Run {
+                node: node.to_owned(),
+                order: request.id.clone(),
+                kind: request.kind.clone(),
+                params,
+            });
+            // An answer written for orders (`{}`, `{"state": ...}`) is no reply; the call then gets an empty one.
+            outcome.map(|output| {
+                serde_json::from_value(output)
+                    .or_else(|_| serde_json::from_value(empty_reply(&request.kind)))
+                    .unwrap_or_else(|err| panic!("no empty reply to {}: {err}", request.kind))
+            })
         }
 
         /// Takes one order; answers its result unless the agent holds receipts.

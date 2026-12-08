@@ -39,7 +39,9 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
         action::INSTANCE_RELEASE_READ => json!({
             "live": "2".repeat(40), "old": null, "address": "10.253.0.9", "artifact": "sha256:0",
         }),
-        action::PROCESS_LOGS | action::SCHEDULE_LOGS => json!({"unit": "u", "output": ""}),
+        orbit_proto::rpc::kind::PROCESS_LOGS | action::SCHEDULE_LOGS => {
+            json!({"unit": "u", "output": ""})
+        }
         _ => json!({"state": "active"}),
     })
 }
@@ -405,13 +407,17 @@ async fn process_and_schedule_changes_reach_the_live_release(app: Application) {
         action::PROCESS_CREATE,
         action::PROCESS_RESTART,
         action::SCHEDULE_ENABLE,
-        action::PROCESS_LOGS,
     ] {
         let sent = of(&runs, kind);
         assert_eq!(sent.len(), 1, "{kind}");
         assert_eq!(sent[0]["flavor"], "production", "{kind}");
         assert_eq!(sent[0]["instance_id"], id, "{kind}");
     }
+    // The logs call reads the live release.
+    let logs = of(&runs, orbit_proto::rpc::kind::PROCESS_LOGS);
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["production"], true);
+    assert_eq!(logs[0]["instance_id"], id);
     let updated = &of(&runs, action::PROCESS_CREATE)[0];
     assert_eq!(
         updated["command"],

@@ -602,16 +602,6 @@ pub struct DockerTarget {
     pub runtime: String,
 }
 
-/// Names a docker Process for `process.logs`.
-#[derive(Debug, Deserialize)]
-pub struct DockerLogs {
-    pub process_id: u64,
-    pub name: String,
-    /// Always `docker`.
-    pub runtime: String,
-    pub lines: u32,
-}
-
 fn container_name(
     prefix: &str,
     process_id: u64,
@@ -721,11 +711,14 @@ pub fn destroy(
 pub fn logs(
     engine: &dyn Engine,
     prefix: &str,
-    input: &DockerLogs,
+    input: &orbit_proto::rpc::ProcessLogs,
     max_lines: u32,
     max_bytes: usize,
-) -> Result<Value, ProcessError> {
-    let name = container_name(prefix, input.process_id, &input.name, &input.runtime)?;
+) -> Result<orbit_proto::rpc::ProcessLogsReply, ProcessError> {
+    if input.runtime != orbit_proto::rpc::ProcessRuntime::Docker {
+        return Err(invalid("runtime"));
+    }
+    let name = container_name(prefix, input.process_id, &input.name, "docker")?;
     if !(1..=max_lines).contains(&input.lines) {
         return Err(invalid("the line count is 1 to 1,000"));
     }
@@ -737,7 +730,10 @@ pub fn logs(
     let pieces = engine
         .logs(&name, input.lines as usize, max_bytes)
         .map_err(|code| failed_step("logs", code, logs_failed))?;
-    Ok(json!({"container": name, "output": newest_first(pieces, max_bytes)}))
+    Ok(orbit_proto::rpc::ProcessLogsReply {
+        output: newest_first(pieces, max_bytes),
+        unit: name,
+    })
 }
 
 /// Lines newest first, each cut line followed by the cut mark under its message, stopped after `max_bytes` bytes.
@@ -1403,11 +1399,13 @@ mod tests {
         };
         let world = Rc::new(World::default());
         let engine = Fake(world.clone());
-        let read = |lines| -> DockerLogs {
-            serde_json::from_value(
-                json!({"process_id": 7, "name": "redis", "runtime": "docker", "lines": lines}),
-            )
-            .unwrap()
+        let read = |lines| orbit_proto::rpc::ProcessLogs {
+            process_id: 7,
+            name: "redis".into(),
+            instance_id: None,
+            production: false,
+            runtime: orbit_proto::rpc::ProcessRuntime::Docker,
+            lines,
         };
         assert_eq!(
             logs(&engine, &prefix, &read(5), 1000, 1 << 20)
@@ -1432,14 +1430,14 @@ mod tests {
         ];
         let out = logs(&engine, &prefix, &read(2), 1000, 1 << 20).unwrap();
         assert_eq!(
-            out["output"],
+            out.output,
             format!(
                 "2026-12-07T10:00:03Z three\n2026-12-07T10:00:02Z long\n{}{MESSAGE_CUT}\n",
                 " ".repeat(21)
             )
         );
         let out = logs(&engine, &prefix, &read(3), 1000, 30).unwrap();
-        assert_eq!(out["output"], "2026-12-07T10:00:03Z three\n202");
+        assert_eq!(out.output, "2026-12-07T10:00:03Z three\n202");
         for bad in [0, 1001] {
             assert_eq!(
                 logs(&engine, &prefix, &read(bad), 1000, 1 << 20)

@@ -204,7 +204,8 @@ pub(super) async fn import(
             "The connection is not a PostgreSQL or MySQL database on an active Database server.",
         ));
     }
-    let mut params = super::sql::login(&d, &server)?;
+    let mut params = serde_json::to_value(super::sql::login(&d, &server)?)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
     ensure_no_running_server_op(server.id).await?;
     let hold = Hold::take(&d).ok_or_else(|| {
         ApiError::conflict(

@@ -279,9 +279,6 @@ pub mod action {
     pub const DATABASE_IMPORT: &str = "database.import";
     /// Params `{"import"}`. Answers `{"state": "running" | "finished" | "lost", "result"?}` for one import.
     pub const DATABASE_IMPORT_READ: &str = "database.import_read";
-    /// Params `{"mode": "query" | "tables" | "schema" | "describe", "address", "database", "username", "password", "sql"?,
-    /// "table"?}`. One bounded read-only read as the connection's login, in Orbit's result shape.
-    pub const DATABASE_READ: &str = "database.read";
     /// Params `{"address", "database", "username", "password", "sql"}`. One statement as the connection's login; answers
     /// `{"row_count", "truncated"}`.
     pub const DATABASE_WRITE: &str = "database.write";
@@ -380,8 +377,6 @@ pub mod action {
     pub const PROCESS_RESTART: &str = "process.restart";
     /// Params `{"process_id", "name"}`. Stops and deletes the Process's unit.
     pub const PROCESS_DESTROY: &str = "process.destroy";
-    /// Params `{"process_id", "name", "lines"}`. The unit's newest journal entries.
-    pub const PROCESS_LOGS: &str = "process.logs";
     /// Params `{"instance_id", "processes": [<process.create params>]}`. Installs an Instance's
     /// Processes in its container and removes every other Process unit the container holds.
     pub const PROCESS_INSTALL_INSTANCE_DEFINITIONS: &str = "process.install_instance_definitions";
@@ -447,8 +442,6 @@ pub mod action {
     pub const TOOL_APT_REPOSITORY_ADD: &str = "tool.apt_repository_add";
     /// Params `{"name"}`. Removes an apt repository's source, keyring, preference and login.
     pub const TOOL_APT_REPOSITORY_REMOVE: &str = "tool.apt_repository_remove";
-    /// No params. Each Tool Manager's installed packages, read from its state files.
-    pub const TOOL_SCAN: &str = "tool.scan";
     /// No params. Each Tool Manager's state on the node and whether the agent writes its packages.
     pub const TOOL_MANAGER_LIST: &str = "tool.manager_list";
     /// Params `{"address", "listen_port", "peers": [{"name", "public_key", "address"}], "dns": {"records",
@@ -479,7 +472,6 @@ pub mod action {
         DATABASE_SERVER_CLOSE,
         DATABASE_IMPORT,
         DATABASE_IMPORT_READ,
-        DATABASE_READ,
         DATABASE_WRITE,
         WEBSOCKET_APP_ROTATE,
         WEBSOCKET_RUNTIME_READ,
@@ -510,7 +502,6 @@ pub mod action {
         PROCESS_STOP,
         PROCESS_RESTART,
         PROCESS_DESTROY,
-        PROCESS_LOGS,
         PROCESS_INSTALL_INSTANCE_DEFINITIONS,
         SCHEDULE_CREATE,
         SCHEDULE_ENABLE,
@@ -533,7 +524,6 @@ pub mod action {
         TOOL_CONVERGE,
         TOOL_APT_REPOSITORY_ADD,
         TOOL_APT_REPOSITORY_REMOVE,
-        TOOL_SCAN,
         TOOL_MANAGER_LIST,
         VPN_CONVERGE,
         NODE_WIREGUARD_CONVERGE,

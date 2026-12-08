@@ -60,14 +60,7 @@ async fn keyed_raw(
     )
 }
 
-async fn operation_count() -> i64 {
-    db::sql("SELECT COUNT(*) FROM operations")
-        .unwrap()
-        .scalar()
-        .await
-        .unwrap()
-        .unwrap()
-}
+use crate::api::tests::operation_count;
 
 async fn setup_database_server() -> i64 {
     db::insert_node("db", "10.0.0.5", &["database".into()], Utc::now())
@@ -685,10 +678,22 @@ async fn duplicate_top_level_json_keys_conflict_with_valid_replay(app: Applicati
     }
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn query_string_and_dynamic_scopes_are_part_of_key_identity(app: Application) {
+/// A test Gateway whose fake agent answers every order and call.
+fn answering_agent() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|_, _| Ok(json!({})));
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = answering_agent)]
+async fn reads_take_no_key_and_writes_replay_or_conflict(app: Application) {
     let s = state(&app).await;
     setup_database_server().await;
+    let key = s.bus.agent().unwrap().seal_key("db");
+    db::record_seal_key("db", &key).await.unwrap();
     let id = ddb::insert_database(
         &ddb::NewDatabase {
             slug: "shop",
@@ -709,68 +714,29 @@ async fn query_string_and_dynamic_scopes_are_part_of_key_identity(app: Applicati
         .await
         .unwrap();
 
-    // GET /tables vs GET /tables?include=columns with the same key conflicts.
-    let (st, first) = keyed(
-        &s,
-        Method::GET,
+    // A read starts no Operation, so its key is never stored: each read answers again.
+    let before = operation_count().await;
+    for uri in [
         "/api/v1/database-connections/shop/tables",
-        "tables-k",
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::ACCEPTED, "{first}");
-    let (st, replay) = keyed(
-        &s,
-        Method::GET,
-        "/api/v1/database-connections/shop/tables",
-        "tables-k",
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::ACCEPTED, "{replay}");
-    assert_eq!(replay["data"]["id"], first["data"]["id"]);
-
-    let (st, conflict) = keyed(
-        &s,
-        Method::GET,
         "/api/v1/database-connections/shop/tables?include=columns",
-        "tables-k",
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
-    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
-    finished(&s, first["data"]["id"].as_str().unwrap()).await;
+    ] {
+        let (st, read) = keyed(&s, Method::GET, uri, "tables-k", None).await;
+        assert_eq!(st, StatusCode::OK, "{read}");
+    }
+    for sql in ["SELECT 1", "SELECT 2"] {
+        let (st, read) = keyed(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop/query",
+            "q-key",
+            Some(json!({"sql": sql})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{read}");
+    }
+    assert_eq!(operation_count().await, before);
 
-    // database:query switches scope between database.read and database.write based on `write`.
-    let (st, read_op) = keyed(
-        &s,
-        Method::POST,
-        "/api/v1/database-connections/shop/query",
-        "q-key",
-        Some(json!({"sql": "SELECT 1"})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::ACCEPTED, "{read_op}");
-    assert_eq!(read_op["data"]["kind"], "database.read");
-
-    // Different SQL under the same read key conflicts (secret verifier).
-    let (st, sql_conflict) = keyed(
-        &s,
-        Method::POST,
-        "/api/v1/database-connections/shop/query",
-        "q-key",
-        Some(json!({"sql": "SELECT 2"})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{sql_conflict}");
-    assert_eq!(
-        sql_conflict["error"]["code"],
-        "operation.idempotency_conflict"
-    );
-    finished(&s, read_op["data"]["id"].as_str().unwrap()).await;
-
-    // Same key with write: true is a distinct kind (database.write) and admits its own Operation.
+    // A write under the same key starts a database.write Operation; the same write replays it, another write conflicts.
     let (st, write_op) = keyed(
         &s,
         Method::POST,
@@ -781,7 +747,26 @@ async fn query_string_and_dynamic_scopes_are_part_of_key_identity(app: Applicati
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{write_op}");
     assert_eq!(write_op["data"]["kind"], "database.write");
-    assert_ne!(write_op["data"]["id"], read_op["data"]["id"]);
+    let (st, replay) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/shop/query",
+        "q-key",
+        Some(json!({"sql": "DELETE FROM items", "write": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], write_op["data"]["id"]);
+    let (st, conflict) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/shop/query",
+        "q-key",
+        Some(json!({"sql": "DELETE FROM other", "write": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
 }
 
 #[laravel::test(app = crate::app::testing)]

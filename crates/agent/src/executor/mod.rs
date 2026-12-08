@@ -1,4 +1,5 @@
-//! Carries out actions the Gateway sends over `<prefix>.agent.<node>.action`.
+//! Carries out the orders the Gateway sends on `<prefix>.agent.<node>.orders` ([`bus`]) and answers its calls on
+//! `<prefix>.agent.<node>.rpc` ([`calls`]).
 //!
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
@@ -6,6 +7,7 @@
 mod accounts;
 pub mod agent_install;
 pub mod bus;
+pub mod calls;
 mod converge;
 mod database;
 pub mod firewall;
@@ -85,8 +87,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_DESTROY => database::server_destroy(ctx, &req.params),
         action::DATABASE_IMPORT => database::import::start(ctx, &req.params),
         action::DATABASE_IMPORT_READ => database::import::read(ctx, &req.params),
-        action::DATABASE_READ => database::read::read(ctx, &req.params),
-        action::DATABASE_WRITE => database::read::write(ctx, &req.params),
+        action::DATABASE_WRITE => database::read::write(&req.params),
         action::WEBSOCKET_REGISTRY_APPLY => websocket::registry_apply(ctx, &req.params),
         action::WEBSOCKET_APP_ROTATE => websocket::app_rotate(ctx, &req.params),
         action::WEBSOCKET_RUNTIME_READ => websocket::runtime_read(ctx, &req.params),
@@ -116,7 +117,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::PROCESS_STOP => processes::stop_action(ctx, &req.params),
         action::PROCESS_RESTART => processes::restart_action(ctx, &req.params),
         action::PROCESS_DESTROY => processes::destroy_action(ctx, &req.params),
-        action::PROCESS_LOGS => processes::logs_action(ctx, &req.params),
         action::PROCESS_INSTALL_INSTANCE_DEFINITIONS => {
             processes::install_instance_definitions_action(ctx, &req.params)
         }
@@ -145,7 +145,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::TOOL_CONVERGE => tools::converge_action(ctx, &req.params),
         action::TOOL_APT_REPOSITORY_ADD => tools::apt_repository_add_action(ctx, &req.params),
         action::TOOL_APT_REPOSITORY_REMOVE => tools::apt_repository_remove_action(ctx, &req.params),
-        action::TOOL_SCAN => crate::observer::tool_scan(ctx, &req.params),
         action::TOOL_MANAGER_LIST => crate::observer::tool_manager_list(ctx, &req.params),
         action::VPN_CONVERGE => vpn::converge(ctx, &req.params),
         action::NODE_WIREGUARD_CONVERGE => vpn::node_converge(ctx, &req.params),
@@ -354,12 +353,8 @@ pub(crate) mod tests {
                 "params must hold only the import key",
             ),
             (
-                "database.read",
-                "params.address must be the server's private IPv4 address",
-            ),
-            (
                 "database.write",
-                "params.address must be the server's private IPv4 address",
+                "params must hold driver, address, port, database, username, password and sql",
             ),
             ("websocket.app_rotate", "params.check.app_id is required"),
         ] {
@@ -608,19 +603,6 @@ pub(crate) mod tests {
     fn ok_data_results_stay_intact_through_finalize() {
         let digest = "a".repeat(64);
         let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
-
-        // database.read keeps 64-hex Sanctum tokens intact.
-        let db = finalize(
-            Uuid::new_v4(),
-            action::DATABASE_READ,
-            Ok(json!({
-                "columns": ["token"],
-                "rows": [{"token": digest}],
-                "row_count": 1,
-                "truncated": false
-            })),
-        );
-        assert_eq!(db.output["rows"][0]["token"], digest);
 
         let ws = finalize(
             Uuid::new_v4(),

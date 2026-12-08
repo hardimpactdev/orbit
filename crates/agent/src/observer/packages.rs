@@ -4,6 +4,7 @@
 //! Ported from `apps/agent/src/packages.rs` (hardimpactdev/orbit `main`).
 
 use base64::Engine;
+use orbit_proto::rpc::{ManagerScan, ScanState, ToolScanReply};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -330,21 +331,26 @@ pub fn candidates(manager: &str, opt: &str) -> Vec<String> {
 
 /// `tool.scan`: each manager's installed packages, `scan_state` `complete`, or `not_observed` when its scope is absent.
 /// Reports packages; it registers nothing.
-pub fn scan(opt: &str) -> Value {
-    let managers: Vec<Value> = MANAGERS
+pub fn scan(opt: &str) -> ToolScanReply {
+    let managers = MANAGERS
         .iter()
-        .map(
-            |manager| match observe(manager, &candidates(manager, opt)) {
-                Some(mut data) => {
-                    data["manager"] = json!(manager);
-                    data["scan_state"] = json!("complete");
-                    data
-                }
-                None => json!({"manager": manager, "scan_state": "not_observed"}),
-            },
-        )
+        .map(|manager| {
+            let facts = observe(manager, &candidates(manager, opt));
+            ManagerScan {
+                manager: (*manager).to_owned(),
+                scan_state: if facts.is_some() {
+                    ScanState::Complete
+                } else {
+                    ScanState::NotObserved
+                },
+                facts: match facts {
+                    Some(Value::Object(facts)) => facts,
+                    _ => serde_json::Map::new(),
+                },
+            }
+        })
         .collect();
-    json!({ "managers": managers })
+    ToolScanReply { managers }
 }
 
 /// `tool.manager_list`: each manager, `active` when its scope is on the node and `uninstalled` otherwise, and whether
@@ -569,7 +575,7 @@ mod tests {
         )
         .unwrap();
         let opt_text = opt.to_string_lossy().into_owned();
-        let scan = scan(&opt_text);
+        let scan = serde_json::to_value(scan(&opt_text)).unwrap();
         let managers = scan["managers"].as_array().unwrap();
         let names: Vec<_> = managers.iter().map(|m| m["manager"].clone()).collect();
         assert_eq!(

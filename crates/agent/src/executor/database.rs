@@ -2110,9 +2110,7 @@ mod tests {
         eprintln!("[mysql] database.create ok + conflict guard verified");
 
         // 3. database.write and database.read (tables, schema, query, write_required refusal).
-        let w1 = read::write(
-            &ctx,
-            &json!({
+        let w1 = read::write(&json!({
                 "driver": "mysql",
                 "address": address.to_string(),
                 "port": port,
@@ -2124,95 +2122,77 @@ mod tests {
         )
         .expect("create table");
         assert_eq!(w1["truncated"], false);
-        let w2 = read::write(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "shop_app",
-                "password": owner_pw,
-                "sql": "INSERT INTO items (name) VALUES ('alpha'), ('beta')",
-            }),
-        )
+        let w2 = read::write(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "shop_app",
+            "password": owner_pw,
+            "sql": "INSERT INTO items (name) VALUES ('alpha'), ('beta')",
+        }))
         .expect("insert rows");
         assert_eq!(w2["row_count"], 2);
-        let tables = read::read(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "shop_app",
-                "password": owner_pw,
-                "mode": "tables",
-            }),
-        )
+        let tables = read::read_json(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "shop_app",
+            "password": owner_pw,
+            "mode": "tables",
+        }))
         .expect("tables");
         assert_eq!(tables["tables"], json!(["items"]));
-        let schema = read::read(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "shop_app",
-                "password": owner_pw,
-                "mode": "schema",
-            }),
-        )
+        let schema = read::read_json(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "shop_app",
+            "password": owner_pw,
+            "mode": "schema",
+        }))
         .expect("schema");
         assert_eq!(schema["tables"][0]["name"], "items");
-        let queried = read::read(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "shop_app",
-                "password": owner_pw,
-                "mode": "query",
-                "sql": "SELECT id, name FROM items ORDER BY id",
-            }),
-        )
+        let queried = read::read_json(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "shop_app",
+            "password": owner_pw,
+            "mode": "query",
+            "sql": "SELECT id, name FROM items ORDER BY id",
+        }))
         .expect("select query");
         assert_eq!(queried["row_count"], 2);
         assert_eq!(queried["rows"][0]["name"], "alpha");
-        let read_write_refused = read::read(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "shop_app",
-                "password": owner_pw,
-                "mode": "query",
-                "sql": "DELETE FROM items",
-            }),
-        )
+        let read_write_refused = read::read_json(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "shop_app",
+            "password": owner_pw,
+            "mode": "query",
+            "sql": "DELETE FROM items",
+        }))
         .unwrap_err();
         assert!(
             read_write_refused.starts_with("database.write_required:"),
             "{read_write_refused}"
         );
         // 3b. Valid quoted semicolons/dashes succeed; stacked statements are refused on both write and read.
-        let w_quoted = read::write(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "shop_app",
-                "password": owner_pw,
-                "sql": "INSERT INTO items (name) VALUES ('a--b;c')",
-            }),
-        )
+        let w_quoted = read::write(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "shop_app",
+            "password": owner_pw,
+            "sql": "INSERT INTO items (name) VALUES ('a--b;c')",
+        }))
         .expect("quoted semicolons and dashes must be allowed");
         assert_eq!(w_quoted["row_count"], 1);
         for stacked in [
@@ -2220,56 +2200,47 @@ mod tests {
             r"INSERT INTO items (name) VALUES ('x\''); DROP TABLE items",
             "INSERT INTO items (name) VALUES ('x'); DROP TABLE items",
         ] {
-            let err = read::write(
-                &ctx,
-                &json!({
-                    "driver": "mysql",
-                    "address": address.to_string(),
-                    "port": port,
-                    "database": "shop_app",
-                    "username": "shop_app",
-                    "password": owner_pw,
-                    "sql": stacked,
-                }),
-            )
+            let err = read::write(&json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "sql": stacked,
+            }))
             .unwrap_err();
             assert!(
                 err.starts_with("database.sql_multiple_statements:"),
                 "{stacked} -> {err}"
             );
         }
-        let read_stacked = read::read(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "shop_app",
-                "password": owner_pw,
-                "mode": "query",
-                "sql": "SELECT 1; SELECT 2",
-            }),
-        )
+        let read_stacked = read::read_json(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "shop_app",
+            "password": owner_pw,
+            "mode": "query",
+            "sql": "SELECT 1; SELECT 2",
+        }))
         .unwrap_err();
         assert!(
             read_stacked.starts_with("database.sql_multiple_statements:"),
             "{read_stacked}"
         );
         // SHOW TABLES exercises MySQL 1295 ER_UNSUPPORTED_PS safe fallback in read::read.
-        let show_tables = read::read(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "shop_app",
-                "password": owner_pw,
-                "mode": "query",
-                "sql": "SHOW TABLES",
-            }),
-        )
+        let show_tables = read::read_json(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "shop_app",
+            "password": owner_pw,
+            "mode": "query",
+            "sql": "SHOW TABLES",
+        }))
         .expect("SHOW TABLES read");
         assert_eq!(show_tables["row_count"], 1);
         eprintln!("[mysql] read/write/tables/schema + stacked-statement refusal ok");
@@ -2313,34 +2284,28 @@ mod tests {
         .expect("mysql read_write user");
         assert_eq!(rw["login_checked"], true);
         // Reader reads, cannot write.
-        let ro_read = read::read(
-            &ctx,
-            &json!({
+        let ro_read = read::read_json(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "reader",
+            "password": "reader-pw-1",
+            "mode": "query",
+            "sql": "SELECT COUNT(*) AS n FROM items",
+        }))
+        .expect("reader select");
+        assert_eq!(ro_read["rows"][0]["n"], "3");
+        assert!(
+            read::write(&json!({
                 "driver": "mysql",
                 "address": address.to_string(),
                 "port": port,
                 "database": "shop_app",
                 "username": "reader",
                 "password": "reader-pw-1",
-                "mode": "query",
-                "sql": "SELECT COUNT(*) AS n FROM items",
-            }),
-        )
-        .expect("reader select");
-        assert_eq!(ro_read["rows"][0]["n"], "3");
-        assert!(
-            read::write(
-                &ctx,
-                &json!({
-                    "driver": "mysql",
-                    "address": address.to_string(),
-                    "port": port,
-                    "database": "shop_app",
-                    "username": "reader",
-                    "password": "reader-pw-1",
-                    "sql": "INSERT INTO items (name) VALUES ('nope')",
-                }),
-            )
+                "sql": "INSERT INTO items (name) VALUES ('nope')",
+            }),)
             .is_err()
         );
         // Replication user refused on MySQL.
@@ -2420,19 +2385,16 @@ mod tests {
         )
         .expect("retry wedged locked user with same attempt");
         assert_eq!(wedged_ok["login_checked"], true);
-        let wedged_read = read::read(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "wedged",
-                "password": "wedged-pw-2",
-                "mode": "query",
-                "sql": "SELECT COUNT(*) AS n FROM items",
-            }),
-        )
+        let wedged_read = read::read_json(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "wedged",
+            "password": "wedged-pw-2",
+            "mode": "query",
+            "sql": "SELECT COUNT(*) AS n FROM items",
+        }))
         .expect("wedged user reads after retry unlock");
         assert_eq!(wedged_read["rows"][0]["n"], "3");
         eprintln!("[mysql] database_user.create (ro/rw/replication-refusal + locked retry) ok");
@@ -2477,19 +2439,16 @@ mod tests {
             !envs_recreated.iter().any(|k| k == "MYSQL_ROOT_PASSWORD"),
             "recreated container must not carry MYSQL_ROOT_PASSWORD: {envs_recreated:?}"
         );
-        let survived = read::read(
-            &ctx,
-            &json!({
-                "driver": "mysql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "shop_app",
-                "username": "shop_app",
-                "password": owner_pw,
-                "mode": "query",
-                "sql": "SELECT COUNT(*) AS n FROM items",
-            }),
-        )
+        let survived = read::read_json(&json!({
+            "driver": "mysql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "shop_app",
+            "username": "shop_app",
+            "password": owner_pw,
+            "mode": "query",
+            "sql": "SELECT COUNT(*) AS n FROM items",
+        }))
         .expect("data survived same-slug recreate");
         assert_eq!(survived["rows"][0]["n"], "3");
         eprintln!("[mysql] same-slug re-create password reset + data preservation ok");

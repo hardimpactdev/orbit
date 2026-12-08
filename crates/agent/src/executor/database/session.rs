@@ -176,9 +176,14 @@ impl Admin {
 /// The server's address from `params.address`: the node's private IPv4 address the server publishes
 /// on, as the Gateway recorded it at `database_server.create`. The server never publishes on 127.0.0.1.
 pub fn address(params: &serde_json::Value) -> Result<Ipv4Addr, String> {
-    params["address"]
-        .as_str()
-        .and_then(|a| a.parse().ok())
+    private_address(params["address"].as_str().unwrap_or_default())
+}
+
+/// `address` as the server's private IPv4 address ([`address`]).
+pub fn private_address(address: &str) -> Result<Ipv4Addr, String> {
+    address
+        .parse()
+        .ok()
         .filter(Ipv4Addr::is_private)
         .ok_or_else(|| "params.address must be the server's private IPv4 address".into())
 }

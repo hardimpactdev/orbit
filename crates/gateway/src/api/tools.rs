@@ -836,7 +836,14 @@ async fn scan(
     query: Result<Query<NodeQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
-    ask(&state, &q.node, action::TOOL_SCAN, "tool.scan_failed").await
+    require_node(&q.node).await?;
+    super::require_named_node_online(&state, &q.node, "node.unavailable").await?;
+    let scan = operations::call(&state, &q.node, &orbit_proto::rpc::ToolScan {})
+        .await
+        .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, "tool.scan_failed", m))?;
+    let mut out = json!(scan);
+    out["node"] = json!(q.node);
+    Ok(data(out))
 }
 
 /// tool:manager:list: each Tool Manager's state on the node and whether Orbit writes its packages.

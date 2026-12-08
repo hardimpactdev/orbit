@@ -160,6 +160,16 @@ async fn heartbeat(node: &str) {
 }
 
 /// Polls operation:show until the Operation leaves `running`.
+/// How many Operations the Gateway recorded.
+pub(crate) async fn operation_count() -> i64 {
+    db::sql("SELECT COUNT(*) FROM operations")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 pub(crate) async fn finished(state: &TestState, id: &str) -> Value {
     for _ in 0..100 {
         let (_, body) = call(

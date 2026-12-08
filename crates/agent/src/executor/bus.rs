@@ -67,8 +67,7 @@ impl Running {
 }
 
 /// Pulls and runs orders until the connection ends.
-pub async fn run(bus: Bus, ctx: Context) -> anyhow::Result<()> {
-    let ctx = Arc::new(ctx);
+pub async fn run(bus: Bus, ctx: Arc<Context>) -> anyhow::Result<()> {
     let js = jetstream::new(bus.client.clone());
     let consumer_name = stream::node_consumer(&bus.node);
     let orders = stream::orders(&bus.prefix);

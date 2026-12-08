@@ -21,7 +21,7 @@ pub mod transfer;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use chrono::{DateTime, Utc};
-use orbit_proto::{Order, ROLES, action};
+use orbit_proto::{Order, ROLES, action, rpc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -69,7 +69,7 @@ pub const RELEASE_ENVIRONMENT_MARGIN: Duration = Duration::from_secs(2 * 60);
 /// without the password.
 pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// How long the Gateway waits for `database.read`, `database.write` and `database.import`: a login,
+/// How long the Gateway waits for a database read (a call), `database.write` and `database.import`: a login,
 /// a statement at its 25 s limit with its session setup, prepare and rollback, or an import's 20 s
 /// start.
 pub const DATABASE_SQL_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -140,9 +140,7 @@ pub fn action_timeout(kind: &str) -> Duration {
             ATTACH_ACTION_TIMEOUT
         }
         action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
-        action::DATABASE_READ | action::DATABASE_WRITE | action::DATABASE_IMPORT => {
-            DATABASE_SQL_ACTION_TIMEOUT
-        }
+        action::DATABASE_WRITE | action::DATABASE_IMPORT => DATABASE_SQL_ACTION_TIMEOUT,
         action::DATABASE_USER_CREATE => DATABASE_USER_ACTION_TIMEOUT,
         action::DATABASE_SERVER_DESTROY | action::DATABASE_SERVER_CLOSE => {
             DATABASE_SERVER_CHANGE_ACTION_TIMEOUT
@@ -152,6 +150,17 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::DATABASE_TEST_CLEAN
         | action::DATABASE_DESTROY => database_pool_timeout(1),
         action::WEBSOCKET_REGISTRY_APPLY => REGISTRY_ACTION_TIMEOUT,
+        _ => ACTION_TIMEOUT,
+    }
+}
+
+/// How long the Gateway waits for the answer to a call ([`orbit_proto::rpc`]): a database read as long as a
+/// `database.write`, everything else [`ACTION_TIMEOUT`].
+pub fn call_timeout(kind: &str) -> Duration {
+    match kind {
+        rpc::kind::DATABASE_TABLES | rpc::kind::DATABASE_SCHEMA | rpc::kind::DATABASE_QUERY => {
+            DATABASE_SQL_ACTION_TIMEOUT
+        }
         _ => ACTION_TIMEOUT,
     }
 }
@@ -1135,6 +1144,28 @@ pub async fn send_actions(
     .await
 }
 
+/// Asks `node` one call ([`orbit_proto::rpc`]) and returns its reply, within [`call_timeout`]. The call is sealed to the
+/// node's key, as an order is.
+pub async fn call<C: rpc::Call>(
+    state: &AppState,
+    node: &str,
+    call: &C,
+) -> Result<C::Reply, String> {
+    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
+        None => return Err(format!("node {node} not found")),
+        Some(None) => {
+            return Err(format!(
+                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+            ));
+        }
+        Some(Some(key)) => key,
+    };
+    state
+        .bus
+        .call(node, &recipient, call, call_timeout(C::KIND))
+        .await
+}
+
 /// Sends one action as order `id` ([`step_order_id`]) and returns its output.
 pub(crate) async fn send_order(
     state: &AppState,
@@ -1195,7 +1226,10 @@ mod tests {
             l::VALKEY_IO * 14 + l::CONTAINER_COMMAND + l::SERVER_READY + l::VALKEY_ACL_SETTLE;
         match kind {
             // Session setup, BEGIN, prepare, the statement and the rollback.
-            action::DATABASE_READ | action::DATABASE_WRITE => sql(1, 5, l::SQL_STATEMENT),
+            rpc::kind::DATABASE_TABLES
+            | rpc::kind::DATABASE_SCHEMA
+            | rpc::kind::DATABASE_QUERY
+            | action::DATABASE_WRITE => sql(1, 5, l::SQL_STATEMENT),
             action::DATABASE_IMPORT => l::IMPORT_START,
             // Admin login, wrong-password probe and the user's own login; role, grants, checks.
             action::DATABASE_USER_CREATE => sql(3, 16, l::ADMIN_STATEMENT),
@@ -1217,7 +1251,13 @@ mod tests {
     #[test]
     fn every_database_action_waits_longer_than_the_agent_can_take() {
         for kind in [
-            action::DATABASE_READ,
+            rpc::kind::DATABASE_TABLES,
+            rpc::kind::DATABASE_SCHEMA,
+            rpc::kind::DATABASE_QUERY,
+        ] {
+            assert!(call_timeout(kind) > database_worst_case(kind, 1), "{kind}");
+        }
+        for kind in [
             action::DATABASE_WRITE,
             action::DATABASE_IMPORT,
             action::DATABASE_USER_CREATE,
@@ -1370,36 +1410,6 @@ mod tests {
     }
 
     #[test]
-    fn conclude_preserves_database_read_tokens() {
-        let sanctum_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let mut db_op = Operation {
-            id: Uuid::new_v4(),
-            kind: "database.read".into(),
-            node: "db".into(),
-            input: json!({"slug": "shop", "database": "shop", "mode": "query"}),
-            status: Status::Running,
-            result: None,
-            error: None,
-            created_at: Utc::now(),
-            finished_at: None,
-        };
-        conclude(
-            &mut db_op,
-            Ok(json!({
-                "columns": ["token"],
-                "rows": [{"token": sanctum_hash}],
-                "row_count": 1,
-                "truncated": false
-            })),
-        );
-        assert_eq!(db_op.status, Status::Succeeded);
-        assert_eq!(
-            db_op.result.as_ref().unwrap()["rows"][0]["token"],
-            sanctum_hash
-        );
-    }
-
-    #[test]
     fn node_setup_names_the_login_user_and_the_gateways_key() {
         assert_eq!(
             node_setup_params("nckrtl", "ssh-ed25519 AAAA", false),
@@ -1460,7 +1470,7 @@ mod tests {
             action_timeout(action::PROCESS_RESTART),
             PROCESS_ACTION_TIMEOUT
         );
-        assert_eq!(action_timeout(action::PROCESS_LOGS), ACTION_TIMEOUT);
+        assert_eq!(call_timeout(rpc::kind::PROCESS_LOGS), ACTION_TIMEOUT);
         assert_eq!(
             action_timeout(action::PROCESS_UPDATE),
             DOCKER_PROCESS_ACTION_TIMEOUT
@@ -1681,7 +1691,6 @@ mod resume_tests {
                        "replication": false, "attempt": "a"}),
             ),
             ("database.create", json!({"server_id": 1, "slug": "shop"})),
-            ("database.read", json!({"slug": "shop", "database": "shop"})),
             ("route.create", json!({"route_id": 1})),
             (
                 "websocket.app_rotate",

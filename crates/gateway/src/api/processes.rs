@@ -1102,20 +1102,28 @@ async fn logs(
         )
         .await;
     }
-    let out = operations::send_action(&state, &p.node, action::PROCESS_LOGS, {
-        let mut params = jobs::placed(jobs::target(&p), at);
-        params["lines"] = json!(lines);
-        params
-    })
-    .await
-    .map_err(|m| {
-        if m.starts_with("process.target_inactive") {
-            ApiError::conflict("process.target_inactive", m)
+    let call = orbit_proto::rpc::ProcessLogs {
+        process_id: p.id.unsigned_abs(),
+        name: p.name.clone(),
+        instance_id: p.instance_id.map(i64::unsigned_abs),
+        production: at == jobs::Placement::Live,
+        runtime: if p.runtime == "docker" {
+            orbit_proto::rpc::ProcessRuntime::Docker
         } else {
-            ApiError::new(StatusCode::BAD_GATEWAY, "process.logs_failed", m)
-        }
-    })?;
-    let text = redact::log_text(out["output"].as_str().unwrap_or_default(), &values);
+            orbit_proto::rpc::ProcessRuntime::Systemd
+        },
+        lines,
+    };
+    let out = operations::call(&state, &p.node, &call)
+        .await
+        .map_err(|m| {
+            if m.starts_with("process.target_inactive") {
+                ApiError::conflict("process.target_inactive", m)
+            } else {
+                ApiError::new(StatusCode::BAD_GATEWAY, "process.logs_failed", m)
+            }
+        })?;
+    let text = redact::log_text(&out.output, &values);
     Ok(data(json!({"id": p.id, "name": p.name, "lines": lines, "logs": text})).into_response())
 }
 

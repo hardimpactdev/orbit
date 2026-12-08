@@ -123,13 +123,12 @@ mod tests {
         ] {
             assert_eq!(instance_of(kind, &i), Some(7), "{kind}");
         }
-        assert_eq!(instance_of(action::SCHEDULE_LOGS, &i), None);
         // A node's own Process and a read hold nothing.
         assert_eq!(
             instance_of(action::PROCESS_CREATE, &json!({"process_id": 3})),
             None
         );
-        assert_eq!(instance_of(action::PROCESS_LOGS, &i), None);
+        assert_eq!(instance_of(action::SCHEDULE_LOGS, &i), None);
         assert_eq!(instance_of(action::INSTANCE_LOGS, &i), None);
     }
 

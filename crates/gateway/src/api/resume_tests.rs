@@ -2037,7 +2037,15 @@ fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
         ];
 
         for (method, uri, body) in calls {
+            // A read answers at once and starts no Operation.
+            let read = uri.ends_with("/tables")
+                || (uri.ends_with("/query")
+                    && body.as_ref().is_some_and(|b| b.get("write").is_none()));
             let (status, res) = call(&state, method, &uri, body).await;
+            if read {
+                assert_eq!(status, StatusCode::OK, "{uri}: {res}");
+                continue;
+            }
             assert_eq!(status, StatusCode::ACCEPTED, "{uri}: {res}");
             let id = res["data"]["id"].as_str().unwrap();
             let done = finished(&state, id).await;

@@ -56,15 +56,17 @@ const WEBSOCKET_CONFLICT_MESSAGE: &str =
 pub(crate) enum Scope {
     /// One fixed Operation kind for the endpoint.
     Fixed(&'static str),
-    /// `POST /api/v1/database-connections/{}/query`: `write` truthy -> `database.write`, else `database.read`.
+    /// `POST /api/v1/database-connections/{}/query`: `write` truthy -> `database.write`; a read starts no Operation and
+    /// takes no key.
     DatabaseQuery,
     /// `POST /api/v1/nodes/{}/firewall-rules`: `action == "deny"` -> `firewall.deny`, else `firewall.allow`.
     FirewallRule,
 }
 
 impl Scope {
-    fn resolve(self, parsed_body: Option<&Value>) -> &'static str {
-        match self {
+    /// The Operation kind the request starts, or None when it starts none.
+    fn resolve(self, parsed_body: Option<&Value>) -> Option<&'static str> {
+        Some(match self {
             Self::Fixed(kind) => kind,
             Self::DatabaseQuery => {
                 let write = parsed_body
@@ -75,11 +77,10 @@ impl Scope {
                             || w.as_i64() == Some(1)
                             || w.as_str() == Some("1")
                     });
-                if write {
-                    "database.write"
-                } else {
-                    "database.read"
+                if !write {
+                    return None;
                 }
+                "database.write"
             }
             Self::FirewallRule => {
                 let deny = parsed_body
@@ -93,7 +94,7 @@ impl Scope {
                     "firewall.allow"
                 }
             }
-        }
+        })
     }
 }
 
@@ -255,11 +256,6 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/database-connections/{}/users",
         "database_user.create",
         &["password"],
-    ),
-    endpoint(
-        "GET",
-        "/api/v1/database-connections/{}/tables",
-        "database.read",
     ),
     Endpoint {
         method: "POST",
@@ -721,7 +717,9 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
     } else {
         decode_unique_json(&bytes)
     };
-    let scope = endpoint.scope.resolve(parsed.as_ref());
+    let Some(scope) = endpoint.scope.resolve(parsed.as_ref()) else {
+        return next.run(Request::from_http(http)).await;
+    };
     let (fingerprint, secret_verifier) =
         request_fingerprints(endpoint, &target, &query, &bytes, parsed.as_ref());
 
@@ -787,7 +785,9 @@ async fn handle_streaming(
     target: BTreeMap<String, String>,
     query: Vec<(String, String)>,
 ) -> laravel::http::Response {
-    let scope = endpoint.scope.resolve(None);
+    let Some(scope) = endpoint.scope.resolve(None) else {
+        return next.run(Request::from_http(http)).await;
+    };
     let _guard = acquire_key(&caller, &key).await;
 
     match idb::find(&caller, scope, &key).await {

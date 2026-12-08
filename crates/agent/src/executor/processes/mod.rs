@@ -30,6 +30,8 @@ use std::{collections::BTreeMap, path::Path};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use orbit_proto::rpc::{ProcessLogs, ProcessLogsReply, ProcessRuntime};
+
 use super::Context;
 use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
 use super::roles::{instances, runtime};
@@ -560,39 +562,27 @@ fn remove_with_environment<P: Programs, F: Files>(
     Ok(removed)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct LogsInput {
-    #[serde(default)]
-    pub instance_id: Option<u64>,
-    pub process_id: u64,
-    pub name: String,
-    pub lines: u32,
-}
-
-/// Params [`LogsInput`]. The unit's newest `lines` journal entries, newest first, at most
-/// [`MAX_LOG_BYTES`].
-pub fn logs_action(ctx: &Context, params: &Value) -> Result<Value, String> {
-    if docker::is_docker(params) {
-        let input: docker::DockerLogs = parse(params)?;
+/// `process.logs` (a call, [`orbit_proto::rpc::ProcessLogs`]): the unit's newest `lines` journal entries, or a docker
+/// Process's container log, newest first, at most [`MAX_LOG_BYTES`].
+pub fn logs_call(ctx: &Context, call: &ProcessLogs) -> Result<ProcessLogsReply, String> {
+    if call.runtime == ProcessRuntime::Docker {
         return docker::logs(
             &docker::Docker,
             &ctx.roles.prefix,
-            &input,
+            call,
             MAX_LOG_LINES,
             MAX_LOG_BYTES,
         )
         .map_err(|e| e.to_string());
     }
-    let (production, params) = production(params)?;
-    let input: LogsInput = parse(&params)?;
-    let at = Where::of(input.instance_id, production)?;
-    on_target!(ctx, at, node => logs(&mut node, &input).map_err(|e| e.to_string()))
+    let at = Where::of(call.instance_id, call.production)?;
+    on_target!(ctx, at, node => logs(&mut node, call).map_err(|e| e.to_string()))
 }
 
 fn logs<P: Programs, F: Files>(
     node: &mut Node<P, F>,
-    input: &LogsInput,
-) -> Result<Value, ProcessError> {
+    input: &ProcessLogs,
+) -> Result<ProcessLogsReply, ProcessError> {
     let unit = unit_name(&node.prefix, input.process_id, &input.name)?;
     if !(1..=MAX_LOG_LINES).contains(&input.lines) {
         return Err(invalid("the line count is 1 to 1,000"));
@@ -605,7 +595,10 @@ fn logs<P: Programs, F: Files>(
     let command = node.programs.journalctl();
     let bytes = journal::read_newest_with(command, &unit, input.lines as usize, MAX_LOG_BYTES)
         .map_err(|e| logs_failed("logs".into(), Output::io(&e)))?;
-    Ok(json!({"unit": unit, "output": String::from_utf8_lossy(&bytes)}))
+    Ok(ProcessLogsReply {
+        output: String::from_utf8_lossy(&bytes).into_owned(),
+        unit,
+    })
 }
 
 /// The journal unit of Process `process_id` named `name`, when this node has it and it carries the Process's marker:
@@ -1372,8 +1365,10 @@ mod tests {
     #[test]
     fn logs_check_the_line_count_and_the_unit() {
         let mut s = sandbox();
-        let read = |lines| LogsInput {
+        let read = |lines| ProcessLogs {
             instance_id: None,
+            production: false,
+            runtime: ProcessRuntime::Systemd,
             process_id: 5,
             name: "web".into(),
             lines,
@@ -1396,7 +1391,8 @@ mod tests {
         )
         .unwrap();
         let out = logs(&mut s.node, &read(10)).unwrap();
-        assert_eq!(out["output"], "");
+        assert_eq!(out.output, "");
+        assert_eq!(out.unit, "orbit-process-5-web.service");
     }
 
     #[test]
@@ -1509,15 +1505,17 @@ mod tests {
             sleep(Duration::from_secs(2));
             let out = logs(
                 node,
-                &LogsInput {
+                &ProcessLogs {
                     instance_id: None,
+                    production: false,
+                    runtime: ProcessRuntime::Systemd,
                     process_id: 41,
                     name: "worker".into(),
                     lines: 20,
                 },
             )
             .unwrap();
-            out["output"].as_str().unwrap().to_owned()
+            out.output
         };
         let show_env = |label: &str| {
             let files = fs::read_dir(format!("{env_dir}/41"))

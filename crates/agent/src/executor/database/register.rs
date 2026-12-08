@@ -1179,19 +1179,16 @@ mod tests {
         assert!(err.starts_with("database.name_conflict:"), "{err}");
 
         // Pre-existing row survived untouched and database.read reads it as existing_owner.
-        let read_out = read::read(
-            &ctx,
-            &json!({
-                "driver": "pgsql",
-                "address": address.to_string(),
-                "port": port,
-                "database": "existing_app",
-                "username": "existing_owner",
-                "password": existing_pw,
-                "mode": "query",
-                "sql": "SELECT name FROM widgets WHERE id = 1",
-            }),
-        )
+        let read_out = read::read_json(&json!({
+            "driver": "pgsql",
+            "address": address.to_string(),
+            "port": port,
+            "database": "existing_app",
+            "username": "existing_owner",
+            "password": existing_pw,
+            "mode": "query",
+            "sql": "SELECT name FROM widgets WHERE id = 1",
+        }))
         .expect("read registered db");
         assert_eq!(read_out["rows"][0]["name"], "kept-across-register");
 

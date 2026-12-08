@@ -1,5 +1,5 @@
-//! Reports node state and events to the Gateway: the heartbeat, and read-only facts the Gateway asks for through
-//! actions (`tool.scan`, `tool.manager_list`).
+//! Reports node state and events to the Gateway: the heartbeat, and read-only facts the Gateway asks for through a call
+//! (`tool.scan`) or an action (`tool.manager_list`).
 
 pub mod packages;
 pub mod schedule_runs;
@@ -25,10 +25,9 @@ fn no_params(kind: &str, params: &Value) -> Result<(), String> {
     }
 }
 
-/// `tool.scan`.
-pub fn tool_scan(ctx: &Context, params: &Value) -> Result<Value, String> {
-    no_params("tool", params)?;
-    Ok(packages::scan(&ctx.roles.opt()))
+/// `tool.scan` (a call, [`orbit_proto::rpc::ToolScan`]).
+pub fn tool_scan(ctx: &Context) -> orbit_proto::rpc::ToolScanReply {
+    packages::scan(&ctx.roles.opt())
 }
 
 /// `tool.manager_list`.

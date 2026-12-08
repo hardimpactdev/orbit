@@ -861,7 +861,6 @@ pub(super) const DEBUG_ACTIONS: &[&str] = &[
     action::SCHEDULE_ENABLE,
     action::SCHEDULE_DISABLE,
     action::SCHEDULE_RUN,
-    action::TOOL_SCAN,
     action::TOOL_MANAGER_LIST,
 ];
 
