@@ -27,8 +27,6 @@ pub(crate) mod websockets;
 #[cfg(test)]
 mod conn_tests;
 #[cfg(test)]
-mod dev_render_tests;
-#[cfg(test)]
 mod idempotency_tests;
 #[cfg(test)]
 mod resume_tests;

@@ -463,13 +463,16 @@ mod tests {
         ("record_route_updated", "AFTER UPDATE ON routes"),
     ];
 
-    /// As the earlier chain left a database: its extra columns, its record event outbox and triggers, its tables for
-    /// running Operations' secrets and plans and for Caddy adoptions, no Fleet Root CA tables, and its migration records
-    /// in place of the schema's.
+    /// As the earlier chain left a database: its extra columns (dev-server bookkeeping too), its record event outbox and
+    /// triggers, its tables for running Operations' secrets and plans and for Caddy adoptions, no Fleet Root CA tables,
+    /// and its migration records in place of the schema's.
     async fn as_the_earlier_chain_left_it(names: &[&str]) {
         let mut statements = vec![
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
+            "ALTER TABLE routes ADD COLUMN published_vite TEXT".to_owned(),
+            "ALTER TABLE routes ADD COLUMN published_vite_known INTEGER NOT NULL DEFAULT 0".to_owned(),
+            "ALTER TABLE processes ADD COLUMN rendered_projection TEXT".to_owned(),
             "CREATE TABLE record_events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL,
                 record_id TEXT NOT NULL, snapshot TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
                 .to_owned(),
@@ -529,7 +532,8 @@ mod tests {
     }
 
     /// A database every earlier migration ran on is taken as the schema: it keeps its rows, loses the columns and
-    /// tables nothing reads (the heartbeat column `last_seen` too), and records only the schema migration.
+    /// tables nothing reads (the heartbeat column `last_seen` and the dev-server bookkeeping too), and records only the
+    /// schema migration.
     #[test]
     fn a_database_the_earlier_chain_built_is_adopted() {
         let (dir, app) = scratch("adopt");

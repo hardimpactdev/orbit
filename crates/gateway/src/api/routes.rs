@@ -26,7 +26,6 @@ use super::{
     ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, optional_json, page,
     page_limit,
 };
-use crate::locks::{Key, ResourceKind};
 use crate::{
     AppState,
     db::{
@@ -1089,20 +1088,16 @@ async fn record_step_in_tx(step: &str, result: &Value, now: DateTime<Utc>) -> db
     Ok(())
 }
 
-/// Writes the stored `APP_URL` to Instance `id`'s `.env` (and re-projects/restarts any dev-server
-/// preset Processes on a development Instance so allowed hosts and dev-server origins follow the
-/// new domain): the line itself on an active development Instance, the whole `.env` of a
-/// production Instance's live release. `false` when the Instance has nothing to write to now (not
-/// active, asleep, or no live release); its next deploy or `env:sync` writes the stored value.
+/// Writes the stored `APP_URL` to Instance `id`'s `.env` (and, on a development Instance, its container's
+/// `instance.env`, restarting its running dev servers): the line itself on an active development Instance, the whole
+/// `.env` of a production Instance's live release. `false` when the Instance has nothing to write to now (not active,
+/// asleep, or no live release); its next deploy, `env:sync` or wake writes the stored value.
 async fn write_app_url(state: &AppState, id: i64) -> Result<bool, String> {
     use crate::db::instances as idb;
     let Some(i) = idb::get(id).await.map_err(db_err)? else {
         return Ok(false);
     };
     if i.status != idb::status::ACTIVE || (!i.is_production() && i.power != idb::power::AWAKE) {
-        if !i.is_production() {
-            operations::processes::sync_dev_server_environment(state, id, "dev-server-env").await?;
-        }
         return Ok(false);
     }
     if i.is_production() {
@@ -1113,7 +1108,7 @@ async fn write_app_url(state: &AppState, id: i64) -> Result<bool, String> {
     } else {
         let keys = vec!["APP_URL".to_owned()];
         operations::environment::job(state.clone(), id, "update".into(), keys, false).await?;
-        operations::processes::sync_dev_server_environment(state, id, "dev-server-env").await?;
+        operations::processes::sync_dev_env(state, id, "dev-env").await?;
     }
     Ok(true)
 }
@@ -1381,8 +1376,8 @@ async fn rollback_app_url(
     Ok(error)
 }
 
-/// Writes Instance `id`'s restored `APP_URL` to its `.env` and renders again its units rendered for another domain, as
-/// [`write_app_url`] does forward. An Instance with nothing to write to now (not active, asleep, no live release) gets
+/// Writes Instance `id`'s restored `APP_URL` to its `.env` and its container's `instance.env`, as [`write_app_url`]
+/// does forward. An Instance with nothing to write to now (not active, asleep, no live release) gets
 /// them on its next deploy, `env:sync` or wake. A development Instance that stores no `APP_URL` loses the line the
 /// forward write put there for the `withdrawn` domain; a production release's `.env` is rendered whole from the store,
 /// so it has no `APP_URL` line either.
@@ -1408,8 +1403,7 @@ async fn restore_app_url(state: &AppState, id: i64, withdrawn: &str) -> Result<(
         let lines = [("APP_URL".to_owned(), line)];
         operations::environment::remove_step(state, id, &lines, "rollback-app-url").await?;
     }
-    operations::processes::sync_dev_server_environment(state, id, "rollback-dev-server-env")
-        .await?;
+    operations::processes::sync_dev_env(state, id, "rollback-dev-env").await?;
     Ok(())
 }
 
@@ -1485,9 +1479,6 @@ pub fn site(
     });
     if let (None, Some(id)) = (&r.upstream, r.instance_id) {
         site["wake"] = json!({"instance_id": id, "activation_origin": activation_origin});
-        if let Some(vite) = target.and_then(wanted_vite) {
-            site["vite_upstream"] = json!(vite);
-        }
     }
     Ok(Some(site))
 }
@@ -1523,47 +1514,6 @@ pub async fn converge_step(
     step: &str,
 ) -> JobResult {
     converge_with(state, node, publishing, retarget, Some(step)).await
-}
-
-/// Converges `node`'s Caddy for an out-of-band Operation (`instance.deploy`, a Process change) under the per-node
-/// Route publication hold (the [`ResourceKind::RoutePublication`] lock, and no other running Route-publishing Operation
-/// on `node`). While another publication holds the node it waits on the lock map, as Orbit's Process admission lock does, up to `state.process_admission_wait`,
-/// then fails `route.publication_held`. With `instance`, it reads under the hold whether Caddy still serves another
-/// dev server than that Instance runs, and converges only then: the holder's own converge often published it already
-/// (answers `null` then).
-pub(crate) async fn converge_held_step(
-    state: &AppState,
-    node: &str,
-    step: &str,
-    instance: Option<i64>,
-) -> JobResult {
-    let key = Key::new(ResourceKind::RoutePublication, node);
-    let current = operations::current_operation();
-    // Waits on the lock map: a released claim and an ended Operation both wake it to check again. The record first:
-    // a claim taken and dropped again would wake this very wait.
-    let mut releases = state.locks.releases(Some(state.process_admission_wait));
-    let claim = loop {
-        if !rdb::has_running_publication_except(node, current)
-            .await
-            .map_err(db_err)?
-            && let Ok(claim) = state.locks.try_claim([key.clone()])
-        {
-            break claim;
-        }
-        if !releases.next().await {
-            return Err(format!(
-                "route.publication_held: another Route publication is running on node {node}"
-            ));
-        }
-    };
-    if let Some(id) = instance
-        && !dev_server_stale(id).await.map_err(db_err)?
-    {
-        return Ok(Value::Null);
-    }
-    let converged = converge_step(state, node, &[], None, step).await;
-    drop(claim);
-    converged.map_err(|e| format!("route: {e}"))
 }
 
 async fn converge_with(
@@ -1621,45 +1571,7 @@ async fn converge_with(
             "route.target_not_ready: route {id}'s production Instance has no upstream.caddy on node {node}"
         ));
     }
-    let skipped = |id: i64| unserved(&out, &[id]).is_some();
-    for site in &sites {
-        let Some(id) = site["id"].as_i64().filter(|id| !skipped(*id)) else {
-            continue;
-        };
-        rdb::set_published_vite(id, site["vite_upstream"].as_str())
-            .await
-            .map_err(db_err)?;
-    }
     Ok(out)
-}
-
-/// The dev-server upstream Caddy should serve for the app Routes of `target`, while it runs a dev server.
-fn wanted_vite(target: &rdb::InstanceTarget) -> Option<String> {
-    let (address, port) = (target.address.as_ref()?, target.vite_port?);
-    Some(format!("http://{address}:{port}"))
-}
-
-/// Whether Caddy serves an active app Route of Instance `instance_id` with another dev-server upstream than the
-/// Instance now runs: an Operation that changed its dev server must then converge the node. Comparing with what Caddy
-/// last published, not with the Instance's state before the change, keeps a converge that failed earlier from being
-/// lost on retry. A Route whose published upstream was never recorded counts as stale, so the first such Operation
-/// converges and records it. A production Instance runs no dev server and Caddy never served one for it.
-pub(crate) async fn dev_server_stale(instance_id: i64) -> laravel::Result<bool> {
-    let published = rdb::published_vites(instance_id).await?;
-    if published.is_empty() {
-        return Ok(false);
-    }
-    let Some(target) = rdb::instance_target(instance_id).await? else {
-        return Ok(false);
-    };
-    if target.production {
-        return Ok(false);
-    }
-    let wanted = wanted_vite(&target);
-    Ok(published.iter().any(|p| match p {
-        rdb::PublishedVite::Unknown => true,
-        rdb::PublishedVite::Known(vite) => *vite != wanted,
-    }))
 }
 
 /// The first of `required` the node skipped.
@@ -2288,26 +2200,21 @@ mod tests {
             address: Some("10.253.0.20".into()),
             domain: Some("a.orbit".into()),
             web_port: Some(rdb::WEB_PORT),
-            vite_port: None,
             production: false,
         };
+        // Node Caddy sends the whole site to the container's FrankenPHP, which owns /__orbit/vite.
         let app = site(&r, Some(&t), origin).unwrap().unwrap();
         assert_eq!(app["upstream"], "http://10.253.0.20:8080");
-        assert!(app.get("vite_upstream").is_none());
+        assert!(!app.to_string().contains("vite"), "{app}");
         // Its visits wake the sleeping Instance through the Gateway first.
         assert_eq!(
             app["wake"],
             json!({"instance_id": 1, "activation_origin": "http://10.0.0.1:8080"})
         );
-        // When the development Instance runs a dev-server preset, the site proxies /__orbit/vite/* to it.
-        t.vite_port = Some(crate::presets::CONTAINER_PORT);
-        let with_vite = site(&r, Some(&t), origin).unwrap().unwrap();
-        assert_eq!(with_vite["vite_upstream"], "http://10.253.0.20:5173");
         // A production Instance's site imports its upstream file, also before its first release has an address.
         let mut prod = t.clone();
         prod.production = true;
         prod.address = None;
-        prod.vite_port = None;
         assert_eq!(
             site(&r, Some(&prod), origin).unwrap(),
             Some(json!({"id": 4, "domain": "a.orbit", "publication": "private", "release": 1}))

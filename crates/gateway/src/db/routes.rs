@@ -181,9 +181,6 @@ pub struct InstanceTarget {
     pub domain: Option<String>,
     /// FrankenPHP's port in the container; none for a Project that serves no web pages.
     pub web_port: Option<u16>,
-    /// The container's dev-server port (`5173`) when a development Instance runs a `vp-dev` or
-    /// `vite` preset Process, so Caddy routes `/__orbit/vite/*` to it.
-    pub vite_port: Option<u16>,
     /// A production Instance: its site imports the upstream file its release switch writes.
     pub production: bool,
 }
@@ -207,11 +204,6 @@ pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
     let kind: String = r.try_get(6)?;
     let production = r.try_get::<String>(7)? == crate::db::instances::kind::PRODUCTION;
     let web_port = crate::operations::instances::serves_web_kind(&kind).then_some(WEB_PORT);
-    let vite_port = if !production && web_port.is_some() {
-        crate::db::processes::dev_server_port(id).await?
-    } else {
-        None
-    };
     Ok(Some(InstanceTarget {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,
@@ -220,7 +212,6 @@ pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
         address: r.try_get(4)?,
         domain: r.try_get(5)?,
         web_port,
-        vite_port,
         production,
     }))
 }
@@ -234,43 +225,6 @@ pub async fn for_instance(instance_id: i64) -> Result<Vec<Route>> {
     .await?
     .iter()
     .map(row)
-    .collect()
-}
-
-/// Records the dev-server upstream Caddy now serves for Route `id` (`None` when it serves none).
-pub async fn set_published_vite(id: i64, vite: Option<&str>) -> Result<()> {
-    sql("UPDATE routes SET published_vite = ?2, published_vite_known = 1 WHERE id = ?1")?
-        .bind(id)
-        .bind(vite)
-        .update()
-        .await?;
-    Ok(())
-}
-
-/// The dev-server upstream Caddy last published for one Route.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PublishedVite {
-    /// No converge recorded it yet (a Route published before Orbit recorded it).
-    Unknown,
-    /// The upstream Caddy serves, `None` when it serves none.
-    Known(Option<String>),
-}
-
-/// The dev-server upstream Caddy last published for each active app Route of Instance `instance_id`.
-pub async fn published_vites(instance_id: i64) -> Result<Vec<PublishedVite>> {
-    sql("SELECT published_vite, published_vite_known FROM routes
-         WHERE instance_id = ?1 AND status = 'active' AND upstream IS NULL ORDER BY id")?
-    .bind(instance_id)
-    .select()
-    .await?
-    .iter()
-    .map(|r| {
-        Ok(if r.try_get::<i64>(1)? == 0 {
-            PublishedVite::Unknown
-        } else {
-            PublishedVite::Known(r.try_get(0)?)
-        })
-    })
     .collect()
 }
 
@@ -301,25 +255,10 @@ pub async fn delete(id: i64) -> Result<()> {
 /// any Route-family Operation on `node`, `instance.clone` on `node`, `instance.create` on `node`
 /// that reserved a Route, `instance.destroy` on `node` with a pending/active/removing Route, or
 /// `instance.transfer` whose source or destination is `node`.
-///
-/// `instance.deploy`, `process.destroy` and Process start and stop never hold the node for their
-/// whole run: they converge Caddy through `api::routes::converge_held_step`, which holds the node
-/// only while that converge runs.
 pub async fn has_running_publication(node: &str) -> Result<bool> {
-    has_running_publication_except(node, None).await
-}
-
-/// Same as [`has_running_publication`], ignoring Operation `except` when given (so a running
-/// Operation that converges Caddy does not block itself).
-pub async fn has_running_publication_except(
-    node: &str,
-    except: Option<uuid::Uuid>,
-) -> Result<bool> {
-    let except = except.map(|id| id.to_string());
     Ok(sql(
         "SELECT 1 FROM operations
          WHERE status = 'running'
-           AND (?2 IS NULL OR id != ?2)
            AND (
              (kind IN ('route.create', 'route.destroy', 'route.target_set', 'route.caddy_converge', 'route.update', 'instance.clone')
               AND node = ?1)
@@ -334,7 +273,6 @@ pub async fn has_running_publication_except(
          LIMIT 1",
     )?
     .bind(node)
-    .bind(except)
     .scalar::<i64>()
     .await?
     .is_some())

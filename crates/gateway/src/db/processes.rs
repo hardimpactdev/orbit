@@ -112,29 +112,6 @@ pub async fn list_processes(
          ORDER BY id LIMIT ?4")?.bind(node).bind(instance).bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
 }
 
-/// The dev-server port (`5173`) of Instance `instance_id` when it has an active, running `vp-dev`
-/// or `vite` preset Process, or `None` when it has none.
-pub async fn dev_server_port(instance_id: i64) -> Result<Option<u16>> {
-    dev_server_port_excluding(instance_id, None).await
-}
-
-/// Same as [`dev_server_port`], ignoring Process `exclude` when given (such as a dev-server
-/// Process whose removal is converging Caddy before deleting its row).
-pub async fn dev_server_port_excluding(
-    instance_id: i64,
-    exclude: Option<i64>,
-) -> Result<Option<u16>> {
-    let all = list_processes(&Owner::Instance(instance_id), None, usize::MAX >> 1).await?;
-    Ok(all
-        .iter()
-        .filter(|p| {
-            Some(p.id) != exclude
-                && p.status == "active"
-                && p.desired_state == crate::operations::processes::RUNNING
-        })
-        .find_map(|p| crate::presets::dev_server_port(&p.spec)))
-}
-
 /// Every Process in id order, on one node when given, whatever owns it.
 pub async fn list_all(
     node: Option<&str>,
@@ -229,39 +206,6 @@ pub async fn set_planned(p: &Process, now: DateTime<Utc>) -> Result<()> {
     .update()
     .await?;
     realtime::updated(Record::Process(p.id)).await
-}
-
-/// Records the development-server projection Process `id`'s unit was rendered with (`None`: none).
-pub async fn set_rendered_projection(id: i64, projection: Option<&str>) -> Result<()> {
-    sql("UPDATE processes SET rendered_projection = ?2 WHERE id = ?1")?
-        .bind(id)
-        .bind(projection)
-        .update()
-        .await?;
-    Ok(())
-}
-
-/// Forgets the projection each of Instance `instance_id`'s Process units was rendered with, so the next render renders
-/// every unit again. Runs in the caller's transaction.
-pub async fn forget_rendered_projections(instance_id: i64) -> Result<()> {
-    sql("UPDATE processes SET rendered_projection = NULL WHERE instance_id = ?1")?
-        .bind(instance_id)
-        .update()
-        .await?;
-    Ok(())
-}
-
-/// The development-server projection Process `id`'s unit was last rendered with, if any.
-pub async fn rendered_projection(id: i64) -> Result<Option<String>> {
-    Ok(
-        sql("SELECT rendered_projection FROM processes WHERE id = ?1")?
-            .bind(id)
-            .select_one()
-            .await?
-            .map(|r| r.try_get::<Option<String>>(0))
-            .transpose()?
-            .flatten(),
-    )
 }
 
 pub async fn delete_process(id: i64) -> Result<()> {
@@ -606,62 +550,6 @@ mod tests {
         assert_eq!(
             get_process(dup_new.id).await.unwrap().unwrap().status,
             "failed"
-        );
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    async fn dev_server_port_counts_only_active_running_processes() {
-        with_instance().await;
-        let now = Utc::now();
-        let spec = serde_json::json!({
-            "command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort", "--base=/__orbit/vite/"],
-            "preset": "vp-dev",
-            "preset_version": 1,
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        let p = insert_process(
-            &NewProcess {
-                node: "n1".into(),
-                instance_id: Some(4),
-                project_process_id: None,
-                name: "vp-dev".into(),
-                runtime: "systemd".into(),
-                spec,
-                desired_state: "running".into(),
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        // Creating reservation must not publish vite_upstream.
-        assert_eq!(dev_server_port(4).await.unwrap(), None);
-
-        // Failed Process must not publish vite_upstream.
-        set_state(p.id, "failed", Some("running"), None, now)
-            .await
-            .unwrap();
-        assert_eq!(dev_server_port(4).await.unwrap(), None);
-
-        // Active but stopped Process must not publish vite_upstream.
-        set_state(p.id, "active", Some("stopped"), Some("inactive"), now)
-            .await
-            .unwrap();
-        assert_eq!(dev_server_port(4).await.unwrap(), None);
-
-        // Active and running Process publishes port 5173.
-        set_state(p.id, "active", Some("running"), Some("active"), now)
-            .await
-            .unwrap();
-        assert_eq!(
-            dev_server_port(4).await.unwrap(),
-            Some(crate::presets::CONTAINER_PORT)
-        );
-        // Excluding it hides it.
-        assert_eq!(
-            dev_server_port_excluding(4, Some(p.id)).await.unwrap(),
-            None
         );
     }
 }

@@ -683,7 +683,8 @@ async fn check_instance_port_conflict(
         if Some(other.id) == except_id {
             continue;
         }
-        if let Some(port) = crate::presets::dev_server_port(&other.spec)
+        let port = crate::presets::CONTAINER_PORT;
+        if crate::presets::preset_of(&other.spec).is_some()
             && crate::presets::uses_container_port(spec, port)
         {
             return Err(ApiError::conflict(

@@ -291,10 +291,6 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             })?;
         record_step(STEP_MOVE_CONN, &json!({})).await?;
     }
-    // The imported units were rendered on the source: render each stale one again on the destination before a visit
-    // reaches it. A unit rendered once is current, so a resumed job renders nothing twice.
-    let moved = load(plan.instance_id).await?;
-    super::processes::render_stale_units(state, &moved, "forward-dev-env").await?;
     if load_step(STEP_CONVERGE_DEST).await?.is_none() {
         crate::api::routes::converge_step(state, &plan.destination, &[], None, "forward-dest")
             .await
@@ -363,9 +359,7 @@ async fn roll_back(
                     crate::db::conn::relocate(plan.instance_id, &plan.source, host, port, now)
                         .await?;
                 }
-                // The forward move may have rendered the units on the destination and recorded them current: what
-                // the source's units were rendered with is unknown again, so the rollback's wake renders each.
-                crate::db::processes::forget_rendered_projections(plan.instance_id).await
+                Ok(())
             })
             .await
             .map_err(db_err)?;
@@ -413,12 +407,19 @@ async fn roll_back(
         record_step(STEP_ROLLBACK_RESTORE, &json!({})).await?;
     }
     // Restore answers once the container has an address; the Instance is back once it serves again. The source
-    // container runs again, also when the Instance slept before the transfer: its stale units render before the wake
-    // releases visitors, then the Instance records what it is now.
+    // container runs again, also when the Instance slept before the transfer: the wake writes its instance.env before
+    // it releases visitors, then the Instance records what it is now.
     if load_step(STEP_ROLLBACK_WAKE).await?.is_none() {
         let i = load(plan.instance_id).await?;
         let params = power::wake_params(&i, power::READY_SECONDS * 4, i.address.as_deref()).await?;
-        power::wake_rendered(state, &i, params, Some("rollback-wake"), "rollback-dev-env").await?;
+        send_step(
+            state,
+            &plan.source,
+            action::INSTANCE_WAKE,
+            "rollback-wake",
+            params,
+        )
+        .await?;
         record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
     }
     idb::set_power(plan.instance_id, idb::power::AWAKE, Utc::now())

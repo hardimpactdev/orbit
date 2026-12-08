@@ -212,7 +212,7 @@ async fn plan(
         "environment": render_env(&i.environment),
         "steps": before.into_iter().map(step).collect::<Vec<_>>(),
         "after_steps": after.into_iter().map(step).collect::<Vec<_>>(),
-        "processes": jobs::instance_params(&prepared.records, prepared.dev.as_ref()),
+        "processes": jobs::instance_params(&prepared.records),
         "schedules": schedules::release_definitions(i, p).await?,
         "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
     }))
@@ -238,8 +238,6 @@ fn target(i: &Instance, p: &Project) -> jobs::InstanceTarget {
         project_id: p.id,
         role: jobs::InstanceRole::Production,
         application: application(i, p),
-        route_domain: None,
-        route_domains: Vec::new(),
         clone_source: None,
         for_create: false,
     }

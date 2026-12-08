@@ -53,8 +53,10 @@ const EARLIER: &[&str] = &[
 /// What the schema left out after the earlier chain: a column only a one-time backfill read, the record event outbox
 /// with its triggers (the Gateway publishes record events itself after each commit), the secrets and plans of running
 /// Operations (a restart resumes only the long jobs, from their records and steps), the Caddy adoptions (Omega runs
-/// its own Caddy), the heartbeat column `last_seen` (node presence lives in a JetStream KV bucket) and the websocket
-/// listener's `certificate` (Instances trust the Fleet Root CA their image carries).
+/// its own Caddy), the heartbeat column `last_seen` (node presence lives in a JetStream KV bucket), the websocket
+/// listener's `certificate` (Instances trust the Fleet Root CA their image carries), and the dev-server bookkeeping of
+/// Routes and Process units (a container's FrankenPHP serves `/__orbit/vite` and its `instance.env` names the domain, so
+/// neither Caddy nor a unit follows a dev server or a domain).
 const LEFT_OUT: &[&str] = &[
     "ALTER TABLE nodes DROP COLUMN settings_backfilled",
     "DROP TRIGGER record_activity_created",
@@ -83,6 +85,9 @@ const LEFT_OUT: &[&str] = &[
     "DROP TABLE caddy_adoptions",
     "ALTER TABLE nodes DROP COLUMN last_seen",
     "ALTER TABLE websocket_nodes DROP COLUMN certificate",
+    "ALTER TABLE routes DROP COLUMN published_vite",
+    "ALTER TABLE routes DROP COLUMN published_vite_known",
+    "ALTER TABLE processes DROP COLUMN rendered_projection",
 ];
 
 /// What the schema has that the earlier chain did not make: the Fleet Root CA and the node intermediates. It runs after
@@ -222,9 +227,7 @@ const SCHEMA: &[&str] = &[
         upstream TEXT,
         status TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        published_vite TEXT,
-        published_vite_known INTEGER NOT NULL DEFAULT 0
+        updated_at TEXT NOT NULL
     )"#,
     r#"CREATE INDEX routes_node ON routes (node, domain)"#,
     r#"CREATE TABLE websocket_registry (
@@ -256,8 +259,7 @@ const SCHEMA: &[&str] = &[
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         tool_id INTEGER REFERENCES tools (id) ON DELETE SET NULL,
-        project_copy INTEGER NOT NULL DEFAULT 0,
-        rendered_projection TEXT
+        project_copy INTEGER NOT NULL DEFAULT 0
     )"#,
     r#"CREATE UNIQUE INDEX processes_node_name ON processes (node, name) WHERE instance_id IS NULL"#,
     r#"CREATE TABLE websocket_app_targets (

@@ -12,7 +12,7 @@ use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
-use super::{JobResult, current_operation, db_err, load_step, require_online, send_action};
+use super::{JobResult, db_err, require_online, send_action};
 use crate::{
     AppState,
     db::{
@@ -109,78 +109,10 @@ async fn set_state(
         .map_err(db_err)
 }
 
-/// What a development Instance's Processes render Orbit's development-server environment from
-/// (`SystemdProcessRenderer::environmentProjection`): the Instance's Route domains and whether it runs a dev-server
-/// preset. A stored spec never holds the projected keys; [`create_params`] adds them when the unit renders, so a
-/// domain change needs only a new render.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct DevProjection {
-    /// The Instance's primary Route domain, when it has one.
-    pub route_domain: Option<String>,
-    /// Every active (or reserved pending) Route domain serving the Instance, for Vite's allowed hosts.
-    pub route_domains: Vec<String>,
-    /// Whether the Instance runs a dev-server preset Process (`ORBIT_DEV_SERVER_PORT`).
-    pub has_dev_server: bool,
-}
-
-impl DevProjection {
-    /// The projection of an Instance whose Processes are `records`, at `target`.
-    pub fn planned(target: &InstanceTarget, records: &[Process]) -> Self {
-        Self {
-            route_domain: target.route_domain.clone(),
-            route_domains: target.route_domains.clone(),
-            has_dev_server: records
-                .iter()
-                .any(|p| presets::preset_of(&p.spec).is_some()),
-        }
-    }
-
-    /// How `rendered_projection` records it.
-    fn key(&self) -> String {
-        serde_json::to_string(self).expect("a projection serializes")
-    }
-}
-
-/// Records that `p`'s unit now renders with `dev`.
-async fn mark_rendered(p: &Process, dev: Option<&DevProjection>) -> Result<(), String> {
-    if p.instance_id.is_none() {
-        return Ok(());
-    }
-    pdb::set_rendered_projection(p.id, dev.map(DevProjection::key).as_deref())
-        .await
-        .map_err(db_err)
-}
-
-/// Whether `p`'s unit was rendered with another projection than `dev`, the one it renders with now.
-async fn render_stale(p: &Process, dev: &DevProjection) -> Result<bool, String> {
-    Ok(pdb::rendered_projection(p.id).await.map_err(db_err)? != Some(dev.key()))
-}
-
-/// The projection Instance `instance_id`'s Processes render with now: `None` for a production Instance or one that
-/// is gone.
-pub async fn dev_projection(instance_id: i64) -> Result<Option<DevProjection>, String> {
-    let Some(i) = idb::get(instance_id).await.map_err(db_err)? else {
-        return Ok(None);
-    };
-    if i.is_production() {
-        return Ok(None);
-    }
-    let (route_domain, route_domains) = super::instances::instance_route_domains(&i).await?;
-    let records = pdb::list_processes(&Owner::Instance(instance_id), None, usize::MAX >> 1)
-        .await
-        .map_err(db_err)?;
-    Ok(Some(DevProjection {
-        route_domain,
-        route_domains,
-        has_dev_server: records
-            .iter()
-            .any(|p| presets::preset_of(&p.spec).is_some()),
-    }))
-}
-
-/// The agent's `process.create` params, with Orbit's development-server environment projected for a development
-/// Instance's Process (`dev`). They hold environment values: never log them.
-pub fn create_params(p: &Process, start: bool, dev: Option<&DevProjection>) -> Value {
+/// The agent's `process.create` params. An Instance's Process keeps none of the keys its unit sets itself
+/// ([`presets::strip_reserved`]); a development container's unit reads the Instance's domain from its `instance.env`
+/// ([`dev_env`]), so a domain change never renders a unit again. They hold environment values: never log them.
+pub fn create_params(p: &Process, start: bool) -> Value {
     let is_preset = presets::preset_of(&p.spec).is_some();
     let mut params = Map::new();
     if let Some(i) = p.instance_id {
@@ -197,48 +129,31 @@ pub fn create_params(p: &Process, start: bool, dev: Option<&DevProjection>) -> V
             params.insert((*key).into(), v.clone());
         }
     }
-    if let Some(dev) = dev.filter(|_| p.instance_id.is_some()) {
-        let mut env = params
-            .remove("environment")
-            .and_then(|v| match v {
-                Value::Object(env) => Some(env),
-                _ => None,
-            })
-            .unwrap_or_default();
-        presets::project_environment(
-            presets::preset_of(&p.spec),
-            dev.has_dev_server,
-            dev.route_domain.as_deref(),
-            &dev.route_domains,
-            &mut env,
-        );
-        if !env.is_empty() {
-            params.insert("environment".into(), Value::Object(env));
+    if p.instance_id.is_some()
+        && let Some(Value::Object(env)) = params.get_mut("environment")
+    {
+        presets::strip_reserved(env);
+        if env.is_empty() {
+            params.remove("environment");
         }
-    }
-    if is_preset {
-        if let Some(Value::Object(env)) = params.get_mut("environment") {
-            for key in presets::UNSET_ENVIRONMENT {
-                env.remove(key);
-            }
-            if env.is_empty() {
-                params.remove("environment");
-            }
-        }
-        params.insert(
-            "unset_environment".into(),
-            json!(presets::UNSET_ENVIRONMENT),
-        );
     }
     Value::Object(params)
 }
 
-/// The projection `p` renders with: its development Instance's, or none.
-async fn instance_projection(p: &Process) -> Result<Option<DevProjection>, String> {
-    match p.instance_id {
-        Some(id) => dev_projection(id).await,
-        None => Ok(None),
-    }
+/// The container's `instance.env` for development Instance `i`, as `instance.dev_env`, `instance.create` and
+/// `instance.wake` take it: the Instance's primary Route domain and its dev-server Processes (`vite`, `vp-dev`), which
+/// restart when the domain changes.
+pub async fn dev_env(i: &idb::Instance) -> Result<Value, String> {
+    let domain = super::instances::instance_domain(i).await?;
+    let records = pdb::list_processes(&Owner::Instance(i.id), None, usize::MAX >> 1)
+        .await
+        .map_err(db_err)?;
+    let dev_servers: Vec<Value> = records
+        .iter()
+        .filter(|p| presets::preset_of(&p.spec).is_some())
+        .map(|p| json!({"process_id": p.id, "name": p.name}))
+        .collect();
+    Ok(json!({"domain": domain, "dev_servers": dev_servers}))
 }
 
 /// The agent's params that name the Process's unit or container: its id and name, its Instance, and `runtime: docker`
@@ -262,14 +177,13 @@ pub async fn create(state: AppState, id: i64, start: bool) -> JobResult {
 }
 
 async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
-    let dev = instance_projection(p).await?;
     let res = match (placement(p).await, require_online(state, &p.node).await) {
         (Ok(Placement::Pending), _) => Ok(pending()),
         (Ok(at), Ok(())) => {
             let params = if p.runtime == "docker" {
                 docker_params(p)
             } else {
-                placed(create_params(p, start, dev.as_ref()), at)
+                placed(create_params(p, start), at)
             };
             send_action(state, &p.node, action::PROCESS_CREATE, params).await
         }
@@ -277,24 +191,14 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
     };
     let desired = if start { RUNNING } else { STOPPED };
     match &res {
-        Ok(out) => {
-            mark_rendered(p, dev.as_ref()).await?;
-            set_state(p.id, "active", Some(desired), out["state"].as_str()).await?
-        }
+        Ok(out) => set_state(p.id, "active", Some(desired), out["state"].as_str()).await?,
         Err(_) => set_state(p.id, "failed", None, None).await?,
     }
-    let out = res.map_err(|e| format!("process {}: {e}", p.name))?;
-    converge_dev_route(state, p).await?;
-    Ok(out)
+    res.map_err(|e| format!("process {}: {e}", p.name))
 }
 
 /// process.start, process.stop and process.restart: the agent changes the unit; the Process
 /// becomes `active` and its desired state follows on success.
-///
-/// A start or restart of a development Instance's Process whose unit was rendered for another projection (its domain
-/// changed while the Instance slept or the Process had failed) renders the unit again and starts it. The agent changes
-/// nothing on an unchanged unit that already runs, so a restart whose render left the unit unchanged then sends
-/// `process.restart` as well.
 pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult {
     let p = load(id).await?;
     let at = placement(&p).await?;
@@ -302,30 +206,7 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
         pending()
     } else {
         require_online(&state, &p.node).await?;
-        let dev = match kind {
-            action::PROCESS_STOP => None,
-            _ if p.runtime == "docker" => None,
-            _ => instance_projection(&p).await?,
-        };
-        match dev {
-            Some(dev) if render_stale(&p, &dev).await? => {
-                let out = send_action(
-                    &state,
-                    &p.node,
-                    action::PROCESS_CREATE,
-                    placed(create_params(&p, true, Some(&dev)), at),
-                )
-                .await?;
-                mark_rendered(&p, Some(&dev)).await?;
-                // The agent leaves an unchanged unit that already runs as it is, so a restart must still restart it.
-                if kind == action::PROCESS_RESTART && out["changed"].as_bool() != Some(true) {
-                    send_action(&state, &p.node, kind, placed(target(&p), at)).await?
-                } else {
-                    out
-                }
-            }
-            _ => send_action(&state, &p.node, kind, placed(target(&p), at)).await?,
-        }
+        send_action(&state, &p.node, kind, placed(target(&p), at)).await?
     };
     let desired = if kind == action::PROCESS_STOP {
         STOPPED
@@ -333,27 +214,7 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
         RUNNING
     };
     set_state(id, "active", Some(desired), out["state"].as_str()).await?;
-    converge_dev_route(&state, &p).await?;
     Ok(out)
-}
-
-/// When `p`'s Instance now runs another dev server than Caddy serves on its Routes (a dev-server preset entered or
-/// left `running`), converges the node's Routes under the Route publication hold so `/__orbit/vite` follows (Orbit
-/// publishes the dev route on the preset's start).
-async fn converge_dev_route(state: &AppState, p: &Process) -> Result<(), String> {
-    let Some(instance_id) = p.instance_id else {
-        return Ok(());
-    };
-    if !crate::api::routes::dev_server_stale(instance_id)
-        .await
-        .map_err(db_err)?
-    {
-        return Ok(());
-    }
-    require_online(state, &p.node).await?;
-    crate::api::routes::converge_held_step(state, &p.node, "route-dev-server", Some(instance_id))
-        .await?;
-    Ok(())
 }
 
 /// The agent's `process.create` params of a docker Process: its stored spec, its desired state, never `instance_id` (docker
@@ -398,7 +259,7 @@ fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
         normalize(&previous.spec) != normalize(&candidate.spec)
     } else {
         let normalize = |p: &Process| {
-            let mut v = create_params(p, p.desired_state == RUNNING, None);
+            let mut v = create_params(p, p.desired_state == RUNNING);
             if let Some(m) = v.as_object_mut() {
                 if m.get("environment")
                     .and_then(Value::as_object)
@@ -453,23 +314,16 @@ pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {
             return Ok(json!({"changed": false, "state": p.runtime_status}));
         }
         require_online(&state, &p.node).await?;
-        let dev = instance_projection(&p).await?;
         let res = send_action(
             &state,
             &p.node,
             action::PROCESS_CREATE,
-            placed(
-                create_params(&candidate, p.desired_state == RUNNING, dev.as_ref()),
-                at,
-            ),
+            placed(create_params(&candidate, p.desired_state == RUNNING), at),
         )
         .await;
         let (status, apply) = update_outcome(&p.status, &res);
         match &res {
-            Ok(out) if apply => {
-                mark_rendered(&p, dev.as_ref()).await?;
-                apply_update(id, &spec, tool, out["state"].as_str()).await?
-            }
+            Ok(out) if apply => apply_update(id, &spec, tool, out["state"].as_str()).await?,
             _ => set_state(id, &status, None, None).await?,
         }
         return res.map_err(|e| format!("process {}: {e}", p.name));
@@ -565,149 +419,42 @@ pub fn update_outcome(previous: &str, res: &JobResult) -> (String, bool) {
     }
 }
 
-const STEP_DESTROY_UNIT: &str = "forward.destroy_unit";
-const STEP_DESTROY_ROUTE: &str = "forward.destroy_route";
-
-/// process.destroy: the agent removes the unit; if a dev-server preset Process was removed from an
-/// Instance with an active Route, the Process is marked inactive (`failed`/`stopped`) and Caddy
-/// converges under the per-node Route publication hold before the Process row is deleted. Both
-/// steps are checkpointed in `operation_steps` so a Gateway restart mid-converge resumes without
-/// hitting "not found", and a failed converge keeps the Process row for retry.
+/// process.destroy: the agent removes the unit, then the Process record goes.
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
-    if let Some(done) = load_step(STEP_DESTROY_ROUTE).await? {
-        pdb::delete_process(id).await.map_err(db_err)?;
-        return Ok(done["out"].clone());
-    }
-    let unit_step = match load_step(STEP_DESTROY_UNIT).await? {
-        Some(saved) => saved,
-        None => {
-            let p = load(id).await?;
-            let had_dev_server =
-                p.instance_id.is_some() && presets::dev_server_port(&p.spec).is_some();
-            let at = placement(&p).await?;
-            let out = if at == Placement::Pending {
-                json!({"removed": false, "release": "pending"})
-            } else {
-                require_online(&state, &p.node).await?;
-                send_action(
-                    &state,
-                    &p.node,
-                    action::PROCESS_DESTROY,
-                    placed(target(&p), at),
-                )
-                .await?
-            };
-            let converge = if had_dev_server && let Some(instance_id) = p.instance_id {
-                pdb::dev_server_port_excluding(instance_id, Some(id))
-                    .await
-                    .map_err(db_err)?
-                    .is_none()
-                    && db::routes::for_instance(instance_id)
-                        .await
-                        .map_err(db_err)?
-                        .iter()
-                        .any(|r| r.status == "active")
-            } else {
-                false
-            };
-            let saved = json!({"out": out, "node": p.node, "converge": converge});
-            let now = Utc::now();
-            crate::db::transaction(async |_| {
-                if converge {
-                    // Stop advertising this dev server before converging Caddy while keeping the
-                    // row until the converge succeeds.
-                    pdb::set_state(id, "failed", Some(STOPPED), None, now).await?;
-                }
-                if let Some(op) = current_operation() {
-                    db::put_operation_step(op, STEP_DESTROY_UNIT, &saved, now).await?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(db_err)?;
-            saved
-        }
+    let p = load(id).await?;
+    let at = placement(&p).await?;
+    let out = if at == Placement::Pending {
+        json!({"removed": false, "release": "pending"})
+    } else {
+        require_online(&state, &p.node).await?;
+        send_action(
+            &state,
+            &p.node,
+            action::PROCESS_DESTROY,
+            placed(target(&p), at),
+        )
+        .await?
     };
-    if unit_step["converge"].as_bool() == Some(true) {
-        let node = unit_step["node"]
-            .as_str()
-            .ok_or("process.destroy: checkpoint has no node")?;
-        require_online(&state, node).await?;
-        crate::api::routes::converge_held_step(&state, node, "route-dev-server", None).await?;
-    }
-    let out = unit_step["out"].clone();
-    let now = Utc::now();
-    crate::db::transaction(async |_| {
-        pdb::delete_process(id).await?;
-        if let Some(op) = current_operation() {
-            db::put_operation_step(op, STEP_DESTROY_ROUTE, &json!({"out": out}), now).await?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(db_err)?;
+    pdb::delete_process(id).await.map_err(db_err)?;
     Ok(out)
 }
 
-/// Renders again each active Process of Instance `instance_id` whose unit was rendered for another projection: after
-/// a Route domain change (`route:create`, `route:update`, `route:target:set`, `instance:rename`) and after a wake, so
-/// `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`, `DEV_SERVER_ORIGIN`, `VITE_APP_URL` and `ORBIT_DEV_SERVER_*` follow the
-/// Instance's domain. Only an active, awake development Instance has units to render; the agent rewrites and
-/// restarts each stale unit. A sleeping Instance renders on its wake, a failed Process on its next start.
-pub async fn sync_dev_server_environment(
-    state: &AppState,
-    instance_id: i64,
-    step_prefix: &str,
-) -> Result<usize, String> {
-    match idb::get(instance_id).await.map_err(db_err)? {
-        Some(i) if i.power == idb::power::AWAKE => render_stale_units(state, &i, step_prefix).await,
-        _ => Ok(0),
-    }
-}
-
-/// Renders again each active unit of development Instance `i` that was rendered for another projection, whatever
-/// power the Instance has recorded: every wake path calls it once the container runs and before it records the
-/// Instance `awake`, so a failed render leaves the Instance recorded asleep and its next visit wakes and renders again.
-/// Each unit renders as the step `<step_prefix>-<process id>`.
-pub async fn render_stale_units(
-    state: &AppState,
-    i: &idb::Instance,
-    step_prefix: &str,
-) -> Result<usize, String> {
-    if i.is_production() || i.status != idb::status::ACTIVE {
-        return Ok(0);
-    }
-    let instance_id = i.id;
-    let Some(dev) = dev_projection(instance_id).await? else {
-        return Ok(0);
+/// Writes development Instance `instance_id`'s `instance.env` for its domain now and restarts its running dev servers
+/// when the file changed: after a Route domain change (`route:create`, `route:update`, `route:target:set`,
+/// `instance:rename`). Only an active, awake development Instance gets it now; a sleeping one gets it on its wake
+/// (`instance.wake` carries the same file), before visitors reach it. Answers whether it was sent.
+pub async fn sync_dev_env(state: &AppState, instance_id: i64, step: &str) -> Result<bool, String> {
+    let Some(i) = idb::get(instance_id).await.map_err(db_err)? else {
+        return Ok(false);
     };
-    let all = pdb::list_processes(&Owner::Instance(instance_id), None, usize::MAX >> 1)
-        .await
-        .map_err(db_err)?;
-    let mut updated = 0usize;
-    for p in all
-        .iter()
-        .filter(|p| p.status == "active" && p.runtime != "docker")
-    {
-        if !render_stale(p, &dev).await? {
-            continue;
-        }
-        require_online(state, &i.node).await?;
-        let out = super::send_step(
-            state,
-            &i.node,
-            action::PROCESS_CREATE,
-            &format!("{step_prefix}-{}", p.id),
-            create_params(p, p.desired_state == RUNNING, Some(&dev)),
-        )
-        .await?;
-        mark_rendered(p, Some(&dev)).await?;
-        pdb::set_state(p.id, "active", None, out["state"].as_str(), Utc::now())
-            .await
-            .map_err(db_err)?;
-        updated += 1;
+    if i.is_production() || i.status != idb::status::ACTIVE || i.power != idb::power::AWAKE {
+        return Ok(false);
     }
-    Ok(updated)
+    require_online(state, &i.node).await?;
+    let mut params = dev_env(&i).await?;
+    params["instance_id"] = json!(i.id);
+    super::send_step(state, &i.node, action::INSTANCE_DEV_ENV, step, params).await?;
+    Ok(true)
 }
 
 /// Which kind of Instance receives a Project process plan.
@@ -748,10 +495,6 @@ pub struct InstanceTarget {
     /// The working directory of a Process whose Project process names none: the application
     /// folder in the container.
     pub application: String,
-    /// The Instance's primary Route domain, when it has one, for dev-server environment projection.
-    pub route_domain: Option<String>,
-    /// All active (or reserved pending) Route domains serving the Instance, for Vite's allowed hosts.
-    pub route_domains: Vec<String>,
     /// The default a copy was cloned from; none on a default or a production Instance. A copy keeps a Process stopped
     /// whose Project process is stopped on purpose there ([`plan_instance_processes`]).
     pub clone_source: Option<i64>,
@@ -913,8 +656,6 @@ pub struct InstancePlan {
     pub records: Vec<Process>,
     /// Records whose Project process went or no longer matches: their units go with the action, then the records.
     pub removing: Vec<Process>,
-    /// The development-server projection the records render with; none on a production Instance.
-    pub dev: Option<DevProjection>,
 }
 
 /// Plans an Instance's Processes from its Project processes, as Orbit's deploy does
@@ -971,7 +712,7 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
         // inserting any creating rows so planning stays all-or-nothing.
         if let Some(preset_item) = planned
             .iter()
-            .find(|item| presets::dev_server_port(&item.spec).is_some())
+            .find(|item| presets::preset_of(&item.spec).is_some())
         {
             for own in existing.iter().filter(|p| !p.project_copy) {
                 if presets::preset_of(&own.spec).is_some()
@@ -1063,24 +804,17 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
                 records.push(p);
             }
         }
-        let dev = (target.role != InstanceRole::Production)
-            .then(|| DevProjection::planned(target, &records));
-        Ok(Ok(InstancePlan {
-            records,
-            removing,
-            dev,
-        }))
+        Ok(Ok(InstancePlan { records, removing }))
     })
     .await
     .map_err(db_err)?
 }
 
-/// The whole action's params for the Instance's Processes: `process.create` params, with `start` the desired state and
-/// `dev` projected onto a development Instance's.
-pub fn instance_params(records: &[Process], dev: Option<&DevProjection>) -> Vec<Value> {
+/// The whole action's params for the Instance's Processes: `process.create` params, with `start` the desired state.
+pub fn instance_params(records: &[Process]) -> Vec<Value> {
     records
         .iter()
-        .map(|p| create_params(p, p.desired_state == RUNNING, dev))
+        .map(|p| create_params(p, p.desired_state == RUNNING))
         .collect()
 }
 
@@ -1151,8 +885,6 @@ pub async fn apply_instance_plan(
         });
         pdb::set_planned(p, now).await?;
         pdb::set_state(p.id, "active", None, Some(observed), now).await?;
-        pdb::set_rendered_projection(p.id, plan.dev.as_ref().map(DevProjection::key).as_deref())
-            .await?;
     }
     Ok(names)
 }
@@ -1412,7 +1144,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        assert!(create_params(&p, true, None).get("health_check").is_none());
+        assert!(create_params(&p, true).get("health_check").is_none());
     }
 
     #[test]
@@ -1421,7 +1153,7 @@ mod tests {
             "vite",
             &["development"],
             json!({"runtime": "systemd", "preset": "vite", "preset_version": 1,
-                   "environment": {"VITE_DEV_SERVER_CERT": "/bad/cert", "VITE_DEV_SERVER_KEY": "/bad/key"},
+                   "environment": {"PATH": "/bad", "NODE_USE_SYSTEM_CA": "0"},
                    "command": ["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]}),
         );
         let vp = definition(
@@ -1461,7 +1193,7 @@ mod tests {
                    "restart_policy": "on-failure",
                    "working_directory": "/srv/workspace"})
         );
-        // Agent params for a preset omit environment_file and unset VITE_DEV_SERVER_CERT/KEY.
+        // Agent params for a preset omit environment_file and carry no domain: the container's instance.env holds it.
         let fake_proc = Process {
             id: 7,
             node: "n1".into(),
@@ -1477,45 +1209,10 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        // The unit renders Orbit's development-server environment from the Instance's Routes.
-        let dev = DevProjection {
-            route_domain: Some("shop.orbit".into()),
-            route_domains: vec!["shop.orbit".into()],
-            has_dev_server: true,
-        };
-        let agent_params = create_params(&fake_proc, true, Some(&dev));
-        assert_eq!(
-            agent_params["environment"],
-            json!({
-                "DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
-                "ORBIT_DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
-                "ORBIT_DEV_SERVER_HOST": "shop.orbit",
-                "ORBIT_DEV_SERVER_PATH": "/__orbit/vite",
-                "ORBIT_DEV_SERVER_PORT": "5173",
-                "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS": "shop.orbit"
-            })
-        );
-        let vite_proc = Process {
-            spec: planned_vite[0].spec.clone(),
-            ..fake_proc.clone()
-        };
-        assert_eq!(
-            create_params(&vite_proc, true, Some(&dev))["environment"],
-            json!({
-                "DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
-                "VITE_APP_URL": "https://shop.orbit",
-                "ORBIT_DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
-                "ORBIT_DEV_SERVER_HOST": "shop.orbit",
-                "ORBIT_DEV_SERVER_PATH": "/__orbit/vite",
-                "ORBIT_DEV_SERVER_PORT": "5173",
-                "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS": "shop.orbit"
-            })
-        );
+        let agent_params = create_params(&fake_proc, true);
+        assert!(agent_params.get("environment").is_none(), "{agent_params}");
+        assert!(agent_params.get("unset_environment").is_none());
         assert!(agent_params.get("environment_file").is_none());
-        assert_eq!(
-            agent_params["unset_environment"],
-            json!(["VITE_DEV_SERVER_CERT", "VITE_DEV_SERVER_KEY"])
-        );
         // Default Instance excludes vite and keeps vp-dev.
         let default_planned =
             plan(&[vite.clone(), vp], InstanceRole::Default, "/srv/workspace").unwrap();
@@ -1556,7 +1253,7 @@ mod tests {
     #[test]
     fn params_carry_only_unit_members_and_the_instance() {
         assert_eq!(
-            create_params(&process(None), true, None),
+            create_params(&process(None), true),
             json!({"process_id": 3, "name": "web", "start": true, "command": ["/bin/true"]})
         );
         assert_eq!(
@@ -1565,7 +1262,7 @@ mod tests {
         );
         // An Instance's Process names its Instance, so the agent acts in its container.
         assert_eq!(
-            create_params(&process(Some(9)), false, None),
+            create_params(&process(Some(9)), false),
             json!({"instance_id": 9, "process_id": 3, "name": "web", "start": false,
                    "command": ["/bin/true"]})
         );
@@ -1609,8 +1306,6 @@ mod tests {
             project_id: 1,
             role: InstanceRole::Default,
             application: "/srv/workspace".into(),
-            route_domain: None,
-            route_domains: Vec::new(),
             clone_source: None,
             for_create: false,
         };
@@ -1803,8 +1498,6 @@ mod tests {
             project_id: 1,
             role: InstanceRole::Default,
             application: "/srv/workspace".into(),
-            route_domain: None,
-            route_domains: Vec::new(),
             clone_source: None,
             for_create: false,
         };
@@ -1935,8 +1628,6 @@ mod tests {
             project_id: 1,
             role: InstanceRole::Default,
             application: "/srv/workspace".into(),
-            route_domain: None,
-            route_domains: Vec::new(),
             clone_source: None,
             for_create: false,
         };
@@ -1987,8 +1678,6 @@ mod tests {
             project_id: 1,
             role: InstanceRole::Default,
             application: "/srv/workspace".into(),
-            route_domain: None,
-            route_domains: Vec::new(),
             clone_source: None,
             for_create: false,
         };
@@ -2168,8 +1857,6 @@ mod tests {
             project_id: 1,
             role: InstanceRole::Default,
             application: "/srv/workspace".into(),
-            route_domain: Some("a.orbit".into()),
-            route_domains: vec!["a.orbit".into()],
             clone_source: None,
             for_create: false,
         };

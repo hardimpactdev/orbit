@@ -158,13 +158,19 @@ fn a_domain_change_writes_the_new_app_url() {
             kinds,
             [
                 action::ROUTE_CADDY_CONVERGE,
-                action::INSTANCE_SYNC_ENVIRONMENT
+                action::INSTANCE_SYNC_ENVIRONMENT,
+                action::INSTANCE_DEV_ENV
             ]
         );
         let sync = &agent.runs()[1];
         assert_eq!(
             sync.params["set"],
             json!([{"key": "APP_URL", "value": "https://store.orbit"}])
+        );
+        // The container's instance.env follows the new domain.
+        assert_eq!(
+            agent.runs()[2].params,
+            json!({"instance_id": i, "domain": "store.orbit", "dev_servers": []})
         );
         let instance = idb::get(i).await.unwrap().unwrap();
         assert_eq!(app_url(&instance), "https://store.orbit");
@@ -182,7 +188,7 @@ fn a_domain_change_writes_the_new_app_url() {
         let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(done["result"]["app_url_written"], Value::Null);
-        assert_eq!(agent.runs().len(), 3);
+        assert_eq!(agent.runs().len(), 4);
     }));
 }
 
@@ -215,479 +221,6 @@ fn a_rename_refuses_an_own_route_that_is_not_active() {
         assert_eq!(app_url(&inst), "https://shop.orbit");
         assert_eq!(rdb::get(r).await.unwrap().unwrap().domain, "shop.orbit");
         assert!(agent.runs().is_empty(), "nothing reaches the node");
-    }));
-}
-
-/// A domain change while the Instance sleeps renders nothing; its wake renders again every active unit rendered for
-/// the old domain, non-preset Processes included, and a failed Process renders again on its next start.
-#[test]
-fn a_wake_or_start_renders_units_left_stale_by_a_domain_change_while_asleep() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(|kind, _| {
-        Ok(match kind {
-            action::PROCESS_CREATE | action::PROCESS_START => json!({"state": "active"}),
-            _ => json!({}),
-        })
-    });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
-    laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let s = state(&app).await;
-        let (i, r) = dev_instance_with_route(&agent).await;
-        let now = Utc::now();
-        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
-            .await
-            .unwrap();
-        let mut ids = Vec::new();
-        for (name, spec, status) in [
-            (
-                "vp-dev",
-                json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
-                                   "--base=/__orbit/vite/"],
-                       "preset": "vp-dev", "preset_version": 1}),
-                "active",
-            ),
-            (
-                "queue",
-                json!({"command": ["/usr/bin/php", "artisan", "queue:work"]}),
-                "active",
-            ),
-            (
-                "horizon",
-                json!({"command": ["/usr/bin/php", "artisan", "horizon"]}),
-                "failed",
-            ),
-        ] {
-            let p = db::processes::insert_process(
-                &db::processes::NewProcess {
-                    node: "prod".into(),
-                    instance_id: Some(i),
-                    project_process_id: None,
-                    name: name.into(),
-                    runtime: "systemd".into(),
-                    spec: spec.as_object().unwrap().clone(),
-                    desired_state: "running".into(),
-                },
-                now,
-            )
-            .await
-            .unwrap();
-            db::processes::set_state(p.id, status, Some("running"), None, now)
-                .await
-                .unwrap();
-            ids.push(p.id);
-        }
-        idb::set_power(i, idb::power::ASLEEP, now).await.unwrap();
-
-        let creates = || {
-            agent
-                .runs()
-                .into_iter()
-                .filter(|r| r.kind == action::PROCESS_CREATE)
-                .collect::<Vec<_>>()
-        };
-        let (status, res) = call(
-            &s,
-            Method::PATCH,
-            &format!("/api/v1/routes/{r}"),
-            Some(json!({"domain": "store.orbit"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert!(creates().is_empty(), "a sleeping Instance renders nothing");
-
-        let wake = async || {
-            let (status, res) = call(
-                &s,
-                Method::POST,
-                &format!("/api/v1/instances/{i}/wake"),
-                None,
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-            assert_eq!(done["status"], "succeeded", "{done}");
-        };
-        wake().await;
-        let rendered = creates();
-        let mut rendered_ids: Vec<_> = rendered
-            .iter()
-            .map(|r| r.params["process_id"].as_i64().unwrap())
-            .collect();
-        rendered_ids.sort();
-        assert_eq!(rendered_ids, ids[..2], "the wake renders both active units");
-        for r in &rendered {
-            assert_eq!(r.params["start"], true);
-            assert_eq!(
-                r.params["environment"]["ORBIT_DEV_SERVER_HOST"], "store.orbit",
-                "{}",
-                r.params
-            );
-        }
-        let vp = rendered
-            .iter()
-            .find(|r| r.params["process_id"] == ids[0])
-            .unwrap();
-        assert_eq!(
-            vp.params["environment"]["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
-            "store.orbit"
-        );
-
-        // A second wake finds nothing stale.
-        idb::set_power(i, idb::power::ASLEEP, Utc::now())
-            .await
-            .unwrap();
-        wake().await;
-        assert_eq!(creates().len(), 2);
-
-        // The failed Process renders on its next start, then a later start only starts it.
-        for expected in [action::PROCESS_CREATE, action::PROCESS_START] {
-            let (status, res) = call(
-                &s,
-                Method::POST,
-                &format!("/api/v1/processes/{}/start", ids[2]),
-                None,
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-            assert_eq!(done["status"], "succeeded", "{done}");
-            let last = agent.runs().last().unwrap().clone();
-            assert_eq!(last.kind, expected);
-            assert_eq!(last.params["process_id"], ids[2]);
-            if expected == action::PROCESS_CREATE {
-                assert_eq!(
-                    last.params["environment"]["ORBIT_DEV_SERVER_HOST"],
-                    "store.orbit"
-                );
-            }
-        }
-    }));
-}
-
-/// A dev-server preset that enters or leaves `running` re-routes `/__orbit/vite`: a start of a preset that failed at
-/// create publishes the dev server, a stop withdraws it, and the next start publishes it again.
-#[test]
-fn start_and_stop_of_a_dev_server_preset_reroute_the_dev_server() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(|kind, _| {
-        Ok(match kind {
-            action::PROCESS_CREATE | action::PROCESS_START => json!({"state": "active"}),
-            action::PROCESS_STOP => json!({"state": "inactive"}),
-            _ => json!({}),
-        })
-    });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
-    laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let s = state(&app).await;
-        let (i, _) = dev_instance_with_route(&agent).await;
-        let now = Utc::now();
-        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
-            .await
-            .unwrap();
-        // The preset failed at create, so the Route was published without the dev server.
-        let (status, res) = call(
-            &s,
-            Method::POST,
-            "/api/v1/routes/converge",
-            Some(json!({"node": "prod"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        let vp = db::processes::insert_process(
-            &db::processes::NewProcess {
-                node: "prod".into(),
-                instance_id: Some(i),
-                project_process_id: None,
-                name: "vp-dev".into(),
-                runtime: "systemd".into(),
-                spec:
-                    json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
-                                         "--base=/__orbit/vite/"],
-                             "preset": "vp-dev", "preset_version": 1})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                desired_state: "running".into(),
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        db::processes::set_state(vp.id, "failed", None, None, now)
-            .await
-            .unwrap();
-
-        let last_vite = || {
-            let converge = agent
-                .runs()
-                .into_iter()
-                .rfind(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-                .expect("a converge");
-            converge.params["sites"][0].get("vite_upstream").cloned()
-        };
-        let converges = || {
-            agent
-                .runs()
-                .iter()
-                .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-                .count()
-        };
-        assert_eq!(last_vite(), None);
-        for (verb, vite) in [
-            ("start", Some(json!("http://10.253.0.30:5173"))),
-            ("stop", None),
-            ("start", Some(json!("http://10.253.0.30:5173"))),
-        ] {
-            let before = converges();
-            let (status, res) = call(
-                &s,
-                Method::POST,
-                &format!("/api/v1/processes/{}/{verb}", vp.id),
-                None,
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-            assert_eq!(done["status"], "succeeded", "{verb}: {done}");
-            assert_eq!(converges(), before + 1, "{verb} converges the node");
-            assert_eq!(last_vite(), vite, "{verb}");
-        }
-        // A restart of a running dev server changes nothing Caddy serves.
-        let before = converges();
-        let (status, res) = call(
-            &s,
-            Method::POST,
-            &format!("/api/v1/processes/{}/restart", vp.id),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert_eq!(converges(), before);
-    }));
-}
-
-/// A Route published before Orbit recorded what dev-server upstream Caddy serves has it unknown. The first stop or start
-/// of the dev server converges the node either way and records it; a later change that leaves it as published does not.
-#[test]
-fn an_unknown_published_dev_server_counts_as_stale() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(|kind, _| {
-        Ok(match kind {
-            action::PROCESS_CREATE | action::PROCESS_START => json!({"state": "active"}),
-            action::PROCESS_STOP => json!({"state": "inactive"}),
-            _ => json!({}),
-        })
-    });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
-    laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let s = state(&app).await;
-        let (i, _) = dev_instance_with_route(&agent).await;
-        let now = Utc::now();
-        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
-            .await
-            .unwrap();
-        let vp = db::processes::insert_process(
-            &db::processes::NewProcess {
-                node: "prod".into(),
-                instance_id: Some(i),
-                project_process_id: None,
-                name: "vp-dev".into(),
-                runtime: "systemd".into(),
-                spec:
-                    json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
-                                         "--base=/__orbit/vite/"],
-                             "preset": "vp-dev", "preset_version": 1})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                desired_state: "running".into(),
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        db::processes::set_state(vp.id, "active", None, Some("active"), now)
-            .await
-            .unwrap();
-        let forget = async || {
-            db::sql("UPDATE routes SET published_vite = NULL, published_vite_known = 0")
-                .unwrap()
-                .update()
-                .await
-                .unwrap();
-        };
-        let converges = || {
-            agent
-                .runs()
-                .into_iter()
-                .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-                .collect::<Vec<_>>()
-        };
-        let run = async |verb: &str| {
-            let (status, res) = call(
-                &s,
-                Method::POST,
-                &format!("/api/v1/processes/{}/{verb}", vp.id),
-                None,
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-            assert_eq!(done["status"], "succeeded", "{verb}: {done}");
-        };
-
-        // Stop from unknown: Caddy may still serve the old port, so the node converges without the dev server.
-        assert!(crate::api::routes::dev_server_stale(i).await.unwrap());
-        run("stop").await;
-        assert_eq!(converges().len(), 1, "the stop converges");
-        assert_eq!(converges()[0].params["sites"][0].get("vite_upstream"), None);
-        assert!(!crate::api::routes::dev_server_stale(i).await.unwrap());
-
-        // Start from unknown converges with the dev server.
-        forget().await;
-        run("start").await;
-        assert_eq!(converges().len(), 2, "the start converges");
-        assert_eq!(
-            converges()[1].params["sites"][0]["vite_upstream"],
-            "http://10.253.0.30:5173"
-        );
-
-        // Recorded now: a restart that keeps the dev server converges nothing.
-        run("restart").await;
-        assert_eq!(converges().len(), 2);
-    }));
-}
-
-/// A test Gateway whose held Process and deploy converges wait only 300 ms for another Route publication.
-fn short_hold_wait(dir: &tempfile::TempDir, key: &str, agent: &Arc<Agent>) -> laravel::Application {
-    crate::app::testing_on_changed(
-        &dir.path().join("gateway.db"),
-        key,
-        Arc::clone(agent),
-        Arc::new(crate::bootstrap::testing::FakeBootstrap::default()),
-        |s| s.process_admission_wait = std::time::Duration::from_millis(300),
-    )
-}
-
-/// A Process change whose dev-server converge finds another Route publication holding the node waits for it, then
-/// reads again what Caddy serves: it converges when Caddy still serves another dev server, and skips when the
-/// holder's converge already published the one the Instance runs. Until a node's first converge after an upgrade,
-/// every active app Route has its published dev server unknown, so every Process change needs this converge.
-#[test]
-fn a_dev_server_converge_waits_for_another_publication() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(|kind, _| {
-        Ok(match kind {
-            action::PROCESS_CREATE | action::PROCESS_START => json!({"state": "active"}),
-            action::PROCESS_STOP => json!({"state": "inactive"}),
-            _ => json!({}),
-        })
-    });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
-    laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let s = state(&app).await;
-        let (i, r) = dev_instance_with_route(&agent).await;
-        let now = Utc::now();
-        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
-            .await
-            .unwrap();
-        let vp = db::processes::insert_process(
-            &db::processes::NewProcess {
-                node: "prod".into(),
-                instance_id: Some(i),
-                project_process_id: None,
-                name: "vp-dev".into(),
-                runtime: "systemd".into(),
-                spec:
-                    json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
-                                         "--base=/__orbit/vite/"],
-                             "preset": "vp-dev", "preset_version": 1})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                desired_state: "running".into(),
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        db::processes::set_state(vp.id, "active", None, Some("active"), now)
-            .await
-            .unwrap();
-        let converges = || {
-            agent
-                .runs()
-                .into_iter()
-                .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-                .count()
-        };
-        let begin = async |verb: &str| {
-            let (status, res) = call(
-                &s,
-                Method::POST,
-                &format!("/api/v1/processes/{}/{verb}", vp.id),
-                None,
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-            let id = res["data"]["id"].as_str().unwrap().to_owned();
-            // The Operation reaches its converge and waits for the hold.
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            id
-        };
-        let succeeded = async |id: &str| {
-            let done = finished(&s, id).await;
-            assert_eq!(done["status"], "succeeded", "{done}");
-        };
-
-        // Unknown and held: the stop waits for the hold, then converges.
-        assert!(crate::api::routes::dev_server_stale(i).await.unwrap());
-        let held = s
-            .locks
-            .try_claim_all(
-                crate::locks::ResourceKind::RoutePublication,
-                &["prod".into()],
-            )
-            .unwrap();
-        let op = begin("stop").await;
-        assert_eq!(converges(), 0, "no converge while the hold is taken");
-        drop(held);
-        succeeded(&op).await;
-        assert_eq!(converges(), 1, "the stop converges once the hold ends");
-
-        // The holder publishes the dev server the start brings back: the start waits, then skips its converge.
-        let held = s
-            .locks
-            .try_claim_all(
-                crate::locks::ResourceKind::RoutePublication,
-                &["prod".into()],
-            )
-            .unwrap();
-        let op = begin("start").await;
-        rdb::set_published_vite(r, Some("http://10.253.0.30:5173"))
-            .await
-            .unwrap();
-        drop(held);
-        succeeded(&op).await;
-        assert_eq!(
-            converges(),
-            1,
-            "the holder already published the dev server"
-        );
-        assert!(!crate::api::routes::dev_server_stale(i).await.unwrap());
     }));
 }
 
@@ -791,17 +324,15 @@ fn a_failed_update_restores_the_previous_app_url() {
     }
 }
 
-/// When the `.env` write succeeds but a unit fails to render for the new domain, the rollback writes the restored
-/// APP_URL to the `.env` again, so it never names a domain without a Route.
+/// When the `.env` write succeeds but the dev server fails to restart for the new domain, the rollback writes the
+/// restored APP_URL to the `.env` again, so it never names a domain without a Route.
 #[test]
 fn a_route_rollback_writes_the_restored_app_url_back() {
-    // A unit fails to start once it is rendered for the new domain.
+    // The dev server fails to restart once instance.env names the new domain.
     fn failing_render(kind: &str, params: &Value) -> Result<Value, String> {
         match kind {
-            action::PROCESS_CREATE
-                if params["environment"]["ORBIT_DEV_SERVER_HOST"] == "new.shop.orbit" =>
-            {
-                Err("process.start_failed: vp dev exited".into())
+            action::INSTANCE_DEV_ENV if params["domain"] == "new.shop.orbit" => {
+                Err("instance.exec_failed: vp dev exited".into())
             }
             _ => Ok(json!({})),
         }
@@ -2610,358 +2141,10 @@ fn different_route_create_after_failed_create_follows_orbit_rules() {
     }));
 }
 
+/// A rename rewrites the awake container's instance.env and restarts its dev server, without rendering a unit; a
+/// sleeping container gets the file on its wake, before visitors reach it.
 #[test]
-fn dev_server_destroy_respects_route_hold_and_keeps_row_on_failure() {
-    let dir = tempfile::tempdir().unwrap();
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    let agent = Agent::new(|kind, _| {
-        Ok(match kind {
-            action::PROCESS_DESTROY => json!({"removed": true}),
-            _ => json!({}),
-        })
-    });
-    let app = short_hold_wait(&dir, &key, &agent);
-    laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let s = state(&app).await;
-        let now = Utc::now();
-        db::insert_node("dev", "10.0.0.8", &[], now).await.unwrap();
-        db::set_role("dev", "app-dev", "active", now).await.unwrap();
-        db::record_seal_key("dev", &agent.seal_key("dev"))
-            .await
-            .unwrap();
-        crate::presence::test_seen("dev", "0.1.0", now).await.unwrap();
-        let inst =
-            crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", "active").await;
-        idb::set_container(inst, "c1", "10.253.0.30", "main", "abc1234", now)
-            .await
-            .unwrap();
-        let route_id = rdb::insert(
-            &rdb::NewRoute {
-                domain: "shop.orbit".into(),
-                publication: "private".into(),
-                node: "dev".into(),
-                instance_id: Some(inst),
-                web_root: None,
-                upstream: None,
-            },
-            now,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        rdb::set_status(route_id, "active", now).await.unwrap();
-        let proc = db::processes::insert_process(
-            &db::processes::NewProcess {
-                node: "dev".into(),
-                instance_id: Some(inst),
-                project_process_id: None,
-                name: "vp-dev".into(),
-                runtime: "systemd".into(),
-                spec: json!({
-                    "command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort", "--base=/__orbit/vite/"],
-                    "preset": "vp-dev",
-                    "preset_version": 1,
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-                desired_state: "running".into(),
-            },
-            now,
-        )
-        .await
-        .unwrap();
-        db::processes::set_state(proc.id, "active", Some("running"), Some("active"), now)
-            .await
-            .unwrap();
-
-        // (a) While another Route publication holds `dev`, process:destroy fails with
-        //     route.publication_held, does not converge Caddy, and keeps the Process row for retry.
-        let held = s.locks.try_claim_all(crate::locks::ResourceKind::RoutePublication, &["dev".into()]).unwrap();
-        let (status, res) = call(
-            &s,
-            Method::DELETE,
-            &format!("/api/v1/processes/{}", proc.id),
-            Some(json!({"instance_id": inst})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert!(
-            done["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("route.publication_held"),
-            "{done}"
-        );
-        assert!(
-            !agent
-                .runs()
-                .iter()
-                .any(|r| r.kind == action::ROUTE_CADDY_CONVERGE),
-            "must not converge while route hold is taken"
-        );
-        let kept = db::processes::get_process(proc.id)
-            .await
-            .unwrap()
-            .expect("process row kept until converge succeeds");
-        assert_eq!(kept.status, "failed");
-        assert_eq!(kept.desired_state, "stopped");
-        drop(held);
-    }));
-}
-
-#[test]
-fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and_omits_on_failure()
-{
-    let dir = tempfile::tempdir().unwrap();
-    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    const FAIL_COMMIT: &str = "0000000000000000000000000000000000000000";
-    let agent = Agent::new(|kind, params| {
-        if kind == action::INSTANCE_DEPLOY {
-            if params["commit"].as_str() == Some(FAIL_COMMIT) {
-                return Err("deploy failed on agent".into());
-            }
-            return Ok(json!({
-                "deployed": true,
-                "commit": "0123456789abcdef0123456789abcdef01234567",
-                "seed": {"snapshot": "seed-1"},
-                "steps": [],
-                "cleaned": false,
-                "started": [],
-                "phases": {},
-            }));
-        }
-        Ok(json!({}))
-    });
-    let app = short_hold_wait(&dir, &key, &agent);
-    laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
-        let s = state(&app).await;
-        let now = Utc::now();
-        db::insert_node("dev", "10.0.0.8", &[], now).await.unwrap();
-        db::set_role("dev", "app-dev", "active", now).await.unwrap();
-        db::record_seal_key("dev", &agent.seal_key("dev"))
-            .await
-            .unwrap();
-        crate::presence::test_seen("dev", "0.1.0", now).await.unwrap();
-        let inst =
-            crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", "active").await;
-        let i = idb::get(inst).await.unwrap().unwrap();
-        idb::set_container(inst, "c1", "10.253.0.30", "main", "abc1234", now)
-            .await
-            .unwrap();
-        let route_id = rdb::insert(
-            &rdb::NewRoute {
-                domain: "shop.orbit".into(),
-                publication: "private".into(),
-                node: "dev".into(),
-                instance_id: Some(inst),
-                web_root: None,
-                upstream: None,
-            },
-            now,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        rdb::set_status(route_id, "active", now).await.unwrap();
-        // Add a vp-dev Project process.
-        db::projects::save_project_process(
-            &db::projects::ProjectProcess {
-                id: "pp-vp".into(),
-                project_id: i.project_id,
-                name: "vp-dev".into(),
-                environments: vec!["development".into()],
-                spec: json!({
-                    "runtime": "systemd",
-                    "preset": "vp-dev",
-                    "preset_version": 1,
-                    "command": ["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}", "--strictPort", "--base=/__orbit/vite/"],
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            },
-            now,
-        )
-        .await
-        .unwrap();
-
-        // Finding 6: a failed deploy that added a dev server leaves no creating/failed dev server
-        // and converging the Route omits vite_upstream.
-        let (status, res) = call(
-            &s,
-            Method::POST,
-            &format!("/api/v1/instances/{inst}/deploy"),
-            Some(json!({"commit": FAIL_COMMIT})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert_eq!(db::processes::dev_server_port(inst).await.unwrap(), None);
-        let (status, res) = call(
-            &s,
-            Method::POST,
-            "/api/v1/routes/converge",
-            Some(json!({"node": "dev"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        let first_converge = agent
-            .runs()
-            .into_iter()
-            .find(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-            .expect("route converge");
-        assert!(
-            first_converge.params["sites"][0].get("vite_upstream").is_none(),
-            "failed deploy must not publish vite_upstream"
-        );
-
-        // (a) Succeed deploy on the agent while route_locks is held: deploy commits its checkpoint
-        //     but refuses to converge while the hold is held.
-        let held = s.locks.try_claim_all(crate::locks::ResourceKind::RoutePublication, &["dev".into()]).unwrap();
-        let (status, res) = call(
-            &s,
-            Method::POST,
-            &format!("/api/v1/instances/{inst}/deploy"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let op_id = res["data"]["id"].as_str().unwrap().to_owned();
-        let done = finished(&s, &op_id).await;
-        assert_eq!(done["status"], "failed", "{done}");
-        assert!(
-            done["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("route.publication_held"),
-            "{done}"
-        );
-        drop(held);
-
-        // (b) The retry deploys the same Processes, yet Caddy never got the dev server: it converges.
-        let (status, res) = call(
-            &s,
-            Method::POST,
-            &format!("/api/v1/instances/{inst}/deploy"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        let converges: Vec<_> = agent
-            .runs()
-            .into_iter()
-            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-            .collect();
-        assert_eq!(converges.len(), 2, "the retry must converge Caddy");
-        assert_eq!(
-            converges[1].params["sites"][0]["vite_upstream"],
-            "http://10.253.0.30:5173"
-        );
-
-        // A deploy that changes nothing Caddy serves does not converge.
-        let (status, res) = call(
-            &s,
-            Method::POST,
-            &format!("/api/v1/instances/{inst}/deploy"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        assert_eq!(
-            agent
-                .runs()
-                .iter()
-                .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-                .count(),
-            2
-        );
-        let deploy_runs_before = agent
-            .runs()
-            .iter()
-            .filter(|r| r.kind == action::INSTANCE_DEPLOY)
-            .count();
-
-        // (c) Simulate a Gateway restart after `deploy.committed` committed with `needs_converge: true`
-        //     (before finish_operation ran): resuming the Operation skips INSTANCE_DEPLOY and still
-        //     runs ROUTE_CADDY_CONVERGE with vite_upstream!
-        let resume_op = crate::operations::record(
-            "dev",
-            crate::operations::instances::DEPLOY,
-            json!({"instance_id": inst, "commit": null, "origin": "manual"}),
-        )
-        .await
-        .unwrap();
-        db::put_operation_step(
-            resume_op.id,
-            "deploy.committed",
-            &json!({
-                "needs_converge": true,
-                "result": {
-                    "instance_id": inst,
-                    "deployed": true,
-                    "commit": "0123456789abcdef0123456789abcdef01234567",
-                    "seed": "seed-1",
-                    "steps": [],
-                    "best_effort_steps": {},
-                    "cleaned": false,
-                    "processes_removed": [],
-                    "phases": {},
-                },
-            }),
-            Utc::now(),
-        )
-        .await
-        .unwrap();
-        // Caddy lost the dev server meanwhile (the resumed converge reads it again under the hold).
-        db::sql("UPDATE routes SET published_vite = NULL, published_vite_known = 1")
-            .unwrap()
-            .update()
-            .await
-            .unwrap();
-        assert!(!rdb::has_running_publication("dev").await.unwrap());
-        crate::operations::resume(&s).await.unwrap();
-        let resumed = finished(&s, &resume_op.id.to_string()).await;
-        assert_eq!(resumed["status"], "succeeded", "{resumed}");
-        let deploy_runs_after = agent
-            .runs()
-            .iter()
-            .filter(|r| r.kind == action::INSTANCE_DEPLOY)
-            .count();
-        assert_eq!(
-            deploy_runs_after, deploy_runs_before,
-            "resumed deploy must not re-run INSTANCE_DEPLOY after deploy.committed"
-        );
-        let converges: Vec<_> = agent
-            .runs()
-            .into_iter()
-            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
-            .collect();
-        assert_eq!(
-            converges.len(),
-            3,
-            "resumed deploy must emit another ROUTE_CADDY_CONVERGE"
-        );
-        assert_eq!(
-            converges[2].params["sites"][0]["vite_upstream"],
-            "http://10.253.0.30:5173"
-        );
-    }));
-}
-
-#[test]
-fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
+fn a_rename_rewrites_instance_env_and_a_sleeping_instance_gets_it_on_wake() {
     let dir = tempfile::tempdir().unwrap();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(|kind, _| {
@@ -3055,8 +2238,6 @@ fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
                 project_id: proj.id,
                 role: crate::operations::processes::InstanceRole::Copy,
                 application: "/srv/workspace".into(),
-                route_domain: Some("feat-a.shop.orbit".into()),
-                route_domains: vec!["feat-a.shop.orbit".into()],
                 clone_source: None,
                 for_create: false,
             },
@@ -3085,51 +2266,64 @@ fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
         let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
 
-        // The agent's PROCESS_CREATE order renders `feat-b.shop.orbit` (no stale `feat-a.shop.orbit`), omits
-        // environment_file, and unsets VITE_DEV_SERVER_CERT/KEY; the stored spec is unchanged.
+        // The unit stays as it is: the container's instance.env names the new domain, and the vite preset restarts.
         let after = db::processes::get_process(vite_id).await.unwrap().unwrap();
         assert_eq!(after.spec, before.spec);
-        let rendered = agent
+        assert!(
+            !agent
+                .runs()
+                .iter()
+                .any(|r| r.kind == action::PROCESS_CREATE),
+            "a domain change renders no unit"
+        );
+        let dev_envs: Vec<_> = agent
             .runs()
             .into_iter()
-            .find(|r| r.kind == action::PROCESS_CREATE)
-            .expect("a PROCESS_CREATE order")
-            .params;
-        let env = &rendered["environment"];
-        assert_eq!(
-            env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
-            "feat-b.shop.orbit"
-        );
-        assert_eq!(
-            env["DEV_SERVER_ORIGIN"],
-            "https://feat-b.shop.orbit/__orbit/vite"
-        );
-        assert_eq!(env["VITE_APP_URL"], "https://feat-b.shop.orbit");
-        assert_eq!(env["ORBIT_DEV_SERVER_HOST"], "feat-b.shop.orbit");
-        assert_eq!(
-            env["ORBIT_DEV_SERVER_ORIGIN"],
-            "https://feat-b.shop.orbit/__orbit/vite"
-        );
-        let creates: Vec<_> = agent
-            .runs()
-            .into_iter()
-            .filter(|r| r.kind == action::PROCESS_CREATE)
+            .filter(|r| r.kind == action::INSTANCE_DEV_ENV)
             .collect();
+        assert_eq!(dev_envs.len(), 1);
         assert_eq!(
-            creates.len(),
-            1,
-            "rename must restart the dev-server preset"
+            dev_envs[0].params,
+            json!({"instance_id": copy.id, "domain": "feat-b.shop.orbit",
+                   "dev_servers": [{"process_id": vite_id, "name": "vite"}]})
         );
-        assert_eq!(creates[0].params["process_id"], vite_id);
-        assert_eq!(creates[0].params["start"], true);
+
+        // Asleep, a rename sends nothing to the container; its wake carries the new instance.env.
+        idb::set_power(copy.id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{}/rename", copy.id),
+            Some(json!({"domain": "feat-c.shop.orbit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let count = |kind: &str| agent.runs().iter().filter(|r| r.kind == kind).count();
+        assert_eq!(count(action::INSTANCE_DEV_ENV), 1);
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{}/wake", copy.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let wake = agent
+            .runs()
+            .into_iter()
+            .find(|r| r.kind == action::INSTANCE_WAKE)
+            .expect("an instance.wake order");
         assert_eq!(
-            creates[0].params["environment"]["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
-            "feat-b.shop.orbit"
+            wake.params["dev_env"],
+            json!({"domain": "feat-c.shop.orbit",
+                   "dev_servers": [{"process_id": vite_id, "name": "vite"}]})
         );
-        assert!(creates[0].params.get("environment_file").is_none());
-        assert_eq!(
-            creates[0].params["unset_environment"],
-            json!(["VITE_DEV_SERVER_CERT", "VITE_DEV_SERVER_KEY"])
-        );
+        assert_eq!(count(action::INSTANCE_DEV_ENV), 1);
     }));
 }

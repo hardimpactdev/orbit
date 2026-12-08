@@ -431,36 +431,17 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
     res.map(|_| ()).map_err(|e| format!("route: {e}"))
 }
 
-/// The Route domains of Instance `i`: primary domain plus every authoritative Route domain
-/// (active Routes, falling back to pending Routes during initial create, as in Orbit's
-/// `SystemdProcessRenderer::environmentProjection`).
-pub(crate) async fn instance_route_domains(
-    i: &Instance,
-) -> Result<(Option<String>, Vec<String>), String> {
+/// The domain of Instance `i`: its own, else its first active Route's, else (during its create) its first pending
+/// Route's. The container's `instance.env` names it.
+pub(crate) async fn instance_domain(i: &Instance) -> Result<Option<String>, String> {
+    if let Some(domain) = &i.domain {
+        return Ok(Some(domain.clone()));
+    }
     let all = rdb::for_instance(i.id).await.map_err(db_err)?;
-    let mut routes: Vec<String> = all
+    Ok(["active", "pending"]
         .iter()
-        .filter(|r| r.status == "active")
-        .map(|r| r.domain.clone())
-        .collect();
-    if routes.is_empty() {
-        routes = all
-            .iter()
-            .filter(|r| r.status == "pending")
-            .map(|r| r.domain.clone())
-            .collect();
-    }
-    let primary = i.domain.clone().or_else(|| routes.first().cloned());
-    let mut domains = Vec::new();
-    if let Some(ref d) = primary {
-        domains.push(d.clone());
-    }
-    for d in routes {
-        if !domains.contains(&d) {
-            domains.push(d);
-        }
-    }
-    Ok((primary, domains))
+        .find_map(|status| all.iter().find(|r| r.status == *status))
+        .map(|r| r.domain.clone()))
 }
 
 /// Where the Instance's Processes go, for its create (`for_create`) or a deploy.
@@ -474,15 +455,12 @@ async fn process_target(
     } else {
         jobs::InstanceRole::Copy
     };
-    let (route_domain, route_domains) = instance_route_domains(i).await?;
     Ok(jobs::InstanceTarget {
         instance_id: i.id,
         node: i.node.clone(),
         project_id: p.id,
         role,
         application: application(i, p),
-        route_domain,
-        route_domains,
         clone_source: i.source_instance_id,
         for_create,
     })
@@ -566,7 +544,8 @@ async fn create_phases(
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
                 "steps": steps,
                 "web": web(&i, &p),
-                "processes": jobs::instance_params(&plan.records, plan.dev.as_ref()),
+                "processes": jobs::instance_params(&plan.records),
+                "dev_env": {"domain": instance_domain(&i).await?},
                 "seed": i.is_default(),
                 "seed_archive": seed_archive,
                 "attachments": attachments.order,
@@ -959,7 +938,6 @@ pub async fn wait_until_free(
 }
 
 const STEP_DEPLOY_COMMITTED: &str = "deploy.committed";
-const STEP_DEPLOY_ROUTE: &str = "deploy.route";
 
 async fn deploy_default(
     state: &AppState,
@@ -998,7 +976,7 @@ async fn deploy_default(
                 "application": application(&i, &p),
                 "steps": steps,
                 "web": web(&i, &p),
-                "processes": jobs::instance_params(&plan.records, plan.dev.as_ref()),
+                "processes": jobs::instance_params(&plan.records),
                 "attachments": deploy_attachments(state, &i).await?,
             });
             let answer = async {
@@ -1023,16 +1001,12 @@ async fn deploy_default(
             };
             let deployed = out["deployed"].as_bool() == Some(true);
             // Whether or not the default moved, the agent converged its Processes to the plan.
-            // Commit the seed, Processes, and whether Caddy needs a dev-server converge atomically
-            // so a Gateway restart before the converge finishes still converges on resume.
             let now = Utc::now();
             crate::db::transaction(async |_| {
                 idb::set_seed(id, &seed, &commit, now).await?;
                 let removed =
                     jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"])).await?;
-                let needs_converge = crate::api::routes::dev_server_stale(id).await?;
                 let saved = json!({
-                    "needs_converge": needs_converge,
                     "result": {
                         "instance_id": i.id,
                         "deployed": deployed,
@@ -1054,14 +1028,6 @@ async fn deploy_default(
             .map_err(db_err)?
         }
     };
-    if committed["needs_converge"].as_bool() == Some(true)
-        && load_step(STEP_DEPLOY_ROUTE).await?.is_none()
-    {
-        require_online(state, &i.node).await?;
-        crate::api::routes::converge_held_step(state, &i.node, "route-dev-server", Some(id))
-            .await?;
-        record_step(STEP_DEPLOY_ROUTE, &json!({})).await?;
-    }
     let mut result = committed["result"].clone();
     result["seconds"] = json!(secs(started));
     Ok(result)
@@ -1560,47 +1526,25 @@ mod tests {
             .unwrap();
         }
 
-        // Default Instance: skips `vite`, runs `vp-dev` with dev-server env projection.
+        // Default Instance: skips `vite`, runs `vp-dev`. Its unit takes no domain: the container's instance.env holds
+        // it, and names vp-dev as the dev server a domain change restarts.
         let def_target = process_target(&def_inst, &p, false).await.unwrap();
         let def_plan = jobs::plan_instance_processes(&def_target).await.unwrap();
         let def_names: Vec<&str> = def_plan.records.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(def_names, vec!["vp-dev"]);
-        // The stored spec keeps no projected key; the unit renders them.
         assert!(def_plan.records[0].spec.get("environment").is_none());
-        let rendered = jobs::instance_params(
-            &def_plan.records,
-            Some(&jobs::DevProjection::planned(
-                &def_target,
-                &def_plan.records,
-            )),
-        );
-        let vp_env = &rendered[0]["environment"];
-        assert_eq!(
-            vp_env["DEV_SERVER_ORIGIN"],
-            "https://shop.orbit/__orbit/vite"
-        );
-        assert_eq!(
-            vp_env["ORBIT_DEV_SERVER_ORIGIN"],
-            "https://shop.orbit/__orbit/vite"
-        );
-        assert_eq!(vp_env["ORBIT_DEV_SERVER_HOST"], "shop.orbit");
-        assert_eq!(vp_env["ORBIT_DEV_SERVER_PATH"], "/__orbit/vite");
-        assert_eq!(vp_env["ORBIT_DEV_SERVER_PORT"], "5173");
-        assert_eq!(
-            vp_env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
-            "shop.orbit"
-        );
-        // Applied: db::routes::instance_target now reports vite_port = 5173.
+        let rendered = jobs::instance_params(&def_plan.records);
+        assert!(rendered[0].get("environment").is_none(), "{rendered:?}");
+        assert!(rendered[0].get("unset_environment").is_none());
+        assert!(rendered[0].get("environment_file").is_none());
         jobs::apply_instance_plan(&def_plan, &json!([]))
             .await
             .unwrap();
+        let env = jobs::dev_env(&def_inst).await.unwrap();
+        assert_eq!(env["domain"], "shop.orbit");
         assert_eq!(
-            rdb::instance_target(def_inst.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .vite_port,
-            Some(crate::presets::CONTAINER_PORT)
+            env["dev_servers"],
+            json!([{"process_id": def_plan.records[0].id, "name": "vp-dev"}])
         );
 
         // Copy Instance with both `vite` and `vp-dev`: refused with process.container_port_conflict.
@@ -1613,7 +1557,7 @@ mod tests {
             "{conflict}"
         );
 
-        // Removing `vp-dev` leaves only `vite`: copy gets `vite` with VITE_APP_URL and allowed hosts.
+        // Removing `vp-dev` leaves only `vite`: the copy gets it under the same-origin base.
         pdb::delete_project_process("pp-vp").await.unwrap();
         let copy_target = process_target(&copy_inst, &p, false).await.unwrap();
         let copy_plan = jobs::plan_instance_processes(&copy_target).await.unwrap();
@@ -1622,15 +1566,6 @@ mod tests {
             .iter()
             .find(|r| r.name == "vite")
             .expect("copy gets vite preset");
-        let rendered = jobs::create_params(
-            vite_rec,
-            true,
-            Some(&jobs::DevProjection::planned(
-                &copy_target,
-                &copy_plan.records,
-            )),
-        );
-        let vite_env = &rendered["environment"];
         assert_eq!(
             vite_rec.spec["command"],
             json!([
@@ -1642,19 +1577,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            vite_env["DEV_SERVER_ORIGIN"],
-            "https://feature.shop.orbit/__orbit/vite"
-        );
-        assert_eq!(vite_env["VITE_APP_URL"], "https://feature.shop.orbit");
-        assert_eq!(
-            vite_env["ORBIT_DEV_SERVER_ORIGIN"],
-            "https://feature.shop.orbit/__orbit/vite"
-        );
-        assert_eq!(vite_env["ORBIT_DEV_SERVER_HOST"], "feature.shop.orbit");
-        assert_eq!(vite_env["ORBIT_DEV_SERVER_PATH"], "/__orbit/vite");
-        assert_eq!(vite_env["ORBIT_DEV_SERVER_PORT"], "5173");
-        assert_eq!(
-            vite_env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
+            jobs::dev_env(&copy_inst).await.unwrap()["domain"],
             "feature.shop.orbit"
         );
 
