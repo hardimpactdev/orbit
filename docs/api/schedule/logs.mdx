@@ -32,6 +32,7 @@ description: "Read the newest journal entries of a Schedule's runs."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Schedule has this ID (or its Instance no longer exists). |
 | `409` | `schedule.state_invalid` | The Schedule is not `active`. |
+| `409` | `schedule.target_inactive` | The Instance is asleep, or its container is not running on the node. A `failed` Instance still shows its Schedule logs. |
 | `422` | `validation_failed` | `lines` is outside `1` to `1000`, or an unknown query parameter was sent. |
 | `502` | `schedule.logs_failed` | The node failed to read the journal or timed out; when the agent returns a `schedule.*` code (such as `schedule.not_found`, `schedule.target_unavailable`, or `schedule.artifact_conflict`), that code is returned instead. |
 | `503` | `schedule.node_unreachable` | The Instance's node is offline. |

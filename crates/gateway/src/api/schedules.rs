@@ -253,12 +253,7 @@ async fn create(
         let i = idb::get(b.target_id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("instance {} not found", b.target_id)))?;
-        if i.status != instance_status::ACTIVE {
-            return Err(ApiError::conflict(
-                "schedule.target_unavailable",
-                format!("instance {} is {}", i.id, i.status),
-            ));
-        }
+        require_active(&i)?;
         release_free(&i).await?;
         let now = Utc::now();
         let s = match sdb::by_name(i.id, &b.name).await? {
@@ -365,6 +360,36 @@ async fn release_free(i: &crate::db::instances::Instance) -> ApiResult<()> {
     Ok(())
 }
 
+/// A development Instance's Schedules live in its container, so a sleeping (frozen) Instance
+/// refuses every Schedule action with `409 schedule.target_inactive` instead of waiting on
+/// `incus exec` (Orbit's `RustContainerSchedule::admit`). It applies to logs and destroy too,
+/// which accept any lifecycle status ([`require_active`] is for changes only).
+fn require_awake(i: &crate::db::instances::Instance) -> ApiResult<()> {
+    if !i.is_production() && i.power != idb::power::AWAKE {
+        return Err(ApiError::conflict(
+            "schedule.target_inactive",
+            format!(
+                "instance {} is asleep; wake it before using its Schedules",
+                i.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A change of a Schedule (create, activate, disable, run) needs an `active`, awake Instance
+/// (Orbit's `ScheduleTargetResolver` with `requireActive`). Logs and destroy follow Orbit's
+/// `forInspection` and `forRemoval` and check only [`require_awake`].
+fn require_active(i: &crate::db::instances::Instance) -> ApiResult<()> {
+    if i.status != instance_status::ACTIVE {
+        return Err(ApiError::conflict(
+            "schedule.target_unavailable",
+            format!("instance {} is {}", i.id, i.status),
+        ));
+    }
+    require_awake(i)
+}
+
 /// Admits a change of an `active` Schedule that no other Operation holds, waiting for any running
 /// Operation on its Instance before recording the Operation in one transaction.
 async fn admit_active(
@@ -392,6 +417,7 @@ async fn admit_active(
         let i = idb::get(s.instance_id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
+        require_active(&i)?;
         release_free(&i).await?;
         let op = record_op(&i.node, kind, &s).await?;
         Ok((s, op))
@@ -447,6 +473,7 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         let i = idb::get(s.instance_id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
+        require_awake(&i)?;
         release_free(&i).await?;
         sdb::set_state(&s.id, status::REMOVING, None, Utc::now()).await?;
         let op = record_op(&i.node, ops::DESTROY, &s).await?;
@@ -485,6 +512,7 @@ async fn logs(
     let i = idb::get(s.instance_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
+    require_awake(&i)?;
     let params = json!({"instance_id": i.id, "schedule_id": s.id, "lines": lines});
     let params = ops::placed(&i, params).ok_or_else(|| {
         ApiError::conflict(
@@ -497,6 +525,9 @@ async fn logs(
         .await
         .map_err(|m| {
             let (_, code) = ops::failure(&m, "logs", "schedule.logs_failed");
+            if code == "schedule.target_inactive" {
+                return ApiError::conflict("schedule.target_inactive", m);
+            }
             ApiError::new(StatusCode::BAD_GATEWAY, code_static(code), m)
         })?;
     Ok(data(logs_answer(&s, &i.environment, lines, &out)?))
@@ -531,6 +562,7 @@ fn code_static(code: &str) -> &'static str {
     const CODES: &[&str] = &[
         "schedule.invalid",
         "schedule.target_unavailable",
+        "schedule.target_inactive",
         "schedule.artifact_conflict",
         "schedule.calendar_invalid",
         "schedule.rollback_failed",

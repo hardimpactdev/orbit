@@ -476,6 +476,75 @@ async fn logs_carry_the_agents_truncated_flag_and_redact_the_command(_app: Appli
     assert!(!text.contains("abcdefghijklmnopq"), "{text}");
 }
 
+async fn operation_count() -> i64 {
+    db::sql("SELECT COUNT(*) FROM operations")
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A sleeping development Instance refuses every Schedule action with `409 schedule.target_inactive` before any
+/// Operation or node call. Like Orbit's `forInspection` and `forRemoval`, logs and destroy accept a `failed`
+/// Instance; changes need an `active` one.
+#[laravel::test(app = crate::app::testing)]
+async fn a_sleeping_instance_refuses_schedule_actions_at_admission(app: Application) {
+    let s = state(&app).await;
+    let i = instance("shop", instance_status::ACTIVE).await;
+    let (_, op) = post(&s, S, Some(body(i))).await;
+    settle(&s, &op["data"]).await;
+    let id = sdb::by_name(i, "scheduler").await.unwrap().unwrap().id;
+    sdb::set_state(&id, status::ACTIVE, None, Utc::now())
+        .await
+        .unwrap();
+    db::instances::set_power(i, db::instances::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let ops_before = operation_count().await;
+
+    let mut other = body(i);
+    other["name"] = json!("second");
+    let cases = [
+        (Method::POST, S.to_owned(), Some(other)),
+        (Method::POST, format!("{S}/{id}/activate"), None),
+        (Method::POST, format!("{S}/{id}/disable"), None),
+        (Method::POST, format!("{S}/{id}/run"), None),
+        (Method::DELETE, format!("{S}/{id}"), None),
+        (Method::GET, format!("{S}/{id}/logs"), None),
+    ];
+    for (method, uri, payload) in cases {
+        let (code_, res) = call(&s, method.clone(), &uri, payload).await;
+        assert_eq!(code_, StatusCode::CONFLICT, "{method} {uri}: {res}");
+        assert_eq!(
+            code(&res),
+            "schedule.target_inactive",
+            "{method} {uri}: {res}"
+        );
+    }
+    assert_eq!(
+        operation_count().await,
+        ops_before,
+        "a refused action records no Operation"
+    );
+
+    // Awake but failed: changes refuse, destroy is admitted.
+    db::instances::set_power(i, db::instances::power::AWAKE, Utc::now())
+        .await
+        .unwrap();
+    db::sql("UPDATE instances SET status = 'failed' WHERE id = ?1")
+        .unwrap()
+        .bind(i)
+        .update()
+        .await
+        .unwrap();
+    let (code_, res) = post(&s, &format!("{S}/{id}/run"), None).await;
+    assert_eq!(code_, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "schedule.target_unavailable", "{res}");
+    let (code_, res) = call(&s, Method::DELETE, &format!("{S}/{id}"), None).await;
+    assert_eq!(code_, StatusCode::ACCEPTED, "{res}");
+}
+
 fn short_hold() -> Application {
     crate::app::testing_with(|s| s.process_admission_wait = std::time::Duration::from_millis(300))
 }

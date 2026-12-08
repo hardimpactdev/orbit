@@ -60,6 +60,7 @@ During [`instance:create`](/api/instance/create), the Gateway installs the Insta
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Instance has this ID. |
 | `409` | `schedule.target_unavailable` | The Instance is not `active`. |
+| `409` | `schedule.target_inactive` | The Instance is asleep. Wake it first. |
 | `409` | `schedule.retry_conflict` | The Instance already has a Schedule of this name with different values. |
 | `409` | `schedule.state_invalid` | The Schedule of this name is currently `removing`. |
 | `409` | `operation.target_busy` | Another Schedule Operation is running for this Schedule. |

@@ -19,7 +19,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and known JSON fields only (`422 validation_failed`)
   %%> - valid `target_type`/`target_id` (`422 schedule.target_invalid`), `name` (`schedule.name_invalid`), systemd `calendar` without cron syntax (`schedule.calendar_invalid`), `command` (`schedule.command_invalid`), and `timeout_seconds` (`schedule.timeout_invalid`)
-  %%> - Instance exists (`404 not_found`) and is `active` (`409 schedule.target_unavailable`)
+  %%> - Instance exists (`404 not_found`), is `active` (`409 schedule.target_unavailable`), and is awake (`409 schedule.target_inactive`)
   %%> - same `(target_id, name)` with identical `calendar`, `command`, and `timeout_seconds` retries install unless `removing` (`409 schedule.state_invalid`) or busy (`409 operation.target_busy`); other values refuse (`409 schedule.retry_conflict`)
   %%> Result:
   %%> - encrypts `command` at rest, sets status `provisioning`, and records a `schedule.create` Operation without `command` in its input
@@ -37,7 +37,7 @@ sequenceDiagram
     %%> - agent checks its results journal first so a resent order never runs twice
     Note over A: Check container, directory, calendar<br/>incus exec · systemd-analyze calendar
     %%> Checks:
-    %%> - container exists and `www-data` can enter `working_directory` (`schedule.target_unavailable`)
+    %%> - container exists and runs (`schedule.target_inactive` if frozen or stopped) and `www-data` can enter `working_directory` (`schedule.target_unavailable`)
     %%> - existing files carry `X-Orbit-Schedule-ID={id}` (`schedule.artifact_conflict`)
     %%> - `systemd-analyze calendar` accepts the calendar (`schedule.calendar_invalid`)
     A->>N: Stage script and candidate units<br/>0750 script · systemd-analyze verify

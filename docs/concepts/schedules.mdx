@@ -57,7 +57,8 @@ Schedule Operations (`schedule.create`, `schedule.enable`, `schedule.disable`, `
 | --- | --- |
 | `schedule.invalid` | A value does not pass its checks, such as an ID that is not a UUID or a working directory outside the workspace. |
 | `schedule.calendar_invalid` | The calendar is invalid, is a cron expression, or systemd does not accept it. |
-| `schedule.target_unavailable` | The Instance is not `active`, its container does not exist, or `www-data` cannot enter the working directory. |
+| `schedule.target_unavailable` | The Instance is not `active` (for create, activate, disable and run), its container does not exist, or `www-data` cannot enter the working directory. |
+| `schedule.target_inactive` | The development Instance is asleep, or its container is frozen or stopped. Every Schedule action refuses at admission with `409`, and the node checks again. Logs and destroy accept any Instance lifecycle status, so a `failed` Instance still shows and removes its Schedules. |
 | `schedule.artifact_conflict` | A Schedule file exists that Orbit did not write. |
 | `schedule.not_found` | The Schedule has no units in the container. |
 | `schedule.run_active` | A run is still active, so the Schedule was not removed. |

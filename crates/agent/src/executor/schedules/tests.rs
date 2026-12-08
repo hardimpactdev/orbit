@@ -825,3 +825,17 @@ fn schedule_service_orders_after_network_target_without_network_online() {
         rendered.service
     );
 }
+
+#[test]
+fn a_schedule_container_must_exist_and_run() {
+    assert_eq!(check_container_running(Some("Running")), Ok(()));
+    assert_eq!(
+        check_container_running(None),
+        Err(ScheduleError::TargetUnavailable {})
+    );
+    for inactive in ["Frozen", "Stopped", "Error"] {
+        let err = check_container_running(Some(inactive)).unwrap_err();
+        assert_eq!(err.code(), "schedule.target_inactive", "{inactive}: {err}");
+        assert!(err.to_string().contains(inactive), "{inactive}: {err}");
+    }
+}

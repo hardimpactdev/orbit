@@ -8880,7 +8880,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Target Instance is not active (`schedule.target_unavailable`), name exists with another specification (`schedule.retry_conflict`), Schedule is removing (`schedule.state_invalid`), or another Operation holds it (`operation.target_busy`).",
+            "description": "Target Instance is not active (`schedule.target_unavailable`) or is asleep (`schedule.target_inactive`), name exists with another specification (`schedule.retry_conflict`), Schedule is removing (`schedule.state_invalid`), or another Operation holds it (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8975,7 +8975,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Schedule is already removing or another Operation holds it (`operation.target_busy`).",
+            "description": "Schedule is already removing or another Operation holds it (`operation.target_busy`), or the Instance is asleep (`schedule.target_inactive`). A `failed` Instance still removes its Schedules.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9021,7 +9021,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Schedule is not `active` (`schedule.state_invalid`) or another Operation holds it (`operation.target_busy`).",
+            "description": "Schedule is not `active` (`schedule.state_invalid`), another Operation holds it (`operation.target_busy`), the Instance is not active (`schedule.target_unavailable`), or the Instance is asleep (`schedule.target_inactive`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9067,7 +9067,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Schedule is not `active` (`schedule.state_invalid`) or another Operation holds it (`operation.target_busy`).",
+            "description": "Schedule is not `active` (`schedule.state_invalid`), another Operation holds it (`operation.target_busy`), the Instance is not active (`schedule.target_unavailable`), or the Instance is asleep (`schedule.target_inactive`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9113,7 +9113,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Schedule is not `active` (`schedule.state_invalid`) or another Operation holds it (`operation.target_busy`).",
+            "description": "Schedule is not `active` (`schedule.state_invalid`), another Operation holds it (`operation.target_busy`), the Instance is not active (`schedule.target_unavailable`), or the Instance is asleep (`schedule.target_inactive`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9176,7 +9176,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Schedule is not `active` (`schedule.state_invalid`).",
+            "description": "Schedule is not `active` (`schedule.state_invalid`), or the Instance or its container is asleep (`schedule.target_inactive`). A `failed` Instance still shows its Schedule logs.",
             "content": {
               "application/json": {
                 "schema": {

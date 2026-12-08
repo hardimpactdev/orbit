@@ -20,6 +20,7 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`)
   %%> - Schedule and its Instance exist (`404 not_found`)
   %%> - Schedule is not already `removing` and has no running Schedule Operation (`409 operation.target_busy`)
+  %%> - Instance is awake in any lifecycle status (`409 schedule.target_inactive`)
   %%> Result:
   %%> - marks the Schedule `removing` (clearing `failed_step` and `error_code`) and records a `schedule.destroy` Operation
   alt refused
@@ -48,7 +49,7 @@ sequenceDiagram
     else node offline, run active, error, or timeout
       N--xA: Removal failed or refused
       %%> When:
-      %%> - a run is still active (`schedule.run_active`), container missing (`schedule.target_unavailable`), foreign file (`schedule.artifact_conflict`), or container command error (`schedule.failed`)
+      %%> - a run is still active (`schedule.run_active`), container missing (`schedule.target_unavailable`), container frozen or stopped (`schedule.target_inactive`), foreign file (`schedule.artifact_conflict`), or container command error (`schedule.failed`)
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
       Note over GW: Mark Schedule failed<br/>keep record for retry
       %%> Result:

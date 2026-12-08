@@ -20,6 +20,7 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`)
   %%> - Schedule and its Instance exist (`404 not_found`)
   %%> - Schedule is `active` (`409 schedule.state_invalid`) and has no running Schedule Operation (`409 operation.target_busy`)
+  %%> - Instance is `active` (`409 schedule.target_unavailable`) and awake (`409 schedule.target_inactive`)
   %%> Result:
   %%> - records a `schedule.disable` Operation holding only `schedule_id` and `instance_id`
   alt refused
@@ -34,7 +35,7 @@ sequenceDiagram
     %%> - agent checks its results journal first so a resent order never runs twice
     A->>N: Verify marker and disable timer<br/>systemctl disable --now
     %%> What it does:
-    %%> - confirms the container exists (`schedule.target_unavailable`) and the timer carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)
+    %%> - confirms the container exists (`schedule.target_unavailable`) and runs (`schedule.target_inactive` if frozen or stopped) and the timer carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)
     %%> - disables and stops the timer and verifies `is-enabled` is `disabled` and `is-active` is `inactive` or `failed`; any run already in flight finishes
     alt timer disabled
       N-->>A: Timer state<br/>service · timer · enabled · active

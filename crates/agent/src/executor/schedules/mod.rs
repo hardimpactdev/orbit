@@ -48,14 +48,22 @@ const SHELL: &str = "/bin/bash";
 /// Why a Schedule call failed. [`ScheduleError::code`] is stable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScheduleError {
-    Invalid { check: String },
+    Invalid {
+        check: String,
+    },
     TargetUnavailable {},
+    /// The Instance's container exists but is not running (frozen asleep, or stopped).
+    TargetInactive {
+        status: String,
+    },
     ArtifactConflict {},
     CalendarInvalid {},
     RollbackFailed {},
     NotFound {},
     Busy {},
-    Failed { step: String },
+    Failed {
+        step: String,
+    },
 }
 
 impl ScheduleError {
@@ -63,6 +71,7 @@ impl ScheduleError {
         match self {
             Self::Invalid { .. } => "schedule.invalid",
             Self::TargetUnavailable {} => "schedule.target_unavailable",
+            Self::TargetInactive { .. } => "schedule.target_inactive",
             Self::ArtifactConflict {} => "schedule.artifact_conflict",
             Self::CalendarInvalid {} => "schedule.calendar_invalid",
             Self::RollbackFailed {} => "schedule.rollback_failed",
@@ -76,6 +85,7 @@ impl ScheduleError {
         match self {
             Self::Invalid { .. } => "the Schedule request does not pass its checks",
             Self::TargetUnavailable {} => "the Schedule's user cannot enter its working directory",
+            Self::TargetInactive { .. } => "the Instance container is not running",
             Self::ArtifactConflict {} => "a Schedule file exists that Orbit did not write",
             Self::CalendarInvalid {} => "systemd does not accept the Schedule calendar",
             Self::RollbackFailed {} => {
@@ -94,6 +104,7 @@ impl std::fmt::Display for ScheduleError {
         match self {
             Self::Invalid { check } => write!(f, " ({check})"),
             Self::Failed { step } => write!(f, " (step {step})"),
+            Self::TargetInactive { status } => write!(f, " ({status})"),
             _ => Ok(()),
         }
     }
@@ -680,6 +691,19 @@ struct Held {
     _live: Option<instance::Live>,
 }
 
+/// A missing container is `schedule.target_unavailable`; a frozen (asleep) or stopped one is
+/// `schedule.target_inactive`, so no guest command waits on `incus exec` into it.
+fn check_container_running(status: Option<&str>) -> Result<(), ScheduleError> {
+    match status {
+        None => Err(ScheduleError::TargetUnavailable {}),
+        Some("Running") => Ok(()),
+        Some(other) => Err(ScheduleError::TargetInactive {
+            status: other.to_owned(),
+        }),
+    }
+}
+
+/// The Instance's container (or a production Instance's live release), which must exist and run.
 fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, String> {
     let (project, name, live, flavor) = if production {
         let live = instance::live(ctx, instance_id)?
@@ -698,9 +722,9 @@ fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, 
             instance::FLAVOR,
         )
     };
-    if !incus::exists(&project, &name)? {
-        return Err(ScheduleError::TargetUnavailable {}.to_string());
-    }
+    let found = incus::instance(&project, &name)?;
+    check_container_running(found.as_ref().map(|c| c.status.as_str()))
+        .map_err(|e| e.to_string())?;
     Ok(Held {
         target: Target {
             guest: Container { project, name },

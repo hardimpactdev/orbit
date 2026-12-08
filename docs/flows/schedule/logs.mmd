@@ -18,7 +18,7 @@ sequenceDiagram
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
   %%> - validates `lines` in `1..1000` and rejects unknown query parameters (`422 validation_failed`)
-  %%> - looks up the Schedule and its Instance (`404 not_found`) and requires status `active` (`409 schedule.state_invalid`)
+  %%> - looks up the Schedule and its Instance (`404 not_found`) requires status `active` (`409 schedule.state_invalid`), and requires an awake Instance in any lifecycle status (`409 schedule.target_inactive`)
   %%> - checks the Instance's node is online (`503 schedule.node_unreachable`)
   alt refused or node offline
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
@@ -30,7 +30,7 @@ sequenceDiagram
     %%> - seals order params to the node's key and publishes `schedule.logs` on NATS JetStream (30-second timeout); starts no Operation
     A->>N: Read newest journal entries<br/>journalctl --reverse · 1 MiB cap
     %%> What it does:
-    %%> - checks the container exists (`schedule.target_unavailable`) and the service unit carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)
+    %%> - checks the container exists (`schedule.target_unavailable`) and runs (`schedule.target_inactive`, answered as `409`) and the service unit carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)
     %%> - reads the newest `lines` entries in reverse order, cutting any entry at 256 KiB and stopping at 1 MiB
     alt log read succeeds
       N-->>A: Journal entries

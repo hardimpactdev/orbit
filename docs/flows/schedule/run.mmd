@@ -20,6 +20,7 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`)
   %%> - Schedule and its Instance exist (`404 not_found`)
   %%> - Schedule is `active` (`409 schedule.state_invalid`) and has no running Schedule Operation (`409 operation.target_busy`)
+  %%> - Instance is `active` (`409 schedule.target_unavailable`) and awake (`409 schedule.target_inactive`)
   %%> Result:
   %%> - records a `schedule.run` Operation holding only `schedule_id` and `instance_id`; the timer keeps its state
   alt refused
@@ -34,7 +35,7 @@ sequenceDiagram
     %%> - agent checks its results journal first so a resent order never runs twice
     A->>N: Verify script and start service<br/>systemctl start --no-block
     %%> What it does:
-    %%> - verifies the container exists, `/etc/orbit/schedules/{id}.sh` carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`), and `www-data` can enter the working directory (`schedule.target_unavailable`)
+    %%> - verifies the container exists and runs (`schedule.target_inactive` if frozen or stopped), `/etc/orbit/schedules/{id}.sh` carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`), and `www-data` can enter the working directory (`schedule.target_unavailable`)
     %%> - starts the oneshot service without waiting for completion; the timer keeps its state
     alt run queued
       N-->>A: Service started<br/>service unit name
