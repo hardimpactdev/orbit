@@ -399,6 +399,21 @@ pub fn volume_labels(server: &Server) -> Value {
     labels
 }
 
+/// Whether the container carries every label [`container_labels`] writes for the server `slug` of `driver` under
+/// `prefix`: only then may `database_server.destroy` remove it.
+pub fn server_container_owned(
+    meta: &orbit_docker::ContainerMeta,
+    prefix: &str,
+    driver: Driver,
+    slug: &str,
+) -> bool {
+    let label = |name: &str| meta.labels.get(name).map(String::as_str);
+    label("orbit.role") == Some("database")
+        && label("orbit.prefix") == Some(prefix)
+        && label("orbit.database.server") == Some(slug)
+        && label("orbit.database.driver") == Some(driver.as_str())
+}
+
 /// The container's labels: role, prefix, server slug and engine driver.
 fn container_labels(server: &Server) -> Value {
     let mut labels = volume_labels(server);
@@ -1197,6 +1212,7 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
 
         // Pre-rename container had no labels, only the dedicated volume mount.
         let unlabelled = orbit_docker::ContainerMeta {
+            id: "c".repeat(64),
             volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
             labels: BTreeMap::new(),
         };
@@ -1215,6 +1231,7 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
 
         // Conflicting label blocks adoption even if volume matches.
         let wrong_label = orbit_docker::ContainerMeta {
+            id: "c".repeat(64),
             volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
             labels: BTreeMap::from([("orbit.database.server".into(), "other".into())]),
         };
@@ -1222,6 +1239,7 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
 
         // Matching labels identify the server too.
         let labelled = orbit_docker::ContainerMeta {
+            id: "c".repeat(64),
             volume_mounts: vec![],
             labels: BTreeMap::from([
                 ("orbit.role".into(), "database".into()),

@@ -44,7 +44,8 @@ sequenceDiagram
     G->>A: Order database_server.destroy<br/>&lt;op&gt;.database-server.destroy.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes a sealed JetStream order with `{"driver": "<driver>", "slug": "<slug>"}` (`pgsql`, `mysql`, or `redis`) on `orbit.agent.{node}.orders` (5-minute timeout)
-    %%> - `orbit-agent` removes the server container (`orbit-db-<slug>`) if present, confirms it is absent, and keeps the data volume (`orbit-<slug>-data`) on disk
+    %%> - `orbit-agent` reads the container at `orbit-db-<slug>`; when present, it must carry this server's `orbit.role`, `orbit.prefix`, `orbit.database.server` and `orbit.database.driver` labels (`database.server_container_not_owned`), and the removal is bound to the ID that read saw, so a container renamed or replaced in between is kept
+    %%> - removes that container, confirms it is absent, and keeps the data volume (`orbit-<slug>-data`) on disk
     alt container absent confirmed
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · backend: absent
       %%> Returns:
@@ -55,7 +56,7 @@ sequenceDiagram
     else removal fails or times out
       A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:
-      %%> - container removal fails (`database.server_remove_failed`), container remains (`database.server_remove_incomplete`), or the 30 s order times out
+      %%> - the container at the server's name is not this server's (`database.server_container_not_owned`, nothing removed), container removal fails (`database.server_remove_failed`), container remains (`database.server_remove_incomplete`), or the 30 s order times out
       %% deviation: restores server's previous status on removal failure instead of marking it failed — preserves active/failed state cleanly across retries
       Note over G: Restore previous status and fail<br/>record kept
       %%> Result:

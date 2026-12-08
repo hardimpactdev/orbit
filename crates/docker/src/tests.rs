@@ -1170,6 +1170,38 @@ fn absent_deletes_exactly_that_container_and_never_its_volumes() {
     );
 }
 
+/// With `expected_id`, absent removes the named container only when it has that ID.
+#[test]
+fn absent_with_an_expected_id_keeps_another_container_at_the_name() {
+    let fake = Fake::new();
+    let id = "a".repeat(64);
+    fake.with("web-1", &id, "running");
+    let code = |order: Value| container_ensure(&order).map_err(|failure| failure.code);
+    let other = "b".repeat(64);
+    assert_eq!(
+        code(fake.order(&json!({"state": "absent", "force": true, "expected_id": other}))),
+        Err("docker.container_id_mismatch")
+    );
+    assert_eq!(fake.status("web-1").as_deref(), Some("running"));
+    assert_eq!(fake.changing(), Vec::<String>::new());
+    assert_eq!(
+        code(fake.order(&json!({"state": "absent", "force": true, "expected_id": "abc"}))),
+        Err("docker.input_invalid")
+    );
+    assert_eq!(
+        code(fake.order(&json!({"state": "running", "expected_id": id}))),
+        Err("docker.input_invalid")
+    );
+    assert_eq!(
+        code(fake.order(&json!({"state": "absent", "force": true, "expected_id": id}))),
+        Ok(1)
+    );
+    assert_eq!(
+        fake.changing(),
+        [format!("DELETE /containers/{id}?v=false&force=true")]
+    );
+}
+
 #[test]
 fn an_answer_for_another_name_is_refused() {
     let fake = Fake::new();
@@ -2954,9 +2986,11 @@ fn container_meta_reads_volume_mounts_and_labels_and_container_rename_moves_in_p
     }))
     .unwrap()
     .unwrap();
+    assert_eq!(meta.id, "made0001");
     assert_eq!(
         meta,
         ContainerMeta {
+            id: meta.id.clone(),
             volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
             labels: BTreeMap::from([("orbit.prefix".into(), "orbit".into())]),
         }

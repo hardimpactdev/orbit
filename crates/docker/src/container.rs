@@ -47,6 +47,10 @@ struct EnsureInput {
     stop_seconds: Option<u64>,
     #[serde(default)]
     force: bool,
+    /// For `absent`: the full ID the named container must have. Another container at the name is refused
+    /// (`docker.container_id_mismatch`) and kept.
+    #[serde(default)]
+    expected_id: Option<String>,
     timeout_seconds: u64,
 }
 
@@ -300,7 +304,7 @@ struct Found {
 /// Converges one container to the order's state and answers the number of changes; a repeat answers 0.
 ///
 /// Without `create` it never creates a container. `absent` deletes exactly the container of that name, by its ID, and
-/// never a volume; a running one only with `force`. A container that Docker removes when it stops is never started,
+/// never a volume; a running one only with `force`, and with `expected_id` only when the container has that ID. A container that Docker removes when it stops is never started,
 /// stopped or deleted. With `create` (feature `docker.container.create`) a missing container is created from the named
 /// image. See [`crate::create::ensure`].
 ///
@@ -309,7 +313,8 @@ struct Found {
 /// `docker.input_invalid` for an input outside the admitted shape; `docker.container_missing` for a missing container
 /// ordered `running` or `stopped`; `docker.container_auto_remove` for any change, removal included, of a container that
 /// Docker deletes when it stops; `docker.container_running` for a running container to remove without `force`;
-/// `docker.container_state_unsupported` for a container neither running nor exited; `docker.api_failed` for a request
+/// `docker.container_state_unsupported` for a container neither running nor exited; `docker.container_id_mismatch` for
+/// a container at the name whose ID is not `expected_id`; `docker.api_failed` for a request
 /// Docker refuses or answers unexpectedly; `docker.timeout` past the budget; `docker.readback_mismatch` when the container
 /// does not read back as ordered. An order with a `parity` field, whatever its value, is a parity order: see
 /// [`ensure_parity`].
@@ -328,12 +333,32 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
         input.timeout_seconds,
         input.stop_seconds,
     )?;
+    if input.expected_id.is_some() && input.state != State::Absent {
+        return Err(invalid("expected_id is only for absent"));
+    }
+    if input
+        .expected_id
+        .as_deref()
+        .is_some_and(|id| !immutable_id(id))
+    {
+        return Err(invalid("expected_id must be a full container ID"));
+    }
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
     let stop = input.stop_seconds.unwrap_or(10);
     let found = read(&docker, &input.name)?;
 
     if input.state == State::Absent {
         let Some(container) = found else { return Ok(0) };
+        if input
+            .expected_id
+            .as_deref()
+            .is_some_and(|id| id != container.id)
+        {
+            return Err(Failure::new(
+                "docker.container_id_mismatch",
+                format!("{} does not have the expected ID", input.name),
+            ));
+        }
         // Docker may already be removing it, and a delete would race that removal: whatever its status, with or without
         // `force`, the order refuses it like a start or a stop.
         refuse_auto_remove(
@@ -1042,4 +1067,9 @@ pub fn container_names(input: &Value) -> Result<Vec<String>, Failure> {
     }
     names.sort();
     Ok(names)
+}
+
+/// A full container ID: 64 lower-case hex digits.
+pub(crate) fn immutable_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

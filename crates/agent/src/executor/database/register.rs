@@ -886,7 +886,7 @@ mod tests {
         use std::net::{Ipv4Addr, SocketAddr};
 
         use super::super::super::roles::database;
-        use super::super::{create, destroy, read, user_create};
+        use super::super::{create, destroy, read, server_destroy, user_create};
         use crate::executor::process;
 
         let address: Ipv4Addr = std::env::var("ORBIT_PROOF_ADDRESS")
@@ -1604,5 +1604,55 @@ mod tests {
         login_exec("member_user", "member-old-pw-1234", "retry_app", "SELECT 1")
             .expect("member_user keeps its password");
         eprintln!("[pg-proof] 5. user create refuses a role member before any change");
+        // 6. A container at a server's name that carries another server's labels is never removed; this server's own
+        // labelled container is.
+        let intruder = format!("{prefix}-db-intruder");
+        struct Intruder(String);
+        impl Drop for Intruder {
+            fn drop(&mut self) {
+                let _ = orbit_docker::container_ensure(&json!({
+                    "name": self.0, "state": "absent", "force": true, "timeout_seconds": 60,
+                }));
+            }
+        }
+        let _intruder = Intruder(intruder.clone());
+        let made = process::run(
+            &[
+                "docker",
+                "create",
+                "--name",
+                &intruder,
+                "--label",
+                "orbit.role=database",
+                "--label",
+                &format!("orbit.prefix={prefix}"),
+                "--label",
+                "orbit.database.server=someone-else",
+                "--label",
+                "orbit.database.driver=pgsql",
+                order1["image"].as_str().unwrap(),
+            ],
+            b"",
+            &[],
+        );
+        assert!(made.is_ok(), "docker create intruder: {made:?}");
+        let err =
+            server_destroy(&ctx, &json!({"driver": "pgsql", "slug": "intruder"})).unwrap_err();
+        assert!(
+            err.starts_with("database.server_container_not_owned:"),
+            "{err}"
+        );
+        assert!(
+            orbit_docker::container_meta(&json!({"name": intruder, "timeout_seconds": 30}))
+                .unwrap()
+                .is_some(),
+            "the foreign container stays"
+        );
+        let own = server_destroy(&ctx, &json!({"driver": "pgsql", "slug": slug}))
+            .expect("own server_destroy");
+        assert_eq!(own["removed"], true);
+        eprintln!(
+            "[pg-proof] 6. server destroy keeps a foreign-labelled container and removes its own"
+        );
     }
 }

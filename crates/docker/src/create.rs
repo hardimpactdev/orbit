@@ -351,13 +351,15 @@ pub fn env_names(input: &Value) -> Result<Option<Vec<String>>, Failure> {
 /// labels. Environment values never leave [`read_spec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerMeta {
+    /// The container's full ID.
+    pub id: String,
     /// Named Docker volume mounts on the container as `(source, target)` pairs.
     pub volume_mounts: Vec<(String, String)>,
     /// Container labels as key-value pairs.
     pub labels: BTreeMap<String, String>,
 }
 
-/// Reads the named volume mounts and labels of the container of exactly `name`, or `None` when
+/// Reads the full ID, named volume mounts and labels of the container of exactly `name`, or `None` when
 /// Docker holds no such container.
 ///
 /// # Errors
@@ -370,6 +372,7 @@ pub fn container_meta(input: &Value) -> Result<Option<ContainerMeta>, Failure> {
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
     Ok(read_spec(&docker, &input.name)?.map(|spec| ContainerMeta {
+        id: spec.id,
         volume_mounts: spec
             .mounts
             .into_iter()

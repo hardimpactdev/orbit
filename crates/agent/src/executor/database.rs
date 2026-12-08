@@ -374,6 +374,10 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
 fn map_server_remove(result: Result<u32, orbit_docker::Failure>) -> Result<bool, String> {
     match result {
         Ok(changes) => Ok(changes > 0),
+        Err(failure) if failure.code == "docker.container_id_mismatch" => Err(format!(
+            "database.server_container_not_owned: {}",
+            failure.detail
+        )),
         Err(failure) if failure.code == "docker.readback_mismatch" => Err(format!(
             "database.server_remove_incomplete: {}",
             failure.detail
@@ -385,21 +389,34 @@ fn map_server_remove(result: Result<u32, orbit_docker::Failure>) -> Result<bool,
     }
 }
 
+/// Removes the server's container only when its labels name this server (Orbit's ownership read), bound to the ID that
+/// read saw, so a container renamed or replaced in between is kept (`database.server_container_not_owned`). `remove`
+/// takes the name and the expected ID.
 fn destroy_server_containers(
     prefix: &str,
     driver: Driver,
     slug: &str,
-    mut remove: impl FnMut(&str) -> Result<bool, String>,
-    inspect_meta: impl FnOnce(&str) -> Result<Option<orbit_docker::ContainerMeta>, String>,
+    mut remove: impl FnMut(&str, &str) -> Result<bool, String>,
+    mut inspect_meta: impl FnMut(&str) -> Result<Option<orbit_docker::ContainerMeta>, String>,
 ) -> Result<bool, String> {
     let container = format!("{prefix}-db-{slug}");
-    let mut removed = remove(&container)?;
+    let mut removed = match inspect_meta(&container)? {
+        None => false,
+        Some(meta) if database::server_container_owned(&meta, prefix, driver, slug) => {
+            remove(&container, &meta.id)?
+        }
+        Some(_) => {
+            return Err(format!(
+                "database.server_container_not_owned: {container} does not carry this server's labels"
+            ));
+        }
+    };
     if driver == Driver::Pgsql {
         let legacy = database::legacy_postgres_container(prefix);
         if let Some(meta) = inspect_meta(&legacy)?
             && database::legacy_postgres_belongs_to(&meta, prefix, slug)
         {
-            if !remove(&legacy)? {
+            if !remove(&legacy, &meta.id)? {
                 return Err(format!(
                     "database.server_remove_incomplete: legacy container {legacy} still exists"
                 ));
@@ -429,11 +446,12 @@ pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         &s.prefix,
         driver,
         slug,
-        |name| {
+        |name, id| {
             map_server_remove(orbit_docker::container_ensure(&json!({
                 "name": name,
                 "state": "absent",
                 "force": true,
+                "expected_id": id,
                 "timeout_seconds": database_limits::CONTAINER_REMOVE.as_secs(),
             })))
         },
@@ -2741,6 +2759,51 @@ mod tests {
              foreign owner kept, create retry ok"
         );
 
+        // A container at a server's name that carries another server's labels is never removed.
+        let intruder = format!("{prefix}-db-intruder");
+        struct Intruder(String);
+        impl Drop for Intruder {
+            fn drop(&mut self) {
+                let _ = orbit_docker::container_ensure(&json!({
+                    "name": self.0, "state": "absent", "force": true, "timeout_seconds": 60,
+                }));
+            }
+        }
+        let _intruder = Intruder(intruder.clone());
+        let made = process::run(
+            &[
+                "docker",
+                "create",
+                "--name",
+                &intruder,
+                "--label",
+                "orbit.role=database",
+                "--label",
+                &format!("orbit.prefix={prefix}"),
+                "--label",
+                "orbit.database.server=someone-else",
+                "--label",
+                "orbit.database.driver=mysql",
+                order1["image"].as_str().unwrap(),
+            ],
+            b"",
+            &[],
+        );
+        assert!(made.is_ok(), "docker create intruder: {made:?}");
+        let err =
+            server_destroy(&ctx, &json!({"driver": "mysql", "slug": "intruder"})).unwrap_err();
+        assert!(
+            err.starts_with("database.server_container_not_owned:"),
+            "{err}"
+        );
+        assert!(
+            orbit_docker::container_meta(&json!({"name": intruder, "timeout_seconds": 30}))
+                .unwrap()
+                .is_some(),
+            "the foreign container stays"
+        );
+        eprintln!("[mysql] server_destroy keeps a container labelled for another server");
+
         // 6. database_server.destroy removes container.
         let srv_del = server_destroy(&ctx, &json!({"driver": "mysql", "slug": slug}))
             .expect("mysql server_destroy");
@@ -2995,38 +3058,45 @@ mod tests {
     fn server_destroy_removes_matching_legacy_postgres_and_refuses_if_legacy_remains() {
         use std::collections::BTreeMap;
 
+        let legacy_id = "1".repeat(64);
         let matching = orbit_docker::ContainerMeta {
+            id: legacy_id.clone(),
             volume_mounts: vec![("orbit-main-data".into(), "/var/lib/postgresql".into())],
             labels: BTreeMap::new(),
         };
         let other = orbit_docker::ContainerMeta {
+            id: "2".repeat(64),
             volume_mounts: vec![("orbit-other-data".into(), "/var/lib/postgresql".into())],
             labels: BTreeMap::new(),
         };
+        // No container at the server's own name; only the legacy one answers.
+        let legacy_only = |meta: orbit_docker::ContainerMeta| {
+            move |name: &str| Ok((name == "orbit-postgres").then(|| meta.clone()))
+        };
 
-        // Missing new container, matching legacy container -> removes legacy and answers removed=true.
+        // Missing new container, matching legacy container -> removes legacy by its ID and answers removed=true.
         let mut removed_names = Vec::new();
         let removed = destroy_server_containers(
             "orbit",
             Driver::Pgsql,
             "main",
-            |name| {
-                removed_names.push(name.to_owned());
+            |name, id| {
+                removed_names.push((name.to_owned(), id.to_owned()));
                 Ok(name == "orbit-postgres")
             },
-            |_| Ok(Some(matching.clone())),
+            legacy_only(matching.clone()),
         )
         .unwrap();
         assert!(removed);
-        assert_eq!(removed_names, ["orbit-db-main", "orbit-postgres"]);
+        assert_eq!(removed_names, [("orbit-postgres".to_owned(), legacy_id)]);
 
         // Matching legacy container that fails to disappear -> error (never removed=false).
         let err = destroy_server_containers(
             "orbit",
             Driver::Pgsql,
             "main",
-            |_| Ok(false),
-            |_| Ok(Some(matching)),
+            |_, _| Ok(false),
+            legacy_only(matching),
         )
         .unwrap_err();
         assert!(
@@ -3035,30 +3105,104 @@ mod tests {
         );
 
         // Legacy container owned by a different slug -> untouched, removed=false.
-        let mut untouched = Vec::new();
         let removed = destroy_server_containers(
             "orbit",
             Driver::Pgsql,
             "main",
-            |name| {
-                untouched.push(name.to_owned());
-                Ok(false)
-            },
-            |_| Ok(Some(other)),
+            |name, _| panic!("{name} must stay"),
+            legacy_only(other),
         )
         .unwrap();
         assert!(!removed);
-        assert_eq!(untouched, ["orbit-db-main"]);
 
         // Non-PostgreSQL driver never touches legacy postgres.
         let removed = destroy_server_containers(
             "orbit",
             Driver::Mysql,
             "main",
-            |_| Ok(false),
-            |_| panic!("mysql must not inspect legacy postgres"),
+            |_, _| Ok(false),
+            |name| {
+                assert_eq!(
+                    name, "orbit-db-main",
+                    "mysql must not inspect legacy postgres"
+                );
+                Ok(None)
+            },
         )
         .unwrap();
         assert!(!removed);
+    }
+
+    /// The container at the server's name is removed only when its labels name this server, and only by the ID that
+    /// read saw.
+    #[test]
+    fn server_destroy_removes_only_a_container_labelled_for_the_server() {
+        use std::collections::BTreeMap;
+
+        let id = "3".repeat(64);
+        let labelled = |pairs: &[(&str, &str)]| orbit_docker::ContainerMeta {
+            id: id.clone(),
+            volume_mounts: Vec::new(),
+            labels: pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<BTreeMap<_, _>>(),
+        };
+        let own = [
+            ("orbit.role", "database"),
+            ("orbit.prefix", "orbit"),
+            ("orbit.database.server", "main"),
+            ("orbit.database.driver", "mysql"),
+        ];
+        let mut sent = Vec::new();
+        let removed = destroy_server_containers(
+            "orbit",
+            Driver::Mysql,
+            "main",
+            |name, expected| {
+                sent.push((name.to_owned(), expected.to_owned()));
+                Ok(true)
+            },
+            |_| Ok(Some(labelled(&own))),
+        )
+        .unwrap();
+        assert!(removed);
+        assert_eq!(sent, [("orbit-db-main".to_owned(), id.clone())]);
+
+        for (key, wrong) in [
+            ("orbit.role", Some("process")),
+            ("orbit.prefix", Some("other")),
+            ("orbit.database.server", Some("billing")),
+            ("orbit.database.driver", Some("pgsql")),
+            ("orbit.database.server", None),
+        ] {
+            let pairs: Vec<(&str, &str)> = own
+                .iter()
+                .filter(|(k, _)| *k != key)
+                .copied()
+                .chain(wrong.map(|w| (key, w)))
+                .collect();
+            let err = destroy_server_containers(
+                "orbit",
+                Driver::Mysql,
+                "main",
+                |name, _| panic!("{name} must stay"),
+                |_| Ok(Some(labelled(&pairs))),
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("database.server_container_not_owned:"),
+                "{key}: {err}"
+            );
+        }
+        // A container swapped in after the read is refused by the remove, not taken.
+        assert_eq!(
+            map_server_remove(Err(orbit_docker::Failure {
+                code: "docker.container_id_mismatch",
+                detail: "orbit-db-main does not have the expected ID".into(),
+            }))
+            .unwrap_err(),
+            "database.server_container_not_owned: orbit-db-main does not have the expected ID"
+        );
     }
 }
