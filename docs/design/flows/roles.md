@@ -82,12 +82,15 @@ sequenceDiagram
 | `app-dev` | Incus: `package.ensure` (pinned Incus); `incus.pool.read`, then pool create **(new: `incus.pool.ensure`)**: btrfs dir on a nested node, a new dataset of the chosen zpool on a real node; `incus.network.ensure` bridge; `incus.project.ensure` `orbit-instances` (`omega-instances` on Beast); `incus.profile.ensure` default profile (root disk, port isolation, runtime folder read-only); `incus.acl.ensure` common NIC ACL; stock image build **(new: `incus.image.ensure`, the image-prepare script runs in a build container)**; `file.ensure` + `systemd.unit.ensure` egress proxy; `file.ensure` ZFS ARC cap (real node). Caddy: `file.ensure` binary, base JSON config; `systemd.unit.ensure` (`caddy run --resume`); whole-config load through `admin.sock` | Pool, project, profile, image alias present; Caddy runs and applies the configuration |
 | `app-prod` | As app-dev with the release pool and project `orbit-releases`, the production runtime folder without dev tools, the power helper for preparation sleep | Same |
 | `database` | `package.ensure` Docker; `systemd.unit.ensure` docker | Docker answers |
-| `websocket` | `git.fetch` orbit-reverb at its pin into a release folder; `file.ensure` current link, env, unit; `systemd.unit.ensure`; `http.probe` local listener (30 s) | Listener opens after loading a fresh snapshot |
+| `websocket` | Run the pinned Reverb container with a read-only registry directory. Configure its private listener through Caddy. | The agent checks the local listener, then watches the registry and replaces `apps.json` atomically. |
 
 Every order is desired state: it reads, changes only what differs, and answers a change count. A converge sends the same
 orders; unchanged phases may be skipped by digest, but the check always runs.
 
 ## Role remove
+
+The agent stops applying registry updates before websocket teardown starts. If preflight refuses removal, the watcher returns to its previous state. If teardown fails after preflight, the watcher stays off until the listener is configured again.
+
 
 ```mermaid
 sequenceDiagram
@@ -183,8 +186,8 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
   `instance.host_busy` while containers exist. Each role's SHA-256 plan digest is stored in
   `/var/lib/<prefix>/agent/roles/<role>` and checked continuously by the observer (`roles::check`: packages, unit states,
   watched paths); `node.converge` (including a `roles`-scoped converge) skips roles whose plan digest matches and have no
-  drift unless `full` is set. `node.role_add`, `node.role_remove`, `node.role_relocate`, and `node.converge` all resume
-  across Gateway restarts (`node.converge` persists its per-node plans in `operation_plans`).
+  drift unless `full` is set. After a Gateway restart, `node.converge` rebuilds its plan from the stored Operation input
+  and current records. Standalone role Operations interrupted by a restart fail and can be retried.
 - **Differs:**
   - One `role.add` action per role (and one `node.converge` action per node for a role batch) without separate
     prerequisites/sites/firewall/end-check phase orders (`WaitHttp` and service checks run inside the role's steps).

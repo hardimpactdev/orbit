@@ -9,9 +9,11 @@ sequenceDiagram
   participant R as Reverb
   C->>G: POST /api/v1/websocket-apps
   alt Request admitted
-    Note over G: Store a new app and advance the revision
+    Note over G: Reserve a registry revision
     G-->>C: 202 Accepted · Operation
     G->>K: Publish the sealed app
+    K-->>G: Publication acknowledged
+    Note over G: Save the app
     K-->>A: Live update
     A->>R: Atomically replace apps.json
     R->>R: Load the updated file

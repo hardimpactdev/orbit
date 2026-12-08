@@ -7,7 +7,7 @@ description: "Republishes the current registry and prompts connected websocket n
 
 Republishes the current registry and prompts connected websocket nodes to fetch it. The registry revision stays the same. An online node must hold the `websocket` role.
 
-The Operation succeeds once the registry accepts the sync. Nodes also request a snapshot on startup and reconnect. MCP callers can use `websocket-sync`.
+Sync restores missing registry entries and clears entries whose apps are gone. Nodes request a fresh snapshot on startup and reconnect, and retry failed snapshot requests. MCP callers can use `websocket-sync`.
 
 Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `websocket.sync` replays the stored Operation (`202 Accepted`); reusing it for `websocket.sync` with a different request returns `409` (`operation.idempotency_conflict`); reusing it across a different WebSocket registry kind (`websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate`) returns `409` (`websocket.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries). See [Operation status](/api/operation/show) for the result.
 

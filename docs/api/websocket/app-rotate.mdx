@@ -27,5 +27,5 @@ Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-
 | `409` | `websocket.runtime_unavailable` | No online node has an active `websocket` role. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `websocket.app_rotate` request. |
 | `409` | `websocket.idempotency_conflict` | This `Idempotency-Key` already belongs to a different WebSocket registry Operation kind. |
-| `422` | `validation.failed` | `"The request data is invalid."` — an online `websocket` node does not have a private IPv4 `host`, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
+| `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database or credential generation error. |

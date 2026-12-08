@@ -7,7 +7,7 @@ description: "Removes an unused app and publishes its deletion to the websocket 
 
 Removes an unused app and publishes its deletion to the websocket registry. An online node must hold the `websocket` role.
 
-Detach the app from every Instance before destroying it. The `gateway` app is reserved. Reverb refuses new connections with the deleted key when it loads the change. A node that was offline fetches the latest registry when it reconnects.
+Detach the app from every Instance before destroying it. The `gateway` app is reserved. Orbit removes the registry credentials before deleting the app record. If the registry update fails, the app remains available for another destroy Operation. Reverb refuses new connections with the deleted key when it loads the change. A node that was offline fetches the latest registry when it reconnects.
 
 Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `websocket.app_destroy` with the same target replays the stored Operation (`202 Accepted`); reusing it for `websocket.app_destroy` with a different target returns `409` (`operation.idempotency_conflict`); reusing it across a different WebSocket registry kind (`websocket.app_create`, `websocket.app_rotate`, `websocket.sync`) returns `409` (`websocket.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries). See [Operation status](/api/operation/show) for the result.
 

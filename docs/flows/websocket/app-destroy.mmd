@@ -9,9 +9,11 @@ sequenceDiagram
   participant R as Reverb
   C->>G: DELETE /api/v1/websocket-apps/{app}
   alt Request admitted
-    Note over G: Delete the unused app and advance the revision
+    Note over G: Reserve a registry revision
     G-->>C: 202 Accepted · Operation
-    G->>K: Publish the app deletion
+    G->>K: Purge the app credentials
+    K-->>G: Purge acknowledged
+    Note over G: Delete the app record
     K-->>A: Live update
     A->>R: Atomically replace apps.json
     R->>R: Load the updated file

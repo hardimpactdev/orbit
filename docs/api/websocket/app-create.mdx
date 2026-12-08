@@ -9,7 +9,7 @@ Registers an app and publishes it to the websocket registry. An online node must
 
 The required `name` is a unique slug of 1 to 63 lowercase letters or digits, with single hyphens between words. The name `gateway` is reserved. The registry holds up to 10,000 apps.
 
-Orbit generates the app ID, public key, and signing secret. The Operation succeeds once the registry accepts the update. App show and list return the public key. An Instance receives the signing secret through its attachment.
+Orbit generates the app ID, public key, and signing secret. Orbit publishes the app to the registry before saving it. If publication fails, the name is available for a new Operation. App show and list return the public key. An Instance receives the signing secret through its attachment.
 
 Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `websocket.app_create` with the same target and input replays the stored Operation (`202 Accepted`); reusing it for `websocket.app_create` with a different request returns `409` (`operation.idempotency_conflict`); reusing it across a different WebSocket registry kind (`websocket.app_destroy`, `websocket.app_rotate`, `websocket.sync`) returns `409` (`websocket.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries). See [Operation status](/api/operation/show) for the result.
 
