@@ -1107,13 +1107,31 @@ async fn sleep_asks_for_the_wake_check_only_with_an_active_app_route(_app: Appli
     assert_eq!(route(&inst).await["route"], true);
 }
 
-/// A running clone holds its candidate: destroy answers Orbit's `instance.clone_in_progress`, and sleep, wake and
-/// transfer are refused. A clone is refused while another Operation holds the candidate.
-#[laravel::test(app = crate::app::testing)]
+/// A running clone holds its candidate: destroy answers Orbit's `instance.clone_in_progress`, and sleep, wake,
+/// transfer and a second clone are refused. A clone is refused while another Operation holds the candidate.
+#[laravel::test(app = clone_hold_app)]
 async fn a_running_clone_holds_its_candidate(app: Application) {
     let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
     dev_node("a", "10.9.0.5", true).await;
     dev_node("b", "10.9.0.6", true).await;
+    db::record_seal_key("a", &agent.seal_key("a"))
+        .await
+        .unwrap();
+    for prod in ["p1", "p2"] {
+        db::insert_node(prod, "10.9.0.7", &["app-prod".into()], Utc::now())
+            .await
+            .unwrap();
+        db::set_role(prod, "app-prod", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_heartbeat(prod, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key(prod, &agent.seal_key(prod))
+            .await
+            .unwrap();
+    }
     let id = instance_on("a", "shop", "laravel-app", "active").await;
     idb::set_container(id, "instance-1", "10.240.0.2", "main", "abc", Utc::now())
         .await
@@ -1123,8 +1141,9 @@ async fn a_running_clone_holds_its_candidate(app: Application) {
     let held = operations::record("a", "instance.sleep", json!({"instance_id": id}))
         .await
         .unwrap();
-    let clone = json!({"node": "b", "name": "live", "domain": "shop-live.orbit"});
-    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/clone"), Some(clone)).await;
+    let clone = json!({"node": "p1", "name": "live", "domain": "shop-live.orbit"});
+    let uri = format!("/api/v1/instances/{id}/clone");
+    let (status, res) = post(&s, &uri, Some(clone.clone())).await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(code(&res), "instance.lifecycle_busy");
     let mut done = held;
@@ -1132,14 +1151,11 @@ async fn a_running_clone_holds_its_candidate(app: Application) {
     done.finished_at = Some(Utc::now());
     db::finish_operation(&done).await.unwrap();
 
-    // A clone of the candidate runs.
-    operations::record(
-        "b",
-        "instance.clone",
-        json!({"instance_id": id + 100, "candidate_instance_id": id, "name": "live"}),
-    )
-    .await
-    .unwrap();
+    // A real clone request runs; its source read waits on the agent, so the clone holds the candidate.
+    agent.hold_kind(action::INSTANCE_SOURCE_READ);
+    let (status, res) = post(&s, &uri, Some(clone)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["input"]["candidate_instance_id"], id, "{res}");
     let (status, res) = call(&s, Method::DELETE, &format!("/api/v1/instances/{id}"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(code(&res), "instance.clone_in_progress");
@@ -1155,11 +1171,25 @@ async fn a_running_clone_holds_its_candidate(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
-    assert!(
-        idb::busy(id, &operations::instances::busy_kinds())
-            .await
-            .unwrap()
-    );
+    let second = json!({"node": "p2", "name": "again", "domain": "shop-again.orbit"});
+    let (status, res) = post(&s, &uri, Some(second)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.lifecycle_busy");
+    agent.hold(false);
+}
+
+fn clone_hold_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, _| match kind {
+            action::INSTANCE_SOURCE_READ => Ok(json!({
+                "branch": "main",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "dirty": false,
+            })),
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
 }
 
 fn logs_app() -> Application {

@@ -339,8 +339,8 @@ async fn clone(
         if rdb::insert(&route, Utc::now()).await?.is_none() {
             return Err(crate::api::routes::domain_conflict(&domain));
         }
-        let input = json!({"instance_id": i.id, "candidate_instance_id": i.candidate_instance_id,
-            "name": i.name});
+        // The candidate holds until the clone ends: idb::busy and idb::clone_candidate match this id.
+        let input = json!({"instance_id": i.id, "candidate_instance_id": c.id, "name": i.name});
         let op = operations::record(&i.node, ops::CLONE, input).await?;
         Ok((i, op, claim))
     })
