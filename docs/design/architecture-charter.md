@@ -66,11 +66,46 @@ Old Orbit (`hardimpactdev/orbit`, `feat/gateway-rust-migration`, PHP Gateway, An
   - One dev `/opt/orbit-runtime` (`shift: false`); bake immutable production runtimes into the `app-prod` base image (no mutable `/opt/orbit-production-runtime/current`, no host `npm ci` + vendored lockfile).
   - No mandatory 10s dev `NRestarts` sleep, no double 50k-file SHA-256 `digest()` on ZFS clones, no dead 600s `ss` drain loop after `systemctl disable --now`.
 
+## Slice 3–6 & Extensions Locked Decisions (8–15)
+
+Locked in with Nick on 2026-12-08 after the dedicated slice-readiness audit:
+
+### 8. Synchronous Read-Only Database Queries (Wave 2)
+- Both `GET /database-connections/{slug}/tables` AND read-only `POST /database-connections/{slug}/query` (`write: false`) return **synchronous `200 OK`** over Core NATS Request/Reply (zero SQLite Operation rows, zero polling). Mutating `POST /query` (`write: true`) keeps `202 Accepted` + audited Operation rows.
+
+### 9. Unified NATS WebSocket Auth for HUD + Conn (Slices 3/4 & Ext 4)
+- HTTP API and MCP authenticate via WireGuard IP once Slice 4 switches to WireGuard (protected by browser CORS; zero static API bearer tokens).
+- **All** NATS WebSocket clients — both **Orbit HUD** and **Conn** — call `POST /api/v1/realtime/auth` to mint a short-lived **15-minute scoped NATS WS token** before connecting/reconnecting. Never admit browser WebSockets purely by WireGuard IP (prevents Cross-Site WebSocket Hijacking).
+
+### 10. On-Demand GitHub Tokens in Dev Containers (Slice 4)
+- Delete the 5-minute background push loop (`github/token.rs`).
+- Dev containers use an **on-demand `git` credential helper** (plus a thin `gh` wrapper setting `GH_TOKEN`) calling local `orbit-agent` → Core NATS Request/Reply → Gateway (which caches installation tokens in RAM for 45 minutes). Zero polling, zero idle write tokens on container disks, always fresh on wake.
+
+### 11. Native Rust Gateway Self-Updater — Zero Swamp in Operations (Slice 5)
+- `gateway:release:deploy` and `gateway:release:rollback` use a **native Rust transient-systemd-unit self-updater** (SHA-256 verify, SQLite `VACUUM INTO` backup, atomic `/opt/orbit-gateway/current` symlink swap, `/up` health probe, automatic rollback on failure — matching `orbit-agent`'s `tool.release`). **Swamp is completely eliminated from production operations.**
+
+### 12. Production Ingress Cutover Without `caddy.adopt` (Slice 6)
+- Cut over `ingress` (Node 1841) and `services` (Node 17) via a **one-time Let's Encrypt cert directory copy** into Omega's managed `<prefix>-caddy` storage dir, verifying routes on coexistence `:8480/:8443` via `admin.sock`, followed by one atomic `:80/:443` swap. Zero permanent `caddy.adopt` code anywhere.
+
+### 13. No Permanent Live-Adoption Subsystem (Slice 6 & Ext 7)
+- **Discard `wip/prod-data`'s 7,537 LOC and `/nodes/{node}/data*` endpoints.** Do not build permanent adoption APIs or `adopted` forks in core databases/processes/schedules. During the one-time cutover of `services-postgres`, `services-valkey`, PowerSync, and Plausible, simply register the resources in Omega and apply a one-time adjustment so Omega manages them normally.
+
+### 14. AI Router In-Process Collector + NATS KV (Ext 2)
+- Run the AI Router collector **in-process inside `crates/ext-ai-router`** on Gateway, store the quota/model snapshot in **NATS KV** (`orbit_ai_router_snapshot`) / SQLite, and serve all external clients over HTTP (`ai-router:*` / `collector.ai-router.orbit`). Eliminates the separate `orbit-ai-router-collector` binary/Process/Route/firewall rule, temporary Valkey server, Slice 6 Valkey cutover, and `setup.rs` polling loop.
+
+### 15. Vault Sync — Event-Driven + Pinned `bw` CLI Exception (Ext 5)
+- Replace the periodic Vault polling timer with **event-driven DB lifecycle hooks** (`database_user` create/rotate/destroy) + manual `vault:sync` for drift repair.
+- **Documented Charter Exception:** Keep the pinned SHA-256 official Bitwarden CLI (`bw`) on the Gateway host (running in a `0700` RAM-only `tmpfs` temp dir wiped immediately on exit, secrets via stdin/env only, never CLI args) rather than re-implementing Bitwarden's multi-layer org-key crypto protocol.
+
+### Extension Architecture Notes (Ext 1–8)
+- Add an `Extension::encrypted_tables()` / `rotate_keys()` hook to `crates/extension` so `APP_KEY` rotation covers extension secrets.
+- Keep extension workloads (`ci-runner`, `metrics`, `analytics`) as extension-managed `bollard` Docker `Process`es — never leak extension names into core node roles.
+
 ## Hard Invariants (Enforced on Every PR, Implementation, and Review)
 
 1. **Zero `tokio::time::sleep` polling loops** where NATS KV `watch()`, NATS Request/Reply, or `tokio::sync::{watch,Notify,Mutex}` applies.
 2. **Zero `ufw` or `nft` CLI calls** outside the single isolated ~40-LOC Beast coexistence shim.
-3. **Zero new bash scripts** when a Rust crate exists (`orbit-incus`, `orbit-firewall`, `orbit-host`, `bollard`, `reqwest`).
+3. **Zero new bash scripts** when a Rust crate exists (`orbit-incus`, `orbit-firewall`, `orbit-host`, `bollard`, `reqwest`). *(Explicit documented exception: pinned official `bw` CLI in `ext-vault` on `0700` tmpfs.)*
 4. **Zero pre-v1 rolling-upgrade feature flags** (`agent_features`).
 5. **Zero untyped `serde_json::Value` in-process RPC wrappers** — use typed Rust APIs inside the workspace.
 6. **Review bar:** Reviewers grade against **first-principles simplicity, correctness, security, and this Charter** — explicitly flagging legacy old-Orbit parity baggage, polling loops, CLI shell-outs, and redundant layers. Never demand 1:1 PHP/Ansible/Swamp parity. If a subsystem hits Round 3 of review patches, stop patching and redesign the abstraction.
