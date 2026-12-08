@@ -69,7 +69,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, validation]
-    summary: Non-numeric process id, unknown runtime, missing command, or docker-only image on systemd returns 422 validation_failed.
+    summary: A non-numeric Process ID returns 404 on show. An unknown runtime, a docker-only image on systemd, and an invalid log line count return 422 validation.failed.
     act:
       - api:
           method: GET
@@ -84,7 +84,7 @@ cases:
             name: proof-bad-rt
             runtime: podman
             command: [/bin/sleep, "60"]
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: processes
@@ -95,12 +95,12 @@ cases:
             runtime: systemd
             command: [/bin/sleep, "60"]
             image: "alpine:3"
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: GET
           path: processes/1/logs
           query: {lines: 0}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

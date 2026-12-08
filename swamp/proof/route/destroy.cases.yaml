@@ -25,19 +25,21 @@ cases:
       - unchanged: {since: act, what: [operations]}
 
   - id: attached-instance-route-refused
-    batch: service-fleet
-    exclusive: true
+    batch: standing-fixture
+    read_only: true
     covers: [refused, conflict]
-    timeout: 900
     summary: Deleting an active Route owned by a running Instance returns 409 route.target_conflict with no Operation.
-    setup:
-      - project_fixture: {as: proj, type: laravel-package}
-      - instance_fixture: {as: inst, project: "${proj.slug}", name: default}
     act:
       - api:
           method: GET
+          path: instances
+          query: {project: fixture, node: app-dev}
+          save: {data.0.id: inst_id}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
           path: routes
-          query: {instance: "${inst.id}"}
+          query: {instance: "${inst_id}"}
           save:
             data.0.id: inst_route_id
           expect:

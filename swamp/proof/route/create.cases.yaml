@@ -71,32 +71,32 @@ cases:
           method: POST
           path: routes
           body: {domain: "not a domain!", node: app-dev, upstream: "http://127.0.0.1:9999"}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: routes
           body: {domain: no-target.omega}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: routes
           body: {domain: missing-upstream.omega, node: app-dev}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: routes
           body: {domain: missing-node.omega, upstream: "http://127.0.0.1:9999"}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: routes
           body: {domain: bad-root.omega, web_root: public}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: routes
           body: {domain: extra.omega, node: app-dev, upstream: "http://127.0.0.1:9999", extra: 1}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

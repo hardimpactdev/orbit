@@ -14,7 +14,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, not-found, validation]
-    summary: DELETE /api/v1/processes/999999 returns 404 not_found; non-numeric id returns 422 validation_failed.
+    summary: DELETE /api/v1/processes/999999 returns 404 not_found; non-numeric id returns 422 validation.failed.
     act:
       - api:
           method: DELETE
@@ -23,7 +23,7 @@ cases:
       - api:
           method: DELETE
           path: processes/not-a-number
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

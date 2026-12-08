@@ -13,7 +13,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, not-found, validation]
-    summary: Stopping an unknown process returns 404 not_found; non-numeric id returns 422 validation_failed.
+    summary: Stopping an unknown process returns 404 not_found; non-numeric id returns 422 validation.failed.
     act:
       - api:
           method: POST
@@ -22,7 +22,7 @@ cases:
       - api:
           method: POST
           path: processes/not-a-number/stop
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

@@ -34,7 +34,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, validation]
-    summary: Empty PATCH body, unknown field, non-null web_root, or invalid domain returns 422 validation_failed.
+    summary: Empty PATCH body, unknown field, non-null web_root, or invalid domain returns 422 validation.failed.
     act:
       - api:
           method: GET
@@ -46,22 +46,22 @@ cases:
           method: PATCH
           path: "routes/${route_id}"
           body: {}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: PATCH
           path: "routes/${route_id}"
           body: {unknown_member: true}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: PATCH
           path: "routes/${route_id}"
           body: {web_root: public}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: PATCH
           path: "routes/${route_id}"
           body: {domain: "bad domain!"}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

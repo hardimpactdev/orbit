@@ -14,7 +14,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, not-found, validation]
-    summary: Unknown process returns 404; empty body, identity change (name/target_type), or start field returns 422 validation_failed.
+    summary: Unknown process returns 404; empty body, identity change (name/target_type), or start field returns 422 validation.failed.
     act:
       - api:
           method: PATCH
@@ -32,17 +32,17 @@ cases:
           method: PATCH
           path: "processes/${proc_id}"
           body: {}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: PATCH
           path: "processes/${proc_id}"
           body: {name: renamed}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: PATCH
           path: "processes/${proc_id}"
           body: {start: false}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
