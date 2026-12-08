@@ -5,55 +5,28 @@ openapi: "/openapi.json GET /api/v1/conn/environments/{environment}/session"
 description: "Read the calling node's held bearer session for an Instance's Conn Server, or start conn.session_hold to mint one."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity and node access to the node serving the Instance's Conn Server (see [Authentication](/api/overview#authentication)).
-- **Existing held session (`200 OK`)**: If the calling node already holds an active session on this environment, returns HTTP `200 OK` immediately with `Cache-Control: no-store` and `environment_id`, `url`, `pairing_id`, `token_type` (`Bearer`), `access_token`, and `expires_at`. Makes no node contact and starts no Operation. Present `access_token` directly to `url` as a bearer token.
-- **Minting a held session (`202 Accepted`, `conn.session_hold`)**:
-  1. Checks that the environment belongs to a container Instance (`409 conn.environment_not_instance`), the Instance is not being removed (`409 instance.removal_conflict`), the container is running (`409 conn.environment_asleep`), the Gateway's admin session is valid (`409 conn.session_expired`), and the serving node's `orbit-agent` reports hold support (`409 conn.executor_unavailable`).
-  2. Acquires the per-environment lock. If a `conn.session_hold` Operation is already open for this caller and environment, returns that same Operation with HTTP `202 Accepted` so concurrent first reads start only one Operation.
-  3. Records a held pairing row with a unique client label, starts a `conn.session_hold` Operation, and returns HTTP `202 Accepted`.
-  4. Publishes a sealed `conn.session_hold` order over NATS JetStream (`orbit.agent.<node>.orders`) to `orbit-agent` on the serving node, which mints a pairing link with `until-revoked` TTL and Orbit-held provenance on the Conn Server, redeems it, and returns the bearer sealed to the Gateway key in a journaled receipt (`orbit.agent.<node>.receipts`).
-  5. Stores the bearer encrypted on the pairing row and marks `conn.session_hold` as `succeeded`. The bearer never appears in plain text in Operation inputs, results, logs, or Activity.
-  6. If the outcome is uncertain (`conn.session_outcome_unknown`) or the pairing was withdrawn while the hold ran, the Gateway withdraws the pairing without serving it and starts `conn.pairing_revoke`.
-- **Tracking and retries**: Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`, then call `conn:environment:session` again to read the `200 OK` bearer. Repeated calls always reflect current state. On a `401` from the Conn Server, call this endpoint again.
-- **Revocation (`conn.pairing_revoke`)**: Removing the caller's access grant to the serving node via [`node:access:remove`](/api/node/access-remove), withdrawing a held pairing after an uncertain hold, or calling `POST /api/v1/conn/environments/{environment}/pairings/revoke` withdraws the held session immediately in SQLite and starts a `conn.pairing_revoke` Operation. `orbit-agent` lists live sessions and links on the Conn Server, revokes those matching the pairing's held subject and exact client label, and records `revoked_at` on success.
+The calling node needs a direct access grant to the node serving the Instance's Conn Server. The serving node can also hold its own session. Orbit identifies the caller by its [WireGuard address](/api/overview#authentication).
+
+An existing held session returns `200 OK` with `Cache-Control: no-store`. Use `access_token` as a bearer token when connecting to `url`. The response also includes `environment_id`, `token_type` set to `Bearer`, and `expires_at` set to `null` for a session that lasts until revoked.
 
 ## Flow
 
-<div className="flow-at" data-chart="conn/environment-session"></div>
-
-<Accordion title="Changes from Orbit">
-- Replaced the CLI caller lane with `HTTP / MCP`.
-- Replaced Swamp runs, vault copies, private temp files, and `curl` calls with a sealed `conn.session_hold` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`) executed by `orbit-agent`.
-- Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, and updated Operation polling to `GET /api/v1/operations/{id}` instead of `/api/v1/conn/operations/{id}`.
-- Kept Orbit's hourly/at-wake renewal sweep, pre-mint, and host-server unregister drain in the chart as not built yet.
-</Accordion>
+1. Call this endpoint. If the caller has no held session, Orbit starts `conn.session_hold` and returns the Operation with `202 Accepted`. A repeat read during the hold returns the same Operation.
+2. Use [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds`. The consumer that started the hold can poll that Operation while it has access to the serving node.
+3. When the Operation succeeds, call this endpoint again for the token. On a `401` from the Conn Server, use this endpoint to read the current session.
 
 ### conn.pairing_revoke
 
-<div className="flow-at" data-chart="conn/pairing-revoke"></div>
-
-<Accordion title="Changes from Orbit">
-- Replaced the CLI caller lane with `HTTP / MCP`.
-- Replaced Swamp runs, vault copies, WebSocket RPC, and `curl` calls with a sealed `conn.pairing_revoke` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`) executed by `orbit-agent`.
-- Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, and updated Operation polling to `GET /api/v1/operations/{id}`.
-- Kept the explicit revoke caller (`POST …/pairings/revoke` with optional `node_id` and `pairing_id`) in the chart as not built yet.
-</Accordion>
+Removing a grant with [`node:access:remove`](/api/node/access-remove) withdraws the consumer's session and revokes it on the Conn Server. The removal waits for revocation. A `502 node_access.revoke_failed` leaves the grant removed. Repeat the removal to finish revoking the session.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `node_access.required` | The calling node has no access grant to the node serving this Conn Server. |
+| `403` | `node_access.required` | The calling node lacks access to the node serving this Conn Server. |
 | `404` | `not_found` | No Conn Server environment matches `{environment}`. |
-| `409` | `conn.environment_not_instance` | The environment does not belong to a container Instance. |
-| `409` | `conn.environment_asleep` | The Instance container is stopped and the caller holds no session yet. |
-| `409` | `conn.session_expired` | The Gateway's admin session on this Conn Server has ended. |
-| `409` | `conn.executor_unavailable` | The serving node's `orbit-agent` is offline or does not report session-hold support. |
-| `409` | `instance.removal_conflict` | The Instance is being removed. |
-| `500` | `internal` | Internal database error. |
+| `409` | `conn.environment_unavailable` | The Instance is inactive or transferring. |
+| `409` | `conn.session_pending` | The session is temporarily unavailable. Read the endpoint again. |
+| `500` | `internal` | Internal Gateway error. |

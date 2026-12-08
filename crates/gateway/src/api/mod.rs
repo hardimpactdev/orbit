@@ -212,7 +212,7 @@ async fn require_access(
     caller: &crate::access::Caller,
     scope: &crate::access::Scope<'_>,
 ) -> ApiResult<()> {
-    crate::access::admit(state, &caller.node, scope)
+    crate::access::admit(state, caller, scope)
         .await?
         .map_err(|refused| {
             ApiError::new(

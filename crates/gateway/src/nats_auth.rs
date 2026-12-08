@@ -489,6 +489,40 @@ async fn realtime_allowed(state: &AppState, node: &str, peer: IpAddr) -> db::Res
     access::has_gateway_authority(state, node).await
 }
 
+#[cfg(test)]
+pub(crate) async fn test_realtime_grant(
+    state: &AppState,
+    token: &str,
+    peer: IpAddr,
+    node: &str,
+    expires_at: i64,
+) -> bool {
+    let request = Request {
+        user_nkey: "UCONNECTION".into(),
+        server: "NSERVER".into(),
+        nkey: None,
+        sig: None,
+        nonce: None,
+        plain_client: false,
+        websocket_client: true,
+        peer: Some(peer),
+        token: Some(token.to_owned()),
+    };
+    identify(
+        &request,
+        &state.nats_keys,
+        &state.subject_prefix,
+        chrono::Utc::now().timestamp(),
+        async |_| None,
+        async |node, peer| realtime_allowed(state, node, peer).await.unwrap(),
+    )
+    .await
+        == Ok(Admitted::Realtime {
+            node: node.into(),
+            expires_at,
+        })
+}
+
 fn realtime_user(node: &str) -> String {
     format!("realtime-{node}")
 }

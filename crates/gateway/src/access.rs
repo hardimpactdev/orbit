@@ -209,6 +209,8 @@ pub enum Scope<'a> {
     Nodes(&'a [&'a str]),
     /// One Instance: a grant to the node it lives on.
     Instance(i64),
+    /// A hold Operation can be read by the consumer that started it.
+    Operation(uuid::Uuid),
     /// One Conn environment: its own node or a consumer with a direct grant to it.
     Conn(String),
 }
@@ -252,6 +254,9 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         | "nodes/{node}/access/{consumer}"
         | "nodes/{node}/credentials"
         | "nodes/{node}/roles/{role}/relocate" => Scope::Gateway,
+        "operations/{id}" if matches!(*method, Method::GET | Method::HEAD) => param("id")
+            .and_then(|id| id.parse().ok())
+            .map_or(Scope::Gateway, Scope::Operation),
         "conn/environments/{environment}/session" => param("environment")
             .cloned()
             .map_or(Scope::Gateway, Scope::Conn),
@@ -284,12 +289,13 @@ pub struct Refused {
 /// 404 reaches only callers who could see it.
 pub async fn admit(
     state: &AppState,
-    consumer: &str,
+    caller: &Caller,
     scope: &Scope<'_>,
 ) -> db::Result<Result<(), Refused>> {
     if *scope == Scope::Peer {
         return Ok(Ok(()));
     }
+    let consumer = caller.node.as_str();
     // Conn sessions outlive the request, so admission and revocation use the same direct access edge.
     if let Scope::Conn(environment) = scope
         && let Some(env) = db::conn::by_environment(environment).await?
@@ -313,6 +319,17 @@ pub async fn admit(
             } else {
                 Err(Refused { serving: None })
             });
+        }
+        Scope::Operation(id) => {
+            if let Some(op) = db::get_operation(*id).await?
+                && op.kind == crate::operations::conn::HOLD
+                && op.input["consumer"].as_str() == Some(consumer)
+                && op.input["consumer_identity"].as_str() == Some(&caller.idempotency_scope)
+                && allows(consumer, &op.node).await?
+            {
+                return Ok(Ok(()));
+            }
+            None
         }
         Scope::Gateway | Scope::Conn(_) | Scope::Peer => None,
         Scope::Node(node) => db::get_node(node).await?.map(|n| n.name),

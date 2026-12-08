@@ -52,7 +52,7 @@ fn validate(body: Value) -> ApiResult<Rename> {
     };
     let branch = text(&mut e, "branch");
     if let Some(b) = &branch {
-        rules::check_branch(&mut e, b);
+        rules::check_branch(&mut e, "branch", b);
     }
     let domain = text(&mut e, "domain").and_then(|d| {
         let normalized = route_api::normalize_domain(&d);

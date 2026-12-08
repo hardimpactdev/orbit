@@ -76,6 +76,11 @@ pub(crate) fn public_input(op: &Operation) -> Value {
         clone.remove("members");
         clone.remove("member_reload_nonce");
     }
+    if op.kind == crate::operations::conn::HOLD
+        && let Some(map) = input.as_object_mut()
+    {
+        map.remove("consumer_identity");
+    }
     redact_text_values(&mut input);
     input
 }

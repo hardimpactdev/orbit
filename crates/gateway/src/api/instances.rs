@@ -311,7 +311,7 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
     }
     let branch = e.optional_str("branch", &b.branch);
     if let Some(br) = branch {
-        rules::check_branch(&mut e, br);
+        rules::check_branch(&mut e, "branch", br);
     }
     let root = e.optional_str("root", &b.root);
     let domain = e.optional_str("domain", &b.domain).and_then(|d| {

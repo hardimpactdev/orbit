@@ -6048,7 +6048,7 @@
         "tags": [
           "Operations"
         ],
-        "description": "Returns one Operation by UUID with its redacted compact public `input`, status, `progress` phases, result, error, and `poll_after_seconds` backoff. Resumed Operations keep the same UUID and stay `running` until done; interrupted Operations end `failed` with `error` starting with `interrupted:`.",
+        "description": "Returns one Operation by UUID with its redacted compact public `input`, status, `progress` phases, result, error, and `poll_after_seconds` backoff. Resumed Operations keep the same UUID and stay `running` until done; interrupted Operations end `failed` with `error` starting with `interrupted:`. The consumer that started a Conn session hold can read that Operation while it has access to the serving node.",
         "parameters": [
           {
             "name": "id",
@@ -6367,7 +6367,7 @@
             }
           },
           "202": {
-            "description": "Accepted. Returns the running `conn.session_hold` Operation.",
+            "description": "Accepted. Returns the running `conn.session_hold` Operation. Its consumer can poll it with `operation:show` while it has access to the serving node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6390,7 +6390,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`conn.environment_not_instance`, `conn.environment_asleep`, `conn.session_expired`, `conn.executor_unavailable`, or `instance.removal_conflict`).",
+            "description": "Conflict (`conn.environment_unavailable` or `conn.session_pending`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -14333,8 +14333,11 @@
                 ],
                 "properties": {
                   "environment_id": {
-                    "type": "string",
-                    "description": "Conn Server environment identifier."
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Conn Server environment identifier, or null until the server reports it."
                   },
                   "url": {
                     "type": "string",
@@ -15591,7 +15594,6 @@
         "required": [
           "environment_id",
           "url",
-          "pairing_id",
           "token_type",
           "access_token",
           "expires_at"
@@ -15606,10 +15608,6 @@
             "format": "uri",
             "description": "Direct URL of the Instance's Conn Server."
           },
-          "pairing_id": {
-            "type": "integer",
-            "description": "Gateway pairing record ID for this held session."
-          },
           "token_type": {
             "type": "string",
             "enum": [
@@ -15622,9 +15620,12 @@
             "description": "Held bearer token presented directly to `url`. Returned with `Cache-Control: no-store`."
           },
           "expires_at": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date-time",
-            "description": "UTC expiry timestamp of the held session."
+            "description": "UTC expiry timestamp, or null for a session that lasts until it is revoked."
           }
         }
       },

@@ -291,10 +291,10 @@ pub fn valid_branch(b: &str) -> bool {
     orbit_proto::is_valid_branch(b)
 }
 
-pub fn check_branch(e: &mut Errors, b: &str) -> bool {
+pub fn check_branch(e: &mut Errors, field: &'static str, b: &str) -> bool {
     let ok = valid_branch(b);
     if !ok {
-        e.add("default_branch", "is not a valid Git branch name");
+        e.add(field, "is not a valid Git branch name");
     }
     ok
 }

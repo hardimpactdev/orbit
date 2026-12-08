@@ -107,7 +107,10 @@ async fn session(
             cdb::mark_held_revoking(held.id, Utc::now()).await?;
         }
         let held = cdb::insert_issuing(i.id, consumer, &ops::subject(), Utc::now()).await?;
-        let input = json!({"held_id": held, "instance_id": i.id, "consumer": consumer});
+        let input = json!({
+            "held_id": held, "instance_id": i.id, "consumer": consumer,
+            "consumer_identity": caller.idempotency_scope,
+        });
         let op = operations::record(&i.node, ops::HOLD, input).await?;
         Ok(Answer::Started(op, held))
     })

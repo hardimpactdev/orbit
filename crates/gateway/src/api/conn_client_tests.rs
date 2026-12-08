@@ -6,6 +6,7 @@ use axum::http::{Method, StatusCode, header};
 use chrono::{DateTime, Utc};
 use laravel::{
     crypt::{Cipher, Encrypter},
+    http::client,
     testing::MakesHttpRequests,
 };
 use orbit_proto::action;
@@ -14,10 +15,11 @@ use serde_json::{Value, json};
 use crate::{
     api::{
         instances::tests::instance_on,
-        tests::{SERVING_NODE, TestState, state},
+        tests::{SERVING_IP, SERVING_NODE, TestState, state},
     },
     bus::fake::Agent,
     db::{self, conn, instances},
+    github::{tests::TEST_KEY, token::cache_tests::store_app},
 };
 
 const DEV: &str = "dev";
@@ -39,6 +41,14 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
             .expect("seal the held token");
             Ok(json!({"session_id": SESSION_ID, "sealed": sealed}))
         }
+        action::CONN_SESSION_REVOKE => {
+            let subjects = params["subjects"]
+                .as_array()
+                .expect("revoked Conn subjects");
+            assert_eq!(subjects.len(), 1);
+            assert!(subjects[0].as_str().unwrap().starts_with("orbit-held-"));
+            Ok(json!({"revoked": subjects, "absent": []}))
+        }
         action::INSTANCE_CREATE => Ok(json!({
             "container": "instance-feature", "address": "10.253.0.21",
             "branch": params["branch"], "commit": "abc4567",
@@ -51,10 +61,11 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
 
 async fn seed(agent: &Agent) -> i64 {
     let now = Utc::now();
-    for (node, address) in [(DEV, HOST), ("phone", "10.44.0.13")] {
-        db::insert_node(node, address, &[], now).await.unwrap();
-        db::access::set_address(node, Some(address)).await.unwrap();
-    }
+    db::insert_node(DEV, HOST, &[], now).await.unwrap();
+    db::access::set_address(DEV, Some(HOST)).await.unwrap();
+    db::access::insert_operator_node("phone", "10.44.0.13", "ipados", now)
+        .await
+        .unwrap();
     db::set_role(DEV, "app-dev", "active", now).await.unwrap();
     db::record_seal_key(DEV, &agent.seal_key(DEV))
         .await
@@ -160,6 +171,36 @@ async fn complete(s: &TestState, agent: &Agent, id: &str, started: &Value) -> Va
 }
 
 #[test]
+fn openapi_describes_the_held_session_contract() {
+    let openapi: Value =
+        serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+    let schemas = &openapi["components"]["schemas"];
+    let held = &schemas["ConnHeldSession"];
+    assert!(
+        !held["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("pairing_id"))
+    );
+    assert_eq!(
+        held["properties"]["expires_at"]["type"],
+        json!(["string", "null"])
+    );
+    let instance = &schemas["Instance"]["properties"]["conn"]["oneOf"][0];
+    assert_eq!(
+        instance["properties"]["environment_id"]["type"],
+        json!(["string", "null"])
+    );
+    let conflict = openapi["paths"]["/api/v1/conn/environments/{environment}/session"]["get"]
+        ["responses"]["409"]["description"].as_str().unwrap();
+    let codes: Vec<_> = conflict.split('`').skip(1).step_by(2).collect();
+    assert_eq!(
+        codes,
+        ["conn.environment_unavailable", "conn.session_pending"]
+    );
+}
+
+#[test]
 fn conn_client_flow() {
     let dir = tempfile::tempdir().unwrap();
     let agent = Agent::new(answer);
@@ -222,6 +263,11 @@ fn conn_client_flow() {
             .await
             .unwrap();
 
+        assert!(
+            db::access::remove_grant("phone", SERVING_NODE)
+                .await
+                .unwrap()
+        );
         agent.hold_kind(action::CONN_SESSION_ISSUE);
         let started = call(&s, Method::GET, SESSION, None, StatusCode::ACCEPTED).await;
         agent.wait_for_held_receipt().await;
@@ -240,6 +286,23 @@ fn conn_client_flow() {
         assert_eq!(
             complete(&s, &agent, &id, &started).await,
             json!({"instance_id": default_id, "consumer": "phone", "session_id": SESSION_ID})
+        );
+        let outsider = "10.44.0.14";
+        db::access::insert_operator_node("other-phone", outsider, "ipados", Utc::now())
+            .await
+            .unwrap();
+        db::access::add_grant("other-phone", DEV, Utc::now())
+            .await
+            .unwrap();
+        let another_hold = app
+            .get(format!("/api/v1/operations/{id}"))
+            .with_ip([10, 44, 0, 14])
+            .await;
+        assert_eq!(another_hold.status(), StatusCode::FORBIDDEN);
+        assert!(
+            db::access::add_grant("phone", SERVING_NODE, Utc::now())
+                .await
+                .unwrap()
         );
         let held = app.get(SESSION).with_ip(CLIENT).await;
         assert_eq!(held.status(), StatusCode::OK);
@@ -290,6 +353,21 @@ fn conn_client_flow() {
         let mut create = json!({
             "project": project["slug"], "node": default["node"], "name": "checkout", "branch": "feature/checkout",
         });
+        let mut bad_branch = create.clone();
+        bad_branch["branch"] = json!("invalid..branch");
+        let invalid = call(
+            &s,
+            Method::POST,
+            "/api/v1/instances",
+            Some(bad_branch),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert!(
+            invalid["error"]["details"]["branch"].is_array(),
+            "{invalid}"
+        );
+        assert!(invalid["error"]["details"].get("default_branch").is_none());
         let refused = call(
             &s,
             Method::POST,
@@ -343,6 +421,31 @@ fn conn_client_flow() {
             json!({"environment_id": "env-feature", "url": "http://10.44.0.5:3801"})
         );
 
+        store_app(TEST_KEY).await;
+        let expires_at = (Utc::now() + chrono::TimeDelta::minutes(59)).to_rfc3339();
+        let _github = client::fake()
+            .with(
+                "api.github.com/repos/a/conn-client-fixture/installation",
+                json!({"id": 5, "permissions": {"contents": "write", "pull_requests": "write"}}),
+            )
+            .with(
+                "api.github.com/app/installations/5/access_tokens",
+                json!({
+                    "token": "ghs_conn_fixture", "expires_at": expires_at,
+                    "permissions": {"contents": "read", "pull_requests": "read"},
+                }),
+            )
+            .prevent_stray_requests();
+        let mint = app
+            .get("/api/v1/github/token?project=conn-client-fixture")
+            .with_ip(CLIENT)
+            .await;
+        assert_eq!(mint.status(), StatusCode::OK, "{}", mint.text());
+        assert_eq!(mint.headers()[header::CACHE_CONTROL], "no-store");
+        let minted: Value = serde_json::from_str(&mint.text()).unwrap();
+        assert_eq!(minted["data"]["token"], "ghs_conn_fixture");
+        assert_eq!(minted["data"]["repository"], "a/conn-client-fixture");
+
         let realtime = call(&s, Method::GET, "/api/v1/realtime", None, StatusCode::OK).await;
         assert_eq!(realtime["data"]["url"], REALTIME_URL);
         assert_eq!(realtime["data"]["subject"], "orbit.events.>");
@@ -364,6 +467,37 @@ fn conn_client_flow() {
             grant == json!({"data": {"token": token, "expires_at": expiry}}),
             "unexpected realtime grant fields"
         );
+        let peer = std::net::Ipv4Addr::from(CLIENT).into();
+        assert!(crate::nats_auth::test_realtime_grant(&s, token, peer, "phone", expiry).await);
+        assert!(
+            !crate::nats_auth::test_realtime_grant(&s, token, SERVING_IP.into(), "phone", expiry)
+                .await
+        );
+
+        assert!(
+            db::access::remove_grant("phone", SERVING_NODE)
+                .await
+                .unwrap()
+        );
+        assert!(!crate::nats_auth::test_realtime_grant(&s, token, peer, "phone", expiry).await);
+        let refused = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/operations/{op}"),
+            None,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], "node_access.required");
+
+        let removed = app
+            .delete("/api/v1/nodes/dev/access/phone")
+            .with_ip(SERVING_IP)
+            .await;
+        assert_eq!(removed.status(), StatusCode::OK, "{}", removed.text());
+        assert!(conn::get_held(held_id).await.unwrap().is_none());
+        let refused = call(&s, Method::GET, SESSION, None, StatusCode::FORBIDDEN).await;
+        assert_eq!(refused["error"]["code"], "node_access.required");
     };
     laravel::testing::__run(app.scope(flow));
 }

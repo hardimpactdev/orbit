@@ -213,7 +213,7 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
         }
         default_branch = e.optional_str("default_branch", &b.default_branch);
         if let Some(br) = default_branch {
-            rules::check_branch(&mut e, br);
+            rules::check_branch(&mut e, "default_branch", br);
         }
         root = e.required_str("root", &b.root);
         if let (Some(r), Some(k)) = (root, kind) {
@@ -515,7 +515,7 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
         );
     }
     if let Some(br) = e.optional_str("default_branch", &b.default_branch)
-        && rules::check_branch(&mut e, br)
+        && rules::check_branch(&mut e, "default_branch", br)
     {
         f.default_branch = Some(br.to_owned());
     }
