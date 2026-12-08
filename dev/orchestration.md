@@ -10,6 +10,7 @@ Optimize for steady, correct slice delivery — **never let verification overhea
 - A slice's **implementation milestone** is complete when its planned workstreams have landed on `main` through the merge gate and passed **1 blockers-only Charter review pass** (with confirmed blockers fixed).
 - **Swamp proofs run as an asynchronous verification lane**, never as a hard gate freezing the next slice's coding. Update proof clones with fast binary relays (`omega-clone.sh runtime` / `omega-host-copy.sh --runtime`); only run a full `omega-base.sh refresh` when OS packages or base image layers change.
 - **No mid-slice architectural resets:** `docs/design/architecture-charter.md` is locked. Implement straight through on the Charter stack.
+- **Never hold an orchestrator turn open with an in-session `schedule` cron or polling loop:** Dispatch work to sub-orchestrators or workers and **end your turn cleanly** so Conn can wake you immediately when sub-orchestrators finish or when Nick messages you. Holding a turn open with a recurring native `schedule` watchdog blocks all incoming user messages and subagent completions in the queue.
 
 ## The plan is the panel
 
