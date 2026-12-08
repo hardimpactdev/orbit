@@ -1,14 +1,29 @@
 //! Gateway routes.
 
+use std::sync::LazyLock;
+
+use axum::{
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use chrono::Utc;
 use laravel::container::Inject;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
-use super::{ApiResult, data};
+use super::{ApiError, ApiResult, data};
 use crate::{AppState, db};
+
+const OPENAPI: &str = include_str!("../../../../docs/openapi.json");
+static OPENAPI_SHA256: LazyLock<HeaderValue> = LazyLock::new(|| {
+    HeaderValue::from_str(&format!("{:x}", Sha256::digest(OPENAPI.as_bytes())))
+        .expect("a hex digest is a valid header value")
+});
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("gateway:status", "/gateway/status", status);
+    route.get("gateway:trust", "/ca/root", root_ca);
+    route.get("gateway:openapi", "/openapi.json", openapi);
 }
 
 async fn status(state: Inject<AppState>) -> ApiResult {
@@ -35,4 +50,152 @@ async fn status(state: Inject<AppState>) -> ApiResult {
         "database_ok": database_ok,
         "nodes": nodes.map(|(total, online)| json!({"total": total, "online": online})),
     })))
+}
+
+async fn root_ca() -> ApiResult<Response> {
+    let certificate = db::pki::root_certificate().await?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway.ca_unavailable",
+            "The Fleet Root CA is unavailable.",
+        )
+    })?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/x-pem-file")],
+        certificate,
+    )
+        .into_response())
+}
+
+async fn openapi() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                header::HeaderName::from_static("x-orbit-openapi-sha256"),
+                OPENAPI_SHA256.clone(),
+            ),
+        ],
+        OPENAPI,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeSet, net::Ipv4Addr};
+
+    use laravel::Application;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::api::tests::{GatewayRequests, path_shape};
+
+    const ROOT_PATH: &str = "/api/v1/ca/root";
+    const OPENAPI_PATH: &str = "/api/v1/openapi.json";
+    const PEER: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
+
+    async fn record_peer() {
+        db::access::insert_operator_node("reader", &PEER.to_string(), "macos", Utc::now())
+            .await
+            .unwrap();
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn root_ca_reads_one_stored_ca_certificate(app: Application) {
+        record_peer().await;
+        app.get(ROOT_PATH)
+            .with_ip(PEER)
+            .await
+            .assert_status(StatusCode::SERVICE_UNAVAILABLE)
+            .assert_json_path("error.code", "gateway.ca_unavailable");
+        assert!(db::pki::root_certificate().await.unwrap().is_none());
+
+        let stored = crate::pki::generate(false).await.unwrap();
+        let response = app.get(ROOT_PATH).with_ip(PEER).await;
+        response
+            .assert_ok()
+            .assert_header("content-type", "application/x-pem-file");
+        let body = response.text();
+        let blocks = pem::parse_many(&body).unwrap();
+        let [certificate] = blocks.as_slice() else {
+            panic!("expected exactly one PEM block");
+        };
+        assert_eq!(certificate.tag(), "CERTIFICATE");
+        let (remaining, cert) =
+            x509_parser::parse_x509_certificate(certificate.contents()).unwrap();
+        assert!(remaining.is_empty());
+        assert!(cert.basic_constraints().unwrap().unwrap().value.ca);
+        assert!(!body.contains("PRIVATE KEY"));
+        assert_eq!(body, stored.certificate);
+        assert!(
+            db::sql("SELECT id FROM operations")
+                .unwrap()
+                .select_one()
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn gateway_reads_require_a_peer_and_check_browser_origin(app: Application) {
+        record_peer().await;
+        for path in [ROOT_PATH, OPENAPI_PATH] {
+            app.get(path)
+                .with_ip(Ipv4Addr::LOCALHOST)
+                .await
+                .assert_forbidden()
+                .assert_json_path("error.code", "peer.identity_unknown");
+            app.get(path)
+                .with_ip(PEER)
+                .header("origin", "https://other.example")
+                .await
+                .assert_forbidden()
+                .assert_json_path("error.code", "peer.origin_forbidden");
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn served_openapi_matches_the_digest_and_registered_routes(app: Application) {
+        record_peer().await;
+        let response = app.get(OPENAPI_PATH).with_ip(PEER).await;
+        let body = response.text();
+        let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+        response
+            .assert_ok()
+            .assert_header("content-type", "application/json")
+            .assert_header("x-orbit-openapi-sha256", &digest);
+        assert_eq!(body, OPENAPI);
+
+        let spec: Value = serde_json::from_str(&body).unwrap();
+        let mut documented = BTreeSet::new();
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            for method in [
+                "delete", "get", "head", "options", "patch", "post", "put", "trace",
+            ] {
+                if let Some(operation) = item.get(method) {
+                    assert!(operation.is_object(), "{method} {path}");
+                    documented.insert((method.to_ascii_uppercase(), path_shape(path)));
+                }
+            }
+        }
+        let registered: BTreeSet<_> = crate::api::catalogue()
+            .iter()
+            .map(|operation| (operation.method.to_string(), path_shape(&operation.path)))
+            .collect();
+        let missing: Vec<_> = registered.difference(&documented).collect();
+        let extra: Vec<_> = documented.difference(&registered).collect();
+        assert!(
+            missing.is_empty(),
+            "undocumented Gateway routes: {missing:?}"
+        );
+        assert!(
+            extra.is_empty(),
+            "OpenAPI operations without a route: {extra:?}"
+        );
+    }
 }

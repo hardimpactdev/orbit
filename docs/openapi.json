@@ -57,6 +57,89 @@
         }
       }
     },
+    "/api/v1/ca/root": {
+      "get": {
+        "operationId": "gateway-trust",
+        "summary": "Download the Fleet Root CA certificate",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Returns the current public Fleet Root CA certificate as PEM. Any active WireGuard peer may read it.",
+        "responses": {
+          "200": {
+            "description": "The Fleet Root CA certificate in PEM format.",
+            "content": {
+              "application/x-pem-file": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Fleet Root CA has not been configured (`gateway.ca_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Unknown WireGuard peer (`peer.identity_unknown`) or forbidden cross-origin browser request (`peer.origin_forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "gateway-openapi",
+        "summary": "Download the Gateway OpenAPI document",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Returns the OpenAPI document embedded in this release. Any active WireGuard peer may read it.",
+        "responses": {
+          "200": {
+            "description": "The Gateway OpenAPI document.",
+            "headers": {
+              "X-Orbit-OpenAPI-SHA256": {
+                "description": "The lowercase hexadecimal SHA-256 digest of the response body.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Unknown WireGuard peer (`peer.identity_unknown`) or forbidden cross-origin browser request (`peer.origin_forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/nodes": {
       "get": {
         "operationId": "node-list",

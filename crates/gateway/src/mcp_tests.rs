@@ -155,6 +155,31 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
     assert!(!listed.iter().any(|tool| tool["name"] == "node-caddy-adopt"));
 }
 
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn gateway_read_tools_return_the_certificate_and_openapi_document(app: Application) {
+    let root = crate::pki::generate(false).await.unwrap();
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "gateway-trust", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"]["isError"], false);
+    assert_eq!(reply["result"]["content"][0]["text"], root.certificate);
+
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "gateway-openapi", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"]["isError"], false);
+    let openapi: Value = serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    assert_eq!(tool_body(&reply), openapi);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn each_route_tool_matches_its_openapi_operation(_app: Application) {
     let openapi: Value = serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();

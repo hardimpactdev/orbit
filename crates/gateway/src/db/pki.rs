@@ -30,6 +30,13 @@ pub async fn root() -> Result<Option<Root>> {
         .transpose()
 }
 
+/// Reads only the public certificate, without loading the signing key.
+pub async fn root_certificate() -> Result<Option<String>> {
+    sql("SELECT certificate FROM fleet_ca WHERE id = 1")?
+        .scalar()
+        .await
+}
+
 /// Stores the root. Without `replace`, a stored root stays. A replaced root leaves every node intermediate signed by the
 /// old one; each is reissued at its node's next converge.
 pub async fn put_root(

@@ -199,6 +199,8 @@ pub async fn has_gateway_authority(state: &AppState, consumer: &str) -> db::Resu
 pub enum Scope<'a> {
     /// The Gateway itself: Gateway authority.
     Gateway,
+    /// Fleet trust and API discovery: any authenticated peer.
+    Peer,
     /// A collection read: any access.
     Collection,
     /// One node, named in the path: a grant to it.
@@ -238,6 +240,7 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
             .map(|(_, value)| value)
     };
     match path {
+        "ca/root" | "openapi.json" if matches!(*method, Method::GET | Method::HEAD) => Scope::Peer,
         collection
             if matches!(*method, Method::GET | Method::HEAD)
                 && COLLECTIONS.contains(&collection) =>
@@ -284,6 +287,9 @@ pub async fn admit(
     consumer: &str,
     scope: &Scope<'_>,
 ) -> db::Result<Result<(), Refused>> {
+    if *scope == Scope::Peer {
+        return Ok(Ok(()));
+    }
     // Conn sessions outlive the request, so admission and revocation use the same direct access edge.
     if let Scope::Conn(environment) = scope
         && let Some(env) = db::conn::by_environment(environment).await?
@@ -308,7 +314,7 @@ pub async fn admit(
                 Err(Refused { serving: None })
             });
         }
-        Scope::Gateway | Scope::Conn(_) => None,
+        Scope::Gateway | Scope::Conn(_) | Scope::Peer => None,
         Scope::Node(node) => db::get_node(node).await?.map(|n| n.name),
         Scope::Instance(id) => db::instances::get(*id).await?.map(|i| i.node),
     };
