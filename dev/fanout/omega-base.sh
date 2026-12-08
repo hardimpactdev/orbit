@@ -174,7 +174,7 @@ idle_reason() { # idle_reason <omega-head>
 # The base brought current inside: workspace, runtime, health, inner base. Needs the base running.
 bring_current() {
   local t timings=()
-  t=$SECONDS; wait_fleet "$BASE" 300; timings+=("boot $((SECONDS - t))s")
+  t=$SECONDS; wait_fleet "$BASE" 300 boot; timings+=("boot $((SECONDS - t))s")
   gateway_unit_fix "$BASE"
   gateway_env_ensure "$BASE"
   gateway_proxy_ensure "$BASE"

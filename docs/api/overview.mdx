@@ -8,7 +8,7 @@ Orbit exposes a versioned HTTP API under `/api/v1` and an MCP server backed by t
 
 ## Authentication
 
-The HTTP API (`/api/v1`) and MCP server (`POST /mcp`) identify callers by their WireGuard peer address. A caller is the active node whose WireGuard address the socket connection comes from; a development Instance container reaches the Gateway through its host's address and acts as its host node. Forwarded client headers are ignored.
+The HTTP API (`/api/v1`) and MCP server (`POST /mcp`) identify callers by their WireGuard peer address. A caller is the active node whose WireGuard address the socket connection comes from. A development Instance container reaches the Gateway through its host's address and acts as its host node. On the Gateway host, send requests to the Gateway's registered WireGuard address so the socket peer matches the node record. Forwarded client headers are ignored.
 
 Access is controlled by node grants (`node:access:add` / `node:access:remove`):
 

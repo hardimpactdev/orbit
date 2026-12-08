@@ -24,9 +24,9 @@ dev/fixture/fixture-proof.sh               # prove both Instances
 dev/fixture/fixture-proof.sh --release     # also deploy the fixture's head to production and roll back, each proven
 ```
 
-`FIXTURE_CLONE=<clone>` points both at another clone; `FIXTURE_CLONE=` runs them inside a clone or base as root. The setup
-script talks only to the inner Gateway's API (`fixture-lib.sh` reads the token inside the `gateway` container and never
-prints it). Every step checks what exists first, so it runs again on a clone, a snapshot or a fresh fleet.
+`FIXTURE_CLONE=<clone>` points both at another clone. Set `FIXTURE_CLONE=` to run them inside a clone or base as root.
+The setup script calls the API from the registered serving address inside the `gateway` guest. Every step checks what
+exists first, so it runs again on a clone, a snapshot or a fresh fleet.
 
 The fleet needs `app-dev` with the app-dev, database and websocket roles active, `app-prod` with app-prod active, and the
 Gateway's `ORBIT_DOMAIN_SUFFIX=omega` (in `/etc/orbit/gateway.env` of the inner `gateway`), so both domains are private

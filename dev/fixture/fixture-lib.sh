@@ -6,8 +6,7 @@
 #                    where `incus exec gateway` reaches the inner Gateway directly.
 #   FIXTURE_PROJECT  Incus project of the clone on the host (default orbit-instances-nested).
 #
-# The inner Gateway's token stays inside its container: every call reads it there from /etc/orbit/gateway.env, and no
-# helper prints it. Request bodies travel on stdin.
+# Calls run from the registered serving guest. Request bodies travel on stdin.
 
 set -euo pipefail
 
@@ -51,10 +50,12 @@ fx_api() {
 	local method=$1 path=$2 body=${3:-} out
 	# shellcheck disable=SC2016 # expanded inside the Gateway's container
 	out=$(printf '%s' "$body" | fx_inner gateway bash -c '
-		set -a; . /etc/orbit/gateway.env; set +a
-		args=(-sS --noproxy "*" -X "$1" -H "Authorization: Bearer $ORBIT_TOKEN" -w "\n%{http_code}")
+		address=$(sed -n "s/^ORBIT_SERVING_ADDRESS=//p" /etc/orbit/gateway.env)
+		listen=$(sed -n "s/^ORBIT_LISTEN=//p" /etc/orbit/gateway.env)
+		[ -n "$address" ] && [ -n "$listen" ] || exit 1
+		args=(-sS --noproxy "*" -X "$1" -w "\n%{http_code}")
 		if [ "$3" = 1 ]; then args+=(-H "Content-Type: application/json" --data-binary @-); fi
-		curl "${args[@]}" "http://127.0.0.1:${ORBIT_LISTEN##*:}/api/v1$2"' _ "$method" "$path" "${body:+1}") ||
+		curl "${args[@]}" "http://$address:${listen##*:}/api/v1$2"' _ "$method" "$path" "${body:+1}") ||
 		fx_die "$method $path: the inner Gateway did not answer"
 	printf '%s' "${out##*$'\n'}" >"$FX_STATUS_FILE"
 	printf '%s' "${out%$'\n'*}"

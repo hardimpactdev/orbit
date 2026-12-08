@@ -132,8 +132,8 @@ dev/fanout/fanout-build.sh shark --sync . --task <task> -- check --locked -p orb
 Never run cargo on Shark directly: it skips the slots and the guard.
 
 Inside a clone: `/srv/workspace` is the checkout (push needs credentials the clone does not have: commit there, then push from a
-machine with GitHub access, or use `git format-patch`). The inner fleet's SSH key is `/home/agent/.ssh/omega-fleet`; the inner
-Gateway token is in `gateway:/etc/orbit/gateway.env` (read it into a variable, never print it). After new commits that touch
+machine with GitHub access, or use `git format-patch`). The inner fleet's SSH key is `/home/agent/.ssh/omega-fleet`. Send API
+requests from the `gateway` guest to `http://10.232.2.11:8080`. After new commits that touch
 `crates/` or `Cargo.*`, run `omega-clone.sh runtime <clone>` (Sabre: `omega-host-copy.sh --runtime`) before a proof. It
 restarts the inner Gateway and NATS, and gives every inner node the new agent and restarts it.
 
@@ -157,7 +157,9 @@ restarts the inner Gateway and NATS, and gives every inner node the new agent an
   firewall repair, fixture probe, Rust install and Doctor. Health is the inner Gateway's `/health` and authenticated status.
 - **Inner Gateway on main:** four idempotent steps keep the inner Gateway starting and reaching GitHub. They add `APP_KEY`
   to `gateway.env` when it is missing (laravel-rust needs it; generated in the guest, never printed) and keep
-  `ORBIT_DOMAIN_SUFFIX=omega`. They move a rusqlite-era `gateway.db` aside, the one-time step from `dev/dev-instance.md`.
+  `ORBIT_DOMAIN_SUFFIX=omega`. They set `ORBIT_SERVING_NODE=gateway` and `ORBIT_SERVING_ADDRESS=10.232.2.11` so the Gateway
+  registers its own guest as the serving node on startup. They move a rusqlite-era `gateway.db` aside, the one-time step
+  from `dev/dev-instance.md`.
   They lift the `orbit-gateway` unit's start limit: the unit restarts every 2 s, and the default limit of 5 starts in 10 s
   gave up when NATS needed longer on a cold boot. They write `/etc/systemd/system/<prefix>-gateway.service.d/<prefix>-egress-proxy.conf`
   with the inner fleet's proxy (read from the inner guests' `environment.HTTPS_PROXY`, so Shark/Sabre keep their rebound

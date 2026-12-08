@@ -119,7 +119,8 @@ RUNTIME_REFRESH=/usr/local/sbin/omega-runtime-refresh
 FLEET_TOOL=/usr/local/sbin/fanout-fleet
 INNER_GUESTS=(gateway app-dev app-prod)
 INNER_GATEWAY=gateway
-GATEWAY_URL="${FANOUT_GATEWAY_URL:-http://10.232.2.11:8080}"
+INNER_GATEWAY_ADDRESS=10.232.2.11
+GATEWAY_URL="${FANOUT_GATEWAY_URL:-http://$INNER_GATEWAY_ADDRESS:8080}"
 # The base's own record, on its disk: a clone can say which base it came from.
 BASE_RECORD=/etc/orbit/omega-fanout-base.json
 TAG=user.fanout-clone
@@ -240,17 +241,16 @@ newest_snapshot() {
 
 # ---- inside a container with Omega's inner fleet ------------------------------------------------------------------
 
-# The inner Gateway's health: /health answers 200 and the authenticated status reports the database and NATS. The token is
-# read into a variable inside the container and never printed.
+# Probe from the serving guest. A base refresh first checks that the current runtime boots, then checks API readiness
+# after it installs the updated runtime.
 # shellcheck disable=SC2016 # expanded in the container
 GATEWAY_HEALTH_SH='set -e; url=$1
 h=$(curl -sS --noproxy "*" -m 5 -o /dev/null -w "%{http_code}" "$url/health") || h=none
 [ "$h" = 200 ] || { echo "health $h"; exit 1; }
-TOKEN=$(incus exec gateway -- sed -n "s/^ORBIT_TOKEN=//p" /etc/orbit/gateway.env)
-s=$(curl -sS --noproxy "*" -m 5 -H "Authorization: Bearer $TOKEN" "$url/api/v1/gateway/status") || { echo "status unreachable"; exit 1; }
-unset TOKEN
+[ "$2" != boot ] || { echo "health 200"; exit 0; }
+s=$(curl -fsS --noproxy "*" -m 5 "$url/api/v1/gateway/status") || { echo "status unreachable"; exit 1; }
 printf "%s" "$s" | python3 -c "import json,sys; d=json.load(sys.stdin)[\"data\"]; ok=d.get(\"database_ok\") and d.get(\"nats_connected\"); print(\"health 200, database_ok %s, nats_connected %s, version %s\" % (d.get(\"database_ok\"), d.get(\"nats_connected\"), d.get(\"version\"))); sys.exit(0 if ok else 1)"'
-gateway_health() { cx "$1" bash -c "$GATEWAY_HEALTH_SH" health "$GATEWAY_URL"; }
+gateway_health() { ig "$1" "$INNER_GATEWAY" bash -c "$GATEWAY_HEALTH_SH" health "$GATEWAY_URL" "${2:-ready}"; }
 
 # The inner orbit-gateway unit restarts every 2 s, but systemd's default start limit (5 starts in 10 s) gives up when NATS
 # needs longer on a cold boot (seen on the seed's first boot, 2026-12-07). A drop-in lifts the limit; a failed unit is
@@ -263,14 +263,14 @@ gateway_unit_fix() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_UNIT_FIX" | sed "s
 
 # Waits for the container's systemd, the inner guests and a healthy inner Gateway.
 wait_fleet() {
-  local ct=$1 bound=${2:-240} i out="" started=$SECONDS fixed=0
+  local ct=$1 bound=${2:-240} phase=${3:-ready} i out="" started=$SECONDS fixed=0
   say "waiting for systemd and the inner fleet in $ct"
   for ((i = 0; i < 60; i++)); do
     cx "$ct" systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break
     sleep 2
   done
   while ((SECONDS - started < bound)); do
-    out=$(gateway_health "$ct" 2>&1) && break
+    out=$(gateway_health "$ct" "$phase" 2>&1) && break
     if [ "$fixed" = 0 ] && ((SECONDS - started > 30)); then
       gateway_env_ensure "$ct" || true
       nats_auth_ensure "$ct" || true
@@ -280,7 +280,7 @@ wait_fleet() {
     fi
     sleep 3
   done
-  gateway_health "$ct" >/dev/null 2>&1 || die "the inner Gateway in $ct is not healthy within ${bound}s (last: ${out:-none})"
+  gateway_health "$ct" "$phase" >/dev/null 2>&1 || die "the inner Gateway in $ct is not healthy within ${bound}s (last: ${out:-none})"
   say "inner fleet ready in $((SECONDS - started))s: $out"
 }
 
@@ -357,19 +357,24 @@ runtime_install() { # runtime_install <ct> [force]
 
 # The inner Gateway's environment: APP_KEY, which the laravel-rust Gateway needs to start (AES-256-CBC, Laravel's "base64:"
 # form; crates/gateway/src/app.rs), generated in the inner guest when missing and never printed (clones share their base's
-# key, as they share its database); and ORBIT_DOMAIN_SUFFIX=omega, so private Routes end in .omega (dev/fixture/README.md).
-# A running Gateway restarts when the file changed. $1 is the file, $2 the suffix.
+# key, as they share its database); the private Route suffix; and the serving node identity for the inner network.
+# A running Gateway restarts when the file changed.
 # shellcheck disable=SC2016 # expanded in the inner guest
-GATEWAY_ENV_SH='set -e; f=$1; suffix=$2; changed=0
+GATEWAY_ENV_SH='set -e; f=$1; suffix=$2; node=$3; address=$4; changed=0
 if ! grep -q "^APP_KEY=" "$f"; then
   (umask 077; printf "APP_KEY=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"); echo "APP_KEY added to $f"; changed=1
 fi
-if [ "$(sed -n "s/^ORBIT_DOMAIN_SUFFIX=//p" "$f")" != "$suffix" ]; then
-  sed -i "/^ORBIT_DOMAIN_SUFFIX=/d" "$f"; printf "ORBIT_DOMAIN_SUFFIX=%s\n" "$suffix" >> "$f"; echo "ORBIT_DOMAIN_SUFFIX=$suffix in $f"; changed=1
-fi
+set_value() {
+  if [ "$(sed -n "s/^$1=//p" "$f")" != "$2" ]; then
+    sed -i "/^$1=/d" "$f"; printf "%s=%s\n" "$1" "$2" >> "$f"; echo "$1=$2 in $f"; changed=1
+  fi
+}
+set_value ORBIT_DOMAIN_SUFFIX "$suffix"
+set_value ORBIT_SERVING_NODE "$node"
+set_value ORBIT_SERVING_ADDRESS "$address"
 [ "$changed" = 0 ] || systemctl try-restart orbit-gateway'
 gateway_env_ensure() {
-  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" | sed "s/^/[$PROG] $1 inner gateway: /"
+  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" "$INNER_GATEWAY" "$INNER_GATEWAY_ADDRESS" | sed "s/^/[$PROG] $1 inner gateway: /"
 }
 
 # Reads the inner fleet's egress proxy from the inner guests' container environment (the same place inner-setup.sh sets it,

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """The inner fleet's nodes and roles, through the inner Gateway's API. Runs as root in a base or clone (the container that
-holds the inner fleet), where `incus` reaches the inner guests. The bearer token is read from the inner gateway's
-gateway.env and never printed.
+holds the inner fleet), where `incus` reaches the inner guests. API requests run from the registered serving guest.
 
   fanout-fleet.py join    brings every app node to the joined state: node:add when the Gateway does not know it (or when
                           it stays offline: offline+force node:remove, then node:add again), the Gateway's agent on the
@@ -24,8 +23,6 @@ import json
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
 API = "http://10.232.2.11:8080/api/v1"
 GATEWAY = "gateway"
@@ -46,54 +43,29 @@ REMOVAL_RECORD_GUARDS = frozenset({
     "node.has_processes",
 })
 
-# The fleet is local: never send these calls through the proxy in the environment.
-urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-_TOKEN = None
-
 
 def say(text):
     print(f"[fanout-fleet] {text}", flush=True)
 
 
-def guest(name, *argv, check=True):
+def guest(name, *argv, check=True, input_text=None):
     return subprocess.run(["incus", "exec", name, "--", *argv], capture_output=True, text=True, check=check,
-                          stdin=subprocess.DEVNULL)
-
-
-def token():
-    global _TOKEN
-    if _TOKEN is None:
-        _TOKEN = guest(GATEWAY, "sed", "-n", "s/^ORBIT_TOKEN=//p", "/etc/orbit/gateway.env").stdout.strip()
-        if not _TOKEN:
-            sys.exit("no ORBIT_TOKEN in the inner gateway's gateway.env")
-    return _TOKEN
-
-
-def _read_json(stream):
-    raw = stream.read()
-    if not raw:
-        return None
-    try:
-        return json.loads(raw.decode())
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return raw.decode(errors="replace")
+                          input=input_text, stdin=subprocess.DEVNULL if input_text is None else None)
 
 
 def api(method, path, body=None):
-    headers = {"Authorization": "Bearer " + token()}
-    data = None
+    args = ["curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "30",
+            "--request", method, "--write-out", "\n%{http_code}"]
     if body is not None:
-        data = json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(API + path, method=method, data=data, headers=headers)
+        args += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
+    response = guest(GATEWAY, *args, API + path, input_text=json.dumps(body) if body is not None else None)
+    raw, _, status = response.stdout.rpartition("\n")
+    if not raw:
+        return int(status), None
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status, _read_json(r)
-    except urllib.error.HTTPError as e:
-        try:
-            return e.code, _read_json(e)
-        finally:
-            e.close()
+        return int(status), json.loads(raw)
+    except json.JSONDecodeError:
+        return int(status), raw
 
 
 def api_error_summary(res):
@@ -163,7 +135,8 @@ def add(name):
     proxy = guest(name, "sh", "-c", "printf %s \"$HTTP_PROXY\"").stdout.strip()
     # A node that was joined before closed root login: the bootstrap logs in as the login user and uses sudo.
     user = "orbit" if has_user(name, "orbit") else "root"
-    body = {"name": name, "host": spec["host"], "ssh_host_fingerprint": fingerprint, "ssh_user": user}
+    body = {"name": name, "host": spec["host"], "wireguard_ip": spec["host"],
+            "ssh_host_fingerprint": fingerprint, "ssh_user": user}
     if proxy:
         body["instance_proxy"] = proxy
     status, res = api("POST", "/nodes", body)
@@ -321,7 +294,6 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode not in ("join", "agents", "converge", "check"):
         sys.exit("usage: fanout-fleet.py join|agents|converge|check")
-    token()
     if mode == "join":
         sys.exit(join())
     if mode == "agents":

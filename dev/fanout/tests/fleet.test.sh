@@ -66,14 +66,22 @@ class MockGateway:
         self.thread.start()
         host, port = self.server.server_address
         self._old_api = fleet.API
-        self._old_token = fleet._TOKEN
+        self._old_guest = fleet.guest
         fleet.API = f"http://{host}:{port}/api/v1"
-        fleet._TOKEN = "test-token"
+
+        def fake_guest(name, *argv, check=True, input_text=None):
+            if argv[0] != "curl":
+                return self._old_guest(name, *argv, check=check)
+            if name != "gateway":
+                raise AssertionError(f"unexpected API request source: {name}")
+            return subprocess.run(argv, capture_output=True, text=True, check=check, input=input_text)
+
+        fleet.guest = fake_guest
         return self
 
     def __exit__(self, *exc):
         fleet.API = self._old_api
-        fleet._TOKEN = self._old_token
+        fleet.guest = self._old_guest
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5)
@@ -115,7 +123,7 @@ class FleetRemoveTest(unittest.TestCase):
         self.assertEqual(len(deletes), 1)
         self.assertEqual(deletes[0]["body"], {"offline": True, "force": True})
         self.assertEqual(deletes[0]["content_type"], "application/json")
-        self.assertEqual(deletes[0]["auth"], "Bearer test-token")
+        self.assertTrue(all(r["auth"] is None for r in gw.requests))
         polls = [r for r in gw.requests if r["path"] == "/api/v1/operations/op-rem-1"]
         self.assertEqual(len(polls), 2)
 
@@ -248,6 +256,7 @@ class FleetRemoveTest(unittest.TestCase):
                 return 200, {"data": op}
             if req["method"] == "POST" and req["path"] == "/api/v1/nodes":
                 self.assertTrue(state["removed"], "node:add ran before node:remove finished")
+                self.assertEqual(req["body"]["wireguard_ip"], "10.232.2.13")
                 state["added"] = True
                 return 202, {"data": {"id": "op-add", "kind": "node.add", "status": "running"}}
             if req["method"] == "GET" and req["path"] == "/api/v1/operations/op-add":
