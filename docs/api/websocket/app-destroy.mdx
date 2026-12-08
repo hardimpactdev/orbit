@@ -12,7 +12,7 @@ description: "Remove an unused WebSocket app from the Gateway and websocket node
 - **Guards**:
   - The reserved `gateway` app cannot be removed (`409` `websocket.app_reserved`).
   - An app attached to any Instance cannot be removed (`409` `websocket.app_in_use`); detach it with [`instance:websocket:remove`](/api/instance/websocket-remove) first.
-  - At least one online node (heartbeat within 15 seconds while the heartbeat subscriber is current; `503 node.liveness_unknown` when liveness cannot be judged) must have an active `websocket` role (`409` `websocket.runtime_unavailable`) and a private IPv4 `host` (`422` `validation.failed`).
+  - At least one online node (a presence put within the last 15 seconds) must have an active `websocket` role (`409` `websocket.runtime_unavailable`) and a private IPv4 `host` (`422` `validation.failed`).
 - **Execution**:
   1. Checks that the app exists, is not reserved, has no Instance attachments, and has an online `websocket` node.
   2. Deletes the app and increments `websocket_registry.revision` in one SQLite transaction.
@@ -26,7 +26,7 @@ description: "Remove an unused WebSocket app from the Gateway and websocket node
 <div className="flow-at" data-chart="websocket/app-destroy"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP`, replaced PHP/WireGuard references with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming, and added an admission refusal branch (`401`, `404`, `409`, `422`, `503`).
+- Replaced the CLI lane with `HTTP / MCP`, replaced PHP/WireGuard references with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming, and added an admission refusal branch (`401`, `404`, `409`, `422`).
 - Replaced Reverb's 30-second self-pull and runtime report loop with `orbit-gateway` publishing a sealed `websocket.registry_apply` order (`<operation>.websocket.registry-apply.node-<i>`) over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`) on each online `websocket` node, where `orbit-agent` publishes the snapshot, hints Reverb (`/internal/orbit/registry-changed`), and verifies over Pusher's HTTP API (`GET /apps/{app_id}/channels`) that Reverb dropped the app.
 - Replaced the 5-minute poll timeout with each online node's 25-second Reverb verification, while offline `websocket` nodes still fail the Operation with `websocket.registry_pending` and catch up within 30 seconds of returning online. A node that holds a later revision refuses the snapshot, and the Operation fails `websocket.registry_superseded`, as in Orbit.
 </Accordion>
@@ -44,4 +44,3 @@ description: "Remove an unused WebSocket app from the Gateway and websocket node
 | `409` | `websocket.idempotency_conflict` | This `Idempotency-Key` already belongs to a different WebSocket registry Operation kind. |
 | `422` | `validation.failed` | `"The request data is invalid."` — an online `websocket` node lacks a private IPv4 `host`, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
-| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged. |

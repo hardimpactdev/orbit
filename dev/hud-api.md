@@ -8,7 +8,7 @@ Errors are `{"error": {"code", "message", "details?"}}` (`validation.failed` inc
 
 | Call | Filters (query) | Fields a fleet panel uses |
 | --- | --- | --- |
-| `GET /api/v1/nodes`, `GET /api/v1/nodes/{name}` | `limit`, `cursor` | `name`, `host`, `roles[] {role, status}`, `online`, `health`, `last_seen` (last heartbeat), `version`, `platform`; show adds `drift` |
+| `GET /api/v1/nodes`, `GET /api/v1/nodes/{name}` | `limit`, `cursor` | `name`, `host`, `roles[] {role, status}`, `online`, `health`, `last_seen` (last presence put this Gateway saw, or `null`), `version`, `platform`; show adds `drift` |
 | `GET /api/v1/instances`, `GET /api/v1/instances/{id}` | `project`, `node`, `limit`, `cursor` | `id`, `project`, `node`, `name`, `status`, `branch`, `domain`, `url`, `container`, `updated_at` |
 | `GET /api/v1/routes`, `GET /api/v1/routes/{id}` | `node`, `instance`, `limit`, `cursor` | `id`, `domain`, `publication`, `node`, `instance_id`, `upstream`, `status`, `targets` |
 | `GET /api/v1/processes`, `GET /api/v1/processes/{id}` | none (every Process), `node`, or `target_type` + `target_id` (one owner); `limit`, `cursor` | `id`, `node`, `instance_id`, `name`, `runtime`, `desired_state`, `status`, `runtime_status` (environment values show as `[REDACTED]`) |
@@ -16,7 +16,7 @@ Errors are `{"error": {"code", "message", "details?"}}` (`validation.failed` inc
 | `GET /api/v1/activities`, `GET /api/v1/activities/{id}` | `since`, `target_type` + `target_id`, `caller_node`, `command`, `status`, `request_id`, `include_reads`, `limit` (1–200, default 25), `cursor` | list: `id`, `command`, `status`, `error_code`, `message`, `caller_node`, `target_node`, `target_type`, `target_id`, `operation_id`, `duration_ms`, `created_at`; show adds `request_id`, `caller_ip`, `exit_code`, `properties` |
 | `GET /api/v1/gateway/status` | | `version`, `nats_connected`, `nodes {total, online}` |
 
-Node status: `online` is true while the newest heartbeat is younger than the online window; `health` adds drift.
+Node status: `online` is true from a presence put until 15 s after it; `health` adds drift.
 MCP (`POST /mcp`) has the tools `activity-list` (the same filters as arguments) and `activity-show` (`{"activity": <id>}`).
 Activity lists changes and failures; a successful read appears only with `include_reads=true`.
 `target_type=node&target_id=<name>` also matches Activity whose target node is that node.
@@ -61,8 +61,8 @@ Each message is on `<prefix>.events.<type>`:
 
 - `data` is the fixed snapshot captured in the same transaction as the write, delivered in commit order, so apply it by
   replacing the record with that id. Rolled-back writes emit nothing.
-- `node.updated` also fires when a node goes online or offline; a heartbeat alone sends nothing, so compute "seen
-  N seconds ago" from `last_seen` in the client.
+- `node.updated` also fires when a node goes online or offline; a heartbeat alone sends nothing, so `last_seen` in a
+  snapshot is not refreshed while the node stays online.
 - A role change is `node.updated`; an Operation phase report is `operation.updated`.
 - Events are live notices with no replay. After a reconnect, load the lists again, then apply events.
 - No payload holds a secret: snapshots never include Process specs, Instance `.env` values, Operation inputs/results, or

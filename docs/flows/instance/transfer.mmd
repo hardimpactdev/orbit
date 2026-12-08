@@ -5,7 +5,7 @@ sequenceDiagram
   %% deviation: HTTP/MCP caller with {node} body replaces CLI downtime confirmation (--force) and WireGuard access grants
   %% deviation: Incus container export/import through the nodes' own JetStream object store buckets (source out-bucket, Gateway copy, destination in-bucket read through the Gateway relay) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
   %% deviation: Whole-action orders over NATS JetStream (instance.transfer_export, instance.transfer_import, instance.wake, route.caddy_converge, instance.destroy, instance.transfer_restore) replace Swamp child workflows and CSR signing
-  %% deviation: Accepts Idempotency-Key via HTTP header (409 operation.idempotency_conflict on mismatch) and answers 503 node.liveness_unknown when source or destination liveness cannot be judged
+  %% deviation: Accepts Idempotency-Key via HTTP header (409 operation.idempotency_conflict on mismatch)
   %% not built yet: --name destination rename and --sqlite-source-path on transfer
   %% not built yet: pause and re-register Instance Schedules across transfer
   %% not built yet: coordinate Route publication hold across concurrent Route writes on source and destination nodes
@@ -27,10 +27,10 @@ sequenceDiagram
   Note over GW: Preflight and admit<br/>both nodes online app-dev · distinct · settled
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), valid `{node}` (`422 validation.failed`)
-  %%> - distinct nodes (`409 instance.same_node`), each with an active `app-dev` role (`409 instance.node_not_app_dev`) and online (`409 instance.node_inactive`; `503 node.liveness_unknown` when liveness cannot be judged)
+  %%> - distinct nodes (`409 instance.same_node`), each with an active `app-dev` role (`409 instance.node_not_app_dev`) and online (`409 instance.node_inactive`)
   %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default (`409 instance.default_has_copies`), and a free Conn Server port on destination if Conn is attached (`409 conn.port_unavailable`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
   else admitted
     %% not built yet: pause Instance Schedules before transfer and hold Route-serving nodes
     opt Pause Schedules & hold Route nodes (not built yet)

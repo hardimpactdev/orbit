@@ -42,9 +42,9 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
-    Note over GW: Check node online<br/>wait if unknown · 15 s window
+    Note over GW: Check node online<br/>15 s presence window
     %%> What it does:
-    %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling), then requires `last_seen` within 15 seconds while the subscriber is current
+    %%> - requires the node to be online (a presence put within the last 15 seconds)
     alt node is offline
       Note over GW: Refused before any change<br/>keep previous status
       %%> Result:

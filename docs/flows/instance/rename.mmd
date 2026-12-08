@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:rename
   %% kind: route.update
   %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
-  %% deviation: domain rename is implemented via route.update (202 Accepted + route.caddy_converge) instead of returning operation.kind_unavailable, with Idempotency-Key safe retries and 503 node.liveness_unknown
+  %% deviation: domain rename is implemented via route.update (202 Accepted + route.caddy_converge) instead of returning operation.kind_unavailable, with Idempotency-Key safe retries
   %% deviation: branch rename verifies HEAD live via instance.source_read on the online node (instance.branch_not_checked_out) instead of reading stored background checkout facts
   %% not built yet: node agent continuous Git checkout observation loop
   %% not built yet: signed orders
@@ -29,10 +29,10 @@ sequenceDiagram
   %%> Requirements:
   %%> - at least one of `branch` and `domain` (`422 validation.failed`); valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same domain change, `409 operation.idempotency_conflict` on mismatch)
   %%> - `active` development Instance (`409 instance.rename_inactive`, `409 instance.production_refused`) with no lifecycle Operation (`409 instance.lifecycle_busy`)
-  %%> - a `branch` change checks node liveness (`503 node.liveness_unknown`, `409 instance.branch_not_checked_out` when offline) and verifies `HEAD` live via `instance.source_read` (`409 instance.branch_not_checked_out` on mismatch or detached `HEAD`)
-  %%> - a new `domain` needs the Instance's own Route (`409 instance.rename_unsupported`), an online serving node (`409 route.executor_unavailable`; `503 node.liveness_unknown` when liveness cannot be judged), no concurrent Route write (`409 route.publication_held`), and a free non-reserved domain (`409 route.domain_conflict`)
+  %%> - a `branch` change checks that the node is online (`409 instance.branch_not_checked_out` when offline) and verifies `HEAD` live via `instance.source_read` (`409 instance.branch_not_checked_out` on mismatch or detached `HEAD`)
+  %%> - a new `domain` needs the Instance's own Route (`409 instance.rename_unsupported`), an online serving node (`409 route.executor_unavailable`), no concurrent Route write (`409 route.publication_held`), and a free non-reserved domain (`409 route.domain_conflict`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
   else branch only
     Note over GW: Record the branch<br/>without changing Git HEAD
     GW-->>C: 200 OK<br/>the Instance

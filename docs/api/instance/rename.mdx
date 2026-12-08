@@ -25,7 +25,7 @@ Send at least one field.
 ## Behavior
 
 - The Instance must be an `active` development Instance and no lifecycle Operation may hold it.
-- **Checkout verification**: When `branch` is given, the Gateway checks that the Instance's node is online (`503 node.liveness_unknown` when liveness cannot be judged), wakes the Instance if it is asleep through an `instance.wake` Operation, as [`instance:wake`](/api/instance/wake) does, and waits for it (that Operation holds the Instance, so no sleep or visit runs beside the wake; `409 instance.lifecycle_busy` while another Operation holds it), and reads the container workspace live via `instance.source_read`. If the node is offline, the workspace is on a detached `HEAD`, or another branch is checked out, the request fails with `409 instance.branch_not_checked_out` without changing the Instance or starting a Route update.
+- **Checkout verification**: When `branch` is given, the Gateway checks that the Instance's node is online (a presence put within the last 15 seconds), wakes the Instance if it is asleep through an `instance.wake` Operation, as [`instance:wake`](/api/instance/wake) does, and waits for it (that Operation holds the Instance, so no sleep or visit runs beside the wake; `409 instance.lifecycle_busy` while another Operation holds it), and reads the container workspace live via `instance.source_read`. If the node is offline, the workspace is on a detached `HEAD`, or another branch is checked out, the request fails with `409 instance.branch_not_checked_out` without changing the Instance or starting a Route update.
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). When changing `domain`, reusing the same key with the same target and input replays the stored `route.update` Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). A `branch`-only call returns `200 OK` and stores no key. An invalid key always returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - A `branch` alone answers `200 OK` with the Instance.
 - A new `domain` starts a [`route:update`](/api/route/update) of the Instance's own Route and answers `202 Accepted` with that `route.update` Operation (`poll_after_seconds` starts at `2` seconds, grows by `1` second every `10` seconds after the first `10` seconds, caps at `15`, and becomes `null` once finished). The Instance's `domain` and `APP_URL` change with the Route and `APP_URL` is written to its `.env`.
@@ -37,7 +37,7 @@ Send at least one field.
 <Accordion title="Changes from Orbit">
 - Replaced CLI and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`).
 - Implemented `domain` rename via [`route:update`](/api/route/update) (`202 Accepted` and `route.caddy_converge` over NATS JetStream orders and receipts) instead of refusing `--domain` with `operation.kind_unavailable`; signed orders are being built.
-- Accepts `Idempotency-Key` for domain changes (`409 operation.idempotency_conflict` on mismatch) and answers `503 node.liveness_unknown` when the Gateway cannot judge node liveness.
+- Accepts `Idempotency-Key` for domain changes (`409 operation.idempotency_conflict` on mismatch).
 - Verifies the requested `branch` live through `instance.source_read` on the online node (`409 instance.branch_not_checked_out` on mismatch, detached `HEAD`, or offline node) instead of reading stored background checkout facts; continuous Git checkout observation is kept in the flow as not built yet.
 </Accordion>
 
@@ -59,4 +59,3 @@ Send at least one field.
 | `409` | `operation.target_busy` | Another Operation (a deploy, rollback, `env:sync`, a Process change, or another lifecycle change) holds the Instance. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance:rename` domain change. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is empty, holds another field, a value is invalid, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
-| `503` | `node.liveness_unknown` | The Gateway cannot judge whether the Instance's node is online (for example, while NATS is unreachable or right after Gateway startup). |

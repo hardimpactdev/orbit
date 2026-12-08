@@ -39,7 +39,6 @@ description: "Reset a leased test database on the database server and return its
 | `422` | `validation.failed` | `Idempotency-Key` is invalid. |
 | `422` | `database.driver_unsupported` | The database server engine does not support test database pools. |
 | `500` | `internal` | Internal database error. |
-| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current. |
 
 The Operation fails with these codes in its error:
 

@@ -21,9 +21,9 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; `202` replay on match; `409 operation.idempotency_conflict` on mismatch), and valid optional body (`422 validation.failed`)
   %%> - connection exists (`404 not_found`), engine is `pgsql` or `mysql` (`422 database.driver_unsupported`), status is `active` (`409 database.connection_inactive`), and test pool exists (`409 database.test_pool_missing`)
-  %%> - connection is not `pending`, `removing`, or importing (`409 operation.target_busy`); server and node exist (`404 not_found`), node holds active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
+  %%> - connection is not `pending`, `removing`, or importing (`409 operation.target_busy`); server and node exist (`404 not_found`), node holds active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - keeps all lease rows and starts no Operation
   else admitted

@@ -28,7 +28,7 @@ The control plane, node agent, and system libraries live in one Cargo workspace 
 - **Async runtime:** `tokio` (multi-threaded runtime, timers, networking, and signals) and `futures`.
 - **Gateway framework and data layer:** `laravel-rust` (on `axum` and `sqlx`) for the application lifecycle, routing, bearer middleware, service container, HTTP tests, and SQLite database access in WAL mode. Pending database schema files run automatically when the Gateway starts.
 - **Encrypted secrets:** Every stored secret—database passwords, WebSocket app secrets, Instance `.env` values, and Process and Project process specs—is stored in a `laravel-rust` `Encrypted<T>` column encrypted with the Gateway's `APP_KEY`. Key rotation uses `APP_PREVIOUS_KEYS`, and the Gateway refuses to start without a valid `APP_KEY`.
-- **Messaging:** `async-nats` for NATS publish/subscribe heartbeats and state reports, and NATS JetStream whole-action orders, receipts, and transfer object storage.
+- **Messaging:** `async-nats` for NATS JetStream key-value buckets that hold node presence and node state, and JetStream whole-action orders, receipts, and transfer object storage.
 - **Private DNS:** `hickory-server` inside the agent on `vpn` nodes for authoritative private fleet DNS.
 - **Serialization and observability:** `serde`, `serde_json`, `chrono`, `uuid`, `tracing`, `anyhow`, and `libc`.
 
@@ -38,7 +38,7 @@ Orbit combines its Rust binaries with proven Linux services on managed nodes.
 
 | Tool | Role in Orbit |
 | --- | --- |
-| **NATS JetStream** | Message bus carrying heartbeats, node state, live log streams, transfer objects, and JetStream whole-action orders and receipts between the Gateway and every node agent. |
+| **NATS JetStream** | Message bus carrying node presence and node state (key-value buckets), live log streams, transfer objects, and JetStream whole-action orders and receipts between the Gateway and every node agent. |
 | **SQLite** | Embedded Gateway database (WAL mode) for fleet state, Operations, and encrypted secrets. No external database server is required for fleet state. |
 | **Incus** | Runs isolated Linux containers for development Instances on `app-dev` nodes and release containers on `app-prod` nodes. |
 | **FrankenPHP and static PHP** | Serves web traffic inside Instance containers (FrankenPHP) and provides the CLI PHP binary from the runtime folder (mounted read-only in development Instances, part of the image in production releases). |

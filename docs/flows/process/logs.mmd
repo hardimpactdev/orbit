@@ -21,7 +21,7 @@ sequenceDiagram
   %%> - checks bearer authentication (`401 unauthorized`)
   %%> - validates `process` and `lines` in `1..1000` (`422 validation.failed`)
   %%> - looks up the Process by numeric ID (`404 not_found`), refuses a production Instance Process before its first release (`409 process.target_unavailable`), and refuses a sleeping Instance (`409 process.target_inactive`); a `failed` Instance still shows its logs
-  %%> - checks the Process's node is online (`503 node.unavailable` or `503 node.liveness_unknown`)
+  %%> - checks the Process's node is online (`503 node.unavailable`)
   alt refused or node offline
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
     %%> Failure:

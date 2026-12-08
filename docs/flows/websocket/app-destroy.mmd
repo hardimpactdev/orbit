@@ -16,15 +16,15 @@ sequenceDiagram
   C->>G: websocket:app:destroy<br/>DELETE /api/v1/websocket-apps/{app}
   %%> Request:
   %%> - `DELETE /api/v1/websocket-apps/{app}` with a bearer token in `Authorization` and optional `Idempotency-Key` header
-  %% deviation: bearer token check (401 unauthorized) and online websocket node check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 404, 409, 422, 503) — bearer auth and agent heartbeat liveness
+  %% deviation: bearer token check (401 unauthorized) and online websocket node check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 404, 409, 422) — bearer auth and agent heartbeat liveness
   Note over G: Authenticate and check guards<br/>reserved · attachments · runtimes
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` / `websocket.idempotency_conflict` on conflicting reuse)
   %%> - the app exists (`404 not_found`) and is not the reserved `gateway` app (`409 websocket.app_reserved`)
   %%> - no Instance attaches the app (`409 websocket.app_in_use`); detach with `instance:websocket:remove` first
-  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise) and at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`) with a private IPv4 `host` (`422 validation.failed`)
+  %%> - at least one online node (a presence put within the last 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`) with a private IPv4 `host` (`422 validation.failed`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - the app stays in the registry and no Operation starts
   else admitted

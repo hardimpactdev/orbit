@@ -21,11 +21,11 @@ sequenceDiagram
   Note over GW: Validate, check hold and domain<br/>bearer · domain · publication · node
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
-  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise), non-empty JSON object with valid `domain` (at least two labels, no wildcards), `publication`, and optional `web_root: null` (`422 validation.failed`)
+  %%> - non-empty JSON object with valid `domain` (at least two labels, no wildcards), `publication`, and optional `web_root: null` (`422 validation.failed`)
   %%> - private domain ends in Gateway domain suffix; domain is not a reserved platform hostname (`409 route.domain_conflict`); Route exists (`404 not_found`) and is not `removing` (`409 route.publication_held`)
   %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable`), has no other Route change running (`409 route.publication_held`), and new domain is free (`409 route.domain_conflict`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and changes no node
   else nothing to change (not built yet)

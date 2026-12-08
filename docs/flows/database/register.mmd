@@ -27,10 +27,10 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `202` replay on match; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid fields with no unknown fields (`422 validation.failed`); `server` exists (`404 database.server_missing`), is `pgsql` or `mysql` (`422 database.driver_unsupported`), and is `active` (`409 database.server_inactive`)
-  %%> - server node exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
+  %%> - server node exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and is online (`409 database.node_offline`)
   %%> - `slug` is free (`409 database.slug_conflict`) and `database`/`username` are not already recorded on this server (`409 database.name_conflict`); database errors return `500` (`internal`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and starts no Operation
   else external or SQLite registration without a server (being built)

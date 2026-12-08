@@ -21,7 +21,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 - **Guards**:
   - The database connection, its server, and its hosting node must exist (`404 not_found`).
   - The database must not be `pending`, `removing`, or already importing, and no other Operation may own its backing database server (`409 operation.target_busy`).
-  - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds while the heartbeat subscriber is current (`503 node.liveness_unknown` when liveness cannot be judged, `409 database.node_offline` when offline).
+  - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online, with a presence put within the last 15 seconds (`409 database.node_offline` when offline).
   - Both the database and its server must be `active`, and the engine must be `pgsql` or `mysql` (`422 database.import_unsupported`; Valkey `redis` connections are refused). The server must also have a recorded private address (`409 database.server_inactive`).
   - Only one import runs per database at a time. While an import holds the database, no other import, query, table read, update, user creation, or destroy is admitted (`409 operation.target_busy`).
 - **Execution**:
@@ -51,7 +51,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 <Accordion title="Changes from Orbit">
 - Replaced `--file=PATH` (reading a file owned by the node's SSH user) with uploading the dump directly as the HTTP request body; the Gateway streams it through the server node's own JetStream object store bucket (`orbit-in-<node>`) with SHA-256 verification, removing `database.import_path_invalid` and host file ownership checks.
 - Supports both PostgreSQL (`pg_dump` in a single transaction with `COPY ... FROM stdin`) and MySQL (`mysqldump` over TLS with `DELIMITER`, conditional comments, and `SQL_MODE` escape tracking); Valkey (`redis`) returns `422 database.import_unsupported`.
-- Replaced the CLI lane, WireGuard peer access checks, and `docker.container.read` with bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, `503 node.liveness_unknown`, and one sealed `database.import` order (`<operation>.database.import.0`) over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address and kept alive with progress acknowledgements, answered with a journaled receipt (`orbit.agent.{node}.receipts`).
+- Replaced the CLI lane, WireGuard peer access checks, and `docker.container.read` with bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, and one sealed `database.import` order (`<operation>.database.import.0`) over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address and kept alive with progress acknowledgements, answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 </Accordion>
 
 ## Error codes
@@ -71,4 +71,3 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 | `503` | `database.import_store_unavailable` | The Gateway could not store the dump in the JetStream object store. |
-| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |

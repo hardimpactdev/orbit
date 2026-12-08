@@ -21,12 +21,12 @@ sequenceDiagram
   %%> Request:
   %%> - `PUT /api/v1/instances/{instance}/websocket-apps/{app}` with a bearer token and optional `Idempotency-Key` header (no request body)
   %%> - being built: `public` option for public app Route publication, exact Route domain selector, and MCP tool `instance-websocket-add`
-  %% deviation: bearer token check (401 unauthorized), Idempotency-Key safe retries (409 operation.idempotency_conflict), 503 node.liveness_unknown, and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
+  %% deviation: bearer token check (401 unauthorized), Idempotency-Key safe retries (409 operation.idempotency_conflict), and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
   Note over G: Authenticate and check guards<br/>bearer token · reserved check · Instance · listener
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
   %%> - WebSocket app exists (`404 not_found`) and is not the reserved `gateway` app (`409 websocket.app_reserved`)
-  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`; `503 node.liveness_unknown` when liveness cannot be judged), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
+  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
   %%> - at least one `websocket` node has confirmed the app's last change (`409 websocket.registry_pending`)
   alt already attached with matching stored values
     G-->>C: 200 OK<br/>changed: false · websocket.attachment_unchanged
@@ -86,7 +86,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.registry_pending`, or `operation.idempotency_conflict`, `422 validation.failed`, `503 node.liveness_unknown`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409 websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.registry_pending`, or `operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
   end

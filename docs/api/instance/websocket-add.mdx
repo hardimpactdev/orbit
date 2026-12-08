@@ -30,7 +30,7 @@ Public websocket routing is being built; this endpoint attaches private Reverb a
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the attachment write from a synchronous Gateway-only record write into a short `instance.websocket_add` Operation (`202 Accepted`, or `200 OK` when unchanged) over sealed NATS JetStream orders (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that configures the container's network ACL, hosts entry, and Reverb CA trust.
 - Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while storing the keys for the next release), carries access into every release plan and candidate hosts lines, and waits for running `instance.clone` and `instance.rollback` Operations.
-- Aligned refusal codes (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive`, `websocket.registry_pending`, `409 operation.idempotency_conflict`, `503 node.liveness_unknown`) and `Idempotency-Key` safe retries with `orbit-gateway`.
+- Aligned refusal codes (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive`, `websocket.registry_pending`, `409 operation.idempotency_conflict`) and `Idempotency-Key` safe retries with `orbit-gateway`.
 - Being built: the `public` body option and public app Route Caddy publication (with Laravel `/app` and `/apps` collision inspection), exact Route domain selector for `{instance}`, and the `instance-websocket-add` MCP tool.
 </Accordion>
 
@@ -47,5 +47,4 @@ Public websocket routing is being built; this endpoint attaches private Reverb a
 | `409` | `websocket.registry_pending` | No `websocket` node has confirmed the app yet (for example, its create failed), so there is no listener that serves it. Run [`websocket:sync`](/api/websocket/sync). |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.websocket_add` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
-| `503` | `node.liveness_unknown` | The Gateway cannot judge whether the Instance's node is online (for example, while NATS is unreachable or right after Gateway startup). |
 | `500` | `internal` | Internal database error. |

@@ -109,7 +109,7 @@ The Gateway reads each change's fixed JSON snapshot in the same database transac
 
 Notes on specific families:
 
-- **Node liveness:** A routine heartbeat updates `last_seen` without sending an event. `node.updated` fires only when a node transitions online or offline (or changes metadata, keys, or roles). While a node's liveness is `unknown` (the Gateway's heartbeat subscriber is disconnected, stale past 30 seconds, or still in its 15-second settling window), the Gateway holds the node's previous known state and never flips nodes offline in live events. Compute "seen N seconds ago" in the client from `last_seen`.
+- **Node liveness:** A routine heartbeat sends no event. `node.updated` fires once when a node comes online (a presence put) and once when it goes offline (15 seconds after its last put), and when its metadata, keys, or roles change. `last_seen` in the snapshot is the node's last presence put when the event was made; later heartbeats do not refresh it, so read [`node:show`](/api/node/show) for the current value.
 - **Activity:** Successful read calls are excluded from `activity.created`, matching the default [`activity:list`](/api/activity/list) view, and `properties` is never included in live events.
 
 ## No replay

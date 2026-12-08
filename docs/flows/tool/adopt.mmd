@@ -10,10 +10,12 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target node<br/>orbit-agent
-  N-->>B: Node state<br/>orbit.agent.{node}.state
+  N-->>B: Put node state<br/>$KV.orbit_node_state.{node}
   %%> What it carries:
   %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`) with their versions
-  B-->>GW: Record node state<br/>kept in memory
+  B-->>GW: Record node state<br/>KV watch · kept in memory
+  %%> What it does:
+  %%> - the Gateway seeds its view from the `orbit_node_state` bucket (max age 75 s) at start and follows it with a KV watch
   C->>GW: tool:adopt<br/>POST /api/v1/tools/adopt
   %%> Request:
   %%> - `node`, `manager` (`apt`), `package`, and optional `desired_version`, `version_constraint` and `repository`

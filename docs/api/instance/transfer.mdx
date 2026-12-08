@@ -45,7 +45,7 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 - Replaced CLI downtime confirmation (`--force`) and WireGuard access grants with HTTP / MCP bearer token authentication and a `{node}` JSON body.
 - Replaced Swamp, pinned SSH, host-checkout tar/worktree checks, `.env` vault push, and setup-step reruns with Incus container export/import through each node's own JetStream object store buckets (`orbit-out-<node>` and `orbit-in-<node>`), with the Gateway copying the export between them: the container carries its checkout, `.env`, Processes, and installed dependencies.
 - Replaced Swamp child workflows and CSR signing with whole-action NATS JetStream orders (`instance.transfer_export`, `instance.transfer_import`, `instance.connection_environment`, `instance.wake`, `route.caddy_converge`, `instance.destroy`, `instance.transfer_restore`) and journaled receipts; signed orders are being built.
-- Accepts `Idempotency-Key` via HTTP header (`409 operation.idempotency_conflict` on mismatch) and answers `503 node.liveness_unknown` when the Gateway cannot judge source or destination node liveness.
+- Accepts `Idempotency-Key` via HTTP header (`409 operation.idempotency_conflict` on mismatch).
 - Destination rename (`--name`), `--sqlite-source-path`, pausing and re-registering Instance Schedules across transfer, and Route-node publication holds across concurrent Route writes are kept in the flow as not built yet.
 </Accordion>
 
@@ -68,6 +68,5 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 | `409` | `route.publication_held` | Another Route publication or withdrawal is running on the source or destination node; the transfer holds both. |
 | `422` | `database.network_unavailable` | An attached database server records no address the destination node can reach. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is invalid, names an unknown node, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
-| `503` | `node.liveness_unknown` | The Gateway cannot judge whether the source or destination node is online (for example, while NATS is unreachable or right after Gateway startup). |
 
 On the node, a transfer can fail with `instance.transfer_destination_exists`, `instance.transfer_archive_mismatch` or `instance.transfer_too_large` (more than 16 GiB).

@@ -22,9 +22,9 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - database exists (`404 not_found`), is not attached to any Instance (`409 database.connection_attached`), and has no active test pool leases (`409 database.test_pool_leased`)
   %%> - database status is not `pending`, `removing`, or importing (`409 operation.target_busy`)
-  %%> - server exists (`404 not_found`) and its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`); database errors return `500` (`internal`)
+  %%> - server exists (`404 not_found`) and its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); database errors return `500` (`internal`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - keeps the database record and starts no Operation
   else external or SQLite connection (being built)

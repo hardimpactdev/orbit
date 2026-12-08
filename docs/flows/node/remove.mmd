@@ -27,14 +27,14 @@ sequenceDiagram
   %%> - a node with roles needs `force` (`422 node.confirmation_required`)
   %%> - refuses while the node owns Instances (including as a clone source), Database servers, Routes or firewall rules, or (online) Processes: `409 node.has_instances`, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes`; a Schedule lives on an Instance
   %%> - the gateway and vpn nodes are protected (`409 node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`), unless that role is not `active` and the node never checked in (then `offline` and `force` remove it)
-  %%> - online: a non-Linux node runs no agent (`409 node.executor_unavailable`), unknown liveness when the heartbeat subscriber is not current returns `503 node.liveness_unknown`, and an offline node is refused (`409 node.unreachable`); `offline` with `force` removes it
+  %%> - online: a non-Linux node runs no agent (`409 node.executor_unavailable`) and an offline node is refused (`409 node.unreachable`); `offline` with `force` removes it
   %%> - returns `500` (`internal`) on a database error
   %%> Result:
   %%> - starts a `node.remove` Operation with `input: {"offline", "force"}` and spawns the background job
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
-    %%> - `401`, `404`, `409` (`operation.target_busy`, `operation.idempotency_conflict`, or a guard above), `422` (`validation.failed` or `node.confirmation_required`), or `503` (`node.liveness_unknown`); no Operation starts
+    %%> - `401`, `404`, `409` (`operation.target_busy`, `operation.idempotency_conflict`, or a guard above), or `422` (`validation.failed` or `node.confirmation_required`); no Operation starts
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Next:
@@ -45,10 +45,10 @@ sequenceDiagram
     %%> - while claimed, the node takes no new Instance, Database server, Route, firewall rule or Process, so the delete cannot fail
     opt not offline (the node answers)
       loop each role except gateway and vpn, failed ones included
-        Note over GW: Check node liveness<br/>wait if unknown
+        Note over GW: Check node liveness<br/>15 s presence window
         %%> What it does:
         %%> - skips any role whose `role.remove.<role>` step already finished before a Gateway restart
-        %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling), and fails with `node.unreachable` when offline
+        %%> - fails with `node.unreachable` when the node is offline
         GW->>B: Publish role.remove order<br/>orbit.agent.{node}.orders
         %%> What it does:
         %%> - publishes a sealed JetStream `Order` (`role.remove`, `purge: false`, 30-minute timeout) with stable order ID `<operation>.role.remove.<role>`
@@ -60,13 +60,12 @@ sequenceDiagram
         N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
         B-->>GW: Deliver receipt
       end
-      Note over GW: Check node liveness<br/>wait if unknown · 15 s window
+      Note over GW: Check node liveness<br/>15 s presence window
       %%> What it does:
       %%> - skips `node.remove` if its step already finished before a Gateway restart
-      %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling) rather than falsely judging the node offline
       GW->>B: Publish node.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`node.remove`, 30-second timeout) with order ID `<operation>.node.remove.0` when `last_seen` is within 15 seconds
+      %%> - publishes a sealed JetStream `Order` (`node.remove`, 30-second timeout) with order ID `<operation>.node.remove.0` when the node is online (a presence put within the last 15 seconds)
       %%> - a node that is not online fails the Operation with `node.unreachable` and frees the claim
       B->>N: Pull node.remove order
       Note over N: Validate & answer first<br/>keep state intact

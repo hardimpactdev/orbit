@@ -41,29 +41,23 @@ sequenceDiagram
       %%> - the node list is empty
     else nodes recorded
       %% path: recorded
-      %% deviation: projects 15 s heartbeat liveness (with 30 s subscriber health and unknown state) and health from orbit.agent.<node>.state instead of Cluster and reboot/image holds — matches SQLite schema and agent state observer
+      %% deviation: projects 15 s presence liveness and health from the node's state in the orbit_node_state bucket instead of Cluster and reboot/image holds — matches SQLite schema and agent state observer
       Note over GW: Project recorded state<br/>roles · liveness · health
       %%> What it does:
       %%> - includes every assigned role with its recorded status (`pending`, `active`, `removing`, or `failed`)
-      %%> - computes `agent` (`online`, `offline`, `not_seen`, or `unknown`) and `health` (`unknown`, `offline`, `drifted`, `unverified`, or `healthy`) from the 15-second heartbeat window, 30-second subscriber health, and the node's latest state report (`orbit.agent.<node>.state`, valid for 75 seconds)
+      %%> - computes `agent` (`online`, `offline`, or `not_seen`) and `health` (`offline`, `drifted`, `unverified`, or `healthy`) from the Gateway's presence view (a presence put within the last 15 seconds) and the node's latest state (`orbit_node_state` bucket, valid for 75 seconds)
       %%> - uses the same role and health projection as `node:show`
-      opt subscriber unavailable, stale, or settling
-        %% path: agent-unknown
-        Note over GW: Report liveness unknown<br/>agent: unknown · health: unknown
-        %%> Result:
-        %%> - when the heartbeat subscriber is unavailable, stale (> 30 s), or still settling (< 15 s), `online` is `false`, `agent.state` is `unknown`, and `health` is `unknown`
-      end
-      opt before first heartbeat
+      opt before first check-in
         %% path: agent-missing
-        Note over GW: Keep missing heartbeat fields<br/>last_seen: null · version: null
+        Note over GW: Keep missing agent fields<br/>last_seen: null · version: null
         %%> Result:
-        %%> - before the first heartbeat (once settled), `last_seen` and `version` are `null`, `online` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
+        %%> - before the first presence put, `last_seen` and `version` are `null`, `online` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
       end
-      opt stale node heartbeats
+      opt no live presence
         %% path: agent-offline
-        Note over GW: Keep offline nodes<br/>last_seen older than 15 s
+        Note over GW: Keep offline nodes<br/>no presence put in 15 s
         %%> Result:
-        %%> - when `last_seen` is older than 15 seconds (once settled), `online` is `false`, `agent` is `offline` with `since: last_seen`, and `health` is `offline`
+        %%> - when the node's last presence put is older than 15 seconds, `online` is `false`, `agent` is `offline` with `since` set to its last presence put this Gateway saw (or `null`), and `health` is `offline`
         %%> - no live probe or reachability check runs
       end
       GW-->>C: 200 Nodes<br/>data[] · meta.next_cursor

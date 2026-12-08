@@ -26,11 +26,11 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid `username` and `password` with no unknown fields (`422 validation.failed`); reserved accounts (`postgres`, `pg_*`, `root`, `mysql*`, `sys`, `mariadb`, `public`, etc.) are refused (`422 database.user_reserved`)
   %%> - database exists (`404 not_found`), uses `pgsql` or `mysql` (Valkey `redis` and MySQL with `replication: true` return `422 database.driver_unsupported`), and is `active` with no import running (`409 operation.target_busy`)
-  %%> - server node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
+  %%> - server node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
   %%> - `username` is not the owner of any database on this server or a user of another database on this server (`409 database.name_conflict`); database errors return `500` (`internal`)
   %%> - checks whether `username` is already recorded on this database (`known_user`) so reruns update password and privileges
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - leaves users unchanged and starts no Operation
   else admitted

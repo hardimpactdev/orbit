@@ -4,7 +4,7 @@ How node, role and Tool convergence decide what to run. The Gateway records inte
 
 ## 1. Node state (agent → Gateway)
 
-Subject `<prefix>.agent.<node>.state`, payload `orbit_proto::state::NodeState` (`crates/proto/src/state.rs`):
+JetStream KV bucket `<prefix>_node_state` (max age 75 s), key `<node>`, put on `$KV.<prefix>_node_state.<node>`; payload `orbit_proto::state::NodeState` (`crates/proto/src/state.rs`). The Gateway seeds its view from the bucket at start and follows it with a KV watch:
 
 ```json
 {
@@ -65,7 +65,7 @@ Tools are wired into converge. The Tool family's records (`db::tools`, `docs/api
 1. `converge::desired(node, tools)` builds `Desired::tools` from the node's Tool records: for each Tool `desired_tool` gives the comparison fields (`manager`, `package`, `desired_version`) and the plan carries `{"id", "manager"}`. `node:converge` with `roles` leaves Tools out (`Target::tools`).
 2. For the Tools that differ, the job loads the records and calls `operations::tools::converge_tools`, which builds the `tool.converge` params (`converge_params`: each Tool's input, and the repositories they use first, with their login and owned packages), marks each Tool `installing` or `updating`, and records each Tool's result.
 3. The observer reports `release` and `agent` next to `apt` (section 1), so `met_by` compares all three managers unchanged.
-4. The agent Tool answers a version change with `status: swapping` and an `install_id`. `converge_tools` waits for the heartbeat that reports that swap (`operations::tools::wait_for_swap`, up to 80 s; see `dev/agent-tool-contract.md`).
+4. The agent Tool answers a version change with `status: swapping` and an `install_id`. `converge_tools` waits for the presence put that reports that swap (`operations::tools::wait_for_swap`, up to 80 s; see `dev/agent-tool-contract.md`).
 5. Agent canary: see section 3. A node's agent change counts when its plan has a Tool with manager `agent`.
 6. `tool:converge` (`POST /nodes/{node}/tools/converge`) sends the chosen Tools without comparing; `node:converge` sends only those that differ.
 
@@ -83,7 +83,7 @@ Orbit Omega has no doctor endpoint. Drift comes from the reports in section 1: t
 | `unverifiable` | no fresh report (75 s), or the report has no entry for the Tool's manager |
 | `drift` | the role steps not in place |
 
-Agent liveness is the heartbeat (`online`, `last_seen`) next to it. Reads: `node:show` has `health` and `drift: {reported_at, observed_at, items}`; `node:list` has `health` only: `offline`, `drifted`, `unverified` or `healthy`, in that order of precedence. The record lives in Gateway memory; after a Gateway restart it fills again within one report interval (30 s), and nodes read `unverified` until then. It moves into SQLite with the laravel-rust data layer if history is needed.
+Agent liveness is the presence bucket (`online`, `last_seen`) next to it. Reads: `node:show` has `health` and `drift: {reported_at, observed_at, items}`; `node:list` has `health` only: `offline`, `drifted`, `unverified` or `healthy`, in that order of precedence. The record lives in Gateway memory; after a Gateway restart it is seeded from the node state bucket before the Gateway serves requests or resumes Operations. Converge plans from that held state and never waits for a next report: a node with Reverb's listener or an active database server but no state in the bucket gets the listener and every active database server bound again. It moves into SQLite with the laravel-rust data layer if history is needed.
 
 ## 6. Locks
 

@@ -19,10 +19,10 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`); `include` is `columns` if set (`422 validation.failed`)
   %%> - connection, server, and node exist (`404 not_found`); engine is `pgsql` or `mysql` (Valkey `redis` returns `422 database.driver_unsupported`)
   %%> - connection settled (`409 operation.target_busy`) and `active` (`409 database.connection_inactive`)
-  %%> - node has active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`); server has private address (`409 database.server_inactive`)
+  %%> - node has active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); server has private address (`409 database.server_inactive`)
   %%> - no server Operation holds the server (`409 operation.target_busy`); the read takes no server fence and starts no Operation
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
   else admitted
     %% deviation: sealed NATS request/reply call on orbit.agent.{node}.rpc; agent dials PostgreSQL or MySQL (TLS) on server private address in READ ONLY tx (25 s)
     G->>E: Call database.tables or database.schema<br/>orbit.agent.{node}.rpc

@@ -20,7 +20,7 @@ description: "Create a managed PostgreSQL or MySQL database and owner login, or 
   - `test_processes`: optional integer (`1` to `32`, default `8`); requires `instance_id`.
   - Unknown fields are rejected.
 - **Execution**:
-  1. Validates the request and verifies the server exists and is `active`, and its node exists, holds an active `database` role, and is online (heartbeat within 15 seconds while the heartbeat subscriber is current; `503 node.liveness_unknown` when liveness cannot be judged).
+  1. Validates the request and verifies the server exists and is `active`, and its node exists, holds an active `database` role, and is online (a presence put within the last 15 seconds).
   2. Derives connection identity according to the server engine:
      - **PostgreSQL (`pgsql`)**: derives `database` (up to 63 characters, or 50 characters when `instance_id` is set so `<database>_test_test_32` fits) and owner `username` (up to 32 characters; `<project_slug>_<instance_name>` or the Instance's shared owner from an `active` database on the same server when `instance_id` is set), refusing system databases (`postgres`, `template*`, including `<database>_test`) and reserved logins (`postgres`, `public`, `none`, `current_user`, `session_user`, `current_role`, `system_user`, `pg_*`).
      - **MySQL (`mysql`)**: derives `database` (up to 64 characters counting `_` grant escapes, plus `<database>_test` and `<database>_test_test_1..N` when `instance_id` is set; the test database is shortened so every worker name, `_` grant escapes included, fits 64 characters for up to 32 workers) and owner `username` (up to 32 characters; `<project_slug>_<instance_name>` or the Instance's shared owner from an `active` database on the same server when `instance_id` is set), refusing system databases (`mysql`, `sys`, `information_schema`, `performance_schema`, including `<database>_test`) and reserved logins (`root`, `mysql*`, `sys`, `public`, `mariadb`).
@@ -65,4 +65,3 @@ description: "Create a managed PostgreSQL or MySQL database and owner login, or 
 | `422` | `database.system_database` | The derived database name matches a PostgreSQL or MySQL system database. |
 | `422` | `database.user_reserved` | The derived login matches a reserved engine account (or `default` on Valkey). |
 | `500` | `internal` | Internal database or password generation error. |
-| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |

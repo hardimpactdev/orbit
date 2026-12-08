@@ -5,7 +5,6 @@ sequenceDiagram
   %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
   %% deviation: Bounded snapshot reads laravel.log over NATS JetStream instance.logs order and receipt, redacts secrets, and returns id, name, lines, and logs without a request ID
   %% deviation: Streaming HTTP response (application/x-ndjson) over NATS JetStream log.streams_apply and orbit.logs.{node}.{stream} replaces Reverb WebSocket channels and three viewer-lease endpoints — the open HTTP response is the lease, renewed by the Gateway every 15 s
-  %% deviation: Answers 503 node.liveness_unknown when the Gateway cannot judge the node's liveness
   %% not built yet: signed orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -22,7 +21,7 @@ sequenceDiagram
   Note over GW: Check lines · container · node online
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`), valid `lines` and `follow` (`422 validation.failed`), Instance exists (`404 not_found`) with a container (`409 instance.lifecycle_conflict`)
-  %%> - node is online (`503 node.unavailable`, or `503 node.liveness_unknown` when liveness cannot be judged)
+  %%> - node is online (`503 node.unavailable`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
   else bounded snapshot (follow=false)

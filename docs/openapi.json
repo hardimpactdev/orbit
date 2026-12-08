@@ -24,7 +24,7 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Returns the Gateway version, uptime, NATS connection state, database health, heartbeat subscriber status, and node counts.",
+        "description": "Returns the Gateway version, uptime, NATS connection state, database health, and node counts.",
         "responses": {
           "200": {
             "description": "Gateway status.",
@@ -410,16 +410,6 @@
           },
           "422": {
             "description": "The body or `Idempotency-Key` is invalid, `offline` is `true` without `force` (`validation.failed`), or the node has roles and `force` is not `true` (`node.confirmation_required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so it cannot judge whether the node is online (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2638,16 +2628,6 @@
                 }
               }
             }
-          },
-          "503": {
-            "description": "The Gateway cannot judge node liveness (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
           }
         }
       },
@@ -2724,16 +2704,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway cannot judge node liveness (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
           }
         }
       }
@@ -2804,16 +2774,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway cannot judge node liveness (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
           }
         }
       },
@@ -2871,16 +2831,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway cannot judge node liveness (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
           }
         }
       }
@@ -3467,7 +3417,7 @@
             }
           },
           "503": {
-            "description": "The Process's node is offline or not connected (`node.unavailable`), or the Gateway's heartbeat subscriber is not current (`node.liveness_unknown`).",
+            "description": "The Process's node is offline or not connected (`node.unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3915,16 +3865,6 @@
                 }
               }
             }
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -3993,16 +3933,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -4109,16 +4039,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       },
@@ -4197,16 +4117,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -4278,16 +4188,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the serving node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -4439,16 +4339,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -4564,16 +4454,6 @@
                 }
               }
             }
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       },
@@ -4621,16 +4501,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -4840,16 +4710,6 @@
                 }
               }
             }
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -4960,16 +4820,6 @@
           },
           "422": {
             "description": "Validation failed (`validation.failed`, `database.driver_unsupported`, `database.system_database`, or `database.user_reserved`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5206,16 +5056,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -5288,16 +5128,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -5386,16 +5216,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       },
@@ -5596,16 +5416,6 @@
                 }
               }
             }
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       },
@@ -5797,16 +5607,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -5895,16 +5695,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -6041,16 +5831,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -7379,14 +7159,16 @@
                           ],
                           "properties": {
                             "online": {
-                              "type": "boolean"
+                              "type": "boolean",
+                              "description": "True when the node made a presence put in the last 15 seconds."
                             },
                             "last_seen": {
                               "type": [
                                 "string",
                                 "null"
                               ],
-                              "format": "date-time"
+                              "format": "date-time",
+                              "description": "The node's last presence put this Gateway saw, or null."
                             }
                           }
                         }
@@ -8493,16 +8275,6 @@
                 }
               }
             }
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -8664,16 +8436,6 @@
                 }
               }
             }
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -8775,7 +8537,7 @@
             }
           },
           "503": {
-            "description": "`database.import_store_unavailable` or `node.liveness_unknown`.",
+            "description": "The Gateway could not store the dump in the JetStream object store (`database.import_store_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8832,16 +8594,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
           }
         }
       }
@@ -12129,16 +11881,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway cannot judge node liveness (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
           }
         }
       }
@@ -12227,16 +11969,6 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
-          },
-          "503": {
-            "description": "The Gateway cannot judge node liveness (`node.liveness_unknown`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            }
           }
         }
       }
@@ -12349,7 +12081,7 @@
             }
           },
           "503": {
-            "description": "The node is offline (`node.unavailable`) or the Gateway cannot judge node liveness (`node.liveness_unknown`).",
+            "description": "The node is offline (`node.unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12977,7 +12709,7 @@
           },
           "online": {
             "type": "integer",
-            "description": "Nodes whose last heartbeat arrived within the 15-second liveness window while the heartbeat subscriber is current."
+            "description": "Nodes that made a presence put within the last 15 seconds."
           }
         }
       },
@@ -12989,8 +12721,7 @@
           "uptime_secs",
           "nats_connected",
           "database_ok",
-          "nodes",
-          "heartbeat_subscriber"
+          "nodes"
         ],
         "properties": {
           "version": {
@@ -13025,54 +12756,6 @@
               }
             ],
             "description": "Total and online node counts, or null if the database check failed."
-          },
-          "heartbeat_subscriber": {
-            "type": "object",
-            "required": [
-              "state",
-              "current",
-              "connected",
-              "updated_at",
-              "last_received_at"
-            ],
-            "properties": {
-              "state": {
-                "type": "string",
-                "enum": [
-                  "healthy",
-                  "settling",
-                  "stale",
-                  "disconnected",
-                  "stopped"
-                ],
-                "description": "Heartbeat subscriber supervision state."
-              },
-              "current": {
-                "type": "boolean",
-                "description": "True when the subscriber is connected and updated within 30 seconds."
-              },
-              "connected": {
-                "type": "boolean",
-                "description": "True when the NATS heartbeat subscription is active."
-              },
-              "updated_at": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "format": "date-time",
-                "description": "Last time a heartbeat arrived or a NATS health check passed."
-              },
-              "last_received_at": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "format": "date-time",
-                "description": "Last time a heartbeat message arrived on the subscription."
-              }
-            },
-            "description": "Health snapshot of the Gateway's NATS heartbeat subscriber."
           }
         }
       },
@@ -13140,7 +12823,7 @@
           },
           "online": {
             "type": "boolean",
-            "description": "True when the heartbeat subscriber is current (within 30 seconds) and the node agent sent a heartbeat within 15 seconds."
+            "description": "True when the node agent made a presence put within the last 15 seconds."
           },
           "last_seen": {
             "type": [
@@ -13148,14 +12831,14 @@
               "null"
             ],
             "format": "date-time",
-            "description": "UTC timestamp of the last agent heartbeat, or null before the first heartbeat."
+            "description": "UTC timestamp when the NATS server stored the node's last presence put this Gateway saw, or null when it saw none since it started."
           },
           "version": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Last reported agent version, or null before the first heartbeat."
+            "description": "Last reported agent version, recorded when it changes, or null before the first check-in."
           },
           "created_at": {
             "type": "string",
@@ -13168,10 +12851,9 @@
               "healthy",
               "drifted",
               "unverified",
-              "offline",
-              "unknown"
+              "offline"
             ],
-            "description": "One word for the node: heartbeat subscriber unavailable or settling (`unknown`), no recent heartbeat (`offline`), an item that does not match (`drifted`), an item that cannot be checked (`unverified`), or `healthy`."
+            "description": "One word for the node: no presence put within the last 15 seconds or never checked in (`offline`), an item that does not match (`drifted`), an item that cannot be checked (`unverified`), or `healthy`."
           },
           "drift": {
             "type": "object",
@@ -13274,10 +12956,9 @@
                 "enum": [
                   "online",
                   "offline",
-                  "not_seen",
-                  "unknown"
+                  "not_seen"
                 ],
-                "description": "Agent liveness state."
+                "description": "Agent liveness state: `online`, `offline`, or `not_seen` (the node never checked in)."
               },
               "since": {
                 "type": [
@@ -13285,10 +12966,10 @@
                   "null"
                 ],
                 "format": "date-time",
-                "description": "Last heartbeat timestamp while `offline`; null for every other state."
+                "description": "Last presence put this Gateway saw while `offline`, or null when it saw none since it started; null for every other state."
               }
             },
-            "description": "Node agent liveness derived from heartbeats and heartbeat subscriber health."
+            "description": "Node agent liveness from the presence bucket."
           },
           "settings": {
             "$ref": "#/components/schemas/NodeRoleSettings",

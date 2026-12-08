@@ -43,8 +43,8 @@ The node's agent reports its installed packages at least every 30 seconds. Adopt
 | Field | Description |
 | --- | --- |
 | `tool` | The Tool, with the fields of [`tool:list`](/api/tool/list#response), `installed_version` set to the reported version, and `outcome`: `applied` when ownership changed, or `unchanged` when Orbit already owned the installed package. |
-| `agent.online` | Whether the node had a heartbeat in the last 15 seconds. |
-| `agent.last_seen` | The node's last heartbeat time, or `null`. |
+| `agent.online` | Whether the node made a presence put in the last 15 seconds. |
+| `agent.last_seen` | The node's last presence put this Gateway saw, or `null`. |
 
 When the node already has a Tool for this package, adopt updates that record and keeps its ID.
 

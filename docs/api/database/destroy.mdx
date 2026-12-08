@@ -13,7 +13,7 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
   - Refuses deletion with HTTP `409` (`database.connection_attached`) while any Instance attaches the database. Detach it with [`instance:database:remove`](/api/instance/database-remove) first.
   - Refuses deletion with HTTP `409` (`database.test_pool_leased`) while any test pool lease is active. Release leases with [`database:test-pool:release`](/api/database/test-pool-release) or [`database:test-pool:cleanup`](/api/database/test-pool-cleanup) first.
   - Refuses deletion with HTTP `409` (`operation.target_busy`) while the database status is `pending`, `removing`, or importing, or while another Operation owns the backing database server.
-  - Requires the hosting node to be online with an active `database` role (`503 node.liveness_unknown` when the Gateway's heartbeat subscriber is not current).
+  - Requires the hosting node to be online with an active `database` role (`409 database.node_offline` when offline).
 - **Execution**:
   1. Claims the per-server fence and marks the database `removing` in one transaction (saving its previous status for rollback on failure), starts a `database.destroy` Operation, and returns HTTP `202 Accepted`.
   2. Publishes a sealed `database.destroy` order (order ID `<operation>.database.destroy.0`) to NATS JetStream (`orbit.agent.<node>.orders`, a budget of 15 minutes plus 5 minutes for each database and login it touches) and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
@@ -31,7 +31,7 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
 <div className="flow-at" data-chart="database/destroy"></div>
 
 <Accordion title="Changes from Orbit">
-- Removed the CLI lane and interactive `--force` confirmation step; replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`), an active test-pool lease guard (`409 database.test_pool_leased`), and an explicit admission refusal branch (`401`, `404`, `409`, `422`, `503`) including `Idempotency-Key` safe retries and `503 node.liveness_unknown`.
+- Removed the CLI lane and interactive `--force` confirmation step; replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`), an active test-pool lease guard (`409 database.test_pool_leased`), and an explicit admission refusal branch (`401`, `404`, `409`, `422`) including `Idempotency-Key` safe retries.
 - Replaced separate `docker.container.read`, `database.removal.read`, and `database.removal.drop` actions with a whole-action sealed `database.destroy` order (`<operation>.database.destroy.0`) over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), dropping the primary database plus any Instance-owned test pool (`<database>_test` and `<database>_test_test_1..N`) while preserving a shared Instance owner login (`drop_owner: false`) when another connection on the server still uses it.
 - Kept Orbit's synchronous external/SQLite record-only deletion (`200 OK`) in the chart as not built yet.
 </Accordion>
@@ -50,7 +50,6 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.destroy` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
-| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |
 
 The Operation fails with these codes in its error:
 

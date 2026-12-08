@@ -26,9 +26,9 @@ sequenceDiagram
   %%> - `sql` is a string, `write` is valid, and no unknown fields are sent (`422 validation.failed`)
   %%> - database, server, and node exist (`404 not_found`); engine is `pgsql` or `mysql` (Valkey `redis` returns `422 database.driver_unsupported`)
   %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`) and is `active` (`409 database.connection_inactive`)
-  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`); server has a recorded private address (`409 database.server_inactive`)
+  %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); server has a recorded private address (`409 database.server_inactive`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - starts no Operation
   else read (write is false)

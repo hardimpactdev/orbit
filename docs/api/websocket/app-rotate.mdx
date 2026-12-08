@@ -11,7 +11,7 @@ description: "Rotate a WebSocket app's secret across every websocket node and up
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `websocket.app_rotate` with the same target replays the stored Operation (`202 Accepted`); reusing it for `websocket.app_rotate` with a different target returns `409` (`operation.idempotency_conflict`); reusing it across a different WebSocket registry kind (`websocket.app_create`, `websocket.app_destroy`, `websocket.sync`) returns `409` (`websocket.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Guards**:
   - The app must exist (`404 not_found`) and must not be the reserved `gateway` app (`409 websocket.app_reserved`).
-  - At least one online node (heartbeat within 15 seconds while the heartbeat subscriber is current; `503 node.liveness_unknown` when liveness cannot be judged) must hold an active `websocket` role (`409 websocket.runtime_unavailable`) and have a private IPv4 `host` (`422 validation.failed`).
+  - At least one online node (a presence put within the last 15 seconds) must hold an active `websocket` role (`409 websocket.runtime_unavailable`) and have a private IPv4 `host` (`422 validation.failed`).
 - **Execution**:
   1. In one transaction: generates a new 40-character secret, increments `credential_generation`, writes the app's updated `REVERB_*` keys into the stored environment of every attached Instance, and increments `websocket_registry.revision`. The app's `app_id` and public `key` stay unchanged.
   2. Starts a `websocket.app_rotate` Operation with `name`, `app_id`, `revision`, `credential_generation`, `instance_ids`, and `nodes` in `input` (never the new or previous secret) and returns HTTP `202 Accepted`. The previous secret lives only in the Operation's task, never in the database; if `orbit-gateway` stops while it runs, the Operation ends `failed` with `operation.interrupted`.
@@ -30,7 +30,7 @@ description: "Rotate a WebSocket app's secret across every websocket node and up
 <div className="flow-at" data-chart="websocket/app-rotate"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane, interactive `--force` confirmation, `--operation-key`, and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, plain `orbit-gateway` and `orbit-agent` naming, and explicit admission refusal codes (`401`, `404`, `409`, `422`, `503`).
+- Replaced the CLI lane, interactive `--force` confirmation, `--operation-key`, and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, plain `orbit-gateway` and `orbit-agent` naming, and explicit admission refusal codes (`401`, `404`, `409`, `422`).
 - Replaced Reverb's 30-second Gateway registry pull and 5-minute runtime report wait (`websocket.registry_pending`) with `orbit-gateway` publishing a sealed `websocket.app_rotate` order (`<operation>.websocket.app-rotate.node-<i>`) over NATS JetStream (`orbit.agent.{node}.orders`) to every online `websocket` node at once, answered with journaled receipts (`orbit.agent.{node}.receipts`), where `orbit-agent` publishes the snapshot, hints Reverb (`/internal/orbit/registry-changed`), and verifies both secrets over Pusher's HTTP API within 25 seconds.
 - Operation `input` lists attached Instances in `instance_ids`. Orbit records `instance_rollout` as stored configuration that needs an environment sync and a reload; here the Operation does both (`<operation>.instance.connection-environment.instance-<id>`) and reports each Instance in `result.instance_rollout`.
 </Accordion>
@@ -47,4 +47,3 @@ description: "Rotate a WebSocket app's secret across every websocket node and up
 | `409` | `websocket.idempotency_conflict` | This `Idempotency-Key` already belongs to a different WebSocket registry Operation kind. |
 | `422` | `validation.failed` | `"The request data is invalid."` — an online `websocket` node does not have a private IPv4 `host`, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database or credential generation error. |
-| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged. |

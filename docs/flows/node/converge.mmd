@@ -13,14 +13,16 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant B as NATS<br/>message bus
   participant N as Target nodes<br/>orbit-agent on each
-  %% deviation: agent-reported state (orbit.agent.{node}.state) with role marks and drift replaces Gateway-stored phase digests — drift triggers re-apply instead of end-check failure
-  N-->>B: Node state<br/>orbit.agent.{node}.state
+  %% deviation: agent-reported state (orbit_node_state bucket) with role marks and drift replaces Gateway-stored phase digests — drift triggers re-apply instead of end-check failure
+  N-->>B: Put node state<br/>$KV.orbit_node_state.{node}
   %%> What it carries:
   %%> - for each installed role: the keyed digest of the steps it would run now, the keyed digest of its last successful apply, and the steps that drifted
   %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`) with their versions, and a keyed digest of the agent settings
   %%> When:
   %%> - after each action, when dpkg's status or a role mark changes (checked every 5 s), and at least every 30 s
-  B-->>GW: Record node state<br/>kept in memory
+  B-->>GW: Record node state<br/>KV watch · kept in memory
+  %%> What it does:
+  %%> - the Gateway seeds its view from the `orbit_node_state` bucket (max age 75 s) at start and follows it with a KV watch
   C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
@@ -91,7 +93,7 @@ sequenceDiagram
         N-->>B: Publish receipt<br/>Tool outcomes
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
         %%> What it does:
-        %%> - records each Tool's result; for an agent swap, waits for the heartbeat that reports it
+        %%> - records each Tool's result; for an agent swap, waits for the presence put that reports it
       end
       opt websocket node owes current app registry
         GW->>B: Publish websocket.registry_apply order<br/>&lt;op&gt;.websocket.registry-apply.node-&lt;i&gt; on orbit.agent.{node}.orders

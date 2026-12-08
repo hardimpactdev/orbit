@@ -3,7 +3,7 @@ title: "Add a node"
 description: "Register and bootstrap a Linux machine with node:add, follow its enrollment Operation, inspect health and drift, manage roles, and converge node state."
 ---
 
-Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign roles and run workloads on it. [`node:add`](/api/node/add) registers the node, runs one pinned SSH bootstrap session to install `orbit-agent` with its NATS credentials, waits for its first heartbeat, runs `node.setup`, and applies its initial roles. After check-in, the agent takes over all ongoing management over NATS.
+Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign roles and run workloads on it. [`node:add`](/api/node/add) registers the node, runs one pinned SSH bootstrap session to install `orbit-agent` with its NATS credentials, waits for its first presence put, runs `node.setup`, and applies its initial roles. After check-in, the agent takes over all ongoing management over NATS.
 
 ## Before you start
 
@@ -78,7 +78,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     While `node.add` runs in the background, the Gateway performs these idempotent steps automatically:
 
     1. **Pinned SSH bootstrap.** Connects over key-only SSH after verifying `ssh_host_fingerprint`, verifies `/etc/os-release` names **Ubuntu 26.04 (`resolute`)** before changing anything on the machine, creates or reuses `login_user` (`orbit` by default; refuses `uid 0`, home `/`, or any symlink path) with passwordless sudo and the Gateway's public key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if absent, installs the NATS nkey seed at `/etc/orbit/nats.nkey` (`root`, mode `0600`), writes `/etc/orbit/agent.env` (including `ORBIT_INSTANCE_PROXY` and any configured `settings`), and starts `orbit-agent.service`.
-    2. **First heartbeat and seal key.** Waits for `orbit-agent` to connect with its nkey, generate its X25519 seal key, and publish its first heartbeat (up to 600 seconds by default). The first heartbeat records `version`, `last_seen`, and `seal_key`.
+    2. **First presence put and seal key.** Waits for `orbit-agent` to connect with its nkey, generate its X25519 seal key, and put its first heartbeat into the presence bucket (up to 600 seconds by default). That first put records `version` and `seal_key` and sets `last_seen`.
     3. **Sealed `node.setup`.** Sends a sealed `node.setup` order over NATS JetStream (up to **30 minutes** on a new machine). The agent re-checks Ubuntu 26.04 (`resolute`) and account/sudoers path safety (no `uid 0`, home not `/`, no symlinks), installs Orbit's base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, `ufw`, `wireguard`), ensures `login_user`'s SSH access and sudoers rule, and when `harden_ssh` is `true` (default), verifies `login_user` key access and closes root SSH login (`PermitRootLogin no`) afterwards with automatic rollback checks.
     4. **Initial roles.** Sends a sealed `role.add` order (including the node's `settings` when non-empty) for each requested role in sorted order and marks each applied role `active`. Every host-mutating role verifies `/etc/os-release` first (`role.os_unsupported`); for `app-dev`, the agent prepares the ZFS child-dataset pool (or nested btrfs pool), ZFS ARC cap, per-node Incus project, guard ACL with IPv4/MAC NIC filtering, Squid egress proxy, Caddy, shared runtime, and Mailpit.
 
@@ -130,7 +130,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     }
     ```
 
-    If `status` is `failed`, read `data.error` for the reason (for example, an SSH error, a `node.bootstrap_*` error—see [`node:add`](/api/node/add)—or no heartbeat within 600 seconds; `node.setup` itself can take up to 30 minutes on a new machine). Every role `node.add` did not apply is then `failed`; retry it with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). See [Follow an Operation](/guides/follow-an-operation) for the complete polling and error-handling flow.
+    If `status` is `failed`, read `data.error` for the reason (for example, an SSH error, a `node.bootstrap_*` error—see [`node:add`](/api/node/add)—or no presence put within 600 seconds; `node.setup` itself can take up to 30 minutes on a new machine). Every role `node.add` did not apply is then `failed`; retry it with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). See [Follow an Operation](/guides/follow-an-operation) for the complete polling and error-handling flow.
   </Step>
 
   <Step title="Check node health and drift" titleSize="h2">
@@ -189,7 +189,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     }
     ```
 
-    Confirm that `online` is `true` (heartbeat arrived within 15 seconds while the Gateway's heartbeat subscriber is current within 30 seconds), `agent.state` is `"online"`, `health` is `"healthy"`, and every requested role reports `"status": "active"`. If the Gateway's heartbeat subscriber is disconnected, stale, or still in its 15-second startup or recovery settling window, `agent.state` and `health` report `"unknown"` rather than `"offline"`, and requests requiring an online node return HTTP `503` (`node.liveness_unknown`).
+    Confirm that `online` is `true` (a presence put within the last 15 seconds), `agent.state` is `"online"`, `health` is `"healthy"`, and every requested role reports `"status": "active"`. A node goes `offline` 15 seconds after its last presence put, and requests that need an online node then return the offline error their endpoint documents.
   </Step>
 
   <Step title="Add or remove roles later" titleSize="h2">

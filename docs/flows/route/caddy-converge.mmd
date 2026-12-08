@@ -19,10 +19,10 @@ sequenceDiagram
   Note over GW: Authenticate and check serving node<br/>role · online · hold check
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
-  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise) and valid `node` with no unknown fields (`422 validation.failed`)
+  %%> - valid `node` with no unknown fields (`422 validation.failed`)
   %%> - node exists (`404 not_found`), holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`), and runs no other Route Operation (`409 route.publication_held`); database errors return `500` (`internal`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500 · 503
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - starts no Operation and changes no node
   else admitted

@@ -18,15 +18,15 @@ sequenceDiagram
   %%> - `POST /api/v1/websocket-apps` with a bearer token in `Authorization`, optional `Idempotency-Key` header, and JSON body `{"name": "..."}`
   %%> Input:
   %%> - `name`: 1 to 63 lowercase letters or digits joined by single hyphens; `gateway` is reserved
-  %% deviation: bearer token check (401 unauthorized) and online websocket node check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 409, 422, 503) — bearer auth and agent heartbeat liveness
+  %% deviation: bearer token check (401 unauthorized) and online websocket node check replace WireGuard peer access and 15 s Reverb runtime report check; adds explicit admission refusal branch (401, 409, 422) — bearer auth and agent heartbeat liveness
   Note over G: Authenticate, validate and check runtimes<br/>name · limit · online websocket nodes
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` / `websocket.idempotency_conflict` on conflicting reuse)
   %%> - valid, non-reserved, free `name` with no unknown body fields (`422 validation.failed`)
-  %%> - heartbeat subscriber is current (`503 node.liveness_unknown` otherwise) and at least one online node (heartbeat within 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`) with a private IPv4 `host` (`422 validation.failed`)
+  %%> - at least one online node (a presence put within the last 15 s) holds an active `websocket` role (`409 websocket.runtime_unavailable`) with a private IPv4 `host` (`422 validation.failed`)
   %%> - fewer than 10,000 apps in the registry (`409 websocket.app_limit`)
   alt refused
-    G--xC: Error reply<br/>401 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 409 · 422
     %%> Failure:
     %%> - nothing is stored and no Operation starts
   else admitted

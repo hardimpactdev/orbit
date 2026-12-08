@@ -25,11 +25,11 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid `slug`, `driver`, `tag`, and `port` with no unknown fields, and `node` has a private IPv4 `host` (`422 validation.failed`)
-  %%> - `node` exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and sent a heartbeat within 15 s (`409 database.node_offline`, `503 node.liveness_unknown`)
+  %%> - `node` exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and sent a presence put within the last 15 s (`409 database.node_offline`)
   %%> - `slug` is free (or retries a `failed` row on the same `node`) (`409 database.server_slug_conflict`)
   %%> - no other database server or docker Process on `node` publishes `port` (`409 database.server_port_in_use`); multiple servers may share one node on distinct ports; database errors return `500` (`internal`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and starts no Operation
   else admitted

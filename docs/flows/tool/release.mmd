@@ -52,7 +52,7 @@ sequenceDiagram
       %%> - flips `/opt/orbit-agent/current`, restarts `orbit-agent.service`, waits up to 30 s for a heartbeat plus 5 s active stability, then restarts container agents
       %%> Rollback:
       %%> - on any failure, flips `current` back, restarts the previous agent, and reports `rolled_back` (`tool.agent_health_check_failed`) or `rollback_failed` (`tool.agent_rollback_failed`)
-      N-->>GW: Heartbeat on orbit.agent.{node}.heartbeat<br/>install.id · outcome · runtime_version
+      N-->>GW: Presence put on $KV.orbit_presence.{node}<br/>install.id · outcome · runtime_version
       %%> What it does:
       %%> - the Gateway waits up to 80 s for the matching `install.id` outcome
     end

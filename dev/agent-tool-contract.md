@@ -63,7 +63,7 @@ The Tool:
 
 ## Heartbeat fields
 
-`<prefix>.agent.<node>.heartbeat` carries, besides `node`, `version`, `started_at` and `sent_at`:
+The heartbeat the agent puts on `$KV.<prefix>_presence.<node>` carries, besides `node`, `version`, `started_at` and `sent_at`:
 
 | Field | Meaning |
 | --- | --- |

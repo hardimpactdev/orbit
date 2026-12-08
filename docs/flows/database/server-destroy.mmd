@@ -23,7 +23,7 @@ sequenceDiagram
   %%> - no managed databases remain on the server (`409 database.server_in_use`)
   %%> - server is not `pending` or `removing` (`409 database.server_busy`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - keeps the server record and starts no Operation
   else no Process is linked (being built)

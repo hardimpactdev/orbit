@@ -15,7 +15,7 @@ description: "List a database's tables, or include each table's column definitio
   - The database connection, its server, and its hosting node must exist (`404 not_found`).
   - The database connection must use a SQL engine (`pgsql` or `mysql`); Valkey (`redis`) returns `422 database.driver_unsupported`.
   - The database must not be `pending`, `removing`, or importing, and no server Operation (such as a create, destroy, user creation, write, or import) may be running on its backing database server (`409 operation.target_busy`). Reads take no server fence, so reads on one server run side by side and never hold up a server Operation; the database must be `active` (`409 database.connection_inactive`).
-  - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds while the heartbeat subscriber is current (`503 node.liveness_unknown` when liveness cannot be judged, `409 database.node_offline` when offline).
+  - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online, with a presence put within the last 15 seconds (`409 database.node_offline` when offline).
   - The database server must have a recorded private address (`409 database.server_inactive`).
 - **Execution**:
   1. Takes no server fence: reads on one server run side by side and never hold up a server Operation. Starts no Operation.
@@ -32,7 +32,7 @@ description: "List a database's tables, or include each table's column definitio
 
 <Accordion title="Changes from Orbit">
 - Folded `database:describe` and `database:schema` into `include=columns` on `database:tables`.
-- Replaced WireGuard peer access checks with bearer token authentication (`401 unauthorized`) and `503 node.liveness_unknown`; the read is a sealed `database.tables` or `database.schema` NATS request on `orbit.agent.{node}.rpc`, dialing PostgreSQL or MySQL (TLS required) on the server's private address in a `READ ONLY` transaction; Valkey (`redis`) returns `422 database.driver_unsupported`.
+- Replaced WireGuard peer access checks with bearer token authentication (`401 unauthorized`); the read is a sealed `database.tables` or `database.schema` NATS request on `orbit.agent.{node}.rpc`, dialing PostgreSQL or MySQL (TLS required) on the server's private address in a `READ ONLY` transaction; Valkey (`redis`) returns `422 database.driver_unsupported`.
 - The read always answers `200 OK` with the tables and starts no Operation.
 </Accordion>
 
@@ -53,6 +53,5 @@ description: "List a database's tables, or include each table's column definitio
 | `500` | `internal` | Internal database error. |
 | `502` | `database.connect_failed` | The owner login could not connect to the database server. |
 | `502` | `database.read_failed` | The node's agent did not answer within 5 minutes, or no agent listens on the node. |
-| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |
 
 A catalog query the server refuses, or a result past the read limits, returns `422 database.query_failed`.

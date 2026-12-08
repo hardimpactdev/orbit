@@ -22,11 +22,11 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - body is a JSON object with only `require_password: true` (`422 validation.failed`, `details.require_password`)
   %%> - server and node exist (`404 not_found`); driver is `redis` (Valkey)
-  %%> - Valkey server is `active` (`409 database.server_inactive`), node holds active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`), and every recorded connection on the server has a password (`409 database.server_in_use`)
+  %%> - Valkey server is `active` (`409 database.server_inactive`), node holds active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`), and every recorded connection on the server has a password (`409 database.server_in_use`)
   alt invalid request, missing, or refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
-    %%> - returns `401`, `404`, `409`, `422`, or `503` and starts no Operation
+    %%> - returns `401`, `404`, `409`, or `422` and starts no Operation
   else PostgreSQL or MySQL server
     G--xC: 422 database.driver_unsupported<br/>SQL server · no Operation
     %%> Result:

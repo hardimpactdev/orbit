@@ -28,10 +28,10 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid fields with no unknown fields (`422 validation.failed`); `locale` on `mysql`/`redis` or `instance_id` on `redis` returns `422 database.driver_unsupported`; system database (including `<db>_test`) returns `422 database.system_database`; reserved login (including `default` on Valkey) returns `422 database.user_reserved`
-  %%> - `server` exists (`404 database.server_missing`) and is `active` (`409 database.server_inactive`); server node and any `instance_id` (with its Project) exist (`404 not_found`); node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
+  %%> - `server` exists (`404 database.server_missing`) and is `active` (`409 database.server_inactive`); server node and any `instance_id` (with its Project) exist (`404 not_found`); node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
   %%> - `slug` is free (`409 database.slug_conflict`, except an identical active PostgreSQL Instance-owned pool repair retry, or an identical retry within 24 hours of a failed create, which sets the record `pending` and runs again with its names, password and create attempt) and derived names are free on the server (`409 database.name_conflict`: primary, test pool, and logins for SQL, username for Valkey); database errors return `500` (`internal`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and starts no Operation
   else register external or SQLite connection (being built)

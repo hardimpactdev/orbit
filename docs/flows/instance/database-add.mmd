@@ -22,11 +22,11 @@ sequenceDiagram
   %%> - `PUT /api/v1/instances/{instance}/database-connections/{database}` with a bearer token and optional `Idempotency-Key` header
   %%> - optional body: `prefix` (`^[A-Z][A-Z0-9_]{0,31}$`, default `DB`) and `replace` (boolean, default `false`)
   %%> - being built: `network` (`lan`), `shared` (carried to clones), `sqlite` driver, exact Route domain selector, and MCP tool `instance-database-add`
-  %% deviation: bearer token check (401 unauthorized), Idempotency-Key safe retries (409 operation.idempotency_conflict), 503 node.liveness_unknown, and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
+  %% deviation: bearer token check (401 unauthorized), Idempotency-Key safe retries (409 operation.idempotency_conflict), and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
   Note over G: Authenticate and check guards<br/>bearer token · Instance · database · prefix
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `prefix` / JSON body (`422 validation.failed`)
-  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`; `503 node.liveness_unknown` when liveness cannot be judged), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
+  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
   %%> - database exists (`404`), is `active` (`409 operation.target_busy`), and its server records a reachable bridge or private address (`422 database.network_unavailable`)
   %%> - refuses key changes when `replace` is `false` (`409 database.environment_conflict`)
   alt already attached with matching stored values
@@ -81,7 +81,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes (including `operation.idempotency_conflict`), `422 validation.failed` or `database.network_unavailable`, `503 node.liveness_unknown`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes (including `operation.idempotency_conflict`), `422 validation.failed` or `database.network_unavailable`, or `500 internal`
   end

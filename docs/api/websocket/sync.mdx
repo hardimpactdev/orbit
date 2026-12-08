@@ -9,7 +9,7 @@ description: "Send the current WebSocket registry to every websocket node again 
 
 - **Authentication**: Requires a bearer token in the `Authorization` header. MCP callers use the `websocket-sync` tool.
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `websocket.sync` replays the stored Operation (`202 Accepted`); reusing it for `websocket.sync` with a different request returns `409` (`operation.idempotency_conflict`); reusing it across a different WebSocket registry kind (`websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate`) returns `409` (`websocket.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
-- **Guards**: At least one online node (heartbeat within 15 seconds while the heartbeat subscriber is current; `503 node.liveness_unknown` when liveness cannot be judged) must hold an active `websocket` role (`409 websocket.runtime_unavailable`), and each online one must have a private IPv4 `host` (`422 validation.failed`).
+- **Guards**: At least one online node (a presence put within the last 15 seconds) must hold an active `websocket` role (`409 websocket.runtime_unavailable`), and each online one must have a private IPv4 `host` (`422 validation.failed`).
 - **Execution**:
   1. Reads the registry's `epoch` and `revision`. A sync changes no app and does not advance the revision.
   2. Starts a `websocket.sync` Operation with `epoch`, `revision`, `nodes` (the online `websocket` nodes) and `pending` (the offline ones) in `input`, and returns HTTP `202 Accepted`.
@@ -35,4 +35,3 @@ description: "Send the current WebSocket registry to every websocket node again 
 | `409` | `websocket.idempotency_conflict` | This `Idempotency-Key` already belongs to a different WebSocket registry Operation kind. |
 | `422` | `validation.failed` | `"The request data is invalid."` — an online `websocket` node has no private IPv4 `host`, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
-| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so `websocket` node liveness cannot be judged. |
