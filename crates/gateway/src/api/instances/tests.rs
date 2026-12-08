@@ -806,6 +806,7 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         s.app
             .request(Method::POST, "/api/v1/seed-archives")
             .header("content-type", "application/octet-stream")
+            .header("content-length", bytes.len().to_string())
             .body(bytes)
     };
     let bad = upload(b"this is not an archive".to_vec()).await;
@@ -816,7 +817,8 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         bad.text()
     );
     assert!(s.bus.agent().unwrap().object_moves().is_empty());
-    let mut body = vec![0; 512];
+    let upload_size = 3 * 1024 * 1024;
+    let mut body = vec![0; upload_size];
     body[257..262].copy_from_slice(b"ustar");
     let response = upload(body.clone()).await;
     assert_eq!(
@@ -871,7 +873,7 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
     assert_eq!(
         s.bus.agent().unwrap().object_moves(),
         vec![
-            format!("{p}-seed-archives: {name} (512 bytes)"),
+            format!("{p}-seed-archives: {name} ({upload_size} bytes)"),
             format!("{p}-seed-archives -> {p}-in-dev: {name}"),
             format!("{p}-in-dev -> deleted: {name}"),
             format!("{p}-seed-archives -> deleted: {name}"),

@@ -5,10 +5,15 @@
 //! create imported it, or after a day.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::{body::Body, http::StatusCode, response::IntoResponse, response::Response};
 use futures::StreamExt as _;
-use laravel::{container::Inject, routing::Router};
+use laravel::{
+    container::Inject,
+    http::middleware::{LimitBody, Timeout},
+    routing::Router,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt as _;
@@ -19,7 +24,11 @@ use crate::AppState;
 use crate::api::instances::SEED_ARCHIVE_LIMIT;
 
 pub fn routes(route: &mut Router) {
-    route.post("/seed-archives", upload);
+    // The stream applies the archive size limit without buffering the request.
+    route
+        .post("/seed-archives", upload)
+        .middleware(LimitBody::none())
+        .middleware(Timeout::after(Duration::from_secs(3600)));
 }
 
 /// What the upload counted while it streamed.
