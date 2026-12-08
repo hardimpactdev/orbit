@@ -2523,7 +2523,7 @@ mod tests {
     fn probe_ready_uses_host_probe_for_three_consecutive_200_rounds() {
         // First route gets 500 across its 5s probe window, resetting streak; then 3 clean rounds of 200 across 2 routes.
         let mut replies = vec![(Some(0), b"500".to_vec()); 25];
-        replies.extend(std::iter::repeat_n((Some(0), b"ok200".to_vec()), 6));
+        replies.extend(std::iter::repeat_n((Some(0), b"200".to_vec()), 6));
         let system = FakeProbeSystem::new(replies);
         let routes = vec![route("a.orbit", "private"), route("b.orbit", "public")];
         probe_ready(
@@ -2571,8 +2571,8 @@ mod tests {
             route("pub.example.com", "public"),
         ];
         let system = FakeProbeSystem::new(vec![
-            (Some(0), b"ok200".to_vec()),
-            (Some(0), b"ok200".to_vec()),
+            (Some(0), b"200".to_vec()),
+            (Some(0), b"200".to_vec()),
         ]);
         probe_public(
             &system,
