@@ -50,8 +50,10 @@ const EARLIER: &[&str] = &[
     "2026_12_09_010000_route_published_vite_known",
 ];
 
-/// What the schema left out after the earlier chain: a column only a one-time backfill read, and the record event
-/// outbox with its triggers (the Gateway publishes record events itself after each commit).
+/// What the schema left out after the earlier chain: a column only a one-time backfill read, the record event outbox
+/// with its triggers (the Gateway publishes record events itself after each commit), the secrets and plans of running
+/// Operations (a restart resumes only the long jobs, from their records and steps) and the Caddy adoptions (Omega runs
+/// its own Caddy).
 const LEFT_OUT: &[&str] = &[
     "ALTER TABLE nodes DROP COLUMN settings_backfilled",
     "DROP TRIGGER record_activity_created",
@@ -75,6 +77,9 @@ const LEFT_OUT: &[&str] = &[
     "DROP TRIGGER record_route_deleted",
     "DROP TRIGGER record_route_updated",
     "DROP TABLE record_events",
+    "DROP TABLE operation_secrets",
+    "DROP TABLE operation_plans",
+    "DROP TABLE caddy_adoptions",
 ];
 
 /// Every table, index and trigger, in creation order.
@@ -354,14 +359,6 @@ const SCHEMA: &[&str] = &[
         UNIQUE (node, port, protocol, source)
     )"#,
     r#"CREATE INDEX firewall_rules_node ON firewall_rules (node, id)"#,
-    r#"CREATE TABLE operation_secrets (
-        operation TEXT PRIMARY KEY REFERENCES operations (id) ON DELETE CASCADE,
-        payload TEXT NOT NULL
-    )"#,
-    r#"CREATE TABLE operation_plans (
-        operation TEXT PRIMARY KEY REFERENCES operations (id) ON DELETE CASCADE,
-        plan TEXT NOT NULL
-    )"#,
     r#"CREATE TABLE operation_steps (
         operation TEXT NOT NULL REFERENCES operations (id) ON DELETE CASCADE,
         step TEXT NOT NULL,
@@ -395,22 +392,6 @@ const SCHEMA: &[&str] = &[
     r#"CREATE INDEX activities_target ON activities (target_type, target_id)"#,
     r#"CREATE INDEX activities_target_node ON activities (target_node)"#,
     r#"CREATE INDEX activities_sample ON activities (command, caller_ip, path, created_at)"#,
-    r#"CREATE TABLE caddy_adoptions (
-        node TEXT PRIMARY KEY REFERENCES nodes (name) ON DELETE CASCADE,
-        status TEXT NOT NULL,
-        unit TEXT NOT NULL,
-        caddyfile TEXT NOT NULL,
-        sha256 TEXT NOT NULL,
-        backup TEXT,
-        storage TEXT NOT NULL,
-        https_port INTEGER NOT NULL,
-        preamble TEXT NOT NULL,
-        sites TEXT NOT NULL,
-        certificates TEXT NOT NULL,
-        error_code TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )"#,
     r#"CREATE TABLE caddy_backups (
         id INTEGER PRIMARY KEY,
         node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE,

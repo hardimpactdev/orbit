@@ -466,13 +466,23 @@ mod tests {
         ("record_route_updated", "AFTER UPDATE ON routes"),
     ];
 
-    /// As the earlier chain left a database: its extra column, its record event outbox and triggers, and its migration
-    /// records in place of the schema's.
+    /// As the earlier chain left a database: its extra column, its record event outbox and triggers, its tables for
+    /// running Operations' secrets and plans and for Caddy adoptions, and its migration records in place of the
+    /// schema's.
     async fn as_the_earlier_chain_left_it(names: &[&str]) {
         let mut statements = vec![
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
             "CREATE TABLE record_events (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL,
                 record_id TEXT NOT NULL, snapshot TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
+                .to_owned(),
+            "CREATE TABLE operation_secrets (operation TEXT PRIMARY KEY REFERENCES operations (id) ON DELETE CASCADE,
+                payload TEXT NOT NULL)"
+                .to_owned(),
+            "CREATE TABLE operation_plans (operation TEXT PRIMARY KEY REFERENCES operations (id) ON DELETE CASCADE,
+                plan TEXT NOT NULL)"
+                .to_owned(),
+            "CREATE TABLE caddy_adoptions (node TEXT PRIMARY KEY REFERENCES nodes (name) ON DELETE CASCADE,
+                status TEXT NOT NULL)"
                 .to_owned(),
             "DELETE FROM migrations".to_owned(),
         ];
@@ -517,8 +527,8 @@ mod tests {
         (dir, app)
     }
 
-    /// A database every earlier migration ran on is taken as the schema: it keeps its rows, loses the column nothing
-    /// reads, and records only the schema migration.
+    /// A database every earlier migration ran on is taken as the schema: it keeps its rows, loses the column and tables
+    /// nothing reads, and records only the schema migration.
     #[test]
     fn a_database_the_earlier_chain_built_is_adopted() {
         let (dir, app) = scratch("adopt");
