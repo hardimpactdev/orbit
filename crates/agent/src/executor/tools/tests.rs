@@ -275,6 +275,8 @@ impl Wait for NoWait {
 struct FakeChecks<'a> {
     healthy: Box<dyn Fn() -> bool + 'a>,
     restarts: RefCell<Vec<String>>,
+    /// A Process whose Instance container is asleep: resolving it fails.
+    asleep: Option<&'static str>,
 }
 
 impl<'a> FakeChecks<'a> {
@@ -282,6 +284,7 @@ impl<'a> FakeChecks<'a> {
         Self {
             healthy: Box::new(healthy),
             restarts: RefCell::new(Vec::new()),
+            asleep: None,
         }
     }
 }
@@ -331,6 +334,15 @@ impl Checked for FakeProcess<'_, '_> {
 
 impl Checks for FakeChecks<'_> {
     fn targets(&self, processes: &[Dependent]) -> Result<Vec<Box<dyn Checked + '_>>, ToolError> {
+        if let Some(name) = processes
+            .iter()
+            .find(|p| Some(p.name.as_str()) == self.asleep)
+        {
+            return Err(ToolError::new(
+                "tool.invalid",
+                format!("process.target_inactive: {} is not running", name.name),
+            ));
+        }
         Ok(processes
             .iter()
             .map(|p| {
@@ -1236,6 +1248,64 @@ fn a_release_update_restarts_and_checks_every_process_that_uses_the_tool() {
         2,
         "the failed version's folder is gone; 0.7.0 and 0.7.2 stay"
     );
+}
+
+#[test]
+fn a_process_on_a_sleeping_instance_refuses_the_write_before_anything_changes() {
+    let (fake, root) = (Fake::default(), root());
+    let link = root.0.join("opt/orbit/tools/bin/conn-server");
+    let folders = root.0.join("opt/orbit/tools/conn-server");
+    let checks = FakeChecks {
+        asleep: Some("worker"),
+        ..FakeChecks::new(|| true)
+    };
+    let apt = Apt {
+        checks: &checks,
+        ..apt(&fake, &root)
+    };
+    let (old, old_sha) = tarball("0.7.0");
+    *fake.tarball.borrow_mut() = Some(old);
+    write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.0", &old_sha, false),
+        true,
+    )
+    .unwrap();
+    let before = fs::read_link(&link).unwrap();
+    let restarts = fake.ran("restart");
+    let (new, new_sha) = tarball("0.7.2");
+    *fake.tarball.borrow_mut() = Some(new);
+    let error = write(
+        &apt,
+        Kind::Update,
+        &with_processes(release_tool("0.7.2", &new_sha, true)),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.invalid", "{error}");
+    assert!(error.detail.contains("worker"), "{error}");
+    // The live link still points at a binary that exists, the old one.
+    assert_eq!(fs::read_link(&link).unwrap(), before);
+    assert!(fs::metadata(&link).is_ok(), "the live link dangles");
+    assert_eq!(fs::read_dir(&folders).unwrap().count(), 1);
+    assert_eq!(fake.ran("restart"), restarts, "nothing restarted");
+    assert!(checks.restarts.borrow().is_empty());
+
+    // apt: the package is not written.
+    fake.has("jq", "1.7");
+    fake.offer("jq", &["1.8", "1.7"]);
+    let error = write(
+        &apt,
+        Kind::Update,
+        &with_processes(tool(
+            json!({"package": "jq", "package_owned": true, "desired_version": "1.8"}),
+        )),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.invalid", "{error}");
+    assert_eq!(fake.version("jq").as_deref(), Some("1.7"));
 }
 
 #[test]

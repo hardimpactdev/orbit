@@ -278,7 +278,7 @@ async fn a_tool_a_process_runs_is_not_removed(app: Application) {
     )
     .await
     .unwrap();
-    db::sql("UPDATE processes SET tool_id = ?1 WHERE id = ?2")
+    db::sql("UPDATE processes SET tool_id = ?1, status = 'active' WHERE id = ?2")
         .unwrap()
         .bind(tool.id)
         .bind(process.id)
@@ -966,6 +966,9 @@ async fn a_tool_write_sends_each_process_health_check(app: Application) {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     let pid = res["data"]["input"]["process"].as_i64().unwrap();
+    db::processes::set_state(pid, "active", None, None, Utc::now())
+        .await
+        .unwrap();
     let input = crate::operations::tools::input(&jq, false).await.unwrap();
     assert_eq!(
         input["processes"],
@@ -975,7 +978,7 @@ async fn a_tool_write_sends_each_process_health_check(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn dependent_processes_carry_production_flavor_and_skip_pending_releases(app: Application) {
+async fn dependent_processes_are_live_ones_with_production_flavor(app: Application) {
     let _state = state(&app).await;
     node("n1").await;
     let jq = owned("n1", "jq", None).await;
@@ -1048,11 +1051,64 @@ async fn dependent_processes_carry_production_flavor_and_skip_pending_releases(a
         .await
         .unwrap();
 
+    let asleep = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: "n1".into(),
+            name: "asleep".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let broken = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: "n1".into(),
+            name: "broken".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    for i in [dev.id, prod_live.id, prod_pending.id, asleep.id] {
+        db::instances::set_status(i, db::instances::status::ACTIVE, now)
+            .await
+            .unwrap();
+    }
+    db::instances::set_status(broken.id, db::instances::status::FAILED, now)
+        .await
+        .unwrap();
+    db::instances::set_power(asleep.id, db::instances::power::ASLEEP, now)
+        .await
+        .unwrap();
+
     let mut ids = Vec::new();
-    for (name, instance_id) in [
-        ("dev-worker", Some(dev.id)),
-        ("prod-live-worker", Some(prod_live.id)),
-        ("prod-pending-worker", Some(prod_pending.id)),
+    // (name, Instance, status, desired state): only the first two restart with the Tool.
+    for (name, instance_id, status, desired) in [
+        ("dev-worker", Some(dev.id), "active", "running"),
+        ("prod-live-worker", Some(prod_live.id), "active", "running"),
+        (
+            "prod-pending-worker",
+            Some(prod_pending.id),
+            "active",
+            "running",
+        ),
+        ("asleep-worker", Some(asleep.id), "active", "running"),
+        ("broken-worker", Some(broken.id), "active", "running"),
+        ("stopped-worker", None, "active", "stopped"),
+        ("failed-worker", None, "failed", "running"),
+        ("creating-worker", None, "creating", "running"),
     ] {
         let p = db::processes::insert_process(
             &db::processes::NewProcess {
@@ -1071,6 +1127,9 @@ async fn dependent_processes_carry_production_flavor_and_skip_pending_releases(a
         )
         .await
         .unwrap();
+        db::processes::set_state(p.id, status, Some(desired), None, now)
+            .await
+            .unwrap();
         tdb::set_process_tool(p.id, Some(jq.id)).await.unwrap();
         ids.push(p.id);
     }

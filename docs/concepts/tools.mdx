@@ -119,7 +119,13 @@ A link that already points at the pinned version and tarball digest is `unchange
 
 ## Processes that use a Tool
 
-A systemd [Process](/concepts/processes#upgrade-a-process) that runs a Tool's program names that Tool. When an install, update or converge changes the Tool, the action carries those Processes in `processes`, and `orbit-agent` cycles and checks each one on the new version. When one fails its check, the Tool goes back to its previous version and every Process is checked again:
+A systemd [Process](/concepts/processes#upgrade-a-process) that runs a Tool's program names that Tool. When an install, update or converge changes the Tool, the action carries those Processes in `processes`, and `orbit-agent` cycles and checks each one on the new version.
+
+Only a Process that runs takes part: its status is `active`, it is meant to run (not stopped), and its Instance, if any, is `active` and awake. A production Instance waiting for its first release has no container, so its Process is left out as well. A Process you stopped stays stopped, and a sleeping, failed or creating Instance's Process is not touched.
+
+`orbit-agent` finds every listed Process before it changes anything. When a Process's container is gone or stopped, it refuses the write with `tool.invalid` and the Tool stays as it was.
+
+When a Process fails its check, the Tool goes back to its previous version and every Process is checked again:
 
 - A release Tool's link moves back to the previous version folder, which is always kept, and the failed version's folder is removed (`tool.upgrade_rolled_back`).
 - An apt Tool's previous version is installed again when the repository still offers it (`tool.upgrade_rolled_back`). When it does not, the new version stays and the action fails with `tool.rollback_unavailable`.
@@ -175,6 +181,6 @@ A Tool in params:
 
 For `release`, add `"release": {"url", "sha256", "source", "unit"}` and an exact `desired_version`. An apt result adds `manager_version`, `held`, and `source` (the repository name or `archive`). A release result adds `source_sha256`, `binary_sha256`, `path`, `unit`, and whether the unit was cycled.
 
-`processes` lists the Processes on the Node that run the Tool's program, each with `process_id` and `name`, plus `instance_id` for an Instance Process, `flavor: "production"` for a live production Instance Process (pending production Instances without a live release are skipped), and an optional `health_check` ([Processes that use a Tool](#processes-that-use-a-tool)).
+`processes` lists the Processes on the Node that run the Tool's program, each with `process_id` and `name`, plus `instance_id` for an Instance Process, `flavor: "production"` for a live production Instance Process, and an optional `health_check`. Only Processes that run are listed ([Processes that use a Tool](#processes-that-use-a-tool)).
 
 A failed action answers `"<code>: <detail>"`, for example `tool.package_held: jq is held at 1.7`.

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::apt::{Apt, Kind, valid_package};
-use super::{ToolError, ToolInput, verify_processes, write_file};
+use super::{ToolError, ToolInput, process_targets, verify_processes, write_file};
 use crate::executor::processes::check::Revert;
 
 /// The largest tarball a release download may be.
@@ -378,6 +378,9 @@ pub fn write<S: System>(
         ));
     }
 
+    // Every Process that will restart on the new version is found before anything changes.
+    let targets = process_targets(apt, input)?;
+
     let failed = |what: &str, e: std::io::Error| {
         ToolError::new("tool.release_failed", format!("{what}: {e}"))
     };
@@ -446,26 +449,38 @@ pub fn write<S: System>(
         let _ = switch_back();
         why
     };
-    if fs::read_link(&layout.link).ok().as_deref() != Some(binary.as_path()) {
-        return Err(ToolError::new(
-            "tool.release_link_failed",
-            restore(format!(
-                "{} does not point at the new binary",
-                layout.link.display()
-            )),
-        ));
-    }
-    let restarted = match unit {
-        Some(unit) => {
-            restart(system, unit)
-                .map_err(|e| ToolError::new("tool.release_restart_failed", restore(e)))?;
-            true
+    // Every error from here on has switched back, or tried to.
+    let switched = (|| {
+        if fs::read_link(&layout.link).ok().as_deref() != Some(binary.as_path()) {
+            return Err(ToolError::new(
+                "tool.release_link_failed",
+                restore(format!(
+                    "{} does not point at the new binary",
+                    layout.link.display()
+                )),
+            ));
         }
-        None => false,
-    };
-    // Every Process that runs this Tool's program restarts on the new version; one that fails switches the Tool back.
-    verify_processes(apt, input, || switch_back().map_err(Revert::Failed))?;
-    new_folder.keep();
+        let restarted = match unit {
+            Some(unit) => {
+                restart(system, unit)
+                    .map_err(|e| ToolError::new("tool.release_restart_failed", restore(e)))?;
+                true
+            }
+            None => false,
+        };
+        // Every Process that runs this Tool's program restarts on the new version; one that fails switches the Tool
+        // back.
+        verify_processes(apt, input, targets, || {
+            switch_back().map_err(Revert::Failed)
+        })?;
+        Ok(restarted)
+    })();
+    // The folder the link points at stays, so the live binary never dangles: on success, and when a switch back
+    // failed and left the link on the new version.
+    if switched.is_ok() || fs::read_link(&layout.link).ok().as_deref() == Some(binary.as_path()) {
+        new_folder.keep();
+    }
+    let restarted = switched?;
 
     // Keep the new and the previous version; prune Orbit's other version folders.
     let keep: Vec<PathBuf> = std::iter::once(folder.clone())

@@ -323,21 +323,31 @@ pub async fn dependents(id: i64) -> Result<Vec<i64>> {
         .collect()
 }
 
-/// The Processes that run this Tool's program, as the agent's `processes` input takes them: each
-/// with its placement (`instance_id`, and `flavor: "production"` for a live production release)
-/// and `health_check` when its record has one. A production Instance Process waiting for its
-/// first release has no container yet and is omitted.
+/// The Processes that run this Tool's program and that a Tool write restarts and checks, as the agent's `processes`
+/// input takes them: each with its placement (`instance_id`, and `flavor: "production"` for a live production release)
+/// and `health_check` when its record has one.
+///
+/// Only a Process that is `active` and meant to run takes part, on the node or on an `active`, awake Instance. A
+/// Process the user stopped stays stopped, a failed one cannot judge the new version, and a sleeping or failed
+/// Instance, or a production Instance waiting for its first release, has no container to restart it in.
 pub async fn dependent_processes(id: i64) -> Result<Vec<Value>> {
+    use super::instances::{power, status};
     let mut out = Vec::new();
     for process in dependents(id).await? {
         let Some(p) = super::processes::get_process(process).await? else {
             continue;
         };
+        if p.status != "active" || p.desired_state != crate::operations::processes::RUNNING {
+            continue;
+        }
         let mut entry = serde_json::json!({"process_id": p.id, "name": p.name});
         if let Some(instance) = p.instance_id {
             let Some(inst) = super::instances::get(instance).await? else {
                 continue;
             };
+            if inst.status != status::ACTIVE || inst.power != power::AWAKE {
+                continue;
+            }
             if inst.is_production() {
                 if inst.release_live.is_none() {
                     continue;

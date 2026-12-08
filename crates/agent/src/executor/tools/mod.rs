@@ -217,16 +217,29 @@ fn node_apt<'a>(
     }
 }
 
-/// Restarts and checks the Tool's Processes after a write changed it; `revert` puts the previous version back.
+/// The Tool's Processes, each ready to restart and check. A write resolves them before it changes anything, so a
+/// Process whose container is gone or stopped refuses the write (`tool.invalid`) and leaves the node as it was.
+pub(crate) fn process_targets<'a, S: System>(
+    apt: &Apt<'a, S>,
+    input: &ToolInput,
+) -> Result<Vec<Box<dyn Checked + 'a>>, ToolError> {
+    if input.processes.is_empty() {
+        return Ok(Vec::new());
+    }
+    apt.checks.targets(&input.processes)
+}
+
+/// Restarts and checks the Tool's Processes (from [`process_targets`]) after a write changed it; `revert` puts the
+/// previous version back.
 pub(crate) fn verify_processes<S: System>(
     apt: &Apt<'_, S>,
     input: &ToolInput,
+    mut targets: Vec<Box<dyn Checked + '_>>,
     revert: impl FnOnce() -> Result<(), Revert>,
 ) -> Result<(), ToolError> {
-    if input.processes.is_empty() {
+    if targets.is_empty() {
         return Ok(());
     }
-    let mut targets = apt.checks.targets(&input.processes)?;
     check::verify(&mut targets, apt.checks.wait(), apt.checks.timing(), revert).map_err(|failed| {
         match failed {
             Failure::RolledBack { reason } => ToolError::new(
@@ -565,6 +578,7 @@ pub fn write<S: System>(
         let found = installed.expect("a write is skipped only for an installed package");
         return Ok(answer("unchanged", Some(found.version), found.held));
     }
+    let targets = process_targets(apt, input)?;
     let repository = input.repository.as_ref();
     if let Some(repository) = repository {
         // Only what Orbit already owns stays preferred until this package is verified.
@@ -613,7 +627,9 @@ pub fn write<S: System>(
     match after {
         Some(found) if found.version == version => {
             let previous = installed.as_ref().map(|i| i.version.clone());
-            verify_processes(apt, input, || revert_apt(apt, input, previous.as_deref()))?;
+            verify_processes(apt, input, targets, || {
+                revert_apt(apt, input, previous.as_deref())
+            })?;
             if let Some(repository) = repository {
                 apt.pin(
                     repository,

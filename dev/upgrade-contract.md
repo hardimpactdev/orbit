@@ -46,8 +46,12 @@ node whose systemd unit runs the Tool's program.
 - Each Process is its unit `<prefix>-process-<id>-<name>.service`, on the node or (with `instance_id`) in that
   Instance's container. The unit must carry the Process's marker, as for `process.restart`.
 - The step runs only when the write changed the Tool (`outcome: applied`). `unchanged` restarts nothing.
-- The Gateway computes the list: every Process on the node whose `tool` names this Tool. It sends `[]` or leaves it out
+- The Gateway computes the list: every Process on the node whose `tool` names this Tool, is `active` and meant to run,
+  on the node or on an `active`, awake Instance (a production one with a live release). It sends `[]` or leaves it out
   when none does.
+- The agent resolves every listed Process before it changes anything. A container that is gone or stopped refuses the
+  write (`tool.invalid`) with the Tool unchanged. Every error after the switch switches back, and the folder the link
+  points at is never removed.
 - `health_check.command` runs without a shell, as root, on the node or in the Instance's container. It carries no
   secret.
 
