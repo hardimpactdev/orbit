@@ -1,44 +1,10 @@
 ---
 title: "database:update"
 sidebarTitle: "database:update"
-openapi: "/openapi.json PATCH /api/v1/database-connections/{database_connection}"
-description: "Check fields on a managed database connection. Managed connections keep their identity and credentials."
+openapi: "/openapi.json PATCH /api/v1/database-connections/{database}"
+description: "Managed database connection settings are fixed."
 ---
 
-## Behavior
+Orbit validates the request and resolves the managed connection. Valid requests return `409 database.server_connection_managed`.
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database.update` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). `password` is verified through an encrypted verifier and never stored in plain text. See [Safe retries](/concepts/operations#safe-retries).
-- **Request body**:
-  - A JSON object with at least one of: `driver` (`mysql`, `pgsql`, `sqlite`, or `redis`), `node` (string or `null`), `port` (integer `1` to `65535` or `null`), `database` (string or `null`), `username` (string or `null`), or `password` (string or `null`).
-  - An empty object, any unknown field, or a value of the wrong type returns `422` (`validation.failed`).
-- **Guards**:
-  - The database connection and its backing server must exist (`404 not_found`).
-  - The database must not be `pending`, `removing`, or importing, and no other Operation may own its backing database server (`409 operation.target_busy`).
-- **Execution**:
-  1. Compares each supplied field against the stored managed connection (`node` against the server's node name and `port` against the server's port).
-  2. Managed PostgreSQL, MySQL, and Valkey connections keep their identity and credentials. If any supplied field differs from the stored value, Orbit refuses with `409` (`database.server_connection_managed`); create a new connection and move its consumers instead.
-  3. When every supplied field matches the stored record, Orbit records a `database.update` Operation that is already `succeeded`—with `slug` and `fields` (field names only, never the password) in `input` and `{"backend": "active"}` in `result`—and returns HTTP `202 Accepted`. No node is contacted.
-- **Redaction**: Submitted passwords are never written to Operation inputs or returned in responses.
-
-## Flow
-
-<div className="flow-at" data-chart="database/update"></div>
-
-<Accordion title="Changes from Orbit">
-- Replaced the CLI lane, `database.update_required` client check, Swamp/SSH lane, and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), and optional `Idempotency-Key` safe retries.
-- `node` takes the server's node name instead of a numeric node ID.
-- Kept Orbit's external/SQLite record updates (`host`, `path`, credentials) and managed Valkey database-index live check in the chart as not built yet; matching managed PostgreSQL, MySQL, and Valkey updates settle immediately in the Gateway with no node contact, while differing fields return `409 database.server_connection_managed`.
-</Accordion>
-
-## Error codes
-
-| Status | Code | Meaning |
-| --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No database connection has this slug, or its backing server is missing. |
-| `409` | `database.server_connection_managed` | One or more supplied fields differ from the managed connection's stored values. |
-| `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing, or another Operation owns its database server. |
-| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.update` request. |
-| `422` | `validation.failed` | `"The request data is invalid."` — the body is not a JSON object, supplies no fields, includes an unknown field, has an invalid field value, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
-| `500` | `internal` | Internal database error. |
+The body must contain at least one of `driver`, `node`, `port`, `database`, `username` or `password`. A missing connection returns `404 not_found`. Invalid fields return `422 validation.failed`.

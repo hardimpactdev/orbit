@@ -1,66 +1,26 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/server-update.mmd
   %% command: database:server:update
   %% kind: database_server.close
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
-  %% lane A icon=server pill=executes tone=green
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
-  participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and whole-action sealed JetStream database_server.close order/receipt replace separate container inspect, ACL close, and probe orders — whole-action JetStream orders (ADR 0271)
-  participant G as Gateway<br/>orbit-gateway
-  participant A as Server node<br/>orbit-agent
-  C->>G: database:server:update<br/>PATCH /api/v1/database-servers/{server}
-  %%> Request:
-  %%> - `PATCH /api/v1/database-servers/{server}` with a bearer token in `Authorization` and optional `Idempotency-Key`
-  %%> Input:
-  %%> - JSON body `{"require_password": true}`
-  %% deviation: bearer token check (401 unauthorized) and Idempotency-Key replay replace WireGuard peer access check — bearer auth only
-  Note over G: Authenticate, validate and check guards<br/>require_password · driver · active · node · passwords
-  %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
-  %%> - body is a JSON object with only `require_password: true` (`422 validation.failed`, `details.require_password`)
-  %%> - server and node exist (`404 not_found`); driver is `redis` (Valkey)
-  %%> - Valkey server is `active` (`409 database.server_inactive`), node holds active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`), and every recorded connection on the server has a password (`409 database.server_in_use`)
-  alt invalid request, missing, or refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
-    %%> Failure:
-    %%> - returns `401`, `404`, `409`, or `422` and starts no Operation
-  else PostgreSQL or MySQL server
-    G--xC: 422 database.driver_unsupported<br/>SQL server · no Operation
-    %%> Result:
-    %%> - only Valkey (`redis`) servers have a passwordless default user to close; PostgreSQL and MySQL servers always require credentials, so no Operation starts
-  else Valkey server close admitted
-    Note over G: Start Operation<br/>database_server.close · running
-    %%> What it does:
-    %%> - starts a `database_server.close` Operation (`slug` in `input`, never the password)
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
-    G->>A: Order database_server.close<br/>&lt;op&gt;.database-server.close.0 on orbit.agent.{node}.orders
-    %%> What it does:
-    %%> - publishes a sealed JetStream order with `slug`, `address`, `port`, admin `password`, `default_open`, and recorded ACL `users` on `orbit.agent.{node}.orders`
-    Note over A: Check default clients, write /data/users.acl and verify<br/>CLIENT LIST · 0600 hashes · ACL LOAD · NOAUTH · admin AUTH
-    %%> What it does:
-    %%> - when `default_open` is `true`, checks `CLIENT ID` and `CLIENT LIST` to prove no other `default` session is active (`database.server_in_use`)
-    %%> - atomically writes `/data/users.acl` (`0600`, SHA-256 hashes only) with the admin hash on `default`, reloads live ACLs (`ACL LOAD`, stopping and starting the container when live auth or `aclfile` requires it), and verifies `ACL LIST` / `ACL GETUSER`
-    %%> - probes unauthenticated `PING` for `NOAUTH`, proves wrong-password refusal, and verifies admin `AUTH` and `PING`
-    alt another default client connected or check fails
-      A--xG: Failure receipt or timeout<br/>database.server_in_use · database.server_login_failed
-      %%> When:
-      %%> - another `default` session is active (`database.server_in_use`), ACL reload fails (`database.valkey_acl_failed`), or the `NOAUTH` / admin probe fails (`database.server_login_failed`)
-      Note over G: Record failure<br/>server default_open unchanged
-    else ACL closed and NOAUTH verified
-      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · default_open: false · requires_password: true
-      %%> Returns:
-      %%> - `slug`, `default_open: false`, and `requires_password: true`
-      Note over G: Record server closed<br/>default_open: false · succeeded
-      %%> Result:
-      %%> - updates `default_open` to `false` on `database_servers` and marks `database_server.close` as `succeeded`
-    end
-    loop poll after poll_after_seconds until terminal
-      C->>G: operation:show<br/>GET /api/v1/operations/{id}
-      G-->>C: 200 OK<br/>running · succeeded · failed
-    end
+  %% lane A icon=server pill=executes tone=amber
+  %% lane D icon=database pill=service tone=indigo
+  participant C as Caller
+  participant G as orbit-gateway
+  participant A as orbit-agent
+  participant D as Database Node
+
+  C->>G: PATCH /api/v1/database-servers/{slug}
+  alt Request is refused
+    G-->>C: Error with the reason
+  else Request is accepted
+    G-->>C: 202 Accepted · Operation ID
+    G->>A: Sealed database_server.close order
+    A->>D: Authenticate as the Valkey default user
+    A->>D: Set the admin password hash and persist the ACL
+    A->>D: Verify authentication is required
+    A-->>G: Journaled result or error
+    C->>G: Read the Operation
+    G-->>C: Operation status and result
   end

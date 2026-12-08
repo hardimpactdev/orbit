@@ -1,114 +1,29 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/destroy.mmd
   %% command: database:destroy
   %% kind: database.destroy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
-  %% lane PG icon=database pill=target tone=purple
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane and interactive --force confirmation — Orbit has no CLI
-  participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and whole-action JetStream database.destroy order/receipt replace separate docker.container.read, database.removal.read, and database.removal.drop orders — whole-action JetStream orders (ADR 0271)
-  participant G as Gateway<br/>orbit-gateway
-  participant A as Target node<br/>orbit-agent
-  participant PG as Database server<br/>PostgreSQL · MySQL · Valkey
-  C->>G: database:destroy<br/>DELETE /api/v1/database-connections/{database}
-  %%> Request:
-  %%> - `DELETE /api/v1/database-connections/{database}` with a bearer token in `Authorization`
-  %% deviation: bearer token check (401 unauthorized), explicit admission refusal branch, and active test-pool lease guard (409 database.test_pool_leased) replace WireGuard node-access check (403) — bearer auth with optional Idempotency-Key and Gateway-managed test pool leases
-  Note over G: Authenticate and check guards<br/>attachments · test leases · settled · online node
-  %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
-  %%> - database exists (`404 not_found`), is not attached to any Instance (`409 database.connection_attached`), and has no active test pool leases (`409 database.test_pool_leased`)
-  %%> - database status is not `pending`, `removing`, or importing (`409 operation.target_busy`)
-  %%> - server exists (`404 not_found`) and its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); database errors return `500` (`internal`)
-  alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
-    %%> Failure:
-    %%> - keeps the database record and starts no Operation
-  else external or SQLite connection (being built)
-    %% not built yet: synchronous record-only deletion (200) for external or SQLite connections without a server
-    Note over G: Delete only the record (being built)<br/>200 OK · external database kept
-    %%> Status:
-    %%> - being built: deleting an external or SQLite connection record synchronously without contacting a server
-  else managed server admitted
-    Note over G: Mark removing and start Operation<br/>database.destroy · save previous status
-    %%> What it does:
-    %%> - marks the row `removing` (keeping its previous status for rollback on failure), collects all database names (primary plus any `<db>_test` and `<db>_test_test_1..N`) and logins, and starts a `database.destroy` Operation
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
-    %%> Next:
-    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: Order database.destroy<br/>&lt;op&gt;.database.destroy.0 on orbit.agent.{node}.orders
-    %%> What it does:
-    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, and `root_password`
-    %%> - SQL engines send `database`, `databases` (primary plus any recorded test pool), `owner`, `drop_owner` (`false` when another connection on the server shares the Instance's owner login), `adopt_owner` (`true` only when another connection shares the owner or this connection's create adopted it), `test_prefix` (MySQL), recorded `users`, `attempt`, and `strict`; Valkey sends `server_slug`, `default_open`, `username`, and the remaining ACL `users`
-    alt Valkey (redis)
-      A->>PG: Rewrite /data/users.acl and ACL LOAD<br/>remove user · verify ACL GETUSER nil
-      %%> What it does:
-      %%> - atomically publishes `/data/users.acl` (`0600`, SHA-256 hashes only) without the removed user, runs `ACL LOAD` (or stops and starts Valkey if required), and verifies `ACL GETUSER` returns nil (`database.destroy_incomplete` otherwise)
-      alt user absent confirmed
-        PG-->>A: ACL user removed
-        A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · dropped · users
-        Note over G: Delete database record and finish<br/>succeeded
-        %%> Result:
-        %%> - deletes the `database_connections` row and marks `database.destroy` as `succeeded`
-      else ACL error or timeout
-        A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
-        Note over G: Restore previous status and fail<br/>record kept
-        %%> Result:
-        %%> - restores the row's previous status in SQLite and marks `database.destroy` as `failed`
-      end
-    else PostgreSQL or MySQL (pgsql · mysql)
-      A->>PG: Classify names and check blockers<br/>sqlx · primary + test pool · shared owner · sessions
-      %%> What it does:
-      %%> - PostgreSQL: owner is Orbit's when plain with the create tag (or plain with `adopt_owner: true`), extra logins have no elevated attribute (and `REPLICATION` only when recorded), every database in `databases` is held by that owner; checks sessions, replication slots, prepared transactions, subscriptions across all `databases`, and external dependencies of roles to drop
-      %%> - MySQL (TLS required): `'<owner>'@'%'` is plain with no non-`%` host rows and carries `attempt` in `USER_ATTRIBUTES` (or `adopt_owner: true`), holds grants on every database in `databases`; extra logins have no elevated privileges or non-`%` host rows; checks `PROCESSLIST` and cross-schema `KEY_COLUMN_USAGE`
-      alt foreign name or blockers
-        PG-->>A: Foreign name or blockers found
-        %%> When:
-        %%> - the create succeeded and the server holds a name Orbit cannot prove it made (`database.ownership_unproven`)
-        %%> - something still uses any database in the removal set or a login to drop (`database.in_use`)
-        A--xG: Receipt database.ownership_unproven or database.in_use<br/>orbit.agent.{node}.receipts · nothing dropped
-        %%> Returns:
-        %%> - refuses before altering any database or dropping any login
-        Note over G: Restore previous status and fail<br/>record kept
-        %%> Result:
-        %%> - restores the row's previous status in SQLite and marks `database.destroy` as `failed`
-      else no blockers
-        A->>PG: Re-verify ownership and drop<br/>PG: fence & OID drop · MySQL: re-check & DROP
-        %%> What it does:
-        %%> - PostgreSQL: verifies OIDs for every database in `databases`, sets `ALLOW_CONNECTIONS false` on each, rechecks blockers, drops all databases and Orbit-owned logins by OID (keeping the shared Instance owner when `drop_owner: false`), and verifies absence (restoring `ALLOW_CONNECTIONS` on failure)
-        %%> - MySQL: re-verifies owner classification, grants, and blockers before `DROP DATABASE` on each name in `databases`, drops each recorded extra login, drops the owner when `drop_owner: true` (else revokes its grants on the dropped databases and `test_prefix`), and verifies absence (`database.stale` if changed, `database.destroy_incomplete` if still present)
-        %%> - after a failed create (`strict: false`), foreign names stay on the server and appear in `kept`
-        alt drop succeeds
-          PG-->>A: Databases and logins dropped
-          %%> Returns:
-          %%> - confirms every database in the removal set (if present) and all dropped logins are removed
-          A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · dropped · databases · users · kept
-          %%> Returns:
-          %%> - `database`, `dropped` boolean, dropped `databases`, dropped `users`, and any foreign names `kept`
-          Note over G: Delete database record and finish<br/>users & leases cascaded · succeeded
-          %%> Result:
-          %%> - deletes the `database_connections` row (cascading `database_users` and expired `database_test_leases`) and marks `database.destroy` as `succeeded`
-        else drop fails or times out
-          A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
-          %%> When:
-          %%> - SQL fails on the server (`database.stale`, `database.destroy_incomplete`, `database.in_use`, `database.query_failed`) or the 30 s order times out
-          Note over G: Restore previous status and fail<br/>record kept
-          %%> Result:
-          %%> - restores the row's previous status in SQLite and marks `database.destroy` as `failed`
-        end
-      end
+  %% lane D icon=database pill=service tone=indigo
+  participant C as Caller
+  participant G as orbit-gateway
+  participant A as orbit-agent
+  participant D as Database Node
+
+  C->>G: DELETE /api/v1/database-connections/{slug}
+  alt Request is refused
+    G-->>C: Error with the reason
+  else Request is accepted
+    G-->>C: 202 Accepted · Operation ID
+    G->>A: Sealed database.destroy order
+    alt PostgreSQL or MySQL
+      A->>D: Check ownership, active sessions and engine dependencies
+      A->>D: Drop the recorded databases and unshared logins
+    else Valkey
+      A->>D: Delete the recorded ACL user and save the ACL
     end
-    loop poll after poll_after_seconds until terminal
-      C->>G: operation:show<br/>GET /api/v1/operations/{id}
-      %%> What it does:
-      %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
-      %%> Returns:
-      %%> - the Operation status and final `result` or `error`
-    end
+    A-->>G: Journaled result or error
+    C->>G: Read the Operation
+    G-->>C: Operation status and result
   end

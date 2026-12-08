@@ -15,10 +15,9 @@ description: "Require a password for a database server's default user."
 - **Execution**:
   1. Validates the JSON body before looking up the server.
   2. Resolves the database server by `slug` (`404 not_found` if unknown).
-  3. Closing a passwordless default user applies only to Valkey (`redis`) servers. PostgreSQL (`pgsql`) and MySQL (`mysql`) servers return `422` (`database.driver_unsupported`) and start no Operation.
+  3. This endpoint applies to Valkey (`redis`) servers. PostgreSQL and MySQL return `422 database.driver_unsupported`.
   4. Verifies the Valkey server is `active` (`409 database.server_inactive`), its hosting node holds an active `database` role and is online (`409 database.node_role_missing`, `409 database.node_offline`), every connection recorded on the server has a password (`409 database.server_in_use`), and no other Operation owns the server (`409 operation.target_busy`).
-  5. Claims the per-server fence in the admission transaction, starts a `database_server.close` Operation (`202 Accepted`), and publishes a sealed `database_server.close` order (5-minute timeout) to `orbit-agent` containing only `active` ACL users. Under the per-server ACL lock (`valkey-<slug>.lock`), when `default_open` is `true`, the agent checks `CLIENT LIST` to confirm no other `default` client is connected (`database.server_in_use`), atomically writes `/data/users.acl` (`0600`, SHA-256 hashes only) with the admin hash on `default`, reloads ACLs (`ACL LOAD`, or stopping and starting Valkey when that fails), and verifies unauthenticated `PING` returns `NOAUTH` while admin `AUTH` succeeds.
-  6. On success, sets `default_open` to `false` on the server record.
+  5. Orbit starts a `database_server.close` Operation and returns HTTP `202 Accepted`. The Node sets the default user's admin password hash with `ACL SETUSER`, persists it with `ACL SAVE`, and verifies that Valkey requires authentication. Managed Valkey servers require passwords from creation.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -27,7 +26,6 @@ description: "Require a password for a database server's default user."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, plain `orbit-gateway` and `orbit-agent` naming, and explicit admission refusal codes (`401`, `404`, `409`, `422`).
-- Runs container ACL verification, default-client check (`database.server_in_use`), atomic `/data/users.acl` publication, `ACL LOAD`, and `NOAUTH`/admin `PING` probes as one whole-action sealed `database_server.close` JetStream order (`<operation>.database-server.close.0` on `orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Added `operation:show` polling to match the async API contract.
 </Accordion>
 

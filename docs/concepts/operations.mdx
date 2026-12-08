@@ -12,7 +12,7 @@ Operations start **only** through the HTTP API, the MCP server, or the Gateway i
 Not every API call starts a background job:
 
 - **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`, `process:logs`), Gateway-only record mutations (`project:*`, `project:process:*`, `project:schedule:*`, `instance:setup-step:*`, `instance:teardown-step:*`, `instance:deploy-step:*`, `github:*`, `extension:*`), and unchanged attachment repeats finish inside the HTTP request.
-- **Recorded synchronously (`202 Accepted`).** [`database:update`](/api/database/update) validates against the stored database record and records an already-succeeded `database.update` Operation without contacting any node. [`firewall:allow`](/api/firewall-rule/create) does the same (`outcome: "rule_exists"`) when a rule repeats an Orbit-protected port.
+- **Recorded synchronously (`202 Accepted`).** [Add a firewall rule](/api/firewall-rule/create) records `outcome: "rule_exists"` when the request repeats an Orbit-protected port.
 - **Asynchronous (`202 Accepted`).** Any request that contacts a node agent or changes running infrastructure records a `running` Operation, spawns its background job, and returns immediately with the Operation record.
 
 ## Admission with `202 Accepted`
@@ -186,7 +186,7 @@ Startup recovery also puts the records an interrupted Operation held into the st
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | The rule is `failed`. |
 | any | A Process still `creating` without a resumed `instance.create` or `instance.deploy` is `failed`. |
 
-`database.update` and protected-port `firewall.allow` repeats complete synchronously during admission and are recorded already `succeeded`, so they are never in `running` state.
+Protected-port `firewall.allow` repeats complete synchronously and record a succeeded Operation.
 
 ### Redaction of results and errors
 

@@ -5221,17 +5221,14 @@
       },
       "patch": {
         "operationId": "database-update",
-        "summary": "Update a database connection",
+        "summary": "Check a managed database connection update request",
         "tags": [
           "Databases"
         ],
-        "description": "A managed connection keeps its identity and credentials: a changed field answers `409 database.server_connection_managed`. Matching fields record a succeeded `database.update` without a run.",
+        "description": "Managed connection settings are fixed. Valid requests return `409 database.server_connection_managed`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
-          },
-          {
-            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -5283,7 +5280,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "Compared with the stored password; never stored or returned."
+                    "description": "Never stored or returned."
                   }
                 }
               }
@@ -5291,16 +5288,6 @@
           }
         },
         "responses": {
-          "202": {
-            "description": "Accepted. Returns the `database.update` Operation. It has already succeeded.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OperationEnvelope"
-                }
-              }
-            }
-          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -14550,7 +14537,7 @@
           },
           "default_open": {
             "type": "boolean",
-            "description": "True while a Valkey server's `default` user accepts passwordless connections."
+            "description": "Managed Valkey servers require passwords. This field is false."
           },
           "databases_count": {
             "type": "integer",

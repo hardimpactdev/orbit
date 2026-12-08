@@ -1,121 +1,30 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/create.mmd
   %% command: database:create
   %% kind: database.create
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
-  %% lane PG icon=database pill=target tone=purple
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane and CLI flag opt blocks — Orbit has no CLI
-  participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and whole-action JetStream database.create order/receipt replace per-primitive docker.container.read and sqlx orders — whole-action JetStream orders (ADR 0271)
-  participant G as Gateway<br/>orbit-gateway
-  participant A as Target node<br/>orbit-agent
-  participant PG as Database server<br/>PostgreSQL · MySQL · Valkey
-  C->>G: database:create<br/>POST /api/v1/database-connections
-  %%> Request:
-  %%> - `POST /api/v1/database-connections` with a bearer token in `Authorization`
-  %%> Input:
-  %%> - `slug`: 1 to 63 lowercase letters or digits joined by single hyphens
-  %%> - `server`: slug of an active `pgsql`, `mysql`, or `redis` database server
-  %%> - SQL options: optional `locale` (`C` or `C.UTF-8`, PostgreSQL only; `422 database.driver_unsupported` on `mysql` and `redis`)
-  %%> - Valkey (`redis`) options: required `patterns` (1 to 32 key patterns) and `allow` (1 to 64 ACL categories or commands), optional `database` index (`0` to `999`, default `0`); refused on SQL servers (`422 validation.failed`)
-  %%> - Instance options (SQL servers only): optional `instance_id` (numeric Instance ID; `422 database.driver_unsupported` on `redis`, `404 not_found` if missing) and `test_processes` (`1` to `32`, default `8`; requires `instance_id`)
-  %% deviation: bearer token check (401 unauthorized) and explicit admission refusal branch replace WireGuard node-access check (403) — bearer auth with optional Idempotency-Key
-  %% deviation: registering an existing database on a managed SQL server moved to database:register (POST /api/v1/database-connections/register) — database:create handles managed creation and PostgreSQL test-pool repair retries
-  Note over G: Authenticate, validate and check server<br/>active server · online node · names
-  %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
-  %%> - valid fields with no unknown fields (`422 validation.failed`); `locale` on `mysql`/`redis` or `instance_id` on `redis` returns `422 database.driver_unsupported`; system database (including `<db>_test`) returns `422 database.system_database`; reserved login (including `default` on Valkey) returns `422 database.user_reserved`
-  %%> - `server` exists (`404 database.server_missing`) and is `active` (`409 database.server_inactive`); server node and any `instance_id` (with its Project) exist (`404 not_found`); node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
-  %%> - `slug` is free (`409 database.slug_conflict`, except an identical active PostgreSQL Instance-owned pool repair retry, or an identical retry within 24 hours of a failed create, which sets the record `pending` and runs again with its names, password and create attempt) and derived names are free on the server (`409 database.name_conflict`: primary, test pool, and logins for SQL, username for Valkey); database errors return `500` (`internal`)
-  alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
-    %%> Failure:
-    %%> - records nothing and starts no Operation
-  else register external or SQLite connection (being built)
-    %% not built yet: synchronous external or SQLite database registration (201 Created without server)
-    Note over G: Record external or SQLite connection (being built)<br/>201 Created · no node contact
-    %%> Status:
-    %%> - being built: registering an external MySQL/PostgreSQL/Redis or SQLite connection directly without a managed Database server
-  else managed server admitted
-    opt instance_id supplied (pgsql · mysql)
-      Note over G: Plan shared Instance owner & test pool<br/>&lt;db&gt;_test · &lt;db&gt;_test_test_1..N · PG repair check
-      %%> What it does:
-      %%> - derives `<db>_test` and `<db>_test_test_1..N` (`test_processes`, default `8`, max `32`; PostgreSQL caps primary name at 50 chars so `_test_test_32` fits 63 chars; MySQL also grants `<test_db>%`)
-      %%> - inside the admission transaction, reuses the owner login and encrypted password of an `active` database of the Instance on this server (`adopt_owner: true`); a pending, failed or removing database never lends its owner, or derives `<project_slug>_<instance_name>` (up to 32 chars) and generates a 40-char password
-      %%> - on an identical retry of an active PostgreSQL Instance-owned database (`server`, `instance_id`, `test_processes`, `locale` match), skips row insert and starts a `database.create` repair pass (`adopt_owner: true`, `repair: true`) to create any missing pool databases; a failed repair fails the Operation and keeps the database `active`
+  %% lane D icon=database pill=service tone=indigo
+  participant C as Caller
+  participant G as orbit-gateway
+  participant A as orbit-agent
+  participant D as Database Node
+
+  C->>G: POST /api/v1/database-connections
+  alt Request is refused
+    G-->>C: Error with the reason
+  else Request is accepted
+    G-->>C: 202 Accepted · Operation ID
+    G->>A: Sealed database.create order
+    alt PostgreSQL or MySQL
+      A->>D: Check database ownership and create missing databases
+      A->>D: Apply owner grants and verify login
+    else Valkey
+      A->>D: Check logical index and set scoped ACL user
+      A->>D: Verify login and save the ACL
     end
-    Note over G: Derive identity, reserve row and start Operation<br/>database.create · status: pending
-    %%> What it does:
-    %%> - PostgreSQL: derives `database` (up to 63 chars, or 50 chars with a test pool) and owner `username` (up to 32 chars)
-    %%> - MySQL: derives `database` (up to 64 chars counting `_` grant escapes) and owner `username` (up to 32 chars)
-    %%> - Valkey: uses `slug` as ACL `username`, stores logical `database` index (`0` to `999`), and renders `acl_rules`
-    %%> - generates a 40-character password privately (or reuses the Instance's shared owner password), stores it encrypted in SQLite, omits it from Operation `input`, inserts a `pending` row in `database_connections` (skipped on PG pool repair), and starts a `database.create` Operation
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
-    %%> Next:
-    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
-    G->>A: Order database.create<br/>&lt;op&gt;.database.create.0 on orbit.agent.{node}.orders
-    %%> What it does:
-    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, and `root_password`
-    %%> - SQL engines send `database`, `databases` (primary plus any `<db>_test` and `<db>_test_test_1..N`, up to 34 DBs), `username`, `password`, `locale`, `attempt`, `adopt_owner`, and (for MySQL) `test_prefix`; Valkey sends `server_slug`, `default_open`, `database`, `username`, `password`, and the server's recorded ACL `users`
-    alt PostgreSQL (pgsql)
-      A->>PG: Create or adopt owner and databases<br/>sqlx · SCRAM-SHA-256 · PUBLIC revoked
-      %%> What it does:
-      %%> - connects over `sqlx` on the server's private address with `root_password` and computes a SCRAM-SHA-256 verifier installed via `set_config` so the plaintext password never enters SQL
-      %%> - refuses any existing login with an elevated attribute or without this create's tag (unless `adopt_owner: true`), and any database in `databases` held by another login (`database.name_conflict`), creates or adopts the owner, installs the verifier, creates every missing database in `databases` (with builtin `locale` on `template0` when set), revokes `PUBLIC` access, and grants schema `public` with read-back
-      A->>PG: Verify owner login over TCP<br/>sqlx · SELECT current_user
-      %%> What it does:
-      %%> - connects over `sqlx` on the server's private address as the owner and checks `current_user` and `current_database`
-    else MySQL (mysql)
-      A->>PG: Create or adopt owner and databases<br/>sqlx TLS · ATTRIBUTE attempt · escaped grants
-      %%> What it does:
-      %%> - connects over `sqlx` (TLS required) on the server's private address, refuses any non-`%` host account, foreign holder on any name in `databases`, or unexpected schema matching `<test_prefix>%` (`database.name_conflict`), creates `'<user>'@'%'` locked with `ATTRIBUTE '{"attempt":"<tag>"}'` (or adopts a shared plain owner), verifies credential read-back and unlocks, grants `ALL PRIVILEGES` on each wildcard-escaped database and `<test_prefix>%`, and creates every database in `databases`
-      A->>PG: Prove wrong-password refusal and owner login<br/>sqlx TLS · CURRENT_USER · DATABASE
-      %%> What it does:
-      %%> - proves a wrong password is refused over TLS, then connects as the owner and checks `CURRENT_USER()` and `DATABASE()`
-    else Valkey (redis)
-      A->>PG: Check index, publish users.acl, ACL LOAD<br/>CONFIG GET databases · 0600 hashes
-      %%> What it does:
-      %%> - checks the optional `database` index against `CONFIG GET databases` (`database.invalid_database_index` if out of range), atomically publishes `/data/users.acl` (`0600`, SHA-256 hashes only), and reloads live ACLs (`ACL LOAD`, or stops and starts Valkey if required)
-      A->>PG: Prove wrong-password refusal and user AUTH<br/>RESP2 · AUTH · PING · SELECT
-      %%> What it does:
-      %%> - proves wrong-password refusal and authenticates over TCP as the new ACL user (checking `PING` or `ACL WHOAMI`, and `SELECT` when an index was set)
-    end
-    alt login verified
-      PG-->>A: Login verified
-      %%> Returns:
-      %%> - database server accepted the owner credentials over TCP
-      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · login_checked: true
-      %%> Returns:
-      %%> - `database`, `databases` (SQL), `username`, and `login_checked: true`
-      Note over G: Mark database active and finish<br/>status: active · succeeded
-      %%> Result:
-      %%> - marks the `database_connections` row `active` and marks `database.create` as `succeeded`
-      opt auto-attach under DB when instance_id supplied (being built)
-        %% not built yet: auto-attaching an Instance-owned database under DB at the end of database:create (attach via instance:database:add or instance:create databases instead)
-        Note over G: Auto-attach under DB (being built)<br/>use instance:database:add or instance:create
-        %%> Status:
-        %%> - being built: automatically attaching an Instance-owned database under `DB` inside `database:create`; call `instance:database:add` or pass `databases` to `instance:create` instead
-      end
-    else conflict, index, SQL/ACL error, or timeout
-      A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
-      %%> When:
-      %%> - a foreign name collides (`database.name_conflict`), Valkey index is out of range (`database.invalid_database_index`), ACL/SQL/login check fails, or the 30 s order times out
-      Note over G: Mark database failed<br/>status: failed
-      %%> Result:
-      %%> - marks the `database_connections` row `failed` and marks `database.create` as `failed`
-      %%> - a fresh create refused with `database.name_conflict` changed nothing on the server: the Gateway deletes its `pending` row instead, so the foreign name is never recorded
-    end
-    loop poll after poll_after_seconds until terminal
-      C->>G: operation:show<br/>GET /api/v1/operations/{id}
-      %%> What it does:
-      %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
-      %%> Returns:
-      %%> - the Operation status and final `result` or `error`
-    end
+    A-->>G: Journaled result or error
+    C->>G: Read the Operation
+    G-->>C: Operation status and result
   end
