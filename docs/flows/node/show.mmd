@@ -34,24 +34,28 @@ sequenceDiagram
       %%> - no records change and no Operation starts
     else node found
       %% path: node-found
-      %% deviation: computes health and item-by-item drift from the node's state in the orbit_node_state bucket (75 s window) and 15 s presence liveness instead of Grafana, reboot/image holds, and non-agent node branches — matches agent state observer
       Note over GW: Compute health and drift<br/>state report · 75 s window
       %%> What it does:
       %%> - compares the node's latest state (`orbit_node_state` bucket, kept in memory) with its desired roles and Tools
-      %%> - projects `agent` (`online`, `offline`, or `not_seen`), `health` (`offline`, `drifted`, `unverified`, or `healthy`), and `drift` (`reported_at`, `observed_at`, `items`)
-      alt agent never seen
+      %%> - for agent nodes, projects `agent` (`online`, `offline`, or `not_seen`), `health` (`offline`, `drifted`, `unverified`, or `healthy`), and `drift` (`reported_at`, `observed_at`, `items`)
+      alt operator node
+        %% path: agentless
+        GW-->>C: 200 Recorded node<br/>online: false · agent.state: agentless · health: agentless
+        %%> Result:
+        %%> - an operator node reports `agent.state: agentless`, `agent.since: null`, `online: false`, and `health: agentless`
+      else agent never seen
         %% path: agent-not-seen
-        GW-->>C: 200 Recorded node<br/>online: false · agent: not_seen · health: offline
+        GW-->>C: 200 Recorded node<br/>online: false · agent.state: not_seen · health: offline
         %%> Result:
         %%> - before the first presence put, `last_seen`, `version`, and `seal_key` are `null`, `online` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
       else no live presence
         %% path: agent-offline
-        GW-->>C: 200 Recorded node<br/>online: false · agent: offline · health: offline
+        GW-->>C: 200 Recorded node<br/>online: false · agent.state: offline · health: offline
         %%> Result:
         %%> - the last presence put is older than 15 seconds; `agent` is `offline` with `since` set to the last presence put this Gateway saw (or `null`); stale data is not a refusal
       else presence put recent
         %% path: agent-online
-        GW-->>C: 200 Recorded node<br/>online: true · agent: online · health · drift
+        GW-->>C: 200 Recorded node<br/>online: true · agent.state: online · health · drift
         %%> Result:
         %%> - a presence put arrived within the last 15 seconds; `health` is `healthy`, `drifted`, or `unverified`
       end

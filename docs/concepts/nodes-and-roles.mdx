@@ -13,7 +13,7 @@ The **Gateway** (`orbit-gateway`) is the control plane and single source of trut
 
 ## Nodes
 
-A **node** is a Linux machine enrolled in your fleet. Each node record reports:
+A **node** is a machine registered in your fleet. Managed nodes run the Orbit agent. Operator nodes register a WireGuard caller identity and run without an agent. Each node record reports the following fields.
 
 | Field | Description |
 | --- | --- |
@@ -21,14 +21,14 @@ A **node** is a Linux machine enrolled in your fleet. Each node record reports:
 | `host` | Hostname or IP address of the machine (up to 255 characters, no whitespace). |
 | `roles` | Assigned roles on this node, each with its own status and timestamp. |
 | `online` | Whether the node's agent made a presence put within the last 15 seconds. |
-| `agent` | Agent liveness object `{"state", "since"}`: `online`, `offline`, or `not_seen` (the node never checked in). While offline, `since` is the last presence put this Gateway saw, or `null` when it saw none since it started. |
-| `health` | One-word summary of the node: `healthy`, `drifted`, `unverified`, or `offline`. |
+| `agent` | Liveness object with `state` and `since`. Operator nodes report `agentless`. Agent nodes report `online`, `offline`, or `not_seen` before the first check-in. In the `offline` state, `since` gives the last presence this Gateway saw, if any. Otherwise, `since` is `null`. |
+| `health` | Operator nodes report `agentless`. Agent nodes report `healthy`, `drifted`, `unverified`, or `offline`. |
 | `last_seen` | When the NATS server stored the node's last presence put that this Gateway saw, or `null` when it saw none since it started. |
 | `version` | Version reported by `orbit-agent`, recorded when it changes, or `null` before first check-in. |
 | `created_at` | When the node was registered. |
 | `nats_key` | Public half of the NATS nkey the Gateway issued the node. |
 | `seal_key` | Public seal key the node's first presence put reported, or `null` before it. |
-| `platform` | `linux` for a node Orbit manages, or `macos` or `ipados` for an operator device. Set with [`node:update`](/api/node/update). |
+| `platform` | `linux` for managed nodes. Operator nodes can use `linux`, `macos`, or `ipados`. Set with [`node:update`](/api/node/update). |
 | `wireguard_public_key` | The node's WireGuard public key, or `null`. Set with [`node:update`](/api/node/update) for an operator device. |
 | `settings` | Stored per-node role settings overrides (`{}` when every field uses its default). Set with [`node:add`](/api/node/add), [`node:update`](/api/node/update), or [`node:role:add`](/api/node/role-add). |
 | `drift` | Returned by [`node:show`](/api/node/show): per-item comparison of each role and Tool against the node's newest state report. |
@@ -50,7 +50,7 @@ The Gateway makes both buckets when it starts. Before it resumes Operations or s
 - **Online.** A presence put makes the node online and sets its offline deadline 15 seconds after the put. Put times come from the NATS server, not from the node's clock.
 - **Offline.** The Gateway keeps each online node's deadline in memory with one timer for the nearest. When a deadline passes without a new put, the node goes offline.
 - **Events.** Clients get one `node.updated` event each time a node comes online or goes offline. A routine heartbeat sends no event and writes nothing to the database.
-- **Never seen.** A node that never checked in (no seal key and no recorded agent version) reports `agent.state: "not_seen"`.
+- **Never seen.** A node registered with an agent reports `agent.state: "not_seen"` until its first check-in.
 
 Requests and Operation jobs that need an online node check this view. When the node is not online, a request gets the offline error its endpoint documents, such as `node.offline` or `database.node_offline`. Use [`gateway:status`](/api/gateway/status) to see how many nodes are online.
 

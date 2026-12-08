@@ -517,7 +517,9 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
             let n: StoredNode = serde_json::from_str(snapshot).ok()?;
             let now = Utc::now();
             let created_at = parse_ts(&n.created_at)?;
-            let liveness = state.presence.liveness(&n.name, n.checked_in != 0);
+            let liveness = state
+                .presence
+                .liveness(&n.name, (n.agent != 0).then_some(n.checked_in != 0));
             let roles: Vec<RolePayload> = n
                 .roles
                 .into_iter()
@@ -565,7 +567,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "roles": roles,
                 "online": liveness.is_online(),
                 "health": health,
-                "agent": if db_node.agent { liveness.agent_json() } else { json!(false) },
+                "agent": liveness.agent_json(),
                 "wireguard_ip": n.wireguard_ip,
                 "last_seen": state.presence.last_seen(&n.name),
                 "version": n.version,
@@ -1337,6 +1339,30 @@ mod tests {
             client.all()[0].1["data"]["agent"],
             json!({"state": "offline", "since": null})
         );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn operator_node_events_report_agentless_health(app: Application) {
+        let s = state(&app).await;
+        drain(&s, |_, _| std::future::ready(true)).await;
+        db::access::insert_operator_node("laptop", "10.44.0.6", "macos", Utc::now())
+            .await
+            .unwrap();
+        updated(Record::Node("laptop")).await.unwrap();
+
+        let client = Client::default();
+        drain(&s, client.publish()).await;
+        let events = client.all();
+        assert_eq!(events.len(), 2, "{events:?}");
+        for ((_, event), kind) in events.iter().zip(["node.created", "node.updated"]) {
+            assert_eq!(event["type"], kind);
+            assert_eq!(event["data"]["online"], false);
+            assert_eq!(
+                event["data"]["agent"],
+                json!({"state": "agentless", "since": null})
+            );
+            assert_eq!(event["data"]["health"], "agentless");
+        }
     }
 
     /// Exercises HTTP minting, the production callout and a real NATS WebSocket over loopback.

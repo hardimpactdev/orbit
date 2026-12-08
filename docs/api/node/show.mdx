@@ -9,9 +9,9 @@ description: "Show one node with its roles, agent version, and online status."
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the node record and its role assignments (ordered by `role`) from SQLite. Makes no node contact and starts no Operation.
-- **Liveness**: `online` is `true` when the node's agent made a presence put within the last 15 seconds. `agent` carries `{"state", "since"}` (`online`, `offline`, or `not_seen` when the node never checked in). While offline, `since` is the last presence put this Gateway saw, or `null` when it saw none since it started. `last_seen` is that same last presence put (`null` if none since the Gateway started). Before the first check-in, `version` and `seal_key` are `null`.
+- **Liveness.** Operator nodes return `agent: {"state": "agentless", "since": null}` and `online: false`. See [`node:list`](/api/node/list) for the other liveness states. Before the first check-in, `version` and `seal_key` are `null`.
 - **Keys**: `nats_key` is the public half of the node's NATS nkey and `seal_key` the node's public seal key. Neither is a secret: the node's seed and secret seal key never leave the node.
-- **Health**: `health` is one word: `offline` (no presence put within the last 15 seconds, or never checked in), `drifted` (a role or Tool does not match what the node should have), `unverified` (no node state from the last 75 seconds, or a Tool its report does not cover) or `healthy`.
+- **Health.** Operator nodes report `agentless`. Agent nodes with no live check-in report `offline`. See [`node:list`](/api/node/list) for online health states.
 - **Drift**: `drift` compares the node's newest state report with what it should have now, item by item. `drift.reported_at` is when the report arrived (`null` before the first) and `drift.observed_at` when the agent read the node. Each entry in `drift.items` has `family` (`role` or `tool`), `resource` (a role name, or `<manager>/<package>`), `expected` (`in_sync`, or `absent` for a role the node should not have; a Tool's desired version or `any`), `observed` (`in_sync`, `drifted`, `changed` when the role's steps changed since its last apply, `not_applied` or `absent`; a Tool's installed version or `absent`; `null` when unknown), `matches`, `unverifiable` (no report from the last 75 seconds, or the report does not cover the Tool's manager) and, for a drifted role, `drift`: the steps that are not in place. [`node:converge`](/api/node/converge) repairs every item that does not match.
 
 ## Flow
@@ -20,7 +20,7 @@ description: "Show one node with its roles, agent version, and online status."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP`.
-- Replaced Grafana, reboot/image hold, and non-agent node notes with 15-second presence liveness (`online`, `agent`: `online`, `offline`, `not_seen`), `health` (`offline`, `drifted`, `unverified`, `healthy`), and the item-by-item `drift` record from the node's state in the `orbit_node_state` bucket.
+- Replaced Grafana, reboot/image hold, notes with 15-second presence liveness (`online`, `agent`: `online`, `offline`, `not_seen`), `health` (`offline`, `drifted`, `unverified`, `healthy`), and the item-by-item `drift` record from the node's state in the `orbit_node_state` bucket.
 </Accordion>
 
 ## Error codes

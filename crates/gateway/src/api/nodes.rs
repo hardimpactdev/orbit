@@ -60,7 +60,7 @@ pub(super) fn view(
         "roles": n.roles,
         "online": liveness.is_online(),
         "health": converge::health(liveness, &items),
-        "agent": if n.agent { liveness.agent_json() } else { json!(false) },
+        "agent": liveness.agent_json(),
         "last_seen": state.presence.last_seen(&n.name),
         "version": n.version,
         "created_at": n.created_at,

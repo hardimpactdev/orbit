@@ -44,15 +44,21 @@ sequenceDiagram
       Note over GW: Project recorded state<br/>roles · liveness · health
       %%> What it does:
       %%> - includes every assigned role with its recorded status (`pending`, `active`, `removing`, or `failed`)
-      %%> - computes `agent` (`online`, `offline`, or `not_seen`) and `health` (`offline`, `drifted`, `unverified`, or `healthy`) from the Gateway's presence view (a presence put within the last 15 seconds) and the node's latest state (`orbit_node_state` bucket, valid for 75 seconds)
+      %%> - for agent nodes, computes `agent` (`online`, `offline`, or `not_seen`) and `health` (`offline`, `drifted`, `unverified`, or `healthy`) from the Gateway's presence view (a presence put within the last 15 seconds) and the node's latest state (`orbit_node_state` bucket, valid for 75 seconds)
       %%> - uses the same role and health projection as `node:show`
-      opt before first check-in
+      opt operator node
+        %% path: agentless
+        Note over GW: Return operator node<br/>agent.state: agentless · health: agentless
+        %%> Result:
+        %%> - an operator node reports `agent.state: agentless`, `agent.since: null`, `online: false`, and `health: agentless`
+      end
+      opt agent node before first check-in
         %% path: agent-missing
         Note over GW: Keep missing agent fields<br/>last_seen: null · version: null
         %%> Result:
         %%> - before the first presence put, `last_seen` and `version` are `null`, `online` is `false`, `agent.state` is `not_seen`, and `health` is `offline`
       end
-      opt no live presence
+      opt agent node with expired presence
         %% path: agent-offline
         Note over GW: Keep offline nodes<br/>no presence put in 15 s
         %%> Result:

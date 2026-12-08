@@ -39,9 +39,11 @@ use crate::{
 /// How long a presence put keeps a node online.
 const PRESENCE_WINDOW: Duration = Duration::from_secs(PRESENCE_MAX_AGE_SECS);
 
-/// A node's agent liveness.
+/// A node's agent presence, including operator nodes that run no agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {
+    /// The node is registered without an agent.
+    Agentless,
     /// A presence put arrived within the last [`PRESENCE_MAX_AGE_SECS`].
     Online,
     /// The node checked in before but has no live presence. `since` is its last put this Gateway saw, if any.
@@ -57,10 +59,11 @@ impl Liveness {
         matches!(self, Self::Online)
     }
 
-    /// `online`, `offline` or `not_seen`.
+    /// The state reported in the node's `agent` object.
     #[must_use]
     pub const fn state(self) -> &'static str {
         match self {
+            Self::Agentless => "agentless",
             Self::Online => "online",
             Self::Offline { .. } => "offline",
             Self::NotSeen => "not_seen",
@@ -72,7 +75,7 @@ impl Liveness {
     pub const fn since(self) -> Option<DateTime<Utc>> {
         match self {
             Self::Offline { since } => since,
-            Self::Online | Self::NotSeen => None,
+            Self::Agentless | Self::Online | Self::NotSeen => None,
         }
     }
 
@@ -172,9 +175,15 @@ impl Presence {
             .cloned()
     }
 
-    /// The Gateway's single liveness rule. `checked_in`: the node has a recorded seal key.
+    /// Projects liveness from the node's registration and presence.
+    ///
+    /// `checked_in` is absent for an operator node. For a managed node, it records whether the
+    /// agent has ever checked in.
     #[must_use]
-    pub fn liveness(&self, node: &str, checked_in: bool) -> Liveness {
+    pub fn liveness(&self, node: &str, checked_in: Option<bool>) -> Liveness {
+        let Some(checked_in) = checked_in else {
+            return Liveness::Agentless;
+        };
         match self.seen(node) {
             Some(s) if s.online => Liveness::Online,
             Some(s) => Liveness::Offline { since: Some(s.at) },
@@ -186,7 +195,7 @@ impl Presence {
     /// [`Self::liveness`] of a node record.
     #[must_use]
     pub fn of(&self, node: &db::Node) -> Liveness {
-        self.liveness(&node.name, node.has_checked_in())
+        self.liveness(&node.name, node.agent.then(|| node.has_checked_in()))
     }
 
     /// Whether the node is online now.
@@ -645,14 +654,18 @@ mod tests {
     #[test]
     fn liveness_follows_puts_and_expiry() {
         let p = Presence::default();
-        assert_eq!(p.liveness("a", false), Liveness::NotSeen);
-        assert_eq!(p.liveness("a", true), Liveness::Offline { since: None });
+        assert_eq!(p.liveness("a", Some(false)), Liveness::NotSeen);
+        assert_eq!(
+            p.liveness("a", Some(true)),
+            Liveness::Offline { since: None }
+        );
         let at = Utc::now();
         let mut changes = p.changes();
         assert!(p.put(test_beat("a"), at));
         assert!(changes.has_changed().unwrap());
         changes.mark_unchanged();
-        assert_eq!(p.liveness("a", true), Liveness::Online);
+        assert_eq!(p.liveness("a", Some(true)), Liveness::Online);
+        assert_eq!(p.liveness("a", None), Liveness::Agentless);
         assert!(
             !p.put(test_beat("a"), at),
             "a second put is no change of liveness"
@@ -660,13 +673,16 @@ mod tests {
         assert!(p.expire("a"));
         assert!(changes.has_changed().unwrap());
         assert!(!p.expire("a"), "offline once");
-        assert_eq!(p.liveness("a", true), Liveness::Offline { since: Some(at) });
         assert_eq!(
-            p.liveness("a", true).agent_json(),
+            p.liveness("a", Some(true)),
+            Liveness::Offline { since: Some(at) }
+        );
+        assert_eq!(
+            p.liveness("a", Some(true)).agent_json(),
             json!({"state": "offline", "since": at})
         );
         p.forget("a");
-        assert_eq!(p.liveness("a", false), Liveness::NotSeen);
+        assert_eq!(p.liveness("a", Some(false)), Liveness::NotSeen);
     }
 
     /// The live tests: a real `nats-server` with the Gateway's auth callout and two nodes, `a` and `b`.
@@ -960,7 +976,7 @@ mod tests {
                 "offline {offline_after:?} after the last put"
             );
             assert!(matches!(
-                s.presence.liveness("a", true),
+                s.presence.liveness("a", Some(true)),
                 Liveness::Offline { since: Some(_) }
             ));
             assert_eq!(
@@ -978,7 +994,7 @@ mod tests {
             assert!(again.presence.is_online("b"));
             assert!(again.node_states.fresh("b", Utc::now()).is_some());
             assert_eq!(
-                again.presence.liveness("a", true),
+                again.presence.liveness("a", Some(true)),
                 Liveness::Offline { since: None }
             );
             putting.abort();

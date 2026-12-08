@@ -151,7 +151,7 @@ pub async fn read_and_record(
             Ok(report) => Read::Listed(report),
             Err(e) => Read::Unverifiable(firewall::error(&e).0),
         },
-        None | Some(Liveness::Offline { .. } | Liveness::NotSeen) => {
+        None | Some(Liveness::Agentless | Liveness::Offline { .. } | Liveness::NotSeen) => {
             Read::Unverifiable("node.offline".into())
         }
     };

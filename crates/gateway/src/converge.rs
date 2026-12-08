@@ -241,10 +241,10 @@ fn firewall_item(firewall: FirewallState) -> Item {
     }
 }
 
-/// One word for a node: `offline` (no live presence), `drifted` (an item does not match), `unverified` (an item
-/// cannot be checked) or `healthy`.
+/// Summarizes node liveness and drift.
 pub fn health(liveness: Liveness, items: &[Item]) -> &'static str {
     match liveness {
+        Liveness::Agentless => "agentless",
         Liveness::Offline { .. } | Liveness::NotSeen => "offline",
         Liveness::Online => {
             if items.iter().any(|i| !i.matches && !i.unverifiable) {

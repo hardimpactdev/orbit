@@ -12829,6 +12829,34 @@
           }
         }
       },
+      "NodeAgent": {
+        "type": "object",
+        "description": "Liveness state for a registered node.",
+        "required": [
+          "state",
+          "since"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "online",
+              "offline",
+              "not_seen",
+              "agentless"
+            ],
+            "description": "Operator nodes report agentless. Agent nodes report not_seen until their first check-in."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the state is offline, the last check-in this Gateway saw, or null if it saw none. Null in every other state."
+          }
+        }
+      },
       "Node": {
         "type": "object",
         "required": [
@@ -12893,9 +12921,10 @@
               "healthy",
               "drifted",
               "unverified",
-              "offline"
+              "offline",
+              "agentless"
             ],
-            "description": "One word for the node: no presence put within the last 15 seconds or never checked in (`offline`), an item that does not match (`drifted`), an item that cannot be checked (`unverified`), or `healthy`."
+            "description": "Operator nodes report agentless. Agent nodes with no check-in within the last 15 seconds report offline. Online nodes report drifted when an item differs from its desired state, unverified when an item cannot be checked and no drift is known, or healthy when all items match."
           },
           "drift": {
             "type": "object",
@@ -12987,31 +13016,7 @@
             "description": "The node's WireGuard public key (base64 of 32 bytes). Set with `node:update` for an operator device."
           },
           "agent": {
-            "type": "object",
-            "required": [
-              "state",
-              "since"
-            ],
-            "properties": {
-              "state": {
-                "type": "string",
-                "enum": [
-                  "online",
-                  "offline",
-                  "not_seen"
-                ],
-                "description": "Agent liveness state: `online`, `offline`, or `not_seen` (the node never checked in)."
-              },
-              "since": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "format": "date-time",
-                "description": "Last presence put this Gateway saw while `offline`, or null when it saw none since it started; null for every other state."
-              }
-            },
-            "description": "Node agent liveness from the presence bucket."
+            "$ref": "#/components/schemas/NodeAgent"
           },
           "settings": {
             "$ref": "#/components/schemas/NodeRoleSettings",
@@ -16534,25 +16539,8 @@
             "description": "With `managed=true`: the ports Orbit keeps open on the node."
           },
           "agent": {
-            "type": "object",
-            "description": "With `live=true`: the node's agent.",
-            "properties": {
-              "state": {
-                "type": "string",
-                "enum": [
-                  "online",
-                  "offline",
-                  "not_seen"
-                ]
-              },
-              "since": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "format": "date-time"
-              }
-            }
+            "$ref": "#/components/schemas/NodeAgent",
+            "description": "With `live=true`: the node's agent liveness."
           },
           "live": {
             "type": "object",

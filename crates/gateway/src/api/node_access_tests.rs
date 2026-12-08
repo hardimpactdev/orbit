@@ -99,7 +99,7 @@ async fn the_serving_host_reaches_everything_without_a_grant(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn an_operator_node_needs_a_grant_to_the_gateway_node(app: Application) {
     let mac = operator(&app, "nick", "10.44.0.6", "macos").await;
-    assert_eq!(mac["agent"], false);
+    assert_eq!(mac["agent"], json!({"state": "agentless", "since": null}));
     assert_eq!(mac["wireguard_ip"], "10.44.0.6");
     assert_eq!(mac["platform"], "macos");
     let (status, body) = from(&app, MAC, Method::GET, "/api/v1/gateway/status").await;
@@ -650,6 +650,41 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     let seen = SEEN.lock().unwrap().take().unwrap();
     assert_eq!(seen.removed, vec![pair.clone(), pair.clone()]);
     assert_eq!(seen.revoked, vec![pair.clone(), pair]);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_list_and_show_distinguish_operator_nodes_from_offline_agents(app: Application) {
+    let s = state(&app).await;
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    operator(&app, "remote", "10.44.0.9", "linux").await;
+    db::insert_node("managed", "10.44.0.10", &[], Utc::now())
+        .await
+        .unwrap();
+
+    let (status, list) = call(&s, Method::GET, "/api/v1/nodes", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    for (name, health, agent_state) in [
+        ("nick", "agentless", "agentless"),
+        ("remote", "agentless", "agentless"),
+        ("managed", "offline", "not_seen"),
+    ] {
+        let agent = json!({"state": agent_state, "since": null});
+        let listed = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["name"] == name)
+            .expect(name);
+        assert_eq!(listed["health"], health, "node:list for {name}");
+        assert_eq!(listed["agent"], agent, "node:list for {name}");
+        assert_eq!(listed["online"], false, "node:list for {name}");
+
+        let (status, show) = call(&s, Method::GET, &format!("/api/v1/nodes/{name}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{show}");
+        assert_eq!(show["data"]["health"], health, "node:show for {name}");
+        assert_eq!(show["data"]["agent"], agent, "node:show for {name}");
+        assert_eq!(show["data"]["online"], false, "node:show for {name}");
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]

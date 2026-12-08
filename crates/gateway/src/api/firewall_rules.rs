@@ -316,7 +316,7 @@ fn flag(name: &str, value: Option<&str>) -> ApiResult<bool> {
     }
 }
 
-/// The node's agent: `online`, `offline` since its last heartbeat, or `not_seen`.
+/// The node's agent presence as shown by node reads.
 fn agent(state: &AppState, n: &db::Node) -> Value {
     state.presence.of(n).agent_json()
 }
