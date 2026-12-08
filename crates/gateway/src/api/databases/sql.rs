@@ -265,14 +265,24 @@ pub(super) mod tests {
     /// The test Gateway's fake agent: tables `orders`, a schema of `orders`, query rows with a Sanctum token, and a
     /// refused read for SQL that names `refused`.
     fn reading_agent() -> Application {
-        crate::app::testing_mcp_with(|s| {
-            let agent = crate::bus::fake::Agent::new(|kind, params| {
-                match kind {
+        crate::app::testing_mcp_with(|s| set_reading_agent(s, std::time::Duration::ZERO))
+    }
+
+    fn slow_reading_agent() -> Application {
+        crate::app::testing_with(|s| set_reading_agent(s, std::time::Duration::from_secs(135)))
+    }
+
+    fn set_reading_agent(s: &mut AppState, delay: std::time::Duration) {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            match kind {
                 rpc::kind::DATABASE_TABLES => Ok(json!({"tables": ["orders"]})),
                 rpc::kind::DATABASE_SCHEMA => Ok(json!({"tables": [{"name": "orders", "columns": [
                     {"name": "id", "type": "bigint", "nullable": false, "default": null, "primary": true}]}]})),
                 rpc::kind::DATABASE_QUERY if params["sql"] == "SELECT refused" => {
                     Err("database.query_refused: The read calls a statement, verb or function that a read may not use.".into())
+                }
+                rpc::kind::DATABASE_QUERY if params["sql"] == "SELECT slow_failure" => {
+                    Err("database.query_failed: the statement reached its limit".into())
                 }
                 rpc::kind::DATABASE_QUERY => Ok(json!({
                     "columns": ["token"],
@@ -282,11 +292,47 @@ pub(super) mod tests {
                 })),
                 _ => Ok(json!({})),
             }
-            });
-            s.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-            );
-        })
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix)
+                .with_agent(agent)
+                .with_call_delay(delay),
+        );
+    }
+
+    #[laravel::test(app = slow_reading_agent)]
+    async fn charter_slow_database_reads_return_the_node_result(app: Application) {
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        for (method, path, body, expected) in [
+            (Method::GET, "tables", None, StatusCode::OK),
+            (Method::GET, "tables?include=columns", None, StatusCode::OK),
+            (
+                Method::POST,
+                "query",
+                Some(json!({"sql": "SELECT 1"})),
+                StatusCode::OK,
+            ),
+            (
+                Method::POST,
+                "query",
+                Some(json!({"sql": "SELECT slow_failure"})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let (status, res) = call(
+                &s,
+                method,
+                &format!("/api/v1/database-connections/shop/{path}"),
+                body,
+            )
+            .await;
+            assert_eq!(status, expected, "{path}: {res}");
+            if status == StatusCode::UNPROCESSABLE_ENTITY {
+                assert_eq!(res["error"]["code"], "database.query_failed");
+            }
+        }
+        assert_eq!(crate::api::tests::operation_count().await, 0);
     }
 
     /// [`active_database`] with the fake agent's seal key on node `db`.

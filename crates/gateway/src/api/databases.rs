@@ -15,6 +15,8 @@ mod lifecycle_tests;
 mod pool;
 mod sql;
 
+use std::time::Duration;
+
 use axum::{
     Json,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
@@ -22,7 +24,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
-use laravel::container::Inject;
+use laravel::{container::Inject, http::middleware::Timeout};
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -174,16 +176,22 @@ pub fn routes(route: &mut super::Api<'_>) {
         "/database-connections/{database}/users",
         user_create,
     );
-    route.get(
-        "database:tables",
-        "/database-connections/{database}/tables",
-        sql::tables,
-    );
-    route.post(
-        "database:query",
-        "/database-connections/{database}/query",
-        sql::query,
-    );
+    // Give admission and response handling room outside the node's reply deadline.
+    let read_timeout = Timeout::after(operations::DATABASE_READ_TIMEOUT + Duration::from_secs(10));
+    route
+        .get(
+            "database:tables",
+            "/database-connections/{database}/tables",
+            sql::tables,
+        )
+        .middleware(read_timeout);
+    route
+        .post(
+            "database:query",
+            "/database-connections/{database}/query",
+            sql::query,
+        )
+        .middleware(read_timeout);
     route
         .post(
             "database:import",

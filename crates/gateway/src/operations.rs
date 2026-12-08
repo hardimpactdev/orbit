@@ -70,8 +70,11 @@ pub const RELEASE_ENVIRONMENT_MARGIN: Duration = Duration::from_secs(2 * 60);
 /// without the password.
 pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// How long the Gateway waits for a database read (a call) and `database.write`: a login and a statement at its
-/// 25 s limit with its session setup, prepare and rollback.
+/// The longest node RPC: a database login and up to five 25-second statements, plus time to deliver the reply.
+/// The node's reply permission uses the same budget, and the HTTP routes allow extra time around the RPC.
+pub const DATABASE_READ_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// How long the Gateway waits for a `database.write` order.
 pub const DATABASE_SQL_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// How long the Gateway waits for a `database.import` order: the load's hard limit
@@ -160,12 +163,11 @@ pub fn action_timeout(kind: &str) -> Duration {
     }
 }
 
-/// How long the Gateway waits for the answer to a call ([`orbit_proto::rpc`]): a database read as long as a
-/// `database.write`, everything else [`ACTION_TIMEOUT`].
+/// How long the Gateway waits for the answer to a call ([`orbit_proto::rpc`]).
 pub fn call_timeout(kind: &str) -> Duration {
     match kind {
         rpc::kind::DATABASE_TABLES | rpc::kind::DATABASE_SCHEMA | rpc::kind::DATABASE_QUERY => {
-            DATABASE_SQL_ACTION_TIMEOUT
+            DATABASE_READ_TIMEOUT
         }
         _ => ACTION_TIMEOUT,
     }

@@ -8135,7 +8135,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Lists a database's tables, or with `include=columns` each table with its column definitions. The read is a call to the server node's agent over NATS request/reply and answers at once, with no Operation.",
+        "description": "Lists a database's tables, or with `include=columns` each table with its column definitions. The read is a call to the server node's agent over NATS request/reply with a 150-second reply budget and no Operation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -8281,7 +8281,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Runs one SQL statement as the database's owner login. A read (without `write`) is a call to the server node's agent over NATS request/reply and answers its rows at once, with no Operation. With `write` enabled it starts a `database.write` Operation. The Gateway checks only JSON shape and never stores the SQL; `orbit-agent` enforces all SQL rules.",
+        "description": "Runs one SQL statement as the database's owner login. A read (without `write`) is a call to the server node's agent over NATS request/reply with a 150-second reply budget and no Operation. With `write` enabled it starts a `database.write` Operation. The Gateway checks only JSON shape and never stores the SQL; `orbit-agent` enforces all SQL rules.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"

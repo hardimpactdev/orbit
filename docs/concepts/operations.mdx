@@ -70,7 +70,7 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 | 90 minutes | `instance.create`, `instance.setup`, `instance.deploy`, `instance.destroy` (each runs a step list: up to 900 seconds a step and 3,600 seconds a list) |
 | 2 hours | `instance.transfer_export`, `instance.transfer_import` |
 
-A call (`process.logs`, `tool.scan`, `database.tables`, `database.schema`, `database.query`) is no order: the Gateway waits 5 minutes for a database read's answer and 30 seconds for the others, and an agent that does not listen answers at once.
+A call (`process.logs`, `tool.scan`, `database.tables`, `database.schema`, `database.query`) is no order: the Gateway waits 150 seconds for a database read's answer and 30 seconds for the others, and an agent that does not listen answers at once.
 
 - **Long steps.** Each order runs on its own task, up to 8 at once per node, so a long order never holds up the others. While a step runs, `orbit-agent` sends progress acknowledgements every 10 seconds (well inside JetStream's 30-second ack wait) so JetStream does not redeliver active work; a node's consumer lets 64 orders wait for their acknowledgement.
 - **Results journal and receipts.** When a step finishes, `orbit-agent` writes the order's **kind** and result atomically (write temp file, fsync, rename) to its root-only local results journal (`0700` directory, `0600` files, retained for 7 days), publishes the receipt, waits until JetStream stores the receipt, and only then acknowledges the order. A resent order with the same ID and kind returns the journaled answer without running twice; the agent refuses an order whose ID already ran as a different action kind, never returning another action's result.

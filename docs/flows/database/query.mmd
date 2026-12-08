@@ -35,7 +35,7 @@ sequenceDiagram
     G->>A: Call database.query<br/>orbit.agent.{node}.rpc
     %%> What it does:
     %%> - takes no server fence and starts no Operation; refused while a server Operation holds the server (`409 operation.target_busy`)
-    %%> - sends a sealed NATS request with `driver`, server private `address`, `port`, owner login, and `sql` (5-minute timeout); nothing is stored
+    %%> - sends a sealed NATS request with `driver`, server private `address`, `port`, owner login, and `sql` (150-second timeout); nothing is stored
     Note over A: Check SQL rules<br/>1 statement · read allowlist · 16,384 bytes
     %%> Refuses before connecting:
     %%> - `validation.failed`, `database.sql_multiple_statements`, `database.write_required`, or `database.query_refused`

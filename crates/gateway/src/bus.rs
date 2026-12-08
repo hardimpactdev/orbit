@@ -44,6 +44,8 @@ pub struct Bus {
     /// Tests: the agent that takes every order in place of JetStream.
     #[cfg(test)]
     agent: Option<std::sync::Arc<fake::Agent>>,
+    #[cfg(test)]
+    call_delay: Duration,
 }
 
 impl Bus {
@@ -56,6 +58,8 @@ impl Bus {
             consumers: Mutex::default(),
             #[cfg(test)]
             agent: None,
+            #[cfg(test)]
+            call_delay: Duration::ZERO,
         }
     }
 
@@ -63,6 +67,13 @@ impl Bus {
     #[cfg(test)]
     pub fn with_agent(mut self, agent: std::sync::Arc<fake::Agent>) -> Self {
         self.agent = Some(agent);
+        self
+    }
+
+    /// Tests: simulates an agent that needs time before it replies to a call.
+    #[cfg(test)]
+    pub fn with_call_delay(mut self, delay: Duration) -> Self {
+        self.call_delay = delay;
         self
     }
 
@@ -203,7 +214,23 @@ impl Bus {
             .map_err(|err| format!("seal the call for node {node}: {err}"))?;
         #[cfg(test)]
         if let Some(agent) = &self.agent {
-            return agent.call::<C>(node, &request);
+            return tokio::time::timeout(wait, async {
+                if !self.call_delay.is_zero() {
+                    // Pause only while the call waits. SQLite needs live time to acquire connections.
+                    struct ResumeClock;
+                    impl Drop for ResumeClock {
+                        fn drop(&mut self) {
+                            tokio::time::resume();
+                        }
+                    }
+                    tokio::time::pause();
+                    let _clock = ResumeClock;
+                    tokio::time::sleep(self.call_delay).await;
+                }
+                agent.call::<C>(node, &request)
+            })
+            .await
+            .map_err(|_| format!("node {node} did not answer within {}s", wait.as_secs()))?;
         }
         match rpc::send::<C>(&self.client, &self.prefix, node, &request, wait).await {
             Ok(answer) => answer.into_result(),

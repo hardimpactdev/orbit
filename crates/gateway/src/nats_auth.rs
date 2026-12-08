@@ -211,9 +211,12 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
 }
 
 /// How a node answers the Gateway's calls on its `.rpc` subject ([`orbit_proto::rpc`]): one message to the reply subject
-/// of each request it received, within a minute. A node never gets `_INBOX.>` to publish: it could answer another
-/// node's requests or flood the Gateway's inbox.
-const NODE_RESPONSES: (u32, i64) = (1, 60_000_000_000);
+/// of each request it received, within the longest Gateway RPC budget. Publishing to `_INBOX.>` would let a node
+/// answer another node's requests or flood the Gateway's inbox.
+const NODE_RESPONSES: (u32, i64) = (
+    1,
+    crate::operations::DATABASE_READ_TIMEOUT.as_nanos() as i64,
+);
 
 /// Who a connection proved to be.
 #[derive(Debug, PartialEq)]
@@ -690,6 +693,7 @@ pub(crate) async fn serve(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
 
     const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
@@ -1561,10 +1565,25 @@ pub(crate) mod tests {
             subscribe,
             &vec![json!("_INBOX.a.>"), json!("omega.agent.a.rpc")]
         );
-        // One answer per received request, within a minute; never `_INBOX.>` to publish.
+        // One answer per received request, with room for the longest supported call. No inbox publish.
+        let ttl = user["nats"]["resp"]["ttl"].as_u64().unwrap();
+        assert_eq!(user["nats"]["resp"]["max"], 1);
+        for kind in [
+            orbit_proto::rpc::kind::DATABASE_TABLES,
+            orbit_proto::rpc::kind::DATABASE_SCHEMA,
+            orbit_proto::rpc::kind::DATABASE_QUERY,
+            orbit_proto::rpc::kind::INSTANCE_ACTIVITY,
+            orbit_proto::rpc::kind::PROCESS_LOGS,
+            orbit_proto::rpc::kind::TOOL_SCAN,
+        ] {
+            assert!(
+                crate::operations::call_timeout(kind) <= Duration::from_nanos(ttl),
+                "{kind}"
+            );
+        }
         assert_eq!(
-            user["nats"]["resp"],
-            json!({"max": 1, "ttl": 60_000_000_000_i64})
+            Duration::from_nanos(ttl),
+            crate::operations::call_timeout(orbit_proto::rpc::kind::DATABASE_QUERY),
         );
         assert!(
             !publish

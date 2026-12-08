@@ -19,7 +19,7 @@ description: "List a database's tables, or include each table's column definitio
   - The database server must have a recorded private address (`409 database.server_inactive`).
 - **Execution**:
   1. Takes no server fence: reads on one server run side by side and never hold up a server Operation. Starts no Operation.
-  2. Sends a sealed `database.tables` call (or `database.schema` with `include=columns`) to the server node's agent as a NATS request on `orbit.agent.<node>.rpc` with the server's private address and the owner login, and waits up to 5 minutes for the answer. Nothing is stored.
+  2. Sends a sealed `database.tables` call (or `database.schema` with `include=columns`) to the server node's agent as a NATS request on `orbit.agent.<node>.rpc` with the server's private address and the owner login, and waits up to 150 seconds for the answer. Nothing is stored.
   3. On the node, `orbit-agent` connects to PostgreSQL or MySQL on the server's private address as the database's owner login and runs a fixed catalog query inside a `READ ONLY` transaction with a 25-second statement timeout, then rolls back.
 - **Result**: `200 OK` with the tables in `data`.
   - Without `include`: `{"tables": ["orders", "users"]}`.
@@ -52,6 +52,6 @@ description: "List a database's tables, or include each table's column definitio
 | `422` | `validation.failed` | `"The request data is invalid."` — `include` is not `columns`, an unknown query parameter was supplied, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 | `502` | `database.connect_failed` | The owner login could not connect to the database server. |
-| `502` | `database.read_failed` | The node's agent did not answer within 5 minutes, or no agent listens on the node. |
+| `502` | `database.read_failed` | The node's agent did not answer within 150 seconds, or no agent listens on the node. |
 
 A catalog query the server refuses, or a result past the read limits, returns `422 database.query_failed`.
