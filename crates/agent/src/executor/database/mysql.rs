@@ -4,10 +4,13 @@
 //! Ported from Orbit's `apps/agent/crates/host/src/{sql_create,sql_user,mysql}.rs` on
 //! `feat/gateway-rust-migration`.
 
+use serde_json::json;
 use sqlx::mysql::MySqlConnection;
 use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _};
 use zeroize::Zeroizing;
 
+use super::super::process;
+use super::super::roles::database;
 use super::{UserSpec, session};
 
 /// Silences server-side query logging and ensures standard backslash escaping before issuing
@@ -175,6 +178,122 @@ pub fn alter_locked_sql(owner: &str, password: &str) -> String {
 pub fn grant_owner_sql(owner: &str, database: &str) -> String {
     let target = escape_grant_database(database);
     format!("GRANT ALL PRIVILEGES ON `{target}`.* TO '{owner}'@'%'")
+}
+
+/// Builds the single-statement-per-line `--init-file` SQL that resets MySQL's `root@%` and
+/// `root@localhost` passwords to `password` while silencing query logging.
+pub fn root_password_reset_sql(password: &str) -> Zeroizing<String> {
+    let lit = Zeroizing::new(literal(password));
+    let lit_str = lit.as_str();
+    Zeroizing::new(format!(
+        "SET SESSION sql_log_off = 1;\n\
+         SET SESSION long_query_time = 31536000;\n\
+         SET SESSION sql_mode = REPLACE(REPLACE(@@sql_mode, ',NO_BACKSLASH_ESCAPES', ''), 'NO_BACKSLASH_ESCAPES', '');\n\
+         ALTER USER IF EXISTS 'root'@'%' IDENTIFIED WITH caching_sha2_password BY {lit_str};\n\
+         ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY {lit_str};\n\
+         FLUSH PRIVILEGES;\n"
+    ))
+}
+
+const RESET_ROOT_SCRIPT: &str = "\
+umask 077
+init=/tmp/orbit-init.sql
+pidfile=/tmp/orbit-reset.pid
+sock=/tmp/orbit-reset.sock
+cleanup() {
+  rm -f \"$init\"
+  if [ -f \"$pidfile\" ]; then
+    pid=$(cat \"$pidfile\" 2>/dev/null || true)
+    if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then
+      kill -TERM \"$pid\" 2>/dev/null || true
+      i=0
+      while [ \"$i\" -lt 120 ] && kill -0 \"$pid\" 2>/dev/null; do
+        sleep 0.25
+        i=$((i + 1))
+      done
+    fi
+  fi
+  rm -f \"$pidfile\" \"$sock\"
+}
+trap cleanup EXIT
+cat > \"$init\"
+chown mysql:mysql \"$init\"
+mysqld --user=mysql --datadir=/var/lib/mysql --skip-networking --init-file=\"$init\" --daemonize --pid-file=\"$pidfile\" --socket=\"$sock\"
+";
+
+/// Resets MySQL's `root` password on an existing data volume through a one-shot `--skip-networking`
+/// `--init-file` container whose SQL arrives only on stdin (never in container env, command args,
+/// host files, or error output). The server container must be stopped/removed first so InnoDB is
+/// not holding the volume lock.
+pub fn reset_root_password(server: &database::Server, password: &str) -> Result<(), String> {
+    let reset_name = format!("{}-reset", server.container);
+    let _ = orbit_docker::container_ensure(&json!({
+        "name": reset_name,
+        "state": "absent",
+        "force": true,
+        "timeout_seconds": 60,
+    }));
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = orbit_docker::container_ensure(&json!({
+                "name": self.0,
+                "state": "absent",
+                "force": true,
+                "timeout_seconds": 60,
+            }));
+        }
+    }
+    let _cleanup = Cleanup(reset_name.clone());
+    let sql = root_password_reset_sql(password);
+    let mount_arg = format!("type=volume,source={},target=/var/lib/mysql", server.volume);
+    // MySQL stderr may reference the SQL input, so keep raw command output out of the error.
+    process::run(
+        &[
+            "docker",
+            "run",
+            "--rm",
+            "-i",
+            "--name",
+            &reset_name,
+            "--mount",
+            &mount_arg,
+            "--entrypoint",
+            "sh",
+            &server.image,
+            "-eu",
+            "-c",
+            RESET_ROOT_SCRIPT,
+        ],
+        sql.as_bytes(),
+        &[],
+    )
+    .map(drop)
+    .map_err(|_| {
+        "database.server_password_failed: the MySQL admin password could not be set".to_owned()
+    })
+}
+
+/// Ensures MySQL's admin password matches after container start. If `check` already succeeds (e.g.
+/// right after first start or an idempotent converge), does nothing and answers `Ok(false)`. When
+/// `check` fails (such as a same-slug re-create onto a kept volume with a new Gateway password),
+/// removes the running container, resets the root password on the volume, restarts the clean
+/// container, waits for readiness, and answers `Ok(true)`.
+pub fn ensure_admin_password(
+    check: impl Fn() -> Result<(), String>,
+    remove: impl FnOnce() -> Result<(), String>,
+    reset: impl FnOnce() -> Result<(), String>,
+    run: impl FnOnce() -> Result<(), String>,
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    if check().is_ok() {
+        return Ok(false);
+    }
+    remove()?;
+    reset()?;
+    run()?;
+    ready()?;
+    Ok(true)
 }
 
 /// Proves that the MySQL server refuses a wrong root password, accepts the admin password over
@@ -622,5 +741,93 @@ mod tests {
         assert!(system_database("mysql"));
         assert!(system_database("sys"));
         assert!(!system_database("shop"));
+    }
+
+    #[test]
+    fn root_password_reset_sql_escapes_password_and_stays_single_statement_per_line() {
+        let sql = root_password_reset_sql(r"a'b\c");
+        let lines: Vec<&str> = sql.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert!(lines.iter().all(|line| line.ends_with(';')));
+        assert!(lines[3].contains(r"ALTER USER IF EXISTS 'root'@'%' IDENTIFIED WITH caching_sha2_password BY 'a''b\\c';"));
+        assert!(lines[4].contains(r"ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY 'a''b\\c';"));
+    }
+
+    #[test]
+    fn ensure_admin_password_resets_and_restarts_only_when_login_fails() {
+        use std::cell::RefCell;
+
+        let calls = RefCell::new(Vec::new());
+        let changed = ensure_admin_password(
+            || Ok(()),
+            || {
+                calls.borrow_mut().push("remove");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("reset");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("run");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("ready");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!changed);
+        assert!(calls.borrow().is_empty());
+
+        let reset_calls = RefCell::new(Vec::new());
+        let changed = ensure_admin_password(
+            || Err("database.server_login_failed: wrong password".into()),
+            || {
+                reset_calls.borrow_mut().push("remove");
+                Ok(())
+            },
+            || {
+                reset_calls.borrow_mut().push("reset");
+                Ok(())
+            },
+            || {
+                reset_calls.borrow_mut().push("run");
+                Ok(())
+            },
+            || {
+                reset_calls.borrow_mut().push("ready");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(*reset_calls.borrow(), ["remove", "reset", "run", "ready"]);
+
+        // Reset failure stops before restarting the container.
+        let fail_calls = RefCell::new(Vec::new());
+        let err = ensure_admin_password(
+            || Err("database.server_login_failed: wrong password".into()),
+            || {
+                fail_calls.borrow_mut().push("remove");
+                Ok(())
+            },
+            || {
+                fail_calls.borrow_mut().push("reset");
+                Err("database.server_password_failed: failed".into())
+            },
+            || {
+                fail_calls.borrow_mut().push("run");
+                Ok(())
+            },
+            || {
+                fail_calls.borrow_mut().push("ready");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.starts_with("database.server_password_failed"));
+        assert_eq!(*fail_calls.borrow(), ["remove", "reset"]);
     }
 }

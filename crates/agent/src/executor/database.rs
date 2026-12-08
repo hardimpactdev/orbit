@@ -323,8 +323,23 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
             (changed, version)
         }
         Driver::Mysql => {
+            use database::Node as _;
             let admin_session = session::Admin::new(address, port, password);
             let check = || session::block_on(mysql::check_admin_login(&admin_session))?;
+            let at = std::net::SocketAddr::from((address, port));
+            let reset_changed = std::cell::Cell::new(false);
+            let set_password = || {
+                let docker = database::Docker;
+                let reset = mysql::ensure_admin_password(
+                    &check,
+                    || docker.remove(&server).map(drop),
+                    || mysql::reset_root_password(&server, password),
+                    || docker.run(&server, &binds, None).map(drop),
+                    || docker.ready(Driver::Mysql, at),
+                )?;
+                reset_changed.set(reset);
+                Ok(())
+            };
             let changed = database::run_server(
                 &database::Docker,
                 &server,
@@ -335,7 +350,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
                         .expect("mysql uses first-start env");
                     database::FirstStart::write(&database::first_start_dir(s), &env)
                 },
-                || Ok(()),
+                set_password,
                 check,
             )?;
             let version = session::block_on(mysql::server_version(&admin_session))??;
@@ -346,7 +361,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
                     server.container
                 ));
             }
-            (changed, version)
+            (changed || reset_changed.get(), version)
         }
         Driver::Redis => {
             let default_open = bool_param(params, "default_open")?;
