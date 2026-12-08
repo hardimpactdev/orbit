@@ -1462,9 +1462,12 @@ mod tests {
         use std::{thread::sleep, time::Duration};
         let root = PathBuf::from("/tmp/orbit-proof");
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("app")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        // An environment file is read only from an Instance's workspace, by a container unit.
+        let workspace = PathBuf::from(orbit_proto::INSTANCE_WORKSPACE);
+        fs::create_dir_all(&workspace).unwrap();
         fs::write(
-            root.join("app/.env"),
+            workspace.join(".env"),
             "APP_URL=https://proof.test\nDB_DATABASE=proofdb\nDB_PASSWORD=pg-proof-pass\n",
         )
         .unwrap();
@@ -1493,16 +1496,21 @@ mod tests {
                       exec sleep infinity";
         let spec = |token: &str| {
             let input: CreateInput = serde_json::from_value(json!({
-                "process_id": 41, "name": "worker", "user": "nobody",
+                "process_id": 41, "name": "worker", "user": "daemon",
                 "command": ["/bin/sh", "-c", script],
                 "environment": {"TOKEN": token},
-                "environment_file": root.join("app/.env"),
+                "environment_file": workspace.join(".env"),
                 "start": true
             }))
             .unwrap();
-            place(&crate::executor::tests::ctx(), input, instance::FLAVOR)
+            let mut spec = place(&crate::executor::tests::ctx(), input, instance::FLAVOR)
                 .unwrap()
-                .spec
+                .spec;
+            spec.placement = Placement::Container {
+                home: root.display().to_string(),
+                path: "/usr/bin:/bin".into(),
+            };
+            spec
         };
         let journal = |node: &mut Node<System, Local>| {
             sleep(Duration::from_secs(2));

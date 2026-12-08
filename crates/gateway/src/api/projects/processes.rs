@@ -486,12 +486,20 @@ fn validate_spec(
         Some(_) => {}
     }
 
-    for key in ["working_directory", "environment_file"] {
-        if let Some(v) = spec.get(key).filter(|v| !v.is_null())
-            && !v.as_str().is_some_and(orbit_proto::is_canonical_path)
-        {
-            e.add(format!("spec.{key}"), CANONICAL_PATH);
-        }
+    if let Some(v) = spec.get("working_directory").filter(|v| !v.is_null())
+        && !v.as_str().is_some_and(orbit_proto::is_canonical_path)
+    {
+        e.add("spec.working_directory", CANONICAL_PATH);
+    }
+    // A Project process runs in an Instance, and systemd reads the file as root: only the workspace's files
+    // (Orbit's `ContainerProcesses::assertWorkspacePath`).
+    if let Some(v) = spec.get("environment_file").filter(|v| !v.is_null())
+        && !v.as_str().is_some_and(orbit_proto::is_workspace_file)
+    {
+        e.add(
+            "spec.environment_file",
+            "must be a canonical path inside /srv/workspace",
+        );
     }
 
     if let Some(env) = spec.get("environment") {
@@ -968,6 +976,29 @@ mod tests {
         ];
         for (envs, spec) in bad {
             assert!(!check(envs, spec.clone()).is_empty(), "{spec}");
+        }
+    }
+
+    /// systemd reads a unit's environment file as root, so a Project process names one only inside the Instance's
+    /// workspace: never a node's Gateway or agent secrets or another Process's root-only file.
+    #[test]
+    fn the_environment_file_stays_in_the_workspace() {
+        let spec =
+            |file: &str| json!({"runtime": "systemd", "command": ["/x"], "environment_file": file});
+        assert!(check(&["development"], spec("/srv/workspace/apps/web/.env")).is_empty());
+        for bad in [
+            "/etc/orbit/gateway.env",
+            "/etc/orbit/agent.env",
+            "/etc/orbit/processes/7/abc.env",
+            "/srv/workspace",
+            "/srv/workspace/../etc/shadow",
+            "/srv/workspace2/.env",
+        ] {
+            let errors = check(&["development"], spec(bad));
+            assert!(
+                errors.iter().any(|e| e.contains("spec.environment_file")),
+                "{bad}: {errors:?}"
+            );
         }
     }
 

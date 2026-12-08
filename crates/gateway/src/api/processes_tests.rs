@@ -119,6 +119,11 @@ async fn create_validates_the_body_and_target(app: Application) {
         ),
         (json!({"start": "yes"}), "start"),
         (json!({"keep_alive": true}), "keep_alive"),
+        // systemd reads it as root: a caller never names one.
+        (
+            json!({"environment_file": "/etc/orbit/gateway.env"}),
+            "environment_file",
+        ),
     ];
     for (change, field) in cases {
         let mut b = body();
@@ -1482,8 +1487,8 @@ async fn an_instance_process_update_that_clears_its_working_directory_runs_in_th
     assert_eq!(p.spec["environment_file"], "/srv/workspace/.env");
 }
 
-/// Orbit's `UpdateProcessAction`: an update keeps an Instance Process's own `environment_file`; a named one replaces
-/// it, `null` puts the application's `.env` back, and a path that is not canonical is refused.
+/// Orbit's `UpdateProcessAction`: an update keeps an Instance Process's own `environment_file`, and a body that names
+/// one is refused. systemd reads the file as root, so a named file could hand the Process a node's secrets.
 #[laravel::test(app = with_online_agent)]
 async fn an_instance_process_update_keeps_its_environment_file(app: Application) {
     let s = with_node(&app).await;
@@ -1511,29 +1516,59 @@ async fn an_instance_process_update_keeps_its_environment_file(app: Application)
     db::processes::set_state(p.id, "active", None, Some("active"), Utc::now())
         .await
         .unwrap();
-    for (body, file) in [
-        (
-            json!({"command": ["/usr/bin/sleep", "1000"]}),
-            "/srv/workspace/config/worker.env",
-        ),
-        (
-            json!({"environment_file": "/srv/workspace/config/other.env"}),
-            "/srv/workspace/config/other.env",
-        ),
-        (json!({"environment_file": null}), "/srv/workspace/.env"),
-    ] {
-        let (status, res) = call(&s, Method::PATCH, &format!("{P}/{}", p.id), Some(body)).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
-        let stored = db::processes::get_process(p.id).await.unwrap().unwrap();
-        assert_eq!(stored.spec["environment_file"], file);
-    }
     let (status, res) = call(
         &s,
         Method::PATCH,
         &format!("{P}/{}", p.id),
-        Some(json!({"environment_file": "/srv/workspace/../etc/env"})),
+        Some(json!({"command": ["/usr/bin/sleep", "1000"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    for file in [
+        json!("/etc/orbit/gateway.env"),
+        json!("/etc/orbit/agent.env"),
+        json!("/etc/orbit/processes/9/abc.env"),
+        json!("/srv/workspace/config/other.env"),
+        json!("/srv/workspace/../etc/env"),
+        Value::Null,
+    ] {
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("{P}/{}", p.id),
+            Some(json!({"environment_file": file})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{file}: {res}");
+        assert!(
+            res["error"]["details"]["environment_file"].is_array(),
+            "{file}: {res}"
+        );
+    }
+    let stored = db::processes::get_process(p.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.spec["environment_file"],
+        "/srv/workspace/config/worker.env"
+    );
+}
+
+/// A node Process never takes an environment file: process:update refuses one before it looks the Process up.
+#[laravel::test(app = with_online_agent)]
+async fn a_node_process_update_refuses_an_environment_file(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    let id = recorded(
+        "systemd",
+        json!({"command": ["/usr/bin/sleep", "infinity"]}),
+    )
+    .await;
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/{id}"),
+        Some(json!({"environment_file": "/etc/orbit/gateway.env"})),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");

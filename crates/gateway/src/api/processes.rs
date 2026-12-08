@@ -694,19 +694,14 @@ async fn check_instance_port_conflict(
 }
 
 /// The checked update of a systemd Process: its whole new spec, through process:create's rules. The stored
-/// `environment_file` stays unless the body names one (Orbit's `UpdateProcessAction`). An Instance Process is then
+/// `environment_file` stays; the body cannot name one (Orbit's `UpdateProcessAction`). An Instance Process is then
 /// placed in its container as on create (`application` is the Instance's application folder), so a cleared
-/// `working_directory` or `environment_file` falls back to that folder or its `.env` (Orbit's `ProcessSpecification`).
+/// `working_directory` falls back to that folder (Orbit's `ProcessSpecification`).
 fn systemd_update(
     p: &Process,
     body: &Map<String, Value>,
     application: Option<&str>,
 ) -> ApiResult<Map<String, Value>> {
-    if let Some(v) = body.get("environment_file").filter(|v| !v.is_null())
-        && !v.as_str().is_some_and(orbit_proto::is_canonical_path)
-    {
-        return Err(ApiError::validation("environment_file", CANONICAL_PATH));
-    }
     let mut merged = p.spec.clone();
     for (k, v) in body {
         if v.is_null() {
@@ -731,7 +726,7 @@ fn systemd_update(
     }
     let checked = validate_create(Value::Object(full))?;
     let mut spec = checked.spec;
-    if let Some(file) = merged.get("environment_file") {
+    if let Some(file) = p.spec.get("environment_file") {
         spec.insert("environment_file".into(), file.clone());
     }
     if let Some(app) = application {
@@ -792,6 +787,13 @@ async fn update(
         e.add(
             "start",
             "is not allowed: process:start and process:stop change the state",
+        );
+    }
+    // systemd reads the file as root: a caller never names it (Orbit's `UpdateProcessAction`).
+    if body.contains_key("environment_file") {
+        e.add(
+            "environment_file",
+            "is not allowed: a Process keeps the environment file it was placed with",
         );
     }
     e.finish()?;

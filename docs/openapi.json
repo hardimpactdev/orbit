@@ -3658,13 +3658,6 @@
                     ],
                     "description": "systemd only. `null` on an Instance Process runs it in the Instance's application folder again."
                   },
-                  "environment_file": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "systemd only. A canonical absolute path. Left out, the stored file stays; `null` on an Instance Process reads the application's `.env` again, and on a node Process reads none."
-                  },
                   "environment": {
                     "type": "object",
                     "additionalProperties": {
@@ -13959,7 +13952,7 @@
               "null"
             ],
             "maxLength": 4096,
-            "description": "Canonical absolute path to an environment file (no empty, `.`, or `..` segments, no trailing slash, no control characters, at most 4096 bytes; development-only `systemd`)."
+            "description": "Canonical path to an environment file inside the Instance's `/srv/workspace` (no empty, `.`, or `..` segments, no trailing slash, no control characters, at most 4096 bytes; development-only `systemd`)."
           },
           "required_mount_paths": {
             "type": "array",
@@ -14235,7 +14228,8 @@
               "string",
               "null"
             ],
-            "maxLength": 4096
+            "maxLength": 4096,
+            "description": "Canonical path to an environment file inside the Instance's `/srv/workspace`; `null` removes it."
           },
           "required_mount_paths": {
             "type": "array",

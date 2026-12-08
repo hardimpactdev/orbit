@@ -113,12 +113,15 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
     {
         return bad("the working directory is an absolute path");
     }
-    if spec
-        .environment_file
-        .as_deref()
-        .is_some_and(|f| !valid_mount(f))
-    {
-        return bad("the environment file is an absolute path");
+    // systemd reads `EnvironmentFile=` as root before it drops to `User=`: only a file in the
+    // Instance's workspace, never one on the node, so no Process reads root-only secrets.
+    match (&spec.environment_file, &spec.placement) {
+        (None, _) => {}
+        (Some(_), Placement::Node) => return bad("a node Process has no environment file"),
+        (Some(file), Placement::Container { .. }) if !orbit_proto::is_workspace_file(file) => {
+            return bad("the environment file is a path inside /srv/workspace");
+        }
+        (Some(_), Placement::Container { .. }) => {}
     }
     if spec.unset_environment.len() > 64
         || !spec.unset_environment.iter().all(|k| environment_key(k))
@@ -444,6 +447,8 @@ mod tests {
             Box::new(|s| s.working_directory = Some("relative".into())),
             Box::new(|s| s.name = "Bad".into()),
             Box::new(|s| s.environment_file = Some("../.env".into())),
+            Box::new(|s| s.environment_file = Some("/srv/workspace/.env".into())),
+            Box::new(|s| s.environment_file = Some("/etc/orbit/gateway.env".into())),
             Box::new(|s| s.unset_environment = vec!["1BAD".into()]),
             Box::new(|s| s.unset_environment = vec!["A\nUser=root".into()]),
             Box::new(|s| s.unset_environment = vec!["A".into(), "A".into()]),
@@ -460,6 +465,36 @@ mod tests {
             assert!(
                 matches!(render(&s, "orbit", "/e"), Err(ProcessError::Invalid { .. })),
                 "case {i}"
+            );
+        }
+    }
+
+    /// A container unit reads its environment file only from the Instance's workspace: a bad
+    /// stored path (a node's secrets, another Process's file, a dot segment) is never rendered.
+    #[test]
+    fn a_container_environment_file_stays_in_the_workspace() {
+        let container = |file: &str| {
+            let mut s = spec();
+            s.user = "www-data".into();
+            s.environment_file = Some(file.into());
+            s.placement = Placement::Container {
+                home: "/var/www".into(),
+                path: "/usr/bin:/bin".into(),
+            };
+            render(&s, "orbit", "/etc/orbit/processes")
+        };
+        assert!(container("/srv/workspace/apps/web/.env").is_ok());
+        for bad in [
+            "/etc/orbit/gateway.env",
+            "/etc/orbit/agent.env",
+            "/etc/orbit/processes/9/abc.env",
+            "/srv/workspace",
+            "/srv/workspace/../etc/shadow",
+            "/srv/workspace2/.env",
+        ] {
+            assert!(
+                matches!(container(bad), Err(ProcessError::Invalid { .. })),
+                "{bad}"
             );
         }
     }

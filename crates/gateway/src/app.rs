@@ -166,6 +166,14 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                     "encrypted secrets again with the current APP_KEY"
                 );
             }
+            let confined = crate::operations::process_environment::confine_stored().await?;
+            if confined != Default::default() {
+                tracing::warn!(
+                    processes = confined.processes,
+                    project_processes = confined.project_processes,
+                    "cleared stored environment files outside the Instance workspace"
+                );
+            }
             let state = app.resolve::<AppState>().await?;
             let callout = (*state).clone();
             laravel::task::spawn(async move {

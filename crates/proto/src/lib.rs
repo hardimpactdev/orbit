@@ -39,6 +39,23 @@ pub fn is_canonical_path(path: &str) -> bool {
         })
 }
 
+/// The workspace folder of an Instance container: its checkout and every file an Instance
+/// Process may read its environment from.
+pub const INSTANCE_WORKSPACE: &str = "/srv/workspace";
+
+/// Whether `path` may be an Instance Process's `environment_file`: a canonical path
+/// ([`is_canonical_path`]) inside [`INSTANCE_WORKSPACE`]. systemd reads `EnvironmentFile=` as
+/// root before it drops to the unit's user, so a file outside the workspace could hand the
+/// Process root-only secrets. A node Process takes no environment file. The Gateway admits and
+/// the agent renders by this one rule (Orbit's `ContainerProcesses::assertWorkspacePath`).
+#[must_use]
+pub fn is_workspace_file(path: &str) -> bool {
+    is_canonical_path(path)
+        && path
+            .strip_prefix(INSTANCE_WORKSPACE)
+            .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
 /// Whether `branch` is a Git branch name (`git check-ref-format --branch` rules, at most 255
 /// bytes) that cannot read as an option or leave `refs/heads`. Shared by the Gateway and the
 /// agent so neither accepts a branch name the other refuses (ported from Orbit's
@@ -1158,7 +1175,7 @@ mod tests {
 
 #[cfg(test)]
 mod canonical_path_tests {
-    use super::{is_canonical_path, is_valid_branch};
+    use super::{is_canonical_path, is_valid_branch, is_workspace_file};
 
     #[test]
     fn canonical_paths() {
@@ -1178,6 +1195,26 @@ mod canonical_path_tests {
             long.as_str(),
         ] {
             assert!(!is_canonical_path(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn workspace_files_stay_inside_the_instance_workspace() {
+        for ok in ["/srv/workspace/.env", "/srv/workspace/apps/web/.env"] {
+            assert!(is_workspace_file(ok), "{ok}");
+        }
+        for bad in [
+            "/etc/orbit/gateway.env",
+            "/etc/orbit/agent.env",
+            "/var/lib/orbit/processes/7/a.env",
+            "/srv/workspace",
+            "/srv/workspace/",
+            "/srv/workspace2/.env",
+            "/srv/workspace/../etc/shadow",
+            "/srv/workspace/./.env",
+            "srv/workspace/.env",
+        ] {
+            assert!(!is_workspace_file(bad), "{bad}");
         }
     }
 
