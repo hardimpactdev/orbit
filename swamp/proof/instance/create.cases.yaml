@@ -11,15 +11,18 @@ parallel: 1
 
 cases:
   - id: list-and-show-instances
-    batch: standing-fixture
-    read_only: true
+    batch: service-fleet
+    timeout: 900
     covers: [read, list, show]
     summary: GET /api/v1/instances and show return active fixture Instances with project, node, status, kind, domain, and url.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
     act:
       - api:
           method: GET
           path: instances
-          query: {project: fixture}
+          query: {project: '${proj.slug}'}
           save:
             data.0.id: inst_id
             data.0.name: inst_name
@@ -43,10 +46,12 @@ cases:
       - unchanged: {since: act, what: [operations]}
 
   - id: invalid-project-and-unknown-node-refused
-    batch: standing-fixture
-    read_only: true
+    batch: service-fleet
+    timeout: 900
     covers: [refused, validation]
     summary: POST /api/v1/instances with an unknown project, unknown node, or missing fields returns 422 validation.failed with no Operation.
+    setup:
+      - project_fixture: {as: proj}
     act:
       - api:
           method: POST
@@ -56,7 +61,7 @@ cases:
       - api:
           method: POST
           path: instances
-          body: {project: fixture, node: no-such-omega-node, name: feat-x}
+          body: {project: '${proj.slug}', node: no-such-omega-node, name: feat-x}
           expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
@@ -67,10 +72,13 @@ cases:
       - unchanged: {since: act, what: [operations]}
 
   - id: unknown-instance-and-conflict-refused
-    batch: standing-fixture
-    read_only: true
+    batch: service-fleet
+    timeout: 900
     covers: [refused, not-found, conflict]
     summary: An unknown Instance returns 404. Creating on a node without app-dev returns instance.host_unavailable, and changing the existing default's branch through create returns instance.placement_conflict.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
     act:
       - api:
           method: GET
@@ -79,12 +87,12 @@ cases:
       - api:
           method: POST
           path: instances
-          body: {project: fixture, node: app-prod, name: feat-wrong-node}
+          body: {project: '${proj.slug}', node: app-prod, name: feat-wrong-node}
           expect: {status: 409, code: instance.host_unavailable, request: none}
       - api:
           method: POST
           path: instances
-          body: {project: fixture, node: app-dev, name: default, branch: proof-different-branch}
+          body: {project: '${proj.slug}', node: app-dev, name: default, branch: proof-different-branch}
           expect: {status: 409, code: instance.placement_conflict, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
@@ -143,27 +151,29 @@ cases:
               - {path: data, len: 2}
 
   - id: attach-on-create-invalid-databases-refused
-    batch: standing-fixture
-    read_only: true
+    batch: service-fleet
+    timeout: 900
     covers: [refused, validation, not-found, attach-on-create]
     summary: POST /api/v1/instances with a nonexistent database returns 404 not_found; duplicate attach prefixes return 422 validation.failed.
+    setup:
+      - project_fixture: {as: proj}
     act:
       - api:
           method: POST
           path: instances
           body:
-            project: fixture
+            project: '${proj.slug}'
             node: app-dev
-            name: feat-missing-db
+            name: default
             databases: [no-such-db]
           expect: {status: 404, code: not_found, request: none}
       - api:
           method: POST
           path: instances
           body:
-            project: fixture
+            project: '${proj.slug}'
             node: app-dev
-            name: feat-dup-prefix
+            name: default
             databases:
               - {slug: fixture-dev, prefix: DB}
               - {slug: fixture-dev, prefix: DB}

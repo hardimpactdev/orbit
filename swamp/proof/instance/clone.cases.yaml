@@ -1,7 +1,7 @@
 # Swamp proof cases for Slice 6 production pipeline: `instance:clone`.
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/clone.cases.yaml,
-# adapted to Orbit Omega's Gateway -> NATS -> agent release-container pipeline (shared volume, 503
-# upstream.caddy, private Caddy Route, no host-checkout homes or PHP CLI).
+# adapted to Orbit Omega's Gateway -> NATS -> agent release-container pipeline (shared volume
+# and a private Caddy Route).
 command: instance:clone
 chart: instance/create-production
 target: app-prod
