@@ -1446,6 +1446,7 @@ mod tests {
         .unwrap();
         for with_db in [false, true] {
             if with_db {
+                ddb::set_database_status(did, "active", now).await.unwrap();
                 ddb::set_target(id, "DB", did, now).await.unwrap();
                 i.environment.extend([
                     ("DB_HOST".into(), json!("10.253.0.1")),
