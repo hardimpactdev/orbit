@@ -767,7 +767,22 @@ async fn ensure_node_access(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> 
         .scalar::<i64>()
         .await?
         .is_some();
+    let network = crate::access::WireGuardNetwork::configured();
     if installed {
+        let rows = tx
+            .query("SELECT name, wireguard_ip FROM nodes WHERE wireguard_ip IS NOT NULL")
+            .select()
+            .await?;
+        for row in rows {
+            let name: String = row.try_get(0)?;
+            let address: String = row.try_get(1)?;
+            if network.address(&address).is_none() {
+                tx.query("UPDATE nodes SET wireguard_ip = NULL WHERE name = ?1")
+                    .bind(&name)
+                    .statement()
+                    .await?;
+            }
+        }
         return Ok(());
     }
     for statement in [
@@ -786,7 +801,6 @@ async fn ensure_node_access(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> 
     }
     // Existing nodes enrolled over WireGuard used the address as their SSH host.
     // A shared host or one outside the fleet's subnet cannot establish an identity.
-    let network = crate::access::WireGuardNetwork::configured();
     let rows = tx.query("SELECT host FROM nodes").select().await?;
     let mut hosts = BTreeMap::new();
     for row in rows {

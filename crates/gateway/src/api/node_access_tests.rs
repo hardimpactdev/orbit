@@ -784,6 +784,65 @@ async fn the_serving_host_must_match_its_record() {
     assert!(access::record_serving(&mapped).await.is_err());
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn legacy_nodes_can_recover_their_wireguard_identity(app: Application) {
+    for (name, previous, address) in [
+        ("missing", None, Ipv4Addr::new(10, 44, 0, 27)),
+        ("outside", Some("192.168.2.4"), Ipv4Addr::new(10, 44, 0, 28)),
+    ] {
+        db::insert_node(name, "ssh.example.org", &[], Utc::now())
+            .await
+            .unwrap();
+        db::access::set_address(name, previous).await.unwrap();
+        access::record_serving(&crate::Serving {
+            node: name.into(),
+            address: address.into(),
+        })
+        .await
+        .unwrap();
+        let recovered = db::get_node(name).await.unwrap().unwrap();
+        assert_eq!(recovered.wireguard_ip, Some(address.to_string()));
+        assert_eq!(recovered.host, "ssh.example.org");
+    }
+
+    db::insert_node("lan", "192.168.3.4", &[], Utc::now())
+        .await
+        .unwrap();
+    let s = state(&app).await;
+    let uri = "/api/v1/nodes/lan";
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    grant(&app, "lan", "nick").await;
+    let refused = app
+        .request(Method::PATCH, uri)
+        .with_ip(MAC)
+        .json(json!({"wireguard_ip": "10.44.0.30"}))
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let (status, invalid) = call(
+        &s,
+        Method::PATCH,
+        uri,
+        Some(json!({"wireguard_ip": "192.168.3.4"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+    let (status, updated) = call(
+        &s,
+        Method::PATCH,
+        uri,
+        Some(json!({"wireguard_ip": "10.44.0.30"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["wireguard_ip"], "10.44.0.30");
+    assert_eq!(updated["data"]["host"], "192.168.3.4");
+    let caller = access::wireguard_caller(Ipv4Addr::new(10, 44, 0, 30).into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(caller.node, "lan");
+}
+
 #[test]
 fn the_serving_settings_come_in_pairs_and_use_the_configured_subnet() {
     let network = access::WireGuardNetwork::testing();

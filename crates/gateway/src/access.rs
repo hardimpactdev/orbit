@@ -353,6 +353,15 @@ pub async fn record_serving(serving: &crate::Serving) -> laravel::Result<()> {
                 "ORBIT_SERVING_ADDRESS {address} belongs to node {holder}, not {}",
                 serving.node
             ))),
+            (Some(node), None)
+                if node
+                    .wireguard_ip
+                    .as_deref()
+                    .and_then(|ip| WireGuardNetwork::configured().address(ip))
+                    .is_none() =>
+            {
+                adb::set_address(&node.name, Some(&address)).await
+            }
             (Some(node), None) => Err(laravel::Error::msg(format!(
                 "node {} has WireGuard address {}, not ORBIT_SERVING_ADDRESS {address}",
                 node.name,

@@ -52,10 +52,10 @@ pub async fn insert_operator_node(
     Ok(added > 0)
 }
 
-/// Sets the identity of a test node.
-#[cfg(test)]
+/// Sets the identity of a node. An operator node is reached at its WireGuard address.
 pub async fn set_address(node: &str, address: Option<&str>) -> Result<()> {
-    sql("UPDATE nodes SET wireguard_ip = ?2 WHERE name = ?1")?
+    sql("UPDATE nodes SET wireguard_ip = ?2, host = CASE WHEN agent = 0 THEN COALESCE(?2, host) ELSE host END
+         WHERE name = ?1")?
         .bind(node)
         .bind(address)
         .update()

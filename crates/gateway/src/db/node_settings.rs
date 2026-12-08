@@ -31,6 +31,12 @@ pub async fn set_wireguard_key(node: &str, key: &str) -> Result<()> {
     realtime::updated(Record::Node(node)).await
 }
 
+/// Updates a node's WireGuard identity and publishes its new record.
+pub async fn set_wireguard_address(node: &str, address: &str) -> Result<()> {
+    super::access::set_address(node, Some(address)).await?;
+    realtime::updated(Record::Node(node)).await
+}
+
 pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> Result<()> {
     let raw = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;

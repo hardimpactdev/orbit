@@ -873,6 +873,7 @@ mod tests {
 
             migrate().await.unwrap();
             assert_eq!(schema().await, fresh);
+            db::access::set_address("lan", Some("192.168.6.40")).await.unwrap();
             migrate().await.unwrap();
             assert_eq!(schema().await, fresh);
             for (name, address) in [

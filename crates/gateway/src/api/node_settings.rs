@@ -10,7 +10,7 @@
 //! `SetNodeWireGuardKeyAction`, `RelocateNodeRoleRequest` and `NodeRoleRelocateInput::prepare`. Left out with their
 //! features: `lan_ip`, `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
 
-use axum::{Json, body::Bytes, extract::Path, http::StatusCode, response::Response};
+use axum::{Extension, Json, body::Bytes, extract::Path, http::StatusCode, response::Response};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use laravel::container::Inject;
 use serde_json::{Map, Value, json};
@@ -18,12 +18,13 @@ use serde_json::{Map, Value, json};
 use super::{
     ApiError, ApiResult, accepted,
     nodes::{
-        assigned_role_conflict, check_managed_node_eligible, check_role, check_role_mutable, claim,
-        claim_node_operation, ensure_no_running_node_operation, find_node, valid_name, view,
+        assigned_role_conflict, check_address_available, check_managed_node_eligible, check_role,
+        check_role_mutable, claim, claim_node_operation, ensure_no_running_node_operation,
+        find_node, valid_name, view,
     },
 };
 use crate::{
-    AppState,
+    AppState, access,
     db::{self, node_settings as sdb},
     operations::{self, relocate},
 };
@@ -211,18 +212,25 @@ pub(super) fn apply_settings_patch(
 
 async fn update(
     state: Inject<AppState>,
+    Extension(caller): Extension<access::Caller>,
     Path(node): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let current = find_node(&node).await?;
     let body = object(
         &body,
-        &["name", "platform", "wireguard_public_key", "settings"],
+        &[
+            "name",
+            "platform",
+            "wireguard_ip",
+            "wireguard_public_key",
+            "settings",
+        ],
     )?;
     if body.is_empty() {
         return Err(ApiError::validation(
             "body",
-            "The request body must contain at least one of name, platform, wireguard_public_key, or settings.",
+            "The request body must contain at least one of name, platform, wireguard_ip, wireguard_public_key, or settings.",
         ));
     }
     // A value equal to the stored one is no change.
@@ -230,6 +238,28 @@ async fn update(
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
     let key = string(&body, "wireguard_public_key")?
         .filter(|k| current.wireguard_public_key.as_deref() != Some(*k));
+    let address = match string(&body, "wireguard_ip")? {
+        Some(raw) => {
+            super::require_access(&state, &caller, &access::Scope::Gateway).await?;
+            let address = access::WireGuardNetwork::configured()
+                .address(raw)
+                .ok_or_else(|| {
+                    ApiError::validation(
+                        "wireguard_ip",
+                        "Enter a host address inside ORBIT_WIREGUARD_CIDR.",
+                    )
+                })?
+                .to_string();
+            (current.wireguard_ip.as_deref() != Some(&address)).then_some(address)
+        }
+        None => None,
+    };
+    if address.is_some() && state.serving_node.as_deref() == Some(&node) {
+        return Err(ApiError::conflict(
+            "node.serving_host",
+            "The serving host's address is configured by the Gateway.",
+        ));
+    }
     let settings = match body.get("settings") {
         None => None,
         Some(raw) => {
@@ -331,7 +361,11 @@ async fn update(
         Some(new) => Some(state.locks.claim_node_access([node.as_str(), new]).await),
         None => None,
     };
-    let unchanged = name.is_none() && platform.is_none() && key.is_none() && settings.is_none();
+    let unchanged = name.is_none()
+        && platform.is_none()
+        && key.is_none()
+        && settings.is_none()
+        && address.is_none();
     let settings_changed = settings.is_some();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
@@ -357,6 +391,10 @@ async fn update(
             let fresh = find_node(&current.name).await?;
             let next = apply_settings_patch(&fresh, raw)?;
             sdb::set_settings(&current.name, &next).await?;
+        }
+        if let Some(address) = &address {
+            check_address_available(&current.name, address).await?;
+            sdb::set_wireguard_address(&current.name, address).await?;
         }
         if let Some(new) = name {
             sdb::rename(&current.name, new).await?;

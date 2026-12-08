@@ -525,7 +525,7 @@ async fn add(
     Ok(accepted(op))
 }
 
-async fn check_address_available(node: &str, address: &str) -> ApiResult<()> {
+pub(super) async fn check_address_available(node: &str, address: &str) -> ApiResult<()> {
     if let Some(holder) = db::access::node_at(address).await?
         && holder.name != node
     {
