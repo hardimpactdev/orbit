@@ -42,13 +42,13 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, validation]
-    summary: Attaching a database with an invalid env prefix returns 422 validation_failed with no Operation.
+    summary: Attaching a database with an invalid env prefix returns 422 validation.failed with no Operation.
     act:
       - api:
           method: PUT
           path: instances/1/database-connections/fixture-dev
           body: {prefix: "bad-prefix!"}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

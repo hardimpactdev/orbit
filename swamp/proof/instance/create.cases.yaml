@@ -46,23 +46,23 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, validation]
-    summary: POST /api/v1/instances with an unknown project, unknown node, or missing fields returns 422 validation_failed with no Operation.
+    summary: POST /api/v1/instances with an unknown project, unknown node, or missing fields returns 422 validation.failed with no Operation.
     act:
       - api:
           method: POST
           path: instances
           body: {project: no-such-project, node: app-dev, name: default}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: instances
           body: {project: fixture, node: no-such-omega-node, name: feat-x}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: instances
           body: {}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -70,7 +70,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, not-found, conflict]
-    summary: Unknown Instance show returns 404; creating on a non-app-dev node returns 409 instance.host_unavailable; duplicate name returns 409 instance.exists.
+    summary: An unknown Instance returns 404. Creating on a node without app-dev returns instance.host_unavailable, and changing the existing default's branch through create returns instance.placement_conflict.
     act:
       - api:
           method: GET
@@ -84,8 +84,8 @@ cases:
       - api:
           method: POST
           path: instances
-          body: {project: fixture, node: app-dev, name: default}
-          expect: {status: 409, code: instance.exists, request: none}
+          body: {project: fixture, node: app-dev, name: default, branch: proof-different-branch}
+          expect: {status: 409, code: instance.placement_conflict, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -94,7 +94,7 @@ cases:
     exclusive: true
     covers: [main, succeeded, clone-from-seed]
     timeout: 900
-    summary: Creating a Project's default dev Instance builds its seed snapshot; creating a feature Instance clones from it.
+    summary: Creating the default builds its seed, repeating the request returns the same Operation, and creating a feature Instance clones the seed.
     setup:
       - project_fixture: {as: proj, type: laravel-package}
     act:
@@ -103,12 +103,23 @@ cases:
           path: instances
           body: {project: "${proj.slug}", node: app-dev, name: default}
           operation_seconds: 600
+          save: {data.id: default_operation}
           expect:
             status: 202
             json:
               - {path: data.kind, equals: instance.create}
             operation:
               - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: default}
+          expect:
+            status: 202
+            request: none
+            json:
+              - {path: data.id, equals: "${default_operation}"}
+              - {path: data.status, equals: succeeded}
       - api:
           method: POST
           path: instances

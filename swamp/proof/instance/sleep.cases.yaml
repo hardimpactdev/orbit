@@ -5,7 +5,7 @@
 command: instance:sleep
 chart: instance/sleep
 target: app-dev
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 1
 
@@ -23,17 +23,30 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: unauthenticated-refused
-    batch: standing-fixture
-    read_only: true
-    covers: [refused, auth]
-    summary: POST /api/v1/instances/1/sleep without a bearer token returns 401 unauthorized.
+  - id: peer-without-node-access-refused
+    batch: service-fleet
+    exclusive: true
+    covers: [refused, auth, node-access]
+    timeout: 900
+    summary: App-prod cannot put an Instance on app-dev to sleep without a node access grant.
+    setup:
+      - api:
+          method: DELETE
+          path: nodes/gateway/access/app-prod
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, request: none}
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
     act:
       - api:
           method: POST
-          path: instances/1/sleep
+          path: "instances/${inst.id}/sleep"
+          as: app-prod
           token: none
-          expect: {status: 401, code: unauthorized, request: none}
+          expect: {status: 403, code: node_access.required, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -66,3 +79,4 @@ cases:
             request: none
             json:
               - {path: data.id, equals: "${inst.id}"}
+              - {path: data.power, equals: asleep}

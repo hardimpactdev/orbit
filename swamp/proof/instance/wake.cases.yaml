@@ -1,11 +1,10 @@
 # Swamp proof cases for `instance` family: `instance:wake`.
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/instance/wake.cases.yaml.
-# Adapted to Orbit Omega: POST /api/v1/instances/{id}/wake over NATS -> agent and Caddy forward_auth activation;
-# drops signed-order relay quirks.
+# POST /api/v1/instances/{id}/wake starts an explicit wake over NATS. Visits wake the Instance on its own node.
 command: instance:wake
 chart: instance/wake
 target: app-dev
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 1
 
@@ -23,17 +22,30 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: unauthenticated-refused
-    batch: standing-fixture
-    read_only: true
-    covers: [refused, auth]
-    summary: POST /api/v1/instances/1/wake without a bearer token returns 401 unauthorized.
+  - id: peer-without-node-access-refused
+    batch: service-fleet
+    exclusive: true
+    covers: [refused, auth, node-access]
+    timeout: 900
+    summary: App-prod cannot wake an Instance on app-dev without a node access grant.
+    setup:
+      - api:
+          method: DELETE
+          path: nodes/gateway/access/app-prod
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, request: none}
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
     act:
       - api:
           method: POST
-          path: instances/1/wake
+          path: "instances/${inst.id}/wake"
+          as: app-prod
           token: none
-          expect: {status: 401, code: unauthorized, request: none}
+          expect: {status: 403, code: node_access.required, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -73,3 +85,4 @@ cases:
             request: none
             json:
               - {path: data.status, equals: active}
+              - {path: data.power, equals: awake}

@@ -14,7 +14,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, not-found, validation]
-    summary: Transferring an unknown Instance returns 404 not_found; missing node or unknown destination node returns 422 validation_failed.
+    summary: Transferring an unknown Instance returns 404 not_found; missing node or unknown destination node returns 422 validation.failed.
     act:
       - api:
           method: POST
@@ -25,12 +25,12 @@ cases:
           method: POST
           path: instances/1/transfer
           body: {}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: instances/1/transfer
           body: {node: no-such-omega-node}
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
