@@ -255,6 +255,90 @@ fn production(id: i64, domain: &str, instance: u64) -> Site {
     Live::site(json!({"id": id, "domain": domain, "publication": "private", "release": instance}))
 }
 
+#[tokio::test]
+async fn the_first_failed_patch_of_multiple_routes_forces_a_load() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (a, b) = (backend("a").await, backend("b").await);
+    let sites = |port| vec![custom(1, "a.orbit", port), custom(2, "b.orbit", port)];
+    live.caddy.reconcile(sites(a), &[]).await.unwrap();
+
+    // Leave the second route patchable, but change the first route's id behind the agent's back.
+    let admin = live.caddy.admin();
+    let mut route: Value = admin.get("apps/http/servers/orbit/routes/0").await.unwrap();
+    assert_eq!(route["@id"], "route-1");
+    route["@id"] = json!("renamed");
+    admin.patch_id("route-1", &route).await.unwrap();
+
+    assert_eq!(
+        live.caddy.reconcile(sites(b), &[]).await.unwrap(),
+        Applied::Loaded
+    );
+    assert_eq!(get(live.http, "a.orbit").await, (200, "b".into()));
+    assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
+}
+
+#[tokio::test]
+async fn failed_admin_changes_restore_existing_files_and_remove_new_ones() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (a, b) = (backend("a").await, backend("b").await);
+    let shop = || production(2, "shop.orbit", 12);
+    live.caddy
+        .reconcile(vec![dev(1, "a.orbit", a), shop()], &[])
+        .await
+        .unwrap();
+    let base = live.caddy.base();
+    let socket = live.caddy.admin().socket();
+    let detached = live.path().join("detached.sock");
+    std::fs::rename(socket, &detached).unwrap();
+
+    // A first release needs a PATCH. The fallback load also fails and must remove the staged release file.
+    assert!(
+        live.caddy
+            .switch_release(12, Some(Dial::http(format!("127.0.0.1:{b}"))))
+            .await
+            .is_err()
+    );
+    assert!(!Path::new(&build::release_file(&base, 12)).exists());
+    // Reconcile changes an existing file and introduces another before its load fails.
+    assert!(
+        live.caddy
+            .reconcile(
+                vec![dev(1, "a.orbit", b), shop(), dev(3, "new.orbit", b)],
+                &[]
+            )
+            .await
+            .is_err()
+    );
+    assert!(!Path::new(&build::site_file(&base, 3)).exists());
+    assert_eq!(get(live.http, "a.orbit").await, (200, "a".into()));
+
+    // A fresh agent has no cached admin config, so its sleep would require a load.
+    let restarted = Caddy::new(socket, base, live.path().join("agent/caddy.json"));
+    let wake = live.path().join("wake.sock");
+    unix_backend(&wake, "waker").await;
+    assert!(
+        restarted
+            .swap_upstream(1, Some(Dial::unix(wake.to_str().unwrap())))
+            .await
+            .is_err()
+    );
+    assert!(
+        !restarted
+            .hold()
+            .await
+            .unwrap()
+            .state()
+            .sleeping
+            .contains_key(&1)
+    );
+    assert_eq!(get(live.http, "a.orbit").await, (200, "a".into()));
+    std::fs::rename(detached, socket).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_load_serves_every_site() {
     let Some(live) = Live::start().await else {

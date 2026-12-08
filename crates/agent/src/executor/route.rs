@@ -8,10 +8,8 @@
 //! A production Instance's site (`release`, the Instance's id) proxies to the Instance's live release, which its
 //! release switch sets; before the first release it answers 503.
 //!
-//! A development Instance's site may carry a wake handler (`wake`): while the Instance's asleep marker exists, a visit
-//! first goes to the Gateway's activation endpoint (`forward_auth`), which wakes the Instance and answers once it runs;
-//! then the proxy serves the visit. Every other visit is written to the Instance's access log, which dates its last
-//! visit.
+//! For a sleeping development Instance, Caddy proxies to the agent's local wake socket. The agent wakes the
+//! Instance and swaps the upstream back. Caddy's per-host request metrics track the last visit.
 
 use serde::Deserialize;
 use serde_json::{Value, json};

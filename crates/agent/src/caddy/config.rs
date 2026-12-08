@@ -74,8 +74,6 @@ pub struct Metrics {
 pub struct Server {
     pub listen: Vec<String>,
     pub routes: Vec<Route>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tls_connection_policies: Vec<ConnectionPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxies: Option<TrustedProxies>,
 }
@@ -85,24 +83,6 @@ pub struct Server {
 pub struct TrustedProxies {
     pub source: &'static str,
     pub ranges: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ConnectionPolicy {
-    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
-    pub matches: Option<ConnectionMatch>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub certificate_selection: Option<CertificateSelection>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ConnectionMatch {
-    pub sni: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CertificateSelection {
-    pub any_tag: Vec<String>,
 }
 
 /// One route: its matchers and handlers. `@id` names the Route's top-level routes.
@@ -126,8 +106,6 @@ pub struct Matcher {
     pub host: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub header: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_ip: Option<RemoteIp>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

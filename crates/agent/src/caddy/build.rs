@@ -146,7 +146,6 @@ pub fn config(base: &Base, state: &State) -> Config {
         Server {
             listen: vec![format!(":{}", base.https_port)],
             routes: https,
-            tls_connection_policies: Vec::new(),
             trusted_proxies: trusted.clone(),
         },
     );
@@ -156,7 +155,6 @@ pub fn config(base: &Base, state: &State) -> Config {
             Server {
                 listen: vec![format!(":{}", base.http_port)],
                 routes: loopback,
-                tls_connection_policies: Vec::new(),
                 trusted_proxies: trusted,
             },
         );
@@ -396,7 +394,6 @@ fn listener_server(listener: &Listener) -> Server {
             terminal: true,
             ..Route::default()
         }],
-        tls_connection_policies: Vec::new(),
         trusted_proxies: None,
     }
 }

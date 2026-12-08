@@ -14,8 +14,9 @@
 //!   the server list. [`Caddy::bootstrap`] always loads the whole configuration.
 //! - A sleep, a wake, a development Instance's new address and a switch between releases change no configuration:
 //!   Caddy reads an Instance's upstream per request from its file ([`build::upstream_files`]), which the change
-//!   replaces under the mutex before Caddy is told anything. Every reload of Caddy 2.11 closes the connections its old
-//!   servers accepted but had not read yet, so a swap that reloaded would drop requests.
+//!   replaces under the mutex. When a change also needs an admin write, the files are ready before Caddy serves the
+//!   new configuration and restored if the write fails. A reload closes connections the old servers accepted but
+//!   had yet to read, so a swap that reloaded would drop requests.
 //!
 //! Caddy saves every applied configuration and starts from the last one (`caddy run --resume`), so a reboot serves
 //! the same routes before the agent runs.
@@ -120,7 +121,7 @@ impl Caddy {
     pub async fn bootstrap(&self, reread: bool) -> Result<Applied, String> {
         let mut held = self.hold().await?;
         let state = held.state().clone();
-        held.load_with(state, reread).await
+        held.apply(state, None, reread).await
     }
 
     /// The Gateway's set of sites. The sites in `keep` (Routes another running Operation changes) stay as the node
@@ -226,57 +227,96 @@ impl Held<'_> {
     /// Makes Caddy serve `next`. When only the handlers of the `touched` sites' routes differ from what Caddy last
     /// applied, one `PATCH` per touched route; otherwise one `POST /load`. Saves `next` once Caddy applied it.
     pub async fn commit(&mut self, next: State, touched: &[i64]) -> Result<Applied, String> {
+        self.apply(next, Some(touched), false).await
+    }
+
+    async fn apply(
+        &mut self,
+        next: State,
+        touched: Option<&[i64]>,
+        reread: bool,
+    ) -> Result<Applied, String> {
         let base = self.caddy.base();
         let after = build::config(&base, &next);
-        // Caddy reads the files on each request: they hold the new upstreams before Caddy serves a site that dials one.
-        write_files(&build::upstream_files(&base, &next))?;
-        let Some(before) = self.guard.applied.clone() else {
-            return self.load(next).await;
+        let staged = build::upstream_files(&base, &next);
+        // A newly loaded route can read its upstream file as soon as Caddy starts serving it.
+        let applied = match write_files(&staged) {
+            Ok(()) => self.apply_config(&after, touched, reread).await,
+            Err(error) => Err(error),
         };
-        if before == after {
-            return self.save(next, after, Applied::Unchanged);
+        let applied = match applied {
+            Ok(applied) => applied,
+            Err(error) => {
+                let previous = build::upstream_files(&base, self.state());
+                let restore = write_files(&previous);
+                let remove = remove_files(&staged, &previous);
+                let mut error = error;
+                for failure in [restore, remove].into_iter().filter_map(Result::err) {
+                    error.push_str(&format!("; restoring upstream files failed: {failure}"));
+                }
+                return Err(error);
+            }
+        };
+        if self.state() != &next {
+            // Caddy no longer dials the files of gone sites and releases.
+            remove_files(&build::upstream_files(&base, self.state()), &staged)?;
+            next.write(&self.caddy.state_path)?;
+            self.guard.state = Some(next);
         }
-        if !touched.is_empty()
-            && build::without_handlers(&before, touched) == build::without_handlers(&after, touched)
-        {
-            let mut patched = Ok(());
-            for id in touched {
-                for (object, route) in build::site_objects(&after, *id) {
-                    patched = self.caddy.admin.patch_id(&object, &route).await;
-                    if patched.is_err() {
-                        break;
+        self.guard.applied = Some(after);
+        Ok(applied)
+    }
+
+    async fn apply_config(
+        &mut self,
+        after: &config::Config,
+        touched: Option<&[i64]>,
+        reread: bool,
+    ) -> Result<Applied, String> {
+        // A request that broke off may or may not have been applied. Cache the config again only on success.
+        let before = self.guard.applied.take();
+        let mut patched_any = false;
+        if let (Some(touched), Some(before)) = (touched, &before) {
+            if before == after {
+                return Ok(Applied::Unchanged);
+            }
+            if !touched.is_empty()
+                && build::without_handlers(before, touched)
+                    == build::without_handlers(after, touched)
+            {
+                let mut patched = Ok(());
+                'routes: for id in touched {
+                    for (object, route) in build::site_objects(after, *id) {
+                        patched = self.caddy.admin.patch_id(&object, &route).await;
+                        if patched.is_err() {
+                            break 'routes;
+                        }
+                        patched_any = true;
+                    }
+                }
+                match patched {
+                    Ok(()) => return Ok(Applied::Patched),
+                    // Caddy does not serve what the state says (its saved configuration went away): the load below
+                    // makes it serve the whole state again.
+                    Err(e) => {
+                        tracing::warn!(error = %e, "caddy patch failed, loading the whole configuration")
                     }
                 }
             }
-            match patched {
-                Ok(()) => return self.save(next, after, Applied::Patched),
-                // Caddy does not serve what the state says (its saved configuration went away): the load below
-                // makes it serve the whole state again.
-                Err(e) => {
-                    tracing::warn!(error = %e, "caddy patch failed, loading the whole configuration")
+        }
+        match self.caddy.admin.load(after, reread).await {
+            Ok(()) => Ok(Applied::Loaded),
+            Err(error) => {
+                if let Some(before) = before.filter(|_| patched_any)
+                    && let Err(restore) = self.caddy.admin.load(&before, false).await
+                {
+                    return Err(format!(
+                        "{error}; restoring Caddy configuration failed: {restore}"
+                    ));
                 }
+                Err(error.to_string())
             }
         }
-        self.load(next).await
-    }
-
-    /// One `POST /load` of the whole configuration for `next`; saves `next` once Caddy applied it.
-    pub async fn load(&mut self, next: State) -> Result<Applied, String> {
-        self.load_with(next, false).await
-    }
-
-    async fn load_with(&mut self, next: State, reread: bool) -> Result<Applied, String> {
-        let base = self.caddy.base();
-        let config = build::config(&base, &next);
-        write_files(&build::upstream_files(&base, &next))?;
-        // Unknown until Caddy answers: a load that broke off may or may not have been applied.
-        self.guard.applied = None;
-        self.caddy
-            .admin
-            .load(&config, reread)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.save(next, config, Applied::Loaded)
     }
 
     /// Saves `next` without telling Caddy, which does not run: the next load serves it.
@@ -303,26 +343,6 @@ impl Held<'_> {
         self.guard.state = Some(State::default());
         self.guard.applied = None;
         Ok(())
-    }
-
-    fn save(
-        &mut self,
-        next: State,
-        config: config::Config,
-        applied: Applied,
-    ) -> Result<Applied, String> {
-        if self.guard.state.as_ref() != Some(&next) {
-            // Caddy no longer dials the files of gone sites and releases.
-            let base = self.caddy.base();
-            remove_files(
-                &build::upstream_files(&base, self.state()),
-                &build::upstream_files(&base, &next),
-            )?;
-            next.write(&self.caddy.state_path)?;
-            self.guard.state = Some(next);
-        }
-        self.guard.applied = Some(config);
-        Ok(applied)
     }
 }
 
