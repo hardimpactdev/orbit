@@ -9,10 +9,13 @@
 //!
 //! Ported from Orbit's `swamp/ansible/tasks/instance-container-phase.yml` ("Prepare the copy before its first start").
 
+use std::time::{Duration, Instant};
+
+use orbit_incus::{FilePath, Local};
 use serde_json::json;
 
 use super::conn;
-use super::incus::{self, host_error};
+use super::incus::{host_error, incus_error};
 
 /// Where systemd links a unit enabled at boot, and the names of the prefix's units it may hold there.
 const BOOT_LINKS: [(&str, &str, &str); 2] = [
@@ -91,17 +94,10 @@ pub struct Container<'a> {
 
 impl Stopped for Container<'_> {
     fn list(&mut self, dir: &str) -> Result<Vec<String>, String> {
-        // `orbit-incus` has no folder listing; `incus query` reads it through the API as Orbit does. It refuses
-        // `--project`, so the project goes in the query.
-        let route = format!(
-            "/1.0/instances/{}/files?project={}&path={dir}",
-            self.name, self.project
-        );
-        match incus::command(60, &["incus", "query", "--", &route]) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{dir}: {e}")),
-            Err(e) if e.to_lowercase().contains("not found") => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
+        let path = FilePath::new(self.project, self.name, dir).map_err(incus_error)?;
+        Local::default()
+            .list_files(path, Instant::now() + Duration::from_secs(60))
+            .map_err(incus_error)
     }
 
     fn remove(&mut self, path: &str) -> Result<(), String> {
