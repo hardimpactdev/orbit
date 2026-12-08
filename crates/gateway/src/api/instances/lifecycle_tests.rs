@@ -719,6 +719,69 @@ fn sleeping_lifecycle_app() -> Application {
 }
 
 #[laravel::test(app = sleeping_lifecycle_app)]
+async fn destroy_retry_withdraws_routes_after_gateway_restart(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    for (slug, domain, recover) in [("shop", "shop.orbit", true), ("blog", "blog.orbit", false)] {
+        let id = instance_on("dev", slug, "laravel-app", idb::status::ACTIVE).await;
+        let now = Utc::now();
+        let route = rdb::insert(
+            &rdb::NewRoute {
+                domain: domain.into(),
+                publication: "private".into(),
+                node: "dev".into(),
+                instance_id: Some(id),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // The stopping Gateway marked the Route before sending its updated site list to Caddy.
+        rdb::set_status(route, "removing", now).await.unwrap();
+        if recover {
+            idb::set_status(id, idb::status::DESTROYING, now)
+                .await
+                .unwrap();
+            let interrupted =
+                operations::record("dev", "instance.destroy", json!({"instance_id": id}))
+                    .await
+                    .unwrap();
+            operations::resume(&s).await.unwrap();
+            let interrupted = db::get_operation(interrupted.id).await.unwrap().unwrap();
+            assert_eq!(interrupted.status, db::Status::Failed);
+            assert_eq!(
+                interrupted.error.as_deref(),
+                Some(operations::interrupt::ERROR)
+            );
+            assert_eq!(rdb::get(route).await.unwrap().unwrap().status, "active");
+        } else {
+            // A Route left in removing by an earlier interruption also needs Caddy withdrawal.
+            idb::set_status(id, idb::status::FAILED, now).await.unwrap();
+        }
+
+        let before = agent.runs().len();
+        let (status, res) =
+            call(&s, Method::DELETE, &format!("/api/v1/instances/{id}"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let runs = agent.runs();
+        let sent = &runs[before..];
+        assert_eq!(sent[0].kind, action::ROUTE_CADDY_CONVERGE);
+        assert_eq!(sent[0].params, json!({"sites": [], "keep": []}));
+        assert_eq!(sent[1].kind, action::INSTANCE_DESTROY);
+        assert!(rdb::get(route).await.unwrap().is_none());
+    }
+}
+
+#[laravel::test(app = sleeping_lifecycle_app)]
 async fn sleeping_dev_instance_wakes_through_power_for_deploy_setup_rename_clone_and_destroy(
     app: Application,
 ) {

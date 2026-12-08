@@ -346,35 +346,11 @@ fn recorded_previous_status<'a>(plan: &'a WithdrawPlan, id: i64, fallback: &'a s
         })
 }
 
-/// If a resumed `instance.destroy` fails before re-entering [`withdraw_routes`] (for example because
-/// its node went offline after a restart mid-withdraw), put every Route that was marked `removing`
-/// back to the status recorded before the withdraw started.
-async fn restore_withdrawing_routes(id: i64, step: &str) -> Result<(), String> {
-    let Some(done) = load_step(&withdraw_plan_step(step)).await? else {
-        return Ok(());
-    };
-    let plan: WithdrawPlan =
-        serde_json::from_value(done).map_err(|e| format!("route: invalid withdraw plan: {e}"))?;
-    if !plan.contact {
-        return Ok(());
-    }
-    for r in rdb::for_instance(id).await.map_err(db_err)? {
-        if r.status == "removing" {
-            let previous = recorded_previous_status(&plan, r.id, &r.status);
-            rdb::set_status(r.id, previous, Utc::now())
-                .await
-                .map_err(db_err)?;
-        }
-    }
-    Ok(())
-}
-
 /// Takes the Instance's Routes off its node's Caddy: `failed` after a failed create, so the domain stays reserved for the
-/// destroy, and deleted when the Instance goes. Only an active Route is on Caddy; when none is, or when a failed create's
-/// node is offline, the records change without the node, whose next converge drops any site left. Before mutating any
-/// Route status, the withdraw plan (`contact` and each Route's previous status) is recorded in `operation_steps` so a
-/// resumed Operation after a Gateway restart still converges when `contact` was true and restores the recorded previous
-/// statuses (never `removing`) on failure.
+/// destroy, and deleted when the Instance goes. Active and removing Routes can still be on Caddy. When none is, or when
+/// a failed create's node is offline, the records change without the node, whose next converge drops any site left.
+/// The withdraw plan records whether to send a converge and what status to restore on failure. A resumed create uses
+/// the same plan.
 pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), String> {
     let (node, routes) = {
         let Some(i) = idb::get(id).await.map_err(db_err)? else {
@@ -395,7 +371,10 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
         Some(done) => serde_json::from_value::<WithdrawPlan>(done)
             .map_err(|e| format!("route: invalid withdraw plan: {e}"))?,
         None => {
-            let contact = if !routes.iter().any(|r| r.status == "active") {
+            let contact = if !routes
+                .iter()
+                .any(|r| matches!(r.status.as_str(), "active" | "removing"))
+            {
                 false
             } else if delete {
                 require_online(state, &node).await?;
@@ -424,7 +403,7 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
     };
     let res = if plan.contact {
         for r in &routes {
-            if r.status != "removing" {
+            if r.status == "active" {
                 rdb::set_status(r.id, "removing", Utc::now())
                     .await
                     .map_err(db_err)?;
@@ -1058,10 +1037,7 @@ async fn deploy_default(
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let res = async {
         let (i, p) = load(id).await?;
-        if let Err(e) = require_online(&state, &i.node).await {
-            restore_withdrawing_routes(id, "destroy-withdraw").await?;
-            return Err(e);
-        }
+        require_online(&state, &i.node).await?;
         // The Routes go first, so Caddy never proxies to a container that is gone and nothing writes to the application
         // while the teardown steps run (Orbit's order). The attachments go with the record: the container and its `.env`
         // go too.

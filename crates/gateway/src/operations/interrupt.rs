@@ -79,8 +79,18 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 }
             }
         }
-        instances::CREATE | instances::DESTROY | production::CLONE => {
+        instances::CREATE | production::CLONE => {
             if let Some(id) = int("instance_id") {
+                db::instances::set_status(id, db::instances::status::FAILED, now).await?;
+            }
+        }
+        instances::DESTROY => {
+            if let Some(id) = int("instance_id") {
+                for r in rdb::for_instance(id).await? {
+                    if r.status == "removing" {
+                        rdb::set_status(r.id, "active", now).await?;
+                    }
+                }
                 db::instances::set_status(id, db::instances::status::FAILED, now).await?;
             }
         }
