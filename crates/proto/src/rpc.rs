@@ -1,0 +1,485 @@
+//! Calls: the agent's fast, read-only answers over Core NATS request/reply, beside the JetStream orders.
+//!
+//! The Gateway sends one [`Order`] whose params are a [`Call`], sealed to the node's key as every order is, as a request
+//! on `<prefix>.agent.<node>.rpc` ([`crate::subject::rpc`]). The agent answers once on the request's reply subject with
+//! an [`Answer`] of the call's [`Call::Reply`]. Nothing is stored: a call that gets no answer in time failed, and the
+//! caller asks again. Only the Gateway may publish on a node's `.rpc` subject, and a node may publish one answer to the
+//! reply subject of a request it received, within a minute ([`crate::subject::rpc`]); it has no other way to reach
+//! another inbox.
+//!
+//! A call never changes the node. Work that changes it, or that runs for minutes, is an order.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use futures::StreamExt as _;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize as _;
+
+use crate::Order;
+use crate::seal::{SealError, SealKey};
+
+/// One request and its typed reply.
+pub trait Call: Serialize + DeserializeOwned + Send + 'static {
+    /// The call's kind, as the request's [`Order::kind`] names it.
+    const KIND: &'static str;
+    type Reply: Serialize + DeserializeOwned + Send + 'static;
+}
+
+/// The agent's answer to one call: its reply or its error, which starts with an error code (`process.not_found: ...`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer<T> {
+    Ok(T),
+    Error(String),
+}
+
+impl<T> From<Result<T, String>> for Answer<T> {
+    fn from(result: Result<T, String>) -> Self {
+        match result {
+            Ok(reply) => Self::Ok(reply),
+            Err(error) => Self::Error(error),
+        }
+    }
+}
+
+impl<T> Answer<T> {
+    pub fn into_result(self) -> Result<T, String> {
+        match self {
+            Self::Ok(reply) => Ok(reply),
+            Self::Error(error) => Err(error),
+        }
+    }
+}
+
+/// The request for `call` to `node`, sealed to `recipient` (the node's public seal key) and void after `expires_at`.
+pub fn request<C: Call>(
+    call: &C,
+    node: &str,
+    recipient: &str,
+    expires_at: DateTime<Utc>,
+) -> Result<Order, SealError> {
+    let params = serde_json::to_value(call).map_err(|_| SealError::Refused)?;
+    Order::sealed(
+        format!("rpc-{}", uuid::Uuid::new_v4().simple()),
+        C::KIND.to_owned(),
+        node,
+        &params,
+        expires_at,
+        recipient,
+    )
+}
+
+/// `process.logs`: the newest `lines` journal lines of a Process's unit, or its container's log for a docker Process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLogs {
+    pub process_id: u64,
+    pub name: String,
+    /// The development or production Instance whose container runs the unit; none for a unit on the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<u64>,
+    /// The unit lives in the production Instance's live release.
+    #[serde(default)]
+    pub production: bool,
+    #[serde(default)]
+    pub runtime: ProcessRuntime,
+    pub lines: u32,
+}
+
+/// How a Process runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcessRuntime {
+    #[default]
+    Systemd,
+    Docker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLogsReply {
+    /// The unit or container the lines come from.
+    pub unit: String,
+    /// The lines, newest first, credentials redacted.
+    pub output: String,
+}
+
+impl Call for ProcessLogs {
+    const KIND: &'static str = kind::PROCESS_LOGS;
+    type Reply = ProcessLogsReply;
+}
+
+/// `tool.scan`: each Tool Manager's installed packages on the node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolScan {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolScanReply {
+    pub managers: Vec<ManagerScan>,
+}
+
+/// One manager's scan: `complete` with its observed package facts, or `not_observed` when its scope is absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagerScan {
+    pub manager: String,
+    pub scan_state: ScanState,
+    /// The manager's package facts as the observer reads them (`scope`, `packages` and what the manager adds).
+    #[serde(flatten)]
+    pub facts: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanState {
+    Complete,
+    NotObserved,
+}
+
+impl Call for ToolScan {
+    const KIND: &'static str = kind::TOOL_SCAN;
+    type Reply = ToolScanReply;
+}
+
+/// The SQL engine of a database read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SqlDriver {
+    Pgsql,
+    Mysql,
+}
+
+/// The owner login of one database on a managed server: its private address, port, database and login. Secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseLogin {
+    pub driver: SqlDriver,
+    /// The server's private IPv4 address.
+    pub address: String,
+    pub port: u16,
+    pub database: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for DatabaseLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseLogin")
+            .field("driver", &self.driver)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DatabaseLogin {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+/// `database.tables`: the database's table names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseTables {
+    pub login: DatabaseLogin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableNames {
+    pub tables: Vec<String>,
+}
+
+impl Call for DatabaseTables {
+    const KIND: &'static str = kind::DATABASE_TABLES;
+    type Reply = TableNames;
+}
+
+/// `database.schema`: every table with its columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseSchema {
+    pub login: DatabaseLogin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaTables {
+    pub tables: Vec<SchemaTable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaTable {
+    pub name: String,
+    pub columns: Vec<Column>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Column {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub nullable: bool,
+    pub default: Option<String>,
+    pub primary: bool,
+}
+
+impl Call for DatabaseSchema {
+    const KIND: &'static str = kind::DATABASE_SCHEMA;
+    type Reply = SchemaTables;
+}
+
+/// `database.query`: one read-only statement, rolled back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseQuery {
+    pub login: DatabaseLogin,
+    pub sql: String,
+}
+
+/// A read's rows: each a column name → text value (or null) object, within the read limits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryRows {
+    pub columns: Vec<String>,
+    pub row_count: usize,
+    pub rows: Vec<serde_json::Map<String, serde_json::Value>>,
+    pub truncated: bool,
+}
+
+impl Call for DatabaseQuery {
+    const KIND: &'static str = kind::DATABASE_QUERY;
+    type Reply = QueryRows;
+}
+
+/// The call kinds.
+pub mod kind {
+    pub const PROCESS_LOGS: &str = "process.logs";
+    pub const TOOL_SCAN: &str = "tool.scan";
+    pub const DATABASE_TABLES: &str = "database.tables";
+    pub const DATABASE_SCHEMA: &str = "database.schema";
+    pub const DATABASE_QUERY: &str = "database.query";
+
+    /// Every call kind.
+    pub const ALL: &[&str] = &[
+        PROCESS_LOGS,
+        TOOL_SCAN,
+        DATABASE_TABLES,
+        DATABASE_SCHEMA,
+        DATABASE_QUERY,
+    ];
+}
+
+/// What the agent does for each call. Each method blocks; [`serve`] runs it on a blocking thread.
+pub trait Handler: Send + Sync + 'static {
+    fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
+    fn tool_scan(&self, call: ToolScan) -> Result<ToolScanReply, String>;
+    fn database_tables(&self, call: DatabaseTables) -> Result<TableNames, String>;
+    fn database_schema(&self, call: DatabaseSchema) -> Result<SchemaTables, String>;
+    fn database_query(&self, call: DatabaseQuery) -> Result<QueryRows, String>;
+}
+
+/// Calls one node answers at once; a further call waits for a free one.
+pub const SLOTS: usize = 16;
+
+/// Answers the calls on `<prefix>.agent.<node>.rpc` until the subscription ends, each on its own task, at most
+/// [`SLOTS`] at once. A request without a reply subject is dropped: nothing would read its answer.
+pub async fn serve<H: Handler>(
+    client: async_nats::Client,
+    prefix: &str,
+    node: &str,
+    key: Arc<SealKey>,
+    handler: Arc<H>,
+) -> Result<(), async_nats::SubscribeError> {
+    let mut requests = client.subscribe(crate::subject::rpc(prefix, node)).await?;
+    let slots = Arc::new(tokio::sync::Semaphore::new(SLOTS));
+    while let Some(message) = requests.next().await {
+        let Some(reply) = message.reply else { continue };
+        let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
+            break;
+        };
+        let (client, node, key, handler) = (
+            client.clone(),
+            node.to_owned(),
+            Arc::clone(&key),
+            Arc::clone(&handler),
+        );
+        tokio::spawn(async move {
+            let answer = answer(&node, &key, handler, &message.payload).await;
+            if let Err(err) = client.publish(reply, answer.into()).await {
+                tracing::debug!(%err, "call answer not sent");
+            }
+            drop(permit);
+        });
+    }
+    Ok(())
+}
+
+/// The encoded answer to one request.
+async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload: &[u8]) -> Vec<u8> {
+    let order: Order = match serde_json::from_slice(payload) {
+        Ok(order) => order,
+        Err(_) => return refused("rpc.request_invalid: the request is not a call"),
+    };
+    if Utc::now() > order.expires_at {
+        return refused("rpc.expired: the call expired before the node read it");
+    }
+    let params = match order.open(node, key) {
+        Ok(params) => params,
+        Err(err) => {
+            return refused(&format!(
+                "{err}: the call's params do not open with this node's seal key"
+            ));
+        }
+    };
+    macro_rules! run {
+        ($call:ty, $method:ident) => {{
+            let call: $call = match serde_json::from_value(params) {
+                Ok(call) => call,
+                Err(err) => {
+                    return refused(&format!(
+                        "validation.failed: the {} call is unreadable: {err}",
+                        <$call>::KIND
+                    ));
+                }
+            };
+            let result = tokio::task::spawn_blocking(move || handler.$method(call))
+                .await
+                .unwrap_or_else(|_| Err("rpc.failed: the call panicked".to_owned()));
+            encode(&Answer::from(result))
+        }};
+    }
+    match order.kind.as_str() {
+        kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
+        kind::TOOL_SCAN => run!(ToolScan, tool_scan),
+        kind::DATABASE_TABLES => run!(DatabaseTables, database_tables),
+        kind::DATABASE_SCHEMA => run!(DatabaseSchema, database_schema),
+        kind::DATABASE_QUERY => run!(DatabaseQuery, database_query),
+        other => refused(&format!("rpc.unknown: no call {other}")),
+    }
+}
+
+fn encode<T: Serialize>(answer: &Answer<T>) -> Vec<u8> {
+    serde_json::to_vec(answer).unwrap_or_else(|_| refused("rpc.failed: the answer is not JSON"))
+}
+
+fn refused(error: &str) -> Vec<u8> {
+    serde_json::to_vec(&Answer::<()>::Error(error.to_owned())).unwrap_or_default()
+}
+
+/// Why a call got no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallError {
+    /// No agent listens on the node's call subject.
+    NoResponders,
+    TimedOut,
+    /// The request was not sent or the answer is unreadable.
+    Failed(String),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoResponders => f.write_str("no agent answers calls"),
+            Self::TimedOut => f.write_str("the agent did not answer in time"),
+            Self::Failed(err) => f.write_str(err),
+        }
+    }
+}
+
+/// Sends `request` (made by [`request`] for a `C`) to `node` and waits up to `wait` for its answer.
+pub async fn send<C: Call>(
+    client: &async_nats::Client,
+    prefix: &str,
+    node: &str,
+    request: &Order,
+    wait: Duration,
+) -> Result<Answer<C::Reply>, CallError> {
+    let body = serde_json::to_vec(request).map_err(|e| CallError::Failed(e.to_string()))?;
+    let message = client
+        .send_request(
+            crate::subject::rpc(prefix, node),
+            async_nats::Request::new()
+                .payload(body.into())
+                .timeout(Some(wait)),
+        )
+        .await
+        .map_err(|err| match err.kind() {
+            async_nats::RequestErrorKind::NoResponders => CallError::NoResponders,
+            async_nats::RequestErrorKind::TimedOut => CallError::TimedOut,
+            _ => CallError::Failed(err.to_string()),
+        })?;
+    serde_json::from_slice(&message.payload)
+        .map_err(|e| CallError::Failed(format!("the answer to {} is unreadable: {e}", C::KIND)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn login() -> DatabaseLogin {
+        DatabaseLogin {
+            driver: SqlDriver::Pgsql,
+            address: "10.0.0.5".into(),
+            port: 5432,
+            database: "shop".into(),
+            username: "shop".into(),
+            password: "pw-canary-1234".into(),
+        }
+    }
+
+    #[test]
+    fn a_call_is_sealed_and_opens_only_for_its_node() {
+        let key = SealKey::generate();
+        let call = DatabaseQuery {
+            login: login(),
+            sql: "SELECT 1".into(),
+        };
+        let order = request(&call, "db", &key.public(), Utc::now()).unwrap();
+        assert_eq!(order.kind, "database.query");
+        let wire = serde_json::to_string(&order).unwrap();
+        assert!(!wire.contains("pw-canary-1234"), "{wire}");
+        assert!(!wire.contains("SELECT 1"), "{wire}");
+        let opened: DatabaseQuery =
+            serde_json::from_value(order.open("db", &key).unwrap()).unwrap();
+        assert_eq!(opened, call);
+        assert!(order.open("other", &key).is_err());
+        assert!(!format!("{:?}", call.login).contains("pw-canary-1234"));
+    }
+
+    #[test]
+    fn answers_and_replies_keep_their_wire_shape() {
+        let ok: Answer<TableNames> = Answer::Ok(TableNames {
+            tables: vec!["a".into()],
+        });
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap(),
+            json!({"ok": {"tables": ["a"]}})
+        );
+        let error: Answer<TableNames> =
+            serde_json::from_value(json!({"error": "database.query_failed: x"})).unwrap();
+        assert_eq!(
+            error.into_result(),
+            Err("database.query_failed: x".to_owned())
+        );
+        let scan: ManagerScan = serde_json::from_value(
+            json!({"manager": "apt", "scan_state": "complete", "scope": "/var/lib/dpkg", "packages": []}),
+        )
+        .unwrap();
+        assert_eq!(scan.scan_state, ScanState::Complete);
+        assert_eq!(scan.facts["scope"], "/var/lib/dpkg");
+        let column = Column {
+            name: "id".into(),
+            kind: "bigint".into(),
+            nullable: false,
+            default: None,
+            primary: true,
+        };
+        assert_eq!(
+            serde_json::to_value(column).unwrap(),
+            json!({"name": "id", "type": "bigint", "nullable": false, "default": null, "primary": true})
+        );
+        let logs: ProcessLogs =
+            serde_json::from_value(json!({"process_id": 4, "name": "worker", "lines": 10}))
+                .unwrap();
+        assert_eq!(logs.runtime, ProcessRuntime::Systemd);
+        assert!(!logs.production);
+    }
+}

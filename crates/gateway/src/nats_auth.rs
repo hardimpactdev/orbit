@@ -97,8 +97,8 @@ pub fn issue_node_key() -> (String, String) {
 }
 
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
-/// own orders, publish its own receipts, heartbeats and observations, and receive replies on its
-/// own inbox, write objects into its own out-bucket and ask the Gateway's object relay for its own in-bucket's objects
+/// own orders, publish its own receipts, heartbeats and observations, receive replies on its
+/// own inbox and the Gateway's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Gateway's object relay for its own in-bucket's objects
 /// ([`orbit_proto::object`]). Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) {
@@ -121,9 +121,17 @@ pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) 
         orbit_proto::object::out_bucket(prefix, node)
     ));
     publish.push(subject::object_read(prefix, node));
-    let subscribe = vec![format!("{}.>", subject::inbox(node))];
+    let subscribe = vec![
+        format!("{}.>", subject::inbox(node)),
+        subject::rpc(prefix, node),
+    ];
     (publish, subscribe)
 }
+
+/// How a node answers the Gateway's calls on its `.rpc` subject ([`orbit_proto::rpc`]): one message to the reply subject
+/// of each request it received, within a minute. A node never gets `_INBOX.>` to publish: it could answer another
+/// node's requests or flood the Gateway's inbox.
+const NODE_RESPONSES: (u32, i64) = (1, 60_000_000_000);
 
 /// What an API client may do: receive record events, nothing else.
 pub fn client_permissions(prefix: &str) -> (Vec<String>, Vec<String>) {
@@ -219,9 +227,13 @@ fn jwt(issuer: &KeyPair, mut claims: Value) -> String {
 impl Keys {
     /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be.
     fn user_jwt(&self, user_nkey: &str, prefix: &str, who: &Admitted, now: i64) -> String {
-        let (name, (publish, subscribe)) = match who {
-            Admitted::Node(node) => (format!("node-{node}"), node_permissions(prefix, node)),
-            Admitted::Client => ("api-client".to_owned(), client_permissions(prefix)),
+        let (name, (publish, subscribe), responses) = match who {
+            Admitted::Node(node) => (
+                format!("node-{node}"),
+                node_permissions(prefix, node),
+                Some(NODE_RESPONSES),
+            ),
+            Admitted::Client => ("api-client".to_owned(), client_permissions(prefix), None),
         };
         // An empty allow list allows everything, so a user that publishes nothing is denied every subject.
         let publish = if publish.is_empty() {
@@ -229,16 +241,19 @@ impl Keys {
         } else {
             json!({"allow": publish})
         };
+        let mut nats = json!({
+            "type": "user", "version": 2,
+            "pub": publish, "sub": {"allow": subscribe},
+            "subs": -1, "data": -1, "payload": -1,
+        });
+        if let Some((max, ttl)) = responses {
+            nats["resp"] = json!({"max": max, "ttl": ttl});
+        }
         jwt(
             &self.issuer,
             json!({
                 "iat": now, "exp": now + LIFETIME_SECS, "name": name,
-                "sub": user_nkey, "aud": ACCOUNT,
-                "nats": {
-                    "type": "user", "version": 2,
-                    "pub": publish, "sub": {"allow": subscribe},
-                    "subs": -1, "data": -1, "payload": -1,
-                },
+                "sub": user_nkey, "aud": ACCOUNT, "nats": nats,
             }),
         )
     }
@@ -754,6 +769,242 @@ mod tests {
         assert!(copied.unwrap_err().starts_with("object.refused"));
     }
 
+    /// Through a real `nats-server` with the callout: a node receives only its own calls and can answer each once. Its
+    /// second answer, its subscription to another node's calls and its own requests on another node's `.rpc` subject
+    /// reach nobody.
+    #[tokio::test]
+    async fn a_node_receives_only_its_own_calls_and_answers_each_once() {
+        use std::time::Duration;
+        let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+        let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
+            return;
+        };
+        let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
+        let mut own = node_a.subscribe(subject::rpc("omega", "a")).await.unwrap();
+        let mut stolen = node_a.subscribe(subject::rpc("omega", "b")).await.unwrap();
+        let mut b_calls = node_b.subscribe(subject::rpc("omega", "b")).await.unwrap();
+        node_a.flush().await.unwrap();
+        node_b.flush().await.unwrap();
+        let mut answers = live.gateway.subscribe("_INBOX.gw.call-1").await.unwrap();
+        live.gateway.flush().await.unwrap();
+        live.gateway
+            .publish_with_reply(subject::rpc("omega", "a"), "_INBOX.gw.call-1", "ask".into())
+            .await
+            .unwrap();
+        let call = tokio::time::timeout(Duration::from_secs(2), own.next())
+            .await
+            .expect("node a gets its call")
+            .unwrap();
+        let reply = call.reply.expect("the call names its reply subject");
+        node_a.publish(reply.clone(), "first".into()).await.unwrap();
+        node_a.publish(reply, "second".into()).await.unwrap();
+        node_a.flush().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), answers.next())
+            .await
+            .expect("the first answer arrives")
+            .unwrap();
+        assert_eq!(&first.payload[..], b"first");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), answers.next())
+                .await
+                .is_err(),
+            "a second answer to one call got through"
+        );
+        // A call for node b reaches b only.
+        live.gateway
+            .publish_with_reply(subject::rpc("omega", "b"), "_INBOX.gw.call-2", "ask".into())
+            .await
+            .unwrap();
+        live.gateway.flush().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), b_calls.next())
+                .await
+                .is_ok()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stolen.next())
+                .await
+                .is_err(),
+            "node a read node b's call"
+        );
+        // Node a cannot ask node b anything.
+        node_a
+            .publish(subject::rpc("omega", "b"), "forged".into())
+            .await
+            .unwrap();
+        node_a.flush().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), b_calls.next())
+                .await
+                .is_err(),
+            "node a published a call to node b"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let violations = live.violations();
+        assert!(
+            violations.iter().any(|v| v.contains("omega.agent.b.rpc")),
+            "{violations:?}"
+        );
+    }
+
+    /// Through a real `nats-server` with the callout: a node that names a reply subject it never received a request for,
+    /// the Gateway's inbox or another node's, gets nothing there.
+    #[tokio::test]
+    async fn a_forged_reply_subject_gets_nothing() {
+        use std::time::Duration;
+        let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+        let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
+            return;
+        };
+        let node_a = live.node("a", &a).await;
+        let node_b = live.node("b", &b).await;
+        let mut gateway_inbox = live.gateway.subscribe("_INBOX.gw.>").await.unwrap();
+        let mut b_inbox = node_b.subscribe("_INBOX.b.>").await.unwrap();
+        live.gateway.flush().await.unwrap();
+        node_b.flush().await.unwrap();
+        for target in ["_INBOX.gw.forged", "_INBOX.b.forged", "_INBOX.forged"] {
+            node_a.publish(target, "forged".into()).await.unwrap();
+        }
+        node_a.flush().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), gateway_inbox.next())
+                .await
+                .is_err(),
+            "a forged answer reached the Gateway"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), b_inbox.next())
+                .await
+                .is_err(),
+            "a forged answer reached node b"
+        );
+    }
+
+    /// A node's answers for the round trip test: `process.logs` and `database.tables`.
+    struct Answers;
+
+    impl orbit_proto::rpc::Handler for Answers {
+        fn process_logs(
+            &self,
+            call: orbit_proto::rpc::ProcessLogs,
+        ) -> Result<orbit_proto::rpc::ProcessLogsReply, String> {
+            Ok(orbit_proto::rpc::ProcessLogsReply {
+                unit: format!("omega-process-{}-{}.service", call.process_id, call.name),
+                output: format!("{} lines", call.lines),
+            })
+        }
+        fn tool_scan(
+            &self,
+            _: orbit_proto::rpc::ToolScan,
+        ) -> Result<orbit_proto::rpc::ToolScanReply, String> {
+            Err("not here".into())
+        }
+        fn database_tables(
+            &self,
+            call: orbit_proto::rpc::DatabaseTables,
+        ) -> Result<orbit_proto::rpc::TableNames, String> {
+            Ok(orbit_proto::rpc::TableNames {
+                tables: vec![call.login.database.clone(), call.login.password.clone()],
+            })
+        }
+        fn database_schema(
+            &self,
+            _: orbit_proto::rpc::DatabaseSchema,
+        ) -> Result<orbit_proto::rpc::SchemaTables, String> {
+            Err("not here".into())
+        }
+        fn database_query(
+            &self,
+            _: orbit_proto::rpc::DatabaseQuery,
+        ) -> Result<orbit_proto::rpc::QueryRows, String> {
+            Err("database.query_refused: no".into())
+        }
+    }
+
+    /// Through a real `nats-server` with the callout: the Gateway's `process.logs` and `database.tables` calls reach the
+    /// node's call server under the node's own permissions and come back typed, the login sealed on the way; a call to a
+    /// node with no call server fails at once.
+    #[tokio::test]
+    async fn process_logs_and_database_tables_round_trip() {
+        use orbit_proto::rpc;
+        use std::time::Duration;
+        let a = KeyPair::new_user();
+        let Some(live) = Live::start(&[("a", &a)]).await else {
+            return;
+        };
+        let key = std::sync::Arc::new(orbit_proto::seal::SealKey::generate());
+        let recipient = key.public();
+        let node_a = live.node("a", &a).await;
+        tokio::spawn(async move {
+            rpc::serve(node_a, "omega", "a", key, std::sync::Arc::new(Answers)).await
+        });
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(30);
+        let wait = Duration::from_secs(5);
+        let logs = rpc::ProcessLogs {
+            process_id: 7,
+            name: "worker".into(),
+            instance_id: None,
+            production: false,
+            runtime: rpc::ProcessRuntime::Systemd,
+            lines: 20,
+        };
+        let request = rpc::request(&logs, "a", &recipient, expires).unwrap();
+        let mut answer = None;
+        // The call server subscribes on its own task; ask until it does.
+        for _ in 0..50 {
+            match rpc::send::<rpc::ProcessLogs>(&live.gateway, "omega", "a", &request, wait).await {
+                Err(rpc::CallError::NoResponders) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => {
+                    answer = Some(other.unwrap());
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            answer.expect("the node answers").into_result().unwrap(),
+            rpc::ProcessLogsReply {
+                unit: "omega-process-7-worker.service".into(),
+                output: "20 lines".into(),
+            }
+        );
+        let tables = rpc::DatabaseTables {
+            login: rpc::DatabaseLogin {
+                driver: rpc::SqlDriver::Pgsql,
+                address: "10.0.0.5".into(),
+                port: 5432,
+                database: "shop".into(),
+                username: "shop".into(),
+                password: "pw-sealed".into(),
+            },
+        };
+        let request = rpc::request(&tables, "a", &recipient, expires).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&serde_json::to_vec(&request).unwrap()).contains("pw-sealed")
+        );
+        let names = rpc::send::<rpc::DatabaseTables>(&live.gateway, "omega", "a", &request, wait)
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert_eq!(names.tables, ["shop", "pw-sealed"]);
+        // A call sealed for another node does not open; one to a node without a call server fails at once.
+        let other = rpc::request(&tables, "b", &recipient, expires).unwrap();
+        let refused = rpc::send::<rpc::DatabaseTables>(&live.gateway, "omega", "a", &other, wait)
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap_err();
+        assert!(refused.starts_with("seal.refused"), "{refused}");
+        assert_eq!(
+            rpc::send::<rpc::DatabaseTables>(&live.gateway, "omega", "b", &request, wait).await,
+            Err(rpc::CallError::NoResponders)
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(live.violations(), Vec::<String>::new());
+    }
+
     /// An authorization request as `nats-server` sends it.
     fn auth_request(opts: Value, nonce: &str) -> Vec<u8> {
         let server = KeyPair::new_server();
@@ -836,7 +1087,20 @@ mod tests {
         assert!(publish.contains(&json!("omega.agent.a.state")));
         assert!(publish.contains(&json!("omega.agent.a.progress")));
         assert!(publish.contains(&json!("omega.agent.a.schedule_runs")));
-        assert_eq!(subscribe, &vec![json!("_INBOX.a.>")]);
+        assert_eq!(
+            subscribe,
+            &vec![json!("_INBOX.a.>"), json!("omega.agent.a.rpc")]
+        );
+        // One answer per received request, within a minute; never `_INBOX.>` to publish.
+        assert_eq!(
+            user["nats"]["resp"],
+            json!({"max": 1, "ttl": 60_000_000_000_i64})
+        );
+        assert!(
+            !publish
+                .iter()
+                .any(|s| s.as_str().unwrap().starts_with("_INBOX"))
+        );
     }
 
     #[test]
@@ -938,6 +1202,7 @@ mod tests {
             assert_eq!(user["name"], "api-client");
             assert_eq!(user["nats"]["pub"], json!({"deny": [">"]}));
             assert_eq!(user["nats"]["sub"]["allow"], json!(["omega.events.>"]));
+            assert!(user["nats"].get("resp").is_none());
         }
     }
 }

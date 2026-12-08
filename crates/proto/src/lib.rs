@@ -8,6 +8,7 @@ pub mod docker;
 pub mod health_check;
 pub mod object;
 pub mod role_settings;
+pub mod rpc;
 pub mod seal;
 pub mod state;
 pub mod version;
@@ -669,6 +670,12 @@ pub mod subject {
     /// [`super::object::ReadRequest`] each. The Gateway answers only on the node's own inbox.
     pub fn object_read(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.object")
+    }
+
+    /// `<prefix>.agent.<node>.rpc`: the Gateway's calls to the node ([`super::rpc`]), Core NATS request/reply. Only the
+    /// Gateway publishes here; the node answers once on each request's reply subject.
+    pub fn rpc(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.rpc")
     }
 
     /// Wildcard that matches every node's object relay requests.
