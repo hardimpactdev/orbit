@@ -105,7 +105,7 @@ The Gateway reads each change's fixed JSON snapshot in the same database transac
 | `process.deleted` | Process ID | A Process is removed. | `{ id, name, node, instance_id }` |
 | `operation.created` | Operation UUID | An Operation starts. | `{ id, node, kind, status, error, created_at, finished_at, progress[] { phase, state, seconds } }` (no `input` or `result`) |
 | `operation.updated` | Operation UUID | An Operation updates status, finishes, or reports a phase. | `{ id, node, kind, status, error, created_at, finished_at, progress[] { phase, state, seconds } }` (no `input` or `result`) |
-| `activity.created` | Activity ID | A mutating or failed API call is recorded. | `{ id, request_id, command, status, error_code, message, caller_node, target_node, target_type, target_id, operation_id, duration_ms, created_at }` (no `properties`) |
+| `activity.created` | Activity ID | A change or failure outside Activity lookups is recorded. | `{ id, request_id, command, status, error_code, message, caller_node, target_node, target_type, target_id, operation_id, duration_ms, created_at }` (no `properties`) |
 
 Notes on specific families:
 

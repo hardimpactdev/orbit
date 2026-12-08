@@ -8,14 +8,14 @@ description: "List and invoke Gateway tools over stateless JSON-RPC 2.0 on POST 
 List and call Gateway tools over stateless JSON-RPC 2.0 on `POST /mcp`.
 
 ```bash
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -s -X POST -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
   "$GATEWAY/mcp"
 ```
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header. Unauthenticated requests receive HTTP `401` (`unauthorized`) before JSON-RPC handling.
+- **Authentication.** The socket peer must match a WireGuard node with access to the Gateway. The access check runs before tool dispatch.
 - **Transport**: Single stateless JSON-RPC 2.0 endpoint at `POST /mcp`. No `GET` event stream and no `/mcp/search` endpoint are served.
   - Invalid JSON returns HTTP `400` with JSON-RPC error `-32700`.
   - Notifications (requests without `id` or with `id: null`) return HTTP `202 Accepted` with no body.
@@ -26,10 +26,10 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 - **Tool catalog (`tools/list`)**:
   - Returns core tools and the tools of every enabled [extension](/concepts/extensions) in registration order.
   - Today the built catalog exposes the core tools `extension-list` (read-only), `extension-enable`, `extension-disable`, `activity-list` and `activity-show` (read-only), `operation-list` and `operation-show` (read-only; `operation-show` takes the Operation UUID as `id`), `websocket-sync`, and `github-app-show`, `github-app-install`, `github-app-sync` and `github-app-destroy`, plus the tools declared by any enabled extension. `operation-list` and `operation-show` return the same shapes as [`operation:list`](/api/operation/list) and [`operation:show`](/api/operation/show). Other core API families are not wired into `POST /mcp` yet.
-  - Every tool call is recorded in [Activity](/api/activity/list), without secret arguments.
   - Each tool entry includes `name`, `description`, `inputSchema`, and `annotations.readOnlyHint`.
   - **Disabled extensions are hidden**: tools belonging to a disabled extension are omitted from `tools/list`. Clients see switch changes the next time they call `tools/list`.
-- **Tool invocation (`tools/call`)**:
+- **Tool invocation (`tools/call`).**
+  - Recognized tool calls follow the HTTP audit rules for caller identity, approved fields, failures, and read sampling. See [Activity](/api/activity/list).
   - Every tool stays registered regardless of extension switches so unknown tool names stay distinct from disabled extensions.
   - Calling an unknown tool returns HTTP `400` with JSON-RPC error `-32602`.
   - Calling a tool that belongs to a disabled extension returns HTTP `200` with an MCP tool error (`isError: true`) whose text content carries `{"status": 409, "error": {"code": "extension.disabled", "message": "The <slug> extension is disabled."}}`.
@@ -41,20 +41,14 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 
 <div className="flow-at" data-chart="mcp/tools"></div>
 
-<Accordion title="Changes from Orbit">
-- Uses bearer token authentication (`401 unauthorized`) instead of WireGuard peer identity and Node access grants (`403`).
-- Serves `POST /mcp` only; there is no `/mcp/search` endpoint (`search_tools` / `execute_tools`).
-- Currently wires the core extension switch tools (`extension-list`, `extension-enable`, `extension-disable`) and every registered extension's tools directly in the Rust Gateway instead of generating the full `/api/v1` catalog from `docs/openapi.json`.
-</Accordion>
-
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `400` | `-32700` | JSON-RPC parse error: invalid JSON body. |
 | `400` | `-32602` | JSON-RPC invalid params: unknown tool name in `tools/call`. |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `node_access.required`, or `peer.origin_forbidden` | The peer has no active node identity or the request lacks access. |
 | `404` | `-32601` | JSON-RPC method not found. |
 | `500` | `-32603` | JSON-RPC internal error while reading the tool catalog. |
 
-Tool-level refusals (such as `409 extension.disabled`, `409 extension.dependency_disabled`, `409 extension.required`, or `422 validation_failed`) return HTTP `200` with `result.isError: true` and the API error envelope plus HTTP `status` inside `result.content[0].text`.
+Tool-level refusals (such as `409 extension.disabled`, `409 extension.dependency_disabled`, `409 extension.required`, or `422 validation.failed`) return HTTP `200` with `result.isError: true` and the API error envelope plus HTTP `status` inside `result.content[0].text`.

@@ -135,7 +135,7 @@ Common HTTP statuses and error codes:
 | `422` | `validation.failed` | Request body or query parameter is invalid (`details` lists per-field messages). |
 | `500` | `internal` | Internal Gateway error. |
 
-Secret values never appear in stored Activity properties, error text, or live events: one shared key sanitizer redacts values under secret-named keys and `environment` maps while preserving explicit public keys (such as `public_key` and `host_key_fingerprint`) and numeric metrics, and text redaction scrubs secret patterns from strings.
+HTTP commands and MCP tool calls share the same Activity input rules. Each command keeps approved metadata fields. SQL, shell commands, and environment values are omitted. See [activity:show](/api/activity/show) for the recorded fields and [Live events](/concepts/live-events) for event payloads.
 
 ## Endpoints
 

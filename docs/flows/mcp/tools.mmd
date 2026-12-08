@@ -8,18 +8,16 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane H icon=server pill=handlers tone=amber
   participant C as HTTP / MCP<br/>MCP client
-  %% deviation: serves POST /mcp only (no /mcp/search endpoint) — single stateless JSON-RPC 2.0 endpoint
   participant G as Gateway<br/>orbit-gateway /mcp
   participant D as Database<br/>extension_switches
   participant H as Tool handlers<br/>core · extensions
   C->>G: JSON-RPC 2.0 request<br/>POST /mcp
   %%> Request:
   %%> - `initialize`, `tools/list`, `tools/call`, or a notification (no `id` -> `202 Accepted`)
-  %%> - requires `Authorization: Bearer <token>` (`401 unauthorized`)
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and Node access checks (403) — bearer auth only
-  Note over G: Check bearer token & JSON<br/>401 · 400 -32700 · 202
+  %%> - requires a WireGuard node identity and access to the Gateway
+  Note over G: Check node identity, access, and JSON<br/>403 · 400 -32700 · 202
   %%> Checks:
-  %%> - invalid bearer token -> `401 unauthorized`
+  %%> - an unknown peer or a peer without access receives `403`
   %%> - invalid JSON -> `400` JSON-RPC `-32700`
   %%> - notification (missing or null `id`) -> `202 Accepted` with no body
   alt method is initialize
@@ -29,11 +27,9 @@ sequenceDiagram
   else method is tools/list
     G->>D: Read enabled extensions<br/>extension_switches
     D-->>G: Enabled slugs
-    %% deviation: filters registered Rust tools by extension_switches instead of generating the catalog from docs/openapi.json — extensions control tool visibility live
-    %% not built yet: core /api/v1 family tools beyond extension switches in POST /mcp catalog
     Note over G: Filter catalog<br/>omit disabled extensions
     %%> What it does:
-    %%> - keeps core tools (`extension-list`, `extension-enable`, `extension-disable`) and tools of enabled extensions
+    %%> - keeps core tools and tools from enabled extensions
     %%> - hides tools of disabled extensions from `tools/list`
     G-->>C: 200 JSON-RPC result<br/>tools[]
   else method is tools/call
@@ -43,10 +39,12 @@ sequenceDiagram
     else extension tool whose switch is off
       G->>D: Check extension switch<br/>is_enabled(slug)
       D-->>G: false
+      G->>D: Record the refused tool call
       G-->>C: 200 MCP tool error<br/>isError: true · 409 extension.disabled
     else core tool or enabled extension tool
       G->>H: Run tool handler<br/>arguments
       H-->>G: JSON payload or refusal
+      G->>D: Apply the HTTP Activity rules<br/>caller · outcome · approved fields
       G-->>C: 200 MCP tool result<br/>content · isError
       %%> Result:
       %%> - success: `isError: false` with API JSON (`{"data": ...}`) as text

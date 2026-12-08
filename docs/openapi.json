@@ -6132,7 +6132,7 @@
         "tags": [
           "MCP"
         ],
-        "description": "Stateless JSON-RPC 2.0 MCP endpoint (`initialize`, `tools/list`, `tools/call`) behind the bearer token. Lists core extension switch tools and enabled extensions' tools; disabled extensions' tools are omitted from `tools/list` and return an MCP tool error (`isError: true`, status `409`, `extension.disabled`) when called directly.",
+        "description": "Stateless JSON-RPC 2.0 MCP endpoint (`initialize`, `tools/list`, `tools/call`) authorized by the calling node’s WireGuard identity. Recognized tool calls follow the HTTP audit rules. Lists core extension switch tools and enabled extensions' tools; disabled extensions' tools are omitted from `tools/list` and return an MCP tool error (`isError: true`, status `409`, `extension.disabled`) when called directly.",
         "requestBody": {
           "required": true,
           "content": {
@@ -6167,8 +6167,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "description": "The calling node has no active WireGuard identity or lacks access."
           },
           "404": {
             "description": "JSON-RPC error `-32601` for an unknown method.",
@@ -15062,7 +15062,7 @@
               "string",
               "null"
             ],
-            "description": "Name of the node that made the call, or null (calls made with the API token)."
+            "description": "Name of the calling WireGuard node, or null if the Gateway cannot identify it."
           },
           "target_node": {
             "type": [
@@ -15160,14 +15160,14 @@
               "string",
               "null"
             ],
-            "description": "Full redacted error message on failure, or null."
+            "description": "Redacted error text for a failed read, or null."
           },
           "caller_node": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Name of the node that made the call, or null (calls made with the API token)."
+            "description": "Name of the calling WireGuard node, or null if the Gateway cannot identify it."
           },
           "caller_ip": {
             "type": [
@@ -15226,7 +15226,7 @@
           "properties": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Sanitized request details (`method`, `path`, `query`, `input`) with secrets redacted; `{}` when empty."
+            "description": "Approved request details (`method`, `path`, `query`, `input`). Commands without approved body fields have a null `input`."
           },
           "created_at": {
             "type": "string",
