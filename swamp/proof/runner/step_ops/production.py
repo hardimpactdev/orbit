@@ -214,37 +214,6 @@ os.replace(tmp, summary_file)
 
 
 
-class ProjectCleanup:
-    """Destroy all Instances of a disposable proof Project (production first, then dev) and delete the Project."""
-
-    def __init__(self, fleet, slug):
-        self.fleet = fleet
-        self.slug = slug
-        self.stopped = False
-
-    def finish(self, timeout=180):
-        if self.stopped:
-            return
-        self.stopped = True
-        try:
-            listed = self.fleet.api({'method': 'GET', 'path': '/api/v1/instances', 'query': {'project': self.slug}})
-            rows = (listed.get('body') or {}).get('data') or []
-            # Destroy production Instances first, then development ones (so candidates go last).
-            ordered = sorted(rows, key=lambda r: 0 if r.get('kind') == 'production' else 1)
-            for row in ordered:
-                iid = row.get('id')
-                if iid is not None:
-                    self.fleet.api({
-                        'method': 'DELETE',
-                        'path': f'/api/v1/instances/{iid}',
-                        'follow': 'data.id',
-                        'seconds': min(timeout, 180),
-                    }, timeout=30)
-            self.fleet.api({'method': 'DELETE', 'path': f'/api/v1/projects/{self.slug}'}, timeout=30)
-        except Exception:
-            pass
-
-
 def _short(sha):
     return str(sha)[:12]
 
@@ -283,7 +252,7 @@ def prod_candidate_fixture(run, args):
     timeout = int(args.get('timeout', 600))
     install_step = bool(args.get('install_app_step', True))
 
-    created = run.fleet.api({
+    project_request = {
         'method': 'POST',
         'path': '/api/v1/projects',
         'body': {
@@ -293,21 +262,26 @@ def prod_candidate_fixture(run, args):
             'default_branch': branch,
             'root': root,
         },
-    })
+    }
+    created = run.fleet.api(project_request)
+    steps.record_evidence(run, 'production-fixture-project', project_request, created)
     if created['status'] not in (200, 201):
         return [f"prod_candidate_fixture project {slug}: HTTP {created['status']} {steps.redacted(created.get('body'))}"]
     pdata = (created.get('body') or {}).get('data') or {}
-    run.background.append(ProjectCleanup(run.fleet, pdata.get('slug', slug)))
+    if created['status'] == 201:
+        run.background.append(steps.ProjectCleanup(run, slug))
 
     # Keep candidate setup fast (no project setup-step needed); production releases use per-Instance deploy-steps.
 
-    reply = run.fleet.api({
+    instance_request = {
         'method': 'POST',
         'path': '/api/v1/instances',
         'body': {'project': slug, 'node': node, 'name': 'default'},
         'follow': 'data.id',
         'seconds': timeout,
-    }, timeout=30)
+    }
+    reply = run.fleet.api(instance_request, timeout=30)
+    steps.record_evidence(run, 'production-fixture-instance', instance_request, reply)
     if reply['status'] != 202:
         return [f"prod_candidate_fixture instance:create {slug}: HTTP {reply['status']} {steps.redacted(reply.get('body'))}"]
     op = reply.get('operation') or {}

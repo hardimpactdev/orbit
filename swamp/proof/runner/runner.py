@@ -50,7 +50,6 @@ class Run:
         self.acted = time.time()
         self.timings = {}
         self.background = []
-        self.projects = []
         self.evidence.mkdir(parents=True, exist_ok=True)
 
     def evidence_text(self, name, text):

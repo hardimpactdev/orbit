@@ -602,7 +602,7 @@ def project_fixture(run, args):
         return [f"project_fixture {slug}: HTTP {reply['status']} {redacted(reply.get('body'))}"]
     data = (reply.get('body') or {}).get('data') or {}
     if reply['status'] == 201:
-        run.projects.append(slug)
+        run.background.append(ProjectCleanup(run, slug))
     run.names[f"{args['as']}.slug"] = data.get('slug', slug)
     run.names[f"{args['as']}.id"] = data.get('id', slug)
     for step in args.get('setup_steps') or []:
@@ -811,46 +811,51 @@ def unchanged(run, args):
 
 def cleanup(run):
     errors = []
-    try:
-        for project in reversed(run.projects):
-            try:
-                cleanup_project(run, project)
-            except Exception as error:
-                errors.append(str(error))
-    finally:
-        for proc in reversed(run.background):
+    for proc in reversed(run.background):
+        try:
             proc.finish(CLEANUP_SECONDS)
-        run.background.clear()
+        except Exception as error:
+            errors.append(str(error))
+    run.background.clear()
     if errors:
         raise Infra('; '.join(errors))
 
 
-def cleanup_project(run, project):
-    def request(method, path, **options):
+class ProjectCleanup:
+    """Remove a case's Project after its Instances and other fixtures have been cleaned up."""
+
+    def __init__(self, run, project):
+        self.run = run
+        self.project = project
+
+    def request(self, method, path, **options):
         call = {'method': method, 'path': '/api/v1/' + path, **options}
-        reply = run.fleet.api(call)
-        record_evidence(run, 'fixture-cleanup', call, reply)
+        reply = self.run.fleet.api(call)
+        record_evidence(self.run, 'fixture-cleanup', call, reply)
         return reply
 
-    project_path = f'projects/{project}'
-    current = request('GET', project_path)
-    if current['status'] == 404:
-        return
-    if current['status'] != 200:
-        raise Infra(f'{project_path}: HTTP {current["status"]}')
-    found = request('GET', 'instances', query={'project': project})
-    if found['status'] != 200:
-        raise Infra(f'list Instances of {project}: HTTP {found["status"]}')
-    instances = found['body']['data']
-    for instance in sorted(instances, key=lambda row: row['default']):
-        if instance['project'] != project:
-            raise Infra(f'Instance list contains a different Project: {instance["project"]}')
-        deleted = request('DELETE', f'instances/{instance["id"]}', follow='data.id', seconds=180)
-        if deleted['status'] != 404 and (deleted.get('operation') or {}).get('status') != 'succeeded':
-            raise Infra(f'destroy fixture Instance {instance["id"]}: HTTP {deleted["status"]}, see receipt')
-    deleted = request('DELETE', project_path)
-    if deleted['status'] not in (200, 404):
-        raise Infra(f'destroy {project_path}: HTTP {deleted["status"]}, see receipt')
+    def finish(self, timeout):
+        project_path = f'projects/{self.project}'
+        current = self.request('GET', project_path)
+        if current['status'] == 404:
+            return
+        if current['status'] != 200:
+            raise Infra(f'{project_path}: HTTP {current["status"]}')
+        found = self.request('GET', 'instances', query={'project': self.project})
+        if found['status'] != 200:
+            raise Infra(f'list Instances of {self.project}: HTTP {found["status"]}')
+        instances = found['body']['data']
+        # Production releases and branch copies go before the default they came from.
+        for instance in sorted(instances, key=lambda row: (row['kind'] != 'production', row['default'])):
+            if instance['project'] != self.project:
+                raise Infra(f'Instance list contains a different Project: {instance["project"]}')
+            deleted = self.request('DELETE', f'instances/{instance["id"]}', follow='data.id', seconds=180)
+            if deleted['status'] != 404 and (deleted.get('operation') or {}).get('status') != 'succeeded':
+                raise Infra(f'destroy fixture Instance {instance["id"]}: HTTP {deleted["status"]}, see receipt')
+        deleted = self.request('DELETE', project_path)
+        if deleted['status'] not in (200, 404):
+            raise Infra(f'destroy {project_path}: HTTP {deleted["status"]}, see receipt')
+
 
 # Register family-specific step modules (following Orbit's swamp/proof/runner/step_ops/).
 import step_ops.production  # noqa: E402, F401
