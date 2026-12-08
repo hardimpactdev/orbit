@@ -843,7 +843,7 @@ pub fn busy_kinds() -> Vec<&'static str> {
 }
 
 /// How often a held request reads the running Operations again.
-const HOLD_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+pub(crate) const HOLD_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Orbit's Process admission lock: waits while a running Operation of `kinds` holds Instance `id`, up to `wait`.
 /// Answers whether the Instance came free. The caller checks again inside the transaction that records its Operation.
@@ -964,7 +964,8 @@ async fn deploy_default(
         && load_step(STEP_DEPLOY_ROUTE).await?.is_none()
     {
         require_online(state, &i.node).await?;
-        crate::api::routes::converge_held_step(state, &i.node, "route-dev-server").await?;
+        crate::api::routes::converge_held_step(state, &i.node, "route-dev-server", Some(id))
+            .await?;
         record_step(STEP_DEPLOY_ROUTE, &json!({})).await?;
     }
     let mut result = committed["result"].clone();

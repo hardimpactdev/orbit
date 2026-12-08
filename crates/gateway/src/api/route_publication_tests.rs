@@ -565,6 +565,116 @@ fn an_unknown_published_dev_server_counts_as_stale() {
     }));
 }
 
+/// A test Gateway whose held Process and deploy converges wait only 300 ms for another Route publication.
+fn short_hold_wait(dir: &tempfile::TempDir, key: &str, agent: &Arc<Agent>) -> laravel::Application {
+    crate::app::testing_on_changed(
+        &dir.path().join("gateway.db"),
+        key,
+        Arc::clone(agent),
+        Arc::new(crate::bootstrap::testing::FakeBootstrap::default()),
+        |s| s.process_admission_wait = std::time::Duration::from_millis(300),
+    )
+}
+
+/// A Process change whose dev-server converge finds another Route publication holding the node waits for it, then
+/// reads again what Caddy serves: it converges when Caddy still serves another dev server, and skips when the
+/// holder's converge already published the one the Instance runs. Until a node's first converge after an upgrade,
+/// every active app Route has its published dev server unknown, so every Process change needs this converge.
+#[test]
+fn a_dev_server_converge_waits_for_another_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, _| {
+        Ok(match kind {
+            action::PROCESS_CREATE | action::PROCESS_START => json!({"state": "active"}),
+            action::PROCESS_STOP => json!({"state": "inactive"}),
+            _ => json!({}),
+        })
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, r) = dev_instance_with_route(&agent).await;
+        let now = Utc::now();
+        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
+            .await
+            .unwrap();
+        let vp = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "prod".into(),
+                instance_id: Some(i),
+                project_process_id: None,
+                name: "vp-dev".into(),
+                runtime: "systemd".into(),
+                spec:
+                    json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
+                                         "--base=/__orbit/vite/"],
+                             "preset": "vp-dev", "preset_version": 1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: "running".into(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        db::processes::set_state(vp.id, "active", None, Some("active"), now)
+            .await
+            .unwrap();
+        let converges = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+                .count()
+        };
+        let begin = async |verb: &str| {
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/processes/{}/{verb}", vp.id),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let id = res["data"]["id"].as_str().unwrap().to_owned();
+            // The Operation reaches its converge and waits for the hold.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            id
+        };
+        let succeeded = async |id: &str| {
+            let done = finished(&s, id).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+        };
+
+        // Unknown and held: the stop waits for the hold, then converges.
+        assert!(crate::api::routes::dev_server_stale(i).await.unwrap());
+        let held = s.route_locks.claim(&["prod".into()]).unwrap();
+        let op = begin("stop").await;
+        assert_eq!(converges(), 0, "no converge while the hold is taken");
+        drop(held);
+        succeeded(&op).await;
+        assert_eq!(converges(), 1, "the stop converges once the hold ends");
+
+        // The holder publishes the dev server the start brings back: the start waits, then skips its converge.
+        let held = s.route_locks.claim(&["prod".into()]).unwrap();
+        let op = begin("start").await;
+        rdb::set_published_vite(r, Some("http://10.253.0.30:5173"))
+            .await
+            .unwrap();
+        drop(held);
+        succeeded(&op).await;
+        assert_eq!(
+            converges(),
+            1,
+            "the holder already published the dev server"
+        );
+        assert!(!crate::api::routes::dev_server_stale(i).await.unwrap());
+    }));
+}
+
 /// A failed APP_URL write puts the Route, the Instance's domain and its APP_URL back, and serves the old name again.
 #[test]
 fn a_failed_app_url_write_puts_the_route_back() {
@@ -2536,7 +2646,7 @@ fn dev_server_destroy_respects_route_hold_keeps_row_on_failure_and_resumes_conve
             _ => json!({}),
         })
     });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = short_hold_wait(&dir, &key, &agent);
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -2688,7 +2798,7 @@ fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and
         }
         Ok(json!({}))
     });
-    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    let app = short_hold_wait(&dir, &key, &agent);
     laravel::testing::__run(app.scope(async || {
         crate::app::migrate().await.unwrap();
         let s = state(&app).await;
@@ -2876,6 +2986,12 @@ fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and
         )
         .await
         .unwrap();
+        // Caddy lost the dev server meanwhile (the resumed converge reads it again under the hold).
+        db::sql("UPDATE routes SET published_vite = NULL, published_vite_known = 1")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
         assert!(!rdb::has_running_publication("dev").await.unwrap());
         crate::operations::resume(&s).await.unwrap();
         let resumed = finished(&s, &resume_op.id.to_string()).await;

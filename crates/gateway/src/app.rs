@@ -307,6 +307,18 @@ pub fn testing_on_with(
     agent: Arc<crate::bus::fake::Agent>,
     bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
 ) -> Application {
+    testing_on_changed(path, key, agent, bootstrap, |_| {})
+}
+
+/// [`testing_on_with`] after `change` adjusts the Gateway's settings.
+#[cfg(test)]
+pub fn testing_on_changed(
+    path: &std::path::Path,
+    key: &str,
+    agent: Arc<crate::bus::fake::Agent>,
+    bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
+    change: fn(&mut AppState),
+) -> Application {
     let env = Env::from_iter([
         ("APP_ENV", "testing".to_owned()),
         ("APP_KEY", key.to_owned()),
@@ -327,6 +339,7 @@ pub fn testing_on_with(
                         .with_agent(agent),
                 );
                 state.bootstrap = bootstrap;
+                change(&mut state);
                 Ok(state)
             }
         });

@@ -1612,23 +1612,48 @@ pub async fn converge_step(
     converge_with(state, node, publishing, retarget, Some(step)).await
 }
 
-/// Converges `node`'s Caddy for an out-of-band Operation (`instance.deploy`, `process.destroy`),
-/// following `power.rs`: claims the per-node in-memory `route_locks` and verifies no other running
-/// Route-publishing Operation holds `node` before calling [`converge_step`].
-pub(crate) async fn converge_held_step(state: &AppState, node: &str, step: &str) -> JobResult {
-    let claim = state
-        .route_locks
-        .claim(std::slice::from_ref(&node.to_owned()))
-        .map_err(|busy| {
-            format!("route.publication_held: another Route publication is running on node {busy}")
-        })?;
-    if rdb::has_running_publication_except(node, operations::current_operation())
-        .await
-        .map_err(db_err)?
+/// Converges `node`'s Caddy for an out-of-band Operation (`instance.deploy`, a Process change) under the per-node
+/// Route publication hold (`route_locks`, and no other running Route-publishing Operation on `node`). While another
+/// publication holds the node it waits, as Orbit's Process admission lock does, up to `state.process_admission_wait`,
+/// then fails `route.publication_held`. With `instance`, it reads under the hold whether Caddy still serves another
+/// dev server than that Instance runs, and converges only then: the holder's own converge often published it already
+/// (answers `null` then).
+pub(crate) async fn converge_held_step(
+    state: &AppState,
+    node: &str,
+    step: &str,
+    instance: Option<i64>,
+) -> JobResult {
+    let deadline = tokio::time::Instant::now() + state.process_admission_wait;
+    let claim = loop {
+        let busy = match state
+            .route_locks
+            .claim(std::slice::from_ref(&node.to_owned()))
+        {
+            Ok(claim) => {
+                if rdb::has_running_publication_except(node, operations::current_operation())
+                    .await
+                    .map_err(db_err)?
+                {
+                    node.to_owned()
+                } else {
+                    break claim;
+                }
+            }
+            Err(busy) => busy,
+        };
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "route.publication_held: another Route publication is running on node {busy}"
+            ));
+        }
+        tokio::time::sleep(operations::instances::HOLD_POLL.min(deadline - now)).await;
+    };
+    if let Some(id) = instance
+        && !dev_server_stale(id).await.map_err(db_err)?
     {
-        return Err(format!(
-            "route.publication_held: another Route publication is running on node {node}"
-        ));
+        return Ok(Value::Null);
     }
     let converged = converge_step(state, node, &[], None, step).await;
     drop(claim);

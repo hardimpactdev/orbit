@@ -352,7 +352,8 @@ async fn converge_dev_route(state: &AppState, p: &Process) -> Result<(), String>
         return Ok(());
     }
     require_online(state, &p.node).await?;
-    crate::api::routes::converge_held_step(state, &p.node, "route-dev-server").await?;
+    crate::api::routes::converge_held_step(state, &p.node, "route-dev-server", Some(instance_id))
+        .await?;
     Ok(())
 }
 
@@ -634,7 +635,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             .as_str()
             .ok_or("process.destroy: checkpoint has no node")?;
         require_online(&state, node).await?;
-        crate::api::routes::converge_held_step(&state, node, "route-dev-server").await?;
+        crate::api::routes::converge_held_step(&state, node, "route-dev-server", None).await?;
     }
     let out = unit_step["out"].clone();
     let now = Utc::now();
