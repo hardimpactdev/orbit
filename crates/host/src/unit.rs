@@ -31,11 +31,8 @@ pub struct UnitEnsure {
 /// The longest settle budget an order may give.
 const MAX_BUDGET_MS: u64 = 300_000;
 
-/// The shortest: each `systemctl` call is bounded in whole seconds, so a budget under one second cannot be kept.
+/// The shortest settle budget an order may give.
 const MIN_BUDGET_MS: u64 = 1_000;
-
-/// How often a settling unit is read again.
-const INTERVAL: Duration = Duration::from_millis(250);
 
 /// The requested terminal state of a unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,13 +44,13 @@ pub enum UnitState {
     Stopped,
 }
 
-/// Reads the unit once it has settled, changes only what differs, waits for it to settle again, reads it back, and answers
-/// how many changes it made. A transitional state never counts as the terminal one asked for.
+/// Converges enablement and activity, waits for systemd's start or stop job, and verifies the result. A stopped service
+/// has no queued job or remaining process group.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for a unit name, budget or field outside the admitted shape, and `unit.ensure_failed` for a failed
-/// change, a unit still in transition when its budget ends, or a read-back that differs.
+/// change, a command that outlasts the budget, or a read-back that differs.
 pub fn unit_ensure(system: &impl System, input: &UnitEnsure) -> Result<Changes, Failure> {
     if !UNIT.is_match(&input.unit)
         || input.unit.starts_with('-')
@@ -65,82 +62,69 @@ pub fn unit_ensure(system: &impl System, input: &UnitEnsure) -> Result<Changes, 
     plain(system, input).map(|count| Changes { count })
 }
 
-/// One deadline, `--no-block` starts and stops, and a poll until the unit has settled.
 fn plain(system: &impl System, input: &UnitEnsure) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("unit.ensure_failed", detail);
-    // The budget bounds the whole action: every call gets at most the time left, and a start or stop does not wait on the
-    // unit (`--no-block`); the action polls the unit itself.
     let deadline = system.now() + Duration::from_millis(input.budget_ms);
     let systemctl = |args: &[&str]| {
         let left = deadline.saturating_duration_since(system.now());
-        let seconds = u32::try_from(left.as_secs() + u64::from(left.subsec_nanos() > 0))
-            .unwrap_or(u32::MAX)
-            .max(1);
-        system.run(
-            seconds,
-            &[
-                strings(&["/usr/bin/systemctl"]),
-                strings(args),
-                vec![input.unit.clone()],
-            ]
-            .concat(),
-        )
-    };
-    let settled = || -> Result<(bool, bool, bool), String> {
-        loop {
-            let (enabled, active, was_failed) = observe(&systemctl)?;
-            match active {
-                Active::Running => return Ok((enabled, true, was_failed)),
-                Active::Stopped => return Ok((enabled, false, was_failed)),
-                Active::Transitional(state) if system.now() >= deadline => {
-                    return Err(format!("{} still {state} after its budget", input.unit))
-                }
-                Active::Transitional(_) => {
-                    system.sleep(INTERVAL.min(deadline.saturating_duration_since(system.now())));
-                }
-            }
+        let outlasted = || format!("{} exceeded its {} ms budget", input.unit, input.budget_ms);
+        if left.as_millis() == 0 {
+            return Err(outlasted());
+        }
+        let mut argv = strings(&[SYSTEMCTL]);
+        argv.extend(strings(args));
+        argv.extend(strings(&["--", &input.unit]));
+        let exit = system.run_for(left, &argv)?;
+        if matches!(exit.code, Some(124 | 137)) || system.now() >= deadline {
+            return Err(outlasted());
+        }
+        if exit.success() {
+            Ok(exit.stdout())
+        } else {
+            Err(exit.stderr())
         }
     };
-    let want_running = input.state == UnitState::Running;
+
+    let before = observe(&systemctl).map_err(failed)?;
     let mut changes = 0;
-    let (enabled, running, _) = settled().map_err(failed)?;
-    if enabled != input.enabled {
+    if before.enabled != input.enabled {
         systemctl(&[if input.enabled { "enable" } else { "disable" }]).map_err(failed)?;
         changes += 1;
     }
-    if running != want_running {
-        systemctl(&[if want_running { "start" } else { "stop" }, "--no-block"]).map_err(failed)?;
-        changes += 1;
+    let state_changed = before.state != Some(input.state);
+    match input.state {
+        UnitState::Running if state_changed => {
+            systemctl(&["start"]).map_err(failed)?;
+            changes += 1;
+        }
+        UnitState::Stopped if before.present || state_changed => {
+            // A boot job can start an inactive unit even after disable. A synchronous stop cancels
+            // any queued start and waits for systemd to finish stopping the unit.
+            systemctl(&["stop"]).map_err(failed)?;
+            changes += u32::from(state_changed);
+        }
+        _ => {}
     }
-    // A `--no-block` start or stop is a queued job: until systemd runs it, the unit still reads as it was. The read-back
-    // waits within the budget for the ordered state; a start that ends `failed` fails at once.
-    loop {
-        let (enabled, running, still_failed) = settled().map_err(failed)?;
-        if (enabled, running) == (input.enabled, want_running) {
-            break;
-        }
-        if (want_running && still_failed) || system.now() >= deadline {
-            return Err(failed(format!("{} read-back", input.unit)));
-        }
-        system.sleep(INTERVAL.min(deadline.saturating_duration_since(system.now())));
+
+    let after = observe(&systemctl).map_err(failed)?;
+    if (after.enabled, after.state) != (input.enabled, Some(input.state)) {
+        return Err(failed(format!("{} read-back", input.unit)));
     }
     Ok(changes)
 }
 
-/// A unit's activity as systemd reports it.
-enum Active {
-    Running,
-    Stopped,
-    /// `activating`, `deactivating` or any state systemd reports between the two.
-    Transitional(String),
+struct UnitStatus {
+    present: bool,
+    enabled: bool,
+    state: Option<UnitState>,
 }
 
-/// Whether the unit is enabled, and its activity, as systemd reports it. Only a reported state counts, `not-found`
-/// included; a unit that cannot be read fails, so an unread state never passes for a stopped one.
-fn observe(
-    systemctl: &impl Fn(&[&str]) -> Result<String, String>,
-) -> Result<(bool, Active, bool), String> {
-    let shown = systemctl(&["show", "--property=LoadState,UnitFileState,ActiveState"])?;
+/// Reads the state systemd reports, including any job or cgroup that is still present.
+fn observe(systemctl: &impl Fn(&[&str]) -> Result<String, String>) -> Result<UnitStatus, String> {
+    let shown = systemctl(&[
+        "show",
+        "--property=LoadState,UnitFileState,ActiveState,Job,ControlGroup",
+    ])?;
     let value = |name: &str| {
         shown
             .lines()
@@ -160,13 +144,20 @@ fn observe(
         value("UnitFileState").unwrap_or_default(),
         "enabled" | "enabled-runtime"
     );
-    let failed = active == "failed";
-    let active = match active {
-        "active" | "reloading" => Active::Running,
-        "inactive" | "failed" => Active::Stopped,
-        other => Active::Transitional(other.to_owned()),
+    let has_value = |name| value(name).is_some_and(|value| !value.is_empty());
+    let state = match active {
+        "active" | "reloading" => Some(UnitState::Running),
+        // systemd retains a stopped service's cgroup while its processes are still alive.
+        "inactive" | "failed" if !has_value("Job") && !has_value("ControlGroup") => {
+            Some(UnitState::Stopped)
+        }
+        _ => None,
     };
-    Ok((enabled, active, failed))
+    Ok(UnitStatus {
+        present: load != "not-found",
+        enabled,
+        state,
+    })
 }
 
 /// The time budget for converging the systemd manager.

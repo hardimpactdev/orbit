@@ -16,6 +16,8 @@ struct Units {
     load: RefCell<&'static str>,
     active: RefCell<&'static str>,
     file: RefCell<&'static str>,
+    /// An outstanding systemd job, even while the unit still reports `inactive`.
+    job: Cell<&'static str>,
     /// What `NextElapseUSecRealtime` answers when it is asked for; `None` leaves it out.
     next_elapse: RefCell<Option<&'static str>>,
     /// Properties a read leaves out, each once more than the given count of reads has run.
@@ -65,6 +67,7 @@ impl Units {
             load: RefCell::new(load),
             active: RefCell::new(active),
             file: RefCell::new(file),
+            job: Cell::new(""),
             next_elapse: RefCell::default(),
             omit: RefCell::default(),
             starts_as: Cell::new("active"),
@@ -182,6 +185,8 @@ impl Units {
                     ("ActiveState", active),
                     ("SubState", sub),
                     ("UnitFileState", *self.file.borrow()),
+                    ("Job", self.job.get()),
+                    ("ControlGroup", ""),
                 ];
                 let back = |(name, value): (&'static str, &'static str)| {
                     let changed = self
@@ -256,6 +261,9 @@ impl Units {
             }
             // systemd keeps a failed unit failed through a stop.
             "stop" => {
+                if !argv.iter().any(|arg| arg == "--no-block") {
+                    self.job.set("");
+                }
                 if *self.active.borrow() != "failed" {
                     *self.active.borrow_mut() = "inactive";
                 }
@@ -332,6 +340,76 @@ impl System for Units {
 }
 
 #[test]
+fn unit_ensure_cancels_queued_boot_start_before_removal() {
+    let units = Units::new("loaded", "inactive", "enabled");
+    units.job.set("42");
+
+    assert_eq!(
+        unit_changes(
+            &units,
+            &UnitEnsure {
+                unit: "orbit-proxy.service".into(),
+                enabled: false,
+                state: UnitState::Stopped,
+                budget_ms: 1000,
+            },
+        ),
+        Ok(2)
+    );
+    assert_eq!(units.job.get(), "", "the boot job must be gone");
+    assert_eq!(units.changes(), ["disable", "stop"]);
+}
+
+#[test]
+fn unit_ensure_stops_an_activating_service_within_the_remaining_budget() {
+    let units = Units::new("loaded", "activating", "enabled");
+    units.cost.set(Duration::from_millis(100));
+    units
+        .costs
+        .borrow_mut()
+        .push(("stop", Duration::from_millis(801)));
+    let input = UnitEnsure {
+        unit: "orbit-proxy.service".into(),
+        enabled: false,
+        state: UnitState::Stopped,
+        budget_ms: 1000,
+    };
+
+    let error = unit_changes(&units, &input).expect_err("stop outlasts the remaining 800 ms");
+    assert_eq!(error.code, "unit.ensure_failed");
+    assert_eq!(units.changes(), ["disable", "stop"]);
+    assert_eq!(units.limits.borrow()[2], Duration::from_millis(800));
+    assert_eq!(units.reads.get(), 1);
+
+    units.costs.borrow_mut().clear();
+    assert_eq!(unit_changes(&units, &input), Ok(1));
+    assert_eq!(*units.active.borrow(), "inactive");
+}
+
+#[test]
+fn unit_ensure_rejects_a_stopped_service_with_remaining_processes() {
+    let units = Units::new("loaded", "active", "disabled");
+    units
+        .back
+        .borrow_mut()
+        .push(("ControlGroup", "/system.slice/orbit-proxy.service"));
+
+    let error = unit_changes(
+        &units,
+        &UnitEnsure {
+            unit: "orbit-proxy.service".into(),
+            enabled: false,
+            state: UnitState::Stopped,
+            budget_ms: 1000,
+        },
+    )
+    .expect_err("systemd still has a cgroup after stopping");
+    assert_eq!(error.code, "unit.ensure_failed");
+    assert_eq!(units.changes(), ["stop"]);
+    assert_eq!(units.reads.get(), 2);
+}
+
+#[test]
 fn unit_ensure_keeps_its_argv_and_answer() {
     let units = Units::new("loaded", "inactive", "disabled");
     assert_eq!(
@@ -351,15 +429,17 @@ fn unit_ensure_keeps_its_argv_and_answer() {
         vec![
             "/usr/bin/systemctl",
             "show",
-            "--property=LoadState,UnitFileState,ActiveState",
+            "--property=LoadState,UnitFileState,ActiveState,Job,ControlGroup",
+            "--",
             "web.service",
         ],
-        vec!["/usr/bin/systemctl", "enable", "web.service"],
-        vec!["/usr/bin/systemctl", "start", "--no-block", "web.service"],
+        vec!["/usr/bin/systemctl", "enable", "--", "web.service"],
+        vec!["/usr/bin/systemctl", "start", "--", "web.service"],
         vec![
             "/usr/bin/systemctl",
             "show",
-            "--property=LoadState,UnitFileState,ActiveState",
+            "--property=LoadState,UnitFileState,ActiveState,Job,ControlGroup",
+            "--",
             "web.service",
         ],
     ];

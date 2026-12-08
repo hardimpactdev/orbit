@@ -28,10 +28,6 @@ struct Fake {
     unit: RefCell<Option<(bool, bool)>>,
     /// An `ActiveState` systemd reports instead, such as a unit stuck `activating`.
     transition: RefCell<Option<&'static str>>,
-    /// How many reads after a start or stop still report the previous activity, as a queued `--no-block` job does.
-    lag: std::cell::Cell<u32>,
-    /// The reads left that report the previous activity.
-    queued: std::cell::Cell<u32>,
     /// A program whose run stops the action, as a crash would.
     stop: RefCell<Option<&'static str>>,
     /// A program after whose run a folder turns read-only, so the next write in it fails.
@@ -52,8 +48,6 @@ impl Fake {
             ran: RefCell::default(),
             unit: RefCell::new(Some((true, true))),
             transition: RefCell::default(),
-            lag: std::cell::Cell::default(),
-            queued: std::cell::Cell::default(),
             stop: RefCell::default(),
             seal: RefCell::default(),
             lookups_down: std::cell::Cell::default(),
@@ -157,16 +151,11 @@ impl System for Fake {
                 let Some((enabled, running)) = unit.as_mut() else {
                     return Err("Failed to connect to bus".to_owned());
                 };
-                let shown = if words[1] == "show" && self.queued.get() > 0 {
-                    self.queued.set(self.queued.get() - 1);
-                    !*running
+                let active = self.transition.borrow().unwrap_or(if *running {
+                    "active"
                 } else {
-                    *running
-                };
-                let active =
-                    self.transition
-                        .borrow()
-                        .unwrap_or(if shown { "active" } else { "inactive" });
+                    "inactive"
+                });
                 match words[1] {
                     "show" => Ok(format!(
                         "LoadState=loaded\nActiveState={active}\nUnitFileState={}\n",
@@ -182,12 +171,10 @@ impl System for Fake {
                     }
                     "start" => {
                         *running = true;
-                        self.queued.set(self.lag.get());
                         Ok(String::new())
                     }
                     "stop" => {
                         *running = false;
-                        self.queued.set(self.lag.get());
                         Ok(String::new())
                     }
                     _ => Ok(String::new()),
@@ -314,6 +301,21 @@ impl System for Fake {
 
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
         self.run(seconds, argv)
+    }
+
+    fn run_for(&self, _limit: std::time::Duration, argv: &[String]) -> Result<Exit, String> {
+        Ok(match self.run(0, argv) {
+            Ok(stdout) => Exit {
+                code: Some(0),
+                stdout: stdout.into_bytes(),
+                stderr: Vec::new(),
+            },
+            Err(stderr) => Exit {
+                code: Some(1),
+                stdout: Vec::new(),
+                stderr: stderr.into_bytes(),
+            },
+        })
     }
 
     fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
@@ -613,10 +615,8 @@ fn unit_ensure_never_counts_a_transitional_state_as_the_one_asked_for() {
 }
 
 #[test]
-fn unit_ensure_keeps_its_budget_across_the_whole_action() {
+fn unit_ensure_rejects_a_budget_below_the_floor() {
     let fake = Fake::new();
-    *fake.unit.borrow_mut() = Some((true, true));
-    // Review counterexample: a 20 ms budget is below what a bounded systemctl call can keep.
     assert_eq!(
         unit_changes(
             &fake,
@@ -631,26 +631,6 @@ fn unit_ensure_keeps_its_budget_across_the_whole_action() {
         .code,
         "host.input_invalid"
     );
-    assert_eq!(
-        unit_changes(
-            &fake,
-            &UnitEnsure {
-                unit: "web.service".into(),
-                enabled: true,
-                state: UnitState::Stopped,
-                budget_ms: 1000
-            }
-        ),
-        Ok(1)
-    );
-    assert!(
-        fake.ran
-            .borrow()
-            .iter()
-            .any(|argv| argv
-                == &strings(&["/usr/bin/systemctl", "stop", "--no-block", "web.service"])),
-        "systemctl never waits past the budget"
-    );
 }
 
 const WEB: u32 = 40_001;
@@ -664,37 +644,6 @@ fn the_node_runs_a_change_command_in_a_clean_environment() {
         .change(10, &strings(&["/usr/bin/env"]))
         .expect("env runs");
     assert_eq!(env, "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n");
-}
-
-#[test]
-fn unit_ensure_waits_for_a_queued_start_or_stop_to_run() {
-    let fake = Fake::new();
-    *fake.unit.borrow_mut() = Some((true, false));
-    fake.lag.set(3);
-    assert_eq!(
-        unit_changes(
-            &fake,
-            &UnitEnsure {
-                unit: "web.service".into(),
-                enabled: true,
-                state: UnitState::Running,
-                budget_ms: 5000
-            }
-        ),
-        Ok(1)
-    );
-    assert_eq!(
-        unit_changes(
-            &fake,
-            &UnitEnsure {
-                unit: "web.service".into(),
-                enabled: true,
-                state: UnitState::Stopped,
-                budget_ms: 5000
-            }
-        ),
-        Ok(1)
-    );
 }
 
 #[test]

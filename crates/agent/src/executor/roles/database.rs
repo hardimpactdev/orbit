@@ -112,7 +112,8 @@ impl Driver {
 
     pub const fn command(self) -> Option<&'static [&'static str]> {
         match self {
-            Self::Pgsql | Self::Mysql => None,
+            Self::Pgsql => Some(&["postgres", "-c", "wal_level=logical"]),
+            Self::Mysql => None,
             Self::Redis => Some(VALKEY_COMMAND),
         }
     }
@@ -883,6 +884,20 @@ mod tests {
         assert!(!removed.iter().any(
             |st| matches!(st, Step::Remove { path } if path == "/etc/sysctl.d/60-orbit-nonlocal-bind.conf")
         ));
+    }
+
+    #[test]
+    fn managed_postgres_starts_with_logical_wal() {
+        let server = server(&settings("orbit-test"), Driver::Pgsql, "test-db", 5432);
+        let body = spec(&server, &[Ipv4Addr::LOCALHOST]);
+        assert_eq!(
+            body.command,
+            Some(vec![
+                "postgres".into(),
+                "-c".into(),
+                "wal_level=logical".into()
+            ])
+        );
     }
 
     #[test]
