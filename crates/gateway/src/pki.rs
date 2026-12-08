@@ -9,7 +9,8 @@
 //! [`INTERMEDIATE_DAYS`] days and only for names under the fleet's private domain. The Gateway sends it with the root in
 //! the sealed params of `role.add` and `node.converge`; the node's Caddy issues its private sites' certificates with
 //! it. A converge reissues it when fewer than [`RENEW_DAYS`] days are left, when the root changed, or when the domain
-//! changed.
+//! changed. Without a converge, the Gateway renews it on its own when fewer than [`RENEW_DAYS`] days are left
+//! ([`renewal`]).
 
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::pki::NodePki;
@@ -22,11 +23,13 @@ use zeroize::Zeroizing;
 
 use crate::db::{self, Encrypted};
 
+pub mod renewal;
+
 /// A generated root's validity.
 pub const ROOT_DAYS: i64 = 3650;
 /// A node intermediate's validity.
 pub const INTERMEDIATE_DAYS: i64 = 365;
-/// A converge reissues an intermediate with fewer days left than this.
+/// A converge reissues, and the Gateway renews, an intermediate with fewer days left than this.
 pub const RENEW_DAYS: i64 = 90;
 /// Certificates start this long before they are made, so a node's clock a little behind still accepts them.
 const BACKDATE: TimeDelta = TimeDelta::hours(1);
@@ -395,28 +398,75 @@ pub async fn for_node(node: &str, domain: &str) -> Result<NodePki, Error> {
     let root_sha256 = sha256_der(&der_of(&root.certificate)?);
     let now = Utc::now();
     let stored = db::pki::intermediate(node).await.map_err(failed)?;
-    let (certificate, key) = match stored {
-        Some(i) if current(&i, &root_sha256, domain, now) => (i.certificate, i.key.into_inner()),
+    match stored {
+        Some(i) if current(&i, &root_sha256, domain, now) => Ok(NodePki {
+            root: root.certificate,
+            intermediate: i.certificate,
+            key: Zeroizing::new(i.key.into_inner()),
+        }),
         _ => {
-            let issued = issue(&root, node, domain, now)?;
-            db::pki::put_intermediate(&db::pki::Intermediate {
-                node: node.to_owned(),
-                certificate: issued.certificate.clone(),
-                key: store(&issued.key).await?,
-                root_sha256: issued.root_sha256,
-                domain: domain.to_owned(),
-                not_after: issued.not_after,
-            })
-            .await
-            .map_err(failed)?;
-            (issued.certificate, issued.key.to_string())
+            let (pki, record) = fresh(&root, node, domain, now).await?;
+            db::pki::put_intermediate(&record).await.map_err(failed)?;
+            Ok(pki)
         }
+    }
+}
+
+/// A new intermediate for `node` under `root`: what the node gets, and the record to store once it should serve.
+async fn fresh(
+    root: &Authority,
+    node: &str,
+    domain: &str,
+    now: DateTime<Utc>,
+) -> Result<(NodePki, db::pki::Intermediate), Error> {
+    let issued = issue(root, node, domain, now)?;
+    let record = db::pki::Intermediate {
+        node: node.to_owned(),
+        certificate: issued.certificate.clone(),
+        key: store(&issued.key).await?,
+        root_sha256: issued.root_sha256,
+        domain: domain.to_owned(),
+        not_after: issued.not_after,
     };
-    Ok(NodePki {
+    let pki = NodePki {
         root: root.certificate.clone(),
-        intermediate: certificate,
-        key: Zeroizing::new(key),
-    })
+        intermediate: issued.certificate,
+        key: issued.key,
+    };
+    Ok((pki, record))
+}
+
+/// When the Gateway renews an intermediate that ends at `not_after`.
+pub fn renew_at(not_after: DateTime<Utc>) -> DateTime<Utc> {
+    not_after - TimeDelta::days(RENEW_DAYS)
+}
+
+/// What a renewal of a node's stored intermediate finds at `now`.
+pub enum Renewal {
+    /// The node holds no intermediate, or it has more than [`RENEW_DAYS`] days left.
+    NotDue,
+    /// A new intermediate under the same root and domain. Store the record only once the node took it, so a node that
+    /// never got it stays due.
+    Due(NodePki, Box<db::pki::Intermediate>),
+    /// The root or the domain changed since the intermediate was issued. The node's Instance images and names follow
+    /// the root and the domain, so only a converge moves it.
+    Moved,
+}
+
+/// The renewal of `node`'s intermediate at `now` ([`Renewal`]).
+pub async fn renewal(node: &str, domain: &str, now: DateTime<Utc>) -> Result<Renewal, Error> {
+    let Some(stored) = db::pki::intermediate(node).await.map_err(failed)? else {
+        return Ok(Renewal::NotDue);
+    };
+    let root = root().await?;
+    if stored.root_sha256 != sha256_der(&der_of(&root.certificate)?) || stored.domain != domain {
+        return Ok(Renewal::Moved);
+    }
+    if renew_at(stored.not_after) > now {
+        return Ok(Renewal::NotDue);
+    }
+    let (pki, record) = fresh(&root, node, domain, now).await?;
+    Ok(Renewal::Due(pki, Box::new(record)))
 }
 
 /// The roles that run the node's Caddy: a node holding one gets the PKI.

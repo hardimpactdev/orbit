@@ -416,6 +416,176 @@ fn role_add_and_converge_deliver_the_pki_sealed() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The Gateway renews a due intermediate on its own: at its start for a deadline that passed, and for an offline node
+/// once it is back. The new intermediate goes sealed in one `pki.renew` order, verifies to the root, and is stored only
+/// once the node took it.
+#[test]
+fn the_gateway_renews_due_intermediates_without_a_converge() {
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_proto::action;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!("orbit-pki-renew-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = (*app.resolve::<crate::AppState>().await).clone();
+        let now = Utc::now();
+        // n1 is online and due, n2 is offline and due, n3 has a year left.
+        for (node, left) in [("n1", 30), ("n2", 10), ("n3", 365)] {
+            db::insert_node(node, "10.0.0.5", &["app-dev".into()], now)
+                .await
+                .unwrap();
+            db::set_role(node, "app-dev", "active", now).await.unwrap();
+            db::record_seal_key(node, &agent.seal_key(node))
+                .await
+                .unwrap();
+            for_node(node, "orbit").await.unwrap();
+            let mut stored = db::pki::intermediate(node).await.unwrap().unwrap();
+            stored.not_after = now + TimeDelta::days(left);
+            db::pki::put_intermediate(&stored).await.unwrap();
+        }
+        for node in ["n1", "n3"] {
+            crate::presence::test_seen(node, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+        let renewals = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|r| r.kind == action::PKI_RENEW)
+                .collect::<Vec<_>>()
+        };
+        let renewed = async |node: &str| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(run) = renewals().into_iter().find(|r| r.node == node) {
+                        let stored = db::pki::intermediate(node).await.unwrap().unwrap();
+                        if stored.not_after > now + TimeDelta::days(300) {
+                            return (run, stored);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no renewal of {node}"))
+        };
+
+        // The Gateway starts: n1's deadline passed, so it renews at once.
+        let timer = laravel::task::spawn(renewal::run(state.clone()));
+        let (run, stored) = renewed("n1").await;
+        let pki: NodePki = serde_json::from_value(run.params["pki"].clone()).unwrap();
+        assert_eq!(pki.root, root().await.unwrap().certificate);
+        assert_eq!(stored.certificate, pki.intermediate);
+        let days = (stored.not_after - Utc::now()).num_days();
+        assert!(
+            (INTERMEDIATE_DAYS - 1..=INTERMEDIATE_DAYS).contains(&days),
+            "{days}"
+        );
+        let issued = Issued {
+            certificate: pki.intermediate.clone(),
+            key: pki.key.clone(),
+            not_after: stored.not_after,
+            root_sha256: String::new(),
+        };
+        verifies(
+            &pki.root,
+            &issued,
+            &leaf(&issued, "shop.orbit"),
+            "shop.orbit",
+        )
+        .unwrap();
+        // Sealed: the wire never shows the key.
+        for wire in agent.wire_orders() {
+            let text = serde_json::to_string(&wire.order).unwrap();
+            assert!(!text.contains("PRIVATE KEY") && !text.contains("BEGIN CERTIFICATE"));
+        }
+        // Nothing but the PKI went to the node: no converge.
+        assert!(agent.runs().iter().all(|r| r.kind == action::PKI_RENEW));
+
+        // n2 is offline: nothing goes to it until its presence returns. n3 is not due.
+        assert!(
+            renewals().iter().all(|r| r.node == "n1"),
+            "{:?}",
+            renewals()
+        );
+        crate::presence::test_seen("n2", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let (run, _) = renewed("n2").await;
+        let pki: NodePki = serde_json::from_value(run.params["pki"].clone()).unwrap();
+        let issued = Issued {
+            certificate: pki.intermediate.clone(),
+            key: pki.key.clone(),
+            not_after: now,
+            root_sha256: String::new(),
+        };
+        verifies(&pki.root, &issued, &leaf(&issued, "app.orbit"), "app.orbit").unwrap();
+        assert_eq!(renewals().len(), 2, "{:?}", renewals());
+        assert!(
+            db::pki::intermediate("n3")
+                .await
+                .unwrap()
+                .unwrap()
+                .not_after
+                < now + TimeDelta::days(366)
+        );
+        timer.abort();
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A node that does not take the renewal stays due: the Gateway stores nothing.
+#[test]
+fn a_renewal_the_node_refuses_keeps_the_node_due() {
+    use laravel::crypt::{Cipher, Encrypter};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("orbit-pki-refuse-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|_, _| Err("caddy load failed".into()));
+    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = (*app.resolve::<crate::AppState>().await).clone();
+        let now = Utc::now();
+        db::insert_node("n1", "10.0.0.5", &["ingress".into()], now)
+            .await
+            .unwrap();
+        db::set_role("n1", "ingress", "active", now).await.unwrap();
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("n1", "0.1.0", now)
+            .await
+            .unwrap();
+        for_node("n1", "orbit").await.unwrap();
+        let mut stored = db::pki::intermediate("n1").await.unwrap().unwrap();
+        stored.not_after = now + TimeDelta::days(5);
+        db::pki::put_intermediate(&stored).await.unwrap();
+
+        assert_eq!(
+            renewal::renew(&state, "n1").await,
+            renewal::Outcome::Failed("caddy load failed".into())
+        );
+        let after = db::pki::intermediate("n1").await.unwrap().unwrap();
+        assert_eq!(after.certificate, stored.certificate);
+        assert!(after.not_after < now + TimeDelta::days(6));
+        // A replaced root moves the node only by a converge.
+        generate(true).await.unwrap();
+        assert_eq!(renewal::renew(&state, "n1").await, renewal::Outcome::Moved);
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A real Caddy (`ORBIT_TEST_CADDY`, the pinned 2.11.7 binary) with its admin API on a socket in a scratch folder and
 /// its home there too. The test loads the PKI app with the Fleet Root CA and a node intermediate over the socket, as
 /// the agent configures a node's Caddy, and checks the private site's certificate chains to the root.

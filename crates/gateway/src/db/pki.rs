@@ -1,7 +1,10 @@
 //! The Fleet Root CA (`fleet_ca`, one row) and each node's intermediate CA (`node_pki`). Both keys are encrypted with
 //! `APP_KEY`. See [`crate::pki`].
 
+use std::sync::LazyLock;
+
 use chrono::{DateTime, Utc};
+use tokio::sync::watch;
 
 use super::{Encrypted, Result, sql, time, ts};
 
@@ -83,6 +86,24 @@ pub async fn intermediate(node: &str) -> Result<Option<Intermediate>> {
         .transpose()
 }
 
+/// Counts writes of `node_pki`: the renewal timer ([`crate::pki::renewal`]) arms again on each.
+static WRITES: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// A receiver that changes on every write of a node's intermediate.
+pub fn writes() -> watch::Receiver<u64> {
+    WRITES.subscribe()
+}
+
+/// Every stored intermediate's node and end.
+pub async fn ends() -> Result<Vec<(String, DateTime<Utc>)>> {
+    sql("SELECT node, not_after FROM node_pki ORDER BY node")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(0)?, time(r, 1)?)))
+        .collect()
+}
+
 pub async fn put_intermediate(i: &Intermediate) -> Result<()> {
     sql("INSERT INTO node_pki (node, certificate, private_key, root_sha256, domain, not_after, issued_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -98,5 +119,6 @@ pub async fn put_intermediate(i: &Intermediate) -> Result<()> {
     .bind(ts(Utc::now()))
     .statement()
     .await?;
+    WRITES.send_modify(|n| *n = n.wrapping_add(1));
     Ok(())
 }

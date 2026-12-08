@@ -269,28 +269,16 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
     steps.push(Step::Remove {
         path: format!("{}/caddy/pki", s.lib()),
     });
-    let mut reread_when = Vec::new();
-    match &s.pki {
-        Some(pki) => {
-            steps.push(Step::Dir(Owned::new(pki_dir(s), &user, &user, 0o750)));
-            steps.push(Step::File {
-                owned: Owned::new(fleet_root(s), &user, &user, 0o644),
-                content: pki.root.clone(),
-                check: None,
-            });
-            steps.push(Step::File {
-                owned: Owned::new(intermediate(s), &user, &user, 0o644),
-                content: pki.intermediate.clone(),
-                check: None,
-            });
-            steps.push(Step::KeyFile {
-                owned: Owned::new(intermediate_key(s), &user, &user, 0o600),
-                content: Secret(pki.key.clone()),
-            });
-            reread_when.extend([fleet_root(s), intermediate(s), intermediate_key(s)]);
+    let reread_when = match pki_steps(s) {
+        Some((pki, reread_when)) => {
+            steps.extend(pki);
+            reread_when
         }
-        None => steps.push(Step::Remove { path: pki_dir(s) }),
-    }
+        None => {
+            steps.push(Step::Remove { path: pki_dir(s) });
+            Vec::new()
+        }
+    };
     steps.extend([
         Step::File {
             owned: Owned::new(base_config(s), "root", &user, 0o640),
@@ -321,6 +309,46 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
         }),
     ]);
     steps
+}
+
+/// The steps that put the node's PKI into Caddy's storage, and the files whose change makes Caddy read them again;
+/// `None` when the node holds no PKI.
+fn pki_steps(s: &Settings) -> Option<(Vec<Step>, Vec<String>)> {
+    let pki = s.pki.as_ref()?;
+    let user = user(s);
+    let steps = vec![
+        Step::Dir(Owned::new(pki_dir(s), &user, &user, 0o750)),
+        Step::File {
+            owned: Owned::new(fleet_root(s), &user, &user, 0o644),
+            content: pki.root.clone(),
+            check: None,
+        },
+        Step::File {
+            owned: Owned::new(intermediate(s), &user, &user, 0o644),
+            content: pki.intermediate.clone(),
+            check: None,
+        },
+        Step::KeyFile {
+            owned: Owned::new(intermediate_key(s), &user, &user, 0o600),
+            content: Secret(pki.key.clone()),
+        },
+    ];
+    Some((
+        steps,
+        vec![fleet_root(s), intermediate(s), intermediate_key(s)],
+    ))
+}
+
+/// `pki.renew`: the PKI steps of [`install_for`] and Caddy's load, which reads the new intermediate again. Nothing else
+/// of the role runs. `None` when the node holds no PKI.
+pub fn renew(s: &Settings) -> Option<Vec<Step>> {
+    let s = s.effective();
+    let (mut steps, reread_when) = pki_steps(&s)?;
+    steps.push(Step::Caddy(Change::Load {
+        target: Target::of(&s),
+        reread_when,
+    }));
+    Some(steps)
 }
 
 pub fn uninstall(s: &Settings) -> Vec<Step> {
@@ -425,6 +453,23 @@ mod tests {
         assert!(install(&bare).contains(&Step::Remove {
             path: "/var/lib/orbit/caddy/orbit-ca".into()
         }));
+    }
+
+    #[test]
+    fn a_renewal_writes_only_the_pki_and_has_caddy_read_it_again() {
+        let mut s = settings("orbit");
+        assert_eq!(renew(&s), None);
+        s.pki = Some(pki());
+        let steps = renew(&s).unwrap();
+        let install = install(&s);
+        // The same PKI steps as the install, in the same order, then the load that reads them again.
+        let (load, files) = steps.split_last().unwrap();
+        assert!(files.iter().all(|st| install.contains(st)), "{files:?}");
+        assert_eq!(files.len(), 4);
+        assert!(matches!(load, Step::Caddy(Change::Load { reread_when, .. })
+            if reread_when.len() == 3 && reread_when.contains(&"/var/lib/orbit/caddy/orbit-ca/intermediate.crt".to_owned())));
+        assert!(install.contains(load));
+        assert!(!format!("{steps:?}").contains("THE KEY"));
     }
 
     #[test]

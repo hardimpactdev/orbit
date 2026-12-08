@@ -18,6 +18,7 @@ pub mod logs;
 pub mod node_remove;
 mod node_setup;
 mod ping;
+mod pki;
 mod process;
 pub mod processes;
 pub mod progress;
@@ -76,6 +77,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
         action::NODE_SETUP => node_setup::node_setup(ctx, &req.params),
         action::NODE_CONVERGE => converge::converge(ctx, &req.params),
+        action::PKI_RENEW => pki::renew(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => route::converge(ctx, &req.params),
         action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
         action::DATABASE_SERVER_CLOSE => database::server_close(ctx, &req.params),

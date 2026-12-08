@@ -249,6 +249,10 @@ pub mod action {
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
     /// and the node's fresh state digest.
     pub const NODE_CONVERGE: &str = "node.converge";
+    /// Params `{"pki": {root, intermediate, key}}`. The node's new intermediate CA under the same Fleet Root CA, before
+    /// the old one runs out: the agent records it, writes it into Caddy's storage and has Caddy read it again. Nothing
+    /// else on the node changes.
+    pub const PKI_RENEW: &str = "pki.renew";
     /// Params `{"sites": [{"id", "domain", "publication", "upstream" | "release", "instance_id"?, "wake"?}], "keep":
     /// [route ids]}`: every Route the node's Caddy serves; the Routes in `keep` (another running Operation changes them)
     /// stay as the node serves them. The node changes its Caddy through the admin socket and keeps each sleeping
@@ -466,6 +470,7 @@ pub mod action {
         NODE_REMOVE,
         NODE_SETUP,
         NODE_CONVERGE,
+        PKI_RENEW,
         ROUTE_CADDY_CONVERGE,
         DATABASE_SERVER_CREATE,
         DATABASE_CREATE,

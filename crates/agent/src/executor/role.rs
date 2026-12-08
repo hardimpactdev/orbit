@@ -208,6 +208,13 @@ pub fn applied(s: &Settings, role: &str) -> Option<String> {
     (!digest.is_empty()).then(|| digest.to_string())
 }
 
+/// Records `digest` as the plan digest of `role`'s last successful apply. The caller holds the role lock.
+pub(crate) fn record_applied(s: &Settings, role: &str, digest: &str) -> Result<(), String> {
+    let marks = s.role_marks();
+    fs::create_dir_all(&marks).map_err(|e| format!("create {marks}: {e}"))?;
+    write_mark(&format!("{marks}/{role}"), digest)
+}
+
 /// Writes a mark through a new file and a rename; only root reads it.
 fn write_mark(mark: &str, digest: &str) -> Result<(), String> {
     let tmp = format!("{mark}.new");

@@ -204,6 +204,8 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
             operations::resume(&state).await?;
+            // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
+            laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
             let runs = (*state).clone();
             laravel::task::spawn(async move {
                 // Without it no Schedule run is recorded; systemd restarts the Gateway.

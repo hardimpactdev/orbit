@@ -27,13 +27,21 @@ A node without a serving role gets no node CA. When such a node next receives ro
 
 ## Renewal and rotation
 
-A [`node:converge`](/api/node/converge) issues a new node CA when any of these hold:
+The Gateway renews each node CA on its own when fewer than 90 days of it are left. It keeps the nearest such deadline across all nodes and wakes when it passes, so no converge is needed. At that point it issues a new node CA under the same root and sends it to the node in one sealed `pki.renew` order. The node writes the new CA into its web proxy's storage and has the web proxy read it again; nothing else on the node changes. The Gateway stores the new CA only after the node took it.
+
+- A node that is offline when its CA falls due gets the new one as soon as it is back online.
+- A renewal that fails on an online node is tried again an hour later.
+- A deadline that passed while the Gateway was stopped renews when the Gateway starts.
+
+A [`node:converge`](/api/node/converge) also issues a new node CA when any of these hold:
 
 - fewer than 90 days of the current one are left;
 - the Fleet Root CA changed;
 - the Gateway's private suffix changed.
 
-The node reloads its web proxy with the new CA, and site certificates issued from then on chain through it. Renewal happens only during a converge, so converge each node at least every 90 days.
+A new root or private suffix also changes the node's Instance images and site names, so only a converge moves a node to them. The automatic renewal skips such a node and logs that it needs a converge.
+
+The node reloads its web proxy with the new CA, and site certificates issued from then on chain through it.
 
 ## Trust inside Instances
 
