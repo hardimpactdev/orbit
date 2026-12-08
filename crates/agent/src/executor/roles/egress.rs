@@ -214,6 +214,63 @@ pub fn converge_container_proxy(
     Ok(changed)
 }
 
+/// The `NO_PROXY` value a container's systemd drop-in (`99-<prefix>-egress-proxy.conf`) sets, if any.
+pub fn dropin_no_proxy(dropin: &str) -> Option<&str> {
+    dropin
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("DefaultEnvironment="))?
+        .split_whitespace()
+        .find_map(|assignment| assignment.strip_prefix("NO_PROXY="))
+}
+
+/// After a wake, brings a container's systemd manager environment and active `<prefix>-*` units up to its egress proxy
+/// drop-in. A converge cannot `incus exec` in a frozen container, so it rewrites only the drop-in; unfreezing does not
+/// make systemd read it again (Orbit's wake-time checks in `instance-container-wake.sh`). Answers whether it refreshed.
+pub fn refresh_woken_container(prefix: &str, project: &str, name: &str) -> Result<bool, String> {
+    use crate::executor::instance::incus;
+
+    let [(dropin_path, _), _] = container_proxy_files(prefix, "");
+    refresh_woken_container_with(
+        || {
+            incus::pull_file(project, name, &dropin_path)
+                .map(|found| found.map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned()))
+        },
+        || incus::exec(project, name, 30, &["systemctl", "show-environment"]),
+        |no_proxy| {
+            let upper = format!("NO_PROXY={no_proxy}");
+            let lower = format!("no_proxy={no_proxy}");
+            incus::exec(
+                project,
+                name,
+                30,
+                &["systemctl", "set-environment", &upper, &lower],
+            )
+            .map(drop)
+        },
+        || refresh_container_units(prefix, project, name).map(drop),
+    )
+}
+
+pub(crate) fn refresh_woken_container_with(
+    read_dropin: impl FnOnce() -> Result<Option<String>, String>,
+    show_environment: impl FnOnce() -> Result<String, String>,
+    set_environment: impl FnOnce(&str) -> Result<(), String>,
+    refresh_units: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let Some(dropin) = read_dropin()? else {
+        return Ok(false);
+    };
+    let Some(no_proxy) = dropin_no_proxy(&dropin) else {
+        return Ok(false);
+    };
+    if manager_env_matches(&show_environment()?, no_proxy) {
+        return Ok(false);
+    }
+    set_environment(no_proxy)?;
+    refresh_units()?;
+    Ok(true)
+}
+
 pub(crate) fn manager_env_matches(show_environment: &str, no_proxy: &str) -> bool {
     let upper = format!("NO_PROXY={no_proxy}");
     let lower = format!("no_proxy={no_proxy}");
@@ -1386,5 +1443,21 @@ mod tests {
         assert_eq!(*reloads.borrow(), 1);
         assert!(run(&new, true), "full re-applies anyway");
         assert_eq!(*reloads.borrow(), 2);
+    }
+
+    #[test]
+    fn dropin_no_proxy_reads_the_systemd_drop_in() {
+        let [(_, dropin), (_, profile)] =
+            container_proxy_files("orbit-omega", "localhost,10.253.2.1");
+        assert_eq!(dropin_no_proxy(&dropin), Some("localhost,10.253.2.1"));
+        assert_eq!(dropin_no_proxy(&profile), None);
+        // A missing drop-in or one without NO_PROXY refreshes nothing.
+        let none = refresh_woken_container_with(
+            || Ok(None),
+            || panic!("no read without a drop-in"),
+            |_| panic!("no set"),
+            || panic!("no refresh"),
+        );
+        assert_eq!(none, Ok(false));
     }
 }

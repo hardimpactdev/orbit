@@ -20,7 +20,7 @@ use orbit_power::{Paths, Power, WebProbe};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::super::roles::{Settings, caddy};
+use super::super::roles::{Settings, caddy, egress};
 use super::{Context, address, container_name, parse, project, start_container, wait_systemd};
 
 /// The restore pool's size: the smallest the power family allows.
@@ -97,13 +97,18 @@ fn yes() -> bool {
 
 /// Brings an existing development container to Running through `orbit_power`: restores and unfreezes a Frozen
 /// container, or discards stale sleep state and boots a Stopped one, then finishes the wake to close swap limits and
-/// remove the asleep marker. Answers `("resumed"|"booted", receipt)`.
+/// remove the asleep marker. A resumed container then runs `after_resume`: it thawed without a boot, so what a
+/// converge wrote while it was frozen still has to reach its running units. Answers `("resumed"|"booted", receipt)`.
 fn wake_with<T>(
     mut wake_once: impl FnMut() -> Result<T, String>,
     mut boot: impl FnMut() -> Result<(), String>,
+    after_resume: impl FnOnce(),
 ) -> Result<(&'static str, T), String> {
     match wake_once() {
-        Ok(receipt) => Ok(("resumed", receipt)),
+        Ok(receipt) => {
+            after_resume();
+            Ok(("resumed", receipt))
+        }
         // Sleep stopped a container whose memory did not fit in swap: boot it, then finish the wake.
         Err(e) if e == "instance.container_stopped" => {
             boot()?;
@@ -138,6 +143,21 @@ fn wake_container(
                 address(&project, &name)?;
             }
             Ok(())
+        },
+        // As Orbit's wake runs its maintenance after the outcome: a failure is logged, the wake stands, and the next
+        // converge that finds the container running repairs the manager environment.
+        || {
+            let s = &ctx.roles;
+            let name = container_name(instance_id);
+            match egress::refresh_woken_container(&s.prefix, &project(s), &name) {
+                Ok(true) => {
+                    tracing::info!(container = %name, "egress NO_PROXY refreshed after wake")
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(container = %name, %error, "egress NO_PROXY refresh after wake failed");
+                }
+            }
         },
     )
 }
@@ -330,17 +350,23 @@ mod tests {
 
     #[test]
     fn wake_with_resumes_frozen_without_booting_and_boots_stopped_then_finishes_wake() {
-        // Frozen (or already Running): power.wake succeeds on the first call; boot is never called.
+        // Frozen (or already Running): power.wake succeeds on the first call; boot is never called, and the
+        // resumed container runs its after-resume refresh once.
         let mut boots = 0;
+        let mut refreshes = 0;
         let (how, receipt) = wake_with(
             || Ok("complete"),
             || {
                 boots += 1;
                 Ok(())
             },
+            || refreshes += 1,
         )
         .unwrap();
-        assert_eq!((how, receipt, boots), ("resumed", "complete", 0));
+        assert_eq!(
+            (how, receipt, boots, refreshes),
+            ("resumed", "complete", 0, 1)
+        );
 
         // Stopped-asleep: first wake discards stale plan and returns instance.container_stopped;
         // boot starts the container, and the second wake clears the asleep marker.
@@ -361,6 +387,7 @@ mod tests {
                 stopped.set(false);
                 Ok(())
             },
+            || events.borrow_mut().push("refresh"),
         )
         .unwrap();
         assert_eq!((how, receipt), ("booted", "not_needed"));
@@ -374,6 +401,7 @@ mod tests {
                 boots += 1;
                 Ok(())
             },
+            || panic!("a failed wake never refreshes"),
         )
         .unwrap_err();
         assert_eq!(err, "instance.container_frozen_unmanaged");

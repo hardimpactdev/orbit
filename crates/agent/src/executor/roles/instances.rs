@@ -2780,4 +2780,95 @@ esac
         );
         assert!(refreshed.is_empty());
     }
+
+    #[test]
+    fn no_proxy_converged_while_frozen_reaches_the_units_after_wake() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+
+        /// A container's NO_PROXY as each reader sees it: the drop-in, systemd's manager, and a running unit.
+        struct Guest {
+            files: BTreeMap<String, String>,
+            manager: String,
+            unit: String,
+        }
+        let s = settings("orbit-omega");
+        let host = install(&s, Flavor::Development)
+            .into_iter()
+            .find_map(|st| match st {
+                Step::InstanceHost(h) => Some(*h),
+                _ => None,
+            })
+            .expect("instance host step");
+        let old = egress::base_no_proxy("10.253.2.1");
+        let new = format!("{old},10.44.0.8");
+        let guest = RefCell::new(Guest {
+            files: egress::container_proxy_files(&host.egress.prefix, &old)
+                .into_iter()
+                .collect(),
+            manager: old.clone(),
+            unit: old.clone(),
+        });
+        let show = |g: &Guest| format!("PATH=/usr/bin\nNO_PROXY={0}\nno_proxy={0}\n", g.manager);
+
+        // node:converge while the container sleeps Frozen, after a database attach added 10.44.0.8.
+        let items = vec![json!({
+            "name": "instance-7",
+            "type": "container",
+            "status": "Frozen",
+            "expanded_devices": {"eth0": {"security.acls": format!("{},orbit-omega-instance-7", host.guard_acl)}}
+        })];
+        let changed = converge_existing_instances_with(
+            &items,
+            &host,
+            "10.253.2.1",
+            |_, _| Ok(false),
+            |_| {
+                Ok(Some(
+                    json!({"egress": [{"action": "allow", "destination": "10.44.0.8/32"}]}),
+                ))
+            },
+            |_| Ok(None),
+            |_, no_proxy, running| {
+                assert!(!running, "incus exec refuses a frozen container");
+                let mut g = guest.borrow_mut();
+                for (path, content) in egress::container_proxy_files(&host.egress.prefix, no_proxy)
+                {
+                    g.files.insert(path, content);
+                }
+                Ok(true)
+            },
+            |_| panic!("a frozen container's units are not refreshed at converge"),
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(
+            guest.borrow().manager,
+            old,
+            "unfreezing does not reread the drop-in"
+        );
+
+        // The wake's after-resume refresh brings the manager and the running units to the drop-in.
+        let [(dropin, _), _] = egress::container_proxy_files(&host.egress.prefix, "");
+        let refresh = || {
+            egress::refresh_woken_container_with(
+                || Ok(guest.borrow().files.get(&dropin).cloned()),
+                || Ok(show(&guest.borrow())),
+                |no_proxy| {
+                    guest.borrow_mut().manager = no_proxy.to_owned();
+                    Ok(())
+                },
+                || {
+                    let mut g = guest.borrow_mut();
+                    g.unit = g.manager.clone();
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        assert!(refresh());
+        assert_eq!(guest.borrow().manager, new);
+        assert_eq!(guest.borrow().unit, new);
+        assert!(!refresh(), "a second wake changes nothing");
+    }
 }
