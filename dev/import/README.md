@@ -39,6 +39,7 @@ orbit-gateway import apply --plan "$HOME/orbit-import/plan.json" \
 - `--dry-run` makes GET requests and reports the decision and gaps for each selected Project.
 - `--records-only` creates Projects, setup steps, dev deploy steps and supported Project processes. Existing steps and processes are kept by name.
 - Apply with neither flag also creates a missing default Instance. It uploads archives for adopted defaults and passes their references to Instance creation. Instance creation keeps the adopted workspace's `.env` and runs the destination setup steps. The first plain private Route to the old default supplies the new default's domain. Routes with a web root or upstream, public Routes, Routes to other Instances, and unsupported development processes appear as gaps.
+- Real apply keeps an existing active default. An existing default in any other state fails that Project and reports the Instance ID and state.
 
 The source redacts process secrets. The plan lists a gap for each redacted `spec.environment` key and keeps its placeholder in the process spec. Replace each placeholder with its value in the private plan file before applying that Project. Apply checks the spec values and stops the affected Project before sending any writes. Keep the filled plan private and remove it when the import is complete.
 

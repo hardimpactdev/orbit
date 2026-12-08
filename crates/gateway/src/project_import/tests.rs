@@ -730,7 +730,9 @@ async fn real_apply_uploads_an_archive_then_submits_its_reference_and_private_ro
     let server = Server::start(move |call| {
         assert!(call.authorization.is_none());
         match (call.method.as_str(), call.uri.as_str()) {
-            ("GET", "/api/v1/instances?project=dlf") => get(json!([{"name":"feature"}])),
+            ("GET", "/api/v1/instances?project=dlf") => {
+                get(json!([{"id":27,"name":"feature","status":"active"}]))
+            }
             ("POST", "/api/v1/seed-archives") => {
                 assert_eq!(
                     call.content_type.as_deref(),
@@ -774,7 +776,7 @@ async fn real_apply_creates_a_fresh_default_and_retry_keeps_existing_default() {
         let server = Server::start(
             move |call| match (call.method.as_str(), call.uri.as_str()) {
                 ("GET", "/api/v1/instances?project=dlf") if existing => {
-                    get(json!([{"name":"default"}]))
+                    get(json!([{"id":27,"name":"default","status":"active"}]))
                 }
                 ("GET", "/api/v1/instances?project=dlf") => get(json!([])),
                 ("POST", "/api/v1/instances") if !existing => {
@@ -803,6 +805,29 @@ async fn real_apply_creates_a_fresh_default_and_retry_keeps_existing_default() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn real_apply_rejects_an_existing_failed_default() {
+    let plan = apply_plan().await;
+    let server = Server::start(|call| match (call.method.as_str(), call.uri.as_str()) {
+        ("GET", "/api/v1/instances?project=dlf") => {
+            get(json!([{"id":27,"name":"default","status":"failed"}]))
+        }
+        _ => record_reply(call),
+    })
+    .await;
+    let error = apply::run(
+        &server.http(),
+        &plan,
+        options(std::path::Path::new("/none"), ApplyMode::Real),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "failed Projects: dlf");
+    let writes = server.writes();
+    assert_record_writes(&writes);
+    assert_eq!(writes.len(), 3);
 }
 
 #[tokio::test]

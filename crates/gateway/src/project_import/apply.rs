@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use crate::db::instances::{DEFAULT, status};
+
 use super::{
     DeployStep, Mode, Plan, Process, ProjectPlan, SetupStep, archive_path, completion,
     http::{self, Data, Http},
@@ -63,6 +65,13 @@ pub(super) async fn run(gateway: &Http, plan: &Plan, options: Options<'_>) -> Re
 #[derive(Deserialize)]
 struct Name {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct Instance {
+    id: i64,
+    name: String,
+    status: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -246,8 +255,14 @@ async fn apply_project(gateway: &Http, entry: &ProjectPlan, options: &Options<'_
         println!("{slug}: Project, steps and processes recorded");
         return Ok(());
     }
-    let instances: Vec<Name> = list(gateway, &["instances"], &[("project", slug)]).await?;
-    if instances.iter().any(|i| i.name == "default") {
+    let instances: Vec<Instance> = list(gateway, &["instances"], &[("project", slug)]).await?;
+    if let Some(default) = instances.iter().find(|instance| instance.name == DEFAULT) {
+        ensure!(
+            default.status == status::ACTIVE,
+            "existing default Instance {} is {}",
+            default.id,
+            default.status
+        );
         println!("{slug}: default exists");
         return Ok(());
     }
@@ -260,7 +275,7 @@ async fn apply_project(gateway: &Http, entry: &ProjectPlan, options: &Options<'_
     let body = CreateInstance {
         project: slug,
         node: options.node,
-        name: "default",
+        name: DEFAULT,
         domain: domain(entry, options.suffix),
         seed_archive,
     };
