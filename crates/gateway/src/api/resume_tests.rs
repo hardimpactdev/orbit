@@ -1307,6 +1307,56 @@ fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `node.converge` names each database server on the node with the Gateway's status, so the agent starts only the
+/// containers of active servers again: never one whose create failed.
+#[test]
+fn node_converge_names_each_database_server_with_its_status() {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        fleet(&agent).await;
+        let now = Utc::now();
+        let broken = ddb::upsert_server("broken", "mysql", "n", "8.4", 3306, now)
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::set_server_status(broken, "failed", None, now)
+            .await
+            .unwrap();
+        // The database role drifted: its server container is down.
+        report(&state, &[]);
+        let mut drifted = state.node_states.fresh("n", Utc::now()).unwrap();
+        drifted.roles.get_mut("database").unwrap().drift =
+            vec!["database server pg container running".into()];
+        state.node_states.record(drifted, Utc::now());
+        let (status, body) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/n/converge",
+            Some(json!({"roles": ["database"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let sent = of(&agent.runs(), action::NODE_CONVERGE);
+        assert_eq!(sent.len(), 1, "{done}");
+        assert_eq!(
+            sent[0]["database_servers"],
+            json!([
+                {"slug": "broken", "driver": "mysql", "port": 3306, "status": "failed"},
+                {"slug": "pg", "driver": "pgsql", "port": 5432, "status": "active"},
+            ])
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn tool_install_resumes_and_installs_the_tool() {
     restart_during(

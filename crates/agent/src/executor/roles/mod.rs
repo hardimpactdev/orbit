@@ -265,10 +265,12 @@ pub enum Step {
         prefix: String,
         purge: bool,
     },
-    /// Starts every database server container under `prefix` that is down ([`database::start_stopped`]). A container
-    /// still in its first start belongs to `database_server.create` and is left alone.
+    /// Starts the container of each active server that is down ([`database::start_stopped`]): the servers the file
+    /// `active` names ([`database::active_servers_file`]). A container still in its first start belongs to
+    /// `database_server.create` and is left alone.
     DatabaseServersRunning {
         prefix: String,
+        active: String,
     },
     /// A release Tool from its pinned tarball (`tools::release`), owned by the role: `/opt/<prefix>/tools/<package>`,
     /// linked at `/opt/<prefix>/tools/bin/<binary>`.
@@ -543,7 +545,7 @@ pub(crate) mod tests {
             Step::Link { path, .. } | Step::Remove { path } => vec![sysctl_name(path)],
             Step::DropIn { owned, .. } => vec![owned.path.clone()],
             Step::Sysctl { owned, .. } => vec![sysctl_name(&owned.path)],
-            Step::DatabaseServersRunning { prefix } => vec![format!("{prefix}-db-*")],
+            Step::DatabaseServersRunning { prefix, .. } => vec![format!("{prefix}-db-*")],
             Step::Script { args, .. } => args
                 .iter()
                 .filter(|a| a.starts_with('/') && !a.starts_with("/var/cache/"))

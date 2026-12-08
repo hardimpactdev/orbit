@@ -454,7 +454,7 @@ pub(crate) async fn role_params(
         params["database_servers"] = json!(
             db_servers
                 .iter()
-                .map(|s| json!({"slug": s.slug, "driver": s.driver, "port": s.port}))
+                .map(|s| json!({"slug": s.slug, "driver": s.driver, "port": s.port, "status": s.status}))
                 .collect::<Vec<_>>()
         );
     }

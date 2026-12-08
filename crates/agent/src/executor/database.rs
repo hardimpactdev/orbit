@@ -205,7 +205,29 @@ fn peer_set_password(container: &str, verifier: &str) -> Result<(), String> {
 /// `database_server.create` does ([`database::run_server`] / [`valkey::server_create`]): published
 /// on `address` and, when the node has it, the Instance bridge's address. Answers the addresses
 /// and reported server version, never the password.
+///
+/// A server that runs and answers is recorded active on the node ([`database::update_active`]); one whose create failed
+/// is not, so the database role never starts its container again.
 pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let out = create_server(ctx, params);
+    let Some(slug) = params["slug"].as_str().filter(|s| valid_slug(s)) else {
+        return out;
+    };
+    let live = out.is_ok();
+    let recorded = database::update_active(&database::active_servers_file(&ctx.roles), |active| {
+        if live {
+            active.insert(slug.to_owned());
+        } else {
+            active.remove(slug);
+        }
+    });
+    // The create's own failure names the cause; a failure to record comes second.
+    let out = out?;
+    recorded?;
+    Ok(out)
+}
+
+fn create_server(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
     let driver = params["driver"]
         .as_str()
@@ -469,6 +491,9 @@ pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         },
     )?;
     database::revoke_server_ufw(s, slug, "ufw")?;
+    database::update_active(&database::active_servers_file(s), |active| {
+        active.remove(slug);
+    })?;
     Ok(
         json!({"container": container, "removed": removed, "volume": database::volume(s, slug), "backend": "absent"}),
     )

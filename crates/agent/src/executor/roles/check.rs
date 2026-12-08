@@ -58,8 +58,9 @@ pub struct Facts {
     /// Containers whose Conn Server restart a running session deferred, by project
     /// ([`crate::executor::instance::conn::record_deferral`]).
     pub conn_deferred: BTreeMap<String, BTreeSet<String>>,
-    /// The database server containers of each `DatabaseServersRunning` step's prefix: whether each runs, by slug.
-    /// `None` when Docker could not be read.
+    /// The containers of the active database servers of each `DatabaseServersRunning` step's prefix
+    /// ([`super::database::server_containers`]): whether each runs, by slug. Empty while no file names the active
+    /// servers; `None` when the file or Docker could not be read.
     pub database_servers: BTreeMap<String, Option<BTreeMap<String, bool>>>,
     /// The clocks when the units were read, to compare file times with start times.
     pub clock: Clock,
@@ -120,15 +121,15 @@ impl Facts {
         let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
         let mut projects: BTreeSet<&str> = BTreeSet::new();
         let mut conn_deferred: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut database_prefixes: BTreeSet<&str> = BTreeSet::new();
+        let mut database_prefixes: BTreeMap<&str, &str> = BTreeMap::new();
         for step in plans.iter().flat_map(|steps| steps.iter()) {
             match step {
                 Step::Service { unit, .. }
                 | Step::Caddy(super::caddy::Publish::Service { unit, .. }) => {
                     units.insert(unit.as_str());
                 }
-                Step::DatabaseServersRunning { prefix } => {
-                    database_prefixes.insert(prefix.as_str());
+                Step::DatabaseServersRunning { prefix, active } => {
+                    database_prefixes.insert(prefix.as_str(), active.as_str());
                 }
                 Step::InstanceHost(host) => {
                     units.insert(host.egress.table_unit.as_str());
@@ -163,8 +164,15 @@ impl Facts {
             .collect();
         let database_servers = database_prefixes
             .into_iter()
-            .map(|prefix| {
-                let read = super::database::server_containers(prefix)
+            .map(|(prefix, active)| {
+                let read = super::database::read_active(active)
+                    .and_then(|active| {
+                        super::database::server_containers(
+                            &super::database::Docker,
+                            prefix,
+                            &active.unwrap_or_default(),
+                        )
+                    })
                     .map_err(|error| tracing::warn!(%error, "read the database server containers"))
                     .ok()
                     .map(|servers| {
@@ -345,15 +353,15 @@ pub fn drift(steps: &[Step], facts: &Facts) -> Vec<String> {
             Step::InstanceHost(host) => {
                 instance_host_drift(host, facts, "/etc/systemd/system", "root", "root")
             }
-            Step::DatabaseServersRunning { prefix } => database_servers_drift(prefix, facts),
+            Step::DatabaseServersRunning { prefix, .. } => database_servers_drift(prefix, facts),
             other if !in_place(other, facts) => vec![runner::describe(other)],
             _ => Vec::new(),
         })
         .collect()
 }
 
-/// Each database server container under `prefix` that is down, as `database server <slug> container running`; one item
-/// when Docker could not be read.
+/// Each active database server under `prefix` whose container is down, as `database server <slug> container running`;
+/// one item when the active servers or Docker could not be read.
 fn database_servers_drift(prefix: &str, facts: &Facts) -> Vec<String> {
     match facts.database_servers.get(prefix) {
         Some(Some(servers)) => servers
@@ -540,7 +548,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         | Step::DatabaseRemove { .. }
         | Step::WaitHttp { .. } => true,
         // Read once for all roles into [`Facts`]; [`drift`] names each server that is down.
-        Step::DatabaseServersRunning { prefix } => facts
+        Step::DatabaseServersRunning { prefix, .. } => facts
             .database_servers
             .get(prefix)
             .is_some_and(|read| read.as_ref().is_some_and(|s| s.values().all(|r| *r))),
@@ -612,6 +620,7 @@ mod tests {
     fn drift_names_each_database_server_container_that_is_down() {
         let step = Step::DatabaseServersRunning {
             prefix: "orbit-omega".into(),
+            active: "/nonexistent/database-servers.json".into(),
         };
         let facts = |servers: Option<&[(&str, bool)]>| Facts {
             database_servers: BTreeMap::from([(

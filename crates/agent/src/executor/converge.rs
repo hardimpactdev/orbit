@@ -7,6 +7,10 @@
 //! restarts the services of a later role that run from it. The first
 //! failing role stops the run; later roles do not run. The answer carries each role's outcome
 //! and the node's fresh state, so the Gateway records it without waiting for the observer.
+//!
+//! `database_servers` is every database server the Gateway records on the node, with its status. The agent first makes
+//! its list of active servers match it ([`roles::database::sync_active`]); only those servers' containers are watched
+//! and started again.
 
 use std::time::Instant;
 
@@ -23,6 +27,8 @@ struct DatabaseServer {
     slug: String,
     driver: String,
     port: u16,
+    /// The Gateway's status of the server: `active`, `pending`, `failed` and so on.
+    status: String,
 }
 
 /// A development Instance on the node and the address the Gateway records as its upstream.
@@ -49,7 +55,8 @@ struct Params {
     instances: Option<Vec<DevInstance>>,
 }
 
-/// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [...], "instances"?: [{id, address}]}`.
+/// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
+/// "instances"?: [{id, address}]}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
@@ -61,6 +68,18 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let _lock = role::lock(&ctx.roles)?;
     let s = role::resolve_settings(&ctx.roles, p.settings)?;
+    if let Some(servers) = &p.database_servers {
+        let recorded: Vec<(&str, roles::database::Recorded)> = servers
+            .iter()
+            .map(|srv| {
+                (
+                    srv.slug.as_str(),
+                    roles::database::Recorded::of(&srv.status),
+                )
+            })
+            .collect();
+        roles::database::sync_active(&roles::database::active_servers_file(&s), &recorded)?;
+    }
     if p.roles.iter().any(|r| r == "database")
         && let Some(servers) = &p.database_servers
     {

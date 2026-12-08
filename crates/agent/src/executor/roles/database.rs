@@ -5,6 +5,7 @@
 //! address and, when the node has it, the Instance bridge's address. Containers, images and
 //! volumes go through `orbit-docker`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -400,8 +401,88 @@ pub fn install(s: &Settings) -> Vec<Step> {
         },
         Step::DatabaseServersRunning {
             prefix: s.prefix.clone(),
+            active: active_servers_file(s),
         },
     ]
+}
+
+/// The file that names the servers the Gateway records active on this node, one slug each: `<state>/database-servers.json`.
+/// Only these servers are watched and started again; a server whose create failed, or that the Gateway does not know,
+/// is left as it is.
+pub fn active_servers_file(s: &Settings) -> String {
+    format!("{}/database-servers.json", s.state)
+}
+
+/// The active servers [`active_servers_file`] names, or `None` when no converge or server create wrote it yet.
+pub fn read_active(path: &str) -> Result<Option<BTreeSet<String>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("read {path}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {path}: {e}")),
+    }
+}
+
+/// Changes the active servers [`active_servers_file`] names under its own lock, so a converge and a server action do
+/// not lose each other's change. A missing file starts empty. The file is replaced whole.
+pub fn update_active(path: &str, change: impl FnOnce(&mut BTreeSet<String>)) -> Result<(), String> {
+    if let Some(folder) = Path::new(path).parent() {
+        std::fs::create_dir_all(folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
+    }
+    let _lock = orbit_host::lock_exclusive(
+        &orbit_host::NodeSystem::new(),
+        &format!("{path}.lock"),
+        orbit_host::LOCK_WAIT,
+    )
+    .map_err(|f| format!("{}: {}", f.code, f.detail))?;
+    let before = read_active(path)?;
+    let mut active = before.clone().unwrap_or_default();
+    change(&mut active);
+    if before.as_ref() == Some(&active) {
+        return Ok(());
+    }
+    let staged = format!("{path}.new");
+    let bytes = serde_json::to_vec(&active).map_err(|e| e.to_string())?;
+    std::fs::write(&staged, bytes).map_err(|e| format!("write {staged}: {e}"))?;
+    std::fs::rename(&staged, path).map_err(|e| format!("rename {staged}: {e}"))
+}
+
+/// What `node.converge` learns of each server the Gateway records on the node: its slug and whether the Gateway
+/// records it `active`, `pending` (a server action runs; it records its own outcome) or anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    Active,
+    Pending,
+    Inactive,
+}
+
+impl Recorded {
+    pub fn of(status: &str) -> Self {
+        match status {
+            "active" => Self::Active,
+            "pending" => Self::Pending,
+            _ => Self::Inactive,
+        }
+    }
+}
+
+/// Makes the active servers match the Gateway's records: an active server is in, a pending one keeps what its own
+/// action records, and every other server, listed or not, is out.
+pub fn sync_active(path: &str, servers: &[(&str, Recorded)]) -> Result<(), String> {
+    update_active(path, |active| {
+        active.retain(|slug| {
+            servers
+                .iter()
+                .any(|(s, r)| s == slug && *r == Recorded::Pending)
+        });
+        active.extend(
+            servers
+                .iter()
+                .filter(|(_, r)| *r == Recorded::Active)
+                .map(|(s, _)| (*s).to_owned()),
+        );
+    })
 }
 
 /// One server container of the role, as [`server_containers`] reads it.
@@ -411,70 +492,120 @@ pub struct ServerContainer {
     pub running: bool,
 }
 
-/// The role's server containers under `prefix`, by server slug. A container that still carries a first-start
-/// variable is left out: `database_server.create` owns it until it scrubs it. None without Docker.
-pub fn server_containers(
-    prefix: &str,
-) -> Result<std::collections::BTreeMap<String, ServerContainer>, String> {
-    let mut out = std::collections::BTreeMap::new();
-    if !Path::new("/var/run/docker.sock").exists() {
-        return Ok(out);
-    }
-    let names = orbit_docker::container_names(&json!({
-        "labels": role_labels(prefix),
-        "timeout_seconds": 30,
-    }))
-    .map_err(docker)?;
-    for name in names {
+/// One container as [`server_containers`] reads it: its labels and whether it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerState {
+    pub labels: BTreeMap<String, String>,
+    pub running: bool,
+}
+
+/// What [`server_containers`] and [`start_stopped`] need of Docker.
+pub trait Containers {
+    /// The container named `name`, or `None` when there is none (or no Docker).
+    fn read(&self, name: &str) -> Result<Option<ContainerState>, String>;
+    /// Whether the container `name` still carries a first-start variable of `driver`.
+    fn in_first_start(&self, name: &str, driver: Driver) -> Result<bool, String>;
+    /// Starts the container `name` again; `false` when it is gone.
+    fn restart(&self, name: &str) -> Result<bool, String>;
+}
+
+impl Containers for Docker {
+    fn read(&self, name: &str) -> Result<Option<ContainerState>, String> {
+        if !Path::new("/var/run/docker.sock").exists() {
+            return Ok(None);
+        }
         let read = orbit_docker::container_read(&json!({
             "name": name,
-            "labels": ["orbit.database.server", "orbit.database.driver"],
+            "labels": ["orbit.role", "orbit.prefix", "orbit.database.server", "orbit.database.driver"],
             "timeout_seconds": 30,
         }));
-        let container = match read {
-            Ok(container) => container,
-            // Removed since the list: no server to report.
-            Err(f) if f.code == "docker.container_missing" => continue,
-            Err(f) => return Err(docker(f)),
-        };
-        let labels = container.labels.unwrap_or_default();
-        // The pre-rename `<prefix>-postgres` container carries no slug; converge adopts it.
-        let Some(slug) = labels.get("orbit.database.server") else {
+        match read {
+            Ok(c) => Ok(Some(ContainerState {
+                running: c.status == "running",
+                labels: c.labels.unwrap_or_default(),
+            })),
+            Err(f) if f.code == "docker.container_missing" => Ok(None),
+            Err(f) => Err(docker(f)),
+        }
+    }
+
+    fn in_first_start(&self, name: &str, driver: Driver) -> Result<bool, String> {
+        let names =
+            orbit_docker::container_env_names(&json!({"name": name, "timeout_seconds": 30}))
+                .map_err(docker)?;
+        Ok(names.is_some_and(|names| names.iter().any(|n| driver.startup_variable(n))))
+    }
+
+    fn restart(&self, name: &str) -> Result<bool, String> {
+        match orbit_docker::container_restart(&json!({
+            "name": name,
+            "timeout_seconds": orbit_proto::database_limits::CONTAINER_COMMAND.as_secs(),
+        })) {
+            Ok(_) => Ok(true),
+            Err(f) if f.code == "docker.container_missing" => Ok(false),
+            Err(f) => Err(docker(f)),
+        }
+    }
+}
+
+/// The container of each server in `active`, by slug: only the one named `<prefix>-db-<slug>` that carries the role's
+/// labels for that slug. A stand-in a replace keeps aside has another name and is never read. A server without a
+/// container, or whose stopped container still carries a first-start variable (`database_server.create` owns it until
+/// it scrubs it), is left out.
+pub fn server_containers(
+    docker: &impl Containers,
+    prefix: &str,
+    active: &BTreeSet<String>,
+) -> Result<BTreeMap<String, ServerContainer>, String> {
+    let mut out = BTreeMap::new();
+    for slug in active {
+        let name = format!("{prefix}-db-{slug}");
+        let Some(container) = docker.read(&name)? else {
             continue;
         };
-        let running = container.status == "running";
-        if !running && in_first_start(&name, labels.get("orbit.database.driver"))? {
+        let label = |key: &str| container.labels.get(key).map(String::as_str);
+        if label("orbit.role") != Some("database")
+            || label("orbit.prefix") != Some(prefix)
+            || label("orbit.database.server") != Some(slug.as_str())
+        {
             continue;
         }
-        out.insert(slug.clone(), ServerContainer { name, running });
+        if !container.running
+            && let Some(driver) = label("orbit.database.driver").and_then(Driver::parse)
+            && docker.in_first_start(&name, driver)?
+        {
+            continue;
+        }
+        out.insert(
+            slug.clone(),
+            ServerContainer {
+                name,
+                running: container.running,
+            },
+        );
     }
     Ok(out)
 }
 
-/// Whether the stopped container `name` still carries a first-start variable of its engine.
-fn in_first_start(name: &str, driver: Option<&String>) -> Result<bool, String> {
-    let Some(driver) = driver.and_then(|d| Driver::parse(d)) else {
-        return Ok(false);
-    };
-    let names = orbit_docker::container_env_names(&json!({"name": name, "timeout_seconds": 30}))
-        .map_err(docker)?;
-    Ok(names.is_some_and(|names| names.iter().any(|n| driver.startup_variable(n))))
-}
-
-/// Starts each server container under `prefix` that is down, on the binds it has, and answers whether it started any.
-pub fn start_stopped(prefix: &str) -> Result<bool, String> {
+/// Starts each container of a server in `active` that is down, on the binds it has, and answers whether it started
+/// any. A container a concurrent destroy removed is gone, not an error.
+pub fn start_stopped(
+    docker: &impl Containers,
+    prefix: &str,
+    active: &BTreeSet<String>,
+) -> Result<bool, String> {
     let mut started = false;
-    for (slug, container) in server_containers(prefix)? {
+    for (slug, container) in server_containers(docker, prefix, active)? {
         if container.running {
             continue;
         }
-        orbit_docker::container_restart(&json!({
-            "name": container.name,
-            "timeout_seconds": orbit_proto::database_limits::CONTAINER_COMMAND.as_secs(),
-        }))
-        .map_err(|f| format!("database server {slug}: {}", docker(f)))?;
-        tracing::info!(%slug, "started a database server container that was down");
-        started = true;
+        if docker
+            .restart(&container.name)
+            .map_err(|e| format!("database server {slug}: {e}"))?
+        {
+            tracing::info!(%slug, "started a database server container that was down");
+            started = true;
+        }
     }
     Ok(started)
 }
@@ -1029,6 +1160,152 @@ pub fn uninstall(s: &Settings, purge: bool) -> Vec<Step> {
 mod tests {
     use super::*;
     use crate::executor::roles::tests::settings;
+
+    /// Docker as the server container steps see it: containers by name, which still carry a first-start variable, and
+    /// which a concurrent destroy removes before their restart.
+    #[derive(Default)]
+    struct FakeDocker {
+        containers: BTreeMap<String, ContainerState>,
+        first_start: BTreeSet<String>,
+        gone: BTreeSet<String>,
+        restarted: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl FakeDocker {
+        fn with(mut self, name: &str, slug: &str, running: bool) -> Self {
+            let labels = BTreeMap::from([
+                ("orbit.role".to_owned(), "database".to_owned()),
+                ("orbit.prefix".to_owned(), "orbit".to_owned()),
+                ("orbit.database.server".to_owned(), slug.to_owned()),
+                ("orbit.database.driver".to_owned(), "pgsql".to_owned()),
+            ]);
+            self.containers
+                .insert(name.to_owned(), ContainerState { labels, running });
+            self
+        }
+    }
+
+    impl Containers for FakeDocker {
+        fn read(&self, name: &str) -> Result<Option<ContainerState>, String> {
+            Ok(self.containers.get(name).cloned())
+        }
+
+        fn in_first_start(&self, name: &str, _driver: Driver) -> Result<bool, String> {
+            Ok(self.first_start.contains(name))
+        }
+
+        fn restart(&self, name: &str) -> Result<bool, String> {
+            if self.gone.contains(name) {
+                return Ok(false);
+            }
+            self.restarted.borrow_mut().push(name.to_owned());
+            Ok(true)
+        }
+    }
+
+    fn slugs(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// A server whose create failed left a stopped container behind; the Gateway does not record it active, so it is
+    /// neither drift nor started again. The live server next to it still is.
+    #[test]
+    fn a_failed_servers_stopped_container_is_neither_drift_nor_restarted() {
+        let docker = FakeDocker::default().with("orbit-db-pg", "pg", false).with(
+            "orbit-db-broken",
+            "broken",
+            false,
+        );
+        let active = slugs(&["pg"]);
+        let read = server_containers(&docker, "orbit", &active).unwrap();
+        assert_eq!(read.keys().collect::<Vec<_>>(), ["pg"]);
+        assert!(start_stopped(&docker, "orbit", &active).unwrap());
+        assert_eq!(*docker.restarted.borrow(), ["orbit-db-pg"]);
+
+        let docker = FakeDocker::default().with("orbit-db-broken", "broken", false);
+        assert!(
+            server_containers(&docker, "orbit", &slugs(&[]))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!start_stopped(&docker, "orbit", &slugs(&[])).unwrap());
+        assert!(docker.restarted.borrow().is_empty());
+    }
+
+    /// A replace keeps its stand-ins (`s<id>`, `b<id>`) with the server's labels; they never stand for the live
+    /// container, so a running server is never drift and its stopped stand-in never starts.
+    #[test]
+    fn a_stand_in_never_shadows_the_live_container() {
+        let docker = FakeDocker::default()
+            .with("orbit-db-pg", "pg", true)
+            .with("s0123abcd", "pg", false)
+            .with("b4567ef01", "pg", false);
+        let active = slugs(&["pg"]);
+        let read = server_containers(&docker, "orbit", &active).unwrap();
+        assert_eq!(
+            read,
+            BTreeMap::from([(
+                "pg".to_owned(),
+                ServerContainer {
+                    name: "orbit-db-pg".into(),
+                    running: true
+                }
+            )])
+        );
+        assert!(!start_stopped(&docker, "orbit", &active).unwrap());
+        assert!(docker.restarted.borrow().is_empty());
+    }
+
+    /// A destroy that removes the container between the read and the restart leaves nothing to start: not an error.
+    #[test]
+    fn a_container_gone_before_its_restart_is_not_an_error() {
+        let mut docker = FakeDocker::default().with("orbit-db-pg", "pg", false);
+        docker.gone.insert("orbit-db-pg".into());
+        assert_eq!(start_stopped(&docker, "orbit", &slugs(&["pg"])), Ok(false));
+    }
+
+    /// A container named for an active server that is not this server's, or still in its first start, is left out.
+    #[test]
+    fn a_foreign_or_first_start_container_is_left_out() {
+        let mut docker = FakeDocker::default()
+            .with("orbit-db-pg", "other", false)
+            .with("orbit-db-my", "my", false);
+        docker.first_start.insert("orbit-db-my".into());
+        assert!(
+            server_containers(&docker, "orbit", &slugs(&["pg", "my"]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The Gateway's records decide the active servers: active is in, pending keeps what its action recorded, every
+    /// other server is out. A server create and destroy record their own outcome.
+    #[test]
+    fn the_active_servers_follow_the_gateways_records() {
+        let dir = std::env::temp_dir().join(format!("orbit-db-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("database-servers.json");
+        let path = path.to_str().unwrap();
+        assert_eq!(read_active(path), Ok(None));
+        update_active(path, |a| {
+            a.insert("new".into());
+            a.insert("gone".into());
+            a.insert("was-active".into());
+        })
+        .unwrap();
+        sync_active(
+            path,
+            &[
+                ("pg", Recorded::Active),
+                ("new", Recorded::Pending),
+                ("creating", Recorded::Pending),
+                ("was-active", Recorded::Inactive),
+            ],
+        )
+        .unwrap();
+        assert_eq!(read_active(path), Ok(Some(slugs(&["new", "pg"]))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_role_installs_docker_and_pins_all_three_engines() {
@@ -1589,6 +1866,7 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
         let running = at(&|st| {
             *st == Step::DatabaseServersRunning {
                 prefix: "orbit-omega".into(),
+                active: active_servers_file(&s),
             }
         });
         assert!(dropin < docker && docker < running, "{steps:?}");

@@ -34,7 +34,7 @@ pub(super) fn describe(step: &Step) -> String {
         Step::SecretFile { owned, .. } => format!("secret file {}", owned.path),
         Step::DropIn { owned, .. } => format!("drop-in {}", owned.path),
         Step::Sysctl { owned, key, value } => format!("sysctl {key} = {value} in {}", owned.path),
-        Step::DatabaseServersRunning { prefix } => {
+        Step::DatabaseServersRunning { prefix, .. } => {
             format!("database server containers under {prefix} running")
         }
         Step::Link { path, target } => format!("link {path} -> {target}"),
@@ -187,7 +187,15 @@ impl Run {
                 }
                 Ok(written || !live)
             }
-            Step::DatabaseServersRunning { prefix } => super::database::start_stopped(prefix),
+            Step::DatabaseServersRunning { prefix, active } => {
+                match super::database::read_active(active)? {
+                    Some(active) => {
+                        super::database::start_stopped(&super::database::Docker, prefix, &active)
+                    }
+                    // No converge or server create named the active servers yet: none is known to be live.
+                    None => Ok(false),
+                }
+            }
             Step::Link { path, target } => {
                 let changed = link(path, target)?;
                 self.mark(path, changed);
