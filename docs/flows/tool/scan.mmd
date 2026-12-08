@@ -23,16 +23,16 @@ sequenceDiagram
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else node online
-    GW->>A: Publish tool.scan order<br/>orbit.agent.{node}.orders
+    GW->>A: Call tool.scan<br/>orbit.agent.{node}.rpc
     %%> What it does:
-    %%> - asks the agent directly; starts no Operation
+    %%> - asks the agent with a sealed NATS request; starts no Operation and stores nothing
     A->>N: Read each manager's state files<br/>dpkg · Composer · Vite+ · Homebrew
     %%> Reads dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, and Homebrew's Cellar and Caskroom. It never runs a package manager and registers nothing.
     alt read succeeds
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      A-->>GW: Reply (ok)<br/>request's reply subject
       GW-->>C: 200 inventory<br/>managers · node
     else agent error or timeout
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Reply (error) or timeout<br/>request's reply subject
       GW--xC: 502 tool.scan_failed<br/>agent error or timeout
     end
   end

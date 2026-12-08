@@ -1,7 +1,7 @@
 sequenceDiagram
   %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/read.mmd (combined with docs/cli/database/write.mmd)
   %% command: database:query
-  %% kind: database.read
+  %% kind: database.query
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -9,7 +9,7 @@ sequenceDiagram
   %% lane PG icon=database pill=target tone=purple
   %% deviation: combined separate read.mmd and write.mmd into one database/query chart; HTTP / MCP caller lane replaces CLI / MCP lane — single POST /query endpoint with write flag
   participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: plain orbit-gateway and JetStream database.read / database.write orders dialing server private address replace docker.container.read and database.sql.* — whole-action JetStream orders (ADR 0271)
+  %% deviation: a sealed database.query request/reply call and a JetStream database.write order dialing the server private address replace docker.container.read and database.sql.*
   participant G as Gateway<br/>orbit-gateway
   participant A as Server node<br/>orbit-agent
   %% not built yet: SQLite and registered external database queries, plus write-outcome recovery fence and MySQL drain check
@@ -31,47 +31,50 @@ sequenceDiagram
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
     %%> - starts no Operation
-  else admitted
-    Note over G: Start Operation<br/>database.read or database.write
+  else read (write is false)
+    G->>A: Call database.query<br/>orbit.agent.{node}.rpc
     %%> What it does:
-    %%> - records `slug`, `database`, and `mode` (`query` or `write`) in `input`; never stores the SQL or owner password
+    %%> - takes no server fence and starts no Operation; refused while a server Operation holds the server (`409 operation.target_busy`)
+    %%> - sends a sealed NATS request with `driver`, server private `address`, `port`, owner login, and `sql` (5-minute timeout); nothing is stored
+    Note over A: Check SQL rules<br/>1 statement · read allowlist · 16,384 bytes
+    %%> Refuses before connecting:
+    %%> - `validation.failed`, `database.sql_multiple_statements`, `database.write_required`, or `database.query_refused`
+    A->>PG: Run statement as owner login<br/>PG / MySQL TLS · READ ONLY · 25 s · rolled back
+    %%> Limits:
+    %%> - runs inside `BEGIN READ ONLY` (PostgreSQL) or `START TRANSACTION READ ONLY` with `max_execution_time = 25000` (MySQL over TLS), then rolls back
+    %%> - at most 500 rows, 64 KiB of values, 11,000 bytes of rows JSON, and 15,000 bytes total JSON; values as text or null; password redacted
+    alt read succeeds
+      A-->>G: Reply<br/>columns · rows · row_count · truncated
+      G-->>C: 200 OK<br/>columns · rows · row_count · truncated
+    else refused, failed or no answer
+      A--xG: Reply (error) or timeout
+      G--xC: 422 SQL refusal or database.query_failed<br/>502 database.connect_failed · database.read_failed
+    end
+  else write (write is true)
+    Note over G: Claim server fence, start Operation<br/>database.write
+    %%> What it does:
+    %%> - records `slug`, `database`, and `mode: write` in `input`; never stores the SQL or owner password
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
-    alt read (write is false)
-      G->>A: Order database.read<br/>&lt;op&gt;.database.read.0 on orbit.agent.{node}.orders · mode query
-      %%> What it does:
-      %%> - publishes a sealed JetStream order with `driver`, server private `address`, `port`, owner login, `mode: "query"`, and `sql` (5-minute timeout)
-      Note over A: Check SQL rules<br/>1 statement · read allowlist · 16,384 bytes
-      %%> Refuses before connecting:
-      %%> - `validation.failed`, `database.sql_multiple_statements`, `database.write_required`, or `database.query_refused`
-      A->>PG: Run statement as owner login<br/>PG / MySQL TLS · READ ONLY · 25 s · rolled back
-      %%> Limits:
-      %%> - runs inside `BEGIN READ ONLY` (PostgreSQL) or `START TRANSACTION READ ONLY` with `max_execution_time = 25000` (MySQL over TLS), then rolls back
-      %%> - at most 500 rows, 64 KiB of values, 11,000 bytes of rows JSON, and 15,000 bytes total JSON; values as text or null; password redacted
-      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>columns · rows · row_count · truncated
-      %%> Failure:
-      %%> - SQL validation codes, `database.connect_failed`, `database.query_failed`, or 5-minute timeout
-    else write (write is true)
-      G->>A: Order database.write<br/>&lt;op&gt;.database.write.0 on orbit.agent.{node}.orders
-      %%> What it does:
-      %%> - publishes a sealed JetStream order with `driver`, server private `address`, `port`, owner login, and `sql` (5-minute timeout)
-      Note over A: Check SQL rules<br/>1 statement · 16,384 bytes
-      %%> Refuses before connecting:
-      %%> - `validation.failed` or `database.sql_multiple_statements`
-      A->>PG: Execute statement as owner login<br/>PG / MySQL TLS · 25 s timeout
-      %%> What it does:
-      %%> - executes the single statement on PostgreSQL or MySQL (TLS required) at the server's private address and returns only the affected row count
-      %% deviation: write receipt returns row_count and truncated: false without backend field — matches built handler
-      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>row_count · truncated: false
-      %%> Failure:
-      %%> - SQL validation codes, `database.connect_failed`, `database.query_failed`, or `database.write_outcome_unknown` (write may have committed)
-      %% not built yet: holding write fence and verifying session drain after database.write_outcome_unknown
-      opt outcome unconfirmed (being built)
-        Note over G,A: Hold write fence & verify session stopped (being built)
-        %%> Status:
-        %%> - being built: holding the write fence during recovery and confirming a running session stopped
-      end
+    G->>A: Order database.write<br/>&lt;op&gt;.database.write.0 on orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - publishes a sealed JetStream order with `driver`, server private `address`, `port`, owner login, and `sql` (5-minute timeout)
+    Note over A: Check SQL rules<br/>1 statement · 16,384 bytes
+    %%> Refuses before connecting:
+    %%> - `validation.failed` or `database.sql_multiple_statements`
+    A->>PG: Execute statement as owner login<br/>PG / MySQL TLS · 25 s timeout
+    %%> What it does:
+    %%> - executes the single statement on PostgreSQL or MySQL (TLS required) at the server's private address and returns only the affected row count
+    %% deviation: write receipt returns row_count and truncated: false without backend field — matches built handler
+    A-->>G: Receipt on orbit.agent.{node}.receipts<br/>row_count · truncated: false
+    %%> Failure:
+    %%> - SQL validation codes, `database.connect_failed`, `database.query_failed`, or `database.write_outcome_unknown` (write may have committed)
+    %% not built yet: holding write fence and verifying session drain after database.write_outcome_unknown
+    opt outcome unconfirmed (being built)
+      Note over G,A: Hold write fence & verify session stopped (being built)
+      %%> Status:
+      %%> - being built: holding the write fence during recovery and confirming a running session stopped
     end
     Note over G: Record Operation outcome<br/>succeeded or failed
     loop poll after poll_after_seconds until terminal

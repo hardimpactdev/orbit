@@ -12,13 +12,13 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Allow-list**: `kind` must be one of the 14 allow-listed debug actions:
+- **Allow-list**: `kind` must be one of the 13 allow-listed debug actions:
   - Diagnostics: `ping`
   - Databases: `database.import_read`
   - Instances: `instance.sleep`, `instance.wake`, `instance.activity`
   - Schedules: `schedule.enable`, `schedule.disable`, `schedule.run`
   - Firewall: `firewall.allow`, `firewall.deny`, `firewall.remove`, `firewall.list`
-  - Tools: `tool.scan`, `tool.manager_list`
+  - Tools: `tool.manager_list`
 - **Secret guard**: The Gateway stores `{"kind", "params"}` as the Operation's `input`. Before admitting the request, it checks the serialized payload with the shared redactor and refuses any payload that contains a password, token, key, or credential in a URL (`422 validation_failed`).
 - **Execution**:
   1. Validates `kind` against the allow-list and checks `params` for secrets (`422 validation_failed`).

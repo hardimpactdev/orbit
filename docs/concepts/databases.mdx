@@ -37,7 +37,7 @@ A **database server** is a managed PostgreSQL 18 server running in an isolated c
 
 Managed database servers never bind `0.0.0.0`, an IPv6 wildcard, or a node's public address. A server publishes only on its node's private address and, when the node hosts Instances, on the Instance bridge's address. Every Instance container's network ACL rejects the node's server ports until the Instance attaches a database on that server; the attachment adds one `allow` rule for it.
 
-On PostgreSQL servers, local sockets use `peer` authentication and every TCP connection requires SCRAM password authentication. Every SQL action (`database.create`, `database.destroy`, `database_user.create`, `database.read`, `database.write`, `database.import`, and the server TCP check) runs directly through `sqlx` over the server's published private address using credentials sealed in the action order; only `database_server.create`'s admin password reset uses peer auth on the container's local socket.
+On PostgreSQL servers, local sockets use `peer` authentication and every TCP connection requires SCRAM password authentication. Every SQL action (`database.create`, `database.destroy`, `database_user.create`, the database reads, `database.write`, `database.import`, and the server TCP check) runs directly through `sqlx` over the server's published private address using credentials sealed in the action order; only `database_server.create`'s admin password reset uses peer auth on the container's local socket.
 
 ### Safe removal
 
@@ -77,8 +77,8 @@ A **database** is an individual logical database hosted on a managed database se
 | [`database:test-pool:lease`](/api/database/test-pool-lease) | — | Lease one clean parallel test worker database slot (no password returned). |
 | [`database:test-pool:release`](/api/database/test-pool-release) | `database.test_pool_release` | Reset a leased test worker database on the server and return its slot. |
 | [`database:test-pool:cleanup`](/api/database/test-pool-cleanup) | `database.test_pool_cleanup` | Reset expired (or forced) leased test databases and reclaim their slots. |
-| [`database:tables`](/api/database/tables) | `database.read` | List a database's tables, or include each table's columns with `include=columns`. |
-| [`database:query`](/api/database/query) | `database.read` · `database.write` | Run one bounded read or write SQL statement as the database owner. |
+| [`database:tables`](/api/database/tables) | none (`200 OK`) | List a database's tables, or include each table's columns with `include=columns`. |
+| [`database:query`](/api/database/query) | none for a read (`200 OK`) · `database.write` | Run one bounded read or write SQL statement as the database owner. |
 | [`database:import`](/api/database/import) | `database.import` | Stream a plain or gzipped SQL dump into an empty database. |
 
 ## Inspecting, querying, and importing

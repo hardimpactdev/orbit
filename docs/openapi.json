@@ -8358,7 +8358,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database.read` Operation to list a database's tables. Pass `include=columns` to include each table's column definitions.",
+        "description": "Lists a database's tables, or with `include=columns` each table with its column definitions. The read is a call to the server node's agent over NATS request/reply and answers at once, with no Operation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -8373,18 +8373,94 @@
                 "columns"
               ]
             }
-          },
-          {
-            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {
-          "202": {
-            "description": "Accepted. Returns the `database.read` Operation.",
+          "200": {
+            "description": "The table names, or with `include=columns` each table with its columns.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OperationEnvelope"
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "tables"
+                          ],
+                          "properties": {
+                            "tables": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "tables"
+                          ],
+                          "properties": {
+                            "tables": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "name",
+                                  "columns"
+                                ],
+                                "properties": {
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "columns": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "required": [
+                                        "name",
+                                        "type",
+                                        "nullable",
+                                        "default",
+                                        "primary"
+                                      ],
+                                      "properties": {
+                                        "name": {
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "type": "string"
+                                        },
+                                        "nullable": {
+                                          "type": "boolean"
+                                        },
+                                        "default": {
+                                          "type": [
+                                            "string",
+                                            "null"
+                                          ]
+                                        },
+                                        "primary": {
+                                          "type": "boolean"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -8396,7 +8472,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy`, `database.connection_inactive`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`operation.target_busy`, `database.connection_inactive`, `database.server_inactive`, `database.node_role_missing`, or `database.node_offline`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8407,6 +8483,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "502": {
+            "description": "The agent could not read the database (`database.connect_failed`) or did not answer (`database.read_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "503": {
             "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
@@ -8428,7 +8514,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database.read` (or with `write` enabled, `database.write`) Operation. The Gateway checks only JSON shape and never stores the SQL; `orbit-agent` enforces all SQL rules.",
+        "description": "Runs one SQL statement as the database's owner login. A read (without `write`) is a call to the server node's agent over NATS request/reply and answers its rows at once, with no Operation. With `write` enabled it starts a `database.write` Operation. The Gateway checks only JSON shape and never stores the SQL; `orbit-agent` enforces all SQL rules.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -8483,8 +8569,58 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "A read's rows: at most 500, within the read limits.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "columns",
+                        "rows",
+                        "row_count",
+                        "truncated"
+                      ],
+                      "properties": {
+                        "columns": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "rows": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          }
+                        },
+                        "row_count": {
+                          "type": "integer"
+                        },
+                        "truncated": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
           "202": {
-            "description": "Accepted. Returns the `database.read` or `database.write` Operation.",
+            "description": "Accepted (`write` enabled). Returns the `database.write` Operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8510,7 +8646,24 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Validation failed (`validation.failed`), or the agent refused or failed the read (`database.sql_multiple_statements`, `database.write_required`, `database.query_refused`, `database.query_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The agent could not read the database (`database.connect_failed`) or did not answer (`database.read_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "503": {
             "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
@@ -15725,7 +15878,6 @@
           "firewall.deny",
           "firewall.remove",
           "firewall.list",
-          "tool.scan",
           "tool.manager_list"
         ],
         "description": "Allow-listed debug action kind accepted by `POST /api/v1/nodes/{node}/actions`."

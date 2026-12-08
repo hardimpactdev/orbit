@@ -1,7 +1,7 @@
 %% source: panel-old:target:charts/target/database/tables.mmd
 sequenceDiagram
   %% command: database:tables
-  %% kind: database.read
+  %% kind: database.tables
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -14,34 +14,28 @@ sequenceDiagram
   %%> - `GET /api/v1/database-connections/{database_connection}/tables` with bearer token
   %%> - optional `include=columns` to return each table with its columns (replaces `database:describe` and `database:schema`)
   %% deviation: bearer token auth (401) replaces WireGuard peer access check; guards check active/settled connection, active database role, online node, and recorded server private address
-  Note over G: Authorize connection<br/>admit database.read
+  Note over G: Authorize connection<br/>admit the read
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`); `include` is `columns` if set (`422 validation.failed`)
   %%> - connection, server, and node exist (`404 not_found`); engine is `pgsql` or `mysql` (Valkey `redis` returns `422 database.driver_unsupported`)
   %%> - connection settled (`409 operation.target_busy`) and `active` (`409 database.connection_inactive`)
   %%> - node has active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`); server has private address (`409 database.server_inactive`)
-  %%> - starts `database.read` Operation (`mode: tables` or `schema`, never stores the password)
+  %%> - no server Operation holds the server (`409 operation.target_busy`); the read takes no server fence and starts no Operation
   alt refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
-    %%> Failure:
-    %%> - starts no Operation
   else admitted
-    %% deviation: sealed NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) instead of plain NATS request/reply; agent dials PostgreSQL or MySQL (TLS) on server private address in READ ONLY tx (25 s)
-    G->>E: Order database.read<br/>&lt;op&gt;.database.read.0 on orbit.agent.{node}.orders
+    %% deviation: sealed NATS request/reply call on orbit.agent.{node}.rpc; agent dials PostgreSQL or MySQL (TLS) on server private address in READ ONLY tx (25 s)
+    G->>E: Call database.tables or database.schema<br/>orbit.agent.{node}.rpc
     %%> What it does:
-    %%> - publishes sealed JetStream order `database.read` (5-minute timeout) with `driver`, server private `address`, `port`, owner login, and `mode`
-    %%> - agent runs fixed PostgreSQL or MySQL (TLS) catalog query in a `READ ONLY` transaction (25 s timeout), rolls back, caps at 500 rows / 64 KiB values / 15,000 B JSON, redacts owner password, and journals receipt on `orbit.agent.{node}.receipts` (`database.connect_failed` or `database.query_failed` on error)
-    alt read ends during wait
-      %% not built yet: inline 200 wait when read finishes quickly (built handler always returns 202 Accepted immediately)
-      E-->>G: Return catalog result<br/>orbit.agent.{node}.receipts
-      G-->>C: 200 completed Operation<br/>result.tables (not built yet)
-    else admitted or still running
-      G-->>C: 202 Operation receipt<br/>Operation ID · poll_after_seconds
+    %%> - sends a sealed NATS request (5-minute timeout) with `driver`, server private `address`, `port` and owner login; nothing is stored
+    %%> - agent runs a fixed PostgreSQL or MySQL (TLS) catalog query in a `READ ONLY` transaction (25 s timeout), rolls back, caps at 500 rows / 64 KiB values / 15,000 B JSON and redacts the owner password
+    alt read succeeds
+      E-->>G: Reply with the catalog<br/>request's reply subject
+      G-->>C: 200 OK<br/>tables
       %%> Returns:
-      %%> - HTTP `202 Accepted` with the Operation record
-      %% not built yet: operation.updated event stream follow (caller currently polls operation:show)
-      Note over C: Follow operation.updated<br/>or read operation:show
-      %%> Tracking:
-      %%> - poll `operation:show` after `poll_after_seconds` until `succeeded` (`result.tables`) or `failed`
+      %%> - `{"data": {"tables": [...]}}`, names or tables with columns
+    else agent error or no answer
+      E--xG: Reply (error) or timeout
+      G--xC: 502 database.connect_failed · database.read_failed<br/>422 database.query_failed
     end
   end

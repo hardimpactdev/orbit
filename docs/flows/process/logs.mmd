@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard checks; direct SSH and Reverb viewer-lease lanes are replaced by orbit-agent over NATS JetStream and HTTP streaming
+  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard checks; direct SSH and Reverb viewer-lease lanes are replaced by orbit-agent over NATS request/reply and HTTP streaming
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
@@ -27,35 +27,35 @@ sequenceDiagram
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else bounded snapshot (node systemd or docker)
-    %% deviation: sealed NATS JetStream process.logs order (30 s timeout) replaces Orbit's Gateway-local / SSH read
-    GW->>A: Publish process.logs order<br/>orbit.agent.{node}.orders
+    %% deviation: sealed NATS request/reply process.logs call (30 s timeout) replaces Orbit's Gateway-local / SSH read
+    GW->>A: Call process.logs<br/>orbit.agent.{node}.rpc
     %%> What it does:
-    %%> - publishes a `process.logs` order on NATS JetStream (30 s timeout, with `runtime: "docker"` for Docker); starts no Operation
+    %%> - sends a sealed `process.logs` call as a NATS request (30 s timeout, with `runtime: "docker"` for Docker); starts no Operation and stores nothing
     A->>N: Read newest entries<br/>journalctl --reverse · Docker Engine API
     %%> Verifies unit marker (`X-Orbit-Process-ID`) or container labels (`process.not_found` if absent), reads newest entries, cuts any line at 256 KiB, and stops at 1 MiB.
     alt log read succeeds
       N-->>A: Log entries
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      A-->>GW: Reply (ok)<br/>request's reply subject
       Note over GW: Redact stored and retired secrets<br/>environment (8+ bytes) · shared patterns
       %%> Security:
       %%> - replaces stored and retired environment values of 8+ bytes, and for an Instance Process its Instance's `.env` values (excluding common Laravel setting keys), and shared secret patterns with `[REDACTED]`
       GW-->>C: 200 OK<br/>id · name · lines · logs
     else agent error or timeout
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Reply (error) or timeout<br/>request's reply subject
       GW--xC: 502 process.logs_failed<br/>agent error or timeout
     end
   else bounded snapshot (Instance container)
-    %% deviation: NATS JetStream process.logs order with instance_id replaces Orbit's direct SSH incus exec call
-    GW->>A: Publish process.logs order<br/>orbit.agent.{node}.orders · instance_id
+    %% deviation: NATS request/reply process.logs call with instance_id replaces Orbit's direct SSH incus exec call
+    GW->>A: Call process.logs<br/>orbit.agent.{node}.rpc · instance_id
     A->>N: Read container journal<br/>Incus exec · journalctl --reverse
     %%> Verifies the container exists and is running (`process.target_unavailable` if missing, `process.target_inactive` if frozen or stopped) and the unit carries `X-Orbit-Process-ID`, bounds `journalctl` to 25 s, and applies the same 256 KiB / 1 MiB limits.
     alt log read succeeds
       N-->>A: Container journal entries
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      A-->>GW: Reply (ok)<br/>request's reply subject
       Note over GW: Redact stored and retired secrets<br/>environment (8+ bytes) · shared patterns
       GW-->>C: 200 OK<br/>id · name · lines · logs
     else agent error or timeout
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Reply (error) or timeout<br/>request's reply subject
       GW--xC: 502 process.logs_failed<br/>agent error or timeout
     end
   else follow=true (live stream)

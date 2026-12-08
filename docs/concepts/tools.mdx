@@ -161,7 +161,6 @@ The Gateway sends these actions to the node's agent. Each result reports the ins
 | `tool.converge` | `{repositories: [{repository, packages}], tools: [Tool + id], removed_repositories: [name]}` | `{repositories: [{name, status: "ready" \| "failed" \| "removed", error_code?}], tools: [{id, ...result or status: "failed", error_code}], changed}` |
 | `tool.apt_repository_add` | `{repository, packages}` | `{name, status: "ready", key_changed, sources, packages}` |
 | `tool.apt_repository_remove` | `{name}` | `{name, status: "removed", removed: [file names]}` |
-| `tool.scan` | none | `{managers: [{manager, scan_state: "complete" \| "not_observed", scope, packages, ...}]}` |
 | `tool.manager_list` | none | `{managers: [{manager, state: "active" \| "uninstalled", scope, writes}]}` |
 
 A Tool in params:
