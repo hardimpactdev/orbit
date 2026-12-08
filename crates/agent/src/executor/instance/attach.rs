@@ -121,7 +121,7 @@ pub(super) fn converge(
 fn target(
     ctx: &Context,
     p: &Params,
-) -> Result<Option<(String, String, Option<release::Live>)>, String> {
+) -> Result<Option<(String, String, Option<release::Live>)>, orbit_proto::ActionError> {
     match p.flavor.as_deref() {
         None => Ok(Some((
             project(&ctx.roles),
@@ -130,14 +130,17 @@ fn target(
         ))),
         Some("production") => Ok(release::live(ctx, p.instance_id)?
             .map(|live| (live.project.clone(), live.name.clone(), Some(live)))),
-        Some(other) => Err(format!("params.flavor {other:?} is not production")),
+        Some(other) => Err(format!("params.flavor {other:?} is not production").into()),
     }
 }
 
 /// Params [`Params`]. Answers `{environment: {status, written, added, kept, unchanged, removed}, access, restarted}`:
 /// key names, never a value. `status` is `changed`, `unchanged`, or `deferred` for a production Instance with no
 /// release yet.
-pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn connection_environment(
+    ctx: &Context,
+    params: &Value,
+) -> Result<Value, orbit_proto::ActionError> {
     let p: Params = parse(params)?;
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
@@ -156,8 +159,9 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     let container =
         incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
     if container.status != "Running" {
-        return Err(format!(
-            "process.target_inactive: container {name} is not running"
+        return Err(orbit_proto::ActionError::coded(
+            "process.target_inactive",
+            format_args!("container {name} is not running"),
         ));
     }
 
@@ -608,7 +612,7 @@ mod tests {
                 "restarted": []})
         );
         let err = connection_environment(&ctx, &params("staging")).unwrap_err();
-        assert!(err.contains("params.flavor"), "{err}");
+        assert!(err.message().contains("params.flavor"), "{err}");
     }
 
     #[test]
@@ -620,13 +624,13 @@ mod tests {
                 "environment": {"set": [{"key": "DB_PASSWORD", "value": "s3cret\n"}]}, "access": {}}),
         )
         .unwrap_err();
-        assert!(!err.contains("s3cret"), "{err}");
+        assert!(!err.message().contains("s3cret"), "{err}");
         let err = connection_environment(
             &ctx,
             &json!({"instance_id": 1, "application": "/etc",
                 "environment": {"set": []}, "access": {}}),
         )
         .unwrap_err();
-        assert!(err.contains("inside the workspace"), "{err}");
+        assert!(err.message().contains("inside the workspace"), "{err}");
     }
 }

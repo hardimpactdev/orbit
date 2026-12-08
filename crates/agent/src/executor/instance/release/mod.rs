@@ -25,6 +25,8 @@ mod flow;
 mod node;
 mod stability;
 
+use orbit_proto::ActionError;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -163,7 +165,7 @@ fn digest(params: &Value) -> String {
     format!("{:x}", Sha256::digest(plan.to_string().as_bytes()))
 }
 
-fn release(ctx: &Context, params: &Value, action: flow::Action) -> Result<Value, String> {
+fn release(ctx: &Context, params: &Value, action: flow::Action) -> Result<Value, ActionError> {
     let p: ReleaseParams = parse(params)?;
     check(&p)?;
     let plan = flow::Plan {
@@ -189,12 +191,12 @@ fn release(ctx: &Context, params: &Value, action: flow::Action) -> Result<Value,
 }
 
 /// `instance.deploy` of a production Instance: a new release from preparation, switched in once it is ready.
-pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     release(ctx, params, flow::Action::Deploy)
 }
 
 /// `instance.rollback`: the retained `old` serves again; the rolled-away live becomes `old`.
-pub fn rollback(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn rollback(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     release(ctx, params, flow::Action::Rollback)
 }
 
@@ -214,7 +216,7 @@ pub struct Live {
 
 /// The live release container of production Instance `id`, or `None` when no release serves yet. Reads only until
 /// the Instance's release folder exists.
-pub fn live(ctx: &Context, id: u64) -> Result<Option<Live>, String> {
+pub fn live(ctx: &Context, id: u64) -> Result<Option<Live>, ActionError> {
     if !Paths::new(&ctx.roles, id).private.is_dir() {
         return Ok(None);
     }
@@ -229,7 +231,7 @@ pub fn live(ctx: &Context, id: u64) -> Result<Option<Live>, String> {
 
 /// The releases project and the container the live link of production Instance `id` names, without the release lock:
 /// a reader that only looks at the release. `None` when no release serves yet.
-pub fn live_name(ctx: &Context, id: u64) -> Result<Option<(String, String)>, String> {
+pub fn live_name(ctx: &Context, id: u64) -> Result<Option<(String, String)>, ActionError> {
     if !Paths::new(&ctx.roles, id).private.is_dir() {
         return Ok(None);
     }
@@ -237,7 +239,7 @@ pub fn live_name(ctx: &Context, id: u64) -> Result<Option<(String, String)>, Str
 }
 
 /// `instance.release_read`: Orbit's readback. Answers `{live, old, address, artifact}`.
-pub fn release_read(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn release_read(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: InstanceParams = parse(params)?;
     let mut node = Node::new(ctx, p.instance_id, None)?;
     let _lock = node.lock()?;
@@ -265,7 +267,7 @@ struct ProcessRef {
 /// `instance.release_environment`: Orbit's production `env:sync`. The live release gets the Gateway's `.env`, its
 /// configuration cache again when it has one, a web server reload and the restart of its running Processes in
 /// `restart`. Answers `{live, runtime, restarted}`.
-pub fn release_environment(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn release_environment(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: EnvironmentParams = parse(params)?;
     if p.flavor != "production" {
         return Err("params.flavor must be production".into());
@@ -288,7 +290,7 @@ pub fn release_environment(ctx: &Context, params: &Value) -> Result<Value, Strin
 
 /// `instance.create` of a production Instance: the shared volume and the Instance's folder. A repeat changes nothing.
 /// Its sites answer 503 until the first release switches them.
-pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: InstanceParams = parse(params)?;
     let paths = Paths::new(&ctx.roles, p.instance_id);
     let volume = node::ensure_volume(&ctx.roles, p.instance_id)?;
@@ -297,7 +299,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 /// `instance.destroy` of a production Instance: its containers, volume, mirror and node files.
-pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: InstanceParams = parse(params)?;
     if p.flavor.as_deref() != Some("production") {
         return Err("params.flavor must be production".into());

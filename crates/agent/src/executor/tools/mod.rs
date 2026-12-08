@@ -13,6 +13,8 @@ pub mod release;
 pub mod repository;
 pub mod reserved;
 
+use orbit_proto::ActionError;
+
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -162,8 +164,9 @@ impl ToolInput {
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String> {
-    T::deserialize(params).map_err(|e| format!("tool.invalid: invalid params: {e}"))
+fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, ActionError> {
+    T::deserialize(params)
+        .map_err(|e| ActionError::coded("tool.invalid", format_args!("invalid params: {e}")))
 }
 
 /// What restarts and checks a Tool's Processes after a write.
@@ -192,7 +195,7 @@ impl<'a> NodeChecks<'a> {
 impl Checks for NodeChecks<'_> {
     fn targets(&self, processes: &[Dependent]) -> Result<Vec<Box<dyn Checked + '_>>, ToolError> {
         super::processes::dependent_targets(self.ctx, processes)
-            .map_err(|e| ToolError::new("tool.invalid", e))
+            .map_err(|e| ToolError::new("tool.invalid", e.to_string()))
     }
     fn wait(&self) -> &dyn Wait {
         &self.clock
@@ -265,10 +268,10 @@ fn locked<T>(work: impl FnOnce() -> T) -> T {
 }
 
 /// Params [`ToolInput`]. Installs a new Tool's package.
-pub fn install_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn install_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let input: ToolInput = parse(params)?;
     if agent_install::is_agent(&input) {
-        return agent_install::write(ctx, &input).map_err(|e| e.to_string());
+        return agent_install::write(ctx, &input).map_err(ActionError::from);
     }
     let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
     locked(|| {
@@ -279,25 +282,25 @@ pub fn install_action(ctx: &Context, params: &Value) -> Result<Value, String> {
             true,
         )
     })
-    .map_err(|e| e.to_string())
+    .map_err(ActionError::from)
 }
 
 /// Params [`ToolInput`]. Updates an owned Tool to its pin or the manager's candidate.
-pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let input: ToolInput = parse(params)?;
     if agent_install::is_agent(&input) {
-        return agent_install::write(ctx, &input).map_err(|e| e.to_string());
+        return agent_install::write(ctx, &input).map_err(ActionError::from);
     }
     let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
     locked(|| write(&node_apt(ctx, &system, &checks), Kind::Update, &input, true))
-        .map_err(|e| e.to_string())
+        .map_err(ActionError::from)
 }
 
 /// Params [`ToolInput`], with `repository_packages` the owned members that stay. Removes an owned Tool's package.
-pub fn remove_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn remove_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let input: ToolInput = parse(params)?;
     let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
-    locked(|| remove(&node_apt(ctx, &system, &checks), &input)).map_err(|e| e.to_string())
+    locked(|| remove(&node_apt(ctx, &system, &checks), &input)).map_err(ActionError::from)
 }
 
 #[derive(Debug, Deserialize)]
@@ -309,14 +312,14 @@ pub struct RepositoryInput {
 }
 
 /// Params [`RepositoryInput`]. Publishes a signed apt repository.
-pub fn apt_repository_add_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn apt_repository_add_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let input: RepositoryInput = parse(params)?;
     if !input.packages.iter().all(|p| valid_package(p)) {
-        return Err(ToolError::new("tool.package_invalid", "packages").to_string());
+        return Err(ToolError::new("tool.package_invalid", "packages").into());
     }
     let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
     locked(|| node_apt(ctx, &system, &checks).publish(&input.repository, &input.packages))
-        .map_err(|e| e.to_string())
+        .map_err(ActionError::from)
 }
 
 #[derive(Debug, Deserialize)]
@@ -325,10 +328,10 @@ pub struct RemoveRepositoryInput {
 }
 
 /// Params `{"name"}`. Removes a repository's source, keyring, preference and login.
-pub fn apt_repository_remove_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn apt_repository_remove_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let input: RemoveRepositoryInput = parse(params)?;
     let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
-    locked(|| node_apt(ctx, &system, &checks).unpublish(&input.name)).map_err(|e| e.to_string())
+    locked(|| node_apt(ctx, &system, &checks).unpublish(&input.name)).map_err(ActionError::from)
 }
 
 #[derive(Debug, Deserialize)]
@@ -344,7 +347,7 @@ pub struct ConvergeInput {
 /// Params [`ConvergeInput`]. Publishes each repository, then makes each registered Tool match, then removes each named
 /// repository. Each part is judged on its own; the action fails only on input outside its shape. The agent Tool comes
 /// last, so its swap, which starts after the answer, never cuts another Tool's write; its result is last in `tools`.
-pub fn converge_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn converge_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let mut input: ConvergeInput = parse(params)?;
     let (agents, tools) = input
         .tools
@@ -735,3 +738,9 @@ pub fn remove<S: System>(apt: &Apt<'_, S>, input: &ToolInput) -> Result<Value, T
 
 #[cfg(test)]
 mod tests;
+
+impl From<ToolError> for ActionError {
+    fn from(error: ToolError) -> Self {
+        Self::from_parts(error.to_string(), Some(error.code.into()), None)
+    }
+}

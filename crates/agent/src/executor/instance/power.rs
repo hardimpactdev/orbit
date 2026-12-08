@@ -95,16 +95,13 @@ struct SleepParams {
 }
 
 /// Params [`SleepParams`]. Answers the sleep receipt: `{sleep: "frozen"|"stopped", plan, reason, processes, ...}`.
-pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     let p: SleepParams = parse(params)?;
     let id = checked_id(p.instance_id)?;
     let power = power(&ctx.roles)?;
     locked(power, &id, || {
         if !power.target_exists(&id) {
-            return Err(format!(
-                "container {} not found",
-                container_name(p.instance_id)
-            ));
+            return Err(format!("container {} not found", container_name(p.instance_id)).into());
         }
         if let Some(ip) = &p.address {
             super::pin_address(&project(&ctx.roles), &container_name(p.instance_id), ip)?;
@@ -126,15 +123,22 @@ fn sleep_with(
     freeze: impl FnOnce() -> std::io::Result<orbit_power::Receipt>,
     running: impl FnOnce() -> bool,
     back: impl FnOnce() -> Result<(), String>,
-) -> Result<Value, String> {
+) -> Result<Value, orbit_proto::ActionError> {
     to_wake()?;
     match freeze() {
-        Ok(receipt) => serde_json::to_value(receipt).map_err(|e| e.to_string()),
+        Ok(receipt) => serde_json::to_value(receipt).map_err(|e| e.to_string().into()),
         Err(error) => {
             if running() {
                 back()?;
             }
-            Err(error.to_string())
+            let failure = orbit_proto::ActionError::from(error.to_string());
+            if error
+                .get_ref()
+                .is_some_and(|source| source.is::<orbit_power::IncompleteSleep>())
+            {
+                return Err(failure.with_code(orbit_power::SLEEP_INCOMPLETE));
+            }
+            Err(failure)
         }
     }
 }
@@ -606,7 +610,7 @@ mod tests {
                 },
             )
             .unwrap_err();
-            assert_eq!(error, "instance.container_freeze_failed");
+            assert_eq!(error.message(), "instance.container_freeze_failed");
             assert_eq!(events.borrow().contains(&"back"), swapped_back);
         }
         // A swap that failed leaves the container untouched.
@@ -617,7 +621,7 @@ mod tests {
             || Ok(()),
         )
         .unwrap_err();
-        assert_eq!(error, "caddy.admin_unreachable");
+        assert_eq!(error.message(), "caddy.admin_unreachable");
     }
 
     #[test]

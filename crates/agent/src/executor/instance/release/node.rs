@@ -5,6 +5,8 @@
 //! `release-container.py` (`candidate`, `wake`, `rest`, `resume`, `retire`, `address`) and `instance-release-guest.py`
 //! (`checkout`, `links`, `digest`).
 
+use orbit_proto::ActionError;
+
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -70,49 +72,51 @@ impl Paths {
         Self { root, private }
     }
 
-    fn make(&self) -> Result<(), String> {
+    fn make(&self) -> Result<(), ActionError> {
         make_dir(self.root.parent().ok_or("no production folder")?, 0o755)?;
         make_dir(&self.root, 0o755)?;
         make_dir(&self.private, 0o700)
     }
 
     /// Makes the Instance's folders. A repeat changes nothing.
-    pub fn ensure(&self) -> Result<String, String> {
+    pub fn ensure(&self) -> Result<String, ActionError> {
         self.make()?;
         Ok(self.root.display().to_string())
     }
 }
 
-fn make_dir(path: &Path, mode: u32) -> Result<(), String> {
+fn make_dir(path: &Path, mode: u32) -> Result<(), ActionError> {
     match fs::create_dir(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("create {}: {e}", path.display())),
+        Err(e) => return Err(format!("create {}: {e}", path.display()).into()),
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))
+    Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod {}: {e}", path.display()))?)
 }
 
 /// Replaces `path` whole through a candidate only this write creates (see [`orbit_host::file_publish`]).
-fn atomic(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
-    orbit_host::file_publish(path, content, orbit_host::FileMode { owner: None, mode })
-        .map_err(|e| format!("replace {}: {e}", path.display()))
+fn atomic(path: &Path, content: &[u8], mode: u32) -> Result<(), ActionError> {
+    Ok(
+        orbit_host::file_publish(path, content, orbit_host::FileMode { owner: None, mode })
+            .map_err(|e| format!("replace {}: {e}", path.display()))?,
+    )
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ActionError> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
-            format!(
-                "deployment.selection_invalid: {} is not readable: {e}",
-                path.display()
+            ActionError::coded(
+                "deployment.selection_invalid",
+                format_args!("{} is not readable: {e}", path.display()),
             )
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("read {}: {e}", path.display())),
+        Err(e) => Err(format!("read {}: {e}", path.display()).into()),
     }
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ActionError> {
     let mut text = serde_json::to_string(value).map_err(|e| e.to_string())?;
     text.push('\n');
     atomic(path, text.as_bytes(), 0o600)
@@ -121,7 +125,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 /// An exclusive `flock` held until the guard drops ([`orbit_host::FileLock`]).
 pub type Lock = orbit_host::FileLock;
 
-fn lock(path: &Path) -> Result<Lock, String> {
+fn lock(path: &Path) -> Result<Lock, ActionError> {
     let path_str = path
         .to_str()
         .ok_or_else(|| format!("lock path {} is not UTF-8", path.display()))?;
@@ -131,8 +135,11 @@ fn lock(path: &Path) -> Result<Lock, String> {
         orbit_proto::release_limits::LOCK,
     )
     .map_err(|f| match f.code {
-        "host.lock_busy" => "deployment.resource_busy: another release holds the Instance".into(),
-        _ => format!("lock {path_str}: {f}"),
+        "host.lock_busy" => ActionError::coded(
+            "deployment.resource_busy",
+            "another release holds the Instance",
+        ),
+        _ => format!("lock {path_str}: {f}").into(),
     })
 }
 
@@ -141,7 +148,7 @@ fn local(socket: Option<&str>) -> orbit_incus::Local {
 }
 
 /// Lists the container names in `project` through `GET /1.0/instances?project=<project>`.
-fn list_containers(socket: Option<&str>, project: &str) -> Result<Vec<String>, String> {
+fn list_containers(socket: Option<&str>, project: &str) -> Result<Vec<String>, ActionError> {
     let url = format!("/1.0/instances?project={project}");
     let listed: Vec<String> = local(socket)
         .query(&url, Instant::now() + Duration::from_secs(60))
@@ -162,13 +169,18 @@ fn list_containers(socket: Option<&str>, project: &str) -> Result<Vec<String>, S
 }
 
 /// Reads storage pool space resources through `GET /1.0/storage-pools/<pool>/resources`.
-fn pool_resources(socket: Option<&str>, pool: &str) -> Result<Value, String> {
+fn pool_resources(socket: Option<&str>, pool: &str) -> Result<Value, ActionError> {
     local(socket)
         .query(
             &format!("/1.0/storage-pools/{pool}/resources"),
             Instant::now() + Duration::from_secs(30),
         )
-        .map_err(|f| format!("deployment.node_capacity: {}", incus::incus_error(f)))
+        .map_err(|f| {
+            ActionError::coded(
+                "deployment.node_capacity",
+                format_args!("{}", incus::incus_error(f)),
+            )
+        })
 }
 
 /// Ensures the given configuration keys on `name` through [`orbit_incus::config_ensure`].
@@ -177,7 +189,7 @@ fn config_ensure_pairs(
     project: &str,
     name: &str,
     pairs: &[(&str, &str)],
-) -> Result<(), String> {
+) -> Result<(), ActionError> {
     let order = ConfigRequest {
         project: project.into(),
         instance: name.into(),
@@ -188,9 +200,9 @@ fn config_ensure_pairs(
             .map(|(key, value)| ((*key).into(), (*value).into()))
             .collect(),
     };
-    orbit_incus::config_ensure(&order)
+    Ok(orbit_incus::config_ensure(&order)
         .map(drop)
-        .map_err(incus::incus_error)
+        .map_err(incus::incus_error)?)
 }
 
 /// Ensures the preparation container exists, holds its release identity keys (`boot.autostart`, `target`, `role`,
@@ -202,8 +214,8 @@ fn ensure_preparation_container(
     pool: &str,
     id: u64,
     op: &str,
-    create_missing: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    create_missing: impl FnOnce() -> Result<(), ActionError>,
+) -> Result<(), ActionError> {
     let prep = prep_name(id);
     let read = orbit_incus::instance_read(&InstanceQuery {
         socket: Socket::from(socket),
@@ -235,7 +247,7 @@ fn attach_shared(
     name: &str,
     pool: &str,
     volume: &str,
-) -> Result<(), String> {
+) -> Result<(), ActionError> {
     let order = DeviceRequest {
         project: project.into(),
         instance: name.into(),
@@ -255,23 +267,29 @@ fn attach_shared(
         ),
         ..DeviceRequest::default()
     };
-    orbit_incus::device_ensure(&order)
+    Ok(orbit_incus::device_ensure(&order)
         .map(drop)
-        .map_err(incus::incus_error)
+        .map_err(incus::incus_error)?)
 }
 
 /// Reserves `ip` on the release's `eth0` ([`incus::pin_address`]). Refuses if a different IP is already
 /// pinned.
-fn pin_address(socket: Option<&str>, project: &str, name: &str, ip: &str) -> Result<(), String> {
+fn pin_address(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+    ip: &str,
+) -> Result<(), ActionError> {
     match incus::pin_address(socket, project, name, ip)? {
         None => Ok(()),
-        Some(_) => Err("release.container_address_changed".into()),
+        Some(_) => Err(ActionError::from("release.container_address_changed")
+            .with_code("release.container_address_changed")),
     }
 }
 
 /// Gracefully stops `name`, falling back to a forced stop if the guest ignores shutdown, and verifies it reads back
 /// stopped ([`orbit_incus::instance_ensure`]).
-fn stop_release(socket: Option<&str>, project: &str, name: &str) -> Result<(), String> {
+fn stop_release(socket: Option<&str>, project: &str, name: &str) -> Result<(), ActionError> {
     let order = InstanceRequest {
         socket: Socket::from(socket),
         ..InstanceRequest::new(project, name, 180, InstanceState::Stopped)
@@ -280,14 +298,15 @@ fn stop_release(socket: Option<&str>, project: &str, name: &str) -> Result<(), S
     orbit_incus::instance_ensure(&order)
         .map(drop)
         .map_err(|f| match f.code {
-            "incus.readback_mismatch" => "release.container_not_stopped".to_owned(),
-            _ => incus::incus_error(f),
+            "incus.readback_mismatch" => ActionError::from("release.container_not_stopped")
+                .with_code("release.container_not_stopped"),
+            _ => ActionError::from_parts(f.to_string(), Some(f.code.into()), None),
         })
 }
 
 /// Deletes a release container through `orbit-incus`: stops it if running, detaches its `shared` volume device
 /// (`orbit-incus` refuses to delete an instance while a custom volume is attached), then deletes it.
-fn delete_container(socket: Option<&str>, project: &str, name: &str) -> Result<(), String> {
+fn delete_container(socket: Option<&str>, project: &str, name: &str) -> Result<(), ActionError> {
     let read = orbit_incus::instance_read(&InstanceQuery {
         socket: Socket::from(socket),
         ..InstanceQuery::new(project, name, 30).map_err(incus::incus_error)?
@@ -315,18 +334,18 @@ fn delete_container(socket: Option<&str>, project: &str, name: &str) -> Result<(
         ..DeviceRequest::default()
     })
     .map_err(incus::incus_error)?;
-    orbit_incus::instance_ensure(&InstanceRequest {
+    Ok(orbit_incus::instance_ensure(&InstanceRequest {
         socket: Socket::from(socket),
         force: true,
         ..InstanceRequest::new(project, name, 300, InstanceState::Absent)
             .map_err(incus::incus_error)?
     })
     .map(drop)
-    .map_err(incus::incus_error)
+    .map_err(incus::incus_error)?)
 }
 
 /// Makes the Instance's custom volume on the releases pool, once. Answers its name.
-pub fn ensure_volume(s: &Settings, id: u64) -> Result<String, String> {
+pub fn ensure_volume(s: &Settings, id: u64) -> Result<String, ActionError> {
     let name = volume_name(id);
     orbit_incus::volume_ensure(&VolumeRequest {
         project: project(s),
@@ -340,7 +359,7 @@ pub fn ensure_volume(s: &Settings, id: u64) -> Result<String, String> {
 }
 
 /// Every release container, the Instance's own ACL, the volume, the mirror and the node's files of the Instance.
-pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
+pub fn destroy(s: &Settings, id: u64) -> Result<Value, ActionError> {
     let project = project(s);
     let release = format!("instance-{id}-");
     let mut removed = Vec::new();
@@ -383,7 +402,7 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
         match fs::remove_dir_all(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("remove {}: {e}", dir.display())),
+            Err(e) => return Err(format!("remove {}: {e}", dir.display()).into()),
         }
     }
     Ok(json!({"removed": removed, "volume": volume}))
@@ -396,21 +415,26 @@ fn mirror(s: &Settings, id: u64) -> String {
 /// `instance.capacity_read`: the node's free memory and pool space and what its release containers really hold, for the
 /// Gateway's capacity check. A running container's memory is its cgroup's charge less its file cache, plus its swap; a
 /// stopped one holds none.
-pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let id = params["instance_id"]
         .as_u64()
         .filter(|i| *i > 0)
         .ok_or("params.instance_id is required")?;
     let s = &ctx.roles;
     let meminfo = fs::read_to_string("/proc/meminfo")
-        .map_err(|e| format!("deployment.node_capacity: {e}"))?;
-    let field = |key: &str| -> Result<u64, String> {
+        .map_err(|e| ActionError::coded("deployment.node_capacity", format_args!("{e}")))?;
+    let field = |key: &str| -> Result<u64, ActionError> {
         meminfo
             .lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
             .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
             .map(|kb| kb * 1024)
-            .ok_or_else(|| format!("deployment.node_capacity: no {key} in /proc/meminfo"))
+            .ok_or_else(|| {
+                ActionError::coded(
+                    "deployment.node_capacity",
+                    format_args!("no {key} in /proc/meminfo"),
+                )
+            })
     };
     let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
     let pool = instances::pool(s, FLAVOR);
@@ -419,7 +443,7 @@ pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
         read_json(&Paths::new(s, id).private.join("inventory.json"))?.unwrap_or_default();
     let project = project(s);
 
-    let measure = |name: &str| -> Result<Value, String> {
+    let measure = |name: &str| -> Result<Value, ActionError> {
         let Some(c) = incus::instance(&project, name)? else {
             return Ok(Value::Null);
         };
@@ -429,8 +453,12 @@ pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
         let group = format!("/sys/fs/cgroup/lxc.payload.{project}_{name}");
         let read =
             |f: &str| fs::read_to_string(format!("{group}/{f}")).map_err(|e| format!("{f}: {e}"));
-        let stat = read("memory.stat")
-            .map_err(|e| format!("deployment.node_capacity: cannot measure {name}: {e}"))?;
+        let stat = read("memory.stat").map_err(|e| {
+            ActionError::coded(
+                "deployment.node_capacity",
+                format_args!("cannot measure {name}: {e}"),
+            )
+        })?;
         let stat_of = |k: &str| {
             stat.lines()
                 .find_map(|l| {
@@ -445,7 +473,12 @@ pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
         let current: u64 = read("memory.current")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .ok_or_else(|| format!("deployment.node_capacity: cannot measure {name}"))?;
+            .ok_or_else(|| {
+                ActionError::coded(
+                    "deployment.node_capacity",
+                    format_args!("cannot measure {name}"),
+                )
+            })?;
         let swap: u64 = read("memory.swap.current")
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -486,7 +519,11 @@ pub struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
-    pub fn new(ctx: &'a Context, id: u64, plan: Option<&'a ReleaseParams>) -> Result<Self, String> {
+    pub fn new(
+        ctx: &'a Context,
+        id: u64,
+        plan: Option<&'a ReleaseParams>,
+    ) -> Result<Self, ActionError> {
         let paths = Paths::new(&ctx.roles, id);
         paths.make()?;
         Ok(Self {
@@ -499,14 +536,14 @@ impl<'a> Node<'a> {
     }
 
     /// The releases project and the container the live link names.
-    pub fn live_container(&mut self) -> Result<Option<(String, String)>, String> {
+    pub fn live_container(&mut self) -> Result<Option<(String, String)>, ActionError> {
         Ok(self
             .live_link()?
             .map(|sha| (self.project.clone(), format!("instance-{}-{sha}", self.id))))
     }
 
     /// The Instance's release lock (`.release/lock`), held for the whole action.
-    pub fn lock(&self) -> Result<Lock, String> {
+    pub fn lock(&self) -> Result<Lock, ActionError> {
         lock(&self.paths.private.join("lock"))
     }
 
@@ -514,7 +551,7 @@ impl<'a> Node<'a> {
         &self.ctx.roles
     }
 
-    fn plan(&self) -> Result<&'a ReleaseParams, String> {
+    fn plan(&self) -> Result<&'a ReleaseParams, ActionError> {
         self.plan
             .ok_or_else(|| "this action has no release plan".into())
     }
@@ -527,11 +564,11 @@ impl<'a> Node<'a> {
         release_name(self.id, sha)
     }
 
-    fn sha(&self) -> Result<&'a str, String> {
+    fn sha(&self) -> Result<&'a str, ActionError> {
         Ok(&self.plan()?.commit)
     }
 
-    fn operation(&self) -> Result<&'a str, String> {
+    fn operation(&self) -> Result<&'a str, ActionError> {
         Ok(&self.plan()?.operation)
     }
 
@@ -552,15 +589,19 @@ impl<'a> Node<'a> {
         application: &str,
         environment: &str,
         restart: &[String],
-    ) -> Result<Value, String> {
+    ) -> Result<Value, ActionError> {
         use orbit_proto::release_limits as limits;
-        let failed = |stage| format!("env.runtime_refresh_failed: {stage}");
+        let failed =
+            |stage| ActionError::coded("env.runtime_refresh_failed", format_args!("{stage}"));
         let live = Releases::inventory(self)?
             .live
             .ok_or_else(|| failed("the Instance has no live release"))?;
         let name = self.name(&live);
         if self.status(&name)?.as_deref() != Some("Running") {
-            return Err("process.target_inactive: the live release is not running".into());
+            return Err(ActionError::coded(
+                "process.target_inactive",
+                "the live release is not running",
+            ));
         }
         let client = Local::default();
         incus::publish_release_env(
@@ -620,7 +661,12 @@ impl<'a> Node<'a> {
                 limits::UNIT_RESTART.as_secs(),
                 &["systemctl", "restart", unit],
             )
-            .map_err(|_| format!("env.runtime_refresh_failed: cannot restart {unit}"))?;
+            .map_err(|_| {
+                ActionError::coded(
+                    "env.runtime_refresh_failed",
+                    format_args!("cannot restart {unit}"),
+                )
+            })?;
             restarted.push(unit.clone());
         }
         Ok(json!({
@@ -630,28 +676,34 @@ impl<'a> Node<'a> {
         }))
     }
 
-    fn sh(&self, name: &str, secs: u64, script: &str, args: &[&str]) -> Result<String, String> {
+    fn sh(
+        &self,
+        name: &str,
+        secs: u64,
+        script: &str,
+        args: &[&str],
+    ) -> Result<String, ActionError> {
         let mut argv = vec!["bash", "-euc", script, "bash"];
         argv.extend_from_slice(args);
-        exec(&self.project, name, secs, &argv)
+        Ok(exec(&self.project, name, secs, &argv)?)
     }
 
-    fn config_set(&self, name: &str, pairs: &[(&str, &str)]) -> Result<(), String> {
+    fn config_set(&self, name: &str, pairs: &[(&str, &str)]) -> Result<(), ActionError> {
         config_ensure_pairs(None, &self.project, name, pairs)
     }
 
-    fn status(&self, name: &str) -> Result<Option<String>, String> {
+    fn status(&self, name: &str) -> Result<Option<String>, ActionError> {
         Ok(incus::instance(&self.project, name)?.map(|c| c.status))
     }
 
     /// Starts `name` (masking `systemd-networkd-wait-online.service` if stopped) and waits for its systemd; `degraded` counts as up.
-    fn start(&self, name: &str) -> Result<(), String> {
-        start_container(&self.project, name, None)
+    fn start(&self, name: &str) -> Result<(), ActionError> {
+        Ok(start_container(&self.project, name, None)?)
     }
 
     /// The `.env`, FrankenPHP's configuration and unit, the Processes and the Schedules' timers (installed stopped and
     /// disabled) in `name`. Answers the units and whether each runs in the live release.
-    fn install(&self, name: &str) -> Result<Vec<Unit>, String> {
+    fn install(&self, name: &str) -> Result<Vec<Unit>, ActionError> {
         let p = self.plan()?;
         let s = self.s();
         // The attachments' access first, so the release reaches its servers once `.env` names them.
@@ -724,7 +776,7 @@ impl<'a> Node<'a> {
 
     /// Brings `sha` from the node's mirror into preparation's workspace, as Orbit's guest checkout: fresh index, every
     /// untracked file but the warm dependency folders gone, a hard reset to the commit.
-    fn checkout(&self, sha: &str) -> Result<(), String> {
+    fn checkout(&self, sha: &str) -> Result<(), ActionError> {
         let p = self.plan()?;
         let mirror = mirror(self.s(), self.id);
         let head = fetch(
@@ -734,13 +786,16 @@ impl<'a> Node<'a> {
             true,
             p.source_token.as_deref(),
         )
-        .map_err(|e| format!("deployment.fetch_failed: {e}"))?
+        .map_err(|e| ActionError::coded("deployment.fetch_failed", format_args!("{e}")))?
         .ok_or("the origin has no such branch")?;
         let refname = format!("refs/heads/{}", p.branch);
         if !mirror_has_first_parent(&mirror, &p.branch, sha)? {
-            return Err(format!(
-                "deployment.commit_not_on_branch: {sha} is not on {}'s first-parent chain (head {head})",
-                p.branch
+            return Err(ActionError::coded(
+                "deployment.commit_not_on_branch",
+                format_args!(
+                    "{sha} is not on {}'s first-parent chain (head {head})",
+                    p.branch
+                ),
             ));
         }
         let prep = self.prep();
@@ -778,13 +833,14 @@ test "$(git rev-parse HEAD)" = "$2""#;
             &["bash", "-euc", script, "bash", &p.branch, sha],
         );
         incus::remove_file(&self.project, &prep, "/tmp/release.bundle")?;
-        done.map(drop)
-            .map_err(|e| format!("deployment.step_failed: checkout: {e}"))
+        done.map(drop).map_err(|e| {
+            ActionError::coded("deployment.step_failed", format_args!("checkout: {e}"))
+        })
     }
 
     /// Each shared path becomes a link into the volume, seeded once from the checkout; a Laravel application with a
     /// shared `storage` gets `public/storage`, as Orbit's `link_public_storage`.
-    fn shared_links(&self) -> Result<(), String> {
+    fn shared_links(&self) -> Result<(), ActionError> {
         let p = self.plan()?;
         let script = r#"app=$1; shift
 install -d -o agent -g www-data -m 2770 /srv/shared
@@ -806,7 +862,7 @@ fi"#;
 
     /// Probes the release at `address` with each Route's `Host` until three rounds in a row answer an exact 200, within
     /// 60 seconds and 5 seconds per request (Orbit's readiness probe, through [`orbit_host::probe`]).
-    fn probe(&self, address: &str) -> Result<(), String> {
+    fn probe(&self, address: &str) -> Result<(), ActionError> {
         let p = self.plan()?;
         probe_ready(
             &orbit_host::NodeSystem::new(),
@@ -881,7 +937,7 @@ fn probe_ready(
     health_path: &str,
     routes: &[super::RouteSpec],
     window: Duration,
-) -> Result<(), String> {
+) -> Result<(), ActionError> {
     let deadline = system.now() + window;
     let mut streak = 0;
     let mut last = String::new();
@@ -912,8 +968,9 @@ fn probe_ready(
         }
         system.sleep(Duration::from_millis(if round { 200 } else { 1000 }).min(left));
     }
-    Err(format!(
-        "deployment.not_ready: the candidate gave no three exact 200s within 60s ({last})"
+    Err(ActionError::coded(
+        "deployment.not_ready",
+        format_args!("the candidate gave no three exact 200s within 60s ({last})"),
     ))
 }
 
@@ -925,14 +982,14 @@ fn probe_public(
     health_path: &str,
     ca: Option<&str>,
     window: Duration,
-) -> Result<(), String> {
+) -> Result<(), ActionError> {
     let deadline = system.now() + window;
     for r in routes {
         let route_ca = if r.publication == "private" {
             let Some(root) = ca else {
-                return Err(format!(
-                    "deployment.not_ready: {} answered 000 through Caddy",
-                    r.domain
+                return Err(ActionError::coded(
+                    "deployment.not_ready",
+                    format_args!("{} answered 000 through Caddy", r.domain),
                 ));
             };
             Some(root)
@@ -945,9 +1002,9 @@ fn probe_public(
                 u64::try_from(deadline.saturating_duration_since(system.now()).as_millis())
                     .unwrap_or(u64::MAX);
             if left_ms == 0 {
-                return Err(format!(
-                    "deployment.not_ready: {} did not answer 200 through Caddy ({last})",
-                    r.domain
+                return Err(ActionError::coded(
+                    "deployment.not_ready",
+                    format_args!("{} did not answer 200 through Caddy ({last})", r.domain),
                 ));
             }
             let order = public_probe_order(
@@ -964,9 +1021,9 @@ fn probe_public(
             }
             let left = deadline.saturating_duration_since(system.now());
             if left.is_zero() {
-                return Err(format!(
-                    "deployment.not_ready: {} did not answer 200 through Caddy ({last})",
-                    r.domain
+                return Err(ActionError::coded(
+                    "deployment.not_ready",
+                    format_args!("{} did not answer 200 through Caddy ({last})", r.domain),
                 ));
             }
             system.sleep(Duration::from_secs(1).min(left));
@@ -982,13 +1039,16 @@ fn observe_public_statuses(
     port: u16,
     health_path: &str,
     ca: Option<&str>,
-) -> Result<Vec<u16>, String> {
+) -> Result<Vec<u16>, ActionError> {
     routes
         .iter()
         .map(|r| {
             let route_ca = if r.publication == "private" {
                 let Some(root) = ca else {
-                    return Err(format!("deployment.not_ready: cannot observe {}", r.domain));
+                    return Err(ActionError::coded(
+                        "deployment.not_ready",
+                        format_args!("cannot observe {}", r.domain),
+                    ));
                 };
                 Some(root)
             } else {
@@ -1004,29 +1064,34 @@ fn observe_public_statuses(
             );
             orbit_host::probe_status(system, &order)
                 .map(|response| response.status)
-                .map_err(|_| format!("deployment.not_ready: cannot observe {}", r.domain))
+                .map_err(|_| {
+                    ActionError::coded(
+                        "deployment.not_ready",
+                        format_args!("cannot observe {}", r.domain),
+                    )
+                })
         })
         .collect()
 }
 
 impl Releases for Node<'_> {
-    fn journal(&mut self) -> Result<Option<Journal>, String> {
+    fn journal(&mut self) -> Result<Option<Journal>, ActionError> {
         read_json(&self.paths.private.join("operation.json"))
     }
 
-    fn save_journal(&mut self, j: &Journal) -> Result<(), String> {
+    fn save_journal(&mut self, j: &Journal) -> Result<(), ActionError> {
         write_json(&self.paths.private.join("operation.json"), j)
     }
 
-    fn inventory(&mut self) -> Result<Inventory, String> {
+    fn inventory(&mut self) -> Result<Inventory, ActionError> {
         Ok(read_json(&self.paths.private.join("inventory.json"))?.unwrap_or_default())
     }
 
-    fn save_inventory(&mut self, inventory: &Inventory) -> Result<(), String> {
+    fn save_inventory(&mut self, inventory: &Inventory) -> Result<(), ActionError> {
         write_json(&self.paths.private.join("inventory.json"), inventory)
     }
 
-    fn live_link(&mut self) -> Result<Option<String>, String> {
+    fn live_link(&mut self) -> Result<Option<String>, ActionError> {
         let link = self.paths.root.join("live");
         match fs::read_link(&link) {
             Ok(target) => {
@@ -1036,18 +1101,22 @@ impl Releases for Node<'_> {
                     .strip_prefix(&prefix)
                     .map(|sha| Some(sha.to_owned()))
                     .ok_or_else(|| {
-                        "deployment.selection_invalid: the live link names another Instance".into()
+                        ActionError::coded(
+                            "deployment.selection_invalid",
+                            "the live link names another Instance",
+                        )
                     })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) if link.exists() => {
-                Err("deployment.selection_invalid: live is not a link".into())
-            }
-            Err(e) => Err(format!("read the live link: {e}")),
+            Err(_) if link.exists() => Err(ActionError::coded(
+                "deployment.selection_invalid",
+                "live is not a link",
+            )),
+            Err(e) => Err(format!("read the live link: {e}").into()),
         }
     }
 
-    fn upstream(&mut self) -> Result<Option<String>, String> {
+    fn upstream(&mut self) -> Result<Option<String>, ActionError> {
         let caddy = crate::caddy::node(self.s());
         Ok(crate::caddy::block_on(caddy.release(self.id))??.map(|d| d.address))
     }
@@ -1056,32 +1125,32 @@ impl Releases for Node<'_> {
         format!("{address}:{}", render::WEB_PORT)
     }
 
-    fn record(&mut self, sha: &str) -> Result<Option<Record>, String> {
+    fn record(&mut self, sha: &str) -> Result<Option<Record>, ActionError> {
         read_json(&self.record_path(sha))
     }
 
-    fn save_record(&mut self, sha: &str, record: &Record) -> Result<(), String> {
+    fn save_record(&mut self, sha: &str, record: &Record) -> Result<(), ActionError> {
         write_json(&self.record_path(sha), record)
     }
 
-    fn wake_preparation(&mut self) -> Result<(), String> {
+    fn wake_preparation(&mut self) -> Result<(), ActionError> {
         let prep = self.prep();
         let op = self.operation()?;
         let pool = instances::pool(self.s(), FLAVOR);
         ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
-            create_from_image(self.s(), FLAVOR, &prep).map(drop)
+            Ok(create_from_image(self.s(), FLAVOR, &prep).map(drop)?)
         })?;
-        start_container(&self.project, &prep, None)
+        Ok(start_container(&self.project, &prep, None)?)
     }
 
-    fn prepare_checkout(&mut self) -> Result<Vec<Unit>, String> {
+    fn prepare_checkout(&mut self) -> Result<Vec<Unit>, ActionError> {
         let sha = self.sha()?;
         self.checkout(sha)?;
         self.shared_links()?;
         self.install(&self.prep())
     }
 
-    fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), String> {
+    fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), ActionError> {
         let container = release.map_or_else(|| self.prep(), |sha| self.name(sha));
         let p = self.plan()?;
         let id = self.id.to_string();
@@ -1102,7 +1171,7 @@ impl Releases for Node<'_> {
             "bash",
             &step.command,
         ];
-        as_agent(
+        Ok(as_agent(
             &self.project,
             &container,
             &p.application,
@@ -1110,10 +1179,10 @@ impl Releases for Node<'_> {
             &env,
             &argv,
         )
-        .map(drop)
+        .map(drop)?)
     }
 
-    fn digest(&mut self) -> Result<String, String> {
+    fn digest(&mut self) -> Result<String, ActionError> {
         let name = self.prep();
         // Names, types, modes and link targets, then each file's content; links are hashed as links, so the shared
         // volume does not belong to the artifact (Orbit's `content_digest`).
@@ -1124,7 +1193,7 @@ impl Releases for Node<'_> {
         Ok(format!("sha256:{}", hex.trim()))
     }
 
-    fn build_bytes(&mut self) -> Result<u64, String> {
+    fn build_bytes(&mut self) -> Result<u64, ActionError> {
         let out = self.sh(
             &self.prep(),
             300,
@@ -1133,10 +1202,10 @@ impl Releases for Node<'_> {
         )?;
         out.trim()
             .parse()
-            .map_err(|_| "deployment.step_failed: cannot measure the build".into())
+            .map_err(|_| ActionError::coded("deployment.step_failed", "cannot measure the build"))
     }
 
-    fn clone_candidate(&mut self, artifact: &str) -> Result<(), String> {
+    fn clone_candidate(&mut self, artifact: &str) -> Result<(), ActionError> {
         let sha = self.sha()?;
         let op = self.operation()?;
         let prep = self.prep();
@@ -1151,8 +1220,9 @@ impl Releases for Node<'_> {
         ];
         let present = incus::instance(&self.project, &name)?;
         if present.is_none() {
-            let held = incus::instance(&self.project, &prep)?
-                .ok_or("deployment.selection_invalid: preparation is gone")?;
+            let held = incus::instance(&self.project, &prep)?.ok_or_else(|| {
+                ActionError::coded("deployment.selection_invalid", "preparation is gone")
+            })?;
             if !held.snapshots.contains(&seal) {
                 if held.status != "Running"
                     || held
@@ -1161,7 +1231,10 @@ impl Releases for Node<'_> {
                         .map(String::as_str)
                         != Some(op)
                 {
-                    return Err("deployment.selection_invalid: preparation changed".into());
+                    return Err(ActionError::coded(
+                        "deployment.selection_invalid",
+                        "preparation changed",
+                    ));
                 }
                 let pairs: Vec<(&str, &str)> =
                     identity.iter().map(|(k, v)| (k.as_str(), *v)).collect();
@@ -1196,7 +1269,10 @@ impl Releases for Node<'_> {
         if held.config.get(&format!("{KEY}commit")).map(String::as_str) != Some(sha)
             || held.config.get(&format!("{KEY}role")).map(String::as_str) != Some("candidate")
         {
-            return Err("deployment.selection_invalid: the candidate's identity differs".into());
+            return Err(ActionError::coded(
+                "deployment.selection_invalid",
+                "the candidate's identity differs",
+            ));
         }
         if held.status != "Running" {
             // A copy gets its own machine id before its first start, and its files shifted back by preparation's map:
@@ -1215,19 +1291,19 @@ impl Releases for Node<'_> {
         Ok(())
     }
 
-    fn candidate_access(&mut self, sha: &str) -> Result<(), String> {
+    fn candidate_access(&mut self, sha: &str) -> Result<(), ActionError> {
         let name = self.name(sha);
-        attach::converge(
+        Ok(attach::converge(
             self.s(),
             self.id,
             &self.project,
             &name,
             &self.plan()?.access,
         )
-        .map(drop)
+        .map(drop)?)
     }
 
-    fn park_preparation(&mut self) -> Result<(), String> {
+    fn park_preparation(&mut self) -> Result<(), ActionError> {
         // Orbit freezes preparation into swap (or stops it without swap); slice 6 adds the freeze with the production
         // power family (ADR 0265). Until then it stops, Orbit's swapless path.
         let prep = self.prep();
@@ -1242,7 +1318,7 @@ impl Releases for Node<'_> {
         Ok(())
     }
 
-    fn reawaken(&mut self, sha: &str) -> Result<Vec<Unit>, String> {
+    fn reawaken(&mut self, sha: &str) -> Result<Vec<Unit>, ActionError> {
         let name = self.name(sha);
         self.resume(sha)?;
         let units = self.install(&name)?;
@@ -1258,23 +1334,26 @@ impl Releases for Node<'_> {
                 &[],
                 &["php", "artisan", "config:cache", "--no-interaction"],
             )
-            .map_err(|e| format!("deployment.step_failed: config:cache: {e}"))?;
+            .map_err(|e| {
+                ActionError::coded("deployment.step_failed", format_args!("config:cache: {e}"))
+            })?;
         }
         Ok(units)
     }
 
-    fn resume(&mut self, sha: &str) -> Result<(), String> {
+    fn resume(&mut self, sha: &str) -> Result<(), ActionError> {
         let name = self.name(sha);
         match self.status(&name)?.as_deref() {
-            None => Err(format!(
-                "deployment.selection_invalid: release {name} is gone"
+            None => Err(ActionError::coded(
+                "deployment.selection_invalid",
+                format_args!("release {name} is gone"),
             )),
             Some("Running") => Ok(()),
             Some(_) => self.start(&name),
         }
     }
 
-    fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, String> {
+    fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, ActionError> {
         let p = self.plan()?;
         let name = self.name(sha);
         let head = as_agent(
@@ -1286,14 +1365,19 @@ impl Releases for Node<'_> {
             &["git", "--no-replace-objects", "rev-parse", "HEAD"],
         )?;
         if head.trim() != sha {
-            return Err("deployment.selection_invalid: different revision in the candidate".into());
+            return Err(ActionError::coded(
+                "deployment.selection_invalid",
+                "different revision in the candidate",
+            ));
         }
         if check_links {
             let script =
                 r#"l="$1/public/storage"; if [ -L "$l" ] && [ ! -e "$l" ]; then exit 3; fi"#;
             self.sh(&name, 30, script, &[&p.application]).map_err(|_| {
-                "deployment.not_ready: the candidate's public storage link does not resolve"
-                    .to_owned()
+                ActionError::coded(
+                    "deployment.not_ready",
+                    "the candidate's public storage link does not resolve",
+                )
             })?;
         }
         let web = self.web_unit();
@@ -1304,7 +1388,7 @@ impl Releases for Node<'_> {
             &["systemctl", "start", "--", &web],
         )?;
         wait_active(&self.project, &name, std::slice::from_ref(&web))
-            .map_err(|e| format!("deployment.not_ready: {e}"))?;
+            .map_err(|e| ActionError::coded("deployment.not_ready", format_args!("{e}")))?;
         as_agent(
             &self.project,
             &name,
@@ -1318,7 +1402,10 @@ impl Releases for Node<'_> {
             ],
         )
         .map_err(|_| {
-            "deployment.not_ready: the release loads PCOV or the PHP Data Bridge".to_owned()
+            ActionError::coded(
+                "deployment.not_ready",
+                "the release loads PCOV or the PHP Data Bridge",
+            )
         })?;
         let ip = address(&self.project, &name)?;
         // The release switch sends this address to Caddy. Reserve it on the bridge so it survives a reboot.
@@ -1327,7 +1414,7 @@ impl Releases for Node<'_> {
         Ok(ip)
     }
 
-    fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, String> {
+    fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, ActionError> {
         let name = self.name(sha);
         let prefix = &self.s().prefix;
         let listed = exec(
@@ -1363,7 +1450,7 @@ impl Releases for Node<'_> {
         Ok(units)
     }
 
-    fn public_statuses(&mut self) -> Result<Vec<u16>, String> {
+    fn public_statuses(&mut self) -> Result<Vec<u16>, ActionError> {
         let p = self.plan()?;
         let port = self.s().effective().https_port;
         let ca = self.fleet_root(&p.routes);
@@ -1376,20 +1463,24 @@ impl Releases for Node<'_> {
         )
     }
 
-    fn route_switch(&mut self, upstream: Option<&str>, live: Option<&str>) -> Result<(), String> {
+    fn route_switch(
+        &mut self,
+        upstream: Option<&str>,
+        live: Option<&str>,
+    ) -> Result<(), ActionError> {
         let caddy = crate::caddy::node(self.s());
         let switch = |dial: Option<crate::caddy::Dial>| {
             crate::caddy::block_on(caddy.switch_release(self.id, dial))?.map(drop)
         };
         let saved = crate::caddy::block_on(caddy.release(self.id))??;
         let saved_link = fs::read_link(self.paths.root.join("live")).ok();
-        let link = |target: Option<PathBuf>| -> Result<(), String> {
+        let link = |target: Option<PathBuf>| -> Result<(), ActionError> {
             let path = self.paths.root.join("live");
             match target {
                 None => match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("remove the live link: {e}")),
+                    Err(e) => return Err(format!("remove the live link: {e}").into()),
                 },
                 Some(target) => {
                     let next = self.paths.root.join(".live.next");
@@ -1398,30 +1489,32 @@ impl Releases for Node<'_> {
                     fs::rename(&next, &path).map_err(|e| format!("link: {e}"))?;
                 }
             }
-            File::open(&self.paths.root)
+            Ok(File::open(&self.paths.root)
                 .and_then(|d| d.sync_all())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?)
         };
         // Caddy switches first, in one PATCH per site under the admin mutex; then the link follows what serves.
         switch(upstream.map(crate::caddy::Dial::http))?;
         if let Err(e) = link(live.map(|sha| PathBuf::from(self.name(sha)))) {
-            let restored = switch(saved).and_then(|()| link(saved_link));
+            let restored = switch(saved)
+                .map_err(ActionError::from)
+                .and_then(|()| link(saved_link));
             return Err(match restored {
                 Ok(()) => e,
-                Err(r) => format!("{e}; putting the previous upstream back failed too: {r}"),
+                Err(r) => format!("{e}; putting the previous upstream back failed too: {r}").into(),
             });
         }
         Ok(())
     }
 
-    fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), String> {
+    fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), ActionError> {
         self.config_set(
             &self.name(sha),
             &[("boot.autostart", if on { "true" } else { "false" })],
         )
     }
 
-    fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), String> {
+    fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), ActionError> {
         let name = self.name(sha);
         // Orbit's handover: the timers close first, so no timer of the other release fires beside them; a Schedule run
         // that already started finishes on its own. Then the Processes stop.
@@ -1433,10 +1526,10 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         let args: Vec<&str> = units.iter().map(String::as_str).collect();
         self.sh(&name, 300, script, &args)
             .map(drop)
-            .map_err(|e| format!("deployment.step_failed: {e}"))
+            .map_err(|e| ActionError::coded("deployment.step_failed", format_args!("{e}")))
     }
 
-    fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), String> {
+    fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), ActionError> {
         let name = self.name(sha);
         for u in units {
             if u.enabled {
@@ -1461,10 +1554,10 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
             .filter(|u| u.active)
             .map(|u| u.name.clone())
             .collect();
-        wait_active(&self.project, &name, &active)
+        Ok(wait_active(&self.project, &name, &active)?)
     }
 
-    fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
+    fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError> {
         let name = self.name(sha);
         let running: Vec<String> = units
             .iter()
@@ -1485,16 +1578,16 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         self.set_autostart(sha, true)
     }
 
-    fn disable_web(&mut self, sha: &str) -> Result<(), String> {
+    fn disable_web(&mut self, sha: &str) -> Result<(), ActionError> {
         let name = self.name(sha);
         if self.status(&name)?.as_deref() != Some("Running") {
             return Ok(());
         }
         let web = self.web_unit();
-        exec(&self.project, &name, 60, &disable_web_argv(&web)).map(drop)
+        Ok(exec(&self.project, &name, 60, &disable_web_argv(&web)).map(drop)?)
     }
 
-    fn stop_web(&mut self, sha: &str) -> Result<(), String> {
+    fn stop_web(&mut self, sha: &str) -> Result<(), ActionError> {
         let name = self.name(sha);
         if self.status(&name)?.as_deref() != Some("Running") {
             return Ok(());
@@ -1514,14 +1607,15 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         )
         .is_ok()
         {
-            return Err(format!(
-                "deployment.response_wait: the web server in {name} still runs"
+            return Err(ActionError::coded(
+                "deployment.response_wait",
+                format_args!("the web server in {name} still runs"),
             ));
         }
         Ok(())
     }
 
-    fn public_probe(&mut self) -> Result<(), String> {
+    fn public_probe(&mut self) -> Result<(), ActionError> {
         let p = self.plan()?;
         let port = self.s().effective().https_port;
         let ca = self.fleet_root(&p.routes);
@@ -1535,7 +1629,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         )
     }
 
-    fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
+    fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError> {
         let mut names: Vec<String> = Self::unit_names(
             &units
                 .iter()
@@ -1545,15 +1639,19 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         );
         names.push(self.web_unit());
         wait_active(&self.project, &self.name(sha), &names)
-            .map_err(|e| format!("deployment.not_ready: {e}"))
+            .map_err(|e| ActionError::coded("deployment.not_ready", format_args!("{e}")))
     }
 
-    fn units_stable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
+    fn units_stable(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError> {
         let names = stable_service_units(&self.web_unit(), units);
-        stability::check_units(&self.project, &self.name(sha), &names)
+        Ok(stability::check_units(
+            &self.project,
+            &self.name(sha),
+            &names,
+        )?)
     }
 
-    fn parked(&mut self, sha: &str) -> Result<bool, String> {
+    fn parked(&mut self, sha: &str) -> Result<bool, ActionError> {
         let name = self.name(sha);
         let Some(container) = incus::instance(&self.project, &name)? else {
             return Ok(true);
@@ -1567,37 +1665,43 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         Ok(stopped)
     }
 
-    fn running(&mut self, sha: &str) -> Result<bool, String> {
+    fn running(&mut self, sha: &str) -> Result<bool, ActionError> {
         Ok(self
             .status(&self.name(sha))?
             .is_some_and(|s| s != "Stopped"))
     }
 
-    fn retire(&mut self, sha: &str) -> Result<(), String> {
+    fn retire(&mut self, sha: &str) -> Result<(), ActionError> {
         let name = self.name(sha);
         self.set_autostart(sha, false)?;
         stop_release(None, &self.project, &name)?;
-        schedules::runs::drain_stopped(self.s(), &self.project, &name, self.id)
+        Ok(schedules::runs::drain_stopped(
+            self.s(),
+            &self.project,
+            &name,
+            self.id,
+        )?)
     }
 
-    fn discard(&mut self, sha: &str) -> Result<(), String> {
+    fn discard(&mut self, sha: &str) -> Result<(), ActionError> {
         let name = self.name(sha);
         if let Some(c) = incus::instance(&self.project, &name)? {
             if c.config.get("boot.autostart").map(String::as_str) != Some("false") {
-                return Err(
-                    "deployment.selection_invalid: refusing to remove an autostart release".into(),
-                );
+                return Err(ActionError::coded(
+                    "deployment.selection_invalid",
+                    "refusing to remove an autostart release",
+                ));
             }
             delete_container(None, &self.project, &name)?;
         }
         match fs::remove_file(self.record_path(sha)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("remove the release record: {e}")),
+            Err(e) => Err(format!("remove the release record: {e}").into()),
         }
     }
 
-    fn discard_seal(&mut self, operation: &str) -> Result<(), String> {
+    fn discard_seal(&mut self, operation: &str) -> Result<(), ActionError> {
         let seal = format!("built-{operation}");
         let prep = self.prep();
         if incus::instance(&self.project, &prep)?.is_some_and(|p| p.snapshots.contains(&seal)) {
@@ -1606,28 +1710,41 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         Ok(())
     }
 
-    fn address(&mut self, sha: &str) -> Result<String, String> {
-        let read = incus::read(&self.project, &self.name(sha))?
-            .ok_or("deployment.selection_invalid: the live release is gone")?;
+    fn address(&mut self, sha: &str) -> Result<String, ActionError> {
+        let read = incus::read(&self.project, &self.name(sha))?.ok_or_else(|| {
+            ActionError::coded("deployment.selection_invalid", "the live release is gone")
+        })?;
         read.expanded_devices
             .get("eth0")
             .and_then(|nic| nic.get("ipv4.address"))
             .cloned()
             .ok_or_else(|| {
-                "deployment.selection_invalid: the live release has no reserved address".into()
+                ActionError::coded(
+                    "deployment.selection_invalid",
+                    "the live release has no reserved address",
+                )
             })
     }
 
-    fn artifact(&mut self, sha: &str) -> Result<String, String> {
-        let c = incus::instance(&self.project, &self.name(sha))?
-            .ok_or("deployment.selection_invalid: the release is gone")?;
+    fn artifact(&mut self, sha: &str) -> Result<String, ActionError> {
+        let c = incus::instance(&self.project, &self.name(sha))?.ok_or_else(|| {
+            ActionError::coded("deployment.selection_invalid", "the release is gone")
+        })?;
         if c.config.get(&format!("{KEY}commit")).map(String::as_str) != Some(sha) {
-            return Err("deployment.selection_invalid: release identity mismatch".into());
+            return Err(ActionError::coded(
+                "deployment.selection_invalid",
+                "release identity mismatch",
+            ));
         }
         c.config
             .get(&format!("{KEY}artifact"))
             .cloned()
-            .ok_or_else(|| "deployment.selection_invalid: the release has no artifact".into())
+            .ok_or_else(|| {
+                ActionError::coded(
+                    "deployment.selection_invalid",
+                    "the release has no artifact",
+                )
+            })
     }
 }
 
@@ -1818,7 +1935,12 @@ mod tests {
         /// `incus import` of an exported container, as Incus validates its bridged NICs on a managed network
         /// (`nicBridged.validateConfig`): a reserved `ipv4.address` must lie in the network's subnet and must not be
         /// reserved by another container on it.
-        fn import_instance(&self, project: &str, name: &str, doc: Value) -> Result<(), String> {
+        fn import_instance(
+            &self,
+            project: &str,
+            name: &str,
+            doc: Value,
+        ) -> Result<(), ActionError> {
             let mut state = self.state.lock().expect("state");
             for (device, nic) in doc["expanded_devices"].as_object().into_iter().flatten() {
                 let (Some(network), Some(ip)) =
@@ -1833,7 +1955,7 @@ mod tests {
                 if !in_subnet(ip, cidr) {
                     return Err(format!(
                         "device {device}: IP address {ip} is not within network {network} subnet {cidr}"
-                    ));
+                    ).into());
                 }
                 let taken = state.docs.values().any(|(other, _)| {
                     other["expanded_devices"]
@@ -1845,7 +1967,8 @@ mod tests {
                 if taken {
                     return Err(format!(
                         "device {device}: IP address {ip} is already reserved on network {network}"
-                    ));
+                    )
+                    .into());
                 }
             }
             let key = format!("/1.0/instances/{name}?project={project}");
@@ -2280,7 +2403,8 @@ mod tests {
                 "instance-4-aaaaaaaaaaaa",
                 "10.253.0.99",
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .code(),
             "release.container_address_changed"
         );
 
@@ -2356,14 +2480,14 @@ mod tests {
         let err = destination
             .import_instance("orbit-dev", "instance-4", pinned.clone())
             .unwrap_err();
-        assert!(err.contains("not within network"), "{err}");
+        assert!(err.message().contains("not within network"), "{err}");
         let same_subnet = FakeIncus::new();
         same_subnet.insert_network("orbitinst0", "10.253.0.1/24");
         same_subnet.insert_instance("orbit-dev", "instance-9", container(eth0("10.253.0.20")));
         let err = same_subnet
             .import_instance("orbit-dev", "instance-4", pinned)
             .unwrap_err();
-        assert!(err.contains("already reserved"), "{err}");
+        assert!(err.message().contains("already reserved"), "{err}");
 
         let socket = source.socket();
         incus::unpin_address(Some(&socket), "orbit-dev", "instance-4").expect("unpin");
@@ -2557,7 +2681,7 @@ mod tests {
             Duration::from_secs(3),
         )
         .unwrap_err();
-        assert!(err.starts_with("deployment.not_ready:"), "{err}");
+        assert!(err.message().starts_with("deployment.not_ready:"), "{err}");
         assert!(!redirect.curls().is_empty());
     }
 
@@ -2614,6 +2738,7 @@ mod tests {
         assert!(
             observe_public_statuses(&no_ca, &[route("priv.orbit", "private")], 443, "/up", None)
                 .unwrap_err()
+                .message()
                 .starts_with("deployment.not_ready:")
         );
         assert!(no_ca.curls().is_empty());

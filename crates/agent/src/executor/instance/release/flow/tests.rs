@@ -64,7 +64,7 @@ struct Fake {
 }
 
 impl Fake {
-    fn call(&mut self, name: &str) -> Result<(), String> {
+    fn call(&mut self, name: &str) -> Result<(), ActionError> {
         self.calls.push(name.to_owned());
         if self.crash_at.as_deref() == Some(name) {
             self.crash_at = None;
@@ -72,7 +72,7 @@ impl Fake {
         }
         if self.fail_at.as_deref() == Some(name) {
             self.fail_at = None;
-            return Err(format!("{name} broke"));
+            return Err(format!("{name} broke").into());
         }
         Ok(())
     }
@@ -87,64 +87,64 @@ impl Fake {
 }
 
 impl Releases for Fake {
-    fn journal(&mut self) -> Result<Option<Journal>, String> {
+    fn journal(&mut self) -> Result<Option<Journal>, ActionError> {
         Ok(self
             .journal
             .as_deref()
             .map(|t| serde_json::from_str(t).expect("journal")))
     }
-    fn save_journal(&mut self, j: &Journal) -> Result<(), String> {
+    fn save_journal(&mut self, j: &Journal) -> Result<(), ActionError> {
         self.journal = Some(serde_json::to_string(j).expect("journal"));
         Ok(())
     }
-    fn inventory(&mut self) -> Result<Inventory, String> {
+    fn inventory(&mut self) -> Result<Inventory, ActionError> {
         Ok(self.inventory.clone())
     }
-    fn save_inventory(&mut self, inventory: &Inventory) -> Result<(), String> {
+    fn save_inventory(&mut self, inventory: &Inventory) -> Result<(), ActionError> {
         self.call("save_inventory")?;
         self.inventory = inventory.clone();
         Ok(())
     }
-    fn live_link(&mut self) -> Result<Option<String>, String> {
+    fn live_link(&mut self) -> Result<Option<String>, ActionError> {
         Ok(self.link.clone())
     }
-    fn upstream(&mut self) -> Result<Option<String>, String> {
+    fn upstream(&mut self) -> Result<Option<String>, ActionError> {
         Ok(self.upstream.clone())
     }
     fn dial_to(&self, address: &str) -> String {
         format!("{address}:8080")
     }
-    fn record(&mut self, sha: &str) -> Result<Option<Record>, String> {
+    fn record(&mut self, sha: &str) -> Result<Option<Record>, ActionError> {
         Ok(self.records.get(sha).cloned())
     }
-    fn save_record(&mut self, sha: &str, record: &Record) -> Result<(), String> {
+    fn save_record(&mut self, sha: &str, record: &Record) -> Result<(), ActionError> {
         self.records.insert(sha.into(), record.clone());
         Ok(())
     }
-    fn wake_preparation(&mut self) -> Result<(), String> {
+    fn wake_preparation(&mut self) -> Result<(), ActionError> {
         self.call("wake_preparation")?;
         self.prep = Some(true);
         Ok(())
     }
-    fn prepare_checkout(&mut self) -> Result<Vec<Unit>, String> {
+    fn prepare_checkout(&mut self) -> Result<Vec<Unit>, ActionError> {
         self.call("prepare_checkout")?;
         self.prep_tree = self.sha.clone();
         Ok(installed())
     }
-    fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), String> {
+    fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), ActionError> {
         match release {
             None => self.call(&format!("step:{}", step.name)),
             Some(sha) => self.call(&format!("step:{}@{sha}", step.name)),
         }
     }
-    fn digest(&mut self) -> Result<String, String> {
+    fn digest(&mut self) -> Result<String, ActionError> {
         self.digests += 1;
         Ok(artifact(&self.prep_tree))
     }
-    fn build_bytes(&mut self) -> Result<u64, String> {
+    fn build_bytes(&mut self) -> Result<u64, ActionError> {
         Ok(1000)
     }
-    fn clone_candidate(&mut self, artifact: &str) -> Result<(), String> {
+    fn clone_candidate(&mut self, artifact: &str) -> Result<(), ActionError> {
         self.call("clone_candidate")?;
         self.seals.insert(format!("built-{}", self.operation));
         let sha = self.sha.clone();
@@ -161,30 +161,30 @@ impl Releases for Fake {
         self.seals.remove(&format!("built-{}", self.operation));
         Ok(())
     }
-    fn candidate_access(&mut self, sha: &str) -> Result<(), String> {
+    fn candidate_access(&mut self, sha: &str) -> Result<(), ActionError> {
         self.call(&format!("candidate_access:{sha}"))
     }
-    fn park_preparation(&mut self) -> Result<(), String> {
+    fn park_preparation(&mut self) -> Result<(), ActionError> {
         self.call("park_preparation")?;
         self.prep = Some(false);
         Ok(())
     }
-    fn reawaken(&mut self, sha: &str) -> Result<Vec<Unit>, String> {
+    fn reawaken(&mut self, sha: &str) -> Result<Vec<Unit>, ActionError> {
         self.call(&format!("reawaken:{sha}"))?;
         self.release(sha).running = true;
         Ok(self.records[sha].units.clone())
     }
-    fn resume(&mut self, sha: &str) -> Result<(), String> {
+    fn resume(&mut self, sha: &str) -> Result<(), ActionError> {
         self.call(&format!("resume:{sha}"))?;
         self.release(sha).running = true;
         Ok(())
     }
-    fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, String> {
+    fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, ActionError> {
         self.call(&format!("ready:{sha}:{check_links}"))?;
         self.release(sha).web = true;
         Ok(format!("10.0.0.{}", &sha[1..]))
     }
-    fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, String> {
+    fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, ActionError> {
         Ok(self
             .release(sha)
             .units
@@ -196,20 +196,24 @@ impl Releases for Fake {
             })
             .collect())
     }
-    fn public_statuses(&mut self) -> Result<Vec<u16>, String> {
+    fn public_statuses(&mut self) -> Result<Vec<u16>, ActionError> {
         Ok(vec![if self.upstream.is_none() { 503 } else { 200 }])
     }
-    fn route_switch(&mut self, upstream: Option<&str>, live: Option<&str>) -> Result<(), String> {
+    fn route_switch(
+        &mut self,
+        upstream: Option<&str>,
+        live: Option<&str>,
+    ) -> Result<(), ActionError> {
         self.call(&format!("route_switch:{}", live.unwrap_or("-")))?;
         self.upstream = upstream.map(str::to_owned);
         self.link = live.map(str::to_owned);
         Ok(())
     }
-    fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), String> {
+    fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), ActionError> {
         self.release(sha).autostart = on;
         Ok(())
     }
-    fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), String> {
+    fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), ActionError> {
         self.call(&format!("stop_work:{sha}"))?;
         for unit in units {
             if let Some(active) = self.release(sha).units.get_mut(unit) {
@@ -218,14 +222,14 @@ impl Releases for Fake {
         }
         Ok(())
     }
-    fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), String> {
+    fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), ActionError> {
         self.call(&format!("restore_work:{sha}"))?;
         for u in units {
             self.release(sha).units.insert(u.name.clone(), u.active);
         }
         Ok(())
     }
-    fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
+    fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError> {
         self.call(&format!("enable:{sha}"))?;
         let r = self.release(sha);
         r.web = true;
@@ -236,30 +240,33 @@ impl Releases for Fake {
         }
         Ok(())
     }
-    fn disable_web(&mut self, sha: &str) -> Result<(), String> {
+    fn disable_web(&mut self, sha: &str) -> Result<(), ActionError> {
         self.call(&format!("disable_web:{sha}"))?;
         self.release(sha).web_enabled = false;
         Ok(())
     }
-    fn stop_web(&mut self, sha: &str) -> Result<(), String> {
+    fn stop_web(&mut self, sha: &str) -> Result<(), ActionError> {
         self.call(&format!("stop_web:{sha}"))?;
         let r = self.release(sha);
         r.web = false;
         r.web_enabled = false;
         Ok(())
     }
-    fn public_probe(&mut self) -> Result<(), String> {
+    fn public_probe(&mut self) -> Result<(), ActionError> {
         self.call("public_probe")?;
         let serving = self
             .link
             .clone()
             .is_some_and(|l| self.releases.get(&l).is_some_and(|r| r.web));
         if self.public_down || !serving {
-            return Err("deployment.not_ready: the public check failed".into());
+            return Err(ActionError::coded(
+                "deployment.not_ready",
+                "the public check failed",
+            ));
         }
         Ok(())
     }
-    fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
+    fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError> {
         let r = self.release(sha);
         if units
             .iter()
@@ -268,24 +275,27 @@ impl Releases for Fake {
         {
             Ok(())
         } else {
-            Err("deployment.not_ready: a unit is inactive".into())
+            Err(ActionError::coded(
+                "deployment.not_ready",
+                "a unit is inactive",
+            ))
         }
     }
-    fn units_stable(&mut self, sha: &str, _units: &[Unit]) -> Result<(), String> {
+    fn units_stable(&mut self, sha: &str, _units: &[Unit]) -> Result<(), ActionError> {
         self.call(&format!("units_stable:{sha}"))?;
         if self.release(sha).unstable {
-            return Err(format!("{sha} restarted during stability window (0 -> 1)"));
+            return Err(format!("{sha} restarted during stability window (0 -> 1)").into());
         }
         Ok(())
     }
-    fn parked(&mut self, sha: &str) -> Result<bool, String> {
+    fn parked(&mut self, sha: &str) -> Result<bool, ActionError> {
         let r = self.release(sha);
         Ok(!r.running && !r.autostart)
     }
-    fn running(&mut self, sha: &str) -> Result<bool, String> {
+    fn running(&mut self, sha: &str) -> Result<bool, ActionError> {
         Ok(self.releases.get(sha).is_some_and(|r| r.running))
     }
-    fn retire(&mut self, sha: &str) -> Result<(), String> {
+    fn retire(&mut self, sha: &str) -> Result<(), ActionError> {
         self.call(&format!("retire:{sha}"))?;
         let r = self.release(sha);
         r.running = false;
@@ -293,7 +303,7 @@ impl Releases for Fake {
         r.web = false;
         Ok(())
     }
-    fn discard(&mut self, sha: &str) -> Result<(), String> {
+    fn discard(&mut self, sha: &str) -> Result<(), ActionError> {
         self.call(&format!("discard:{sha}"))?;
         if self.releases.get(sha).is_some_and(|r| r.autostart) {
             return Err(invalid("refusing to remove an autostart release"));
@@ -302,15 +312,15 @@ impl Releases for Fake {
         self.records.remove(sha);
         Ok(())
     }
-    fn discard_seal(&mut self, operation: &str) -> Result<(), String> {
+    fn discard_seal(&mut self, operation: &str) -> Result<(), ActionError> {
         self.call("discard_seal")?;
         self.seals.remove(&format!("built-{operation}"));
         Ok(())
     }
-    fn address(&mut self, sha: &str) -> Result<String, String> {
+    fn address(&mut self, sha: &str) -> Result<String, ActionError> {
         Ok(format!("10.0.0.{}", &sha[1..]))
     }
-    fn artifact(&mut self, sha: &str) -> Result<String, String> {
+    fn artifact(&mut self, sha: &str) -> Result<String, ActionError> {
         Ok(self.release(sha).artifact.clone())
     }
 }
@@ -349,7 +359,7 @@ fn node() -> Fake {
     Fake::default()
 }
 
-fn deploy(m: &mut Fake, op: &str, sha: &str) -> Result<Value, String> {
+fn deploy(m: &mut Fake, op: &str, sha: &str) -> Result<Value, ActionError> {
     let p = plan(m, op, sha, Action::Deploy);
     run(m, &p)
 }
@@ -470,7 +480,8 @@ fn only_a_required_build_step_stops_the_release() {
     m.fail_at = Some("step:migrate".into());
     let err = deploy(&mut m, "op2", "c2").unwrap_err();
     assert!(
-        err.starts_with("build: deployment.step_failed: build step 2 (migrate)"),
+        err.message()
+            .starts_with("build: deployment.step_failed: build step 2 (migrate)"),
         "{err}"
     );
     assert!(!m.releases.contains_key("c2"));
@@ -526,7 +537,10 @@ fn a_failed_readiness_check_removes_the_candidate_and_keeps_the_live() {
     deploy(&mut m, "op1", "c1").unwrap();
     m.fail_at = Some("ready:c2:true".into());
     let err = deploy(&mut m, "op2", "c2").unwrap_err();
-    assert!(err.starts_with("ready: ready:c2:true broke"), "{err}");
+    assert!(
+        err.message().starts_with("ready: ready:c2:true broke"),
+        "{err}"
+    );
     assert!(m.did("discard:c2") && m.did("discard_seal"));
     assert!(!m.releases.contains_key("c2"));
     assert_eq!(m.prep, Some(false));
@@ -545,7 +559,10 @@ fn a_failed_public_check_switches_back_to_the_previous_live() {
     let before = m.upstream.clone();
     m.fail_at = Some("public_probe".into());
     let err = deploy(&mut m, "op2", "c2").unwrap_err();
-    assert!(err.starts_with("public: public_probe broke"), "{err}");
+    assert!(
+        err.message().starts_with("public: public_probe broke"),
+        "{err}"
+    );
     assert_eq!(m.upstream, before);
     assert_eq!(m.link.as_deref(), Some("c1"));
     let c1 = &m.releases["c1"];
@@ -567,7 +584,8 @@ fn a_failed_first_switch_restores_the_unavailable_answer() {
     m.fail_at = Some("enable:c1".into());
     let err = deploy(&mut m, "op1", "c1").unwrap_err();
     assert!(
-        err.contains("deployment.switch_failed: restored the previous selection"),
+        err.message()
+            .contains("deployment.switch_failed: restored the previous selection"),
         "{err}"
     );
     assert_eq!(m.upstream, None);
@@ -607,13 +625,15 @@ fn refusals_name_their_code() {
     assert!(
         run(&mut m, &p)
             .unwrap_err()
+            .message()
             .starts_with("rollback.release_not_retained")
     );
     m.journal = None;
     deploy(&mut m, "op2", "c1").unwrap();
     let err = deploy(&mut m, "op3", "c1").unwrap_err();
     assert!(
-        err.starts_with("deployment.selection_invalid: the commit is already retained"),
+        err.message()
+            .starts_with("deployment.selection_invalid: the commit is already retained"),
         "{err}"
     );
     // Another input under the same Operation.
@@ -625,6 +645,7 @@ fn refusals_name_their_code() {
     assert!(
         run(&mut m, &p)
             .unwrap_err()
+            .message()
             .contains("input changed on retry")
     );
     // A live link that moved under the Gateway.
@@ -633,6 +654,7 @@ fn refusals_name_their_code() {
     assert!(
         deploy(&mut m, "op1", "c1")
             .unwrap_err()
+            .message()
             .contains("live link changed")
     );
 }
@@ -678,7 +700,12 @@ fn readback_checks_the_upstream_against_the_live_address() {
     assert_eq!(out["live"], "c1");
     assert_eq!(out["address"], "10.0.0.1");
     m.upstream = Some("10.0.0.9:8080".into());
-    assert!(readback(&mut m).unwrap_err().contains("upstream differs"));
+    assert!(
+        readback(&mut m)
+            .unwrap_err()
+            .message()
+            .contains("upstream differs")
+    );
 }
 
 fn after_steps() -> Vec<Step> {
@@ -720,7 +747,9 @@ fn a_failed_after_activation_step_keeps_the_new_live() {
     p.after_steps = after_steps();
     let err = run(&mut m, &p).unwrap_err();
     assert!(
-        err.starts_with("after: deployment.step_failed: after-activation step 1 (optimize) failed"),
+        err.message().starts_with(
+            "after: deployment.step_failed: after-activation step 1 (optimize) failed"
+        ),
         "{err}"
     );
     assert!(!m.did("step:warm@c2"));
@@ -744,7 +773,10 @@ fn an_interrupted_after_activation_step_never_runs_again() {
     assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
     m.calls.clear();
     let err = run(&mut m, &p).unwrap_err();
-    assert!(err.contains("(optimize) was interrupted"), "{err}");
+    assert!(
+        err.message().contains("(optimize) was interrupted"),
+        "{err}"
+    );
     assert!(!m.did("step:optimize@c1"));
     assert_eq!(m.inventory.live.as_deref(), Some("c1"));
 }
@@ -820,7 +852,7 @@ fn a_deploy_that_fails_stability_switches_back_to_the_previous_live() {
     let before = m.upstream.clone();
     m.fail_at = Some("units_stable:c2".into());
     let err = deploy(&mut m, "op2", "c2").unwrap_err();
-    assert!(err.contains("deployment.not_ready"), "{err}");
+    assert!(err.message().contains("deployment.not_ready"), "{err}");
     assert_eq!(m.upstream, before);
     assert_eq!(m.link.as_deref(), Some("c1"));
     assert!(!m.releases.contains_key("c2"));
@@ -838,7 +870,7 @@ fn a_rollback_that_fails_stability_switches_back_and_parks_the_retained_release(
     m.fail_at = Some("units_stable:c1".into());
     let p = plan(&mut m, "op3", "c1", Action::Rollback);
     let err = run(&mut m, &p).unwrap_err();
-    assert!(err.contains("deployment.not_ready"), "{err}");
+    assert!(err.message().contains("deployment.not_ready"), "{err}");
     assert_eq!(m.upstream, before);
     assert_eq!(m.link.as_deref(), Some("c2"));
     assert_eq!(m.inventory.live.as_deref(), Some("c2"));
@@ -858,7 +890,10 @@ fn an_unstable_restore_parks_the_retained_release_and_fails_with_restore_unstabl
     m.release("c2").unstable = true;
     let p = plan(&mut m, "op3", "c1", Action::Rollback);
     let err = run(&mut m, &p).unwrap_err();
-    assert!(err.contains("deployment.restore_unstable"), "{err}");
+    assert!(
+        err.message().contains("deployment.restore_unstable"),
+        "{err}"
+    );
     assert!(m.did("units_stable:c1"));
     assert!(m.did("units_stable:c2"));
     assert!(
@@ -876,7 +911,10 @@ fn switch_back_keeps_candidate_web_serving_until_after_route_switch() {
     m.calls.clear();
     m.fail_at = Some("public_probe".into());
     let err = deploy(&mut m, "op2", "c2").unwrap_err();
-    assert!(err.starts_with("public: public_probe broke"), "{err}");
+    assert!(
+        err.message().starts_with("public: public_probe broke"),
+        "{err}"
+    );
     let at = |c: &str| {
         m.calls
             .iter()
@@ -907,7 +945,7 @@ fn failed_restore_during_switch_back_leaves_candidate_web_serving() {
     m.public_down = true;
     m.fail_at = Some("restore_work:c1".into());
     let err = deploy(&mut m, "op2", "c2").unwrap_err();
-    assert!(err.contains("restore_work:c1 broke"), "{err}");
+    assert!(err.message().contains("restore_work:c1 broke"), "{err}");
     assert_eq!(m.link.as_deref(), Some("c2"), "Caddy still points at c2");
     let c2 = &m.releases["c2"];
     assert!(

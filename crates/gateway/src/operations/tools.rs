@@ -460,6 +460,7 @@ mod tests {
             previous: "v1".into(),
             outcome,
             error: error.map(Into::into),
+            error_code: None,
             at: Utc::now(),
         }
     }

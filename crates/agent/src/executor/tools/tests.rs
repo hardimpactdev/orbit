@@ -1153,7 +1153,7 @@ fn the_agent_tool_is_core_and_is_never_removed() {
     assert_eq!(error.code, "tool.core");
     assert!(fake.calls.borrow().is_empty(), "nothing ran");
     let error = remove_action(&crate::executor::tests::ctx(), &agent_tool()).unwrap_err();
-    assert!(error.starts_with("tool.core: "), "{error}");
+    assert!(error.message().starts_with("tool.core: "), "{error}");
 }
 
 #[test]
@@ -1174,7 +1174,7 @@ fn converge_hands_the_agent_tool_to_the_agent_manager_last() {
     assert_eq!(tools[1]["error_code"], "tool.invalid");
     assert_eq!(out["changed"], 0);
     let error = install_action(&ctx, &agent_tool()).unwrap_err();
-    assert!(error.starts_with("tool.agent_"), "{error}");
+    assert!(error.message().starts_with("tool.agent_"), "{error}");
 }
 
 fn with_processes(mut tool: ToolInput) -> ToolInput {

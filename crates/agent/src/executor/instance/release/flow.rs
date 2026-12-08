@@ -13,6 +13,8 @@
 //! - A later Operation that finds an earlier one's journal unfinished (its agent died and the Gateway gave up) finishes
 //!   that one's cleanup first, as Orbit's `recover` does, then starts its own.
 
+use orbit_proto::ActionError;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -125,80 +127,84 @@ impl Journal {
 /// The node's release containers and files. Each method is one step a phase takes and is safe to repeat; errors carry
 /// Orbit's code first where it has one.
 pub trait Releases {
-    fn journal(&mut self) -> Result<Option<Journal>, String>;
-    fn save_journal(&mut self, j: &Journal) -> Result<(), String>;
-    fn inventory(&mut self) -> Result<Inventory, String>;
-    fn save_inventory(&mut self, inventory: &Inventory) -> Result<(), String>;
+    fn journal(&mut self) -> Result<Option<Journal>, ActionError>;
+    fn save_journal(&mut self, j: &Journal) -> Result<(), ActionError>;
+    fn inventory(&mut self) -> Result<Inventory, ActionError>;
+    fn save_inventory(&mut self, inventory: &Inventory) -> Result<(), ActionError>;
     /// The short commit ([`short`]) of the release the `live` link selects.
-    fn live_link(&mut self) -> Result<Option<String>, String>;
+    fn live_link(&mut self) -> Result<Option<String>, ActionError>;
     /// Where the node's Caddy sends the Instance's sites (`host:port`); `None` while they answer 503.
-    fn upstream(&mut self) -> Result<Option<String>, String>;
+    fn upstream(&mut self) -> Result<Option<String>, ActionError>;
     /// The upstream of a release at `address`.
     fn dial_to(&self, address: &str) -> String;
-    fn record(&mut self, sha: &str) -> Result<Option<Record>, String>;
-    fn save_record(&mut self, sha: &str, record: &Record) -> Result<(), String>;
+    fn record(&mut self, sha: &str) -> Result<Option<Record>, ActionError>;
+    fn save_record(&mut self, sha: &str, record: &Record) -> Result<(), ActionError>;
 
     /// Makes or starts the preparation container for this Operation.
-    fn wake_preparation(&mut self) -> Result<(), String>;
+    fn wake_preparation(&mut self) -> Result<(), ActionError>;
     /// Checks the commit out in preparation with its `.env`, shared links, web server and units, all disabled.
-    fn prepare_checkout(&mut self) -> Result<Vec<Unit>, String>;
+    fn prepare_checkout(&mut self) -> Result<Vec<Unit>, ActionError>;
     /// Runs a deploy step in preparation (`None`) or in the release `sha`.
-    fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), String>;
+    fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), ActionError>;
     /// The content digest of preparation's build. The candidate is a copy-on-write clone of preparation's sealed
     /// snapshot, so it holds the same files by construction and is never digested again.
-    fn digest(&mut self) -> Result<String, String>;
-    fn build_bytes(&mut self) -> Result<u64, String>;
+    fn digest(&mut self) -> Result<String, ActionError>;
+    fn build_bytes(&mut self) -> Result<u64, ActionError>;
     /// Seals preparation as `built-<operation>`, clones the candidate from it and starts it.
-    fn clone_candidate(&mut self, artifact: &str) -> Result<(), String>;
+    fn clone_candidate(&mut self, artifact: &str) -> Result<(), ActionError>;
     /// Gives the candidate the attachments' access again. It keeps preparation's NIC and ACL, but
     /// its image's hosts template writes `/etc/hosts` anew on copy, which drops the attachments' hosts lines.
-    fn candidate_access(&mut self, sha: &str) -> Result<(), String>;
-    fn park_preparation(&mut self) -> Result<(), String>;
+    fn candidate_access(&mut self, sha: &str) -> Result<(), ActionError>;
+    fn park_preparation(&mut self) -> Result<(), ActionError>;
     /// Starts the retained release again with the current `.env` and units (rollback). Answers the units.
-    fn reawaken(&mut self, sha: &str) -> Result<Vec<Unit>, String>;
+    fn reawaken(&mut self, sha: &str) -> Result<Vec<Unit>, ActionError>;
     /// Starts a stopped release; a running one stays.
-    fn resume(&mut self, sha: &str) -> Result<(), String>;
+    fn resume(&mut self, sha: &str) -> Result<(), ActionError>;
     /// The candidate's private checks: commit, links, web server, PHP extensions, three exact 200s. Answers its address.
-    fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, String>;
-    fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, String>;
-    fn public_statuses(&mut self) -> Result<Vec<u16>, String>;
+    fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, ActionError>;
+    fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, ActionError>;
+    fn public_statuses(&mut self) -> Result<Vec<u16>, ActionError>;
     /// Switches the Instance's sites to `upstream` through Caddy's admin socket (`None`: they answer 503), then points
     /// the `live` link; puts both back on any failure.
-    fn route_switch(&mut self, upstream: Option<&str>, live: Option<&str>) -> Result<(), String>;
-    fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), String>;
+    fn route_switch(
+        &mut self,
+        upstream: Option<&str>,
+        live: Option<&str>,
+    ) -> Result<(), ActionError>;
+    fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), ActionError>;
     /// Stops timers first and waits for their runs, then the Processes.
-    fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), String>;
-    fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), String>;
+    fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), ActionError>;
+    fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), ActionError>;
     /// Enables and starts the running units and the web server, then sets autostart.
-    fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String>;
+    fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError>;
     /// Disables the web server without stopping it, so the candidate keeps serving until Caddy switches away.
-    fn disable_web(&mut self, sha: &str) -> Result<(), String>;
+    fn disable_web(&mut self, sha: &str) -> Result<(), ActionError>;
     /// Stops and disables the web server. The stop returns once FrankenPHP has finished its in-flight requests and
     /// exited, so the release is drained when it returns.
-    fn stop_web(&mut self, sha: &str) -> Result<(), String>;
-    fn public_probe(&mut self) -> Result<(), String>;
-    fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), String>;
+    fn stop_web(&mut self, sha: &str) -> Result<(), ActionError>;
+    fn public_probe(&mut self) -> Result<(), ActionError>;
+    fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError>;
     /// Proves that `sha`'s web unit and running service `units` stay active with unchanged `NRestarts` across the
     /// stability window (`gw:families/instance/stability.rs`).
-    fn units_stable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String>;
+    fn units_stable(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError>;
     /// Stopped with autostart off.
-    fn parked(&mut self, sha: &str) -> Result<bool, String>;
-    fn running(&mut self, sha: &str) -> Result<bool, String>;
+    fn parked(&mut self, sha: &str) -> Result<bool, ActionError>;
+    fn running(&mut self, sha: &str) -> Result<bool, ActionError>;
     /// Stops the release and keeps it for rollback.
-    fn retire(&mut self, sha: &str) -> Result<(), String>;
+    fn retire(&mut self, sha: &str) -> Result<(), ActionError>;
     /// Deletes a release that does not autostart, and its record.
-    fn discard(&mut self, sha: &str) -> Result<(), String>;
+    fn discard(&mut self, sha: &str) -> Result<(), ActionError>;
     /// Deletes the `built-<operation>` snapshot that `operation` left in preparation.
-    fn discard_seal(&mut self, operation: &str) -> Result<(), String>;
-    fn address(&mut self, sha: &str) -> Result<String, String>;
-    fn artifact(&mut self, sha: &str) -> Result<String, String>;
+    fn discard_seal(&mut self, operation: &str) -> Result<(), ActionError>;
+    fn address(&mut self, sha: &str) -> Result<String, ActionError>;
+    fn artifact(&mut self, sha: &str) -> Result<String, ActionError>;
 }
 
-fn invalid(what: &str) -> String {
-    format!("deployment.selection_invalid: {what}")
+fn invalid(what: &str) -> ActionError {
+    ActionError::coded("deployment.selection_invalid", what)
 }
 
-fn save(m: &mut impl Releases, j: &Journal) -> Result<(), String> {
+fn save(m: &mut impl Releases, j: &Journal) -> Result<(), ActionError> {
     m.save_journal(j)
 }
 
@@ -207,7 +213,7 @@ pub fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-fn check_selection(m: &mut impl Releases, expected: Option<&str>) -> Result<(), String> {
+fn check_selection(m: &mut impl Releases, expected: Option<&str>) -> Result<(), ActionError> {
     if m.live_link()?.as_deref() != expected.map(short) {
         return Err(invalid("the node's live link changed"));
     }
@@ -215,7 +221,7 @@ fn check_selection(m: &mut impl Releases, expected: Option<&str>) -> Result<(), 
 }
 
 /// `instance.deploy` or `instance.rollback` of a production Instance. Answers the phases' seconds and what serves.
-pub fn run(m: &mut impl Releases, plan: &Plan) -> Result<Value, String> {
+pub fn run(m: &mut impl Releases, plan: &Plan) -> Result<Value, ActionError> {
     let mut phases = Phases::default();
     let mut inventory = m.inventory()?;
     let mut fresh = false;
@@ -253,9 +259,10 @@ pub fn run(m: &mut impl Releases, plan: &Plan) -> Result<Value, String> {
                 ));
             }
             Action::Rollback if inventory.old.as_deref() != Some(plan.sha.as_str()) => {
-                return Err(
-                    "rollback.release_not_retained: the selected release is not old".into(),
-                );
+                return Err(ActionError::coded(
+                    "rollback.release_not_retained",
+                    "the selected release is not old",
+                ));
             }
             _ => {}
         }
@@ -282,8 +289,12 @@ pub fn run(m: &mut impl Releases, plan: &Plan) -> Result<Value, String> {
     match (forward, cleanup) {
         (Ok(()), Ok(())) => {}
         (Err(e), Ok(())) => return Err(e),
-        (Err(e), Err(c)) => return Err(format!("{e}; the cleanup failed too: {c}")),
-        (Ok(()), Err(c)) => return Err(format!("{c}; the new release serves")),
+        (Err(e), Err(c)) => {
+            return Err(e.map_message(|text| format!("{text}; the cleanup failed too: {c}")));
+        }
+        (Ok(()), Err(c)) => {
+            return Err(c.map_message(|text| format!("{text}; the new release serves")));
+        }
     }
     Ok(json!({
         "action": j.action(),
@@ -302,7 +313,7 @@ fn forward(
     plan: &Plan,
     j: &mut Journal,
     phases: &mut Phases,
-) -> Result<(), String> {
+) -> Result<(), ActionError> {
     match j.action() {
         Action::Deploy => {
             phases.run("build", || build(m, plan, j))?;
@@ -364,7 +375,7 @@ fn forward(
 /// Orbit's `after`: each `after_activation` step in the new live, which already serves. A failed required step fails the
 /// Operation and the new live keeps serving. Unlike a build step, a step a crash cut off never runs again: it ran on
 /// traffic, so it fails as interrupted.
-fn after(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<()>, String> {
+fn after(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<()>, ActionError> {
     let mut ran = false;
     for (index, step) in plan.after_steps.iter().enumerate() {
         let key = format!("after-{index}");
@@ -372,10 +383,13 @@ fn after(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
             continue;
         }
         let failed = |e: &str| {
-            format!(
-                "deployment.step_failed: after-activation step {} ({}) {e}; the new release serves",
-                index + 1,
-                step.name
+            ActionError::coded(
+                "deployment.step_failed",
+                format_args!(
+                    "after-activation step {} ({}) {e}; the new release serves",
+                    index + 1,
+                    step.name
+                ),
             )
         };
         if j.started_steps.contains(&key) {
@@ -401,7 +415,7 @@ fn after(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
 }
 
 /// Orbit's `build`: wake preparation, check out and install, run the build steps, measure and seal.
-fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<()>, String> {
+fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<()>, ActionError> {
     if j.built {
         return Ok(Outcome::Skipped(()));
     }
@@ -422,10 +436,9 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
         // required may fail: the build goes on (Orbit's best-effort step).
         if let Err(e) = m.run_step(None, step) {
             if step.required {
-                return Err(format!(
-                    "deployment.step_failed: build step {} ({}) failed: {e}",
-                    index + 1,
-                    step.name
+                return Err(ActionError::coded(
+                    "deployment.step_failed",
+                    format_args!("build step {} ({}) failed: {e}", index + 1, step.name),
                 ));
             }
             j.failed_steps.push(step.name.clone());
@@ -438,7 +451,10 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
         .strip_prefix("sha256:")
         .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        return Err("deployment.step_failed: invalid build digest".into());
+        return Err(ActionError::coded(
+            "deployment.step_failed",
+            "invalid build digest",
+        ));
     }
     j.build_bytes = m.build_bytes()?;
     j.artifact = Some(artifact);
@@ -446,7 +462,7 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
     save(m, j).map(Outcome::Done)
 }
 
-fn park(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, String> {
+fn park(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, ActionError> {
     if j.parked || !j.preparer_awake {
         return Ok(Outcome::Skipped(()));
     }
@@ -455,13 +471,16 @@ fn park(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, String> {
     save(m, j).map(Outcome::Done)
 }
 
-fn switch(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, String> {
+fn switch(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, ActionError> {
     if j.switched {
         check_selection(m, Some(&j.sha))?;
         return Ok(Outcome::Skipped(()));
     }
     if !j.ready {
-        return Err("deployment.not_ready: the candidate has not passed readiness".into());
+        return Err(ActionError::coded(
+            "deployment.not_ready",
+            "the candidate has not passed readiness",
+        ));
     }
     if !j.switch_started {
         check_selection(m, j.previous.as_deref())?;
@@ -478,7 +497,10 @@ fn switch(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, String>
     }
     if j.reversed || j.reversing {
         reverse(m, j)?;
-        return Err("deployment.switch_failed: this Operation is restoring its predecessor".into());
+        return Err(ActionError::coded(
+            "deployment.switch_failed",
+            "this Operation is restoring its predecessor",
+        ));
     }
     match switch_over(m, j) {
         Ok(()) => {
@@ -486,17 +508,19 @@ fn switch(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, String>
             save(m, j).map(Outcome::Done)
         }
         Err(e) => match reverse(m, j) {
-            Ok(()) => Err(format!(
-                "deployment.switch_failed: restored the previous selection: {e}"
+            Ok(()) => Err(ActionError::coded(
+                "deployment.switch_failed",
+                format_args!("restored the previous selection: {e}"),
             )),
-            Err(r) => Err(format!(
-                "deployment.switch_failed: {e}; restoring the previous selection failed too: {r}"
+            Err(r) => Err(ActionError::coded(
+                "deployment.switch_failed",
+                format_args!("{e}; restoring the previous selection failed too: {r}"),
             )),
         },
     }
 }
 
-fn switch_over(m: &mut impl Releases, j: &Journal) -> Result<(), String> {
+fn switch_over(m: &mut impl Releases, j: &Journal) -> Result<(), ActionError> {
     let address = j.address.as_deref().ok_or("the candidate has no address")?;
     let upstream = m.dial_to(address);
     m.route_switch(Some(&upstream), Some(&j.sha))?;
@@ -510,7 +534,7 @@ fn switch_over(m: &mut impl Releases, j: &Journal) -> Result<(), String> {
 }
 
 /// Orbit's `switch-back`: the candidate stops serving and working, the previous live serves and works as before.
-fn reverse(m: &mut impl Releases, j: &mut Journal) -> Result<(), String> {
+fn reverse(m: &mut impl Releases, j: &mut Journal) -> Result<(), ActionError> {
     if !j.switch_started || j.reversed || j.verified {
         return Ok(());
     }
@@ -540,7 +564,7 @@ fn reverse(m: &mut impl Releases, j: &mut Journal) -> Result<(), String> {
     save(m, j)
 }
 
-fn verify_restored(m: &mut impl Releases, j: &Journal) -> Result<(), String> {
+fn verify_restored(m: &mut impl Releases, j: &Journal) -> Result<(), ActionError> {
     let restored = Inventory {
         live: j.previous.clone(),
         old: j.previous_old.clone(),
@@ -564,26 +588,32 @@ fn verify_restored(m: &mut impl Releases, j: &Journal) -> Result<(), String> {
             })
             .collect();
         m.units_stable(previous, &restored)
-            .map_err(|e| format!("deployment.restore_unstable: {e}"))
+            .map_err(|e| ActionError::coded("deployment.restore_unstable", format_args!("{e}")))
     } else if m.public_statuses()? != j.initial_statuses {
-        Err("deployment.switch_failed: the site's earlier answer was not restored".into())
+        Err(ActionError::coded(
+            "deployment.switch_failed",
+            "the site's earlier answer was not restored",
+        ))
     } else {
         Ok(())
     }
 }
 
-fn public_ready(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, String> {
+fn public_ready(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, ActionError> {
     if j.verified {
         return Ok(Outcome::Skipped(()));
     }
     if !j.switched {
-        return Err("deployment.switch_failed: the candidate has not switched".into());
+        return Err(ActionError::coded(
+            "deployment.switch_failed",
+            "the candidate has not switched",
+        ));
     }
     check_selection(m, Some(&j.sha))?;
     m.public_probe()?;
     m.units_active(&j.sha, &j.units)?;
     m.units_stable(&j.sha, &j.units)
-        .map_err(|e| format!("deployment.not_ready: {e}"))?;
+        .map_err(|e| ActionError::coded("deployment.not_ready", format_args!("{e}")))?;
     let record = Record {
         artifact: j.artifact.clone().ok_or("no artifact")?,
         units: j.units.clone(),
@@ -599,7 +629,7 @@ fn public_ready(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, S
 }
 
 /// Stops `sha`'s web server once ([`Releases::stop_web`]), which finishes its in-flight requests.
-fn drain(m: &mut impl Releases, j: &mut Journal, sha: &str) -> Result<(), String> {
+fn drain(m: &mut impl Releases, j: &mut Journal, sha: &str) -> Result<(), ActionError> {
     if j.quiesced {
         return Ok(());
     }
@@ -609,7 +639,7 @@ fn drain(m: &mut impl Releases, j: &mut Journal, sha: &str) -> Result<(), String
 }
 
 /// Orbit's `retire`: the former live drains and stops, kept for rollback; the release before it goes.
-fn retire(m: &mut impl Releases, j: &mut Journal) -> Result<(), String> {
+fn retire(m: &mut impl Releases, j: &mut Journal) -> Result<(), ActionError> {
     check_selection(m, Some(&j.sha))?;
     if let Some(previous) = j.previous.clone()
         && !j.parked_previous
@@ -637,7 +667,7 @@ fn release_unused(
     m: &mut impl Releases,
     j: &mut Journal,
     inventory: &Inventory,
-) -> Result<(), String> {
+) -> Result<(), ActionError> {
     if j.retired || j.cleaned {
         return Ok(());
     }
@@ -675,7 +705,7 @@ fn release_unused(
 }
 
 /// Reports the live release after checking its link and the upstream read through Caddy's admin socket.
-pub fn readback(m: &mut impl Releases) -> Result<Value, String> {
+pub fn readback(m: &mut impl Releases) -> Result<Value, ActionError> {
     let inventory = m.inventory()?;
     check_selection(m, inventory.live.as_deref())?;
     let (address, artifact) = match &inventory.live {

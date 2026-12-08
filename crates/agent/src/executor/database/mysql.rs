@@ -198,7 +198,7 @@ pub async fn create_async(
     user: &str,
     password: &str,
     test_prefix: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), orbit_proto::ActionError> {
     let mut conn = admin.my_connect("mysql").await?;
     for db in databases {
         if schema_exists(&mut conn, db).await? && !database_granted(&mut conn, user, db).await? {
@@ -231,7 +231,10 @@ pub async fn create_async(
         ),
     )
     .await?;
-    prove_login(admin, database, user, password).await.map(drop)
+    prove_login(admin, database, user, password)
+        .await
+        .map(drop)
+        .map_err(Into::into)
 }
 
 pub(super) async fn prove_login(

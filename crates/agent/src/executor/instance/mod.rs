@@ -35,6 +35,8 @@ mod release;
 pub mod render;
 mod source;
 
+use orbit_proto::ActionError;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -157,7 +159,7 @@ fn production(params: &Value) -> bool {
 
 /// `instance.create`: a development Instance's container ([`machine::create`]), or a production Instance's shared volume
 /// and release folder ([`release::create`]).
-pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if production(params) {
         release::create(ctx, params)
     } else {
@@ -167,7 +169,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 /// `instance.deploy`: a development default's new commit and seed ([`machine::deploy`]), or a production release
 /// ([`release::deploy`]).
-pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if production(params) {
         release::deploy(ctx, params)
     } else {
@@ -916,7 +918,7 @@ fn teardown(
 /// Runs the teardown steps, then deletes the container with its snapshots and the node's mirror. Answers
 /// `{container, removed, teardown}`; a container that is already gone counts as removed. A failed teardown step stops
 /// the removal, so the Instance stays for a rerun.
-pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if production(params) {
         return release::destroy(ctx, params);
     }
@@ -952,7 +954,7 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     match std::fs::remove_dir_all(&mirror) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("remove mirror: {e}")),
+        Err(e) => return Err(format!("remove mirror: {e}").into()),
     }
     let _ = std::fs::remove_file(machine::checkout_lock_path(s, p.instance_id));
     // A slept Instance's plan, limits record, asleep marker and access logs go with its container, and so does its mail

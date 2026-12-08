@@ -853,9 +853,12 @@ pub struct InstallRecord {
     pub version: String,
     pub previous: String,
     pub outcome: InstallOutcome,
-    /// `"<code>: <summary>"` when the outcome is not `installed`.
+    /// Diagnostic text when the swap fails.
     #[serde(default)]
     pub error: Option<String>,
+    /// Machine-readable code when the swap fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     pub at: DateTime<Utc>,
 }
 
@@ -1132,7 +1135,8 @@ mod tests {
                 version: "v2".into(),
                 previous: "v1".into(),
                 outcome: InstallOutcome::RolledBack,
-                error: Some("agent.health_check_failed: no heartbeat".into()),
+                error: Some("tool.agent_health_check_failed: no heartbeat".into()),
+                error_code: Some("tool.agent_health_check_failed".into()),
                 at: Utc::now(),
             }),
             seal_key: seal::SealKey::generate().public(),

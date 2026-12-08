@@ -31,7 +31,7 @@ pub mod vpn;
 mod websocket;
 
 use chrono::{DateTime, Utc};
-use orbit_proto::{ActionRequest, ActionResult, action};
+use orbit_proto::{ActionError, ActionRequest, ActionResult, action};
 
 pub(crate) use accounts::gid as group_id;
 
@@ -73,25 +73,45 @@ pub struct Context {
 pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     let _instance = instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold);
     let result = match req.kind.as_str() {
-        action::PING => ping::ping(ctx, &req.params),
-        action::ROLE_ADD => role::add(ctx, &req.params),
-        action::ROLE_REMOVE => role::remove(ctx, &req.params),
-        action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
-        action::NODE_SETUP => node_setup::node_setup(ctx, &req.params),
-        action::NODE_CONVERGE => converge::converge(ctx, &req.params),
-        action::PKI_RENEW => pki::renew(ctx, &req.params),
-        action::ROUTE_CADDY_CONVERGE => route::converge(ctx, &req.params),
-        action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
-        action::DATABASE_SERVER_CLOSE => database::server_close(ctx, &req.params),
+        action::PING => ping::ping(ctx, &req.params).map_err(ActionError::from),
+        action::ROLE_ADD => role::add(ctx, &req.params).map_err(ActionError::from),
+        action::ROLE_REMOVE => role::remove(ctx, &req.params).map_err(ActionError::from),
+        action::NODE_REMOVE => {
+            node_remove::node_remove(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::NODE_SETUP => node_setup::node_setup(ctx, &req.params).map_err(ActionError::from),
+        action::NODE_CONVERGE => converge::converge(ctx, &req.params).map_err(ActionError::from),
+        action::PKI_RENEW => pki::renew(ctx, &req.params).map_err(ActionError::from),
+        action::ROUTE_CADDY_CONVERGE => {
+            route::converge(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_SERVER_CREATE => {
+            database::server_create(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_SERVER_CLOSE => {
+            database::server_close(ctx, &req.params).map_err(ActionError::from)
+        }
         action::DATABASE_CREATE => database::create(ctx, &req.params),
-        action::DATABASE_REGISTER => database::register(ctx, &req.params),
-        action::DATABASE_TEST_CLEAN => database::test_clean(ctx, &req.params),
-        action::DATABASE_DESTROY => database::destroy(ctx, &req.params),
-        action::DATABASE_USER_CREATE => database::user_create(ctx, &req.params),
-        action::DATABASE_SERVER_DESTROY => database::server_destroy(ctx, &req.params),
-        action::DATABASE_IMPORT => database::import::import(ctx, &req.params),
-        action::DATABASE_WRITE => database::read::write(&req.params),
-        action::WEBSOCKET_LISTENER => websocket::listener(ctx, &req.params),
+        action::DATABASE_REGISTER => {
+            database::register(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_TEST_CLEAN => {
+            database::test_clean(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_DESTROY => database::destroy(ctx, &req.params).map_err(ActionError::from),
+        action::DATABASE_USER_CREATE => {
+            database::user_create(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_SERVER_DESTROY => {
+            database::server_destroy(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_IMPORT => {
+            database::import::import(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_WRITE => database::read::write(&req.params).map_err(ActionError::from),
+        action::WEBSOCKET_LISTENER => {
+            websocket::listener(ctx, &req.params).map_err(ActionError::from)
+        }
         action::INSTANCE_CREATE => instance::create(ctx, &req.params),
         action::INSTANCE_DEPLOY => instance::deploy(ctx, &req.params),
         action::INSTANCE_DESTROY => instance::destroy(ctx, &req.params),
@@ -101,17 +121,31 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_CAPACITY_READ => instance::capacity_read(ctx, &req.params),
         action::INSTANCE_SOURCE_READ => instance::source_read(ctx, &req.params),
         action::INSTANCE_SETUP => instance::setup(ctx, &req.params),
-        action::PROJECT_SOURCE => instance::project_source(ctx, &req.params),
-        action::INSTANCE_MAILPIT_SETUP => instance::mailpit_setup(ctx, &req.params),
+        action::PROJECT_SOURCE => {
+            instance::project_source(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::INSTANCE_MAILPIT_SETUP => {
+            instance::mailpit_setup(ctx, &req.params).map_err(ActionError::from)
+        }
         action::INSTANCE_SLEEP => instance::sleep(ctx, &req.params),
-        action::INSTANCE_WAKE => instance::wake(ctx, &req.params),
-        action::INSTANCE_DEV_ENV => instance::dev_env(ctx, &req.params),
-        action::INSTANCE_LOGS => logs::instance_logs(ctx, &req.params),
-        action::INSTANCE_TRANSFER_EXPORT => instance::transfer_export(ctx, &req.params),
-        action::INSTANCE_TRANSFER_IMPORT => instance::transfer_import(ctx, &req.params),
-        action::INSTANCE_TRANSFER_PUBLISH_CONN => instance::transfer_publish_conn(ctx, &req.params),
-        action::INSTANCE_TRANSFER_RESTORE => instance::transfer_restore(ctx, &req.params),
-        action::LOG_STREAMS_APPLY => logs::streams_apply(ctx, &req.params),
+        action::INSTANCE_WAKE => instance::wake(ctx, &req.params).map_err(ActionError::from),
+        action::INSTANCE_DEV_ENV => instance::dev_env(ctx, &req.params).map_err(ActionError::from),
+        action::INSTANCE_LOGS => logs::instance_logs(ctx, &req.params).map_err(ActionError::from),
+        action::INSTANCE_TRANSFER_EXPORT => {
+            instance::transfer_export(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::INSTANCE_TRANSFER_IMPORT => {
+            instance::transfer_import(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::INSTANCE_TRANSFER_PUBLISH_CONN => {
+            instance::transfer_publish_conn(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::INSTANCE_TRANSFER_RESTORE => {
+            instance::transfer_restore(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::LOG_STREAMS_APPLY => {
+            logs::streams_apply(ctx, &req.params).map_err(ActionError::from)
+        }
         action::PROCESS_CREATE => processes::create_action(ctx, &req.params),
         action::PROCESS_UPDATE => processes::update_action(ctx, &req.params),
         action::PROCESS_START => processes::start_action(ctx, &req.params),
@@ -130,12 +164,18 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
             schedules::install_instance_definitions_action(ctx, &req.params)
         }
-        action::CONN_SESSION_ISSUE => instance::session_issue(ctx, &req.params),
-        action::CONN_SESSION_REVOKE => instance::session_revoke(ctx, &req.params),
+        action::CONN_SESSION_ISSUE => {
+            instance::session_issue(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::CONN_SESSION_REVOKE => {
+            instance::session_revoke(ctx, &req.params).map_err(ActionError::from)
+        }
         action::INSTANCE_CONNECTION_ENVIRONMENT => {
             instance::connection_environment(ctx, &req.params)
         }
-        action::INSTANCE_SYNC_ENVIRONMENT => instance::sync_environment(ctx, &req.params),
+        action::INSTANCE_SYNC_ENVIRONMENT => {
+            instance::sync_environment(ctx, &req.params).map_err(ActionError::from)
+        }
         action::FIREWALL_ALLOW => firewall::allow(ctx, &req.params),
         action::FIREWALL_DENY => firewall::deny(ctx, &req.params),
         action::FIREWALL_REMOVE => firewall::remove(ctx, &req.params),
@@ -145,10 +185,17 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::TOOL_CONVERGE => tools::converge_action(ctx, &req.params),
         action::TOOL_APT_REPOSITORY_ADD => tools::apt_repository_add_action(ctx, &req.params),
         action::TOOL_APT_REPOSITORY_REMOVE => tools::apt_repository_remove_action(ctx, &req.params),
-        action::TOOL_MANAGER_LIST => crate::observer::tool_manager_list(ctx, &req.params),
-        action::VPN_CONVERGE => vpn::converge(ctx, &req.params),
-        action::NODE_WIREGUARD_CONVERGE => vpn::node_converge(ctx, &req.params),
-        other => Err(format!("unknown action kind: {other}")),
+        action::TOOL_MANAGER_LIST => {
+            crate::observer::tool_manager_list(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::VPN_CONVERGE => vpn::converge(ctx, &req.params).map_err(ActionError::from),
+        action::NODE_WIREGUARD_CONVERGE => {
+            vpn::node_converge(ctx, &req.params).map_err(ActionError::from)
+        }
+        other => {
+            Err(ActionError::from(format!("unknown action kind: {other}"))
+                .with_code("action.unknown"))
+        }
     };
     finalize(req.id, &req.kind, result)
 }
@@ -160,7 +207,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
 pub(crate) fn finalize(
     id: uuid::Uuid,
     kind: &str,
-    result: Result<serde_json::Value, String>,
+    result: Result<serde_json::Value, ActionError>,
 ) -> ActionResult {
     match result {
         Ok(mut output) => {
@@ -168,7 +215,10 @@ pub(crate) fn finalize(
             ActionResult::success(id, output)
         }
         // One place for every action: a failed step's output can carry a secret, and the error reaches the Gateway.
-        Err(error) => ActionResult::failure(id, orbit_redact::redact_credentials(&error)),
+        Err(error) => ActionResult::failure(
+            id,
+            error.map_message(|text| orbit_redact::redact_credentials(&text)),
+        ),
     }
 }
 

@@ -38,9 +38,11 @@ pub fn log_root(
     }
     let (project, name) = match flavor {
         Flavor::Development => (project(&ctx.roles), container_name(id)),
-        Flavor::Production => live_name(ctx, id)?.ok_or_else(|| {
-            format!("instance.release_unavailable: instance {id} has no live release")
-        })?,
+        Flavor::Production => live_name(ctx, id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                format!("instance.release_unavailable: instance {id} has no live release")
+            })?,
     };
     let instance =
         incus::read(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;

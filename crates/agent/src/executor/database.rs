@@ -288,9 +288,12 @@ fn pg_restrict_schema_sql(owner: &str) -> String {
     format!("REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT ALL ON SCHEMA public TO \"{owner}\"")
 }
 
-fn create_conflict(database: &str, user: &str) -> String {
-    format!(
-        "database.name_conflict: the server already holds a login or database named {database} or {user} that Orbit did not make"
+fn create_conflict(database: &str, user: &str) -> orbit_proto::ActionError {
+    orbit_proto::ActionError::coded(
+        "database.name_conflict",
+        format_args!(
+            "the server already holds a login or database named {database} or {user} that Orbit did not make"
+        ),
     )
 }
 
@@ -348,7 +351,7 @@ async fn create_async(
     user: &str,
     password: &str,
     locale: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), orbit_proto::ActionError> {
     let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
     let mut missing = Vec::new();
     for db in databases {
@@ -381,7 +384,9 @@ async fn create_async(
         let mut inside = admin.pg_connect(db, Some(ADMIN_TIMEOUT)).await?;
         pg_exec(&mut inside, pg_restrict_schema_sql(user)).await?;
     }
-    register::pg_prove_login(admin, databases[0], user, password).await
+    register::pg_prove_login(admin, databases[0], user, password)
+        .await
+        .map_err(Into::into)
 }
 
 /// Parses the optional `databases` list for `database.create` (primary + test pool databases),
@@ -416,10 +421,10 @@ fn create_databases_param<'a>(
     }
 }
 
-pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn create(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     let driver = session::driver(params)?;
     if driver == Driver::Redis {
-        return valkey::user_create(ctx, params);
+        return valkey::user_create(ctx, params).map_err(Into::into);
     }
     let db_max = driver.database_name_max();
     let user_max = driver.login_name_max();
@@ -1161,8 +1166,8 @@ mod tests {
                 &json!({"database": "shop_dev", "username": "shop_dev", "password": bad, "attempt": ATTEMPT}),
             )
             .unwrap_err();
-            assert_eq!(err, session::PASSWORD_ERROR);
-            assert!(!err.contains("SELECT 1;"));
+            assert_eq!(err.message(), session::PASSWORD_ERROR);
+            assert!(!err.message().contains("SELECT 1;"));
             let err = user_create(
                 &ctx,
                 &json!({"database": "shop_dev", "owner": "shop_dev", "username": "reader", "password": bad}),
@@ -1185,8 +1190,8 @@ mod tests {
                 }),
             )
             .unwrap_err();
-            assert_eq!(err, session::ROOT_PASSWORD_ERROR);
-            assert!(!err.contains("SELECT 1;"));
+            assert_eq!(err.message(), session::ROOT_PASSWORD_ERROR);
+            assert!(!err.message().contains("SELECT 1;"));
         }
         assert!(
             create(
@@ -1201,6 +1206,7 @@ mod tests {
                 }),
             )
             .unwrap_err()
+            .message()
             .contains("private IPv4")
         );
         assert_eq!(

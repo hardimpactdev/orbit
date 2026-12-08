@@ -809,7 +809,7 @@ fn params_accept_additive_fields_and_validate_known_fields() {
     let mut missing = base.clone();
     missing.as_object_mut().unwrap().remove("command");
     let err = parse::<CreateParams>(&missing).unwrap_err();
-    assert!(err.starts_with("schedule.invalid"), "{err}");
+    assert!(err.message().starts_with("schedule.invalid"), "{err}");
     let mut desired = base;
     desired["desired"] = json!("running");
     assert!(parse::<CreateParams>(&desired).is_err());

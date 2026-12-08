@@ -1,6 +1,8 @@
 //! `instance.create` and `instance.deploy`: the params, their checks, and the Instance's real container as the
 //! [`Machine`] the phases run on.
 
+use orbit_proto::ActionError;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
@@ -119,14 +121,14 @@ struct DeployParams {
     attachments: Option<super::attach::Attachments>,
 }
 
-fn check_url(url: &str) -> Result<(), String> {
+fn check_url(url: &str) -> Result<(), ActionError> {
     if url.starts_with('-') || url.contains(['\n', '\0', ' ']) {
         return Err("params.repository_url is not a repository URL".into());
     }
     Ok(())
 }
 
-fn check_steps(steps: &[Step]) -> Result<(), String> {
+fn check_steps(steps: &[Step]) -> Result<(), ActionError> {
     for step in steps {
         let name_ok = (1..=63).contains(&step.name.len())
             && step
@@ -134,24 +136,31 @@ fn check_steps(steps: &[Step]) -> Result<(), String> {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
         if !name_ok {
-            return Err("params.steps: a step name is not a token".into());
+            return Err(ActionError::coded(
+                "params.steps",
+                "a step name is not a token",
+            ));
         }
         // Every step list keeps one rule: a step runs at most 900 s.
         if !(1..=orbit_proto::step_limits::MAX_TIMEOUT_SECONDS).contains(&step.timeout_seconds) {
-            return Err(format!("step {}: timeout out of range", step.name));
+            return Err(format!("step {}: timeout out of range", step.name).into());
         }
         if step.inputs.len() > 32 || step.inputs.iter().any(|p| !valid_input(p)) {
             return Err(format!(
                 "step {}: inputs must be at most 32 workspace paths",
                 step.name
-            ));
+            )
+            .into());
         }
     }
     let timeouts = steps.iter().map(|step| step.timeout_seconds);
     if steps.len() > orbit_proto::step_limits::MAX_STEPS
         || timeouts.sum::<u64>() > orbit_proto::step_limits::MAX_TOTAL_SECONDS
     {
-        return Err("params.steps: the step list exceeds its size or timeout limit".into());
+        return Err(ActionError::coded(
+            "params.steps",
+            "the step list exceeds its size or timeout limit",
+        ));
     }
     Ok(())
 }
@@ -164,7 +173,7 @@ fn valid_input(p: &str) -> bool {
         && !p.bytes().any(|b| b.is_ascii_control())
 }
 
-fn check_web(web: Option<&Web>) -> Result<(), String> {
+fn check_web(web: Option<&Web>) -> Result<(), ActionError> {
     if let Some(w) = web
         && (w.root.as_deref().is_some_and(|r| !in_workspace(r)) || !in_workspace(&w.application))
     {
@@ -174,7 +183,7 @@ fn check_web(web: Option<&Web>) -> Result<(), String> {
 }
 
 /// Params [`CreateParams`]. Answers `{container, address, branch, commit, from, seed, units, processes, phases}`.
-pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: CreateParams = parse(params)?;
     if p.branch.as_deref().is_some_and(|b| !valid_branch(b)) {
         return Err("params.branch is not a branch name".into());
@@ -183,10 +192,16 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err("params.source.snapshot is not seed-<commit>".into());
     }
     if p.seed && p.source.is_some() {
-        return Err("params.seed: only a default takes the seed".into());
+        return Err(ActionError::coded(
+            "params.seed",
+            "only a default takes the seed",
+        ));
     }
     if p.seed_archive.is_some() && !p.seed {
-        return Err("params.seed_archive: only a default comes from a seed archive".into());
+        return Err(ActionError::coded(
+            "params.seed_archive",
+            "only a default comes from a seed archive",
+        ));
     }
     if let Some(a) = &p.seed_archive {
         a.check()?;
@@ -227,7 +242,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 /// Params [`DeployParams`]. Answers `{deployed, commit, seed, phases, ...}`.
-pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: DeployParams = parse(params)?;
     if !valid_branch(&p.branch) || p.branch == UNBORN {
         return Err("params.branch is not a branch name".into());
@@ -251,7 +266,7 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
     m.web = p.web;
     m.processes = p.processes;
     if !incus::exists(&m.project, &m.name)? {
-        return Err(format!("container {} not found", m.name));
+        return Err(format!("container {} not found", m.name).into());
     }
     let plan = phases::DeployPlan {
         instance_id: p.instance_id,
@@ -278,7 +293,7 @@ struct SetupParams {
 
 /// `instance.setup`: the Project's setup steps in the running container, from the start of the list ([`phases::setup`]).
 /// Answers `{steps, seconds}`.
-pub fn setup(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn setup(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: SetupParams = parse(params)?;
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
@@ -287,9 +302,9 @@ pub fn setup(ctx: &Context, params: &Value) -> Result<Value, String> {
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, String::new());
     m.application = p.application;
     if !incus::exists(&m.project, &m.name)? {
-        return Err(format!(
-            "instance.setup_unavailable: container {} not found",
-            m.name
+        return Err(ActionError::coded(
+            "instance.setup_unavailable",
+            format_args!("container {} not found", m.name),
         ));
     }
     m.start_container()?;
@@ -304,13 +319,13 @@ struct SourceParams {
 
 /// `instance.source_read`: what a development Instance's workspace holds, read-only, so `instance:clone` can take it as
 /// a production candidate (Orbit's "Check candidate source"). Answers `{branch, commit, dirty}`.
-pub fn source_read(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn source_read(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: SourceParams = parse(params)?;
     let mut m = Container::new(ctx, p.instance_id, String::new(), String::new());
     if !incus::exists(&m.project, &m.name)? {
-        return Err(format!(
-            "instance.candidate_unavailable: container {} not found",
-            m.name
+        return Err(ActionError::coded(
+            "instance.candidate_unavailable",
+            format_args!("container {} not found", m.name),
         ));
     }
     m.start_container()?;
@@ -386,7 +401,7 @@ impl<'a> Container<'a> {
         format!("{}/bootstrap/cache/config.php", self.application)
     }
 
-    fn branch(&self) -> Result<&str, String> {
+    fn branch(&self) -> Result<&str, ActionError> {
         self.branch
             .as_deref()
             .ok_or_else(|| "the Instance has no branch yet".into())
@@ -412,7 +427,7 @@ pub(super) fn mirror_has_first_parent(
     mirror: &str,
     branch: &str,
     wanted: &str,
-) -> Result<bool, String> {
+) -> Result<bool, ActionError> {
     let refname = format!("refs/heads/{branch}");
     let history = orbit_git::history_read(
         &orbit_git::NodeSystem::new(),
@@ -428,12 +443,12 @@ pub(super) fn mirror_has_first_parent(
     .map_err(git_error)?;
     match history.answers.as_slice() {
         [Answer::Bool(on_chain)] => Ok(*on_chain),
-        other => Err(format!("unexpected history_read answer: {other:?}")),
+        other => Err(format!("unexpected history_read answer: {other:?}").into()),
     }
 }
 
 /// How `head` relates to `commit` in the node's mirror, read through `orbit_git::history_read`.
-fn mirror_relation(mirror: &str, head: &str, commit: &str) -> Result<Relation, String> {
+fn mirror_relation(mirror: &str, head: &str, commit: &str) -> Result<Relation, ActionError> {
     if head == commit {
         return Ok(Relation::At);
     }
@@ -471,7 +486,7 @@ fn mirror_relation(mirror: &str, head: &str, commit: &str) -> Result<Relation, S
         [Answer::Bool(true), _] => Ok(Relation::Behind),
         [Answer::Bool(false), Answer::Bool(true)] => Ok(Relation::Ahead),
         [Answer::Bool(false), Answer::Bool(false)] => Ok(Relation::Diverged),
-        other => Err(format!("unexpected history_read answer: {other:?}")),
+        other => Err(format!("unexpected history_read answer: {other:?}").into()),
     }
 }
 
@@ -486,7 +501,7 @@ fn read_worktree(
     system: &orbit_git::NodeSystem,
     worktree: &str,
     at: Option<&orbit_git::At>,
-) -> Result<WorktreeState, String> {
+) -> Result<WorktreeState, ActionError> {
     let input = orbit_git::WorktreeInput::counts(worktree, at.cloned()).map_err(git_error)?;
     let read = orbit_git::worktree_read(system, &input).map_err(git_error)?;
     match read {
@@ -504,8 +519,8 @@ fn read_worktree(
             },
             untracked,
         }),
-        Worktree::Absent => Err(format!("workspace {worktree} not found")),
-        other => Err(format!("unexpected worktree_read answer: {other:?}")),
+        Worktree::Absent => Err(format!("workspace {worktree} not found").into()),
+        other => Err(format!("unexpected worktree_read answer: {other:?}").into()),
     }
 }
 
@@ -515,7 +530,7 @@ fn worktree_is_ancestor(
     at: Option<&orbit_git::At>,
     ancestor: &str,
     descendant: &str,
-) -> Result<bool, String> {
+) -> Result<bool, ActionError> {
     let input = orbit_git::HistoryInput::new(
         worktree,
         vec![orbit_git::HistoryQuery::IsAncestor([
@@ -528,7 +543,7 @@ fn worktree_is_ancestor(
     let history = orbit_git::history_read(system, &input).map_err(git_error)?;
     match history.answers.as_slice() {
         [Answer::Bool(ok)] => Ok(*ok),
-        other => Err(format!("unexpected history_read answer: {other:?}")),
+        other => Err(format!("unexpected history_read answer: {other:?}").into()),
     }
 }
 
@@ -557,17 +572,23 @@ fn checkout_worktree(
     target: &WorktreeTarget<'_>,
     branch: &str,
     commit: &str,
-) -> Result<u32, String> {
+) -> Result<u32, ActionError> {
     if let Some(parent) = std::path::Path::new(target.lock_file).parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create lock folder {}: {e}", parent.display()))?;
     }
     let before = read_worktree(system, target.worktree, target.at.as_ref())?;
     if before.workspace.dirty {
-        return Err("deployment.checkout_dirty: the workspace has tracked changes".into());
+        return Err(ActionError::coded(
+            "deployment.checkout_dirty",
+            "the workspace has tracked changes",
+        ));
     }
     let Some(before_head) = before.workspace.head else {
-        return Err("deployment.branch_diverged: the workspace has no commit".into());
+        return Err(ActionError::coded(
+            "deployment.branch_diverged",
+            "the workspace has no commit",
+        ));
     };
     if before.workspace.branch.as_deref() != Some(branch)
         || !worktree_is_ancestor(
@@ -578,9 +599,10 @@ fn checkout_worktree(
             commit,
         )?
     {
-        return Err(
-            "deployment.branch_diverged: the commit does not fast-forward the workspace".into(),
-        );
+        return Err(ActionError::coded(
+            "deployment.branch_diverged",
+            "the commit does not fast-forward the workspace",
+        ));
     }
     let order = orbit_git::CheckoutInput::on_branch(target.worktree, branch, target.at.clone())
         .and_then(|input| input.starting_at(commit))
@@ -588,14 +610,23 @@ fn checkout_worktree(
         .and_then(|input| input.under_lock(target.lock_file, target.lock_wait_ms))
         .map_err(git_error)?;
     let checked = orbit_git::checkout(system, &order).map_err(|failure| match failure.code {
-        "git.checkout_changed" => format!("deployment.checkout_dirty: {}", failure.detail),
-        "git.checkout_busy" => format!("instance.lifecycle_busy: {}", failure.detail),
-        _ => git_error(failure),
+        "git.checkout_changed" => ActionError::coded(
+            "deployment.checkout_dirty",
+            format_args!("{}", failure.detail),
+        ),
+        "git.checkout_busy" => ActionError::coded(
+            "instance.lifecycle_busy",
+            format_args!("{}", failure.detail),
+        ),
+        _ => git_error(failure).into(),
     })?;
     if checked.branch.as_deref() != Some(branch) || checked.head.as_deref() != Some(commit) {
-        return Err(format!(
-            "deployment.branch_changed: the workspace is at {:?} on {:?}, expected {branch} at {commit}",
-            checked.head, checked.branch
+        return Err(ActionError::coded(
+            "deployment.branch_changed",
+            format_args!(
+                "the workspace is at {:?} on {:?}, expected {branch} at {commit}",
+                checked.head, checked.branch
+            ),
         ));
     }
     // Untracked files Git does not ignore go, so the seed is clean; `.env` is excluded and ignored files stay.
@@ -603,9 +634,12 @@ fn checkout_worktree(
     if after.workspace.branch.as_deref() != Some(branch)
         || after.workspace.head.as_deref() != Some(commit)
     {
-        return Err(format!(
-            "deployment.branch_changed: the workspace is at {:?} on {:?}, expected {branch} at {commit}",
-            after.workspace.head, after.workspace.branch
+        return Err(ActionError::coded(
+            "deployment.branch_changed",
+            format_args!(
+                "the workspace is at {:?} on {:?}, expected {branch} at {commit}",
+                after.workspace.head, after.workspace.branch
+            ),
         ));
     }
     let clean_order =
@@ -618,13 +652,19 @@ fn checkout_worktree(
             .map_err(git_error)?;
     let cleaned =
         orbit_git::checkout(system, &clean_order).map_err(|failure| match failure.code {
-            "git.checkout_busy" => format!("instance.lifecycle_busy: {}", failure.detail),
-            _ => format!("the clean failed: {}", git_error(failure)),
+            "git.checkout_busy" => ActionError::coded(
+                "instance.lifecycle_busy",
+                format_args!("{}", failure.detail),
+            ),
+            _ => format!("the clean failed: {}", git_error(failure)).into(),
         })?;
     if cleaned.branch.as_deref() != Some(branch) || cleaned.head.as_deref() != Some(commit) {
-        return Err(format!(
-            "deployment.branch_changed: the workspace is at {:?} on {:?}, expected {branch} at {commit}",
-            cleaned.head, cleaned.branch
+        return Err(ActionError::coded(
+            "deployment.branch_changed",
+            format_args!(
+                "the workspace is at {:?} on {:?}, expected {branch} at {commit}",
+                cleaned.head, cleaned.branch
+            ),
         ));
     }
     Ok(after.untracked)
@@ -643,11 +683,11 @@ fn step_argv(id: u64, name: &str, prefix: &str, seconds: u64) -> [String; 16] {
 }
 
 impl Machine for Container<'_> {
-    fn container_exists(&mut self) -> Result<bool, String> {
-        incus::exists(&self.project, &self.name)
+    fn container_exists(&mut self) -> Result<bool, ActionError> {
+        Ok(incus::exists(&self.project, &self.name)?)
     }
 
-    fn make_container(&mut self) -> Result<String, String> {
+    fn make_container(&mut self) -> Result<String, ActionError> {
         let from = match (&self.source, &self.seed_archive) {
             (None, Some(archive)) => {
                 import_seed_archive(self.ctx, &self.project, &self.name, archive)?
@@ -664,7 +704,7 @@ impl Machine for Container<'_> {
         Ok(from.to_owned())
     }
 
-    fn start_container(&mut self) -> Result<(), String> {
+    fn start_container(&mut self) -> Result<(), ActionError> {
         let unshift = self.source.as_ref().map(|s| container_name(s.instance_id));
         if unshift.is_some() || self.seed_archive.is_some() {
             let present = incus::instance(&self.project, &self.name)?
@@ -711,30 +751,41 @@ impl Machine for Container<'_> {
                     self.web.as_ref(),
                 )?;
             }
-            start_container(&self.project, &self.name, unshift.as_deref())
+            Ok(start_container(
+                &self.project,
+                &self.name,
+                unshift.as_deref(),
+            )?)
         } else {
-            super::power::ensure_awake(self.ctx, self.id, None)
+            Ok(super::power::ensure_awake(self.ctx, self.id, None)?)
         }
     }
 
-    fn address(&mut self) -> Result<String, String> {
-        address(&self.project, &self.name)
+    fn address(&mut self) -> Result<String, ActionError> {
+        Ok(address(&self.project, &self.name)?)
     }
 
-    fn pin_address(&mut self, address: &str) -> Result<(), String> {
-        super::pin_address(&self.project, &self.name, address)
+    fn pin_address(&mut self, address: &str) -> Result<(), ActionError> {
+        Ok(super::pin_address(&self.project, &self.name, address)?)
     }
 
-    fn start_conn(&mut self) -> Result<Value, String> {
+    fn start_conn(&mut self) -> Result<Value, ActionError> {
         let conn = self
             .conn
             .as_ref()
             .ok_or("the create names no Conn Server")?;
         let source = self.source.as_ref().map(|s| s.instance_id);
-        super::conn::start(self.ctx, &self.project, &self.name, self.id, source, conn)
+        Ok(super::conn::start(
+            self.ctx,
+            &self.project,
+            &self.name,
+            self.id,
+            source,
+            conn,
+        )?)
     }
 
-    fn own_access(&mut self) -> Result<Value, String> {
+    fn own_access(&mut self) -> Result<Value, ActionError> {
         let reached = super::attach::converge(
             &self.ctx.roles,
             self.id,
@@ -745,7 +796,7 @@ impl Machine for Container<'_> {
         Ok(json!({"acl": reached.acl, "hosts": reached.hosts}))
     }
 
-    fn checkout_mark(&mut self) -> Result<Option<String>, String> {
+    fn checkout_mark(&mut self) -> Result<Option<String>, ActionError> {
         let path = format!("/var/lib/{}/workspace-checkout", self.ctx.roles.prefix);
         let Some(text) = pull_file(&self.project, &self.name, &path)? else {
             return Ok(None);
@@ -757,7 +808,7 @@ impl Machine for Container<'_> {
             .flatten())
     }
 
-    fn first_checkout(&mut self) -> Result<(String, String), String> {
+    fn first_checkout(&mut self) -> Result<(String, String), ActionError> {
         let branch = match &self.branch {
             Some(b) => b.clone(),
             None => remote_head(&self.url, self.token.as_deref())?,
@@ -784,11 +835,16 @@ impl Machine for Container<'_> {
         Ok((branch, commit))
     }
 
-    fn configure_github(&mut self) -> Result<(), String> {
-        super::github::converge(&self.ctx.roles.prefix, &self.project, &self.name, &self.url)
+    fn configure_github(&mut self) -> Result<(), ActionError> {
+        Ok(super::github::converge(
+            &self.ctx.roles.prefix,
+            &self.project,
+            &self.name,
+            &self.url,
+        )?)
     }
 
-    fn write_env(&mut self) -> Result<Value, String> {
+    fn write_env(&mut self) -> Result<Value, ActionError> {
         let env = self.environment.as_ref().ok_or("no environment to write")?;
         if let Some(dev_env) = &self.dev_env {
             super::dev_env::apply(
@@ -800,18 +856,18 @@ impl Machine for Container<'_> {
                 dev_env,
             )?;
         }
-        write_env(
+        Ok(write_env(
             &self.project,
             &self.name,
             &self.application,
             env,
             self.source.is_none(),
-        )
+        )?)
     }
 
-    fn set_up_mail(&mut self) -> Result<Value, String> {
+    fn set_up_mail(&mut self) -> Result<Value, ActionError> {
         // Nothing runs yet on a first create; a resumed one restarts its units in the start phase.
-        mail_path(
+        Ok(mail_path(
             &self.ctx.roles,
             &self.project,
             &self.name,
@@ -819,10 +875,10 @@ impl Machine for Container<'_> {
             &self.application,
             self.mail,
         )
-        .map(|(mail, _)| mail)
+        .map(|(mail, _)| mail)?)
     }
 
-    fn attach(&mut self) -> Result<Value, String> {
+    fn attach(&mut self) -> Result<Value, ActionError> {
         let a = self
             .attachments
             .as_ref()
@@ -842,7 +898,7 @@ impl Machine for Container<'_> {
         Ok(out)
     }
 
-    fn detach(&mut self) -> Result<(), String> {
+    fn detach(&mut self) -> Result<(), ActionError> {
         let a = self
             .attachments
             .as_ref()
@@ -856,7 +912,7 @@ impl Machine for Container<'_> {
         Ok(())
     }
 
-    fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
+    fn fetch(&mut self, wanted: Option<&str>) -> Result<String, ActionError> {
         let branch = self.branch()?.to_owned();
         let head = fetch(
             &self.mirror,
@@ -865,29 +921,30 @@ impl Machine for Container<'_> {
             true,
             self.token.as_deref(),
         )
-        .map_err(|e| format!("instance.container_fetch_failed: {e}"))?
+        .map_err(|e| ActionError::coded("instance.container_fetch_failed", format_args!("{e}")))?
         .ok_or_else(|| format!("the origin has no branch {branch}"))?;
         let Some(wanted) = wanted else {
             return Ok(head);
         };
         if !mirror_has_first_parent(&self.mirror, &branch, wanted)? {
-            return Err(format!(
-                "deployment.commit_not_on_branch: {wanted} is not on {branch}'s first-parent chain"
+            return Err(ActionError::coded(
+                "deployment.commit_not_on_branch",
+                format_args!("{wanted} is not on {branch}'s first-parent chain"),
             ));
         }
         Ok(wanted.to_owned())
     }
 
-    fn workspace(&mut self) -> Result<Workspace, String> {
+    fn workspace(&mut self) -> Result<Workspace, ActionError> {
         let at = git_at(&self.project, &self.name)?;
         Ok(read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?.workspace)
     }
 
-    fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, String> {
+    fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, ActionError> {
         mirror_relation(&self.mirror, head, commit)
     }
 
-    fn deploy_checkout(&mut self, commit: &str) -> Result<Value, String> {
+    fn deploy_checkout(&mut self, commit: &str) -> Result<Value, ActionError> {
         let branch = self.branch()?.to_owned();
         let head = self.workspace()?.head;
         // Only what the workspace lacks travels (Orbit's bundle prerequisite).
@@ -1000,17 +1057,17 @@ impl Machine for Container<'_> {
         )
     }
 
-    fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, String> {
-        orbit_git::head_objects(
+    fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, ActionError> {
+        Ok(orbit_git::head_objects(
             &orbit_git::NodeSystem::new(),
             WORKSPACE,
             paths,
             &git_at(&self.project, &self.name)?,
         )
-        .map_err(git_error)
+        .map_err(git_error)?)
     }
 
-    fn step_record(&mut self, name: &str) -> Result<Option<String>, String> {
+    fn step_record(&mut self, name: &str) -> Result<Option<String>, ActionError> {
         let path = format!("{STEP_RECORDS}/{name}");
         Ok(pull_file(&self.project, &self.name, &path)?.map(|d| d.trim().to_owned()))
     }
@@ -1020,7 +1077,7 @@ impl Machine for Container<'_> {
         name: &str,
         digest: Option<&str>,
         keep: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<(), ActionError> {
         let listed = exec(
             &self.project,
             &self.name,
@@ -1047,7 +1104,7 @@ impl Machine for Container<'_> {
         }
         let path = format!("{STEP_RECORDS}/{name}");
         match digest {
-            Some(d) => push_file(
+            Some(d) => Ok(push_file(
                 &self.project,
                 &self.name,
                 &path,
@@ -1055,8 +1112,8 @@ impl Machine for Container<'_> {
                 0,
                 "0644",
                 format!("{d}\n").as_bytes(),
-            ),
-            None => incus::remove_file(&self.project, &self.name, &path),
+            )?),
+            None => Ok(incus::remove_file(&self.project, &self.name, &path)?),
         }
     }
 
@@ -1083,14 +1140,14 @@ impl Machine for Container<'_> {
         StepFailure::check_status(done.code)
     }
 
-    fn install_processes(&mut self) -> Result<Value, String> {
+    fn install_processes(&mut self) -> Result<Value, ActionError> {
         crate::executor::processes::install_instance_definitions_action(
             self.ctx,
             &json!({"instance_id": self.id, "processes": self.process_params(false)}),
         )
     }
 
-    fn start_units(&mut self) -> Result<Value, String> {
+    fn start_units(&mut self) -> Result<Value, ActionError> {
         let s = &self.ctx.roles;
         let (project, name) = (&self.project, &self.name);
         let path = instances::path(s);
@@ -1157,41 +1214,42 @@ impl Machine for Container<'_> {
         Ok(json!({"units": units, "processes": processes}))
     }
 
-    fn check(&mut self, commit: &str) -> Result<(), String> {
+    fn check(&mut self, commit: &str) -> Result<(), ActionError> {
         let w = self.workspace()?;
         if w.branch.as_deref() != self.branch.as_deref() || w.head.as_deref() != Some(commit) {
-            return Err(format!(
-                "deployment.branch_changed: the workspace is not at {commit}"
+            return Err(ActionError::coded(
+                "deployment.branch_changed",
+                format_args!("the workspace is not at {commit}"),
             ));
         }
         wait_active(&self.project, &self.name, &self.units)
-            .map_err(|e| format!("deployment.processes_inactive: {e}"))
+            .map_err(|e| ActionError::coded("deployment.processes_inactive", format_args!("{e}")))
     }
 
     fn php_index(
         &mut self,
         policy: super::phpactor::Policy,
-    ) -> Result<Option<super::phpactor::Pending>, String> {
-        super::phpactor::index(
+    ) -> Result<Option<super::phpactor::Pending>, ActionError> {
+        Ok(super::phpactor::index(
             &self.ctx.roles,
             &self.project,
             &self.name,
             &self.application,
             policy,
-        )
+        )?)
     }
 
-    fn php_index_seeded(&mut self, index: super::phpactor::Pending) -> Result<(), String> {
-        super::phpactor::seeded(&self.project, &self.name, index)
+    fn php_index_seeded(&mut self, index: super::phpactor::Pending) -> Result<(), ActionError> {
+        Ok(super::phpactor::seeded(&self.project, &self.name, index)?)
     }
 
-    fn snapshots(&mut self) -> Result<Vec<String>, String> {
+    fn snapshots(&mut self) -> Result<Vec<String>, ActionError> {
         Ok(incus::instance(&self.project, &self.name)?
             .ok_or_else(|| format!("container {} not found", self.name))?
             .snapshots)
     }
 
-    fn stop_units(&mut self) -> Result<Vec<String>, String> {
+    fn stop_units(&mut self) -> Result<Vec<String>, ActionError> {
         let pattern = format!("{}-*.service", self.ctx.roles.prefix);
         let listed = exec(
             &self.project,
@@ -1220,7 +1278,7 @@ impl Machine for Container<'_> {
         Ok(units)
     }
 
-    fn resume_units(&mut self, units: &[String]) -> Result<(), String> {
+    fn resume_units(&mut self, units: &[String]) -> Result<(), ActionError> {
         if units.is_empty() {
             return Ok(());
         }
@@ -1228,10 +1286,10 @@ impl Machine for Container<'_> {
         start.extend(units.iter().map(String::as_str));
         exec(&self.project, &self.name, 120, &start)?;
         // Review note on Orbit's chart: a unit that fails only on the start after the seed is caught here.
-        wait_active(&self.project, &self.name, units)
+        Ok(wait_active(&self.project, &self.name, units)?)
     }
 
-    fn write_manifest(&mut self, commit: &str) -> Result<(), String> {
+    fn write_manifest(&mut self, commit: &str) -> Result<(), ActionError> {
         let at = git_at(&self.project, &self.name)?;
         let state = read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?;
         let clean = !state.workspace.dirty && state.untracked == 0;
@@ -1241,7 +1299,7 @@ impl Machine for Container<'_> {
             "taken_at": Utc::now(),
             "workspace_clean": clean,
         });
-        push_file(
+        Ok(push_file(
             &self.project,
             &self.name,
             &format!("/etc/{}/seed-manifest.json", self.ctx.roles.prefix),
@@ -1249,22 +1307,22 @@ impl Machine for Container<'_> {
             0,
             "0644",
             format!("{manifest}\n").as_bytes(),
-        )
+        )?)
     }
 
-    fn snapshot_create(&mut self, name: &str) -> Result<(), String> {
-        snapshot(&self.project, &self.name, name, orbit_incus::State::Present).map(drop)
+    fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError> {
+        Ok(snapshot(&self.project, &self.name, name, orbit_incus::State::Present).map(drop)?)
     }
 
-    fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+    fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        orbit_incus::Local::default()
+        Ok(orbit_incus::Local::default()
             .snapshot_rename(&self.project, &self.name, from, to, deadline)
-            .map_err(incus::incus_error)
+            .map_err(incus::incus_error)?)
     }
 
-    fn snapshot_delete(&mut self, name: &str) -> Result<(), String> {
-        snapshot(&self.project, &self.name, name, orbit_incus::State::Absent).map(drop)
+    fn snapshot_delete(&mut self, name: &str) -> Result<(), ActionError> {
+        Ok(snapshot(&self.project, &self.name, name, orbit_incus::State::Absent).map(drop)?)
     }
 }
 
@@ -1342,49 +1400,49 @@ mod tests {
     }
 
     impl Machine for GitMachine {
-        fn container_exists(&mut self) -> Result<bool, String> {
+        fn container_exists(&mut self) -> Result<bool, ActionError> {
             Ok(true)
         }
-        fn make_container(&mut self) -> Result<String, String> {
+        fn make_container(&mut self) -> Result<String, ActionError> {
             Ok("image".into())
         }
-        fn start_container(&mut self) -> Result<(), String> {
+        fn start_container(&mut self) -> Result<(), ActionError> {
             Ok(())
         }
-        fn address(&mut self) -> Result<String, String> {
+        fn address(&mut self) -> Result<String, ActionError> {
             Ok("10.0.0.2".into())
         }
-        fn pin_address(&mut self, _: &str) -> Result<(), String> {
+        fn pin_address(&mut self, _: &str) -> Result<(), ActionError> {
             Ok(())
         }
-        fn start_conn(&mut self) -> Result<Value, String> {
+        fn start_conn(&mut self) -> Result<Value, ActionError> {
             Ok(json!({}))
         }
-        fn own_access(&mut self) -> Result<Value, String> {
+        fn own_access(&mut self) -> Result<Value, ActionError> {
             Ok(json!({}))
         }
-        fn checkout_mark(&mut self) -> Result<Option<String>, String> {
+        fn checkout_mark(&mut self) -> Result<Option<String>, ActionError> {
             Ok(self.workspace()?.head)
         }
-        fn first_checkout(&mut self) -> Result<(String, String), String> {
+        fn first_checkout(&mut self) -> Result<(String, String), ActionError> {
             unreachable!("deploy tests use an already-checked-out work tree")
         }
-        fn configure_github(&mut self) -> Result<(), String> {
+        fn configure_github(&mut self) -> Result<(), ActionError> {
             Ok(())
         }
-        fn write_env(&mut self) -> Result<Value, String> {
+        fn write_env(&mut self) -> Result<Value, ActionError> {
             Ok(json!({}))
         }
-        fn set_up_mail(&mut self) -> Result<Value, String> {
+        fn set_up_mail(&mut self) -> Result<Value, ActionError> {
             Ok(json!({}))
         }
-        fn attach(&mut self) -> Result<Value, String> {
+        fn attach(&mut self) -> Result<Value, ActionError> {
             unreachable!("deploy tests attach nothing")
         }
-        fn detach(&mut self) -> Result<(), String> {
+        fn detach(&mut self) -> Result<(), ActionError> {
             unreachable!("deploy tests attach nothing")
         }
-        fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
+        fn fetch(&mut self, wanted: Option<&str>) -> Result<String, ActionError> {
             let Some(wanted) = wanted else {
                 let refname = format!("refs/heads/{}", self.branch);
                 let history = orbit_git::history_read(
@@ -1398,24 +1456,25 @@ mod tests {
                 .map_err(git_error)?;
                 return match history.answers.as_slice() {
                     [Answer::Commit(Some(commit))] => Ok(commit.clone()),
-                    other => Err(format!("missing mirror ref: {other:?}")),
+                    other => Err(format!("missing mirror ref: {other:?}").into()),
                 };
             };
             if !mirror_has_first_parent(&self.mirror, &self.branch, wanted)? {
                 return Err(format!(
                     "deployment.commit_not_on_branch: {wanted} is not on {}'s first-parent chain",
                     self.branch
-                ));
+                )
+                .into());
             }
             Ok(wanted.to_owned())
         }
-        fn workspace(&mut self) -> Result<Workspace, String> {
+        fn workspace(&mut self) -> Result<Workspace, ActionError> {
             Ok(read_worktree(&orbit_git::NodeSystem::new(), &self.worktree, None)?.workspace)
         }
-        fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, String> {
+        fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, ActionError> {
             mirror_relation(&self.mirror, head, commit)
         }
-        fn deploy_checkout(&mut self, commit: &str) -> Result<Value, String> {
+        fn deploy_checkout(&mut self, commit: &str) -> Result<Value, ActionError> {
             if let Some(hook) = &mut self.on_checkout {
                 hook();
             }
@@ -1453,10 +1512,10 @@ mod tests {
             let removed = checkout_worktree(&system, &target, &self.branch, commit)?;
             Ok(json!({"removed_count": removed, "repack": "ok"}))
         }
-        fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, String> {
+        fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, ActionError> {
             Ok(vec![None; paths.len()])
         }
-        fn step_record(&mut self, _name: &str) -> Result<Option<String>, String> {
+        fn step_record(&mut self, _name: &str) -> Result<Option<String>, ActionError> {
             Ok(None)
         }
         fn set_step_record(
@@ -1464,63 +1523,63 @@ mod tests {
             _name: &str,
             _digest: Option<&str>,
             _keep: &[String],
-        ) -> Result<(), String> {
+        ) -> Result<(), ActionError> {
             Ok(())
         }
         fn run_step(&mut self, _step: &Step) -> Result<(), StepFailure> {
             Ok(())
         }
-        fn install_processes(&mut self) -> Result<Value, String> {
+        fn install_processes(&mut self) -> Result<Value, ActionError> {
             Ok(json!({"installed": []}))
         }
-        fn start_units(&mut self) -> Result<Value, String> {
+        fn start_units(&mut self) -> Result<Value, ActionError> {
             Ok(json!({"units": [], "processes": []}))
         }
-        fn check(&mut self, commit: &str) -> Result<(), String> {
+        fn check(&mut self, commit: &str) -> Result<(), ActionError> {
             let w = self.workspace()?;
             if w.branch.as_deref() != Some(self.branch.as_str())
                 || w.head.as_deref() != Some(commit)
             {
-                return Err(format!(
-                    "deployment.branch_changed: the workspace is not at {commit}"
-                ));
+                return Err(
+                    format!("deployment.branch_changed: the workspace is not at {commit}").into(),
+                );
             }
             Ok(())
         }
         fn php_index(
             &mut self,
             _policy: super::super::phpactor::Policy,
-        ) -> Result<Option<super::super::phpactor::Pending>, String> {
+        ) -> Result<Option<super::super::phpactor::Pending>, ActionError> {
             panic!("the Git pipeline fixture has no Phpactor runtime")
         }
         fn php_index_seeded(
             &mut self,
             _index: super::super::phpactor::Pending,
-        ) -> Result<(), String> {
+        ) -> Result<(), ActionError> {
             panic!("the Git pipeline fixture has no Phpactor runtime")
         }
-        fn snapshots(&mut self) -> Result<Vec<String>, String> {
+        fn snapshots(&mut self) -> Result<Vec<String>, ActionError> {
             Ok(self.snapshots.lock().expect("snapshots").clone())
         }
-        fn stop_units(&mut self) -> Result<Vec<String>, String> {
+        fn stop_units(&mut self) -> Result<Vec<String>, ActionError> {
             Ok(Vec::new())
         }
-        fn resume_units(&mut self, _units: &[String]) -> Result<(), String> {
+        fn resume_units(&mut self, _units: &[String]) -> Result<(), ActionError> {
             Ok(())
         }
-        fn write_manifest(&mut self, _commit: &str) -> Result<(), String> {
+        fn write_manifest(&mut self, _commit: &str) -> Result<(), ActionError> {
             let state = read_worktree(&orbit_git::NodeSystem::new(), &self.worktree, None)?;
             assert!(!state.workspace.dirty && state.untracked == 0);
             Ok(())
         }
-        fn snapshot_create(&mut self, name: &str) -> Result<(), String> {
+        fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError> {
             self.snapshots
                 .lock()
                 .expect("snapshots")
                 .push(name.to_owned());
             Ok(())
         }
-        fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
             let mut snaps = self.snapshots.lock().expect("snapshots");
             let pos = snaps
                 .iter()
@@ -1529,7 +1588,7 @@ mod tests {
             snaps[pos] = to.to_owned();
             Ok(())
         }
-        fn snapshot_delete(&mut self, name: &str) -> Result<(), String> {
+        fn snapshot_delete(&mut self, name: &str) -> Result<(), ActionError> {
             self.snapshots
                 .lock()
                 .expect("snapshots")
@@ -1651,14 +1710,22 @@ mod tests {
             attachments: false,
         };
         let err = phases::deploy(&mut m, &plan).expect_err("dirty unstaged");
-        assert!(err.starts_with("probe: deployment.checkout_dirty"), "{err}");
+        assert!(
+            err.message()
+                .starts_with("probe: deployment.checkout_dirty"),
+            "{err}"
+        );
         assert_eq!(run_git(&work, &["rev-parse", "HEAD"]), fx.c1);
 
         // Staged-only tracked change -> refused with deployment.checkout_dirty.
         run_git(&work, &["add", "app.txt"]);
         std::fs::write(work.join("app.txt"), "v1\n").expect("restore worktree");
         let err = phases::deploy(&mut m, &plan).expect_err("dirty staged");
-        assert!(err.starts_with("probe: deployment.checkout_dirty"), "{err}");
+        assert!(
+            err.message()
+                .starts_with("probe: deployment.checkout_dirty"),
+            "{err}"
+        );
         assert_eq!(run_git(&work, &["rev-parse", "HEAD"]), fx.c1);
 
         // Direct checkout_worktree also refuses dirty tree with Orbit's code.
@@ -1670,7 +1737,10 @@ mod tests {
         };
         let err = checkout_worktree(&orbit_git::NodeSystem::new(), &target, "main", &fx.c2)
             .expect_err("checkout_worktree dirty");
-        assert!(err.starts_with("deployment.checkout_dirty:"), "{err}");
+        assert!(
+            err.message().starts_with("deployment.checkout_dirty:"),
+            "{err}"
+        );
 
         // Restore clean tracked state: deploy succeeds, cleans stray.txt, keeps .env, verifies HEAD.
         run_git(&work, &["reset", "--quiet", "--hard", "HEAD"]);
@@ -1838,7 +1908,8 @@ mod tests {
         )
         .expect_err("side commit not on first-parent");
         assert!(
-            err.starts_with("fetch: deployment.commit_not_on_branch:"),
+            err.message()
+                .starts_with("fetch: deployment.commit_not_on_branch:"),
             "{err}"
         );
 
@@ -1847,7 +1918,10 @@ mod tests {
         run_git(&work, &["config", "diff.external", "/bin/true"]);
         let err = read_worktree(&orbit_git::NodeSystem::new(), &fx.worktree, None)
             .expect_err("dangerous config refused");
-        assert!(err.starts_with("git.repository_refused:"), "{err}");
+        assert!(
+            err.message().starts_with("git.repository_refused:"),
+            "{err}"
+        );
     }
 
     /// Real-container proof against a throwaway Incus container (set `ORBIT_DEPLOY_PROOF_CONTAINER`,
@@ -2033,7 +2107,7 @@ mod tests {
             .display()
             .to_string();
 
-        let container_deploy = |commit: &str| -> Result<Value, String> {
+        let container_deploy = |commit: &str| -> Result<Value, ActionError> {
             let _outer = crate::executor::instance_lock::hold(901_099);
             assert!(mirror_has_first_parent(&mirror_str, "main", commit)?);
             let before = read_worktree(&system, WORKSPACE, Some(&at))?;
@@ -2096,7 +2170,10 @@ mod tests {
         let w = read_worktree(&system, WORKSPACE, Some(&at)).expect("read dirty");
         assert!(w.workspace.dirty, "worktree_read must report dirty");
         let err = container_deploy(&c2).expect_err("dirty deploy refused");
-        assert!(err.starts_with("deployment.checkout_dirty:"), "{err}");
+        assert!(
+            err.message().starts_with("deployment.checkout_dirty:"),
+            "{err}"
+        );
         assert_eq!(
             read_worktree(&system, WORKSPACE, Some(&at))
                 .expect("after refusal")
@@ -2183,17 +2260,17 @@ mod tests {
         let mut bad = base.clone();
         bad["commit"] = json!("abc");
         assert_eq!(
-            deploy(&ctx, &bad).unwrap_err(),
+            deploy(&ctx, &bad).unwrap_err().message(),
             "params.commit is not a full commit id"
         );
         let mut bad = base.clone();
         bad["steps"] =
             json!([{"name": "a", "command": "x", "timeout_seconds": 10, "inputs": ["../x"]}]);
-        assert!(deploy(&ctx, &bad).unwrap_err().contains("inputs"));
+        assert!(deploy(&ctx, &bad).unwrap_err().message().contains("inputs"));
         let mut bad = base;
         bad["branch"] = json!(UNBORN);
         assert_eq!(
-            deploy(&ctx, &bad).unwrap_err(),
+            deploy(&ctx, &bad).unwrap_err().message(),
             "params.branch is not a branch name"
         );
         let conn =
@@ -2214,7 +2291,7 @@ mod tests {
             "application": "/srv/workspace", "environment": {"content": ""}, "seed": true,
             "source": {"instance_id": 2, "snapshot": "seed-0123abc"}, "conn": conn.clone()});
         assert_eq!(
-            create(&ctx, &create_bad).unwrap_err(),
+            create(&ctx, &create_bad).unwrap_err().message(),
             "params.seed: only a default takes the seed"
         );
         let archive = json!({"name": "seed-archive-0001", "sha256": "a".repeat(64), "bytes": 10});
@@ -2222,7 +2299,7 @@ mod tests {
             "application": "/srv/workspace", "environment": {"content": ""}, "seed_archive": archive,
             "conn": conn.clone()});
         assert_eq!(
-            create(&ctx, &copy_from_archive).unwrap_err(),
+            create(&ctx, &copy_from_archive).unwrap_err().message(),
             "params.seed_archive: only a default comes from a seed archive"
         );
         let mut bad_archive = copy_from_archive;
@@ -2231,6 +2308,7 @@ mod tests {
         assert!(
             create(&ctx, &bad_archive)
                 .unwrap_err()
+                .message()
                 .starts_with("params.seed_archive.sha256")
         );
         // Every development Instance runs a Conn Server: a create without one, or with a label the CLI could misread, is
@@ -2241,13 +2319,14 @@ mod tests {
         assert!(
             create(&ctx, &no_conn)
                 .unwrap_err()
+                .message()
                 .contains("missing field `conn`")
         );
         let mut bad_label = create_bad;
         bad_label["seed"] = json!(false);
         bad_label["conn"]["label"] = json!("--help");
         assert_eq!(
-            create(&ctx, &bad_label).unwrap_err(),
+            create(&ctx, &bad_label).unwrap_err().message(),
             "params.conn.label is not <instance>.<project>"
         );
     }

@@ -25,6 +25,8 @@ pub mod journal;
 pub mod render;
 pub mod unit;
 
+use orbit_proto::ActionError;
+
 use std::{collections::BTreeMap, path::Path};
 
 use serde::Deserialize;
@@ -73,12 +75,15 @@ fn check_container_running(status: Option<&str>) -> Result<(), ProcessError> {
 }
 
 /// The Instance's container, which must exist and be running.
-fn in_container(ctx: &Context, instance_id: u64) -> Result<Node<Container, Container>, String> {
+fn in_container(
+    ctx: &Context,
+    instance_id: u64,
+) -> Result<Node<Container, Container>, ActionError> {
     let project = instance::project(&ctx.roles);
     let name = instance::container_name(instance_id);
     let found = incus::instance(&project, &name)?;
     check_container_running(found.as_ref().map(|p| p.status.as_str()))
-        .map_err(|e| e.to_string())?;
+        .map_err(ActionError::from)?;
     let c = Container::new(project, name);
     Ok(node_with(ctx, c.clone(), c))
 }
@@ -88,13 +93,12 @@ fn in_container(ctx: &Context, instance_id: u64) -> Result<Node<Container, Conta
 fn in_release(
     ctx: &Context,
     instance_id: u64,
-) -> Result<(Node<Container, Container>, instance::Live), String> {
-    let live = instance::live(ctx, instance_id)?
-        .ok_or_else(|| ProcessError::TargetUnavailable {}.to_string())?;
+) -> Result<(Node<Container, Container>, instance::Live), ActionError> {
+    let live = instance::live(ctx, instance_id)?.ok_or(ProcessError::TargetUnavailable {})?;
     let c = Container::new(live.project.clone(), live.name.clone());
     let found = incus::instance(&c.project, &c.name)?;
     check_container_running(found.as_ref().map(|p| p.status.as_str()))
-        .map_err(|e| e.to_string())?;
+        .map_err(ActionError::from)?;
     Ok((node_with(ctx, c.clone(), c), live))
 }
 
@@ -107,23 +111,23 @@ enum Where {
 }
 
 impl Where {
-    fn of(instance_id: Option<u64>, production: bool) -> Result<Self, String> {
+    fn of(instance_id: Option<u64>, production: bool) -> Result<Self, ActionError> {
         match (instance_id, production) {
             (None, false) => Ok(Self::Node),
             (Some(id), false) => Ok(Self::Instance(id)),
             (Some(id), true) => Ok(Self::Release(id)),
-            (None, true) => Err(invalid("a production Process names its instance_id").to_string()),
+            (None, true) => Err(invalid("a production Process names its instance_id").into()),
         }
     }
 }
 
 /// The params without `flavor`, and whether they name a production Instance.
-fn production(params: &Value) -> Result<(bool, Value), String> {
+fn production(params: &Value) -> Result<(bool, Value), ActionError> {
     let mut params = params.clone();
     match params.as_object_mut().and_then(|o| o.remove("flavor")) {
         None => Ok((false, params)),
         Some(f) if f == "production" => Ok((true, params)),
-        Some(_) => Err(invalid("params.flavor must be production").to_string()),
+        Some(_) => Err(invalid("params.flavor must be production").into()),
     }
 }
 
@@ -154,8 +158,9 @@ fn environment_dir(ctx: &Context) -> String {
     format!("{}/processes", ctx.roles.etc())
 }
 
-fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String> {
-    T::deserialize(params).map_err(|e| format!("process.invalid: invalid params: {e}"))
+fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, ActionError> {
+    T::deserialize(params)
+        .map_err(|e| ActionError::coded("process.invalid", format_args!("invalid params: {e}")))
 }
 
 /// Names the Process: its id and name make its unit name. `instance_id` names the Instance whose
@@ -196,30 +201,29 @@ pub struct CreateInput {
 
 /// Params [`CreateInput`]. Installs the unit and sets its desired state; a repeat with the
 /// same content changes nothing but the state.
-pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if docker::is_docker(params) {
         let input: docker::DockerInput = parse(params)?;
         let dir = environment_dir(ctx);
         return docker::create(&docker::Docker, &docker_place(ctx, &dir), &input)
-            .map_err(|e| e.to_string());
+            .map_err(ActionError::from);
     }
     let (production, params) = production(params)?;
     let input: CreateInput = parse(&params)?;
     let at = Where::of(input.instance_id, production)?;
     let placed = place(ctx, input, production)?;
     on_target!(ctx, at, node => create(&mut node, &environment_dir(ctx), placed.spec, placed.start)
-        .map_err(|e| e.to_string()))
+        .map_err(ActionError::from))
 }
 
 /// Params [`docker::DockerInput`]. Changes a docker Process: a new image is pulled, the container replaced and checked,
 /// and the previous container comes back when the check fails. A systemd Process has its version in its Tool or its
 /// Instance's code, and changes its unit with `process.create`.
-pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if !docker::is_docker(params) {
         return Err(invalid(
             "process.update changes a docker Process; a systemd Process follows its Tool or its Instance's code",
-        )
-        .to_string());
+        ).into());
     }
     let input: docker::DockerInput = parse(params)?;
     let dir = environment_dir(ctx);
@@ -230,7 +234,7 @@ pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, String> {
         &check::Clock::new(),
         check::Timing::DEFAULT,
     )
-    .map_err(|e| e.to_string())
+    .map_err(ActionError::from)
 }
 
 /// Where a docker Process's files live, and whether the node is app-dev, whose Processes start on demand.
@@ -253,7 +257,7 @@ struct Placed {
 /// same in development and production containers, and a bare program name resolves to that
 /// runtime folder's build (Orbit's `ContainerProcessCommands`). A development container's unit also reads its
 /// `instance.env`.
-fn place(ctx: &Context, input: CreateInput, production: bool) -> Result<Placed, String> {
+fn place(ctx: &Context, input: CreateInput, production: bool) -> Result<Placed, ActionError> {
     let s = &ctx.roles;
     let instance_env = (input.instance_id.is_some() && !production)
         .then(|| crate::executor::instance::dev_env::path(&s.prefix));
@@ -265,7 +269,7 @@ fn place(ctx: &Context, input: CreateInput, production: bool) -> Result<Placed, 
         ),
         Some(_) => {
             if input.user.is_some() {
-                return Err(invalid("an Instance's Process runs as the app account").to_string());
+                return Err(invalid("an Instance's Process runs as the app account").into());
             }
             (
                 APP_USER.to_owned(),
@@ -454,30 +458,30 @@ fn digest_file(name: &str) -> bool {
 }
 
 /// Params [`Target`], or [`docker::DockerTarget`] for a docker Process. Starts and enables the unit.
-pub fn start_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn start_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     control_action(ctx, params, Control::Start)
 }
 
 /// Params [`Target`], or [`docker::DockerTarget`]. Stops and disables the unit; a container stops and stays.
-pub fn stop_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn stop_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     control_action(ctx, params, Control::Stop)
 }
 
 /// Params [`Target`], or [`docker::DockerTarget`]. Enables and restarts the unit or restarts the container.
-pub fn restart_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn restart_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     control_action(ctx, params, Control::Restart)
 }
 
-fn control_action(ctx: &Context, params: &Value, control: Control) -> Result<Value, String> {
+fn control_action(ctx: &Context, params: &Value, control: Control) -> Result<Value, ActionError> {
     if docker::is_docker(params) {
         let target: docker::DockerTarget = parse(params)?;
         return docker::control(&docker::Docker, &ctx.roles.prefix, &target, control)
-            .map_err(|e| e.to_string());
+            .map_err(ActionError::from);
     }
     let (production, params) = production(params)?;
     let target: Target = parse(&params)?;
     let at = Where::of(target.instance_id, production)?;
-    on_target!(ctx, at, node => control_on(&mut node, &target, control).map_err(|e| e.to_string()))
+    on_target!(ctx, at, node => control_on(&mut node, &target, control).map_err(ActionError::from))
 }
 
 fn control_on<P: Programs, F: Files>(
@@ -492,17 +496,17 @@ fn control_on<P: Programs, F: Files>(
 
 /// Params [`Target`], or [`docker::DockerTarget`]. Stops, disables and deletes the unit and its environment file, or
 /// removes the container (its volumes stay) and its environment file.
-pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if docker::is_docker(params) {
         let target: docker::DockerTarget = parse(params)?;
         let dir = environment_dir(ctx);
         return docker::destroy(&docker::Docker, &docker_place(ctx, &dir), &target)
-            .map_err(|e| e.to_string());
+            .map_err(ActionError::from);
     }
     let (production, params) = production(params)?;
     let target: Target = parse(&params)?;
     let at = Where::of(target.instance_id, production)?;
-    on_target!(ctx, at, node => destroy(&mut node, &environment_dir(ctx), &target).map_err(|e| e.to_string()))
+    on_target!(ctx, at, node => destroy(&mut node, &environment_dir(ctx), &target).map_err(ActionError::from))
 }
 
 fn destroy<P: Programs, F: Files>(
@@ -546,8 +550,11 @@ pub fn logs_call(ctx: &Context, call: &ProcessLogs) -> Result<ProcessLogsReply, 
         )
         .map_err(|e| e.to_string());
     }
-    let at = Where::of(call.instance_id, call.production)?;
-    on_target!(ctx, at, node => logs(&mut node, call).map_err(|e| e.to_string()))
+    let run = || -> Result<_, ActionError> {
+        let at = Where::of(call.instance_id, call.production)?;
+        on_target!(ctx, at, node => logs(&mut node, call).map_err(ActionError::from))
+    };
+    run().map_err(|error| error.to_string())
 }
 
 fn logs<P: Programs, F: Files>(
@@ -615,7 +622,7 @@ impl check::Checked for ReleaseUnit {
 
 /// The placement of a Tool's dependent Process: on the node, in a development Instance container,
 /// or in a production Instance's live release container.
-fn dependent_where(p: &check::Dependent) -> Result<Where, String> {
+fn dependent_where(p: &check::Dependent) -> Result<Where, ActionError> {
     Where::of(p.instance_id, p.is_production())
 }
 
@@ -624,7 +631,7 @@ fn dependent_where(p: &check::Dependent) -> Result<Where, String> {
 pub fn dependent_targets(
     ctx: &Context,
     processes: &[check::Dependent],
-) -> Result<Vec<Box<dyn check::Checked>>, String> {
+) -> Result<Vec<Box<dyn check::Checked>>, ActionError> {
     let mut targets: Vec<Box<dyn check::Checked>> = Vec::new();
     let mut releases: std::collections::HashMap<u64, std::sync::Arc<instance::Live>> =
         std::collections::HashMap::new();
@@ -680,18 +687,21 @@ struct DefinitionsInput {
 /// Params `{instance_id, processes}`. Removes every Process unit in the Instance's container
 /// that is not in the list, with its environment file, then creates each listed Process in
 /// order. Answers `{installed: [{process_id, unit, state}], removed: [unit]}`.
-pub fn install_instance_definitions_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn install_instance_definitions_action(
+    ctx: &Context,
+    params: &Value,
+) -> Result<Value, ActionError> {
     let input: DefinitionsInput = parse(params)?;
     let mut placed = Vec::new();
     for mut p in input.processes {
         if p.instance_id.is_some_and(|i| i != input.instance_id) {
-            return Err(invalid("each Process belongs to the Instance").to_string());
+            return Err(invalid("each Process belongs to the Instance").into());
         }
         p.instance_id = Some(input.instance_id);
         placed.push(place(ctx, p, false)?);
     }
     let mut node = in_container(ctx, input.instance_id)?;
-    install_definitions(&mut node, &environment_dir(ctx), placed).map_err(|e| e.to_string())
+    install_definitions(&mut node, &environment_dir(ctx), placed).map_err(ActionError::from)
 }
 
 /// Installs a production Instance's Processes in one of its release containers, as
@@ -703,19 +713,19 @@ pub fn install_release_definitions(
     container: &Container,
     instance_id: u64,
     processes: &[Value],
-) -> Result<Value, String> {
+) -> Result<Value, ActionError> {
     let mut placed = Vec::new();
     for p in processes {
         let mut input: CreateInput = parse(p)?;
         if input.instance_id.is_some_and(|i| i != instance_id) {
-            return Err(invalid("each Process belongs to the Instance").to_string());
+            return Err(invalid("each Process belongs to the Instance").into());
         }
         input.instance_id = Some(instance_id);
         input.start = false;
         placed.push(place(ctx, input, true)?);
     }
     let mut node = node_with(ctx, container.clone(), container.clone());
-    install_definitions(&mut node, &environment_dir(ctx), placed).map_err(|e| e.to_string())
+    install_definitions(&mut node, &environment_dir(ctx), placed).map_err(ActionError::from)
 }
 
 fn install_definitions<P: Programs, F: Files>(
@@ -781,6 +791,12 @@ fn installed_units<P: Programs, F: Files>(
         }
     }
     Ok(found)
+}
+
+impl From<ProcessError> for ActionError {
+    fn from(error: ProcessError) -> Self {
+        Self::from_parts(error.to_string(), Some(error.code().into()), None)
+    }
 }
 
 #[cfg(test)]
@@ -1206,7 +1222,7 @@ mod tests {
         }))
         .unwrap();
         let err = place(&ctx, input, false).err().unwrap();
-        assert!(err.starts_with("process.invalid"), "{err}");
+        assert!(err.message().starts_with("process.invalid"), "{err}");
     }
 
     /// A production Instance's Process runs in a release container with the `PATH` of the runtime its image carries,
@@ -1299,7 +1315,7 @@ mod tests {
             "process_id": 1, "name": "web", "start": true
         }))
         .unwrap_err();
-        assert!(err.starts_with("process.invalid"), "{err}");
+        assert!(err.message().starts_with("process.invalid"), "{err}");
         let t =
             parse::<Target>(&json!({"instance_id": 4, "process_id": 1, "name": "web"})).unwrap();
         assert_eq!(t.instance_id, Some(4));

@@ -59,12 +59,13 @@ pub trait Host {
 
 /// Runs the swap and records how it ended.
 pub fn run(plan: &Plan, host: &mut impl Host) -> InstallRecord {
-    let record = |outcome, error: Option<String>| InstallRecord {
+    let record = |outcome, error: Option<orbit_proto::ActionError>| InstallRecord {
         id: plan.id,
         version: plan.version.clone(),
         previous: plan.previous.clone(),
         outcome,
-        error,
+        error_code: error.as_ref().map(|error| error.code().into()),
+        error: error.map(|error| error.to_string()),
         at: Utc::now(),
     };
     store(plan, &record(InstallOutcome::Swapping, None));
@@ -80,12 +81,15 @@ pub(super) fn store(plan: &Plan, record: &InstallRecord) {
     }
 }
 
-fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<String>) {
+fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_proto::ActionError>) {
     if let Err(err) = runtime::flip(&plan.root, &plan.version) {
         // The rename did not happen, so the previous version still runs.
         return (
             InstallOutcome::RolledBack,
-            Some(format!("tool.agent_replace_failed: flip current: {err}")),
+            Some(orbit_proto::ActionError::coded(
+                "tool.agent_replace_failed",
+                format_args!("flip current: {err}"),
+            )),
         );
     }
     tracing::info!(version = %plan.version, "current flipped; restarting the agent");
@@ -97,19 +101,28 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<String>) {
     if let Err(err) = runtime::flip(&plan.root, &plan.previous) {
         return (
             InstallOutcome::RollbackFailed,
-            Some(format!(
-                "{error}; tool.agent_rollback_failed: flip back: {err}"
-            )),
+            Some(
+                orbit_proto::ActionError::from(format!(
+                    "{error}; tool.agent_rollback_failed: flip back: {err}"
+                ))
+                .with_code("tool.agent_rollback_failed"),
+            ),
         );
     }
     if healthy(plan, host, &plan.previous) {
-        (InstallOutcome::RolledBack, Some(error.into()))
+        (
+            InstallOutcome::RolledBack,
+            Some(orbit_proto::ActionError::from(error).with_code("tool.agent_health_check_failed")),
+        )
     } else {
         (
             InstallOutcome::RollbackFailed,
-            Some(format!(
-                "{error}; tool.agent_rollback_failed: the previous version did not come back"
-            )),
+            Some(
+                orbit_proto::ActionError::from(format!(
+                    "{error}; tool.agent_rollback_failed: the previous version did not come back"
+                ))
+                .with_code("tool.agent_rollback_failed"),
+            ),
         )
     }
 }

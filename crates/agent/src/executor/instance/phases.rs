@@ -9,6 +9,8 @@
 //! Ported from Orbit's `swamp/ansible/tasks/instance-container-phase.yml` (phases `container`, `workspace`, `processes`,
 //! `seed`, `start`, `probe`, `fetch`, `checkout`, `check`) and its deploy step skip (`.git/orbit-deploy-steps`).
 
+use orbit_proto::ActionError;
+
 use std::{fmt, time::Instant};
 
 use serde::Deserialize;
@@ -101,80 +103,80 @@ pub struct Workspace {
 /// The Instance's container and the node around it. Each method is one step a phase takes; errors carry a code first
 /// (`deployment.checkout_dirty: ...`) where Orbit has one.
 pub trait Machine {
-    fn container_exists(&mut self) -> Result<bool, String>;
+    fn container_exists(&mut self) -> Result<bool, ActionError>;
     /// Makes the container; answers where it came from (`image` or `seed`).
-    fn make_container(&mut self) -> Result<String, String>;
+    fn make_container(&mut self) -> Result<String, ActionError>;
     /// Starts the container; a repeat changes nothing.
-    fn start_container(&mut self) -> Result<(), String>;
-    fn address(&mut self) -> Result<String, String>;
+    fn start_container(&mut self) -> Result<(), ActionError>;
+    fn address(&mut self) -> Result<String, ActionError>;
     /// Reserves the container's `address` on its NIC, so every boot keeps it.
-    fn pin_address(&mut self, address: &str) -> Result<(), String>;
+    fn pin_address(&mut self, address: &str) -> Result<(), ActionError>;
     /// The Instance's Conn Server running and published; answers `{environment_id, version}`.
-    fn start_conn(&mut self) -> Result<Value, String>;
+    fn start_conn(&mut self) -> Result<Value, ActionError>;
     /// Converges the running container's access to a new Instance's: its own ACL allowing nothing on its NIC, no managed
     /// hosts lines. A copy brings its default's from the seed. Answers what changed.
-    fn own_access(&mut self) -> Result<Value, String>;
+    fn own_access(&mut self) -> Result<Value, ActionError>;
 
     /// The commit the workspace was checked out at for this Instance, from its checkout mark.
-    fn checkout_mark(&mut self) -> Result<Option<String>, String>;
+    fn checkout_mark(&mut self) -> Result<Option<String>, ActionError>;
     /// Fetches the branch into the node's mirror and checks it out in a new workspace, then writes the mark. Answers the
     /// branch and commit.
-    fn first_checkout(&mut self) -> Result<(String, String), String>;
+    fn first_checkout(&mut self) -> Result<(String, String), ActionError>;
     /// Converges the workspace origin and on-demand GitHub credential entry points.
-    fn configure_github(&mut self) -> Result<(), String>;
+    fn configure_github(&mut self) -> Result<(), ActionError>;
     /// Merges the Gateway's `.env` into the workspace's. Answers the key names.
-    fn write_env(&mut self) -> Result<Value, String>;
+    fn write_env(&mut self) -> Result<Value, ActionError>;
     /// Sets up the container's mail path to the node's Mailpit and, by the Project's mail setting, the stock mailer
     /// line. Answers `{proxy, mailer}`.
-    fn set_up_mail(&mut self) -> Result<Value, String>;
+    fn set_up_mail(&mut self) -> Result<Value, ActionError>;
     /// Gives the container its attachments: their access and their keys in `.env`, and Laravel's
     /// cached configuration back when [`Machine::detach`] took it. A repeat changes nothing. Answers what changed, by
     /// key name.
-    fn attach(&mut self) -> Result<Value, String>;
+    fn attach(&mut self) -> Result<Value, ActionError>;
     /// Takes the attachments out of the container again: their keys from `.env`, Laravel's cached
     /// configuration, which holds their values, and their access. The seed is taken in between, so it holds no live
     /// credential.
-    fn detach(&mut self) -> Result<(), String>;
+    fn detach(&mut self) -> Result<(), ActionError>;
 
     /// Fetches the branch into the mirror; with `wanted`, checks that the commit is on its first-parent chain.
-    fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String>;
-    fn workspace(&mut self) -> Result<Workspace, String>;
-    fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, String>;
+    fn fetch(&mut self, wanted: Option<&str>) -> Result<String, ActionError>;
+    fn workspace(&mut self) -> Result<Workspace, ActionError>;
+    fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, ActionError>;
     /// Brings `commit` into the workspace, checks it out, cleans and repacks. Answers what the clean removed.
-    fn deploy_checkout(&mut self, commit: &str) -> Result<Value, String>;
+    fn deploy_checkout(&mut self, commit: &str) -> Result<Value, ActionError>;
 
     /// The Git object ID of each workspace path at `HEAD`; none for a path the commit lacks.
-    fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, String>;
-    fn step_record(&mut self, name: &str) -> Result<Option<String>, String>;
+    fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, ActionError>;
+    fn step_record(&mut self, name: &str) -> Result<Option<String>, ActionError>;
     /// Sets the step's record, or removes it with `None`; records of steps not in `keep` go.
     fn set_step_record(
         &mut self,
         name: &str,
         digest: Option<&str>,
         keep: &[String],
-    ) -> Result<(), String>;
+    ) -> Result<(), ActionError>;
     fn run_step(&mut self, step: &Step) -> Result<(), StepFailure>;
 
     /// Installs the Instance's Process units and removes the others. Answers the installed units.
-    fn install_processes(&mut self) -> Result<Value, String>;
+    fn install_processes(&mut self) -> Result<Value, ActionError>;
     /// Installs FrankenPHP and starts it and the Processes that should run; waits until they are active.
-    fn start_units(&mut self) -> Result<Value, String>;
+    fn start_units(&mut self) -> Result<Value, ActionError>;
     /// Checks the workspace is on its branch at `commit` and every running unit is active.
-    fn check(&mut self, commit: &str) -> Result<(), String>;
+    fn check(&mut self, commit: &str) -> Result<(), ActionError>;
 
     /// Warms the Phpactor cache for the seed. Returns an index that has yet to reach the seed.
-    fn php_index(&mut self, policy: IndexPolicy) -> Result<Option<PendingIndex>, String>;
-    fn php_index_seeded(&mut self, index: PendingIndex) -> Result<(), String>;
-    fn snapshots(&mut self) -> Result<Vec<String>, String>;
+    fn php_index(&mut self, policy: IndexPolicy) -> Result<Option<PendingIndex>, ActionError>;
+    fn php_index_seeded(&mut self, index: PendingIndex) -> Result<(), ActionError>;
+    fn snapshots(&mut self) -> Result<Vec<String>, ActionError>;
     /// Stops the Instance's active units; answers them.
-    fn stop_units(&mut self) -> Result<Vec<String>, String>;
+    fn stop_units(&mut self) -> Result<Vec<String>, ActionError>;
     /// Starts `units` again and waits until they are active.
-    fn resume_units(&mut self, units: &[String]) -> Result<(), String>;
+    fn resume_units(&mut self, units: &[String]) -> Result<(), ActionError>;
     /// Writes the seed manifest right before the snapshot.
-    fn write_manifest(&mut self, commit: &str) -> Result<(), String>;
-    fn snapshot_create(&mut self, name: &str) -> Result<(), String>;
-    fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String>;
-    fn snapshot_delete(&mut self, name: &str) -> Result<(), String>;
+    fn write_manifest(&mut self, commit: &str) -> Result<(), ActionError>;
+    fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError>;
+    fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError>;
+    fn snapshot_delete(&mut self, name: &str) -> Result<(), ActionError>;
 }
 
 /// The seconds of each phase and its outcome, reported as progress while the action runs and returned in its answer.
@@ -194,8 +196,8 @@ impl Phases {
     pub(super) fn run<T>(
         &mut self,
         name: &str,
-        f: impl FnOnce() -> Result<Outcome<T>, String>,
-    ) -> Result<T, String> {
+        f: impl FnOnce() -> Result<Outcome<T>, ActionError>,
+    ) -> Result<T, ActionError> {
         progress::report(name, "running", None, None);
         let t = Instant::now();
         let res = f();
@@ -221,7 +223,7 @@ impl Phases {
             }
             Err(e) => {
                 progress::report(name, "failed", Some(secs), None);
-                Err(format!("{name}: {e}"))
+                Err(e.in_phase(name))
             }
         }
     }
@@ -249,7 +251,7 @@ pub struct CreatePlan<'a> {
 
 /// `instance.create`: container, checkout, `.env`, the attached databases, setup steps, Processes, start and, for a
 /// default, the seed, which holds none of the attachments.
-pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, String> {
+pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, ActionError> {
     let mut phases = Phases::default();
     let from = phases.run("container", || {
         if m.container_exists()? {
@@ -321,7 +323,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
 
 /// `instance.setup` (Orbit's `instance:setup`): every setup step in list order, from the start, whatever a step's record
 /// says. It stops at the first failure and gives each step its own timeout.
-pub fn setup(m: &mut impl Machine, steps: &[Step]) -> Result<Value, String> {
+pub fn setup(m: &mut impl Machine, steps: &[Step]) -> Result<Value, ActionError> {
     let started = Instant::now();
     let mut report = Vec::new();
     for step in steps {
@@ -334,9 +336,9 @@ pub fn setup(m: &mut impl Machine, steps: &[Step]) -> Result<Value, String> {
                 Some(seconds(t)),
                 None,
             );
-            return Err(format!(
-                "instance.setup_step_failed: step {} failed: {e}",
-                step.name
+            return Err(ActionError::coded(
+                "instance.setup_step_failed",
+                format_args!("step {} failed: {e}", step.name),
             ));
         }
         let secs = seconds(t);
@@ -362,7 +364,7 @@ pub struct DeployPlan<'a> {
 /// `instance.deploy` of a Project's default: start, fetch, probe; then checkout, setup steps, Processes, start, check
 /// and the seed retake. When the workspace and seed are already at the commit, the attachments and Processes still
 /// converge, so a changed Project process applies without a new commit.
-pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, String> {
+pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, ActionError> {
     let mut phases = Phases::default();
     phases.run("start", || m.start_container().map(Outcome::Done))?;
     let commit = phases.run("fetch", || m.fetch(plan.commit).map(Outcome::Done))?;
@@ -371,28 +373,33 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Stri
     let current = phases.run("probe", || {
         let w = m.workspace()?;
         if w.dirty {
-            return Err("deployment.checkout_dirty: the workspace has tracked changes".into());
-        }
-        if w.branch.as_deref() != Some(plan.branch) {
-            return Err(format!(
-                "deployment.branch_diverged: the workspace is not on {}",
-                plan.branch
+            return Err(ActionError::coded(
+                "deployment.checkout_dirty",
+                "the workspace has tracked changes",
             ));
         }
-        let head = w
-            .head
-            .ok_or("deployment.branch_diverged: the workspace has no commit")?;
+        if w.branch.as_deref() != Some(plan.branch) {
+            return Err(ActionError::coded(
+                "deployment.branch_diverged",
+                format_args!("the workspace is not on {}", plan.branch),
+            ));
+        }
+        let head = w.head.ok_or_else(|| {
+            ActionError::coded("deployment.branch_diverged", "the workspace has no commit")
+        })?;
         match m.relation(&head, &commit)? {
             Relation::At | Relation::Behind => {}
             Relation::Ahead => {
-                return Err(format!(
-                    "deployment.commit_behind_checkout: {commit} is older than the workspace's {head}"
+                return Err(ActionError::coded(
+                    "deployment.commit_behind_checkout",
+                    format_args!("{commit} is older than the workspace's {head}"),
                 ));
             }
             Relation::Diverged => {
-                return Err(
-                    "deployment.branch_diverged: the workspace and the branch have diverged".into(),
-                );
+                return Err(ActionError::coded(
+                    "deployment.branch_diverged",
+                    "the workspace and the branch have diverged",
+                ));
             }
         }
         let snapshots = m.snapshots()?;
@@ -458,7 +465,7 @@ fn php_index(
     phases: &mut Phases,
     instance_id: u64,
     policy: IndexPolicy,
-) -> Result<Option<PendingIndex>, String> {
+) -> Result<Option<PendingIndex>, ActionError> {
     if policy == IndexPolicy::Skip {
         return Ok(None);
     }
@@ -507,7 +514,7 @@ fn steps(
     instance_id: u64,
     steps: &[Step],
     commit: &str,
-) -> Result<Outcome<Value>, String> {
+) -> Result<Outcome<Value>, ActionError> {
     let names: Vec<String> = steps.iter().map(|s| s.name.clone()).collect();
     let mut report = Vec::new();
     let mut ran = false;
@@ -533,7 +540,7 @@ fn steps(
         if let Err(e) = outcome {
             progress::report(&format!("step:{}", step.name), "failed", Some(secs), None);
             if step.required {
-                return Err(format!("step {} failed: {e}", step.name));
+                return Err(format!("step {} failed: {e}", step.name).into());
             }
             // A best-effort step that failed keeps no record, so the next deploy runs it again.
             report.push(json!({"name": step.name, "state": "failed", "seconds": secs, "exit_code": e.exit_code()}));
@@ -567,7 +574,7 @@ fn seed(
     retake: bool,
     detach: bool,
     indexed: Option<PendingIndex>,
-) -> Result<Outcome<Value>, String> {
+) -> Result<Outcome<Value>, ActionError> {
     let seed = format!("seed-{commit}");
     let next = format!("next-{commit}");
     let mut names = m.snapshots()?;
@@ -601,19 +608,26 @@ fn seed(
                 ""
             };
             if let Err(b) = back {
-                return Err(format!(
-                    "instance.container_seed_failed: {e}.{old} Restoring the attachments failed too: {b}"
+                return Err(ActionError::coded(
+                    "instance.container_seed_failed",
+                    format_args!("{e}.{old} Restoring the attachments failed too: {b}"),
                 ));
             }
             return Err(match m.resume_units(&units) {
-                Ok(()) => format!("instance.container_seed_failed: {e}.{old}"),
-                Err(r) => format!(
-                    "instance.container_seed_failed: {e}.{old} Starting the units again failed too: {r}"
+                Ok(()) => {
+                    ActionError::coded("instance.container_seed_failed", format_args!("{e}.{old}"))
+                }
+                Err(r) => ActionError::coded(
+                    "instance.container_seed_failed",
+                    format_args!("{e}.{old} Starting the units again failed too: {r}"),
                 ),
             });
         }
         back.map_err(|e| {
-            format!("instance.container_seed_failed: restoring the attachments failed: {e}")
+            ActionError::coded(
+                "instance.container_seed_failed",
+                format_args!("restoring the attachments failed: {e}"),
+            )
         })?;
         let named = (if names.contains(&seed) {
             m.snapshot_delete(&seed)
@@ -686,38 +700,38 @@ mod tests {
     }
 
     impl Fake {
-        fn call(&mut self, name: &str) -> Result<(), String> {
+        fn call(&mut self, name: &str) -> Result<(), ActionError> {
             self.calls.push(name.to_owned());
             if self.fail_at.as_deref() == Some(name) {
                 self.fail_at = None;
-                return Err(format!("{name} broke"));
+                return Err(format!("{name} broke").into());
             }
             Ok(())
         }
     }
 
     impl Machine for Fake {
-        fn container_exists(&mut self) -> Result<bool, String> {
+        fn container_exists(&mut self) -> Result<bool, ActionError> {
             Ok(self.exists)
         }
-        fn make_container(&mut self) -> Result<String, String> {
+        fn make_container(&mut self) -> Result<String, ActionError> {
             self.call("make_container")?;
             self.exists = true;
             Ok("image".into())
         }
-        fn start_container(&mut self) -> Result<(), String> {
+        fn start_container(&mut self) -> Result<(), ActionError> {
             self.call("start_container")?;
             self.running = true;
             Ok(())
         }
-        fn address(&mut self) -> Result<String, String> {
+        fn address(&mut self) -> Result<String, ActionError> {
             Ok(match (&self.pinned, self.lease.as_str()) {
                 (Some(pinned), _) => pinned.clone(),
                 (None, "") => "10.0.0.2".into(),
                 (None, lease) => lease.into(),
             })
         }
-        fn pin_address(&mut self, address: &str) -> Result<(), String> {
+        fn pin_address(&mut self, address: &str) -> Result<(), ActionError> {
             match &self.pinned {
                 Some(pinned) if pinned != address => Err("instance.address_changed".into()),
                 _ => {
@@ -726,60 +740,60 @@ mod tests {
                 }
             }
         }
-        fn start_conn(&mut self) -> Result<Value, String> {
+        fn start_conn(&mut self) -> Result<Value, ActionError> {
             self.call("start_conn")?;
             Ok(json!({"environment_id": "env-3", "version": "0.7.2"}))
         }
-        fn own_access(&mut self) -> Result<Value, String> {
+        fn own_access(&mut self) -> Result<Value, ActionError> {
             self.call("own_access")?;
             Ok(json!({"acl": false, "hosts": false}))
         }
-        fn checkout_mark(&mut self) -> Result<Option<String>, String> {
+        fn checkout_mark(&mut self) -> Result<Option<String>, ActionError> {
             Ok(self.mark.clone())
         }
-        fn first_checkout(&mut self) -> Result<(String, String), String> {
+        fn first_checkout(&mut self) -> Result<(String, String), ActionError> {
             self.call("first_checkout")?;
             self.head = Some(self.origin.clone());
             self.branch = Some("main".into());
             self.mark = Some(self.origin.clone());
             Ok(("main".into(), self.origin.clone()))
         }
-        fn configure_github(&mut self) -> Result<(), String> {
+        fn configure_github(&mut self) -> Result<(), ActionError> {
             self.github_configurations += 1;
             Ok(())
         }
-        fn write_env(&mut self) -> Result<Value, String> {
+        fn write_env(&mut self) -> Result<Value, ActionError> {
             self.call("write_env")?;
             Ok(json!({}))
         }
-        fn set_up_mail(&mut self) -> Result<Value, String> {
+        fn set_up_mail(&mut self) -> Result<Value, ActionError> {
             self.call("set_up_mail")?;
             Ok(json!({"proxy": {"status": "applied"}}))
         }
-        fn attach(&mut self) -> Result<Value, String> {
+        fn attach(&mut self) -> Result<Value, ActionError> {
             self.call("attach")?;
             self.attached = true;
             self.attachment_access = true;
             Ok(json!({"environment": {"added": ["DB_PASSWORD"]}}))
         }
-        fn detach(&mut self) -> Result<(), String> {
+        fn detach(&mut self) -> Result<(), ActionError> {
             self.call("detach")?;
             self.attached = false;
             self.attachment_access = false;
             Ok(())
         }
-        fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
+        fn fetch(&mut self, wanted: Option<&str>) -> Result<String, ActionError> {
             self.call("fetch")?;
             Ok(wanted.unwrap_or(&self.origin).to_owned())
         }
-        fn workspace(&mut self) -> Result<Workspace, String> {
+        fn workspace(&mut self) -> Result<Workspace, ActionError> {
             Ok(Workspace {
                 branch: self.branch.clone(),
                 head: self.head.clone(),
                 dirty: self.dirty,
             })
         }
-        fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, String> {
+        fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, ActionError> {
             Ok(match (head, commit) {
                 (h, c) if h == c => Relation::At,
                 // c1, c2, c3 and c4 follow each other on the branch.
@@ -788,7 +802,7 @@ mod tests {
                 _ => Relation::Diverged,
             })
         }
-        fn deploy_checkout(&mut self, commit: &str) -> Result<Value, String> {
+        fn deploy_checkout(&mut self, commit: &str) -> Result<Value, ActionError> {
             self.call("deploy_checkout")?;
             self.head = Some(commit.to_owned());
             if commit == "c2" {
@@ -796,10 +810,10 @@ mod tests {
             }
             Ok(json!({"removed": 0}))
         }
-        fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, String> {
+        fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, ActionError> {
             Ok(paths.iter().map(|p| self.inputs.get(p).cloned()).collect())
         }
-        fn step_record(&mut self, name: &str) -> Result<Option<String>, String> {
+        fn step_record(&mut self, name: &str) -> Result<Option<String>, ActionError> {
             Ok(self.records.get(name).cloned())
         }
         fn set_step_record(
@@ -807,7 +821,7 @@ mod tests {
             name: &str,
             digest: Option<&str>,
             keep: &[String],
-        ) -> Result<(), String> {
+        ) -> Result<(), ActionError> {
             self.records.retain(|n, _| keep.contains(n));
             match digest {
                 Some(d) => self.records.insert(name.into(), d.into()),
@@ -817,20 +831,20 @@ mod tests {
         }
         fn run_step(&mut self, step: &Step) -> Result<(), StepFailure> {
             self.call(&format!("step:{}", step.name))
-                .map_err(StepFailure::Execution)?;
+                .map_err(|error| StepFailure::Execution(error.to_string()))?;
             self.steps_attached.push(self.attached);
             StepFailure::check_status(self.step_exits.remove(&step.name).unwrap_or(0))
         }
-        fn install_processes(&mut self) -> Result<Value, String> {
+        fn install_processes(&mut self) -> Result<Value, ActionError> {
             self.call("install_processes")?;
             Ok(json!({"installed": []}))
         }
-        fn start_units(&mut self) -> Result<Value, String> {
+        fn start_units(&mut self) -> Result<Value, ActionError> {
             self.call("start_units")?;
             self.units_active = true;
             Ok(json!({"units": ["web"], "processes": []}))
         }
-        fn check(&mut self, commit: &str) -> Result<(), String> {
+        fn check(&mut self, commit: &str) -> Result<(), ActionError> {
             self.call("check")?;
             if self.head.as_deref() == Some(commit) && self.units_active {
                 Ok(())
@@ -838,38 +852,38 @@ mod tests {
                 Err("deployment.processes_inactive".into())
             }
         }
-        fn php_index(&mut self, _policy: IndexPolicy) -> Result<Option<PendingIndex>, String> {
+        fn php_index(&mut self, _policy: IndexPolicy) -> Result<Option<PendingIndex>, ActionError> {
             self.call("php_index")?;
             Ok(self.index_pending.then(|| PendingIndex("unused".into())))
         }
-        fn php_index_seeded(&mut self, _index: PendingIndex) -> Result<(), String> {
+        fn php_index_seeded(&mut self, _index: PendingIndex) -> Result<(), ActionError> {
             self.call("php_index_seeded")?;
             self.index_pending = false;
             Ok(())
         }
-        fn snapshots(&mut self) -> Result<Vec<String>, String> {
+        fn snapshots(&mut self) -> Result<Vec<String>, ActionError> {
             Ok(self.snapshots.clone())
         }
-        fn stop_units(&mut self) -> Result<Vec<String>, String> {
+        fn stop_units(&mut self) -> Result<Vec<String>, ActionError> {
             self.call("stop_units")?;
             self.units_active = false;
             Ok(vec!["web".into()])
         }
-        fn resume_units(&mut self, _units: &[String]) -> Result<(), String> {
+        fn resume_units(&mut self, _units: &[String]) -> Result<(), ActionError> {
             self.call("resume_units")?;
             self.units_active = true;
             Ok(())
         }
-        fn write_manifest(&mut self, _commit: &str) -> Result<(), String> {
+        fn write_manifest(&mut self, _commit: &str) -> Result<(), ActionError> {
             self.call("write_manifest")
         }
-        fn snapshot_create(&mut self, name: &str) -> Result<(), String> {
+        fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError> {
             self.call(&format!("snapshot_create:{name}"))?;
             self.snapshots.push(name.into());
             self.snapshots_attached.push(self.attached);
             Ok(())
         }
-        fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
             self.call(&format!("snapshot_rename:{from}:{to}"))?;
             let at = self
                 .snapshots
@@ -879,7 +893,7 @@ mod tests {
             self.snapshots[at] = to.into();
             Ok(())
         }
-        fn snapshot_delete(&mut self, name: &str) -> Result<(), String> {
+        fn snapshot_delete(&mut self, name: &str) -> Result<(), ActionError> {
             self.call(&format!("snapshot_delete:{name}"))?;
             self.snapshots.retain(|n| n != name);
             Ok(())
@@ -1003,7 +1017,7 @@ mod tests {
         let mut m = fresh();
         m.fail_at = Some("attach".into());
         let err = create(&mut m, &attaching(&steps)).unwrap_err();
-        assert!(err.starts_with("attach: attach broke"), "{err}");
+        assert!(err.message().starts_with("attach: attach broke"), "{err}");
         assert!(m.steps_attached.is_empty());
         m.calls.clear();
         create(&mut m, &attaching(&steps)).unwrap();
@@ -1019,7 +1033,10 @@ mod tests {
         let mut m = fresh();
         m.fail_at = Some("snapshot_create:next-c1".into());
         let err = create(&mut m, &attaching(&steps)).unwrap_err();
-        assert!(err.contains("instance.container_seed_failed"), "{err}");
+        assert!(
+            err.message().contains("instance.container_seed_failed"),
+            "{err}"
+        );
         assert!(m.attached && m.units_active);
         let tail: Vec<&str> = m
             .calls
@@ -1073,7 +1090,8 @@ mod tests {
         m.fail_at = Some("step:npm".into());
         let err = setup(&mut m, &steps()).unwrap_err();
         assert!(
-            err.starts_with("instance.setup_step_failed: step npm failed"),
+            err.message()
+                .starts_with("instance.setup_step_failed: step npm failed"),
             "{err}"
         );
         assert_eq!(m.calls, ["step:composer", "step:npm"]);
@@ -1153,7 +1171,7 @@ mod tests {
         let mut m = fresh();
         m.fail_at = Some("step:npm".into());
         let err = create(&mut m, &plan(&steps)).unwrap_err();
-        assert!(err.starts_with("steps: step npm failed"), "{err}");
+        assert!(err.message().starts_with("steps: step npm failed"), "{err}");
         m.calls.clear();
         let out = create(&mut m, &plan(&steps)).unwrap();
         assert_eq!(
@@ -1205,7 +1223,10 @@ mod tests {
         let mut m = fresh();
         m.fail_at = Some("own_access".into());
         let err = create(&mut m, &plan(&steps)).unwrap_err();
-        assert!(err.starts_with("access: own_access broke"), "{err}");
+        assert!(
+            err.message().starts_with("access: own_access broke"),
+            "{err}"
+        );
         assert_eq!(m.calls, ["make_container", "start_container", "own_access"]);
         m.calls.clear();
         let out = create(&mut m, &plan(&steps)).unwrap();
@@ -1245,7 +1266,7 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("the take failed"),
         };
-        assert!(err.contains("The old seed stays."), "{err}");
+        assert!(err.message().contains("The old seed stays."), "{err}");
         assert_eq!(m.snapshots, ["seed-c0"]);
         assert!(m.units_active);
     }
@@ -1508,19 +1529,25 @@ mod tests {
         m.origin = "c2".into();
         m.dirty = true;
         let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
-        assert!(err.starts_with("probe: deployment.checkout_dirty"), "{err}");
+        assert!(
+            err.message()
+                .starts_with("probe: deployment.checkout_dirty"),
+            "{err}"
+        );
         m.dirty = false;
         m.head = Some("local".into());
         let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
         assert!(
-            err.starts_with("probe: deployment.branch_diverged"),
+            err.message()
+                .starts_with("probe: deployment.branch_diverged"),
             "{err}"
         );
         m.head = Some("c2".into());
         m.origin = "c1".into();
         let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
         assert!(
-            err.starts_with("probe: deployment.commit_behind_checkout"),
+            err.message()
+                .starts_with("probe: deployment.commit_behind_checkout"),
             "{err}"
         );
         assert!(!m.calls.contains(&"deploy_checkout".to_owned()));
@@ -1571,7 +1598,7 @@ mod tests {
         m.step_exits.insert("migrate".into(), 3);
         let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
         assert_eq!(
-            err,
+            err.message(),
             "steps: step migrate failed: command exited with status 3"
         );
     }
@@ -1594,7 +1621,10 @@ mod tests {
             );
             create(&mut m, &plan(&steps)).unwrap_err()
         };
-        assert!(err.starts_with("steps: step migrate failed"), "{err}");
+        assert!(
+            err.message().starts_with("steps: step migrate failed"),
+            "{err}"
+        );
         let seen = seen.lock().expect("seen");
         let last = |phase: &str| {
             seen.iter()

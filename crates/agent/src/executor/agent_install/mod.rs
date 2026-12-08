@@ -392,6 +392,7 @@ pub fn start(ctx: &Context, plan: &swap::Plan) {
                     error: Some(format!(
                         "tool.agent_swap_start_failed: systemd-run ended with {other:?}"
                     )),
+                    error_code: Some("tool.agent_swap_start_failed".into()),
                     at: Utc::now(),
                 },
             );

@@ -414,14 +414,18 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
     }
 }
 
+fn failure(error: orbit_firewall::Failure) -> orbit_proto::ActionError {
+    orbit_proto::ActionError::from(error.to_string()).with_code(error.code)
+}
+
 fn with_firewall<T>(
     roles: &roles::Settings,
     run: impl FnOnce(Firewall<NodeNetfilter>) -> Result<T, orbit_firewall::Failure>,
-) -> Result<T, String> {
+) -> Result<T, orbit_proto::ActionError> {
     let _guard = LOCK.lock().expect("firewall lock is poisoned");
     let host = HostFirewall::system(roles);
     let config = host.configured()?;
-    run(host.firewall(config.mode, config.transport_ports)).map_err(|err| err.to_string())
+    run(host.firewall(config.mode, config.transport_ports)).map_err(failure)
 }
 
 /// Parses Gateway transport configuration on role changes.
@@ -430,33 +434,42 @@ pub(super) fn parse_ports(params: &Value) -> Result<Option<TransportPorts>, Stri
         .map_err(|err| format!("invalid transport_ports: {err}"))
 }
 
-fn ensure(ctx: &Context, action: Verdict, params: &Value) -> Result<Value, String> {
-    let input = Mutation::<RuleInput>::deserialize(params).map_err(|_| "firewall.input_invalid")?;
-    let rule = rules::rule_input(action, input.rule)?;
+fn ensure(
+    ctx: &Context,
+    action: Verdict,
+    params: &Value,
+) -> Result<Value, orbit_proto::ActionError> {
+    let input = Mutation::<RuleInput>::deserialize(params).map_err(|_| {
+        orbit_proto::ActionError::from("firewall.input_invalid").with_code("firewall.input_invalid")
+    })?;
+    let rule = rules::rule_input(action, input.rule)
+        .map_err(|code| orbit_proto::ActionError::from(code).with_code(code))?;
     with_firewall(&ctx.roles, |fw| fw.ensure(rule))
 }
 
 /// `firewall.allow`.
-pub fn allow(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn allow(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     ensure(ctx, Verdict::Allow, params)
 }
 
 /// `firewall.deny`.
-pub fn deny(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn deny(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     ensure(ctx, Verdict::Deny, params)
 }
 
 /// `firewall.remove`.
-pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let input =
-        Mutation::<IdentityInput>::deserialize(params).map_err(|_| "firewall.input_invalid")?;
-    let identity = rules::identity_input(input.rule)?;
+pub fn remove(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    let input = Mutation::<IdentityInput>::deserialize(params).map_err(|_| {
+        orbit_proto::ActionError::from("firewall.input_invalid").with_code("firewall.input_invalid")
+    })?;
+    let identity = rules::identity_input(input.rule)
+        .map_err(|code| orbit_proto::ActionError::from(code).with_code(code))?;
     with_firewall(&ctx.roles, |fw| fw.remove(identity))
 }
 
 /// `firewall.list`.
 pub fn list(ctx: &Context) -> Result<Report, String> {
-    with_firewall(&ctx.roles, |fw| fw.list())
+    with_firewall(&ctx.roles, |fw| fw.list()).map_err(|error| error.to_string())
 }
 
 /// Loads the persisted policy and rules before connecting to NATS.
