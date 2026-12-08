@@ -47,7 +47,7 @@ sequenceDiagram
     N-->>G: Deliver receipt
     Note over G: Compute RAM and pool headroom and reserve capacity<br/>deployment.node_capacity
     %%> What it does:
-    %%> - checks RAM for live plus preparation and candidate plus 1 GiB headroom, and pool free space for the release plus max(1 GiB, 10% of pool), less what other running deploys on the node reserved, and reserves its own need until the release ends
+    %%> - checks the node's free RAM for a preparation and a candidate, each holding what the release really holds (live's or preparation's resident memory plus swap, never its `limits.memory`), plus 1 GiB headroom, and pool free space for the release plus max(1 GiB, 10% of pool), less what other running deploys on the node reserved, and reserves its own need until the release ends
     %%> - swap checks for frozen preparation are being built
     G->>D: Plan production Processes<br/>new Project processes reserved creating
     G->>N: Publish instance.deploy order<br/>flavor: production · orbit.agent.{node}.orders

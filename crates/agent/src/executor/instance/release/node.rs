@@ -405,8 +405,9 @@ fn mirror(s: &Settings, id: u64) -> String {
     format!("{}/release-repositories/{id}.git", s.lib())
 }
 
-/// `instance.capacity_read`: the figures Orbit's capacity check reads on the node, for the Gateway's arithmetic. A
-/// running container's memory is its cgroup's charge less its file cache, plus its swap; a stopped one holds none.
+/// `instance.capacity_read`: the node's free memory and pool space and what its release containers really hold, for the
+/// Gateway's capacity check. A running container's memory is its cgroup's charge less its file cache, plus its swap; a
+/// stopped one holds none.
 pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
     let id = params["instance_id"]
         .as_u64()
@@ -434,11 +435,8 @@ pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
         let Some(c) = incus::read(&project, name)? else {
             return Ok(Value::Null);
         };
-        let limit = c["expanded_config"]["limits.memory"]
-            .as_str()
-            .map(str::to_owned);
         if c["status"] == "Stopped" {
-            return Ok(json!({"status": "Stopped", "held": 0, "swap": 0, "limit": limit}));
+            return Ok(json!({"status": "Stopped", "held": 0, "swap": 0}));
         }
         let group = format!("/sys/fs/cgroup/lxc.payload.{project}_{name}");
         let read =
@@ -465,7 +463,7 @@ pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, String> {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
         let held = current.saturating_sub(stat_of("active_file") + stat_of("inactive_file"));
-        Ok(json!({"status": c["status"], "held": held, "swap": swap, "limit": limit}))
+        Ok(json!({"status": c["status"], "held": held, "swap": swap}))
     };
     let live = match &inventory.live {
         Some(sha) => measure(&release_name(id, sha))?,

@@ -5,9 +5,9 @@
 //!   clean tree); the node makes the Instance's shared volume and its upstream file with a 503 answer
 //!   (`instance.create`, `"flavor": "production"`); then its Route goes live and imports that file. No container yet:
 //!   the first deploy's candidate is the first release.
-//! - `instance.deploy`: the capacity check (the node reads its figures, the Gateway does Orbit's arithmetic and
-//!   reserves what the release needs, so parallel deploys on one node cannot overcommit it), then the whole release
-//!   (`instance.deploy`, `"flavor": "production"`), then the readback.
+//! - `instance.deploy`: the capacity check (the node reads its free memory, pool space and what its release containers
+//!   really hold; the Gateway works out and reserves what the release needs, so parallel deploys on one node cannot
+//!   overcommit it), then the whole release (`instance.deploy`, `"flavor": "production"`), then the readback.
 //! - `instance.rollback`: the retained `old` serves again (`instance.rollback`), then the readback.
 //!
 //! The readback (`instance.release_read`) runs after every deploy and rollback, also a failed one, so the Gateway
@@ -336,9 +336,9 @@ async fn release(
     Ok((prepared, res))
 }
 
-/// Orbit's `reserve`: the node's figures less what the other running deploys on the node reserved must cover this
-/// deploy, which then reserves its own need (its RAM without the 1 GiB headroom, which the node keeps once, and its
-/// pool space). A resumed Operation keeps the reservation it made; it still reads the figures, so its orders keep
+/// The reservation: the node's free memory and pool space less what the other running deploys on the node reserved must
+/// cover this deploy's real need ([`need`]), which it then reserves (its RAM without the 1 GiB headroom, which the node
+/// keeps once, and its pool space). A resumed Operation keeps the reservation it made; it still reads the figures, so its orders keep
 /// their ids.
 async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), String> {
     let _one = CAPACITY.lock().await;
@@ -576,11 +576,11 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
     }))
 }
 
-/// Memory a release container holds: what it needs (its held memory and swap, or its configured limit when larger),
-/// what is resident, and what it swapped out. A stopped container holds none and reserves no limit.
-fn held(v: &Value) -> Result<(u64, u64, u64), String> {
+/// Memory a release container really holds: what is resident (its cgroup's charge less its file cache) and what it
+/// swapped out. A stopped container holds none. A running one the node could not measure refuses the deploy.
+fn held(v: &Value) -> Result<(u64, u64), String> {
     if v.is_null() || v["status"] == "Stopped" {
-        return Ok((0, 0, 0));
+        return Ok((0, 0));
     }
     let resident = v["held"].as_u64().unwrap_or(0);
     let swap = v["swap"].as_u64().unwrap_or(0);
@@ -589,34 +589,7 @@ fn held(v: &Value) -> Result<(u64, u64, u64), String> {
             "deployment.node_capacity: a running release's memory could not be measured".into(),
         );
     }
-    let limit = v["limit"].as_str().map(bytes).transpose()?.unwrap_or(0);
-    Ok(((resident + swap).max(limit), resident, swap))
-}
-
-/// `8GiB`, `512MiB` or plain bytes, as Incus writes `limits.memory`.
-fn bytes(s: &str) -> Result<u64, String> {
-    let (n, unit) = s
-        .find(|c: char| !c.is_ascii_digit())
-        .map_or((s, ""), |at| s.split_at(at));
-    let n: u64 = n
-        .parse()
-        .map_err(|_| format!("deployment.node_capacity: cannot read limits.memory {s}"))?;
-    let scale = match unit {
-        "" | "B" => 1,
-        "KiB" => 1 << 10,
-        "MiB" => 1 << 20,
-        "GiB" => 1 << 30,
-        "TiB" => 1 << 40,
-        "kB" => 1000,
-        "MB" => 1_000_000,
-        "GB" => 1_000_000_000,
-        _ => {
-            return Err(format!(
-                "deployment.node_capacity: cannot read limits.memory {s}"
-            ));
-        }
-    };
-    Ok(n * scale)
+    Ok((resident, swap))
 }
 
 /// What a deploy needs on its node and what the node has free, in bytes.
@@ -628,15 +601,16 @@ struct Need {
     available_pool: u64,
 }
 
-/// Orbit's capacity estimate before a deploy (`release-container.py`, `capacity_estimate`): live keeps serving while
-/// preparation and a candidate run beside it, plus 1 GiB; the pool takes the release plus a tenth of the pool (at least
-/// 1 GiB). Preparation stops between deploys (no freeze into swap until slice 6), so no swap is demanded.
+/// What a release needs before a deploy, from what the node measured: live keeps serving while preparation and a
+/// candidate run beside it, each holding what the release really holds (the larger of live's and preparation's resident
+/// memory and swap), plus 1 GiB of headroom; what a running preparation already holds is out of the node's free memory
+/// already. The configured `limits.memory` is a ceiling, not a need, so it counts for nothing. The pool takes the
+/// release plus a tenth of the pool (at least 1 GiB).
 fn need(f: &Value) -> Result<Need, String> {
-    let (prep_need, prep_resident, _) = held(&f["preparation"])?;
-    let (live_need, live_resident, _) = held(&f["live"])?;
-    let working = prep_need.max(live_need);
-    let ram =
-        (2 * working + live_need.saturating_sub(live_resident) + GIB).saturating_sub(prep_resident);
+    let (prep_resident, prep_swap) = held(&f["preparation"])?;
+    let (live_resident, live_swap) = held(&f["live"])?;
+    let working = (prep_resident + prep_swap).max(live_resident + live_swap);
+    let ram = (2 * working + GIB).saturating_sub(prep_resident);
     let total = f["pool"]["total"].as_u64().unwrap_or(0);
     let used = f["pool"]["used"].as_u64().unwrap_or(0);
     let release = f["live_build_bytes"].as_u64().unwrap_or(0);
@@ -648,7 +622,7 @@ fn need(f: &Value) -> Result<Need, String> {
     })
 }
 
-/// Orbit's check: what the node has free, less what other running deploys reserved, covers the need.
+/// The check: what the node has free, less what other running deploys reserved, covers the need.
 fn admit(n: &Need, reserved: Held) -> Result<(), String> {
     let ram = n.available_ram.saturating_sub(reserved.ram);
     if ram < n.ram {
@@ -680,7 +654,7 @@ mod tests {
         json!({
             "mem_available": ram_gib * GIB, "swap_free": 0, "swap": false,
             "pool": {"total": 100 * GIB, "used": 50 * GIB},
-            "preparation": {"status": "Stopped", "held": 0, "swap": 0, "limit": "8GiB"},
+            "preparation": {"status": "Stopped", "held": 0, "swap": 0},
             "live": live, "live_build_bytes": 2 * GIB,
         })
     }
@@ -695,20 +669,41 @@ mod tests {
         );
     }
 
-    /// A running live with an 8 GiB limit reserves it: two working copies beside it, plus 1 GiB, less nothing resident in
-    /// stopped preparation, plus what live may still grow to.
+    /// A release counts what it really holds, never its 8 GiB `limits.memory` ceiling, even where a figure names it: a
+    /// 16 GiB node whose live holds 2 GiB and has 10 GiB free admits a deploy (2 × 2 GiB + 1 GiB), and one short of
+    /// memory refuses it.
     #[test]
-    fn a_running_live_reserves_its_limit_for_preparation_and_the_candidate() {
-        let live = json!({"status": "Running", "held": GIB, "swap": 0, "limit": "8GiB"});
-        // 2 × 8 GiB + (8 − 1) GiB + 1 GiB = 24 GiB.
-        capacity(&figures(live.clone(), 24)).unwrap();
-        assert!(capacity(&figures(live, 23)).is_err());
-        let unmeasured = json!({"status": "Running", "held": 0, "swap": 0, "limit": null});
+    fn a_running_live_counts_its_resident_memory_not_its_limit() {
+        let live = json!({"status": "Running", "held": 2 * GIB, "swap": 0, "limit": "8GiB"});
+        let n = need(&figures(live.clone(), 10)).unwrap();
+        assert_eq!(n.ram, 5 * GIB);
+        capacity(&figures(live.clone(), 10)).unwrap();
+        capacity(&figures(live.clone(), 5)).unwrap();
+        let err = capacity(&figures(live, 4)).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "deployment.node_capacity: ram needs {} bytes, {} unreserved",
+                5 * GIB,
+                4 * GIB
+            )
+        );
+        let unmeasured = json!({"status": "Running", "held": 0, "swap": 0});
         assert!(
             capacity(&figures(unmeasured, 64))
                 .unwrap_err()
                 .contains("could not be measured")
         );
+    }
+
+    /// Swap counts as held, and a running preparation's resident memory is already out of the node's free memory.
+    #[test]
+    fn swap_counts_and_a_running_preparation_is_not_counted_twice() {
+        let mut f = figures(json!({"status": "Running", "held": GIB, "swap": GIB}), 0);
+        assert_eq!(need(&f).unwrap().ram, 5 * GIB);
+        f["preparation"] = json!({"status": "Running", "held": 3 * GIB, "swap": 0});
+        // 2 × 3 GiB + 1 GiB − 3 GiB already resident.
+        assert_eq!(need(&f).unwrap().ram, 4 * GIB);
     }
 
     #[test]
@@ -778,13 +773,5 @@ mod tests {
             err.starts_with("deployment.node_capacity: pool needs"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn memory_limits_read_as_incus_writes_them() {
-        assert_eq!(bytes("8GiB").unwrap(), 8 * GIB);
-        assert_eq!(bytes("512MiB").unwrap(), 512 << 20);
-        assert_eq!(bytes("1000").unwrap(), 1000);
-        assert!(bytes("8 GiB").is_err());
     }
 }
