@@ -1,6 +1,12 @@
 //! The websocket listener Caddy serves to Instances.
 
-use std::net::Ipv4Addr;
+use std::io::{Read as _, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use hmac::{Hmac, Mac as _};
+use orbit_proto::websocket_apps::App;
+use sha2::Sha256;
 
 use serde_json::{Value, json};
 
@@ -53,4 +59,50 @@ pub fn listener(ctx: &Context, params: &Value) -> Result<Value, String> {
         changed
     });
     Ok(json!({"listener": result}))
+}
+
+/// A read-only Pusher request proves the running Reverb has loaded the current app.
+pub(super) fn healthy(ctx: &Context, app: &App) -> bool {
+    *ctx.websocket_enabled.borrow()
+        && signed_status(ctx.roles.websocket_port, app).is_ok_and(|status| status == *b"200")
+}
+
+fn signed_status(port: u16, app: &App) -> std::io::Result<[u8; 3]> {
+    if ![&app.app_id, &app.key].into_iter().all(|value| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    }) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let path = format!("/apps/{}/channels", app.app_id);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let query = format!(
+        "auth_key={}&auth_timestamp={timestamp}&auth_version=1.0",
+        app.key
+    );
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(app.secret.as_bytes()).expect("HMAC takes any key");
+    mac.update(format!("GET\n{path}\n{query}").as_bytes());
+    let signature = format!("{:x}", mac.finalize().into_bytes());
+
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let bound = Some(Duration::from_secs(2));
+    let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+    socket.set_read_timeout(bound)?;
+    socket.set_write_timeout(bound)?;
+    write!(
+        socket,
+        "GET {path}?{query}&auth_signature={signature} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut status = [0; 12];
+    socket.read_exact(&mut status)?;
+    if !status.starts_with(b"HTTP/1.") || status[8] != b' ' {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok([status[9], status[10], status[11]])
 }

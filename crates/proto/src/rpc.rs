@@ -280,8 +280,18 @@ impl Call for FirewallList {
     type Reply = crate::firewall::Report;
 }
 
+/// Checks whether the local Reverb accepts a signed read with the current app credentials.
+#[derive(Serialize, Deserialize)]
+pub struct WebsocketHealth(pub crate::websocket_apps::App);
+
+impl Call for WebsocketHealth {
+    const KIND: &'static str = kind::WEBSOCKET_HEALTH;
+    type Reply = bool;
+}
+
 /// The call kinds.
 pub mod kind {
+    pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const INSTANCE_ACTIVITY: &str = "instance.activity";
     pub const PROCESS_LOGS: &str = "process.logs";
@@ -292,6 +302,7 @@ pub mod kind {
 
     /// Every call kind.
     pub const ALL: &[&str] = &[
+        WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         INSTANCE_ACTIVITY,
         PROCESS_LOGS,
@@ -304,6 +315,10 @@ pub mod kind {
 
 /// What the agent does for each call. Each method blocks; [`serve`] runs it on a blocking thread.
 pub trait Handler: Send + Sync + 'static {
+    fn websocket_health(&self, _: WebsocketHealth) -> Result<bool, String> {
+        Ok(false)
+    }
+
     fn firewall_list(&self, _: FirewallList) -> Result<crate::firewall::Report, String> {
         Err("rpc.unknown: no firewall.list handler".into())
     }
@@ -387,6 +402,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         }};
     }
     match order.kind.as_str() {
+        kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
         kind::INSTANCE_ACTIVITY => run!(InstanceActivity, instance_activity),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),

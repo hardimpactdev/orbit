@@ -9,6 +9,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
+use futures::StreamExt as _;
 use laravel::container::Inject;
 use orbit_proto::{action, websocket_apps as wire};
 use serde::Deserialize;
@@ -41,6 +42,7 @@ pub use wdb::GATEWAY_APP;
 /// Orbit's `WebSocketAppIssuer` lengths.
 const IDENTIFIER_LENGTH: usize = 20;
 const SECRET_LENGTH: usize = 40;
+const REGISTRY_WRITE_FAILED: &str = "websocket.registry_write_failed";
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("websocket:app:list", "/websocket-apps", list);
@@ -118,6 +120,27 @@ async fn targets(state: &AppState) -> ApiResult<Vec<String>> {
     Ok(online)
 }
 
+async fn healthy_node(state: &AppState, app: &App, nodes: &[String]) -> ApiResult<String> {
+    let check = orbit_proto::rpc::WebsocketHealth(app.registry_entry());
+    let mut checks: futures::stream::FuturesUnordered<_> = nodes
+        .iter()
+        .map(|node| {
+            let check = &check;
+            async move { (operations::call(state, node, check).await == Ok(true), node) }
+        })
+        .collect();
+    while let Some((healthy, node)) = checks.next().await {
+        if healthy {
+            return Ok(node.clone());
+        }
+    }
+    Err(ApiError::conflict(
+        "websocket.runtime_unavailable",
+        "No Reverb process is serving this app.",
+    )
+    .with_details(json!({"reason":"no_runtime"})))
+}
+
 fn db_err(err: laravel::Error) -> String {
     tracing::error!(%err, "database error in websocket operation");
     "database error".into()
@@ -126,7 +149,7 @@ fn db_err(err: laravel::Error) -> String {
 fn registry_error(err: anyhow::Error) -> JobError {
     tracing::error!(%err, "publish websocket registry");
     JobError::coded(
-        "websocket.registry_write_failed",
+        REGISTRY_WRITE_FAILED,
         "could not publish the websocket registry",
     )
 }
@@ -240,32 +263,46 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
         ));
     }
     let nodes = targets(&state).await?;
+    let healthy = healthy_node(&state, &app, &nodes).await?;
     let secret = secret::random(SECRET_LENGTH).map_err(internal)?;
     app.key = secret::random(IDENTIFIER_LENGTH).map_err(internal)?;
-    app.secret = db::encrypt(secret.clone()).await?;
+    app.secret = db::encrypt(secret).await?;
     let values = crate::operations::attach::reverb_values(&app, &state.domain_suffix);
-    let (op, rotated) = super::transaction(async || {
-        let rotated = wdb::rotate(app.id, &app.key, &secret, &values)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))?;
+    app.credential_generation += 1;
+    let (op, version, ids) = super::transaction(async || {
+        let version = wdb::advance().await?;
+        let ids = wdb::attached_instance_ids(app.id).await?;
         let input = json!({
-            "name": name, "app_id": app.app_id, "revision": rotated.version.revision,
-            "credential_generation": rotated.credential_generation, "instance_ids": rotated.instance_ids,
+            "name": name, "app_id": app.app_id, "revision": version.revision,
+            "credential_generation": app.credential_generation, "instance_ids": ids,
             "nodes": nodes, "pending": [],
         });
-        let op = operations::record(&nodes[0], kind::APP_ROTATE, input).await?;
-        Ok((op, rotated))
-    }).await?;
-    app.credential_generation = rotated.credential_generation;
+        let op = operations::record(&healthy, kind::APP_ROTATE, input).await?;
+        Ok((op, version, ids))
+    })
+    .await?;
     operations::run(&state, op.clone(), move |s| async move {
         let _app_lock = app_lock;
-        websocket_apps::upsert(&s, &app.registry_entry(), &rotated.version)
-            .await
-            .map_err(registry_error)?;
+        // A failed KV write rolls back the credentials and the attached environments together.
+        super::transaction(async || {
+            wdb::rotate(&app, &version, &ids, &values).await?;
+            websocket_apps::upsert(&s, &app.registry_entry(), &version)
+                .await
+                .map_err(|error| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        REGISTRY_WRITE_FAILED,
+                        registry_error(error).message(),
+                    )
+                })?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| JobError::from_parts(error.message, Some(error.code.into()), None))?;
         drop(registry_lock);
         let mut instances = Vec::new();
         let mut failed = Vec::new();
-        for (id, out) in rollout(&s, &app).await? {
+        for (id, out) in rollout(&s, ids, &app, values).await {
             match out {
                 Ok(out) if out["status"] == "skipped" => instances.push(out),
                 Ok(out) => instances.push(json!({"instance_id": id, "changed": out["changed"]})),
@@ -278,28 +315,39 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
                 failed.join(", "),
             ));
         }
-        Ok(
-            json!({"revision": rotated.version.revision, "nodes": [], "instance_rollout": instances}),
-        )
+        Ok(json!({"revision": version.revision, "nodes": [], "instance_rollout": instances}))
     });
     Ok(accepted(op))
 }
 
-/// Refresh the attached Instances using stored credentials when they are awake and online.
-async fn rollout(state: &AppState, app: &App) -> Result<Vec<(i64, JobResult)>, String> {
-    let ids = wdb::attached_instance_ids(app.id).await.map_err(db_err)?;
-    let values = crate::operations::attach::reverb_values(app, &state.domain_suffix);
+/// Refresh each attached Instance. Sleeping development guests take no file writes.
+async fn rollout(
+    state: &AppState,
+    ids: Vec<i64>,
+    app: &App,
+    values: serde_json::Map<String, Value>,
+) -> Vec<(i64, JobResult)> {
     let runs = ids.into_iter().map(|id| {
         let state = state.clone();
         let values = values.clone();
-        async move { (id, rollout_one(state, id, values).await) }
+        async move {
+            (
+                id,
+                rollout_one(state, id, app.credential_generation, values).await,
+            )
+        }
     });
-    Ok(futures::future::join_all(runs).await)
+    futures::future::join_all(runs).await
+}
+
+fn skipped(id: i64, reason: &str) -> Value {
+    json!({"instance_id": id, "status": "skipped", "changed": false, "reason": reason})
 }
 
 async fn rollout_one(
     state: AppState,
     id: i64,
+    generation: i64,
     values: serde_json::Map<String, Value>,
 ) -> JobResult {
     let i = db::instances::get(id)
@@ -307,21 +355,43 @@ async fn rollout_one(
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {id} was removed"))?;
     if !i.is_production() {
-        let reason = if i.status != db::instances::status::ACTIVE {
-            Some("not_active")
-        } else if i.power != db::instances::power::AWAKE {
-            Some("asleep")
-        } else if !state.presence.is_online(&i.node) {
-            Some("offline")
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            return Ok(
-                json!({"instance_id": id, "status": "skipped", "changed": false, "reason": reason}),
-            );
+        if i.status != db::instances::status::ACTIVE {
+            return Ok(skipped(id, "not_active"));
         }
+        let asleep = i.power != db::instances::power::AWAKE;
+        if !state.presence.is_online(&i.node) {
+            return Ok(skipped(id, if asleep { "asleep" } else { "offline" }));
+        }
+        let env = crate::operations::power::websocket_environment(&i, generation, &values).await?;
+        let set = env
+            .values
+            .iter()
+            .map(|(key, value)| json!({"key": key, "value": value}))
+            .collect::<Vec<_>>();
+        let params = json!({
+            "instance_id": id, "application": env.application, "set": set,
+            "websocket_generation": env.generation,
+        });
+        let step = format!("instance-{id}");
+        let out = operations::send_step(
+            &state,
+            &i.node,
+            action::INSTANCE_SYNC_ENVIRONMENT,
+            &step,
+            params,
+        )
+        .await?;
+        return match out["environment"]["status"].as_str() {
+            Some("asleep") => Ok(skipped(id, "asleep")),
+            Some("changed") => Ok(json!({"changed": true})),
+            Some("unchanged") => Ok(json!({"changed": false})),
+            _ => Err(JobError::coded(
+                "env.write_failed",
+                "the node did not confirm the websocket environment",
+            )),
+        };
     }
+
     let application = crate::operations::instances::application_of(id)
         .await
         .map_err(db_err)?
@@ -332,7 +402,7 @@ async fn rollout_one(
     let change = crate::operations::attach::Change {
         instance_id: id,
         node: i.node.clone(),
-        production: i.is_production(),
+        production: true,
         application,
         set: values,
         forget: Vec::new(),
@@ -446,13 +516,29 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     fn serving() -> Application {
+        with_reverb::<true, false>()
+    }
+
+    fn serving_with_asleep_dev() -> Application {
+        with_reverb::<true, true>()
+    }
+
+    fn unhealthy() -> Application {
+        with_reverb::<false, false>()
+    }
+
+    fn with_reverb<const HEALTHY: bool, const ASLEEP: bool>() -> Application {
         crate::app::testing_with(|s| {
-            let agent = crate::bus::fake::Agent::new(|_, _| {
-                Ok(json!({"environment":{"status":"changed"}}))
+            let agent = crate::bus::fake::Agent::new(|kind, _| {
+                Ok(match kind {
+                    orbit_proto::rpc::kind::WEBSOCKET_HEALTH => json!(HEALTHY),
+                    _ => {
+                        json!({"environment":{"status": if ASLEEP { "asleep" } else { "changed" }}})
+                    }
+                })
             });
-            s.bus = std::sync::Arc::new(
-                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
-            );
+            s.bus =
+                Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
         })
     }
 
@@ -749,14 +835,84 @@ mod tests {
         assert_eq!(app.credential_generation, 2);
         let instance = db::instances::get(id).await.unwrap().unwrap();
         assert_eq!(instance.environment["REVERB_APP_KEY"], app.key);
+        assert_eq!(
+            done["result"]["instance_rollout"],
+            json!([{"instance_id": id, "changed": true}])
+        );
+        let runs = agent.runs();
+        let rollout = runs
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_SYNC_ENVIRONMENT)
+            .unwrap();
+        assert_eq!(rollout.params["instance_id"], id);
+        let set = rollout.params["set"].as_array().unwrap();
+        assert_eq!(set.len(), crate::operations::attach::REVERB_KEYS.len());
+        assert!(
+            set.iter()
+                .any(|pair| pair["key"] == "REVERB_APP_SECRET"
+                    && pair["value"] == app.secret.as_str())
+        );
     }
 
-    #[laravel::test(app = serving)]
+    #[laravel::test(app = unhealthy)]
+    async fn rotation_refuses_unhealthy_reverb_before_recording_or_mutating(app: Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap();
+        runtime(Some(&agent.seal_key("ws"))).await;
+        run(
+            &s,
+            Method::POST,
+            "/api/v1/websocket-apps",
+            Some(json!({"name":"chat"})),
+        )
+        .await;
+        let chat = wdb::get("chat").await.unwrap().unwrap();
+        let id = crate::api::instances::tests::instance_on(
+            "ws",
+            "shop",
+            "laravel-app",
+            db::instances::status::ACTIVE,
+        )
+        .await;
+        wdb::set_target(id, chat.id, Utc::now()).await.unwrap();
+        let old_environment = db::instances::get(id).await.unwrap().unwrap().environment;
+        let version = wdb::version().await.unwrap();
+        let uri = "/api/v1/websocket-apps/chat/rotate";
+        let (status, response) = call(&s, Method::POST, uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(response["error"]["code"], "websocket.runtime_unavailable");
+        assert_eq!(response["error"]["details"]["reason"], "no_runtime");
+        assert_eq!(wdb::version().await.unwrap(), version);
+        let same = wdb::get("chat").await.unwrap().unwrap();
+        assert_eq!(same.credential_generation, chat.credential_generation);
+        assert!(same.secret.as_str() == chat.secret.as_str());
+        assert_eq!(same.key, chat.key);
+        assert_eq!(
+            db::instances::get(id).await.unwrap().unwrap().environment,
+            old_environment
+        );
+        let filter = db::OperationFilter {
+            kind: Some(kind::APP_ROTATE),
+            ..Default::default()
+        };
+        let ops = db::list_operations(&filter, 10).await.unwrap();
+        assert!(ops.is_empty());
+        assert_eq!(
+            agent
+                .runs()
+                .iter()
+                .filter(|r| r.kind == orbit_proto::rpc::kind::WEBSOCKET_HEALTH)
+                .count(),
+            1
+        );
+    }
+
+    #[laravel::test(app = serving_with_asleep_dev)]
     async fn rotation_updates_stored_keys_and_skips_an_asleep_development_instance(
         app: Application,
     ) {
         let s = state(&app).await;
-        runtime(None).await;
+        runtime(Some(&s.bus.agent().unwrap().seal_key("ws"))).await;
         let done = run(
             &s,
             Method::POST,
@@ -793,14 +949,44 @@ mod tests {
         let stored = db::instances::get(asleep).await.unwrap().unwrap();
         assert_eq!(stored.environment["REVERB_APP_KEY"], rotated.key);
         assert!(stored.environment["REVERB_APP_SECRET"] == rotated.secret.as_str());
+        let agent = s.bus.agent().unwrap();
+        let runs = agent.runs();
+        let staged = runs
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_SYNC_ENVIRONMENT)
+            .unwrap();
+        assert_eq!(staged.params["instance_id"], asleep);
+        assert_eq!(staged.params["websocket_generation"], 2);
+        let new_secret = staged.params["set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pair| pair["key"] == "REVERB_APP_SECRET")
+            .unwrap();
+        assert!(new_secret["value"] == rotated.secret.as_str());
+        let wake = run(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{asleep}/wake"),
+            None,
+        )
+        .await;
+        assert_eq!(wake["status"], "succeeded", "{wake}");
+        assert_eq!(wake["result"]["power"], db::instances::power::AWAKE);
+        let runs = agent.runs();
+        let wake = runs
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_WAKE)
+            .unwrap();
+        assert_eq!(wake.params["websocket_env"]["generation"], 2);
         assert!(
-            !s.bus
-                .agent()
-                .unwrap()
-                .runs()
-                .iter()
-                .any(|r| r.kind == action::INSTANCE_CONNECTION_ENVIRONMENT)
+            wake.params["websocket_env"]["values"]["REVERB_APP_SECRET"] == rotated.secret.as_str()
         );
+        crate::api::tests::assert_operations_hold_none_of(&[
+            rotated.secret.as_str(),
+            chat.secret.as_str(),
+        ])
+        .await;
 
         let (status, _) = call(&s, Method::DELETE, "/api/v1/websocket-apps/chat", None).await;
         assert_eq!(status, StatusCode::CONFLICT);

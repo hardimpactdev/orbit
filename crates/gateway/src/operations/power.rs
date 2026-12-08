@@ -7,7 +7,7 @@
 
 use chrono::Utc;
 use orbit_proto::{PowerState, action};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
 use crate::{
@@ -44,6 +44,7 @@ async fn serves_web(i: &Instance) -> Result<bool, String> {
 /// wake writes before it releases visitors, so a domain that changed while the Instance slept is the one it serves.
 pub async fn wake_params(
     i: &Instance,
+    suffix: &str,
     ready_seconds: u64,
     address: Option<&str>,
 ) -> Result<Value, String> {
@@ -53,10 +54,51 @@ pub async fn wake_params(
         "ready_seconds": ready_seconds,
         "dev_env": super::processes::dev_env(i).await?,
     });
+    if let Some(env) = attached_websocket_environment(i, suffix).await? {
+        params["websocket_env"] = json!(env);
+    }
     if let Some(address) = address {
         params["address"] = json!(address);
     }
     Ok(params)
+}
+
+/// The stored websocket lines, used both for a live update and when a development guest wakes.
+pub(crate) async fn websocket_environment(
+    i: &Instance,
+    generation: i64,
+    values: &Map<String, Value>,
+) -> Result<orbit_proto::websocket_apps::InstanceEnv, String> {
+    let application = super::instances::application_of(i.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("instance {} has no project", i.id))?;
+    let values = values
+        .iter()
+        .map(|(key, value)| (key.clone(), super::instances::render_value(value)))
+        .collect();
+    Ok(orbit_proto::websocket_apps::InstanceEnv {
+        generation,
+        application,
+        values,
+    })
+}
+
+async fn attached_websocket_environment(
+    i: &Instance,
+    suffix: &str,
+) -> Result<Option<orbit_proto::websocket_apps::InstanceEnv>, String> {
+    if i.is_production() {
+        return Ok(None);
+    }
+    let Some(app) = crate::db::websockets::target(i.id).await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    // Read the app and its generation together, even if a rotation just changed the stored env.
+    let values = super::attach::reverb_values(&app, suffix);
+    websocket_environment(i, app.credential_generation, &values)
+        .await
+        .map(Some)
 }
 
 /// The agent's `instance.sleep` params. `address` is the container's recorded upstream, which the sleep reserves on the
@@ -114,7 +156,13 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
             &i.node,
             action::INSTANCE_WAKE,
             "rollback-wake",
-            wake_params(&i, READY_SECONDS, i.address.as_deref()).await?,
+            wake_params(
+                &i,
+                &state.domain_suffix,
+                READY_SECONDS,
+                i.address.as_deref(),
+            )
+            .await?,
         )
         .await;
         match woken {
@@ -141,7 +189,13 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
 pub async fn wake(state: AppState, id: i64) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
-    let params = wake_params(&i, READY_SECONDS, i.address.as_deref()).await?;
+    let params = wake_params(
+        &i,
+        &state.domain_suffix,
+        READY_SECONDS,
+        i.address.as_deref(),
+    )
+    .await?;
     let out = send_action(&state, &i.node, action::INSTANCE_WAKE, params).await?;
     record_awake(&state, &i).await?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))
@@ -166,6 +220,9 @@ pub async fn ensure_awake(
         "web": false,
         "dev_env": super::processes::dev_env(i).await?,
     });
+    if let Some(env) = attached_websocket_environment(i, &state.domain_suffix).await? {
+        params["websocket_env"] = json!(env);
+    }
     if let Some(address) = i.address.as_deref() {
         params["address"] = json!(address);
     }

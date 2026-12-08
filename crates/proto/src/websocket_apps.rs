@@ -61,3 +61,11 @@ pub struct Page {
 /// A KV value contains one sealed copy per websocket node. A former role holder's old JWT
 /// may still let it see the subject, but it no longer gets a box it can open.
 pub type SealedApps = BTreeMap<String, String>;
+
+/// The rendered application dotenv lines to apply before a sleeping development Instance serves.
+#[derive(Serialize, Deserialize)]
+pub struct InstanceEnv {
+    pub generation: i64,
+    pub application: String,
+    pub values: BTreeMap<String, String>,
+}

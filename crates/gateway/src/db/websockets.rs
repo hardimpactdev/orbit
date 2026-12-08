@@ -153,60 +153,30 @@ pub async fn delete(name: &str) -> Result<Option<Version>> {
     .await
 }
 
-/// What a rotation changed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Rotated {
-    pub version: Version,
-    pub credential_generation: i64,
-    /// The Instances whose stored keys now hold the new secret.
-    pub instance_ids: Vec<i64>,
-}
-
-/// Orbit's `rotate` registry change, in one transaction: the app takes `secret` and its next credential generation,
-/// each attached Instance stores `values` (the app's keys with the new secret), and the revision advances. None when
-/// the app is gone.
+/// Stores the new credentials and all attached environments inside the caller's transaction.
 pub async fn rotate(
-    app: i64,
-    key: &str,
-    secret: &str,
+    app: &App,
+    version: &Version,
+    instance_ids: &[i64],
     values: &serde_json::Map<String, Value>,
-) -> Result<Option<Rotated>> {
-    crate::db::transaction(async |_| {
-        let changed = sql("UPDATE websocket_apps SET secret = ?2, key = ?3, credential_generation = credential_generation + 1
-                           WHERE id = ?1")?
-        .bind(app)
-        .bind(&encrypt(secret.to_owned()).await?)
-        .bind(key)
-        .update()
-        .await?;
-        if changed == 0 {
-            return Ok(None);
+) -> Result<()> {
+    sql(
+        "UPDATE websocket_apps SET secret = ?2, key = ?3, credential_generation = ?4, revision = ?5
+         WHERE id = ?1",
+    )?
+    .bind(app.id)
+    .bind(&app.secret)
+    .bind(&app.key)
+    .bind(app.credential_generation)
+    .bind(version.revision)
+    .update()
+    .await?;
+    for id in instance_ids {
+        for (key, value) in values {
+            super::instances::put_environment(*id, key, value).await?;
         }
-        let credential_generation: i64 =
-            sql("SELECT credential_generation FROM websocket_apps WHERE id = ?1")?
-                .bind(app)
-                .scalar()
-                .await?
-                .ok_or_else(|| laravel::Error::msg("query returned no row"))?;
-        let instance_ids = attached_instance_ids(app).await?;
-        for id in &instance_ids {
-            for (key, value) in values {
-                super::instances::put_environment(*id, key, value).await?;
-            }
-        }
-        let version = advance().await?;
-        sql("UPDATE websocket_apps SET revision = ?2 WHERE id = ?1")?
-            .bind(app)
-            .bind(version.revision)
-            .update()
-            .await?;
-        Ok(Some(Rotated {
-            version,
-            credential_generation,
-            instance_ids,
-        }))
-    })
-    .await
+    }
+    Ok(())
 }
 
 /// Reserves a revision before publishing. Failed writes leave a gap so a retry never reuses a

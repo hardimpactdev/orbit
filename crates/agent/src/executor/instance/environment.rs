@@ -12,11 +12,14 @@
 //! `remove` names lines Orbit wrote that must go (a Route rollback withdrawing an `APP_URL` the Instance never stored),
 //! each by its key and the SHA-256 of `KEY=value` as written, so no value travels for it. A line someone changed stays.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use orbit_incus::{FileOwner, FilePath, Inner, Local};
+use orbit_proto::websocket_apps::InstanceEnv;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use super::attach::refresh_on;
 use super::incus::exec_private;
@@ -40,6 +43,9 @@ struct Params {
     /// Write exactly `set`, dropping every other line.
     #[serde(default)]
     replace: bool,
+    /// Rotation stages this projection on the host if the guest is asleep.
+    #[serde(default)]
+    websocket_generation: Option<i64>,
 }
 
 /// The file to write, with its owner, or `None` when every byte already matches; and what happened to each key.
@@ -102,23 +108,33 @@ fn plan(
 fn checked_params(params: &Value) -> Result<Params, String> {
     let p: Params = serde_json::from_value(params.clone())
         .map_err(|_| "env.configuration_invalid: invalid action input")?;
+    check(&p)?;
+    Ok(p)
+}
+
+fn check(p: &Params) -> Result<(), String> {
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
     }
     if p.set.is_empty() && p.remove.is_empty() {
         return Err("params.set names no key".into());
     }
+    if p.websocket_generation.is_some() && (p.replace || !p.remove.is_empty()) {
+        return Err("invalid websocket environment update".into());
+    }
     if p.replace && !p.remove.is_empty() {
         return Err("params.remove does not go with replace".into());
     }
-    dotenv_check(&p.set, &p.remove)?;
-    Ok(p)
+    dotenv_check(&p.set, &p.remove)
 }
 
 /// Params [`Params`]. Answers `{environment: {status, written, added, kept, unchanged, removed}, restarted}`: key names,
 /// never a value.
 pub fn sync_environment(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p = checked_params(params)?;
+    sync_params(ctx, checked_params(params)?)
+}
+
+fn sync_params(ctx: &Context, p: Params) -> Result<Value, String> {
     let incus = Inner::node(None).map_err(|error| error.code)?;
     sync_container(&incus, &Local::default(), &ctx.roles, p)
 }
@@ -139,6 +155,24 @@ fn sync_container(
         .status(&project, &name, deadline())
         .map_err(|error| error.code)?
         .ok_or_else(|| format!("container {name} not found"))?;
+    if matches!(status.as_str(), "Frozen" | "Stopped")
+        && let Some(generation) = p.websocket_generation
+    {
+        keep_websocket(
+            settings,
+            p.instance_id,
+            &InstanceEnv {
+                generation,
+                application: p.application,
+                values: p
+                    .set
+                    .into_iter()
+                    .map(|pair| (pair.key, pair.value))
+                    .collect(),
+            },
+        )?;
+        return Ok(json!({"environment": {"status": "asleep"}}));
+    }
     if status != "Running" {
         return Err(format!(
             "process.target_inactive: container {name} is not running"
@@ -162,18 +196,108 @@ fn sync_container(
         plan(existing, &p.set, &p.remove)
             .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?
     };
-    let mut restarted = Vec::new();
-    let status = if let Some((content, owner)) = &changed {
+    if p.websocket_generation.is_some() && !report.kept.is_empty() {
+        return Err("env.write_failed: the application .env kept a websocket reference".into());
+    }
+    if let Some((content, owner)) = &changed {
         publish(client, &project, &name, &file, content, *owner)?;
-        restarted = refresh_on(client, settings, &project, &name, &p.application)
-            .map_err(|error| format!("env.runtime_refresh_failed: {error}"))?;
+    }
+    // A previous wake may have written the file but failed to refresh its services.
+    let pending = p.websocket_generation.is_some()
+        && websocket_path(settings, p.instance_id)
+            .try_exists()
+            .map_err(|error| error.to_string())?;
+    let restarted = if changed.is_some() || pending {
+        refresh_on(client, settings, &project, &name, &p.application)
+            .map_err(|error| format!("env.runtime_refresh_failed: {error}"))?
+    } else {
+        Vec::new()
+    };
+    let status = if changed.is_some() {
         "changed"
     } else {
         "unchanged"
     };
+    if p.websocket_generation.is_some() {
+        drop_websocket(settings, p.instance_id)?;
+    }
     let mut environment = serde_json::to_value(&report).map_err(|e| e.to_string())?;
     environment["status"] = json!(status);
     Ok(json!({"environment": environment, "restarted": restarted}))
+}
+
+fn websocket_path(settings: &Settings, instance: u64) -> PathBuf {
+    PathBuf::from(&settings.state)
+        .join("websocket-env")
+        .join(format!("{instance}.json"))
+}
+
+fn keep_websocket(settings: &Settings, instance: u64, env: &InstanceEnv) -> Result<(), String> {
+    let path = websocket_path(settings, instance);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    let bytes =
+        Zeroizing::new(serde_json::to_vec(env).map_err(|_| "encode websocket environment")?);
+    orbit_host::file_publish(
+        &path,
+        &bytes,
+        orbit_host::FileMode {
+            owner: None,
+            mode: 0o600,
+        },
+    )
+    .map_err(|error| format!("stage websocket environment: {error}"))
+}
+
+pub(super) fn drop_websocket(settings: &Settings, instance: u64) -> Result<(), String> {
+    match std::fs::remove_file(websocket_path(settings, instance)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.to_string()),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn pending_websocket(
+    settings: &Settings,
+    instance: u64,
+) -> Result<Option<InstanceEnv>, String> {
+    match std::fs::read(websocket_path(settings, instance)) {
+        Ok(bytes) => serde_json::from_slice(&Zeroizing::new(bytes))
+            .map(Some)
+            .map_err(|_| "read pending websocket environment".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+pub(super) fn apply_websocket(
+    ctx: &Context,
+    instance: u64,
+    env: &InstanceEnv,
+) -> Result<(), String> {
+    let p = Params {
+        instance_id: instance,
+        application: env.application.clone(),
+        set: env
+            .values
+            .iter()
+            .map(|(key, value)| Pair {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect(),
+        remove: Vec::new(),
+        replace: false,
+        websocket_generation: Some(env.generation),
+    };
+    check(&p)?;
+    let out = sync_params(ctx, p)?;
+    match out["environment"]["status"].as_str() {
+        Some("changed" | "unchanged") => Ok(()),
+        _ => {
+            Err("env.write_failed: the guest did not take the websocket environment on wake".into())
+        }
+    }
 }
 
 /// Stage privately because Incus sets a new file's mode after transferring its contents.
@@ -246,6 +370,7 @@ mod tests {
             set: vec![pair("APP_URL", SECRET)],
             remove: Vec::new(),
             replace: false,
+            websocket_generation: None,
         }
     }
 
@@ -267,6 +392,42 @@ mod tests {
         let calls = fake.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].target, target);
+    }
+
+    #[test]
+    fn rotation_stages_the_new_environment_without_touching_a_frozen_guest() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fake = orbit_incus::fake::Fake::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings("orbit-test");
+        settings.state = dir.path().to_str().unwrap().to_owned();
+        let target = format!("/1.0/instances/instance-7?project={}", project(&settings));
+        fake.insert(&target, json!({"status": "Frozen"}));
+        let socket = fake.socket();
+        let mut update = params();
+        update.set = vec![pair("REVERB_APP_SECRET", SECRET)];
+        update.websocket_generation = Some(2);
+        let out = sync_container(
+            &Inner::node(Some(&socket)).unwrap(),
+            &Local::at(&socket),
+            &settings,
+            update,
+        )
+        .unwrap();
+
+        assert_eq!(out["environment"]["status"], "asleep");
+        assert_eq!(fake.calls().len(), 1);
+        let pending = pending_websocket(&settings, 7).unwrap().unwrap();
+        assert_eq!(pending.generation, 2);
+        assert!(pending.values["REVERB_APP_SECRET"] == SECRET);
+        assert_eq!(
+            std::fs::metadata(websocket_path(&settings, 7))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     /// Reads one typed client request without needing an Incus daemon.

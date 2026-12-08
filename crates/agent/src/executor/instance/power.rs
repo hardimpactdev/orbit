@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use orbit_power::{Paths, Power, WebProbe};
+use orbit_proto::websocket_apps::InstanceEnv;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -143,7 +144,7 @@ fn sleep_with(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct WakeParams {
     instance_id: u64,
     /// Whether the Instance serves web traffic; without it the wake does not wait for the web port.
@@ -160,6 +161,8 @@ struct WakeParams {
     /// reach the container.
     #[serde(default)]
     dev_env: Option<DevEnv>,
+    /// Current websocket projection for an explicit wake; local wakes use the staged one.
+    websocket_env: Option<InstanceEnv>,
 }
 
 impl WakeParams {
@@ -233,6 +236,16 @@ fn wake_container(
             .env
             .cloned()
             .or(pending::take(&ctx.roles, instance_id)?);
+        let staged = super::environment::pending_websocket(&ctx.roles, instance_id)?;
+        let websocket_env = match (wake.websocket_env, staged.as_ref()) {
+            (Some(current), Some(staged))
+                if current.values.get("REVERB_APP_ID") == staged.values.get("REVERB_APP_ID")
+                    && staged.generation > current.generation =>
+            {
+                Some(staged)
+            }
+            (current, staged) => current.or(staged),
+        };
         let resume = |probe| {
             power
                 .wake(&id, probe, wake.ready)
@@ -240,7 +253,7 @@ fn wake_container(
         };
         let woke = wake_with(
             || {
-                resume(if env.is_some() {
+                resume(if env.is_some() || websocket_env.is_some() {
                     WebProbe::NotConfigured
                 } else {
                     wake.probe
@@ -272,9 +285,14 @@ fn wake_container(
             },
         );
         let woke = woke.and_then(|(how, receipt)| {
+            if env.is_some() || websocket_env.is_some() {
+                wait_systemd(&project, &name)?;
+            }
+            if let Some(websocket_env) = websocket_env {
+                super::environment::apply_websocket(ctx, instance_id, websocket_env)?;
+            }
             if let Some(env) = &env {
                 // The file and the dev servers follow the domain before any visitor reaches the app.
-                wait_systemd(&project, &name)?;
                 super::dev_env::apply(
                     &ctx.roles.prefix,
                     &mut super::dev_env::Incus {
@@ -283,6 +301,8 @@ fn wake_container(
                     },
                     env,
                 )?;
+            }
+            if env.is_some() || websocket_env.is_some() {
                 resume(wake.probe)?;
             }
             Ok((how, receipt))
@@ -314,12 +334,13 @@ fn wake_container(
 }
 
 /// How one wake runs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct Wake<'a> {
     probe: WebProbe,
     ready: Option<Duration>,
     pin: Option<&'a str>,
     env: Option<&'a DevEnv>,
+    websocket_env: Option<&'a InstanceEnv>,
     visitors: Visitors,
 }
 
@@ -330,6 +351,7 @@ impl Wake<'_> {
             ready: None,
             pin: None,
             env: None,
+            websocket_env: None,
             visitors,
         }
     }
@@ -392,6 +414,7 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         ready: p.ready_seconds.map(Duration::from_secs),
         pin: p.address.as_deref(),
         env: p.dev_env.as_ref(),
+        websocket_env: p.websocket_env.as_ref(),
         visitors: Visitors::Release,
     };
     let (how, receipt) = wake_container(ctx, p.instance_id, wake)?;
@@ -508,6 +531,7 @@ pub fn power_discard(ctx: &Context, id: u64) -> Result<(), String> {
 /// of it.
 pub fn power_forget(ctx: &Context, id: u64) -> Result<(), String> {
     power_discard(ctx, id)?;
+    super::environment::drop_websocket(&ctx.roles, id)?;
     pending::drop_kept(&ctx.roles, id)?;
     match std::fs::remove_dir(format!("{}/power/{id}", ctx.roles.state)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

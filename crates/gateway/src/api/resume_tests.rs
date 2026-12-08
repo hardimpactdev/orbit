@@ -26,6 +26,7 @@ const SWAP: &str = "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b";
 /// The agent's answer to each action, as far as the Gateway reads it.
 fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     Ok(match kind {
+        orbit_proto::rpc::kind::WEBSOCKET_HEALTH => json!(true),
         action::DATABASE_SERVER_CREATE => {
             json!({"addresses": ["10.0.0.8"], "bridge_address": null})
         }

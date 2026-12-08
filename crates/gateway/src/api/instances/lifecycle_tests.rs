@@ -1092,7 +1092,7 @@ async fn sleep_and_wake_carry_the_recorded_address(_app: Application) {
         operations::power::sleep_params(&inst),
         json!({"instance_id": id, "address": "10.253.0.30"})
     );
-    let wake = operations::power::wake_params(&inst, 30, inst.address.as_deref())
+    let wake = operations::power::wake_params(&inst, "orbit", 30, inst.address.as_deref())
         .await
         .unwrap();
     assert_eq!(wake["address"], "10.253.0.30");

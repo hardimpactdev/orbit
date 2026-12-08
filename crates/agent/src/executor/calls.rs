@@ -7,7 +7,7 @@ use std::sync::Arc;
 use orbit_proto::rpc::{
     ActivityReply, DatabaseQuery, DatabaseSchema, DatabaseTables, FirewallList, Handler,
     InstanceActivity, ProcessLogs, ProcessLogsReply, QueryRows, SchemaTables, TableNames, ToolScan,
-    ToolScanReply,
+    ToolScanReply, WebsocketHealth,
 };
 
 use super::{Context, database, firewall, processes};
@@ -20,6 +20,10 @@ fn redacted<T>(result: Result<T, String>) -> Result<T, String> {
 }
 
 impl Handler for Calls {
+    fn websocket_health(&self, call: WebsocketHealth) -> Result<bool, String> {
+        Ok(super::websocket::healthy(&self.0, &call.0))
+    }
+
     fn firewall_list(&self, _: FirewallList) -> Result<orbit_proto::firewall::Report, String> {
         redacted(firewall::list(&self.0))
     }
