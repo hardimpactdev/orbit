@@ -1,15 +1,12 @@
-//! The node's operator rules on disk and in the kernel, and the whole actions on them.
+//! The node's firewall policy and operator rules on disk and in the kernel, and the whole actions on them.
 //!
-//! The rules file (`rules.json` in a root-only folder) is the node's record of its rules, as ufw keeps
-//! `/etc/ufw/user.rules`: nftables forgets every table at reboot, so the agent loads the file again when it starts
-//! ([`Firewall::restore`]). Each action reads the file, changes the set, renders the whole table, replaces it in one
-//! atomic netlink batch, reads it back, and only then writes the file. A repeat finds the table already right and
-//! changes nothing.
+//! The rules file (`rules.json` in a root-only folder) is the node's record of its operator rules: nftables forgets
+//! every table at reboot, so the agent loads the table again when it starts before connecting to NATS
+//! ([`Firewall::restore`]). Each action reads the file, changes the set, renders the whole table (including the host
+//! floor and role ports in [`policy::PolicyMode::Enforce`]), replaces it in one atomic netlink batch, reads it back,
+//! and only then writes the file. A repeat finds the table already right and changes nothing.
 //!
 //! The agent touches exactly one table, the one it is configured with, and no other.
-//!
-//! Ported from the old Orbit agent's `crates/firewall/src/store.rs` (the atomic write and the `Netfilter` seam). Left
-//! out: generations, pending and confirm, rollback and the boot fallback, which belong to the whole-node policy.
 
 use std::fs;
 use std::io::Write as _;
@@ -81,7 +78,7 @@ struct Stored {
     rules: Vec<FirewallRule>,
 }
 
-/// The firewall of one node: its table, its rules folder, and the kernel.
+/// The firewall of one node: its table, its rules folder, its host policy, and the kernel.
 #[derive(Debug, Clone)]
 pub struct Firewall<N> {
     /// The kernel.
@@ -90,6 +87,8 @@ pub struct Firewall<N> {
     pub table: String,
     /// The root-only folder of the rules file.
     pub dir: PathBuf,
+    /// The node's host policy (default-drop on pure Orbit nodes, coexistence on hosts with an external active `ufw`).
+    pub policy: policy::HostPolicy,
 }
 
 impl<N: Netfilter> Firewall<N> {
@@ -173,8 +172,11 @@ impl<N: Netfilter> Firewall<N> {
         }))
     }
 
-    /// At agent start: loads the rules file into the table again. Answers `None` when the node has no rules file,
-    /// which means the agent has never managed its firewall; then it touches nothing.
+    /// At agent start (before connecting to NATS): restores the node's table in the kernel.
+    ///
+    /// In [`policy::PolicyMode::Enforce`], always converges the table even when no `rules.json` exists yet, so a pure
+    /// Orbit node enforces default-drop from boot. In [`policy::PolicyMode::Coexist`], answers `None` when no
+    /// `rules.json` exists so shared hosts without operator rules are left untouched.
     ///
     /// # Errors
     ///
@@ -183,19 +185,36 @@ impl<N: Netfilter> Firewall<N> {
         let _guard = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match self.load()? {
-            None => Ok(None),
-            Some(stored) => self.converge(&stored.rules).map(Some),
+        match (self.policy.mode, self.load()?) {
+            (policy::PolicyMode::Coexist, None) => Ok(None),
+            (_, stored) => {
+                let rules = stored.map(|s| s.rules).unwrap_or_default();
+                self.converge(&rules).map(Some)
+            }
         }
     }
 
-    /// The table the rules render as; `None` when there are no rules.
+    /// Re-converges the live table against the current [`Self::policy`] and stored operator rules (for example after a
+    /// role or `RoleSettings` change). Never modifies `rules.json`.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.store_failed` or those of [`Firewall::converge`].
+    pub fn sync(&self) -> Result<bool, Failure> {
+        let _guard = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = self.load()?.unwrap_or_default();
+        self.converge(&stored.rules)
+    }
+
+    /// The table the policy and rules render as; `None` only in [`policy::PolicyMode::Coexist`] with no operator rules.
     fn ruleset(&self, rules: &[FirewallRule]) -> Result<Option<Ruleset>, Failure> {
-        if rules.is_empty() {
+        if self.policy.mode == policy::PolicyMode::Coexist && rules.is_empty() {
             return Ok(None);
         }
         let (input, forward) = rules::table_rules(rules);
-        policy::render(&self.table, &input, &forward)
+        policy::render_with_policy(&self.table, &input, &forward, &self.policy)
             .map(Some)
             .map_err(Failure::from)
     }

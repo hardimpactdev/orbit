@@ -70,6 +70,16 @@ fn firewall(kernel: &Kernel) -> Firewall<&Kernel> {
         netfilter: kernel,
         table: "orbit_firewall".into(),
         dir: dir().join("firewall"),
+        policy: policy::HostPolicy::coexist(),
+    }
+}
+
+fn enforce_firewall(kernel: &Kernel, policy: policy::HostPolicy) -> Firewall<&Kernel> {
+    Firewall {
+        netfilter: kernel,
+        table: "orbit_firewall".into(),
+        dir: dir().join("firewall"),
+        policy,
     }
 }
 
@@ -263,5 +273,67 @@ fn the_rules_file_is_root_only() {
     let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&fw.dir), 0o700);
     assert_eq!(mode(&fw.dir.join(RULES_FILE)), 0o600);
+    let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
+}
+
+#[test]
+fn enforce_mode_keeps_default_drop_table_without_rules_and_syncs_policy_changes() {
+    let kernel = Kernel::default();
+    let mut pol = policy::HostPolicy::enforce();
+    pol.wireguard_interface = Some("orbit".into());
+    pol.incus_bridge = Some("orbitinst0".into());
+    pol.bridge_input_ports = vec![3128, 1025, 8443];
+    let mut fw = enforce_firewall(&kernel, pol.clone());
+
+    // Even with no rules.json on disk, restore loads the default-drop table.
+    assert_eq!(fw.restore().unwrap(), Some(true));
+    assert_eq!(fw.restore().unwrap(), Some(false));
+    assert_eq!(kernel.tables.borrow().len(), 1);
+    assert_eq!(
+        kernel.tables.borrow()[0].chains[0].base,
+        Some((crate::nft::Hook::INPUT, 0, true))
+    );
+    assert_eq!(
+        kernel.tables.borrow()[0].chains[1].base,
+        Some((crate::nft::Hook::FORWARD, -1, true))
+    );
+
+    // list reports present + in_sync with zero operator rules and empty live view.
+    let listed = fw.list().unwrap();
+    assert_eq!(
+        listed,
+        json!({"table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": []})
+    );
+
+    // Adding then removing the only operator rule keeps the default-drop table present.
+    fw.ensure(
+        Verdict::Allow,
+        &json!({"id": 1, "port": "5432", "protocol": "tcp", "source": "198.51.100.4"}),
+    )
+    .unwrap();
+    let out = fw
+        .remove(&json!({"port": "5432", "protocol": "tcp", "source": "198.51.100.4"}))
+        .unwrap();
+    assert_eq!(out["removed"], true);
+    assert_eq!(out["rules"], 0);
+    assert_eq!(
+        kernel.tables.borrow().len(),
+        1,
+        "enforce mode must keep default-drop table when last operator rule is removed"
+    );
+    assert_eq!(kernel.removes.get(), 0);
+
+    // Updating HostPolicy (e.g. adding a role port) and calling sync replaces the table atomically.
+    pol.role_ports.push(policy::ServicePort {
+        label: "https".into(),
+        protocol: policy::Protocol::Tcp,
+        port: 443,
+    });
+    fw.policy = pol;
+    assert!(fw.sync().unwrap());
+    assert!(!fw.sync().unwrap());
+    assert!(comments(&kernel, "input").contains(&"floor:role-https".into()));
+    assert!(comments(&kernel, "forward").contains(&"floor:role-dnat-https".into()));
+
     let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
 }

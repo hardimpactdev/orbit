@@ -1,15 +1,15 @@
-//! The node's firewall: Orbit's operator rules (allow and deny by port, protocol and source) in one `inet` nftables
-//! table that the agent owns whole.
+//! The node's firewall: Orbit's host policy and operator rules (allow and deny by port, protocol and source) in one
+//! `inet` nftables table that the agent owns whole.
 //!
 //! - [`rules`]: a rule's identity, its checks, and Orbit's order on the node (narrower sources first).
-//! - [`policy`]: the matches each rule renders as, the table around them, and the read-back of a live rule.
-//! - [`nft`], [`nl`], [`kernel`]: the one atomic netlink batch that replaces the table, and the dumps that read it back.
-//!   No `nft`, `ufw` or other program runs.
+//! - [`policy`]: the matches each rule renders as, the default-drop host floor and Docker DNAT guardrails on pure
+//!   Orbit nodes, coexistence mode for shared hosts, and the read-back of a live rule.
+//! - [`nft`], [`nl`], [`kernel`]: the one atomic netlink batch that replaces the table, and the dumps that read it
+//!   back. No `nft` CLI runs.
 //! - [`store`]: the rules file that survives a reboot, and the whole actions the agent runs (`allow`, `deny`, `remove`,
-//!   `list`, and the restore at agent start).
-//!
-//! Ported from the old Orbit agent's `crates/firewall` (branch `feat/gateway-rust-migration`, the nftables phase 1) and
-//! the old Rust Gateway's `firewall_policy.rs`.
+//!   `list`, `sync`, and the restore at agent start before connecting to NATS).
+//! - [`ufw_shim`]: the single isolated coexistence shim for shared hosts where an external active `ufw` owns host
+//!   policy.
 
 #[cfg(target_os = "linux")]
 pub mod kernel;
@@ -18,6 +18,7 @@ pub mod nl;
 pub mod policy;
 pub mod rules;
 pub mod store;
+pub mod ufw_shim;
 
 /// Why a firewall action failed: a stable code, and a detail for the agent's log.
 #[derive(Debug, Clone, PartialEq, Eq)]

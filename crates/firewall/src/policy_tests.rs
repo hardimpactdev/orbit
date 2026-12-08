@@ -348,3 +348,199 @@ fn the_floor_and_container_twins_are_not_live_rules() {
         .collect();
     assert!(described.is_empty(), "{described:?}");
 }
+
+#[test]
+fn enforce_mode_uses_default_drop_and_docker_dnat_guardrails() {
+    let mut host = HostPolicy::enforce();
+    host.ssh_ports = vec![22, 2222];
+    host.wireguard_interface = Some("orbit".into());
+    host.wireguard_ports = vec![51820];
+    host.incus_bridge = Some("orbitinst0".into());
+    host.bridge_input_ports = vec![3128, 1025, 8443];
+    host.role_ports = vec![
+        ServicePort {
+            label: "nats".into(),
+            protocol: Protocol::Tcp,
+            port: 4222,
+        },
+        ServicePort {
+            label: "http".into(),
+            protocol: Protocol::Tcp,
+            port: 80,
+        },
+        ServicePort {
+            label: "https".into(),
+            protocol: Protocol::Tcp,
+            port: 443,
+        },
+    ];
+    let op_in = [parsed(rule(json!({
+        "comment": "orbit:rule-7",
+        "action": "accept",
+        "saddr": "198.51.100.4",
+        "protocol": "tcp",
+        "dport": "5432"
+    })))];
+    let op_fwd = [parsed(rule(json!({
+        "comment": "orbit:rule-7",
+        "action": "accept",
+        "not_iifname": ["docker0", "br-*"],
+        "original": {"protocol": "tcp", "dport": "5432", "saddr": "198.51.100.4"}
+    })))];
+
+    let rs = render_with_policy("orbit_firewall", &op_in, &op_fwd, &host).unwrap();
+
+    // Both base chains enforce default-drop (`drop = true`).
+    assert_eq!(
+        rs.chains,
+        vec![
+            Chain {
+                name: "input".into(),
+                base: Some((Hook::INPUT, 0, true)),
+            },
+            Chain {
+                name: "forward".into(),
+                base: Some((Hook::FORWARD, -1, true)),
+            },
+        ]
+    );
+
+    // Input ordering: lockout floor -> operator rules -> WireGuard/bridge/role floor.
+    let in_comments = comments(&rs, "input");
+    let op_idx = in_comments
+        .iter()
+        .position(|c| c == "orbit:rule-7")
+        .unwrap();
+    let ssh_idx = in_comments.iter().position(|c| c == "floor:ssh").unwrap();
+    let wg_if_idx = in_comments
+        .iter()
+        .position(|c| c == "floor:wireguard-if")
+        .unwrap();
+    let bridge_idx = in_comments
+        .iter()
+        .position(|c| c == "floor:bridge-service")
+        .unwrap();
+    let nats_idx = in_comments
+        .iter()
+        .position(|c| c == "floor:role-nats")
+        .unwrap();
+    assert!(
+        ssh_idx < op_idx,
+        "lockout floor must precede operator rules"
+    );
+    assert!(
+        op_idx < wg_if_idx && wg_if_idx < bridge_idx && bridge_idx < nats_idx,
+        "operator rules must precede broad interface/role floor: {in_comments:?}"
+    );
+    assert!(in_comments.contains(&"floor:loopback".into()));
+    assert!(in_comments.contains(&"floor:established".into()));
+    assert!(in_comments.contains(&"floor:invalid".into()));
+    assert!(in_comments.contains(&"floor:icmp".into()));
+    assert!(in_comments.contains(&"floor:icmpv6".into()));
+    assert!(in_comments.contains(&"floor:dhcp".into()));
+    assert!(in_comments.contains(&"floor:dhcpv6".into()));
+    assert!(in_comments.contains(&"floor:wireguard".into()));
+    assert!(in_comments.contains(&"floor:bridge-dhcp".into()));
+    assert_eq!(
+        in_comments
+            .iter()
+            .filter(|c| c.as_str() == "floor:bridge-service")
+            .count(),
+        3,
+        "orbit-proxy (3128), Mailpit (1025), and Caddy (8443)"
+    );
+
+    // Forward ordering and Docker DNAT guardrails.
+    let fwd_comments = comments(&rs, "forward");
+    assert_eq!(
+        fwd_comments,
+        [
+            "floor:established",
+            "floor:invalid",
+            "orbit:rule-7",
+            "floor:bridge-docker",
+            "floor:bridge-docker",
+            "floor:bridge-wireguard",
+            "floor:wireguard-docker-dnat",
+            "floor:wireguard-docker-dnat",
+            "floor:wireguard-forward",
+            "floor:role-dnat-nats",
+            "floor:role-dnat-http",
+            "floor:role-dnat-https",
+            "floor:docker-out",
+            "floor:docker-out",
+        ]
+    );
+
+    // Verify WireGuard -> Docker rule explicitly requires `ct status dnat` (never raw container access)
+    // and that no floor rule opens port 5432 to WAN.
+    let wg_docker: Vec<_> = rs
+        .rules
+        .iter()
+        .filter(|r| r.chain == "forward" && r.comment == "floor:wireguard-docker-dnat")
+        .collect();
+    assert_eq!(wg_docker.len(), 2);
+    for r in wg_docker {
+        assert!(
+            r.exprs.contains(&Expr::Ct {
+                dreg: R,
+                key: CtKey::STATUS,
+                direction: None,
+            }),
+            "wireguard-docker-dnat must match ct status dnat"
+        );
+    }
+    let db_port_bytes = 5432u16.to_be_bytes().to_vec();
+    for r in rs.rules.iter().filter(|r| r.comment.starts_with("floor:")) {
+        assert!(
+            !r.exprs
+                .iter()
+                .any(|e| matches!(e, Expr::Cmp { data, .. } if data == &db_port_bytes)),
+            "floor rule {} must never open DB port 5432 directly",
+            r.comment
+        );
+    }
+
+    // Read-back hides all `floor:*` rules and forward DNAT twins, showing only operator input rule.
+    let live: Vec<_> = rs
+        .rules
+        .iter()
+        .filter_map(|r| describe(&r.chain, &r.comment, &r.exprs))
+        .collect();
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].comment, "orbit:rule-7");
+    assert_eq!(live[0].port, "5432");
+    assert_eq!(live[0].source, "198.51.100.4");
+
+    // HostPolicy changes change the table hash so converge detects drift.
+    let mut changed = host.clone();
+    changed.bridge_input_ports.push(1125);
+    assert_ne!(
+        hash_with_policy(&op_in, &op_fwd, &host),
+        hash_with_policy(&op_in, &op_fwd, &changed)
+    );
+}
+
+#[test]
+fn host_policy_validation_rejects_bad_interfaces_and_empty_ssh() {
+    let mut no_ssh = HostPolicy::enforce();
+    no_ssh.ssh_ports.clear();
+    assert_eq!(
+        render_with_policy("orbit_firewall", &[], &[], &no_ssh),
+        Err(INVALID)
+    );
+
+    let mut bad_if = HostPolicy::enforce();
+    bad_if.incus_bridge = Some("br-*".into());
+    assert_eq!(
+        render_with_policy("orbit_firewall", &[], &[], &bad_if),
+        Err(INVALID)
+    );
+
+    let mut zero_port = HostPolicy::enforce();
+    zero_port.bridge_input_ports = vec![0];
+    assert_eq!(
+        render_with_policy("orbit_firewall", &[], &[], &zero_port),
+        Err(INVALID)
+    );
+}

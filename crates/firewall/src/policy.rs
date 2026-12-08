@@ -1,20 +1,21 @@
 //! The rules of Orbit's table, the table they render as, and the read-back of a live rule.
 //!
 //! [`crate::rules`] turns the node's operator rules into [`Rule`]s for the input and forward hooks, in their final
-//! order. [`render`] puts a small floor before them and makes one `inet` table:
+//! order. [`render_with_policy`] surrounds them with the node's floor and builds one `inet` table:
 //!
-//! - `input` at priority `filter` (0) and `forward` at `filter - 1`, both with policy accept. Docker's iptables chains
-//!   and Incus run at `filter`, so a drop here is final for them and an accept only passes the packet on.
-//! - The floor accepts loopback and established or related traffic, so a rule judges only new connections, as ufw's
-//!   own chains do.
+//! - `input` at priority `filter` (0) and `forward` at `filter - 1`, ahead of Docker's iptables chains at `filter`.
+//! - On pure Orbit nodes ([`PolicyMode::Enforce`]), both base chains use `policy drop`, with a lockout floor
+//!   (loopback, established/related, invalid drop, ICMP/ICMPv6, DHCP, SSH, WireGuard UDP), operator rules in
+//!   `FirewallRuleOrder`, and host/role floor (WireGuard interface, Incus bridge host services and Docker/WireGuard
+//!   forwarding guarded by Incus NIC ACLs, WireGuard-to-Docker DNAT, public role ports including `ct status dnat`, and
+//!   Docker container outbound — keeping WAN locked out of managed database ports).
+//! - On shared hosts with an external active `ufw` ([`PolicyMode::Coexist`]), both base chains keep `policy accept`
+//!   with the minimal loopback and established/related floor so only explicit operator rules drop.
 //!
-//! The table's comment carries the hash of the rules (`sha256=<hex>`): the read-back compares it, and [`describe`]
-//! reads each live rule back from its expressions.
-//!
-//! Ported from the old Orbit agent's `crates/firewall/src/policy.rs`. Left out: the whole-node policy (generation,
-//! enforce and shadow modes, confirm, the `WireGuard` lockout floor, would-drop records). Orbit's managed rules do not
-//! exist here yet, so the chains keep policy accept and only operator rules drop.
+//! The table's comment carries the hash of the policy and rules (`sha256=<hex>`): the read-back compares it, and
+//! [`describe`] reads each live operator rule back from its expressions (skipping `floor:*` rules).
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -87,7 +88,7 @@ pub enum Action {
 }
 
 /// TCP or UDP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Protocol {
@@ -258,13 +259,121 @@ fn comment(text: &str) -> bool {
             .all(|b| (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\')
 }
 
+/// Whether Orbit enforces default-drop host policy or coexists alongside an external active firewall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PolicyMode {
+    /// Layered coexistence mode (shared host with an active external firewall): `input` and `forward` keep
+    /// `policy accept`, and the table is removed when there are no operator rules.
+    #[default]
+    Coexist,
+    /// Pure Orbit node: `input` and `forward` enforce `policy drop`, and the table stays loaded with Orbit's floor
+    /// and role rules even when there are no operator rules.
+    Enforce,
+}
+
+/// One public host or role port allowed by Orbit's floor in [`PolicyMode::Enforce`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ServicePort {
+    /// Short ASCII label used in the rule comment (`floor:role-<label>`).
+    pub label: String,
+    /// TCP or UDP.
+    pub protocol: Protocol,
+    /// Destination port (`1..=65535`).
+    pub port: u16,
+}
+
+/// Host-level firewall configuration rendered around operator rules in [`PolicyMode::Enforce`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HostPolicy {
+    /// Whether the base chains drop by default ([`PolicyMode::Enforce`]) or accept ([`PolicyMode::Coexist`]).
+    pub mode: PolicyMode,
+    /// SSH TCP ports allowed in the lockout floor (always includes 22 on pure Orbit nodes).
+    pub ssh_ports: Vec<u16>,
+    /// WireGuard interface name (such as `orbit`), if configured.
+    pub wireguard_interface: Option<String>,
+    /// WireGuard UDP listen ports allowed in the lockout floor (default `51820`).
+    pub wireguard_ports: Vec<u16>,
+    /// Instance bridge interface name (such as `orbitinst0`), if the node hosts Incus containers.
+    pub incus_bridge: Option<String>,
+    /// Host TCP ports reachable from `incus_bridge` (such as `3128` for `orbit-proxy`, Mailpit SMTP, and Caddy `8443`).
+    pub bridge_input_ports: Vec<u16>,
+    /// Public role service ports allowed on `input` and via `ct status dnat` on `forward` (never database ports).
+    pub role_ports: Vec<ServicePort>,
+}
+
+impl HostPolicy {
+    /// Layered coexistence policy (`policy accept`, minimal floor only).
+    #[must_use]
+    pub fn coexist() -> Self {
+        Self::default()
+    }
+
+    /// Pure Orbit default-drop policy with SSH (`22`) and WireGuard UDP (`51820`) in the lockout floor.
+    #[must_use]
+    pub fn enforce() -> Self {
+        Self {
+            mode: PolicyMode::Enforce,
+            ssh_ports: vec![22],
+            wireguard_interface: None,
+            wireguard_ports: vec![51820],
+            incus_bridge: None,
+            bridge_input_ports: Vec::new(),
+            role_ports: Vec::new(),
+        }
+    }
+
+    /// Validates the host policy's interface names, ports, and labels.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.input_invalid` for an invalid interface name, zero port, missing SSH port in enforce mode, or invalid
+    /// service label.
+    pub fn check(&self) -> Result<(), Refusal> {
+        if self.mode == PolicyMode::Coexist {
+            return Ok(());
+        }
+        if self.ssh_ports.is_empty()
+            || self.ssh_ports.contains(&0)
+            || self.wireguard_ports.contains(&0)
+            || self.bridge_input_ports.contains(&0)
+            || self
+                .wireguard_interface
+                .as_deref()
+                .is_some_and(|n| !valid_interface(n))
+            || self
+                .incus_bridge
+                .as_deref()
+                .is_some_and(|n| !valid_interface(n))
+        {
+            return Err(INVALID);
+        }
+        for svc in &self.role_ports {
+            if svc.port == 0
+                || svc.label.is_empty()
+                || !comment(&format!("floor:role-dnat-{}", svc.label))
+            {
+                return Err(INVALID);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An exact Linux interface name (no trailing `*`): 1 to 15 bytes of `[A-Za-z0-9_.-]`.
+#[must_use]
+pub fn valid_interface(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
 /// An interface name, 1 to 15 bytes of `[A-Za-z0-9_.-]`, with an optional trailing `*` that matches a prefix.
 fn interface(name: &str) -> bool {
     let stem = name.strip_suffix('*').unwrap_or(name);
-    (1..=15).contains(&stem.len())
-        && stem
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    valid_interface(stem)
 }
 
 /// `n` or `first:last` within 1..=65535, first < last, without leading zeros.
@@ -439,10 +548,10 @@ fn ct_state(bits: u32) -> Vec<Expr> {
     ]
 }
 
-/// `ct status dnat ct original protocol P ct original proto-dst D [ct original saddr S]`.
-fn original(o: &Original) -> Vec<Expr> {
+/// `ct status dnat`: matches connections that went through `PREROUTING` DNAT (such as Docker published ports).
+fn ct_status_dnat() -> Vec<Expr> {
     const IPS_DST_NAT: u32 = 1 << 5;
-    let mut out = vec![
+    vec![
         Expr::Ct {
             dreg: R,
             key: CtKey::STATUS,
@@ -454,6 +563,13 @@ fn original(o: &Original) -> Vec<Expr> {
             xor: vec![0; 4],
         },
         cmp(CmpOp::NEQ, 0u32.to_ne_bytes()),
+    ]
+}
+
+/// `ct status dnat ct original protocol P ct original proto-dst D [ct original saddr S]`.
+fn original(o: &Original) -> Vec<Expr> {
+    let mut out = ct_status_dnat();
+    out.extend([
         Expr::Ct {
             dreg: R,
             key: CtKey::PROTOCOL,
@@ -465,7 +581,7 @@ fn original(o: &Original) -> Vec<Expr> {
             key: CtKey::PROTO_DST,
             direction: Some(0),
         },
-    ];
+    ]);
     let (a, b) = port_range(&o.dport).expect("checked");
     out.extend(range(&a.to_be_bytes(), &b.to_be_bytes()));
     if let Some(saddr) = &o.saddr {
@@ -546,9 +662,28 @@ fn matches(rule: &Rule) -> Vec<Expr> {
 /// ahead of Docker's chains.
 const CHAINS: [(&str, Hook, i32); 2] = [("input", Hook::INPUT, 0), ("forward", Hook::FORWARD, -1)];
 
-/// The floor of one chain, before the rules: loopback (input only), then established and related.
+/// IPv4 ICMP types allowed in enforce mode: destination unreachable (3, PMTUD), echo request (8), time exceeded /
+/// parameter problem (11-12).
+const ICMP: [(u8, u8); 3] = [(3, 3), (8, 8), (11, 12)];
+
+/// IPv6 ICMPv6 types allowed in enforce mode: errors 1-4 (PMTUD needs 2), echo request (128), MLD / neighbor discovery
+/// / redirect (130-137), MLDv2 reports (143).
+const ICMPV6: [(u8, u8); 4] = [(1, 4), (128, 128), (130, 137), (143, 143)];
+
+/// Docker bridge interface patterns for forward guardrails.
+const DOCKER_BRIDGES: [&str; 2] = ["docker0", "br-*"];
+
+/// The minimal coexistence floor of one chain, before operator rules: loopback (input only), then established and
+/// related.
 #[must_use]
 pub fn floor(chain: &str) -> Vec<(String, Vec<Expr>, Action)> {
+    floor_before(chain, &HostPolicy::coexist())
+}
+
+/// Floor rules placed BEFORE operator rules: loopback, established/related, and (in [`PolicyMode::Enforce`]) invalid
+/// drop, ICMP/ICMPv6, DHCP, SSH, and WireGuard UDP lockout protection.
+#[must_use]
+pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
     let mut out: Vec<(String, Vec<Expr>, Action)> = Vec::new();
     let accept =
         |comment: &str, exprs: Vec<Expr>| (format!("floor:{comment}"), exprs, Action::Accept);
@@ -559,10 +694,168 @@ pub fn floor(chain: &str) -> Vec<(String, Vec<Expr>, Action)> {
         ));
     }
     out.push(accept("established", ct_state(2 | 4)));
+    if host.mode == PolicyMode::Coexist {
+        return out;
+    }
+    out.push(("floor:invalid".to_owned(), ct_state(1), Action::Drop));
+    if chain != "input" {
+        return out;
+    }
+    for (first, last) in ICMP {
+        let mut e = Vec::from(nfproto(Family::Four));
+        e.extend(l4(1));
+        e.push(Expr::Payload {
+            dreg: R,
+            base: Base::TRANSPORT,
+            offset: 0,
+            len: 1,
+        });
+        e.extend(range(&[first], &[last]));
+        out.push(accept("icmp", e));
+    }
+    for (first, last) in ICMPV6 {
+        let mut e = Vec::from(nfproto(Family::Six));
+        e.extend(l4(58));
+        e.push(Expr::Payload {
+            dreg: R,
+            base: Base::TRANSPORT,
+            offset: 0,
+            len: 1,
+        });
+        e.extend(range(&[first], &[last]));
+        out.push(accept("icmpv6", e));
+    }
+    // DHCPv4 client replies (67 -> 68) and DHCPv6 client replies from link-local (547 -> 546).
+    let mut dhcp = Vec::from(nfproto(Family::Four));
+    dhcp.extend(l4(17));
+    dhcp.extend(port("67", 0));
+    dhcp.extend(port("68", 2));
+    out.push(accept("dhcp", dhcp));
+    let mut dhcp6 = address("fe80::/10", Side::Source);
+    dhcp6.extend(l4(17));
+    dhcp6.extend(port("547", 0));
+    dhcp6.extend(port("546", 2));
+    out.push(accept("dhcpv6", dhcp6));
+    let ssh_ports: BTreeSet<u16> = host.ssh_ports.iter().copied().collect();
+    for p in ssh_ports {
+        let mut ssh = Vec::new();
+        if let Some(bridge) = &host.incus_bridge {
+            ssh.extend(ifname(MetaKey::IIFNAME, bridge, CmpOp::NEQ));
+        }
+        ssh.extend(l4(Protocol::Tcp.number()));
+        ssh.extend(port(&p.to_string(), 2));
+        out.push(accept("ssh", ssh));
+    }
+    let wg_ports: BTreeSet<u16> = host.wireguard_ports.iter().copied().collect();
+    for p in wg_ports {
+        let mut wg = Vec::from(l4(Protocol::Udp.number()));
+        wg.extend(port(&p.to_string(), 2));
+        out.push(accept("wireguard", wg));
+    }
     out
 }
 
-/// The hash of the rules both hooks hold, as hex: the table's identity.
+/// Floor rules placed AFTER operator rules and BEFORE default `policy drop` in [`PolicyMode::Enforce`]: trusted
+/// WireGuard interface, Incus bridge host services and Docker/WireGuard forwarding, WireGuard-to-Docker DNAT, public
+/// role ports (including pre-DNAT `ct status dnat`), and Docker container outbound. Empty in [`PolicyMode::Coexist`].
+#[must_use]
+pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
+    if host.mode == PolicyMode::Coexist {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, Vec<Expr>, Action)> = Vec::new();
+    let accept =
+        |comment: String, exprs: Vec<Expr>| (format!("floor:{comment}"), exprs, Action::Accept);
+    let mut seen_roles: BTreeSet<(Protocol, u16)> = BTreeSet::new();
+    let unique_roles: Vec<&ServicePort> = host
+        .role_ports
+        .iter()
+        .filter(|svc| seen_roles.insert((svc.protocol, svc.port)))
+        .collect();
+    match chain {
+        "input" => {
+            if let Some(wg) = &host.wireguard_interface {
+                out.push(accept(
+                    "wireguard-if".into(),
+                    Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ)),
+                ));
+            }
+            if let Some(bridge) = &host.incus_bridge {
+                let mut bridge_dhcp = Vec::from(ifname(MetaKey::IIFNAME, bridge, CmpOp::EQ));
+                bridge_dhcp.extend(nfproto(Family::Four));
+                bridge_dhcp.extend(l4(Protocol::Udp.number()));
+                bridge_dhcp.extend(port("68", 0));
+                bridge_dhcp.extend(port("67", 2));
+                out.push(accept("bridge-dhcp".into(), bridge_dhcp));
+                let bridge_ports: BTreeSet<u16> = host.bridge_input_ports.iter().copied().collect();
+                for p in bridge_ports {
+                    let mut svc = Vec::from(ifname(MetaKey::IIFNAME, bridge, CmpOp::EQ));
+                    svc.extend(l4(Protocol::Tcp.number()));
+                    svc.extend(port(&p.to_string(), 2));
+                    out.push(accept("bridge-service".into(), svc));
+                }
+            }
+            for svc in unique_roles {
+                let mut e = Vec::from(l4(svc.protocol.number()));
+                e.extend(port(&svc.port.to_string(), 2));
+                out.push(accept(format!("role-{}", svc.label), e));
+            }
+        }
+        "forward" => {
+            // Incus containers -> Docker bridges (managed DBs, Reverb, Docker processes), guarded by Incus NIC ACLs.
+            if let Some(bridge) = &host.incus_bridge {
+                for docker_if in DOCKER_BRIDGES {
+                    let mut e = Vec::from(ifname(MetaKey::IIFNAME, bridge, CmpOp::EQ));
+                    e.extend(ifname(MetaKey::OIFNAME, docker_if, CmpOp::EQ));
+                    out.push(accept("bridge-docker".into(), e));
+                }
+                // Cross-node attached DB/Reverb over WireGuard, guarded by per-Instance Incus NIC ACLs.
+                if let Some(wg) = &host.wireguard_interface {
+                    let mut e = Vec::from(ifname(MetaKey::IIFNAME, bridge, CmpOp::EQ));
+                    e.extend(ifname(MetaKey::OIFNAME, wg, CmpOp::EQ));
+                    out.push(accept("bridge-wireguard".into(), e));
+                }
+            }
+            // WireGuard peers -> Docker published ports (DNAT) and WireGuard hub peer-to-peer forwarding.
+            if let Some(wg) = &host.wireguard_interface {
+                for docker_if in DOCKER_BRIDGES {
+                    let mut e = Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ));
+                    e.extend(ifname(MetaKey::OIFNAME, docker_if, CmpOp::EQ));
+                    e.extend(ct_status_dnat());
+                    out.push(accept("wireguard-docker-dnat".into(), e));
+                }
+                let mut hub = Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ));
+                hub.extend(ifname(MetaKey::OIFNAME, wg, CmpOp::EQ));
+                out.push(accept("wireguard-forward".into(), hub));
+            }
+            // Public role ports published via Docker DNAT (never database ports: WAN stays locked out of DBs).
+            for svc in unique_roles {
+                let mut e = Vec::new();
+                for docker_if in DOCKER_BRIDGES {
+                    e.extend(ifname(MetaKey::IIFNAME, docker_if, CmpOp::NEQ));
+                }
+                e.extend(original(&Original {
+                    protocol: svc.protocol,
+                    dport: svc.port.to_string(),
+                    saddr: None,
+                }));
+                out.push(accept(format!("role-dnat-{}", svc.label), e));
+            }
+            // Docker container outbound (and inter-Docker hairpin); never initiate raw traffic into the Incus bridge.
+            for docker_if in DOCKER_BRIDGES {
+                let mut e = Vec::from(ifname(MetaKey::IIFNAME, docker_if, CmpOp::EQ));
+                if let Some(bridge) = &host.incus_bridge {
+                    e.extend(ifname(MetaKey::OIFNAME, bridge, CmpOp::NEQ));
+                }
+                out.push(accept("docker-out".into(), e));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The hash of the rules both hooks hold, as hex: the coexistence table's identity.
 ///
 /// # Panics
 ///
@@ -573,46 +866,79 @@ pub fn hash(input: &[Rule], forward: &[Rule]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
+/// The hash of the host policy and operator rules, as hex: the table's identity.
+///
+/// # Panics
+///
+/// Never: policy and rules are plain data and always serialise.
+#[must_use]
+pub fn hash_with_policy(input: &[Rule], forward: &[Rule], host: &HostPolicy) -> String {
+    if host.mode == PolicyMode::Coexist {
+        return hash(input, forward);
+    }
+    let bytes = serde_json::to_vec(&(host, input, forward)).expect("policy and rules serialise");
+    hex(&Sha256::digest(bytes))
+}
+
 /// The table's comment: the hash of its rules, which the read-back compares instead of decoding expressions.
 #[must_use]
 pub fn table_comment(hash: &str) -> String {
     format!("sha256={hash}")
 }
 
-/// Renders the rules of both hooks as one table, after checking each rule.
+/// Renders the rules of both hooks as one coexistence table (`policy accept`), after checking each rule.
 ///
 /// # Errors
 ///
 /// `firewall.input_invalid` for a bad table name, too many rules, or a rule outside its hook's shape.
 pub fn render(table: &str, input: &[Rule], forward: &[Rule]) -> Result<Ruleset, Refusal> {
+    render_with_policy(table, input, forward, &HostPolicy::coexist())
+}
+
+/// Renders the host policy and operator rules of both hooks as one `inet` table, after checking each rule and the host
+/// policy.
+///
+/// # Errors
+///
+/// `firewall.input_invalid` for a bad table name, invalid host policy, too many rules, or a rule outside its hook's
+/// shape.
+pub fn render_with_policy(
+    table: &str,
+    input: &[Rule],
+    forward: &[Rule],
+    host: &HostPolicy,
+) -> Result<Ruleset, Refusal> {
     if !table_name(table) || input.len() > MAX_RULES || forward.len() > MAX_RULES {
         return Err(INVALID);
     }
+    host.check()?;
     for rule in input {
         rule.check(Hook::INPUT)?;
     }
     for rule in forward {
         rule.check(Hook::FORWARD)?;
     }
+    let default_drop = host.mode == PolicyMode::Enforce;
     let mut out = Ruleset {
         table: table.to_owned(),
-        comment: table_comment(&hash(input, forward)),
+        comment: table_comment(&hash_with_policy(input, forward, host)),
         ..Ruleset::default()
     };
     for ((chain, hook, priority), rules) in CHAINS.into_iter().zip([input, forward]) {
         out.chains.push(Chain {
             name: chain.to_owned(),
-            base: Some((hook, priority, false)),
+            base: Some((hook, priority, default_drop)),
         });
         let verdict = |action| match action {
             Action::Accept => Verdict::Accept,
             Action::Drop => Verdict::Drop,
         };
-        let floor = floor(chain).into_iter();
+        let before = floor_before(chain, host).into_iter();
         let rules = rules
             .iter()
             .map(|r| (r.comment.clone(), matches(r), r.action));
-        for (comment, mut exprs, action) in floor.chain(rules) {
+        let after = floor_after(chain, host).into_iter();
+        for (comment, mut exprs, action) in before.chain(rules).chain(after) {
             exprs.push(Expr::Counter);
             exprs.push(Expr::Verdict(verdict(action)));
             out.rules.push(NftRule {
