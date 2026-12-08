@@ -5,7 +5,7 @@ openapi: "/openapi.json PATCH /api/v1/processes/{process}"
 description: "Change a Process's command, environment or image."
 ---
 
-Changes a running Process. Send only the members to change; the others keep their stored values, and `null` clears an optional one. For a docker Process, a new image is how you upgrade it.
+Changes a running Process. Send only the members to change; the others keep their stored values, and `null` clears an optional one. An Instance Process whose `working_directory` is cleared runs in the Instance's application folder again, as on [`process:create`](/api/process/create). For a docker Process, a new image is how you upgrade it.
 
 ```sh
 curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \

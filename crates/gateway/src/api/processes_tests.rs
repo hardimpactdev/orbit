@@ -1310,6 +1310,52 @@ async fn an_instance_process_update_waits_for_the_instance_deploy(app: Applicati
     wait(&s, res["data"]["id"].as_str().unwrap()).await;
 }
 
+/// Orbit's `ProcessSpecification`: an Instance Process whose `working_directory` an update clears runs in the
+/// application folder again, as on create, and keeps reading the application's `.env`.
+#[laravel::test(app = with_online_agent)]
+async fn an_instance_process_update_that_clears_its_working_directory_runs_in_the_application(
+    app: Application,
+) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    with_instance().await;
+    let p = db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "n1".into(),
+            instance_id: Some(5),
+            project_process_id: None,
+            name: "queue".into(),
+            runtime: "systemd".into(),
+            spec: json!({"command": ["/usr/bin/sleep", "infinity"],
+                         "working_directory": "/srv/workspace/storage",
+                         "environment_file": "/srv/workspace/.env"})
+            .as_object()
+            .unwrap()
+            .clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    db::processes::set_state(p.id, "active", None, Some("active"), Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/{}", p.id),
+        Some(json!({"working_directory": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let p = db::processes::get_process(p.id).await.unwrap().unwrap();
+    assert_eq!(p.spec["working_directory"], "/srv/workspace");
+    assert_eq!(p.spec["environment_file"], "/srv/workspace/.env");
+}
+
 /// Ported from Orbit's UpdateProcessAction (422 process.option_invalid): updating a preset Process
 /// is refused so `preset` and `preset_version` (and its `/__orbit/vite` Route) can never be stripped.
 #[laravel::test(app = crate::app::testing)]

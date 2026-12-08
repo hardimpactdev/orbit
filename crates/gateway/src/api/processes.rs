@@ -687,8 +687,14 @@ async fn check_instance_port_conflict(
     Ok(())
 }
 
-/// The checked update of a systemd Process: its whole new spec, through process:create's rules.
-fn systemd_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<String, Value>> {
+/// The checked update of a systemd Process: its whole new spec, through process:create's rules. An Instance Process is
+/// placed in its container as on create (`application` is the Instance's application folder), so a cleared
+/// `working_directory` falls back to that folder (Orbit's `ProcessSpecification`).
+fn systemd_update(
+    p: &Process,
+    body: &Map<String, Value>,
+    application: Option<&str>,
+) -> ApiResult<Map<String, Value>> {
     let mut merged = p.spec.clone();
     for (k, v) in body {
         if v.is_null() {
@@ -713,9 +719,14 @@ fn systemd_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<Strin
     }
     let checked = validate_create(Value::Object(full))?;
     let mut spec = checked.spec;
-    // What process:create placed and the API does not take stays: the application's `.env` file.
-    if let Some(file) = p.spec.get("environment_file") {
-        spec.insert("environment_file".into(), file.clone());
+    match application {
+        Some(app) => jobs::place_in_container(&mut spec, app),
+        // What process:create placed and the API does not take stays.
+        None => {
+            if let Some(file) = p.spec.get("environment_file") {
+                spec.insert("environment_file".into(), file.clone());
+            }
+        }
     }
     Ok(spec)
 }
@@ -817,11 +828,19 @@ async fn update(
         } else {
             None
         };
+        let application = match p.instance_id {
+            Some(i) if p.runtime != "docker" => Some(
+                operations::instances::application_of(i)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found(format!("instance {i} not found")))?,
+            ),
+            _ => None,
+        };
         let spec = retire_secrets(
             &p.spec,
             match p.runtime.as_str() {
                 "docker" => docker_update(&p, &body)?,
-                _ => systemd_update(&p, &body)?,
+                _ => systemd_update(&p, &body, application.as_deref())?,
             },
         );
         if let Some(i) = p.instance_id {
