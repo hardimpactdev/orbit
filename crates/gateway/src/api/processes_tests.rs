@@ -1411,6 +1411,67 @@ async fn an_instance_process_update_that_clears_its_working_directory_runs_in_th
     assert_eq!(p.spec["environment_file"], "/srv/workspace/.env");
 }
 
+/// Orbit's `UpdateProcessAction`: an update keeps an Instance Process's own `environment_file`; a named one replaces
+/// it, `null` puts the application's `.env` back, and a path that is not canonical is refused.
+#[laravel::test(app = with_online_agent)]
+async fn an_instance_process_update_keeps_its_environment_file(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    with_instance().await;
+    let p = db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "n1".into(),
+            instance_id: Some(5),
+            project_process_id: None,
+            name: "queue".into(),
+            runtime: "systemd".into(),
+            spec: json!({"command": ["/usr/bin/sleep", "infinity"],
+                         "working_directory": "/srv/workspace",
+                         "environment_file": "/srv/workspace/config/worker.env"})
+            .as_object()
+            .unwrap()
+            .clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    db::processes::set_state(p.id, "active", None, Some("active"), Utc::now())
+        .await
+        .unwrap();
+    for (body, file) in [
+        (
+            json!({"command": ["/usr/bin/sleep", "1000"]}),
+            "/srv/workspace/config/worker.env",
+        ),
+        (
+            json!({"environment_file": "/srv/workspace/config/other.env"}),
+            "/srv/workspace/config/other.env",
+        ),
+        (json!({"environment_file": null}), "/srv/workspace/.env"),
+    ] {
+        let (status, res) = call(&s, Method::PATCH, &format!("{P}/{}", p.id), Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let stored = db::processes::get_process(p.id).await.unwrap().unwrap();
+        assert_eq!(stored.spec["environment_file"], file);
+    }
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/{}", p.id),
+        Some(json!({"environment_file": "/srv/workspace/../etc/env"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert!(
+        res["error"]["details"]["environment_file"].is_array(),
+        "{res}"
+    );
+}
+
 /// Ported from Orbit's UpdateProcessAction (422 process.option_invalid): updating a preset Process
 /// is refused so `preset` and `preset_version` (and its `/__orbit/vite` Route) can never be stripped.
 #[laravel::test(app = crate::app::testing)]

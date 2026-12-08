@@ -3658,6 +3658,13 @@
                     ],
                     "description": "systemd only. `null` on an Instance Process runs it in the Instance's application folder again."
                   },
+                  "environment_file": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "systemd only. A canonical absolute path. Left out, the stored file stays; `null` on an Instance Process reads the application's `.env` again, and on a node Process reads none."
+                  },
                   "environment": {
                     "type": "object",
                     "additionalProperties": {

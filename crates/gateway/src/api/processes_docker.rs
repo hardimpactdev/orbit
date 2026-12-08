@@ -25,6 +25,7 @@ pub const SPEC_KEYS: &[&str] = &[
 pub const SYSTEMD_ONLY: &[&str] = &[
     "command",
     "working_directory",
+    "environment_file",
     "user",
     "required_mount_paths",
 ];

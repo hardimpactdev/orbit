@@ -693,14 +693,20 @@ async fn check_instance_port_conflict(
     Ok(())
 }
 
-/// The checked update of a systemd Process: its whole new spec, through process:create's rules. An Instance Process is
+/// The checked update of a systemd Process: its whole new spec, through process:create's rules. The stored
+/// `environment_file` stays unless the body names one (Orbit's `UpdateProcessAction`). An Instance Process is then
 /// placed in its container as on create (`application` is the Instance's application folder), so a cleared
-/// `working_directory` falls back to that folder (Orbit's `ProcessSpecification`).
+/// `working_directory` or `environment_file` falls back to that folder or its `.env` (Orbit's `ProcessSpecification`).
 fn systemd_update(
     p: &Process,
     body: &Map<String, Value>,
     application: Option<&str>,
 ) -> ApiResult<Map<String, Value>> {
+    if let Some(v) = body.get("environment_file").filter(|v| !v.is_null())
+        && !v.as_str().is_some_and(orbit_proto::is_canonical_path)
+    {
+        return Err(ApiError::validation("environment_file", CANONICAL_PATH));
+    }
     let mut merged = p.spec.clone();
     for (k, v) in body {
         if v.is_null() {
@@ -725,14 +731,11 @@ fn systemd_update(
     }
     let checked = validate_create(Value::Object(full))?;
     let mut spec = checked.spec;
-    match application {
-        Some(app) => jobs::place_in_container(&mut spec, app),
-        // What process:create placed and the API does not take stays.
-        None => {
-            if let Some(file) = p.spec.get("environment_file") {
-                spec.insert("environment_file".into(), file.clone());
-            }
-        }
+    if let Some(file) = merged.get("environment_file") {
+        spec.insert("environment_file".into(), file.clone());
+    }
+    if let Some(app) = application {
+        jobs::place_in_container(&mut spec, app);
     }
     Ok(spec)
 }
