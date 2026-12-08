@@ -58,6 +58,10 @@ struct SleepParams {
     /// Whether Caddy publishes a wake site for the Instance. Only then must its loaded configuration send a marked
     /// visit to the wake handler before the sleep; an Instance without a Route has no visit to wake it.
     route: bool,
+    /// The address the Gateway records as the container's upstream. The sleep reserves it on the NIC first, so a
+    /// container that sleep stops boots with it again.
+    #[serde(default)]
+    address: Option<String>,
 }
 
 /// Params [`SleepParams`]. Answers the sleep receipt: `{sleep: "frozen"|"stopped", plan, reason, processes, ...}`.
@@ -78,6 +82,9 @@ pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, String> {
     if p.route {
         power.require_sleep_route(&id).map_err(|e| e.to_string())?;
     }
+    if let Some(ip) = &p.address {
+        super::pin_address(&project(&ctx.roles), &container_name(p.instance_id), ip)?;
+    }
     let receipt = power
         .sleep(&id, orbit_proto::action::INSTANCE_SLEEP)
         .map_err(|e| e.to_string())?;
@@ -94,6 +101,10 @@ struct WakeParams {
     /// How long to wait for the web port; 30 seconds when absent.
     #[serde(default)]
     ready_seconds: Option<u64>,
+    /// The address the Gateway records as the container's upstream. A wake that boots the container reserves it on the
+    /// NIC first and refuses (`instance.address_changed`) when the container comes up with another.
+    #[serde(default)]
+    address: Option<String>,
 }
 
 fn yes() -> bool {
@@ -125,12 +136,14 @@ fn wake_with<T>(
 }
 
 /// Wakes Instance `instance_id` through `orbit_power`, booting a Stopped container first when sleep stopped it.
-/// Waits for DHCP only when `probe` requires the web port.
+/// Waits for DHCP only when `probe` requires the web port, or when `pin` names the address the boot must keep: the
+/// boot reserves it on the NIC first and refuses when the container comes up with another.
 fn wake_container(
     ctx: &Context,
     instance_id: u64,
     probe: WebProbe,
     ready: Option<Duration>,
+    pin: Option<&str>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
@@ -146,9 +159,17 @@ fn wake_container(
             // A boot reads the container's node-bound files: they name this node's gateway, wherever the container
             // or its image was made.
             super::rebind::rewrite(&ctx.roles, &project, &name, None)?;
+            if let Some(ip) = pin {
+                super::pin_address(&project, &name, ip)?;
+            }
             start_container(&project, &name, None)?;
-            if probe == WebProbe::Required {
-                address(&project, &name)?;
+            if probe == WebProbe::Required || pin.is_some() {
+                let got = address(&project, &name)?;
+                if let Some(ip) = pin.filter(|ip| *ip != got) {
+                    return Err(format!(
+                        "instance.address_changed: container {name} came up with {got}, not {ip}"
+                    ));
+                }
             }
             Ok(())
         },
@@ -180,14 +201,14 @@ fn wake_container(
 /// sleep state, booting a Stopped one and removing its asleep marker) without requiring the app's HTTP port to answer,
 /// then waits until systemd inside the container is ready.
 pub fn ensure_awake(ctx: &Context, instance_id: u64) -> Result<(), String> {
-    let _ = wake_container(ctx, instance_id, WebProbe::NotConfigured, None)?;
+    let _ = wake_container(ctx, instance_id, WebProbe::NotConfigured, None, None)?;
     wait_systemd(&project(&ctx.roles), &container_name(instance_id))
 }
 
 /// Wakes an existing development container through `orbit_power` as [`ensure_awake`] does, without waiting for systemd:
 /// for a caller that stops the container next.
 pub fn wake_headless(ctx: &Context, instance_id: u64) -> Result<(), String> {
-    wake_container(ctx, instance_id, WebProbe::NotConfigured, None).map(|_| ())
+    wake_container(ctx, instance_id, WebProbe::NotConfigured, None, None).map(|_| ())
 }
 
 /// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, ...}`. A failed
@@ -206,7 +227,7 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         WebProbe::NotConfigured
     };
     let ready = p.ready_seconds.map(Duration::from_secs);
-    let (how, receipt) = wake_container(ctx, p.instance_id, probe, ready)?;
+    let (how, receipt) = wake_container(ctx, p.instance_id, probe, ready, p.address.as_deref())?;
     let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
     answer["wake"] = json!(how);
     Ok(answer)
@@ -315,6 +336,8 @@ mod tests {
     #[test]
     fn wake_params_are_checked() {
         assert!(parse::<WakeParams>(&json!({"instance_id": 3})).unwrap().web);
+        let p: WakeParams = parse(&json!({"instance_id": 3, "address": "10.253.0.30"})).unwrap();
+        assert_eq!(p.address.as_deref(), Some("10.253.0.30"));
         assert!(parse::<WakeParams>(&json!({"instance_id": 3, "extra": 1})).is_err());
         assert_eq!(
             checked_id(0).unwrap_err(),
@@ -333,6 +356,9 @@ mod tests {
                 .route
         );
         assert!(parse::<SleepParams>(&json!({"instance_id": 3})).is_err());
+        let p: SleepParams =
+            parse(&json!({"instance_id": 3, "route": true, "address": "10.253.0.30"})).unwrap();
+        assert_eq!(p.address.as_deref(), Some("10.253.0.30"));
     }
 
     #[test]

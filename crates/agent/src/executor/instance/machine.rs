@@ -683,6 +683,10 @@ impl Machine for Container<'_> {
         address(&self.project, &self.name)
     }
 
+    fn pin_address(&mut self, address: &str) -> Result<(), String> {
+        super::pin_address(&self.project, &self.name, address)
+    }
+
     fn start_conn(&mut self) -> Result<Value, String> {
         let conn = self
             .conn
@@ -1262,6 +1266,9 @@ mod tests {
         }
         fn address(&mut self) -> Result<String, String> {
             Ok("10.0.0.2".into())
+        }
+        fn pin_address(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
         }
         fn start_conn(&mut self) -> Result<Value, String> {
             Ok(json!({}))

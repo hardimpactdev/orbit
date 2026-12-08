@@ -235,7 +235,8 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             &plan.destination,
             action::INSTANCE_WAKE,
             "wake",
-            power::wake_params(&i, power::READY_SECONDS * 4).await?,
+            // The address the import reported, which the Instance records once it moved.
+            power::wake_params(&i, power::READY_SECONDS * 4, Some(&address)).await?,
         )
         .await?;
         record_step(STEP_WAKE, &json!({})).await?;
@@ -390,7 +391,7 @@ async fn roll_back(
             &plan.source,
             action::INSTANCE_WAKE,
             "rollback-wake",
-            power::wake_params(&i, power::READY_SECONDS * 4).await?,
+            power::wake_params(&i, power::READY_SECONDS * 4, i.address.as_deref()).await?,
         )
         .await?;
         record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;

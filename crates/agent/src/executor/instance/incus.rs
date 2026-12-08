@@ -134,6 +134,81 @@ pub fn exec_in(
     ))
 }
 
+fn with_socket(mut order: Value, socket: Option<&str>) -> Value {
+    if let Some(socket) = socket {
+        order["socket"] = json!(socket);
+    }
+    order
+}
+
+/// `eth0` of the container as Incus expands it (its own, or else its profile's).
+fn nic(socket: Option<&str>, project: &str, name: &str) -> Result<Value, String> {
+    let read = orbit_incus::instance_read(&with_socket(
+        json!({"project": project, "name": name, "timeout_seconds": 30, "devices": true}),
+        socket,
+    ))
+    .map_err(incus_error)?;
+    let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
+    if read["state"] != "present" {
+        return Err(format!("container {name} not found"));
+    }
+    Ok(read["expanded_devices"]["eth0"].clone())
+}
+
+/// Reserves `ip` on the container's `eth0` (Orbit pins each container's address on its NIC): the bridge then gives the
+/// container that address on every boot, also after its lease ran out, so Caddy's upstream stays its own. Merges into
+/// the NIC as Incus expands it, so its network and ACLs stay, whether `eth0` is the container's own or its profile's. A
+/// running container takes it at once. Answers the other address when `eth0` already reserves one, and changes nothing
+/// then.
+pub fn pin_address(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+    ip: &str,
+) -> Result<Option<String>, String> {
+    let eth0 = nic(socket, project, name)?;
+    match eth0["ipv4.address"].as_str() {
+        Some(pinned) if pinned == ip => Ok(None),
+        Some(other) => Ok(Some(other.to_owned())),
+        None => {
+            let order = with_socket(
+                json!({
+                    "project": project, "instance": name, "device": "eth0", "state": "present", "merge": true,
+                    "timeout_ms": 60_000, "config": {"type": "nic", "ipv4.address": ip},
+                }),
+                socket,
+            );
+            orbit_incus::device_ensure(&order).map_err(incus_error)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Drops the address the container's `eth0` reserves, keeping every other key: a container imported from another node
+/// reserves an address of that node's bridge. Only the container's own `eth0` reserves one ([`pin_address`] makes it
+/// its own), so it is written back as Incus expands it, without the address. A repeat changes nothing.
+pub fn unpin_address(socket: Option<&str>, project: &str, name: &str) -> Result<(), String> {
+    let eth0 = nic(socket, project, name)?;
+    let Some(nic) = eth0
+        .as_object()
+        .filter(|nic| nic.contains_key("ipv4.address"))
+    else {
+        return Ok(());
+    };
+    let mut config = nic.clone();
+    config.remove("ipv4.address");
+    let order = with_socket(
+        json!({
+            "project": project, "instance": name, "device": "eth0", "state": "present",
+            "timeout_ms": 60_000, "config": config,
+        }),
+        socket,
+    );
+    orbit_incus::device_ensure(&order)
+        .map(drop)
+        .map_err(incus_error)
+}
+
 /// The container's IPv4 address on `eth0`, or `None` while it has none.
 pub fn address(project: &str, name: &str) -> Result<Option<String>, String> {
     node()?

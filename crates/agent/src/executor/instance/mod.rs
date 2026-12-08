@@ -421,6 +421,18 @@ fn address(project: &str, name: &str) -> Result<String, String> {
     }
 }
 
+/// Reserves `ip` on the development container's `eth0` ([`incus::pin_address`]), as a release's is: the Gateway records
+/// this address as the container's site upstream. Refuses with `instance.address_changed` when `eth0` already reserves
+/// another.
+fn pin_address(project: &str, name: &str, ip: &str) -> Result<(), String> {
+    match incus::pin_address(None, project, name, ip)? {
+        None => Ok(()),
+        Some(other) => Err(format!(
+            "instance.address_changed: container {name} reserves {other}, not {ip}"
+        )),
+    }
+}
+
 /// The branch a fresh workspace's `HEAD` names until the checkout; no Instance branch is valid under this name.
 const UNBORN: &str = "orbit/unborn";
 
@@ -927,6 +939,8 @@ mod tests {
         );
         assert_eq!(nic["security.acls.default.egress.action"], "reject");
         assert_eq!(nic["network"], instances::bridge(s));
+        // Not the default's reserved address: the copy's create reserves the one the bridge gives it.
+        assert!(nic.get("ipv4.address").is_none(), "{nic}");
         assert_eq!(order["source"]["instance"], "instance-3");
     }
 

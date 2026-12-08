@@ -229,15 +229,19 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
             ],
         )?;
         // The container names the source node's bridge gateway and Mailpit port: it gets this node's before the first
-        // start, so it boots with them. The imported Conn proxy listens on the source node's address; it moves too.
+        // start, so it boots with them. The imported Conn proxy listens on the source node's address; it moves too. Its
+        // NIC reserves an address of the source node's bridge: it goes, and the container reserves the one this node's
+        // bridge gives it.
         let published = super::rebind::rewrite(&ctx.roles, &project, &name, p.web.as_ref())
+            .and_then(|()| incus::unpin_address(None, &project, &name))
             .and_then(|()| match &p.conn {
                 Some(conn) => super::conn::publish(&project, &name, conn),
                 None => Ok(()),
             });
         let started = published
             .and_then(|()| super::power::ensure_awake(ctx, p.instance_id))
-            .and_then(|()| address(&project, &name));
+            .and_then(|()| address(&project, &name))
+            .and_then(|a| super::pin_address(&project, &name, &a).map(|()| a));
         match started {
             Ok(address) => Ok(json!({"container": name, "address": address})),
             Err(e) => {

@@ -38,20 +38,29 @@ async fn serves_web(i: &Instance) -> Result<bool, String> {
         .is_some_and(|p| super::instances::serves_web(&p)))
 }
 
-/// The agent's `instance.wake` params.
-pub async fn wake_params(i: &Instance, ready_seconds: u64) -> Result<Value, String> {
-    Ok(json!({"instance_id": i.id, "web": serves_web(i).await?, "ready_seconds": ready_seconds}))
+/// The agent's `instance.wake` params. `address` is the container's recorded upstream: a wake that boots the container
+/// reserves it on the NIC first, so the site keeps reaching it.
+pub async fn wake_params(
+    i: &Instance,
+    ready_seconds: u64,
+    address: Option<&str>,
+) -> Result<Value, String> {
+    Ok(
+        json!({"instance_id": i.id, "web": serves_web(i).await?, "ready_seconds": ready_seconds,
+        "address": address}),
+    )
 }
 
 /// The agent's `instance.sleep` params. `route` says whether Caddy publishes a wake site for the Instance (an active
 /// app Route): only then must Caddy's loaded configuration send a marked visit to the wake handler before the sleep.
 /// An Instance without one (a package, or a copy without a domain) has no visit to wake it, so the agent skips that
-/// check (Orbit's `InstanceSleep` `route`).
+/// check (Orbit's `InstanceSleep` `route`). `address` is the container's recorded upstream, which the sleep reserves on
+/// the NIC, so a container the sleep stops boots with it again.
 pub async fn sleep_params(i: &Instance) -> Result<Value, String> {
     let route = crate::db::routes::publishes_wake(i.id)
         .await
         .map_err(db_err)?;
-    Ok(json!({"instance_id": i.id, "route": route}))
+    Ok(json!({"instance_id": i.id, "route": route, "address": i.address}))
 }
 
 const STEP_SLEEP_ROUTE: &str = "forward.sleep_route";
@@ -154,7 +163,7 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
             &i.node,
             action::INSTANCE_WAKE,
             "rollback-wake",
-            wake_params(&i, READY_SECONDS).await?,
+            wake_params(&i, READY_SECONDS, i.address.as_deref()).await?,
         )
         .await;
         match woken {
@@ -175,7 +184,7 @@ pub async fn wake(state: AppState, id: i64) -> JobResult {
         &state,
         &i.node,
         action::INSTANCE_WAKE,
-        wake_params(&i, READY_SECONDS).await?,
+        wake_params(&i, READY_SECONDS, i.address.as_deref()).await?,
     )
     .await?;
     super::processes::render_stale_units(&state, &i, "wake-dev-env").await?;
@@ -199,7 +208,7 @@ pub async fn ensure_awake(
         return Ok(());
     }
     require_online(state, &i.node).await?;
-    let params = json!({"instance_id": i.id, "web": false});
+    let params = json!({"instance_id": i.id, "web": false, "address": i.address});
     match step {
         Some(step) => send_step(state, &i.node, action::INSTANCE_WAKE, step, params).await?,
         None => send_action(state, &i.node, action::INSTANCE_WAKE, params).await?,

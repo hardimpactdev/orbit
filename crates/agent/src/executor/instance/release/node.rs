@@ -274,39 +274,12 @@ fn attach_shared(
         .map_err(incus::incus_error)
 }
 
-/// Reserves `ip` on `eth0` through [`orbit_incus::device_ensure`] (`merge: true`), preserving the NIC's ACLs and
-/// network whether `eth0` is the container's own device or inherited from its profile. Refuses if a different IP is
-/// already pinned.
+/// Reserves `ip` on the release's `eth0` ([`incus::pin_address`]). Refuses if a different IP is already
+/// pinned.
 fn pin_address(socket: Option<&str>, project: &str, name: &str, ip: &str) -> Result<(), String> {
-    let read = orbit_incus::instance_read(&with_socket(
-        json!({"project": project, "name": name, "timeout_seconds": 30, "devices": true}),
-        socket,
-    ))
-    .map_err(incus::incus_error)?;
-    let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
-    if read["state"] != "present" {
-        return Err("the candidate is gone".into());
-    }
-    match read["expanded_devices"]["eth0"]["ipv4.address"].as_str() {
-        Some(pinned) if pinned == ip => Ok(()),
+    match incus::pin_address(socket, project, name, ip)? {
+        None => Ok(()),
         Some(_) => Err("release.container_address_changed".into()),
-        None => {
-            let order = with_socket(
-                json!({
-                    "project": project,
-                    "instance": name,
-                    "device": "eth0",
-                    "state": "present",
-                    "merge": true,
-                    "timeout_ms": 60_000,
-                    "config": {"type": "nic", "ipv4.address": ip},
-                }),
-                socket,
-            );
-            orbit_incus::device_ensure(&order)
-                .map(drop)
-                .map_err(incus::incus_error)
-        }
     }
 }
 
@@ -2289,6 +2262,50 @@ mod tests {
         assert_eq!(
             doc["devices"]["eth0"]["security.acls"],
             "orbit-instances,orbit-instance-4"
+        );
+    }
+
+    /// A container imported from another node reserves that node's address: the import drops it from its own `eth0`
+    /// and keeps every other key, and a repeat changes nothing.
+    #[test]
+    fn unpin_address_drops_only_the_reserved_address() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        let eth0 = json!({
+            "type": "nic",
+            "name": "eth0",
+            "network": "orbitinst0",
+            "security.acls": "orbit-instances,orbit-instance-4",
+            "ipv4.address": "10.253.7.20",
+        });
+        fake.insert_instance(
+            "orbit-dev",
+            "instance-4",
+            json!({
+                "name": "instance-4",
+                "status": "Stopped",
+                "config": {},
+                "devices": {"eth0": eth0},
+                "expanded_config": {},
+                "expanded_devices": {"eth0": eth0},
+            }),
+        );
+        incus::unpin_address(Some(&socket), "orbit-dev", "instance-4").expect("unpin");
+        let doc = fake.doc("orbit-dev", "instance-4").unwrap();
+        assert!(
+            doc["devices"]["eth0"].get("ipv4.address").is_none(),
+            "{doc}"
+        );
+        assert_eq!(
+            doc["devices"]["eth0"]["security.acls"],
+            "orbit-instances,orbit-instance-4"
+        );
+        assert_eq!(doc["devices"]["eth0"]["network"], "orbitinst0");
+        let puts = fake.calls().iter().filter(|c| c.method == "PUT").count();
+        incus::unpin_address(Some(&socket), "orbit-dev", "instance-4").expect("repeat");
+        assert_eq!(
+            fake.calls().iter().filter(|c| c.method == "PUT").count(),
+            puts
         );
     }
 

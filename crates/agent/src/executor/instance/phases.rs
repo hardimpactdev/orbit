@@ -80,6 +80,8 @@ pub trait Machine {
     /// Starts the container; a repeat changes nothing.
     fn start_container(&mut self) -> Result<(), String>;
     fn address(&mut self) -> Result<String, String>;
+    /// Reserves the container's `address` on its NIC, so every boot keeps it.
+    fn pin_address(&mut self, address: &str) -> Result<(), String>;
     /// The Instance's Conn Server running and published; answers `{environment_id, version}`.
     fn start_conn(&mut self) -> Result<Value, String>;
     /// Converges the running container's access to a new Instance's: its own ACL allowing nothing on its NIC, no managed
@@ -210,7 +212,9 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
     })?;
     // Before anything runs in it: a copy must not reach the servers its default attached.
     let access = phases.run("access", || m.own_access().map(Outcome::Done))?;
+    // The Gateway records this address as the site's upstream: the container keeps it on every boot.
     let address = m.address()?;
+    m.pin_address(&address)?;
     let (branch, commit) = phases.run("checkout", || match m.checkout_mark()? {
         Some(commit) => Ok(Outcome::Skipped((None, commit))),
         None => {
@@ -553,6 +557,10 @@ mod tests {
         inputs: BTreeMap<String, String>,
         snapshots: Vec<String>,
         units_active: bool,
+        /// The address the bridge gives the container; `10.0.0.2` when empty.
+        lease: String,
+        /// The address its NIC reserves.
+        pinned: Option<String>,
         fail_at: Option<String>,
         calls: Vec<String>,
     }
@@ -583,7 +591,20 @@ mod tests {
             Ok(())
         }
         fn address(&mut self) -> Result<String, String> {
-            Ok("10.0.0.2".into())
+            Ok(match (&self.pinned, self.lease.as_str()) {
+                (Some(pinned), _) => pinned.clone(),
+                (None, "") => "10.0.0.2".into(),
+                (None, lease) => lease.into(),
+            })
+        }
+        fn pin_address(&mut self, address: &str) -> Result<(), String> {
+            match &self.pinned {
+                Some(pinned) if pinned != address => Err("instance.address_changed".into()),
+                _ => {
+                    self.pinned = Some(address.into());
+                    Ok(())
+                }
+            }
         }
         fn start_conn(&mut self) -> Result<Value, String> {
             self.call("start_conn")?;
@@ -828,6 +849,27 @@ mod tests {
         assert_eq!(out["phases"]["container"]["state"], "done");
         assert_eq!(out["conn"]["environment_id"], "env-3");
         assert_eq!(out["phases"]["conn"]["state"], "done");
+    }
+
+    /// The container keeps the address the create reports, which the Gateway records as its upstream: the create
+    /// reserves it on the NIC before anything runs in it, and a create that runs again keeps it. A copy reserves the
+    /// address the bridge gave it, never its default's.
+    #[test]
+    fn a_create_pins_the_address_it_reports() {
+        let steps = steps();
+        let mut m = fresh();
+        m.lease = "10.253.0.30".into();
+        let out = create(&mut m, &plan(&steps)).unwrap();
+        assert_eq!(out["address"], "10.253.0.30");
+        assert_eq!(m.pinned.as_deref(), Some("10.253.0.30"));
+        let again = create(&mut m, &plan(&steps)).unwrap();
+        assert_eq!(again["address"], "10.253.0.30");
+
+        let mut copy = fresh();
+        copy.lease = "10.253.0.31".into();
+        let out = create(&mut copy, &plan(&steps)).unwrap();
+        assert_eq!(out["address"], "10.253.0.31");
+        assert_eq!(copy.pinned.as_deref(), Some("10.253.0.31"));
     }
 
     /// The order comes back after the agent died in the second step: the container, the checkout and the first step

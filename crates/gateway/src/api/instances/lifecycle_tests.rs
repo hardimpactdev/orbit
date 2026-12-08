@@ -460,6 +460,8 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
         .position(|x| *x == ("b", action::INSTANCE_WAKE))
         .unwrap();
     assert!(import_at < env_at && env_at < wake_at, "{kinds:?}");
+    // The wake on the destination keeps the address the import reported, not the source's.
+    assert_eq!(runs[wake_at].params["address"], "10.253.1.20");
     // The destination writes its own gateway into FrankenPHP's configuration: the import names the web folders.
     assert_eq!(
         runs[import_at].params["web"],
@@ -1065,15 +1067,23 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
 async fn sleep_asks_for_the_wake_check_only_with_an_active_app_route(_app: Application) {
     dev_node("dev", "10.9.0.5", false).await;
     let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    idb::set_container(id, "instance-1", "10.253.0.30", "main", "abc", Utc::now())
+        .await
+        .unwrap();
     let route = |i: &idb::Instance| {
         let i = i.clone();
         async move { operations::power::sleep_params(&i).await.unwrap() }
     };
     let inst = idb::get(id).await.unwrap().unwrap();
+    // The recorded upstream goes along: the sleep reserves it on the NIC, and so does a wake that boots.
     assert_eq!(
         route(&inst).await,
-        json!({"instance_id": id, "route": false})
+        json!({"instance_id": id, "route": false, "address": "10.253.0.30"})
     );
+    let wake = operations::power::wake_params(&inst, 30, inst.address.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(wake["address"], "10.253.0.30");
 
     let insert = |domain: &str, upstream: Option<&str>| rdb::NewRoute {
         domain: domain.into(),
