@@ -98,13 +98,17 @@ async fn unix_backend(path: &Path, name: &'static str) {
     });
 }
 
-/// One plain HTTP request from loopback; answers the status and body.
+/// One plain HTTP request from loopback; answers the status and body, or `(0, "")` when the connection closed before
+/// any answer.
 async fn get(port: u16, host: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let mut answer = String::new();
-    stream.read_to_string(&mut answer).await.unwrap();
+    if stream.write_all(request.as_bytes()).await.is_err()
+        || stream.read_to_string(&mut answer).await.is_err()
+    {
+        answer.clear();
+    }
     let status = answer
         .split(' ')
         .nth(1)
@@ -115,6 +119,32 @@ async fn get(port: u16, host: &str) -> (u16, String) {
         .map(|(_, b)| b.to_owned())
         .unwrap_or_default();
     (status, body)
+}
+
+/// The answer to `host` once Caddy serves what `settled` expects, or the last answer after [`SETTLE`].
+///
+/// Caddy answers a change once its new servers listen and the old servers' shutdown has started, not ended. Each
+/// configuration binds its own listener on the port (`SO_REUSEPORT`), so until the old server closes its listener, a new
+/// connection can still reach it: it answers from the old configuration, or closes the connection unanswered once its
+/// shutdown began. Caddy reports neither when that ends, so a check right after a change sends the request again on a
+/// new connection until the answer is the one the new configuration gives.
+async fn answer(port: u16, host: &str, settled: impl Fn(u16, &str) -> bool) -> (u16, String) {
+    let deadline = tokio::time::Instant::now() + SETTLE;
+    loop {
+        let (status, body) = get(port, host).await;
+        if settled(status, &body) || tokio::time::Instant::now() >= deadline {
+            return (status, body);
+        }
+    }
+}
+
+/// How long an old server may keep accepting after a change: until its shutdown runs on a CPU again.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Asserts that `host` answers `status` with `body` once the last change settled.
+async fn serves(port: u16, host: &str, status: u16, body: &str) {
+    let got = answer(port, host, |s, b| s == status && b == body).await;
+    assert_eq!(got, (status, body.to_owned()), "{host}");
 }
 
 struct Live {
@@ -275,8 +305,8 @@ async fn the_first_failed_patch_of_multiple_routes_forces_a_load() {
         live.caddy.reconcile(sites(b), &[]).await.unwrap(),
         Applied::Loaded
     );
-    assert_eq!(get(live.http, "a.orbit").await, (200, "b".into()));
-    assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
+    serves(live.http, "a.orbit", 200, "b").await;
+    serves(live.http, "b.orbit", 200, "b").await;
 }
 
 #[tokio::test]
@@ -314,7 +344,7 @@ async fn failed_admin_changes_restore_existing_files_and_remove_new_ones() {
             .is_err()
     );
     assert!(!Path::new(&build::site_file(&base, 3)).exists());
-    assert_eq!(get(live.http, "a.orbit").await, (200, "a".into()));
+    serves(live.http, "a.orbit", 200, "a").await;
 
     // A fresh agent has no cached admin config, so its sleep would require a load.
     let restarted = Caddy::new(socket, base, live.path().join("agent/caddy.json"));
@@ -335,7 +365,7 @@ async fn failed_admin_changes_restore_existing_files_and_remove_new_ones() {
             .sleeping
             .contains_key(&1)
     );
-    assert_eq!(get(live.http, "a.orbit").await, (200, "a".into()));
+    serves(live.http, "a.orbit", 200, "a").await;
     std::fs::rename(detached, socket).unwrap();
 }
 
@@ -351,8 +381,8 @@ async fn a_full_load_serves_every_site() {
         .await
         .unwrap();
     assert_eq!(applied, Applied::Loaded);
-    assert_eq!(get(live.http, "a.orbit").await, (200, "a".into()));
-    assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
+    serves(live.http, "a.orbit", 200, "a").await;
+    serves(live.http, "b.orbit", 200, "b").await;
     // The state the load came from is saved for the next agent.
     let saved = State::read(&live.path().join("agent/caddy.json")).unwrap();
     assert_eq!(saved.sites.len(), 2);
@@ -368,7 +398,7 @@ async fn a_full_load_serves_every_site() {
         .reconcile(vec![dev(1, "a.orbit", a)], &[])
         .await
         .unwrap();
-    assert_ne!(get(live.http, "b.orbit").await.1, "b");
+    assert_ne!(answer(live.http, "b.orbit", |_, b| b != "b").await.1, "b");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -395,13 +425,13 @@ async fn a_new_target_patches_only_its_route() {
         .await
         .unwrap();
     assert_eq!(moved, Applied::Unchanged);
-    assert_eq!(get(live.http, "b.orbit").await, (200, "a".into()));
+    serves(live.http, "b.orbit", 200, "a").await;
     live.caddy
         .reconcile(vec![custom(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
         .await
         .unwrap();
-    assert_eq!(get(live.http, "a.orbit").await, (200, "c".into()));
-    assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
+    serves(live.http, "a.orbit", 200, "c").await;
+    serves(live.http, "b.orbit", 200, "b").await;
     let route: Value = live
         .caddy
         .admin()
@@ -416,8 +446,8 @@ async fn a_new_target_patches_only_its_route() {
         .await
         .unwrap();
     assert_eq!(added, Applied::Loaded);
-    assert_eq!(get(live.http, "d.orbit").await, (200, "a".into()));
-    assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
+    serves(live.http, "d.orbit", 200, "a").await;
+    serves(live.http, "b.orbit", 200, "b").await;
     let removed = live
         .caddy
         .reconcile(vec![custom(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
@@ -426,12 +456,12 @@ async fn a_new_target_patches_only_its_route() {
     assert_eq!(removed, Applied::Loaded);
     // Caddy no longer reads the file of the gone site.
     assert!(!Path::new(&build::site_file(&live.caddy.base(), 3)).exists());
-    assert_ne!(get(live.http, "d.orbit").await.1, "a");
+    assert_ne!(answer(live.http, "d.orbit", |_, b| b != "a").await.1, "a");
 }
 
 /// Every change makes Caddy start a new admin server and stop the old one in the background; a request the old one
 /// accepted but read only after its shutdown began is closed without an answer. Back-to-back changes must each still
-/// reach Caddy as the one PATCH they are.
+/// reach Caddy as the one PATCH they are, and a request right after each one reads the new target.
 /// `ORBIT_TEST_CADDY_ROUNDS` sets the number of changes (200) for a longer stress run.
 #[tokio::test(flavor = "multi_thread")]
 async fn back_to_back_changes_each_patch_their_route() {
@@ -455,9 +485,11 @@ async fn back_to_back_changes_each_patch_their_route() {
             .await
             .unwrap();
         assert_eq!(applied, Applied::Patched, "round {round}");
+        let want = if round.is_multiple_of(2) { "b" } else { "a" };
+        serves(live.http, "a.orbit", 200, want).await;
     }
     let last = if rounds.is_multiple_of(2) { "a" } else { "b" };
-    assert_eq!(get(live.http, "a.orbit").await, (200, last.into()));
+    serves(live.http, "a.orbit", 200, last).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -475,7 +507,10 @@ async fn a_release_switch_drops_no_request() {
         .await
         .unwrap();
     // Before its first release the site answers 503, and a load from the Gateway keeps the release afterwards.
-    assert_eq!(get(live.http, "shop.orbit").await.0, 503);
+    assert_eq!(
+        answer(live.http, "shop.orbit", |s, _| s == 503).await.0,
+        503
+    );
     // The first release changes the configuration once.
     let first = live
         .caddy
@@ -483,7 +518,7 @@ async fn a_release_switch_drops_no_request() {
         .await
         .unwrap();
     assert_eq!(first, Applied::Patched);
-    assert_eq!(get(live.http, "shop.orbit").await, (200, "blue".into()));
+    serves(live.http, "shop.orbit", 200, "blue").await;
 
     let done = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -535,7 +570,7 @@ async fn a_release_switch_drops_no_request() {
     // Both releases served while the loop ran.
     assert!(answers.iter().any(|a| a == "green 200") && answers.iter().any(|a| a == "blue 200"));
     let last = if round % 2 == 1 { "green" } else { "blue" };
-    assert_eq!(get(live.http, "shop.orbit").await, (200, last.into()));
+    serves(live.http, "shop.orbit", 200, last).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -559,14 +594,14 @@ async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
         .await
         .unwrap();
     assert_eq!(swapped, Applied::Unchanged);
-    assert_eq!(get(live.http, "dev.orbit").await, (200, "waker".into()));
+    serves(live.http, "dev.orbit", 200, "waker").await;
     // The Gateway converges the node while the Instance sleeps; neither the swap nor the release goes back.
     assert_eq!(
         live.caddy.reconcile(sites(), &[]).await.unwrap(),
         Applied::Unchanged
     );
-    assert_eq!(get(live.http, "dev.orbit").await.1, "waker");
-    assert_eq!(get(live.http, "shop.orbit").await.1, "release");
+    serves(live.http, "dev.orbit", 200, "waker").await;
+    serves(live.http, "shop.orbit", 200, "release").await;
     // A new agent reads the same state and keeps them too, also through a full load.
     let next = Caddy::new(
         live.caddy.admin().socket(),
@@ -574,14 +609,14 @@ async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
         live.path().join("agent/caddy.json"),
     );
     assert_eq!(next.reconcile(sites(), &[]).await.unwrap(), Applied::Loaded);
-    assert_eq!(get(live.http, "dev.orbit").await.1, "waker");
-    assert_eq!(get(live.http, "shop.orbit").await.1, "release");
+    serves(live.http, "dev.orbit", 200, "waker").await;
+    serves(live.http, "shop.orbit", 200, "release").await;
     assert!(next.hold().await.unwrap().state().sleeping.contains_key(&7));
     assert_eq!(
         next.swap_upstream(7, None).await.unwrap(),
         Applied::Unchanged
     );
-    assert_eq!(get(live.http, "dev.orbit").await.1, "app");
+    serves(live.http, "dev.orbit", 200, "app").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -666,9 +701,9 @@ async fn caddy_counts_each_hosts_requests_and_a_restart_is_a_new_baseline() {
     let counts = |text: &str| metrics::requests_per_host(text);
     let before = counts(&live.caddy.admin().metrics().await.unwrap());
     for _ in 0..3 {
-        assert_eq!(get(live.http, "a.orbit").await.0, 200);
+        assert_eq!(answer(live.http, "a.orbit", |s, _| s == 200).await.0, 200);
     }
-    assert_eq!(get(live.http, "b.orbit").await.0, 200);
+    assert_eq!(answer(live.http, "b.orbit", |s, _| s == 200).await.0, 200);
     let after = counts(&live.caddy.admin().metrics().await.unwrap());
     let grew =
         |host: &str| after.get(host).copied().unwrap_or(0) - before.get(host).copied().unwrap_or(0);
@@ -679,7 +714,7 @@ async fn caddy_counts_each_hosts_requests_and_a_restart_is_a_new_baseline() {
 
     let mut watch = metrics::Activity::default();
     watch.sample(&after, 1_000);
-    assert_eq!(get(live.http, "b.orbit").await.0, 200);
+    assert_eq!(answer(live.http, "b.orbit", |s, _| s == 200).await.0, 200);
     watch.sample(&counts(&live.caddy.admin().metrics().await.unwrap()), 2_000);
     assert_eq!(watch.last_visit(["b.orbit"]), Some(2_000));
     assert_eq!(watch.last_visit(["a.orbit"]), Some(1_000));
@@ -693,7 +728,7 @@ async fn caddy_counts_each_hosts_requests_and_a_restart_is_a_new_baseline() {
     );
     watch.sample(&restarted, 3_000);
     assert_eq!(watch.last_visit(["a.orbit"]), Some(1_000));
-    assert_eq!(get(live.http, "a.orbit").await.0, 200);
+    assert_eq!(answer(live.http, "a.orbit", |s, _| s == 200).await.0, 200);
     watch.sample(&counts(&live.caddy.admin().metrics().await.unwrap()), 4_000);
     assert_eq!(watch.last_visit(["a.orbit"]), Some(4_000));
 }
@@ -710,7 +745,7 @@ async fn a_restarted_caddy_resumes_its_routes() {
         .unwrap();
     live.stop().await;
     live.run().await;
-    assert_eq!(get(live.http, "a.orbit").await, (200, "a".into()));
+    serves(live.http, "a.orbit", 200, "a").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
