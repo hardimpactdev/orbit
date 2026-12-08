@@ -69,9 +69,9 @@ sequenceDiagram
       %%> What it does:
       %%> - runs under the node's role lock, checks which other roles remain on the node, and keeps shared software (Caddy, runtimes, egress proxy, container hosts) still used by another role
       %%> - stops and removes the role's services and software in idempotent steps, clears the role mark, and journals the result
-      %%> - for `app-dev`: removes Mailpit, removes the Squid egress proxy (`orbit-instance-egress.service`, `orbit-instance-egress-table.service` deleting `inet orbit_instance_egress`, user `orbit-egress`) when unused, removes `/etc/modprobe.d/orbit-instances-zfs.conf`, deletes the configured `instance_project`, guard ACL, and bridge once unused, and deletes the ZFS or nested btrfs `instance_pool` only when tagged `user.orbit.instance-host=true` (refusing before any change with `instance.host_busy` if still in use); for nested btrfs pools removes `/var/lib/orbit/instance-pool/pool` and non-mount `/var/lib/orbit/instance-pool` even on retries; an operator pool stays
+      %%> - for `app-dev`: removes Mailpit, removes the egress proxy (`orbit-proxy.service`, user `orbit-proxy`) when unused, removes `/etc/modprobe.d/orbit-instances-zfs.conf`, deletes the configured `instance_project`, guard ACL, and bridge once unused, and deletes the ZFS or nested btrfs `instance_pool` only when tagged `user.orbit.instance-host=true` (refusing before any change with `instance.host_busy` if still in use); for nested btrfs pools removes `/var/lib/orbit/instance-pool/pool` and non-mount `/var/lib/orbit/instance-pool` even on retries; an operator pool stays
       %%> Retained:
-      %%> - database data and credentials stay unless `purge_data`; system packages (including masked `squid.service`) and the agent user stay on the node
+      %%> - database data and credentials stay unless `purge_data`; system packages and the agent user stay on the node
       alt every step passes
         N-->>B: Publish receipt<br/>removed: true · purged · kept_for
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts

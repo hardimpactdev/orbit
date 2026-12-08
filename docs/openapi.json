@@ -203,7 +203,7 @@
                     ],
                     "pattern": "^http://[A-Za-z0-9.-]{1,253}:[0-9]+$",
                     "default": null,
-                    "description": "Optional HTTP egress proxy (`http://<host>:<port>`, no user, path, or query; port `1` to `65535`). Written as `ORBIT_INSTANCE_PROXY`; when set to an IPv4 HTTP proxy, the node's Squid egress proxy forwards outbound container traffic to it as a parent proxy.",
+                    "description": "Optional HTTP egress proxy (`http://<host>:<port>`, no user, path, or query; port `1` to `65535`). Written as `ORBIT_INSTANCE_PROXY`; when set, the node's `orbit-proxy` egress proxy forwards outbound container traffic through it as an upstream parent proxy.",
                     "example": "http://10.253.0.1:3128"
                   },
                   "settings": {
@@ -780,7 +780,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes role-owned `app-dev` resources (Mailpit, Squid egress proxy and nftables table, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
+        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes role-owned `app-dev` resources (Mailpit, `orbit-proxy` egress proxy, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
