@@ -1,0 +1,190 @@
+//! The Docker names, references and mount paths Orbit accepts. The Gateway checks a docker Process with these at
+//! admission and `orbit-docker` checks each request with them on the node, so a spec the Gateway takes is one the agent
+//! takes too.
+
+/// The longest container or volume name.
+const NAME_MAX: usize = 128;
+
+/// A container or volume name: an ASCII letter or digit, then up to 127 letters, digits, `_`, `.` or `-`.
+pub fn name_ok(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= NAME_MAX
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// A repository name: a registry and path Docker can pull, with no tag and no digest. Only the first segment may hold a
+/// `:`, and only before a numeric registry port.
+pub fn repository_ok(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 255
+        || name.contains("..")
+        || name.contains("//")
+        || name.contains('@')
+    {
+        return false;
+    }
+    let mut first = true;
+    for segment in name.split('/') {
+        if segment.is_empty()
+            || segment.starts_with(['.', '-', '_'])
+            || segment.ends_with(['.', '-', '_'])
+        {
+            return false;
+        }
+        let body = if first {
+            match segment.split_once(':') {
+                Some((host, port))
+                    if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    host
+                }
+                Some(_) => return false,
+                None => segment,
+            }
+        } else if segment.contains(':') {
+            return false;
+        } else {
+            segment
+        };
+        if body.is_empty()
+            || !body
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+        first = false;
+    }
+    true
+}
+
+/// `sha256:` and 64 lower-case hex digits.
+pub fn digest_ok(digest: &str) -> bool {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// `repository@sha256:` and 64 lower-case hex digits. The repository has no tag.
+pub fn reference_ok(image: &str) -> bool {
+    let Some((name, digest)) = image.rsplit_once('@') else {
+        return false;
+    };
+    repository_ok(name) && digest_ok(digest)
+}
+
+/// A Docker tag: a letter, digit or `_`, then up to 127 letters, digits, `_`, `.` or `-`.
+fn tag_ok(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// The pinned reference for `image`, `repository@sha256:<64 hex>`, or `None` when it is not pinned. A tag before the
+/// digest (`redis:7-alpine@sha256:…`) is dropped: Docker pulls by the digest alone and ignores such a tag, so the
+/// reference without it names the same image.
+pub fn pinned_reference(image: &str) -> Option<String> {
+    let (name, digest) = image.rsplit_once('@')?;
+    // A tag lives in the last path segment; a `:` in an earlier one is a registry port.
+    let (path, last) = match name.rsplit_once('/') {
+        Some((path, last)) => (Some(path), last),
+        None => (None, name),
+    };
+    let last = match last.split_once(':') {
+        Some((repository, tag)) if tag_ok(tag) => repository,
+        Some(_) => return None,
+        None => last,
+    };
+    let repository = match path {
+        Some(path) => format!("{path}/{last}"),
+        None => last.to_owned(),
+    };
+    let pinned = format!("{repository}@{digest}");
+    reference_ok(&pinned).then_some(pinned)
+}
+
+/// A mount path: absolute, with no whitespace and no empty, `.` or `..` segment (so no trailing `/`), and not `/` alone.
+pub fn path_ok(path: &str) -> bool {
+    path.starts_with('/')
+        && path != "/"
+        && !path.chars().any(char::is_whitespace)
+        && !path
+            .split('/')
+            .skip(1)
+            .any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest() -> String {
+        format!("sha256:{}", "a".repeat(64))
+    }
+
+    #[test]
+    fn a_pinned_reference_drops_a_tag_docker_ignores() {
+        let d = digest();
+        for (image, pinned) in [
+            (format!("redis@{d}"), format!("redis@{d}")),
+            (format!("redis:7-alpine@{d}"), format!("redis@{d}")),
+            (
+                format!("ghcr.io/acme/web:1.2@{d}"),
+                format!("ghcr.io/acme/web@{d}"),
+            ),
+            (
+                format!("registry.local:5000/acme/web@{d}"),
+                format!("registry.local:5000/acme/web@{d}"),
+            ),
+            (
+                format!("registry.local:5000/web:v2@{d}"),
+                format!("registry.local:5000/web@{d}"),
+            ),
+        ] {
+            assert_eq!(pinned_reference(&image), Some(pinned.clone()), "{image}");
+            assert!(reference_ok(&pinned), "{pinned}");
+        }
+        for bad in [
+            "redis:7".to_owned(),
+            format!("redis@sha256:{}", "A".repeat(64)),
+            format!("redis:@{d}"),
+            format!("redis:-x@{d}"),
+            format!("registry.local:port/web@{d}"),
+            format!("a:b:c@{d}"),
+            format!("acme/web:1/x@{d}"),
+            format!("Redis@{d}x"),
+            format!("@{d}"),
+        ] {
+            assert_eq!(pinned_reference(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn mount_paths_and_names_follow_dockers_rules() {
+        for good in ["/data", "/srv/app/storage", "/a.b/c-d_e"] {
+            assert!(path_ok(good), "{good}");
+        }
+        for bad in [
+            "/", "data", "/data/", "/a b", "/a//b", "/a/./b", "/a/../b", "",
+        ] {
+            assert!(!path_ok(bad), "{bad}");
+        }
+        assert!(name_ok("redis-data"));
+        assert!(name_ok(&"a".repeat(128)));
+        for bad in ["", "-x", "a b", "a/b", &"a".repeat(129)] {
+            assert!(!name_ok(bad), "{bad}");
+        }
+    }
+}

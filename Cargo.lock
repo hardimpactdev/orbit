@@ -2953,6 +2953,7 @@ name = "orbit-docker"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "orbit-proto",
  "regex",
  "serde",
  "serde_json",

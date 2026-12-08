@@ -40,6 +40,8 @@ pub const SPEC: &str = "orbit.process.spec";
 
 /// The code of a replacement that did not read back as ordered; the replace has restored the previous container.
 const READBACK_MISMATCH: &str = "docker.readback_mismatch";
+/// The codes `orbit-docker` refuses a request with before it changes anything.
+const REFUSED: &[&str] = &["docker.input_invalid", "docker.mount_invalid"];
 
 /// How long a pull may take.
 const PULL_SECONDS: u64 = 600;
@@ -504,6 +506,12 @@ pub fn update(
             if let Some(s) = staged {
                 s.discard(place.environment_dir, input.process_id);
             }
+            // `orbit-docker` checks the whole request before it touches the container: the current one still runs.
+            if REFUSED.contains(&code.as_str()) {
+                return Err(ProcessError::Invalid {
+                    check: format!("replace: {code}"),
+                });
+            }
             return Err(docker_failed("replace", code));
         }
     };
@@ -861,6 +869,8 @@ mod tests {
         failing_health: RefCell<Vec<String>>,
         /// Health check commands run, with the container image active when each ran.
         health_runs: RefCell<Vec<(String, Vec<String>)>>,
+        /// The code `orbit-docker` refuses the next request with, before any change.
+        refuse_with: RefCell<Option<&'static str>>,
     }
 
     struct Fake(Rc<World>);
@@ -915,6 +925,9 @@ mod tests {
         fn apply(&self, order: &Value) -> Result<(u32, Option<Box<dyn Parked>>), String> {
             let image = order["image"].as_str().unwrap().to_owned();
             let w = &self.0;
+            if let Some(code) = *w.refuse_with.borrow() {
+                return Err(code.into());
+            }
             if w.refused.borrow().contains(&image) {
                 return Err(READBACK_MISMATCH.into());
             }
@@ -1153,6 +1166,41 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code(), "process.not_found");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request `orbit-docker` refuses before it touches the container is `process.invalid`, and the Process's own
+    /// container runs as before.
+    #[test]
+    fn an_update_docker_refuses_up_front_is_invalid_and_keeps_the_container() {
+        let dir = std::env::temp_dir().join(format!("orbit-docker-{}", uuid::Uuid::new_v4()));
+        let (prefix, env) = place(&dir);
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        create(&engine, &place, &input(OLD)).unwrap();
+        for code in ["docker.mount_invalid", "docker.input_invalid"] {
+            *world.refuse_with.borrow_mut() = Some(code);
+            let error = update(
+                &engine,
+                &place,
+                &input(NEW),
+                &Counted::default(),
+                Timing::DEFAULT,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "process.invalid", "{error}");
+            assert!(error.to_string().contains(code), "{error}");
+            let running = world.container.borrow().clone().unwrap();
+            assert_eq!(
+                (running.image.as_str(), running.status.as_str()),
+                (OLD, "running")
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

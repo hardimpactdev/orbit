@@ -33,8 +33,6 @@ static STARTED: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A container name as Docker admits it: no wildcard, no separator, nothing to escape in a URL.
-static NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$").expect("a valid pattern"));
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -778,10 +776,9 @@ fn image_valid(image: &str) -> bool {
         && !image.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// Whether `name` is one Docker name: no wildcard and nothing to escape in a URL.
-pub(crate) fn name_ok(name: &str) -> bool {
-    NAME.is_match(name)
-}
+/// Whether `name` is one Docker name: no wildcard and nothing to escape in a URL. One rule with the Gateway's admission
+/// check.
+pub(crate) use orbit_proto::docker::name_ok;
 
 /// What Docker does with a container when it stops.
 #[derive(Clone, Copy)]

@@ -5,6 +5,7 @@
 //! The image is the version, so it must be pinned (`repository@sha256:<64 hex>`). The image's own command runs: the
 //! agent takes no `command` for a container. A docker Process runs on the node itself, never in an Instance.
 
+use orbit_proto::docker as docker_rules;
 use serde_json::{Map, Value, json};
 
 use crate::api::projects::rules::Errors;
@@ -30,22 +31,6 @@ pub const SYSTEMD_ONLY: &[&str] = &[
 
 /// Orbit's restart policies; `never` is Docker's `no`, and Docker has no `on-failure` without a count here.
 const RESTART_POLICIES: &[&str] = &["never", "always", "unless-stopped"];
-
-/// A pinned image: `repository@sha256:<64 lowercase hex>`, the repository in Orbit's image character set.
-pub fn pinned_image(image: &str) -> bool {
-    image.split_once("@sha256:").is_some_and(|(repo, digest)| {
-        !repo.is_empty()
-            && repo.len() <= 180
-            && repo.as_bytes()[0].is_ascii_alphanumeric()
-            && repo
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
-            && digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
 
 /// One of Orbit's port strings, `[host_ip:]host_port:container_port[/tcp]`, as the agent's
 /// `{host_ip, host_port, container_port}`. A host address defaults to 127.0.0.1, so a port is never published on every
@@ -80,30 +65,22 @@ pub fn mount(v: &Value) -> Option<Value> {
         None => false,
         Some(b) => b.as_bool()?,
     };
-    let path_ok = |p: &str| {
-        p.len() <= 4096
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._/ -".contains(&b))
-            && !p.split('/').any(|s| s == "..")
-    };
     let kind = if source.starts_with('/') {
         "bind"
-    } else if source
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
-        && !source.contains('/')
-    {
-        "volume"
     } else {
-        return None;
+        "volume"
     };
-    (path_ok(source) && target.starts_with('/') && path_ok(target))
+    let source_ok = match kind {
+        "bind" => docker_rules::path_ok(source),
+        _ => docker_rules::name_ok(source),
+    };
+    (source_ok && docker_rules::path_ok(target))
         .then(|| json!({"type": kind, "source": source, "target": target, "read_only": read_only}))
 }
 
-/// Checks a docker Process's whole spec: its members and their values.
-pub fn check(e: &mut Errors, spec: &Map<String, Value>) {
+/// Checks a docker Process's whole spec: its members and their values. A pinned image with a tag before its digest is
+/// stored without the tag, the reference Docker pulls.
+pub fn check(e: &mut Errors, spec: &mut Map<String, Value>) {
     for key in SYSTEMD_ONLY {
         if spec.get(*key).is_some_and(|v| !v.is_null()) {
             e.add(
@@ -112,15 +89,18 @@ pub fn check(e: &mut Errors, spec: &Map<String, Value>) {
             );
         }
     }
-    if !spec
+    match spec
         .get("image")
         .and_then(Value::as_str)
-        .is_some_and(pinned_image)
+        .and_then(docker_rules::pinned_reference)
     {
-        e.add(
+        Some(pinned) => {
+            spec.insert("image".into(), json!(pinned));
+        }
+        None => e.add(
             "image",
             "is required and must be pinned: repository@sha256:<64 lowercase hex>",
-        );
+        ),
     }
     if let Some(env) = spec.get("environment") {
         super::check_environment(e, env);
@@ -140,11 +120,23 @@ pub fn check(e: &mut Errors, spec: &Map<String, Value>) {
     match spec.get("volumes") {
         None | Some(Value::Null) => {}
         Some(Value::Array(volumes)) if volumes.len() <= 100 => {
-            if !volumes.iter().all(|v| mount(v).is_some()) {
-                e.add(
+            let mounts: Option<Vec<Value>> = volumes.iter().map(mount).collect();
+            match mounts {
+                None => e.add(
                     "volumes",
-                    "each volume is {source, target, read_only}: an absolute path or a volume name, then an absolute target",
-                );
+                    "each volume is {source, target, read_only}: an absolute path or a volume name of at most 128 \
+                     letters, digits, `_`, `.` or `-`, then an absolute target; paths have no spaces, no trailing `/`, \
+                     and are not `/`",
+                ),
+                Some(mounts) => {
+                    let mut targets = std::collections::BTreeSet::new();
+                    if !mounts
+                        .iter()
+                        .all(|m| targets.insert(m["target"].as_str().unwrap_or_default().to_owned()))
+                    {
+                        e.add("volumes", "each volume needs its own target");
+                    }
+                }
             }
         }
         Some(_) => e.add("volumes", "must be a list of at most 100 volumes"),
@@ -243,9 +235,11 @@ mod tests {
     #[test]
     fn the_agent_gets_pinned_docker_params() {
         let image = format!("redis@sha256:{}", "a".repeat(64));
-        assert!(pinned_image(&image));
-        assert!(!pinned_image("redis:7"));
-        assert!(!pinned_image(&format!("redis@sha256:{}", "A".repeat(64))));
+        assert!(docker_rules::pinned_reference(&image).is_some());
+        assert!(docker_rules::pinned_reference("redis:7").is_none());
+        assert!(
+            docker_rules::pinned_reference(&format!("redis@sha256:{}", "A".repeat(64))).is_none()
+        );
         let spec = json!({"image": image, "environment": {"P": "secret-value"}, "ports": ["6379:6379"],
             "volumes": [{"source": "data", "target": "/data"}], "restart_policy": "never"});
         let out = agent_spec(spec.as_object().unwrap());
@@ -254,18 +248,65 @@ mod tests {
         assert_eq!(out["ports"][0]["host_port"], 6379);
         assert_eq!(out["mounts"][0]["type"], "volume");
         let mut e = Errors::default();
-        check(&mut e, spec.as_object().unwrap());
+        check(&mut e, &mut spec.as_object().unwrap().clone());
         assert!(e.finish().is_ok());
         let mut e = Errors::default();
         check(
             &mut e,
-            json!({"image": "redis:7", "command": ["/bin/true"], "restart_policy": "on-failure"})
+            &mut json!({"image": "redis:7", "command": ["/bin/true"], "restart_policy": "on-failure"})
                 .as_object()
-                .unwrap(),
+                .unwrap()
+                .clone(),
         );
         let err = format!("{:?}", e.finish().unwrap_err());
         for field in ["image", "command", "restart_policy"] {
             assert!(err.contains(field), "{field}: {err}");
+        }
+    }
+
+    /// Admission takes exactly what the agent's Docker rules take: a spec the Gateway accepts is never one the agent
+    /// refuses after the Process is recorded.
+    #[test]
+    fn images_and_volumes_follow_the_agents_docker_rules() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let checked = |spec: Value| {
+            let mut spec = spec.as_object().unwrap().clone();
+            let mut e = Errors::default();
+            check(&mut e, &mut spec);
+            e.finish().map(|()| spec).map_err(|e| format!("{e:?}"))
+        };
+        // A tag before the digest is dropped: Docker pulls by the digest alone.
+        let spec = checked(json!({"image": format!("redis:7-alpine@{digest}")})).unwrap();
+        assert_eq!(spec["image"], format!("redis@{digest}"));
+        let spec = checked(json!({"image": format!("registry.local:5000/web@{digest}")})).unwrap();
+        assert_eq!(spec["image"], format!("registry.local:5000/web@{digest}"));
+        for image in [
+            format!("redis:@{digest}"),
+            format!("registry.local:port/web@{digest}"),
+            format!("acme/web:1/x@{digest}"),
+        ] {
+            assert!(checked(json!({"image": image})).is_err(), "{image}");
+        }
+        let image = format!("redis@{digest}");
+        assert!(
+            checked(json!({"image": image, "volumes": [
+                {"source": "redis-data", "target": "/data"},
+                {"source": "/srv/conf", "target": "/etc/app", "read_only": true},
+            ]}))
+            .is_ok()
+        );
+        for volumes in [
+            json!([{"source": "data", "target": "/data/"}]),
+            json!([{"source": "/srv/conf/", "target": "/etc/app"}]),
+            json!([{"source": "data", "target": "/my data"}]),
+            json!([{"source": "/srv/my conf", "target": "/etc/app"}]),
+            json!([{"source": "data", "target": "/"}]),
+            json!([{"source": "my data", "target": "/data"}]),
+            json!([{"source": "a".repeat(129), "target": "/data"}]),
+            json!([{"source": "a", "target": "/data"}, {"source": "b", "target": "/data"}]),
+        ] {
+            let err = checked(json!({"image": image, "volumes": volumes})).unwrap_err();
+            assert!(err.contains("volumes"), "{volumes}: {err}");
         }
     }
 
@@ -280,9 +321,10 @@ mod tests {
             let mut e = Errors::default();
             check(
                 &mut e,
-                json!({"image": image, "health_check": ok})
+                &mut json!({"image": image, "health_check": ok})
                     .as_object()
-                    .unwrap(),
+                    .unwrap()
+                    .clone(),
             );
             assert!(e.finish().is_ok(), "should accept {ok}");
         }
@@ -297,9 +339,10 @@ mod tests {
             let mut e = Errors::default();
             check(
                 &mut e,
-                json!({"image": image, "health_check": bad})
+                &mut json!({"image": image, "health_check": bad})
                     .as_object()
-                    .unwrap(),
+                    .unwrap()
+                    .clone(),
             );
             assert!(e.finish().is_err(), "should reject {bad}");
         }

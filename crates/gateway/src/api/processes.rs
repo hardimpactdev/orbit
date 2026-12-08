@@ -482,10 +482,7 @@ fn validate_docker_create(
             "a docker Process runs on a node, not in an Instance",
         );
     }
-    docker::check(&mut e, body);
-    let start = parse_start(&mut e, body);
-    e.finish()?;
-    let spec = docker::SPEC_KEYS
+    let mut spec: Map<String, Value> = docker::SPEC_KEYS
         .iter()
         .filter_map(|k| {
             body.get(*k)
@@ -493,6 +490,15 @@ fn validate_docker_create(
                 .map(|v| ((*k).to_owned(), v.clone()))
         })
         .collect();
+    // Members a docker Process does not take are refused, so the check sees them too.
+    for key in docker::SYSTEMD_ONLY {
+        if let Some(v) = body.get(*key) {
+            spec.insert((*key).to_owned(), v.clone());
+        }
+    }
+    docker::check(&mut e, &mut spec);
+    let start = parse_start(&mut e, body);
+    e.finish()?;
     Ok(CreateBody {
         owner: owner.expect("validated"),
         name: name.expect("validated").to_owned(),
@@ -751,7 +757,7 @@ fn docker_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<String
             e.add(k, "is not supported for a docker Process");
         }
     }
-    docker::check(&mut e, &spec);
+    docker::check(&mut e, &mut spec);
     e.finish()?;
     Ok(spec)
 }

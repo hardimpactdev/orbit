@@ -3085,7 +3085,7 @@
                       "null"
                     ],
                     "maxLength": 255,
-                    "description": "Container image reference. Required for `docker`, disallowed for `systemd`. Docker Processes are not supported yet."
+                    "description": "Pinned container image, `repository@sha256:<64 lowercase hex>`. Required for `docker`, disallowed for `systemd`. A tag before the digest (`redis:7@sha256:…`) is dropped, since Docker pulls by the digest alone. Only the registry host may carry a `:port`."
                   },
                   "working_directory": {
                     "type": [
@@ -3118,7 +3118,7 @@
                     "items": {
                       "$ref": "#/components/schemas/ProjectProcessVolume"
                     },
-                    "description": "Volume mounts for `docker`. Docker Processes are not supported yet."
+                    "description": "Volume mounts for `docker`: a bind mount from an absolute host path, or a named volume (a letter or digit, then up to 127 letters, digits, `_`, `.` or `-`). Paths have no spaces, no empty, `.` or `..` segment and no trailing `/`, and a target is not `/`. Each target appears once."
                   },
                   "user": {
                     "type": [
@@ -3696,11 +3696,7 @@
                   "image": {
                     "type": "string",
                     "pattern": "^[a-z0-9._/:-]+@sha256:[0-9a-f]{64}$",
-                    "description": "docker only. A pinned image."
-                  },
-                  "mounts": {
-                    "type": "array",
-                    "description": "docker only."
+                    "description": "docker only. Pinned container image, `repository@sha256:<64 lowercase hex>`. Required for `docker`, disallowed for `systemd`. A tag before the digest (`redis:7@sha256:…`) is dropped, since Docker pulls by the digest alone. Only the registry host may carry a `:port`."
                   },
                   "ports": {
                     "type": "array",
@@ -3712,6 +3708,14 @@
                       "null"
                     ],
                     "description": "`{command, timeout_seconds?}` (`command[0]` absolute path or bare program name, `timeout_seconds` 1 to 120; `null` clears). Runs in the container on `docker` updates, and on the node or inside the Instance container when a `systemd` Process's linked Tool updates."
+                  },
+                  "volumes": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "$ref": "#/components/schemas/ProjectProcessVolume"
+                    },
+                    "description": "Volume mounts for `docker`: a bind mount from an absolute host path, or a named volume (a letter or digit, then up to 127 letters, digits, `_`, `.` or `-`). Paths have no spaces, no empty, `.` or `..` segment and no trailing `/`, and a target is not `/`. Each target appears once."
                   }
                 }
               }

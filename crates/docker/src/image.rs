@@ -7,6 +7,9 @@ use crate::api::{encode, Answer, NodeSystem, API_FAILED};
 use crate::container::{invalid, system, unexpected};
 use crate::Failure;
 
+// One rule with the Gateway's admission check.
+pub(crate) use orbit_proto::docker::{digest_ok, reference_ok, repository_ok};
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImageInput {
@@ -218,7 +221,6 @@ fn inspect(docker: &NodeSystem, name: &str, digest: &str) -> Result<Option<Inspe
     Ok(Some(Inspected { id, digests }))
 }
 
-/// A repository name: a registry and path Docker can pull, with no tag and no digest.
 fn budget(socket: Option<&str>, timeout: u64) -> Result<(), Failure> {
     if socket.is_some_and(|socket| {
         !socket.starts_with('/') || socket.split('/').any(|part| part == "..")
@@ -229,67 +231,4 @@ fn budget(socket: Option<&str>, timeout: u64) -> Result<(), Failure> {
         return Err(invalid("timeout_seconds"));
     }
     Ok(())
-}
-
-fn repository_ok(name: &str) -> bool {
-    if name.is_empty()
-        || name.len() > 255
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains('@')
-    {
-        return false;
-    }
-    let mut first = true;
-    for segment in name.split('/') {
-        if segment.is_empty()
-            || segment.starts_with(['.', '-', '_'])
-            || segment.ends_with(['.', '-', '_'])
-        {
-            return false;
-        }
-        let body = if first {
-            match segment.split_once(':') {
-                Some((host, port))
-                    if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
-                {
-                    host
-                }
-                Some(_) => return false,
-                None => segment,
-            }
-        } else if segment.contains(':') {
-            return false;
-        } else {
-            segment
-        };
-        if body.is_empty()
-            || !body
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
-            return false;
-        }
-        first = false;
-    }
-    true
-}
-
-/// `repository@sha256:` and 64 lower-case hex digits. The repository has no tag.
-pub(crate) fn reference_ok(image: &str) -> bool {
-    let Some((name, digest)) = image.rsplit_once('@') else {
-        return false;
-    };
-    repository_ok(name) && digest_ok(digest)
-}
-
-/// `sha256:` and 64 lower-case hex digits.
-pub(crate) fn digest_ok(digest: &str) -> bool {
-    let Some(hex) = digest.strip_prefix("sha256:") else {
-        return false;
-    };
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod caddyfile;
+pub mod docker;
 pub mod health_check;
 pub mod role_settings;
 pub mod seal;

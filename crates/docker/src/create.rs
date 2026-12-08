@@ -12,6 +12,7 @@ use crate::container::{
 };
 use crate::image::reference_ok;
 use crate::Failure;
+use orbit_proto::docker::path_ok;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1035,17 +1036,6 @@ fn checked_mounts(mounts: &[MountInput]) -> Result<Vec<Mount>, Failure> {
         });
     }
     Ok(out)
-}
-
-/// An absolute path with no empty, `.` or `..` segment, and not `/` alone.
-fn path_ok(path: &str) -> bool {
-    path.starts_with('/')
-        && path != "/"
-        && !path.chars().any(char::is_whitespace)
-        && !path
-            .split('/')
-            .skip(1)
-            .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
 fn read_env(path: &str) -> Result<Vec<String>, Failure> {

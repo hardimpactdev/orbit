@@ -479,12 +479,12 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
         docker_update_params(&p, &candidate),
     )
     .await;
-    let (status, apply) = docker_outcome(&res);
+    let (status, apply) = docker_outcome(&p.status, &res);
     if apply {
         let observed = res.as_ref().ok().and_then(|out| out["state"].as_str());
         apply_update(id, &spec, tool, observed).await?;
     } else {
-        set_state(id, status, None, None).await?;
+        set_state(id, &status, None, None).await?;
     }
     res.map_err(|e| format!("process {}: {e}", p.name))
 }
@@ -514,11 +514,14 @@ async fn apply_update(
 /// The record after a docker `process.update`: its status, and whether the candidate spec is
 /// committed (only when the agent applied it). When the agent switched back to the previous
 /// container (`process.upgrade_rolled_back`), the Process stays `active` with its previous spec.
-pub fn docker_outcome(res: &JobResult) -> (&'static str, bool) {
+/// When it refused the request before it changed anything (`process.invalid`), the container is
+/// as it was, so the Process keeps its `previous` status and its previous spec.
+pub fn docker_outcome(previous: &str, res: &JobResult) -> (String, bool) {
     match res {
-        Ok(_) => ("active", true),
-        Err(e) if e.starts_with("process.upgrade_rolled_back") => ("active", false),
-        Err(_) => ("failed", false),
+        Ok(_) => ("active".into(), true),
+        Err(e) if e.starts_with("process.upgrade_rolled_back") => ("active".into(), false),
+        Err(e) if e.starts_with("process.invalid:") => (previous.to_owned(), false),
+        Err(_) => ("failed".into(), false),
     }
 }
 
@@ -1111,17 +1114,38 @@ mod tests {
 
     #[test]
     fn a_rolled_back_docker_update_keeps_the_previous_image_running() {
+        let outcome = |res: JobResult| {
+            let (status, apply) = docker_outcome("active", &res);
+            (status, apply)
+        };
         assert_eq!(
-            docker_outcome(&Ok(json!({"outcome": "applied"}))),
-            ("active", true)
+            outcome(Ok(json!({"outcome": "applied"}))),
+            ("active".into(), true)
         );
         assert_eq!(
-            docker_outcome(&Err("process.upgrade_rolled_back: svc exited".into())),
-            ("active", false)
+            outcome(Err("process.upgrade_rolled_back: svc exited".into())),
+            ("active".into(), false)
         );
         assert_eq!(
-            docker_outcome(&Err("process.rollback_failed: gone".into())),
-            ("failed", false)
+            outcome(Err("process.rollback_failed: gone".into())),
+            ("failed".into(), false)
+        );
+    }
+
+    /// The agent refused the update before it touched the container (a mount its Docker rule refuses): the healthy
+    /// Process stays as it was, and a failed one stays failed.
+    #[test]
+    fn a_docker_update_the_agent_refuses_keeps_the_process_as_it_was() {
+        let refused = || -> JobResult {
+            Err("process.invalid: the Process request does not pass its checks (replace: docker.mount_invalid)".into())
+        };
+        assert_eq!(
+            docker_outcome("active", &refused()),
+            ("active".into(), false)
+        );
+        assert_eq!(
+            docker_outcome("failed", &refused()),
+            ("failed".into(), false)
         );
     }
 
