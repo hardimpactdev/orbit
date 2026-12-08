@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use orbit_incus::{
-    AclRequest, ConfigRequest, DeviceRequest, InstanceQuery, InstanceRequest, InstanceState, Local,
-    SnapshotSource, Socket, State, VolumeRequest,
+    AclRequest, ConfigRequest, DeviceRequest, FileKind, FilePath, InstanceQuery, InstanceRequest,
+    InstanceState, Local, SnapshotSource, Socket, State, VolumeRequest,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -561,21 +561,22 @@ impl<'a> Node<'a> {
         if self.status(&name)?.as_deref() != Some("Running") {
             return Err("process.target_inactive: the live release is not running".into());
         }
-        push_file(
+        let client = Local::default();
+        incus::publish_release_env(
+            &client,
             &self.project,
             &name,
             &format!("{application}/.env"),
-            AGENT_UID,
-            APP_GID,
-            "0640",
             environment.as_bytes(),
-        )
-        .map_err(|_| "env.write_failed: cannot publish the release .env")?;
+        )?;
         let cached = format!("{application}/bootstrap/cache/config.php");
-        let cache = pull_file(&self.project, &name, &cached)
-            .map_err(|_| failed("cannot check the release configuration cache"))?
-            .is_some();
-        let client = Local::default();
+        let check_cache = || failed("cannot check the release configuration cache");
+        let cached = FilePath::new(&self.project, &name, &cached).map_err(|_| check_cache())?;
+        let cache = match client.stat_file(cached, Instant::now() + Duration::from_secs(30)) {
+            Ok(None) => false,
+            Ok(Some(info)) if info.kind == FileKind::File => true,
+            _ => return Err(check_cache()),
+        };
         let run = |cwd, secs, argv: &[&str]| {
             incus::exec_private(&client, &self.project, &name, cwd, secs, argv)
         };
