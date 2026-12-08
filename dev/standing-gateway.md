@@ -1,20 +1,31 @@
 # Standing Omega Gateway (Beast)
 
-Status on 2026-12-07 14:25 UTC: **running** `758fe8b`, with NATS authentication and sealed orders. The standing Omega Gateway
-and its NATS server run on Beast's host (Node 9) as two Processes of the running Orbit, as user `nckrtl`, without sudo. Sabre
-and Shark are enrolled with their own NATS credentials and run Omega dev Instances. Slice 5 moves the Gateway to the gateway node.
+Status on 2026-12-08 18:50 UTC: **running** `5022509` (Gateway and every agent). The standing Omega Gateway and its NATS
+server run on Beast's host (Node 9) as two Processes of the running Orbit, as user `nckrtl`, without sudo. Slice 5 moves the
+Gateway to the gateway node.
+
+| Node | Roles | Agent | Notes |
+| --- | --- | --- | --- |
+| `beast` (10.44.0.7) | `app-dev`, `database` | `5022509` | serving host; dev Instances `nckrtl.omega` (11) and `nckrtl-feature.omega` (14); PostgreSQL 18 server `beast-pg` |
+| `sabre` (10.44.0.10) | `app-dev` | `5022509` | bridge `orbitomegainst0` moved to 10.253.2.1/24 (see "Sabre bridge" below) |
+| `shark` (10.44.0.11) | `app-prod`, `websocket` | `5022509` | production Instance `nckrtl-prod.omega` (15); Reverb `v1.14.0` on 127.0.0.1:8790 |
+| `nick` (10.44.0.6), `mini` (10.44.0.9) | none, no agent | none | operator nodes (macOS), each with a grant to `beast` |
 
 ## Reach it
 
 | What | Address | Auth |
 | --- | --- | --- |
-| Gateway HTTP API | `http://10.44.0.7:8452` (`/health`, `/api/v1/...`) | `Authorization: Bearer <token>` on `/api/v1` |
+| Gateway HTTP API | `http://10.44.0.7:8452` (`/health`, `/api/v1/...`) | the caller's WireGuard address: a node, with Gateway authority or a grant (no bearer token) |
 | NATS | `nats://10.44.0.7:4252` | the Gateway's nkey, or a node's nkey through the auth callout; anonymous clients are refused |
 
-Both listen only on Beast's WireGuard address. Gateway settings: `ORBIT_SUBJECT_PREFIX=omega`, `ORBIT_DOMAIN_SUFFIX=omega`.
-An Omega agent joins with `ORBIT_NATS_URL=nats://10.44.0.7:4252`, `ORBIT_SUBJECT_PREFIX=omega` and
-`ORBIT_NATS_CREDENTIALS` set to the nkey node add issued it (README "Running next to the
-current Orbit"). The bearer token stays until WireGuard identity lands.
+Both listen only on Beast's WireGuard address. Gateway settings: `ORBIT_SUBJECT_PREFIX=omega`, `ORBIT_DOMAIN_SUFFIX=omega`,
+`ORBIT_SERVING_NODE=beast`, `ORBIT_SERVING_ADDRESS=10.44.0.7`. Calls from Beast itself act as `beast`, the serving host, which
+has control-plane authority. Nick's Mac (`nick`) and the Mini (`mini`) are nodes without an agent (`node:add` with
+`"agent": false`), each with an access grant to `beast` (`PUT /api/v1/nodes/beast/access/<node>`), so the HUD and scripts
+on them call the API with no token. Any other caller gets `403` (`peer.identity_unknown` or `node_access.required`).
+`ORBIT_TOKEN` and `etc/gateway.token` are no longer read. An Omega agent joins with `ORBIT_NATS_URL=nats://10.44.0.7:4252`,
+`ORBIT_SUBJECT_PREFIX=omega` and `ORBIT_NATS_CREDENTIALS` set to the nkey node add issued it (README "Running next to the
+current Orbit").
 
 ## Orbit Processes (Node 9, beast)
 
@@ -37,14 +48,15 @@ bin/
 etc/                  # mode 0700, every file 0600
   nats.conf           # listen 10.44.0.7:4252, JetStream in data/nats, `include nats-auth.conf`
   nats-auth.conf      # `orbit-gateway nats-config` output: accounts and auth callout, public keys only
-  gateway.env         # ORBIT_LISTEN, ORBIT_NATS_URL, ORBIT_SUBJECT_PREFIX, ORBIT_DOMAIN_SUFFIX, ORBIT_DB, ORBIT_TOKEN, APP_KEY,
-                      # ORBIT_NATS_SEED
-  gateway.token       # the bearer token (hex, 32 random bytes); source of ORBIT_TOKEN
+  gateway.env         # ORBIT_LISTEN, ORBIT_NATS_URL, ORBIT_SUBJECT_PREFIX, ORBIT_DOMAIN_SUFFIX, ORBIT_DB, APP_KEY,
+                      # ORBIT_NATS_SEED, ORBIT_NAME_PREFIX, ORBIT_SSH_KEY_DIR, ORBIT_SERVING_NODE, ORBIT_SERVING_ADDRESS
+                      # (ORBIT_TOKEN is still there but no longer read)
+  gateway.token       # the old bearer token; no longer read
   app.key             # APP_KEY (base64:, 32 random bytes) for the laravel-rust encrypted columns
   nats.seed           # ORBIT_NATS_SEED (base64:, 32 random bytes): the Gateway's NATS user and the auth callout's issuer
 runtime/
-  current -> 758fe8b
-  758fe8b/
+  current -> 5022509
+  5022509/
     VERSION           # commit, build time, NATS version
     bin/orbit-gateway
     bin/orbit-agent
@@ -59,12 +71,13 @@ src/
   nats/               # nats-server download and SHA256SUMS
 ```
 
-Read the token on Beast with `cat ~/omega-standing/etc/gateway.token`; never print it into logs or chat. Keep `app.key` and
-`nats.seed` with every backup: encrypted columns cannot be read without `app.key`, and without `nats.seed` every node needs new
-credentials. Never rotate `app.key` without re-encrypting.
+Never print `app.key`, `nats.seed` or a `*.nkey` into logs or chat. Keep `app.key` and `nats.seed` with every backup:
+encrypted columns cannot be read without `app.key`, and without `nats.seed` every node needs new credentials. Never rotate
+`app.key` without re-encrypting.
 
-Current version: `758fe8b` (origin/main `758fe8b`), built and started 2026-12-07 14:14 UTC by the move below. `0d83c11`,
-`10230fb` and `ed9bcf9` stay in `runtime/`, but none of them speaks to the new agents (see "To roll back" below).
+Current version: `5022509` (origin/main `5022509`), started 2026-12-08 18:04 UTC (see "Rollout to 5022509" below). Older
+folders stay in `runtime/`. None of them opens the current database (one schema migration) or speaks to the current agents
+(presence on JetStream KV).
 
 ## Update
 
@@ -76,6 +89,17 @@ plan for: an agent ignores order fields it does not know, but the Gateway never 
 V=$(~/omega-standing/bin/stage)        # or: stage <branch>
 ~/omega-standing/bin/update "$V"
 ```
+
+When Beast's load is high, build on Shark instead (`~/omega-fanout/fanout-build.sh shark --sync <checkout> --task <name> --
+build --release --locked -p orbit-gateway -p orbit-agent`), then lay out `runtime/<sha>` as `stage` does (copy both binaries
+from Shark over the LAN, `nats-server` from `src/nats/`, and a `VERSION` file).
+
+Then roll the agent out. The agent Tool needs an `https` release pin, and Beast has no sudo, so publish the build as a
+pre-release of hardimpactdev/orbit-omega (`orbit-agent-<sha>`, asset `orbit-agent-<sha>-linux-x86_64.tar.gz` with
+`orbit-agent` at its root, plus `SHA256SUMS`). Then run `POST /api/v1/tools/<agent tool id>/update` with
+`{"desired_version":"<sha>","release":{"url":…,"sha256":…,"source":"orbit-agent"}}` on each node (agent Tools: `beast` 4,
+`sabre` 1, `shark` 2), and `node:converge`. A node whose agent folder already holds the binary (put there by hand) answers
+`unchanged` and gets its markers.
 
 `update <version>`:
 
@@ -97,6 +121,43 @@ older database as well, stop 2973, copy `gateway.db*` from the chosen `backups/`
 
 Both paths were tested on 2026-12-07: a version whose binary exits at once was rolled back (exit 2, healthy on `ed9bcf9`), and a
 swap to a copy of `ed9bcf9` and back succeeded (exit 0). The test versions and their backups were removed.
+
+## Rollout to 5022509 (2026-12-08 17:52 to 18:50 UTC)
+
+From `2a743ea` to `5022509` (Slice 3 `beast-upgrade`). Backups: `backups/20261208T180041Z-2a743ea-to-5022509/` (the
+`2a743ea` database, before adoption) and `backups/20261208T180455Z-2a743ea-to-5022509/`.
+
+1. **Gateway.** `ORBIT_SERVING_NODE=beast` and `ORBIT_SERVING_ADDRESS=10.44.0.7` added to `etc/gateway.env` before the
+   swap: from `bbb515e` the API admits callers by WireGuard address only. Without the serving host, nobody, Beast included, may
+   call it. The schema migration backfills `nodes.wireguard_ip` from each node's IPv4 `host`.
+2. **Agents across the presence change.** `042a398f` moved presence and node state to JetStream KV. The new Gateway sees an
+   older agent as offline, so it refuses the agent Tool (`tool.node_offline`). The old Gateway's auth callout refuses the new
+   agent's `$KV.omega_presence.<node>` puts, so a swap sent from the old Gateway rolls back
+   (`tool.agent_health_check_failed`). On Beast, which has no sudo, the order went out from the old Gateway and the
+   Gateway changed under it. Steps: stop 2973, restore the `2a743ea` database from the first backup (the old binary refuses
+   an adopted database: `table nodes already exists`), flip `current` to `2a743ea` and start it. Send `tool.update` with the
+   pin. As soon as `orbit-omega-agent-install.service` is active, run `bin/update 5022509` and `orbit process:restart 2972`.
+   The new agent reconnects under the new callout inside the swap's 30 s window, and the swap succeeds. Sabre and Shark: copy the
+   binary into `/opt/orbit-omega-agent/5022509/bin/` with sudo, flip `current` and restart the unit. Then the Tool pin on all
+   three answered `unchanged`. Check `git log <old>..<new>` for presence, auth or permission changes before an update.
+3. **Operator nodes.** `nick` (10.44.0.6) and `mini` (10.44.0.9), `agent: false`, `platform: macos`, each granted to
+   `beast`. From the Mac and the Mini over WireGuard with no token, `GET /api/v1/gateway/status` and `GET /api/v1/nodes/sabre`
+   answer 200. Sabre, without a grant, gets `403 node_access.required`.
+4. **Wave 4 and 5 notes.** No Instance was asleep. `POST /api/v1/routes/converge` on each node loaded Caddy over admin.sock.
+   No production Instance existed and no node had `/opt/orbit-omega-production-runtime`. `{"roles":["app-dev"],"full":true}`
+   converged each node. `ORBIT_GATEWAY_URL` was in neither `gateway.env` nor an `agent.env` (Beast's is root-only and was not
+   read). A dev Instance made before Wave 4A keeps a FrankenPHP config without `/__orbit/vite` until a dev deploy
+   (`POST /api/v1/instances/<id>/deploy`) renders it again. `nckrtl.omega` needed one.
+5. **Sabre bridge.** The full converge failed on Sabre: the image build could not reach the egress proxy at
+   `10.253.0.1:3128`. Running Orbit has a temporary bridge table on Sabre (`bridge orbit_seed_proxy_bridge`, "Temp
+   2026-12-06") that rewrites every veth packet to `10.253.0.1:3128` towards its own Squid at `10.253.1.1`. That Squid's input rule
+   then resets the connection. Omega's Sabre bridge had `10.253.0.1/24`. With no Omega Instance on Sabre, the bridge was set
+   to `10.253.2.1/24` (`incus network set orbitomegainst0 ipv4.address=10.253.2.1/24`), and the next converge moved the proxy and
+   `NO_PROXY` with it. Running Orbit's table stays untouched.
+6. **Roles.** `database` on Beast (Docker kept running; the drop-in only orders the next start), `websocket` on Shark, and
+   Shark moved from `app-dev` to `app-prod` (`zfs_parent_dataset: data`, pool and project `orbit-omega-releases`).
+7. **End state.** `node:converge` on all three twice: the second sent nothing. `drift.items` all match (roles in sync,
+   agent `5022509`).
 
 ## Health check output (2026-12-07 11:41 UTC)
 

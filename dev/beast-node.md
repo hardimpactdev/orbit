@@ -9,7 +9,16 @@ Everything Omega creates on Beast uses the `orbit-omega` prefix and the `omega-i
 - **Gateway**: standing Orbit Omega Gateway on Beast (`http://10.44.0.7:8452`, old Orbit Process `2973`, `/home/nckrtl/omega-standing`)
 - **NATS**: `nats://10.44.0.7:4252` (old Orbit Process `2972`)
 - **Subject prefix / domain suffix**: `ORBIT_SUBJECT_PREFIX=omega`, `ORBIT_DOMAIN_SUFFIX=omega`
-- **Bearer token**: `~/omega-standing/etc/gateway.token` (never print it into logs or chat)
+- **Auth**: since `bbb515e` the API admits callers by WireGuard address. Beast is the serving host (`ORBIT_SERVING_NODE=beast`), so calls from Beast need no token. The `Authorization: Bearer` headers in the examples below are ignored.
+
+## State (2026-12-08 18:50 UTC)
+
+- Gateway and agent `5022509`. Roles `app-dev` and `database`, both in sync, zero drift.
+- Agent Tool 4 pinned to `5022509` (`https://github.com/hardimpactdev/orbit-omega/releases/download/orbit-agent-5022509/orbit-agent-5022509-linux-x86_64.tar.gz`).
+- Caddy 2.11.7 on `:8480`/`:8444`, driven over `/run/orbit-omega-caddy/admin.sock` (`--resume`). The PKI is the Fleet Root CA with intermediate `Orbit Node CA beast`. The `nckrtl.omega` leaf served on `:8444` was issued at 18:07 UTC by Caddy's own `Orbit` authority, before the node held the PKI. Caddy keeps that cached leaf until it renews it (it expires 2026-12-09 06:07 UTC). Clients reach `*.omega` through running Orbit's Caddy on `:443`, which the Mac trusts.
+- Egress proxy `orbit-omega-proxy.service` on `10.253.2.1:3128`. No Squid. The netlink firewall runs in coexistence mode (ufw is active), so it keeps no table while there is no operator rule. Allow rules answer `firewall_rule.allow_unavailable`, and deny rules go into `inet orbit_omega_firewall`.
+- Database server `beast-pg`: PostgreSQL 18.7 in the container `orbit-omega-db-beast-pg` (bollard), on `10.44.0.7:5432` and `10.253.2.1:5432`. Databases `nckrtl` (owner Instance 11, test pool `nckrtl_test*`) and `nckrtl-prod` (attached to the production Instance on Shark).
+- Instances: `nckrtl.omega` (11, `default`) and `nckrtl-feature.omega` (14, copy).
 
 ## Sudo Needs on Beast
 
@@ -202,7 +211,7 @@ curl -fsk --resolve "<app>.omega:443:10.44.0.7" https://<app>.omega/
 
 ## Upgrading Beast's Agent and Converging
 
-When `orbit-agent` changes on `main`, stage the new build into `/opt/orbit-omega-agent/`, restart `orbit-omega-agent.service`, and converge `beast` through the standing Gateway:
+Sudo is not used on Beast. Roll a new agent out through the agent Tool: publish the build as a pre-release (`orbit-agent-<sha>`), then `POST /api/v1/tools/4/update` with its pin, then `node:converge`. See "Update" and "Rollout to 5022509" in `dev/standing-gateway.md`, including how to swap across a presence or permission change. The manual steps below need root and are kept only for a host where sudo is allowed:
 
 ```sh
 V=$(~/omega-standing/bin/stage)
