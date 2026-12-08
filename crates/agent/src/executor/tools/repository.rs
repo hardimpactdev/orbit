@@ -27,7 +27,6 @@ const MAX_KEY_BYTES: u64 = 1024 * 1024;
 
 /// One signed apt repository, as the Gateway records it.
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Repository {
     pub name: String,
     pub uris: Vec<String>,
@@ -42,7 +41,6 @@ pub struct Repository {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SigningKey {
     pub url: String,
     /// The primary key's fingerprint: 40 or 64 upper-case hex characters.
@@ -50,7 +48,6 @@ pub struct SigningKey {
 }
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Auth {
     pub login: String,
     pub password: String,

@@ -15,7 +15,6 @@ use super::net::Cidr;
 use super::peer_dns::{self, Policy};
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Hub {
     pub public_key: String,
     /// `host:port` the node reaches the hub at.
@@ -25,7 +24,6 @@ pub struct Hub {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Input {
     /// The node's WireGuard address with the subnet's prefix, such as `10.6.0.5/24`.
     pub address: Cidr,

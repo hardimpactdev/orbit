@@ -301,7 +301,6 @@ pub fn remove_action(ctx: &Context, params: &Value) -> Result<Value, String> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RepositoryInput {
     pub repository: Repository,
     /// The packages of the repository Orbit owns on this node.

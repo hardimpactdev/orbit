@@ -115,7 +115,6 @@ pub fn guard_rules(
 
 /// One server an Instance attached: its address and port.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub address: Ipv4Addr,
     pub port: u16,

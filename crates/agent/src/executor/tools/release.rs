@@ -35,7 +35,6 @@ const MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
 
 /// What the Gateway pins for one release Tool version.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ReleaseInput {
     /// The tarball (`.tar.gz`), `https` only.
     pub url: String,

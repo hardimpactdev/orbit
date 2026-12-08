@@ -8,7 +8,6 @@ use super::{Context, roles::access};
 
 /// Reverb's listener for Instances: its host name and the node's private address.
 #[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Listener {
     hostname: String,
     address: Ipv4Addr,

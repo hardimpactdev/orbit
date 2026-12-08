@@ -169,7 +169,6 @@ pub struct Target {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreateInput {
     #[serde(default)]
     pub instance_id: Option<u64>,

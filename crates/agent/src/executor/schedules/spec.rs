@@ -17,7 +17,6 @@ const CONTEXT: &str = "# X-Orbit-Execution-Context=";
 
 /// Who runs a Schedule, and where.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecutionContext {
     pub user: String,
     pub group: String,

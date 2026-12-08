@@ -12,7 +12,6 @@ const CONTAINED_CREDENTIAL: usize = 8;
 /// The merge names: the keys the clone owns, the keys it drops, and the default's connection keys whose values are
 /// credentials that must not reach the clone.
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Merge {
     own: Vec<String>,
     drop: Vec<String>,
@@ -25,7 +24,6 @@ pub(crate) struct Merge {
 
 /// The default's own hosts, and the clone's host that replaces them in the copied values.
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Hosts {
     #[serde(default)]
     from: Vec<String>,

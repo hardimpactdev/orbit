@@ -559,7 +559,6 @@ fn placed(params: &Value) -> Result<Placed, String> {
 
 /// One Schedule as the Gateway sends it.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Definition {
     pub schedule_id: String,
     /// The folder the command runs in, inside the workspace.
@@ -573,7 +572,6 @@ pub struct Definition {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CreateParams {
     instance_id: u64,
     schedule_id: String,

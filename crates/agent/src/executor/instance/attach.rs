@@ -57,7 +57,6 @@ struct Environment {
 
 /// Everything the Instance's attachments need it to reach, after the change.
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Access {
     #[serde(default)]
     endpoints: BTreeSet<access::Endpoint>,
@@ -67,7 +66,6 @@ pub(super) struct Access {
 
 /// One managed `/etc/hosts` line.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Host {
     address: Ipv4Addr,
     name: String,
@@ -219,7 +217,6 @@ fn edit_env(
 /// The database and WebSocket keys and network access sent on create and deploy. The agent applies them before steps
 /// and keeps them out of the seed.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Attachments {
     /// Keys to write. Their values are secrets.
     environment: Vec<Pair>,
@@ -533,14 +530,6 @@ mod tests {
             serde_json::from_value::<Access>(json!({"endpoints": [{"address": "::1", "port": 1}]}))
                 .is_err()
         );
-        assert!(serde_json::from_value::<Access>(json!({"paths": []})).is_err());
-        // The container trusts the Fleet Root CA its image carries; access names no authority.
-        assert!(
-            serde_json::from_value::<Access>(
-                json!({"trust": [{"name": "reverb", "certificate": "PEM"}]})
-            )
-            .is_err()
-        );
     }
 
     /// Detaching the last server empties the Instance's ACL and keeps it: a release or a copy may still name it, and the
@@ -620,17 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn params_check_members_and_values_stay_out_of_errors() {
-        // The order ignores a field it does not know; the access it grants refuses one.
-        assert!(
-            parse::<Params>(&json!({"instance_id": 1, "application": "/srv/workspace",
-            "environment": {"set": []}, "access": {}, "x": 1}))
-            .is_ok()
-        );
-        let err = parse::<Params>(&json!({"instance_id": 1, "application": "/srv/workspace",
-            "environment": {"set": []}, "access": {"x": 1}}))
-        .unwrap_err();
-        assert!(err.contains("unknown field"), "{err}");
+    fn values_stay_out_of_errors() {
         let ctx = crate::executor::tests::ctx();
         let err = connection_environment(
             &ctx,

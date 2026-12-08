@@ -9,7 +9,7 @@
 //! Ported from Orbit's `swamp/ansible/tasks/instance-container-phase.yml` (phases `container`, `workspace`, `processes`,
 //! `seed`, `start`, `probe`, `fetch`, `checkout`, `check`) and its deploy step skip (`.git/orbit-deploy-steps`).
 
-use std::time::Instant;
+use std::{fmt, time::Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -21,7 +21,6 @@ use crate::executor::progress;
 /// One of the Project's setup steps (`instance.create`) or dev deploy steps (`instance.deploy`), as the Gateway sends
 /// it. Its command may hold secrets: it never reaches a log, a progress report or an error.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Step {
     pub name: String,
     pub command: String,
@@ -40,14 +39,41 @@ fn required() -> bool {
     true
 }
 
-/// The exit code in a failed step's error (`... exited with <code>: ...`); none when the step ran past its deadline.
-pub fn exit_code(error: &str) -> Option<i32> {
-    let (_, rest) = error.split_once("exited with ")?;
-    rest.split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
+/// A step that exited unsuccessfully or could not return a command status.
+#[derive(Debug)]
+pub enum StepFailure {
+    Exit(i64),
+    Execution(String),
 }
+
+impl StepFailure {
+    /// Turns Incus's command status into the outcome of running a step.
+    pub(super) fn check_status(code: i64) -> Result<(), Self> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(Self::Exit(code))
+        }
+    }
+
+    fn exit_code(&self) -> Option<i64> {
+        match self {
+            Self::Exit(code) => Some(*code),
+            Self::Execution(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for StepFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exit(code) => write!(f, "command exited with status {code}"),
+            Self::Execution(error) => f.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for StepFailure {}
 
 /// How the workspace's `HEAD` relates to the commit to deploy, read in the node's mirror.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +153,7 @@ pub trait Machine {
         digest: Option<&str>,
         keep: &[String],
     ) -> Result<(), String>;
-    fn run_step(&mut self, step: &Step) -> Result<(), String>;
+    fn run_step(&mut self, step: &Step) -> Result<(), StepFailure>;
 
     /// Installs the Instance's Process units and removes the others. Answers the installed units.
     fn install_processes(&mut self) -> Result<Value, String>;
@@ -510,7 +536,7 @@ fn steps(
                 return Err(format!("step {} failed: {e}", step.name));
             }
             // A best-effort step that failed keeps no record, so the next deploy runs it again.
-            report.push(json!({"name": step.name, "state": "failed", "seconds": secs, "exit_code": exit_code(&e)}));
+            report.push(json!({"name": step.name, "state": "failed", "seconds": secs, "exit_code": e.exit_code()}));
             continue;
         }
         progress::report(&format!("step:{}", step.name), "done", Some(secs), None);
@@ -652,6 +678,7 @@ mod tests {
         steps_attached: Vec<bool>,
         github_configurations: usize,
         index_pending: bool,
+        step_exits: BTreeMap<String, i64>,
         /// Whether the attachments were in the container when each snapshot was taken.
         snapshots_attached: Vec<bool>,
         fail_at: Option<String>,
@@ -788,10 +815,11 @@ mod tests {
             };
             Ok(())
         }
-        fn run_step(&mut self, step: &Step) -> Result<(), String> {
-            self.call(&format!("step:{}", step.name))?;
+        fn run_step(&mut self, step: &Step) -> Result<(), StepFailure> {
+            self.call(&format!("step:{}", step.name))
+                .map_err(StepFailure::Execution)?;
             self.steps_attached.push(self.attached);
-            Ok(())
+            StepFailure::check_status(self.step_exits.remove(&step.name).unwrap_or(0))
         }
         fn install_processes(&mut self) -> Result<Value, String> {
             self.call("install_processes")?;
@@ -1521,23 +1549,31 @@ mod tests {
         let mut m = fresh();
         deployed(&mut m, &steps);
         m.origin = "c2".into();
-        m.fail_at = Some("step:migrate".into());
+        m.step_exits.insert("migrate".into(), 3);
         let out = deploy(&mut m, &deploy_plan(&steps)).unwrap();
         assert_eq!(out["deployed"], true);
         let migrate = &out["steps"].as_array().unwrap()[2];
         assert_eq!(migrate["state"], "failed");
-        assert_eq!(migrate["exit_code"], Value::Null);
+        assert_eq!(migrate["exit_code"], 3);
         assert!(!m.records.contains_key("migrate"));
         m.origin = "c3".into();
         let out = deploy(&mut m, &deploy_plan(&steps)).unwrap();
         assert_eq!(out["steps"].as_array().unwrap()[2]["exit_code"], 0);
-        steps[2].required = true;
         m.origin = "c4".into();
         m.fail_at = Some("step:migrate".into());
+        let out = deploy(&mut m, &deploy_plan(&steps)).unwrap();
+        assert_eq!(
+            out["steps"].as_array().unwrap()[2]["exit_code"],
+            Value::Null
+        );
+        steps[2].required = true;
+        m.origin = "c5".into();
+        m.step_exits.insert("migrate".into(), 3);
         let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
-        assert!(err.starts_with("steps: step migrate failed"), "{err}");
-        assert_eq!(exit_code("runuser exited with 3: boom"), Some(3));
-        assert_eq!(exit_code("runuser did not finish within 70s"), None);
+        assert_eq!(
+            err,
+            "steps: step migrate failed: command exited with status 3"
+        );
     }
 
     /// A required setup step that fails reports `failed` before the action ends, so its phase never stays `running`.

@@ -8,7 +8,7 @@ use orbit_git::{Answer, Worktree};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::phases::{self, Machine, Relation, Step, Workspace};
+use super::phases::{self, Machine, Relation, Step, StepFailure, Workspace};
 use super::render::{self, Names, Web};
 use super::transfer::{SeedArchive, import_seed_archive, prepare_seed};
 use super::{
@@ -1060,7 +1060,7 @@ impl Machine for Container<'_> {
         }
     }
 
-    fn run_step(&mut self, step: &Step) -> Result<(), String> {
+    fn run_step(&mut self, step: &Step) -> Result<(), StepFailure> {
         let argv = step_argv(
             self.id,
             &self.instance_name,
@@ -1079,12 +1079,8 @@ impl Machine for Container<'_> {
             std::time::Instant::now() + std::time::Duration::from_secs(step.timeout_seconds + 30);
         let done = orbit_incus::Local::default()
             .exec(&self.project, &self.name, &command, deadline)
-            .map_err(|error| error.code)?;
-        if done.code == 0 {
-            Ok(())
-        } else {
-            Err(format!("command exited with status {}", done.code))
-        }
+            .map_err(|error| StepFailure::Execution(error.code.into()))?;
+        StepFailure::check_status(done.code)
     }
 
     fn install_processes(&mut self) -> Result<Value, String> {
@@ -1291,6 +1287,37 @@ mod tests {
     use std::sync::{Arc, Barrier, Mutex};
     use std::time::Duration;
 
+    #[test]
+    fn create_order_accepts_additive_nested_fields() {
+        let params = json!({
+            "instance_id": 3,
+            "instance_name": "default",
+            "repository_url": "https://example.com/shop",
+            "application": "/srv/workspace",
+            "environment": {
+                "content": "",
+                "merge": {
+                    "own": [], "drop": [], "guard": [], "extra": true,
+                    "hosts": {"from": [], "extra": true},
+                },
+            },
+            "steps": [{"name": "setup", "command": "true", "timeout_seconds": 30, "extra": true}],
+            "web": {"application": "/srv/workspace", "extra": true},
+            "attachments": {
+                "environment": [], "extra": true,
+                "access": {
+                    "endpoints": [{"address": "10.0.0.1", "port": 443, "extra": true}],
+                    "hosts": [{"address": "10.0.0.1", "name": "reverb.orbit", "extra": true}],
+                    "extra": true,
+                },
+            },
+            "conn": {"listen": "10.0.0.7", "port": 8081, "label": "default.shop", "title": "Shop"},
+        });
+        let order: CreateParams = parse(&params).unwrap();
+        assert_eq!(order.steps[0].name, "setup");
+        order.attachments.unwrap().check().unwrap();
+    }
+
     fn run_git(at: &Path, args: &[&str]) -> String {
         let out = Command::new("/usr/bin/git")
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
@@ -1450,7 +1477,7 @@ mod tests {
         ) -> Result<(), String> {
             Ok(())
         }
-        fn run_step(&mut self, _step: &Step) -> Result<(), String> {
+        fn run_step(&mut self, _step: &Step) -> Result<(), StepFailure> {
             Ok(())
         }
         fn install_processes(&mut self) -> Result<Value, String> {

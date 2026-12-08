@@ -21,7 +21,6 @@ use super::net::{Cidr, valid_name};
 
 /// One peer of the hub: a node (prod nodes included) or another WireGuard member.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Peer {
     /// The node's name; a comment in the hub file.
     pub name: String,
@@ -31,7 +30,6 @@ pub struct Peer {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Input {
     /// The hub's own address with the VPN subnet, such as `10.6.0.1/24`.
     pub address: Cidr,

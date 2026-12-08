@@ -56,7 +56,6 @@ const LOGS_SECONDS: u64 = 30;
 
 /// A docker Process as `process.create` and `process.update` name it.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DockerInput {
     pub process_id: u64,
     pub name: String,

@@ -16,7 +16,6 @@ use super::net::valid_domain;
 pub const MAX_DOMAINS: usize = 512;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Policy {
     /// The private DNS server: the hub's WireGuard address.
     pub server: IpAddr,
@@ -28,7 +27,6 @@ pub struct Policy {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Check {
     /// Must resolve through the WireGuard link, such as `gateway.orbit`.
     pub private: String,

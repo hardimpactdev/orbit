@@ -34,7 +34,6 @@ impl Names<'_> {
 /// The web server's settings: the web root and the application folder FrankenPHP starts in. A development Instance
 /// without a web root is a frontend app: FrankenPHP serves it from its dev server.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Web {
     #[serde(default)]
     pub root: Option<String>,

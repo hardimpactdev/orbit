@@ -800,7 +800,6 @@ struct DestroyParams {
 
 /// One teardown step, as the Gateway sends it.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TeardownStep {
     name: String,
     command: String,
@@ -809,7 +808,11 @@ struct TeardownStep {
 
 /// A teardown step failure as Orbit codes it: exit 124 is the step's deadline, 127 a command the container lacks.
 fn teardown_error(step: &str, error: &str) -> String {
-    match phases::exit_code(error) {
+    let status = error
+        .split_once("exited with ")
+        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|code| code.parse::<i32>().ok());
+    match status {
         Some(124) => {
             format!("command.deadline_exceeded: teardown step {step} ran past its timeout")
         }
@@ -962,6 +965,18 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destroy_order_accepts_additive_teardown_fields() {
+        let order: DestroyParams = parse(&json!({
+            "instance_id": 3,
+            "teardown_steps": [
+                {"name": "cleanup", "command": "true", "timeout_seconds": 30, "extra": true},
+            ],
+        }))
+        .unwrap();
+        check_teardown(&order.teardown_steps).unwrap();
+    }
 
     /// A feature copy's NIC names its own ACL, never its default's: the seed's NIC carries what the default attached.
     #[test]
@@ -1119,15 +1134,5 @@ mod tests {
                 .teardown_steps
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn params_ignore_unknown_members_but_steps_refuse_them() {
-        assert!(parse::<DestroyParams>(&json!({"instance_id": 1, "x": 1})).is_ok());
-        let err = parse::<DestroyParams>(&json!({"instance_id": 1, "teardown_steps": [
-            {"name": "a", "command": "true", "timeout_seconds": 5, "shell": "zsh"}
-        ]}))
-        .unwrap_err();
-        assert!(err.contains("unknown field"), "{err}");
     }
 }

@@ -25,7 +25,6 @@ use super::net::valid_domain;
 pub const TTL: u32 = 30;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Zone {
     #[serde(default)]
     pub records: BTreeMap<String, Ipv4Addr>,
