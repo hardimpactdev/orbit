@@ -2628,8 +2628,12 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
         assert_eq!(res["error"]["code"], "database.server_connection_managed");
         assert!(!res.to_string().contains("stored-secret"));
-        crate::api::tests::assert_operations_hold_none_of(&["stored-secret", "rotated-secret"])
-            .await;
+        let operations: Option<i64> = crate::db::sql("SELECT count(*) FROM operations")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap();
+        assert_eq!(operations, Some(0));
         assert_eq!(
             ddb::get_database("shop")
                 .await

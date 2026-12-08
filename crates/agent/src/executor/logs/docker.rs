@@ -418,7 +418,7 @@ mod tests {
                 "2026-09-25T10:15:03Z three"
             ]
         );
-        let request = &seen.lock().unwrap()[0];
+        let request = seen.lock().unwrap()[0].clone();
         assert!(request.contains("/containers/orbit-process-7-redis/logs?"));
         assert!(request.contains("tail=3"));
         let newest = read_tail(

@@ -171,9 +171,28 @@ async fn drop_mysql(admin: &session::Admin, plan: &Plan<'_>) -> Result<Value, St
             names.push(*db);
         }
     }
+    let mut scopes: Vec<_> = plan
+        .databases
+        .iter()
+        .map(|db| mysql::escape_grant_database(db))
+        .collect();
+    if let Some(prefix) = plan.test_prefix {
+        scopes.push(format!("{}%", mysql::escape_grant_database(prefix)));
+    }
     let mut users = Vec::new();
     for user in &plan.users {
         if mysql::account_exists(&mut conn, user).await? {
+            // A registered owner can have legitimate grants on other databases.
+            let grants: Vec<String> = sqlx::query_scalar(
+                "SELECT CAST(Db AS CHAR) FROM mysql.db WHERE User = ? AND Host = '%'",
+            )
+            .bind(user)
+            .fetch_all(&mut conn)
+            .await
+            .map_err(|_| "database.query_failed: failed to check MySQL login scopes")?;
+            if grants.iter().any(|grant| !scopes.contains(grant)) {
+                return Err(in_use(user));
+            }
             users.push((*user).to_owned());
         }
     }

@@ -193,6 +193,41 @@ fn sql_lifecycle(ctx: &Context, address: Ipv4Addr, driver: Driver) {
     params["root_password"] = json!(new_password);
     params["owner"] = params["username"].clone();
     params["users"] = json!([{"name": "wavereader", "replication": false}]);
+    if driver == Driver::Mysql {
+        let admin = session::Admin::new(address, server.port, &new_password);
+        session::block_on(async {
+            let mut conn = admin.my_connect("mysql").await?;
+            mysql::exec(&mut conn, "CREATE DATABASE sidecar".into()).await?;
+            mysql::exec(
+                &mut conn,
+                "GRANT SELECT ON sidecar.* TO 'waveowner'@'%'".into(),
+            )
+            .await
+        })
+        .unwrap()
+        .unwrap();
+        assert!(
+            destroy(ctx, &params)
+                .unwrap_err()
+                .starts_with("database.in_use")
+        );
+        assert_eq!(
+            read::read_json(&extra).expect("read after refused destroy")["row_count"],
+            1
+        );
+        session::block_on(async {
+            let mut conn = admin.my_connect("mysql").await?;
+            mysql::exec(
+                &mut conn,
+                "REVOKE SELECT ON sidecar.* FROM 'waveowner'@'%'".into(),
+            )
+            .await?;
+            mysql::exec(&mut conn, "DROP DATABASE sidecar".into()).await
+        })
+        .unwrap()
+        .unwrap();
+        println!("MySQL: protected a registered owner's grant on another database");
+    }
     assert_eq!(
         destroy(ctx, &params).expect("database destroy")["dropped"],
         true

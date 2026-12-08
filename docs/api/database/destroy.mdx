@@ -20,7 +20,7 @@ description: "Drop a managed PostgreSQL or MySQL database and its logins, or rem
   3. The Node verifies that the recorded owner holds each SQL database. It refuses to remove a database or test pool held by another owner.
   4. The Node removes the recorded databases and logins. A shared Instance owner stays available to its other connections.
      - **PostgreSQL.** Checks for active sessions, replication slots, prepared transactions, subscriptions and login dependencies outside the databases being removed. PostgreSQL also refuses a drop if a new connection opens before the drop runs.
-     - **MySQL.** Checks for active sessions on each schema. When the owner is shared, it revokes only the grants for the schemas and test pool that were removed.
+     - **MySQL.** Checks for active sessions on each schema and refuses to remove a login with grants on a schema outside the removal. When the owner is shared, it revokes only the grants for the schemas and test pool that were removed.
      - **Valkey.** Deletes the recorded user with `ACL DELUSER` and saves the updated ACL to the volume.
   5. On success, deletes the `database_connections` row (cascading `database_users` and expired `database_test_leases`) and marks the Operation `succeeded`. On failure, restores the previous status and marks the Operation `failed`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.

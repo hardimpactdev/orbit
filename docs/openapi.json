@@ -5295,7 +5295,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.server_connection_managed`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.server_connection_managed` or `operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {

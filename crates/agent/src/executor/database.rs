@@ -228,7 +228,10 @@ fn create_server(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 /// Removes the labelled container and keeps the data volume for a later create.
 pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let driver = session::driver(params)?;
+    let driver = params["driver"]
+        .as_str()
+        .and_then(Driver::parse)
+        .ok_or("params.driver must be pgsql, mysql or redis")?;
     let slug = str_param(params, "slug")?;
     if !valid_slug(slug) {
         return Err("params.slug is not a valid server slug".into());
