@@ -111,6 +111,12 @@ impl Settings {
         format!("{}/roles", self.state)
     }
 
+    /// Where the agent records Conn Server restarts a running session deferred, one empty file per container
+    /// (`<project>/<container>`), until a later refresh restarts the server.
+    pub fn conn_deferrals(&self) -> String {
+        format!("{}/conn-deferred", self.state)
+    }
+
     /// Where the agent persists Gateway-delivered [`orbit_proto::RoleSettings`] across restarts.
     pub fn role_settings_path(&self) -> String {
         format!("{}/role-settings.json", self.state)

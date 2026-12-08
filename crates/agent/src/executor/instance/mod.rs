@@ -733,7 +733,7 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
         mail::check(&project, &name, 20)?;
     }
     let restarted = if changed {
-        attach::refresh(&s.prefix, &project, &name, &p.application)?
+        attach::refresh(s, &project, &name, &p.application)?
     } else {
         Vec::new()
     };

@@ -157,13 +157,14 @@ fn wake_container(
         || {
             let s = &ctx.roles;
             let name = container_name(instance_id);
-            match egress::refresh_woken_container(&s.prefix, &project(s), &name) {
+            let deferrals = s.conn_deferrals();
+            match egress::refresh_woken_container(&s.prefix, &deferrals, &project(s), &name) {
                 Ok(true) => {
                     tracing::info!(container = %name, "egress NO_PROXY refreshed after wake")
                 }
                 // The manager is current, but a restart an earlier attach or converge deferred may still be due.
                 Ok(false) => {
-                    if let Err(error) = super::conn::refresh_proxy(&project(s), &name) {
+                    if let Err(error) = super::conn::refresh_proxy(&deferrals, &project(s), &name) {
                         tracing::warn!(container = %name, %error, "conn-server NO_PROXY refresh after wake failed");
                     }
                 }

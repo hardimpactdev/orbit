@@ -54,6 +54,9 @@ pub struct Facts {
     pub bridges: BTreeMap<String, BridgeFact>,
     /// Project default profile configs read from Incus, by project name.
     pub profiles: BTreeMap<String, BTreeMap<String, String>>,
+    /// Containers whose Conn Server restart a running session deferred, by project
+    /// ([`crate::executor::instance::conn::record_deferral`]).
+    pub conn_deferred: BTreeMap<String, BTreeSet<String>>,
     /// The clocks when the units were read, to compare file times with start times.
     pub clock: Clock,
 }
@@ -112,6 +115,7 @@ impl Facts {
         let mut tables: BTreeSet<&str> = BTreeSet::new();
         let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
         let mut projects: BTreeSet<&str> = BTreeSet::new();
+        let mut conn_deferred: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for step in plans.iter().flat_map(|steps| steps.iter()) {
             match step {
                 Step::Service { unit, .. }
@@ -124,6 +128,13 @@ impl Facts {
                     tables.insert(host.egress.table.as_str());
                     bridge_names.insert(host.bridge.as_str());
                     projects.insert(host.project.as_str());
+                    conn_deferred.insert(
+                        host.project.clone(),
+                        crate::executor::instance::conn::deferred(
+                            &host.conn_deferrals,
+                            &host.project,
+                        ),
+                    );
                 }
                 _ => {}
             }
@@ -148,6 +159,7 @@ impl Facts {
             nft_tables,
             bridges,
             profiles,
+            conn_deferred,
             clock: Clock::now(),
         }
     }
@@ -319,6 +331,10 @@ fn instance_host_drift(
     owner_group: &str,
 ) -> Vec<String> {
     let mut drifted = Vec::new();
+    // A Conn Server still runs with an old `NO_PROXY`: the role is not in sync until a converge restarts it.
+    for name in facts.conn_deferred.get(&host.project).into_iter().flatten() {
+        drifted.push(format!("conn-server {name} NO_PROXY deferred"));
+    }
     let bridge = facts.bridges.get(&host.bridge);
     let address = bridge.and_then(|b| b.address.as_deref());
     match (bridge, address) {
@@ -830,6 +846,43 @@ mod tests {
         let unit_dir_str = unit_dir.display().to_string();
         assert_eq!(
             instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),
+            Vec::<String>::new()
+        );
+
+        // 0. A Conn Server restart a session deferred keeps the role drifted until a refresh restarts it once idle.
+        let deferrals = dir.join("conn-deferred").display().to_string();
+        use crate::executor::instance::conn::{self, ProxyRefresh};
+        conn::record_deferral(
+            &deferrals,
+            &host.project,
+            "instance-7",
+            ProxyRefresh::Deferred,
+        )
+        .unwrap();
+        let mut deferred = healthy.clone();
+        deferred.conn_deferred = [(
+            host.project.clone(),
+            conn::deferred(&deferrals, &host.project),
+        )]
+        .into();
+        assert_eq!(
+            instance_host_drift(&host, &deferred, &unit_dir_str, &user, &group),
+            vec!["conn-server instance-7 NO_PROXY deferred".to_owned()]
+        );
+        conn::record_deferral(
+            &deferrals,
+            &host.project,
+            "instance-7",
+            ProxyRefresh::Restarted,
+        )
+        .unwrap();
+        deferred.conn_deferred = [(
+            host.project.clone(),
+            conn::deferred(&deferrals, &host.project),
+        )]
+        .into();
+        assert_eq!(
+            instance_host_drift(&host, &deferred, &unit_dir_str, &user, &group),
             Vec::<String>::new()
         );
 

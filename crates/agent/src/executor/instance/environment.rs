@@ -141,7 +141,7 @@ pub fn sync_environment(ctx: &Context, params: &Value) -> Result<Value, String> 
             &owner.mode,
             content,
         )?;
-        restarted = refresh(&s.prefix, &project, &name, &p.application)?;
+        restarted = refresh(s, &project, &name, &p.application)?;
         "changed"
     } else {
         "unchanged"

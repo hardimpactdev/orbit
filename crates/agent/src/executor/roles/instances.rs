@@ -22,6 +22,7 @@ use std::path::Path;
 use serde_json::json;
 
 use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime, script};
+use crate::executor::instance::conn;
 use runtime::Flavor;
 
 const INSTALL: &str = include_str!("../../../../../node/scripts/incus-install.sh");
@@ -391,6 +392,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         isolated: flavor == Flavor::Development,
         role_marks: s.role_marks(),
         postgres_port: s.postgres_port,
+        conn_deferrals: s.conn_deferrals(),
     })));
     steps.push(Step::InstanceImage(Box::new(ImageBuild::from_settings(
         s, flavor,
@@ -471,6 +473,9 @@ pub struct Host {
     pub role_marks: String,
     /// The node's PostgreSQL port, for admitting `database` when it was added before the container host.
     pub postgres_port: u16,
+    /// Where the agent records deferred Conn Server restarts ([`crate::executor::roles::Settings::conn_deferrals`]):
+    /// the drift check reports each, and converge retries it.
+    pub conn_deferrals: String,
 }
 
 /// A role's ufw rule on the node's Instance bridge, commented `<bridge>-<tag>`.
@@ -787,8 +792,17 @@ fn converge_existing_instances(host: &Host, gateway: &str) -> Result<bool, Strin
                 running,
             )
         },
-        |name| egress::refresh_container_units(&host.egress.prefix, &host.project, name).map(drop),
-        |name| crate::executor::instance::conn::refresh_proxy(&host.project, name).map(drop),
+        |name| {
+            egress::refresh_container_units(
+                &host.egress.prefix,
+                &host.conn_deferrals,
+                &host.project,
+                name,
+            )
+            .map(drop)
+        },
+        |name| conn::refresh_proxy(&host.conn_deferrals, &host.project, name).map(drop),
+        |running| conn::forget_deferrals_except(&host.conn_deferrals, &host.project, running),
     )
 }
 
@@ -837,7 +851,7 @@ fn converge_container_no_dns(
     clippy::too_many_arguments,
     reason = "test seam injecting Incus and guest I/O"
 )]
-fn converge_existing_instances_with<FNoDns, FAcl, FHosts, FApply, FRefresh, FConn>(
+fn converge_existing_instances_with<FNoDns, FAcl, FHosts, FApply, FRefresh, FConn, FForget>(
     items: &[serde_json::Value],
     host: &Host,
     gateway: &str,
@@ -847,6 +861,7 @@ fn converge_existing_instances_with<FNoDns, FAcl, FHosts, FApply, FRefresh, FCon
     mut apply_proxy: FApply,
     mut refresh_units: FRefresh,
     mut refresh_conn: FConn,
+    forget_deferrals: FForget,
 ) -> Result<bool, String>
 where
     FNoDns: FnMut(&str, bool) -> Result<bool, String>,
@@ -855,9 +870,11 @@ where
     FApply: FnMut(&str, &str, bool) -> Result<bool, String>,
     FRefresh: FnMut(&str) -> Result<(), String>,
     FConn: FnMut(&str) -> Result<(), String>,
+    FForget: FnOnce(&BTreeSet<&str>) -> Result<(), String>,
 {
     let mut changed = false;
     let mut failures = Vec::new();
+    let mut running_names = BTreeSet::new();
     for item in items {
         let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
             continue;
@@ -868,6 +885,9 @@ where
             continue;
         }
         let running = item.get("status").and_then(serde_json::Value::as_str) == Some("Running");
+        if running {
+            running_names.insert(name);
+        }
         match apply_no_dns(name, running) {
             Ok(true) => changed = true,
             Ok(false) => {}
@@ -941,6 +961,10 @@ where
                 failures.push(format!("{}/{name}: {err}", host.project));
             }
         }
+    }
+    // A deferral of a container that is gone or stopped has nothing left to restart.
+    if let Err(err) = forget_deferrals(&running_names) {
+        failures.push(format!("{}: {err}", host.project));
     }
     if !failures.is_empty() {
         return Err(format!(
@@ -2237,6 +2261,7 @@ esac
             isolated: true,
             role_marks: s.role_marks(),
             postgres_port: s.postgres_port,
+            conn_deferrals: s.conn_deferrals(),
         };
         let real = profile(&host, Some("http://10.253.0.1:3128"), false);
         // Every container sits behind the guard ACL with IPv4/MAC filtering and rejects what no rule allows.
@@ -2783,6 +2808,7 @@ esac
                 Ok(())
             },
             |name| panic!("{name}'s bypass changed: its unit refresh covers conn-server"),
+            |_| Ok(()),
         )
         .expect_err("read errors must fail the converge");
 
@@ -2842,6 +2868,7 @@ esac
                 Ok(())
             },
             |name| panic!("{name} is stopped: no conn-server to refresh"),
+            |_| Ok(()),
         )
         .expect("explicit missing ACL and /etc/hosts count as empty");
 
@@ -2894,6 +2921,14 @@ esac
                 } else {
                     Ok(())
                 }
+            },
+            |running| {
+                assert_eq!(
+                    running.iter().copied().collect::<Vec<_>>(),
+                    ["instance-7", "instance-9"],
+                    "only running containers keep a deferral"
+                );
+                Ok(())
             },
         )
         .expect_err("a failed conn-server refresh fails the converge");
@@ -2962,6 +2997,7 @@ esac
             },
             |_| panic!("a frozen container's units are not refreshed at converge"),
             |_| panic!("a frozen container's conn-server is not refreshed at converge"),
+            |_| Ok(()),
         )
         .unwrap();
         assert!(changed);

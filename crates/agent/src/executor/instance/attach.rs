@@ -243,9 +243,10 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
             &owner.mode,
             content,
         )?;
-        restarted = refresh(&s.prefix, &project, &name, &p.application)?;
+        restarted = refresh(s, &project, &name, &p.application)?;
     } else if reached.proxy {
-        restarted = egress::refresh_container_units(&s.prefix, &project, &name)?;
+        restarted =
+            egress::refresh_container_units(&s.prefix, &s.conn_deferrals(), &project, &name)?;
     }
     let mut environment = serde_json::to_value(&report).map_err(|e| e.to_string())?;
     environment["status"] = json!(if changed.is_some() {
@@ -408,14 +409,14 @@ fn converge_trust(
 /// Removes Laravel's cached configuration (what `config:clear` removes) and restarts the Instance's running units, as
 /// Orbit's refresh does after a changed `.env`. Answers the restarted units.
 pub(super) fn refresh(
-    prefix: &str,
+    s: &Settings,
     project: &str,
     name: &str,
     application: &str,
 ) -> Result<Vec<String>, String> {
     let cached = format!("{application}/bootstrap/cache/config.php");
     exec(project, name, 30, &["rm", "-f", "--", &cached])?;
-    egress::refresh_container_units(prefix, project, name)
+    egress::refresh_container_units(&s.prefix, &s.conn_deferrals(), project, name)
 }
 
 #[cfg(test)]

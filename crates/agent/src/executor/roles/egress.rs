@@ -226,7 +226,12 @@ pub fn dropin_no_proxy(dropin: &str) -> Option<&str> {
 /// After a wake, brings a container's systemd manager environment and active `<prefix>-*` units up to its egress proxy
 /// drop-in. A converge cannot `incus exec` in a frozen container, so it rewrites only the drop-in; unfreezing does not
 /// make systemd read it again (Orbit's wake-time checks in `instance-container-wake.sh`). Answers whether it refreshed.
-pub fn refresh_woken_container(prefix: &str, project: &str, name: &str) -> Result<bool, String> {
+pub fn refresh_woken_container(
+    prefix: &str,
+    deferrals: &str,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
     use crate::executor::instance::incus;
 
     let [(dropin_path, _), _] = container_proxy_files(prefix, "");
@@ -247,7 +252,7 @@ pub fn refresh_woken_container(prefix: &str, project: &str, name: &str) -> Resul
             )
             .map(drop)
         },
-        || refresh_container_units(prefix, project, name).map(drop),
+        || refresh_container_units(prefix, deferrals, project, name).map(drop),
     )
 }
 
@@ -291,6 +296,7 @@ pub(crate) fn manager_env_matches(show_environment: &str, no_proxy: &str) -> boo
 /// ([`crate::executor::instance::conn::refresh_proxy`]). Answers the restarted unit names.
 pub fn refresh_container_units(
     prefix: &str,
+    deferrals: &str,
     project: &str,
     name: &str,
 ) -> Result<Vec<String>, String> {
@@ -321,7 +327,7 @@ pub fn refresh_container_units(
         argv.extend(units.iter().map(String::as_str));
         incus::exec(project, name, 120, &argv)?;
     }
-    if conn::refresh_proxy(project, name)? == conn::ProxyRefresh::Restarted {
+    if conn::refresh_proxy(deferrals, project, name)? == conn::ProxyRefresh::Restarted {
         units.push(conn::UNIT.to_owned());
     }
     Ok(units)

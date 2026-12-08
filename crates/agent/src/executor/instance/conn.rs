@@ -311,13 +311,19 @@ pub(crate) fn refresh_proxy_with(
 /// Brings the running server to systemd's manager `NO_PROXY` / `no_proxy`. The server reads its environment once at
 /// start, and every session's tools, terminals and agents start from it, so an attachment that changes the bypass
 /// reaches them only after a restart. A restart ends everything in the unit, so it waits while a session runs anything
-/// there: the next attach, converge or wake retries it. Call it after the manager environment is current.
-pub(crate) fn refresh_proxy(project: &str, name: &str) -> Result<ProxyRefresh, String> {
+/// there: it records the deferral in `deferrals` ([`record_deferral`]), the role check reports it as drift, and the
+/// next converge, attach or wake retries it. Call it after the manager environment is current.
+pub(crate) fn refresh_proxy(
+    deferrals: &str,
+    project: &str,
+    name: &str,
+) -> Result<ProxyRefresh, String> {
     let outcome = refresh_proxy_with(
         || parse_probe(&exec(project, name, 30, &["sh", "-c", PROBE, "sh", UNIT])?),
         || exec(project, name, 30, &["systemctl", "show-environment"]),
         || exec(project, name, 60, &["systemctl", "try-restart", "--", UNIT]).map(drop),
     )?;
+    record_deferral(deferrals, project, name, outcome)?;
     match outcome {
         ProxyRefresh::Restarted => {
             tracing::info!(container = %name, "conn-server restarted for its new NO_PROXY");
@@ -331,6 +337,61 @@ pub(crate) fn refresh_proxy(project: &str, name: &str) -> Result<ProxyRefresh, S
         ProxyRefresh::NotRunning | ProxyRefresh::Current => {}
     }
     Ok(outcome)
+}
+
+/// The deferral record of `name` in `project`: an empty file under `deferrals` (`<state>/conn-deferred`).
+fn deferral_path(deferrals: &str, project: &str, name: &str) -> std::path::PathBuf {
+    std::path::Path::new(deferrals).join(project).join(name)
+}
+
+/// Records what [`refresh_proxy`] did: a [`ProxyRefresh::Deferred`] restart stays recorded until a later refresh finds
+/// the server current, restarts it, or finds it stopped (it reads the manager's value when it starts). Orbit records
+/// the same deferral and drops its roles digest, so the next converge retries.
+pub(crate) fn record_deferral(
+    deferrals: &str,
+    project: &str,
+    name: &str,
+    outcome: ProxyRefresh,
+) -> Result<(), String> {
+    let path = deferral_path(deferrals, project, name);
+    if outcome == ProxyRefresh::Deferred {
+        let parent = path.parent().expect("a deferral path has a parent");
+        std::fs::create_dir_all(parent).map_err(|e| format!("record {}: {e}", parent.display()))?;
+        return std::fs::write(&path, b"").map_err(|e| format!("record {}: {e}", path.display()));
+    }
+    forget(&path)
+}
+
+fn forget(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("forget {}: {e}", path.display())),
+    }
+}
+
+/// The containers of `project` whose Conn Server restart is deferred, by name.
+pub(crate) fn deferred(deferrals: &str, project: &str) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(std::path::Path::new(deferrals).join(project))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect()
+}
+
+/// Forgets the deferrals of containers in `project` that do not run now: a removed container has no server, and a
+/// stopped one reads the manager's current value when it starts.
+pub(crate) fn forget_deferrals_except(
+    deferrals: &str,
+    project: &str,
+    running: &std::collections::BTreeSet<&str>,
+) -> Result<(), String> {
+    for name in deferred(deferrals, project) {
+        if !running.contains(name.as_str()) {
+            forget(&deferral_path(deferrals, project, &name))?;
+        }
+    }
+    Ok(())
 }
 
 /// The pinned server in the container: unpacked once per version from the node's cached release, `current` pointing at
@@ -825,6 +886,39 @@ mod tests {
             || Ok(()),
         );
         assert_eq!(outcome, Ok(ProxyRefresh::Restarted));
+    }
+
+    #[test]
+    fn a_deferred_restart_stays_recorded_until_the_server_is_current_restarted_or_stopped() {
+        let dir = std::env::temp_dir().join(format!("conn-deferred-{}", uuid::Uuid::new_v4()));
+        let dir = dir.to_str().unwrap();
+        record_deferral(dir, "orbit", "instance-7", ProxyRefresh::Deferred).unwrap();
+        record_deferral(dir, "orbit", "instance-8", ProxyRefresh::Deferred).unwrap();
+        assert_eq!(
+            deferred(dir, "orbit").into_iter().collect::<Vec<_>>(),
+            ["instance-7", "instance-8"]
+        );
+        assert!(deferred(dir, "orbit-releases").is_empty());
+        // Still busy: still recorded.
+        record_deferral(dir, "orbit", "instance-7", ProxyRefresh::Deferred).unwrap();
+        record_deferral(dir, "orbit", "instance-8", ProxyRefresh::Restarted).unwrap();
+        assert_eq!(
+            deferred(dir, "orbit").into_iter().collect::<Vec<_>>(),
+            ["instance-7"]
+        );
+        for outcome in [ProxyRefresh::Current, ProxyRefresh::NotRunning] {
+            record_deferral(dir, "orbit", "instance-7", ProxyRefresh::Deferred).unwrap();
+            record_deferral(dir, "orbit", "instance-7", outcome).unwrap();
+            assert!(deferred(dir, "orbit").is_empty(), "{outcome:?}");
+        }
+        record_deferral(dir, "orbit", "instance-7", ProxyRefresh::Deferred).unwrap();
+        record_deferral(dir, "orbit", "instance-9", ProxyRefresh::Deferred).unwrap();
+        forget_deferrals_except(dir, "orbit", &["instance-9"].into()).unwrap();
+        assert_eq!(
+            deferred(dir, "orbit").into_iter().collect::<Vec<_>>(),
+            ["instance-9"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
