@@ -45,12 +45,26 @@ for arg in "$@"; do
 done
 
 # Resolve the login user's real home so workers running with an isolated temp HOME still share
-# the host's sccache binary, warm sccache cache, and ~/omega-builds -> ~/cargo-target mapping.
+# the host's toolchain, cargo registry, sccache binary/cache, and ~/omega-builds -> ~/cargo-target mapping.
 real_home="${HOME:-}"
 if command -v getent >/dev/null 2>&1; then
   passwd_home=$(getent passwd "$(id -u)" 2>/dev/null | awk -F: 'NR==1 {print $6}' || true)
   [ -n "$passwd_home" ] && real_home="$passwd_home"
 fi
+if [ -n "$real_home" ]; then
+  [ -d "$real_home/.cargo" ] && export CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}"
+  [ -d "$real_home/.rustup" ] && export RUSTUP_HOME="${RUSTUP_HOME:-$real_home/.rustup}"
+  if [ -d "$real_home/.cargo/bin" ]; then
+    export PATH="$real_home/.cargo/bin:${PATH:-}"
+  fi
+fi
+
+# Non-compiling commands like `cargo fmt` and `cargo metadata` need neither a build slot nor sccache.
+case "${1:-}" in
+  fmt | metadata)
+    exec cargo "$@"
+    ;;
+esac
 
 # When invoked inside ~/omega-builds/<task> without an explicit target dir, route into ~/cargo-target/<task>.
 if [ -z "${CARGO_TARGET_DIR:-}" ]; then
