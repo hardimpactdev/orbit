@@ -98,11 +98,13 @@ pub fn issue_node_key() -> (String, String) {
 
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts, heartbeats and observations, and receive replies on its
-/// own inbox. Nothing else: no other node's orders, no order publish, no stream changes.
+/// own inbox, write objects into its own out-bucket and ask the Gateway's object relay for its own in-bucket's objects
+/// ([`orbit_proto::object`]). Nothing else: no other node's orders or objects, no order publish, no stream changes, and
+/// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) {
     let orders = stream::orders(prefix);
     let consumer = stream::node_consumer(node);
-    let publish = vec![
+    let mut publish = vec![
         format!("$JS.API.CONSUMER.INFO.{orders}.{consumer}"),
         format!("$JS.API.CONSUMER.MSG.NEXT.{orders}.{consumer}"),
         format!("$JS.ACK.{orders}.{consumer}.>"),
@@ -114,6 +116,11 @@ pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) 
         subject::schedule_runs(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
+    publish.push(format!(
+        "$O.{}.>",
+        orbit_proto::object::out_bucket(prefix, node)
+    ));
+    publish.push(subject::object_read(prefix, node));
     let subscribe = vec![format!("{}.>", subject::inbox(node))];
     (publish, subscribe)
 }
@@ -391,6 +398,362 @@ mod tests {
         Keys::from_seed(SEED).unwrap()
     }
 
+    /// A `nats-server` with JetStream and the Gateway's auth callout, which admits the nodes in `nodes` (public key,
+    /// node). Its log is in `log`. Runs only when `ORBIT_TEST_NATS_SERVER` names a `nats-server` binary.
+    pub(crate) struct Live {
+        _server: tokio::process::Child,
+        pub url: String,
+        pub gateway: async_nats::Client,
+        pub log: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Live {
+        pub(crate) async fn start(nodes: &[(&str, &KeyPair)]) -> Option<Self> {
+            let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
+                eprintln!("ORBIT_TEST_NATS_SERVER is not set; skipping the nats-server run");
+                return None;
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let ports = dir.path().join("ports");
+            std::fs::create_dir(&ports).unwrap();
+            let log = dir.path().join("nats.log");
+            let quoted = |p: &std::path::Path| Value::from(p.to_string_lossy()).to_string();
+            let conf = dir.path().join("nats.conf");
+            std::fs::write(
+                &conf,
+                format!(
+                    "listen: \"127.0.0.1:-1\"\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {} }}\n{}",
+                    quoted(&ports),
+                    quoted(&log),
+                    quoted(&dir.path().join("js")),
+                    keys().server_config()
+                ),
+            )
+            .unwrap();
+            let server = tokio::process::Command::new(binary)
+                .arg("-c")
+                .arg(&conf)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let url = crate::bus::nats_test_url(&ports).await;
+            let mut gateway = None;
+            for _ in 0..50 {
+                if let Ok(c) = async_nats::ConnectOptions::with_nkey(keys().gateway_seed())
+                    .connect(&url)
+                    .await
+                {
+                    gateway = Some(c);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let gateway = gateway.expect("the Gateway connects to nats-server");
+            let known: std::collections::HashMap<String, String> = nodes
+                .iter()
+                .map(|(node, key)| (key.public_key(), (*node).to_owned()))
+                .collect();
+            let mut requests = gateway.subscribe(AUTH_SUBJECT).await.unwrap();
+            let answers = gateway.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = requests.next().await {
+                    let Some(reply) = msg.reply else { continue };
+                    let known = known.clone();
+                    let now = chrono::Utc::now().timestamp();
+                    if let Some(answer) = authorize(
+                        &keys(),
+                        "omega",
+                        "api-token",
+                        &msg.payload,
+                        now,
+                        async |k| known.get(&k).cloned(),
+                    )
+                    .await
+                    {
+                        let _ = answers.publish(reply, answer.into()).await;
+                    }
+                }
+            });
+            gateway.flush().await.unwrap();
+            Some(Self {
+                _server: server,
+                url,
+                gateway,
+                log,
+                _dir: dir,
+            })
+        }
+
+        /// A node's agent connection, as the agent makes it.
+        pub(crate) async fn node(&self, node: &str, key: &KeyPair) -> async_nats::Client {
+            async_nats::ConnectOptions::with_nkey(key.seed().unwrap())
+                .custom_inbox_prefix(subject::inbox(node))
+                .connect(&self.url)
+                .await
+                .unwrap()
+        }
+
+        /// The server's permission violations so far.
+        pub(crate) fn violations(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("Violation"))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    /// Makes `bucket` as the Gateway does.
+    async fn gateway_bucket(
+        live: &Live,
+        bucket: String,
+    ) -> async_nats::jetstream::object_store::ObjectStore {
+        crate::objects::bucket(&live.gateway, bucket).await.unwrap()
+    }
+
+    /// Reads object `name` from node `node`'s in-bucket through the relay, as the agent does.
+    async fn relay_read(
+        client: &async_nats::Client,
+        node: &str,
+        name: &str,
+    ) -> Result<Vec<u8>, orbit_proto::object::ReadError> {
+        let mut reader = orbit_proto::object::Reader::new(client.clone(), "omega", node, name);
+        let mut out = Vec::new();
+        while let Some(chunk) = reader.next().await? {
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
+    /// Through a real `nats-server` with the callout and the object relay: node A writes an export into its out-bucket,
+    /// the Gateway checks it and hands it to node B's in-bucket, and B reads it back through the relay, several chunks
+    /// long, without one permission violation. A database dump the Gateway stores for B reads the same way.
+    #[tokio::test]
+    async fn an_export_goes_from_one_node_to_another_through_their_own_buckets() {
+        use orbit_proto::object;
+        let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+        let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
+            return;
+        };
+        tokio::spawn(crate::objects::serve(live.gateway.clone(), "omega".into()));
+        let out_a = gateway_bucket(&live, object::out_bucket("omega", "a")).await;
+        let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
+        let export: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        let written = object::write(
+            &async_nats::jetstream::new(node_a.clone()),
+            &object::out_bucket("omega", "a"),
+            "transfer-0001",
+            &mut &export[..],
+            u64::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.bytes, export.len() as u64);
+        assert_eq!(
+            written.sha256,
+            Sha256::digest(&export)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        crate::objects::copy_to_node(
+            &live.gateway,
+            "omega",
+            &out_a,
+            true,
+            &object::out_bucket("omega", "a"),
+            "b",
+            "transfer-0001",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            relay_read(&node_b, "b", "transfer-0001").await.unwrap(),
+            export
+        );
+        crate::objects::put_in(
+            &live.gateway,
+            "omega",
+            "b",
+            "dump-0001.sql",
+            &mut &b"SELECT 1;"[..],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            relay_read(&node_b, "b", "dump-0001.sql").await.unwrap(),
+            b"SELECT 1;"
+        );
+        assert_eq!(
+            relay_read(&node_b, "b", "nothing-here").await,
+            Err(object::ReadError::Missing)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(live.violations(), Vec::<String>::new());
+        // Node A asks for B's objects: its relay subject names A, so the relay looks in A's in-bucket only.
+        assert_eq!(
+            relay_read(&node_a, "a", "transfer-0001").await,
+            Err(object::ReadError::Missing)
+        );
+        assert!(relay_read(&node_a, "b", "transfer-0001").await.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let violations = live.violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("omega.agent.b.object")),
+            "{violations:?}"
+        );
+    }
+
+    /// Through a real `nats-server` with the callout and the object relay: a node has no JetStream read API on any
+    /// bucket, not even its own, makes, changes or purges no bucket, cannot have stored bytes or a relay answer sent to
+    /// another node's subjects, and cannot make the Gateway follow metadata that names another bucket.
+    #[tokio::test]
+    async fn a_node_cannot_read_a_bucket_or_choose_where_stored_bytes_go() {
+        use orbit_proto::object;
+        use std::time::Duration;
+        let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
+        let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
+            return;
+        };
+        tokio::spawn(crate::objects::serve(live.gateway.clone(), "omega".into()));
+        let (out_a, in_a) = (
+            object::out_bucket("omega", "a"),
+            object::in_bucket("omega", "a"),
+        );
+        let out_store = gateway_bucket(&live, out_a.clone()).await;
+        gateway_bucket(&live, in_a.clone()).await;
+        crate::objects::put_in(
+            &live.gateway,
+            "omega",
+            "b",
+            "dump-0001.sql",
+            &mut &b"secret"[..],
+        )
+        .await
+        .unwrap();
+        crate::objects::put_in(
+            &live.gateway,
+            "omega",
+            "a",
+            "mine-0001",
+            &mut &b"FORGED-ORDER"[..],
+        )
+        .await
+        .unwrap();
+        let client = live.node("a", &a).await;
+        let quick = Duration::from_secs(1);
+        // A raw API request: Some(answer) when the server answered without an error.
+        let request = async |api: String, body: Value| {
+            let answer = tokio::time::timeout(quick, client.request(api, body.to_string().into()))
+                .await
+                .ok()?
+                .ok()?;
+            serde_json::from_slice::<Value>(&answer.payload)
+                .ok()
+                .filter(|v| v.get("error").is_none())
+        };
+        for bucket in [&out_a, &in_a, &object::in_bucket("omega", "b")] {
+            let stream = format!("OBJ_{bucket}");
+            for (api, body) in [
+                (format!("$JS.API.STREAM.INFO.{stream}"), json!({})),
+                (format!("$JS.API.DIRECT.GET.{stream}"), json!({"seq": 1})),
+                (
+                    format!("$JS.API.STREAM.MSG.GET.{stream}"),
+                    json!({"seq": 1}),
+                ),
+                (
+                    format!("$JS.API.CONSUMER.CREATE.{stream}"),
+                    json!({"stream_name": stream}),
+                ),
+                (format!("$JS.API.STREAM.PURGE.{stream}"), json!({})),
+                (format!("$JS.API.STREAM.DELETE.{stream}"), json!({})),
+                (
+                    format!("$JS.API.STREAM.UPDATE.{stream}"),
+                    json!({"name": stream}),
+                ),
+            ] {
+                assert_eq!(request(api.clone(), body).await, None, "{api}");
+            }
+        }
+        assert_eq!(
+            request(
+                "$JS.API.STREAM.CREATE.OBJ_omega-in-c".into(),
+                json!({"name": "OBJ_omega-in-c"})
+            )
+            .await,
+            None
+        );
+        // Stored bytes and relay answers never reach another node's subjects.
+        let mut orders = live
+            .gateway
+            .subscribe("omega.agent.b.orders")
+            .await
+            .unwrap();
+        live.gateway.flush().await.unwrap();
+        let ask = serde_json::to_vec(&object::ReadRequest {
+            name: "mine-0001".into(),
+            after: 0,
+        })
+        .unwrap();
+        client
+            .publish_with_reply(
+                subject::object_read("omega", "a"),
+                "omega.agent.b.orders",
+                ask.into(),
+            )
+            .await
+            .unwrap();
+        client
+            .publish_with_reply(
+                format!("$JS.API.DIRECT.GET.OBJ_{in_a}"),
+                "omega.agent.b.orders",
+                json!({"seq": 1}).to_string().into(),
+            )
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), orders.next())
+                .await
+                .is_err(),
+            "stored bytes reached another node's orders"
+        );
+        // Metadata that links to node B's in-bucket: the Gateway refuses to copy it.
+        let js = async_nats::jetstream::new(client.clone());
+        let mut forged =
+            serde_json::to_value(out_store.put("forge-0001", &mut &b"x"[..]).await.unwrap())
+                .unwrap();
+        forged["nuid"] = json!("forge-0001");
+        forged["options"] =
+            json!({"link": {"bucket": object::in_bucket("omega", "b"), "name": "dump-0001.sql"}});
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Nats-Rollup", "sub");
+        js.publish_with_headers(
+            object::meta_subject(&out_a, "forge-0001"),
+            headers,
+            forged.to_string().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        let copied = crate::objects::copy_to_node(
+            &live.gateway,
+            "omega",
+            &out_store,
+            true,
+            &out_a,
+            "c",
+            "forge-0001",
+        )
+        .await;
+        assert!(copied.unwrap_err().starts_with("object.refused"));
+    }
+
     /// An authorization request as `nats-server` sends it.
     fn auth_request(opts: Value, nonce: &str) -> Vec<u8> {
         let server = KeyPair::new_server();
@@ -487,11 +850,19 @@ mod tests {
             assert!(!subject.starts_with("$JS.API.STREAM"), "{subject}");
         }
         assert!(
-            publish
-                .iter()
-                .all(|s| s.starts_with("$JS.") || s.starts_with("omega.")),
+            publish.iter().all(|s| s.starts_with("$JS.")
+                || s.starts_with("omega.")
+                || s == "$O.omega-out-a.>"),
             "{publish:?}"
         );
+        // Objects: write into its own out-bucket and ask the relay; no JetStream read API on any bucket.
+        assert!(publish.contains(&"$O.omega-out-a.>".to_owned()));
+        assert!(publish.contains(&"omega.agent.a.object".to_owned()));
+        for subject in &publish {
+            assert!(!subject.contains("OBJ_"), "{subject}");
+            assert!(!subject.contains("DIRECT"), "{subject}");
+            assert!(!subject.contains("-in-"), "{subject}");
+        }
     }
 
     #[tokio::test]

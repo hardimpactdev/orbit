@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub mod caddyfile;
 pub mod docker;
 pub mod health_check;
+pub mod object;
 pub mod role_settings;
 pub mod seal;
 pub mod state;
@@ -252,6 +253,11 @@ pub mod feature {
     /// A docker `process.update` `previous_health_check`: verify a restored container with its own check.
     pub const DOCKER_PREVIOUS_HEALTH_CHECK: &str = "process.docker.previous_health_check";
 
+    /// Objects through the node's own buckets ([`crate::object`]): `instance.transfer_export` takes `bucket`, its
+    /// out-bucket; `instance.transfer_import`, a `seed_archive` and a database dump are read through the Gateway's
+    /// object relay.
+    pub const OBJECT_NODE_BUCKETS: &str = "object.node_buckets";
+
     /// Every feature this build of the agent takes.
     pub const ALL: &[&str] = &[
         WAKE_HOLD_MARKER,
@@ -266,6 +272,7 @@ pub mod feature {
         DEPENDENT_FLAVOR,
         PROCESS_UNSET_ENVIRONMENT,
         DOCKER_PREVIOUS_HEALTH_CHECK,
+        OBJECT_NODE_BUCKETS,
     ];
 }
 
@@ -736,9 +743,24 @@ pub mod subject {
         format!("{prefix}.logs.{node}.{stream}")
     }
 
-    /// `<prefix>-transfers`: the JetStream object store bucket that carries Instance exports between nodes.
-    pub fn transfer_bucket(prefix: &str) -> String {
-        format!("{prefix}-transfers")
+    /// `<prefix>.agent.<node>.object`: the node's requests to the Gateway's object relay, one
+    /// [`super::object::ReadRequest`] each. The Gateway answers only on the node's own inbox.
+    pub fn object_read(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.object")
+    }
+
+    /// Wildcard that matches every node's object relay requests.
+    pub fn object_read_all(prefix: &str) -> String {
+        format!("{prefix}.agent.*.object")
+    }
+
+    /// The node an object relay subject names, or None when the subject is not one.
+    pub fn object_read_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
+        subject
+            .strip_prefix(prefix)?
+            .strip_prefix(".agent.")?
+            .strip_suffix(".object")
+            .filter(|node| super::is_subject_token(node))
     }
 }
 
@@ -1021,7 +1043,19 @@ mod tests {
             subject::log_stream("omega", "beast", "3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"),
             "omega.logs.beast.3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"
         );
-        assert_eq!(subject::transfer_bucket("omega"), "omega-transfers");
+        assert_eq!(
+            subject::object_read("omega", "beast"),
+            "omega.agent.beast.object"
+        );
+        assert_eq!(subject::object_read_all("omega"), "omega.agent.*.object");
+        assert_eq!(
+            subject::object_read_node("omega", "omega.agent.beast.object"),
+            Some("beast")
+        );
+        assert_eq!(
+            subject::object_read_node("omega", "omega.agent.a.b.object"),
+            None
+        );
         assert_eq!(subject::inbox("beast"), "_INBOX.beast");
     }
 

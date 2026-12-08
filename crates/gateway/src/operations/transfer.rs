@@ -1,7 +1,9 @@
 //! `instance.transfer`: moves a development Instance's container to another app-dev node (Orbit's `instance:transfer`
 //! chart, with Swamp replaced by NATS; ported from `gw:families/instance/transfer.rs`'s step order).
 //!
-//! 1. `instance.transfer_export` on the source: the container stops and its export goes into the transfer bucket.
+//! 1. `instance.transfer_export` on the source: the container stops and its export goes into the source's out-bucket.
+//!    The Gateway checks it, copies it into the destination's in-bucket and deletes the source's copy
+//!    ([`crate::objects`]): no node reads another node's objects.
 //! 2. `instance.transfer_import` on the destination: the export becomes a started container there.
 //! 3. `instance.connection_environment` on the destination: re-renders `.env` and network access (ACL, `/etc/hosts`,
 //!    CA trust) for the destination node (`php:NativeInstanceTransferIntent.php:33-52`).
@@ -33,6 +35,7 @@ pub const TRANSFER: &str = "instance.transfer";
 
 // Operation step keys recorded in `operation_steps`.
 const STEP_EXPORT: &str = "forward.export";
+const STEP_COPY: &str = "forward.copy";
 const STEP_IMPORT: &str = "forward.import";
 const STEP_ENVIRONMENT: &str = "forward.environment";
 const STEP_WAKE: &str = "forward.wake";
@@ -54,7 +57,7 @@ pub struct Plan {
     pub instance_id: i64,
     pub source: String,
     pub destination: String,
-    /// The transfer bucket's object name: the Operation id.
+    /// The export's object name in the nodes' buckets: the Operation id.
     pub transfer: String,
     /// The container and address on the source, to record again after a failure.
     pub container: String,
@@ -160,18 +163,27 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
         None => {
             require_online(state, &plan.source).await?;
             require_online(state, &plan.destination).await?;
+            crate::objects::ensure_out_bucket(state, &plan.source).await?;
             let out = send_step(
                 state,
                 &plan.source,
                 action::INSTANCE_TRANSFER_EXPORT,
                 "export",
-                json!({"instance_id": id, "transfer": plan.transfer}),
+                json!({"instance_id": id, "transfer": plan.transfer,
+                    "bucket": orbit_proto::object::out_bucket(&state.subject_prefix, &plan.source)}),
             )
             .await?;
             record_step(STEP_EXPORT, &out).await?;
             out
         }
     };
+    if load_step(STEP_COPY).await?.is_none() {
+        let from = crate::objects::Source::Out(&plan.source);
+        crate::objects::hand_over(state, from, &plan.destination, &plan.transfer)
+            .await
+            .map_err(|e| format!("instance.transfer_send_failed: {e}"))?;
+        record_step(STEP_COPY, &json!({})).await?;
+    }
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {
@@ -197,6 +209,9 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             )
             .await?;
             record_step(STEP_IMPORT, &out).await?;
+            // The destination imported the export: it leaves the destination's in-bucket.
+            let imported = crate::objects::Place::In(&plan.destination);
+            crate::objects::delete(state, imported, &plan.transfer).await;
             out
         }
     };
@@ -373,6 +388,13 @@ async fn roll_back(
             record_step(STEP_ROLLBACK_CONVERGE_SOURCE, &json!({})).await?;
         }
     }
+    // The export leaves both nodes' buckets.
+    let (destination, source) = (
+        crate::objects::Place::In(&plan.destination),
+        crate::objects::Place::Out(&plan.source),
+    );
+    crate::objects::delete(state, destination, &plan.transfer).await;
+    crate::objects::delete(state, source, &plan.transfer).await;
     if imported && load_step(STEP_ROLLBACK_DESTROY).await?.is_none() {
         send_step(
             state,

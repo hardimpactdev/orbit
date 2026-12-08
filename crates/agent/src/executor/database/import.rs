@@ -29,7 +29,6 @@ use sha2::{Digest, Sha256};
 use sqlx::mysql::{MySqlConnection, MySqlDatabaseError};
 use sqlx::postgres::PgConnection;
 use sqlx::{AssertSqlSafe, Connection as _};
-use tokio::io::AsyncReadExt as _;
 use zeroize::Zeroize as _;
 
 use super::super::roles::database::Driver;
@@ -55,12 +54,12 @@ const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 const PG_CAP: usize = 256 * 1024 * 1024;
 /// How many object chunks wait between the download and the load.
 const CHUNKS: usize = 16;
-const CHUNK: usize = 1 << 20;
 /// How long the object stream may send no chunk before the load stops: the load reads it on its own thread, where the
 /// load's deadline cannot interrupt a wait.
 const STALL: Duration = Duration::from_secs(60);
 
-/// Where the Gateway put the dump: an object in a JetStream object store, its size and its SHA-256 (hex).
+/// Where the Gateway put the dump: an object in this node's in-bucket (`bucket`, which the agent reads only through the
+/// Gateway's object relay), its size and its SHA-256 (hex).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DumpObject {
@@ -167,7 +166,7 @@ fn valid_key(key: &str) -> bool {
 
 /// A JetStream bucket name.
 fn valid_bucket(bucket: &str) -> bool {
-    (1..=64).contains(&bucket.len())
+    (1..=127).contains(&bucket.len())
         && bucket
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -257,10 +256,14 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
         "params must hold import, address, database, username, password and dump".to_string()
     })?;
     let driver = check(&input)?;
-    let nats = ctx
-        .nats
-        .clone()
-        .ok_or("the agent has no NATS connection for the dump")?;
+    let source = DumpSource {
+        nats: ctx
+            .nats
+            .clone()
+            .ok_or("the agent has no NATS connection for the dump")?,
+        prefix: ctx.subject_prefix.clone(),
+        node: ctx.node.clone(),
+    };
     let dir = state_dir(ctx);
     if LOADS
         .lock()
@@ -297,7 +300,7 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
     let spawned = std::thread::Builder::new()
         .name("database-import".to_owned())
         .spawn(move || {
-            let answer = run_load(&input, target, &nats, &sender, &worker);
+            let answer = run_load(&input, target, &source, &sender, &worker);
             record(&dir, &thread_key, &worker, &answer);
         });
     if spawned.is_err() {
@@ -455,53 +458,56 @@ impl Read for ObjectReader {
     }
 }
 
-/// Opens the object on the agent's runtime and streams it from a thread of its own. Answers once the object is open
-/// and its size is the admitted one. The reader waits for no chunk past `deadline`.
+/// Where the dump comes from: this node's in-bucket, read through the Gateway's object relay as this node.
+struct DumpSource {
+    nats: Nats,
+    prefix: String,
+    node: String,
+}
+
+/// Opens the object through the Gateway's object relay on the agent's runtime and streams it from a thread of its own.
+/// Answers once the relay answered with the first chunk. The reader checks the admitted size and SHA-256 and waits for
+/// no chunk past `deadline`.
 fn open_object(
-    nats: &Nats,
+    source: &DumpSource,
     dump: &DumpObject,
     deadline: Instant,
 ) -> Result<(ObjectReader, Arc<AtomicU64>), ()> {
     let (opened, open_result) = mpsc::channel();
     let (sender, chunks) = mpsc::sync_channel(CHUNKS);
-    let client = nats.client.clone();
-    let runtime = nats.runtime.clone();
-    let (bucket, name, size) = (dump.bucket.clone(), dump.name.clone(), dump.size);
+    let client = source.nats.client.clone();
+    let runtime = source.nats.runtime.clone();
+    let (prefix, node, name) = (
+        source.prefix.clone(),
+        source.node.clone(),
+        dump.name.clone(),
+    );
     std::thread::Builder::new()
         .name("database-dump".to_owned())
         .spawn(move || {
             runtime.block_on(async move {
-                let open = async {
-                    let store = async_nats::jetstream::new(client)
-                        .get_object_store(&bucket)
-                        .await
-                        .ok()?;
-                    let object = store.get(&name).await.ok()?;
-                    (object.info.size as u64 == size).then_some(object)
-                };
-                let Ok(Some(mut object)) = tokio::time::timeout(CHECK, open).await else {
+                let mut reader = orbit_proto::object::Reader::new(client, &prefix, &node, &name);
+                let Ok(Ok(first)) = tokio::time::timeout(CHECK, reader.next()).await else {
                     let _ = opened.send(false);
                     return;
                 };
                 if opened.send(true).is_err() {
                     return;
                 }
+                let mut next = first;
                 loop {
-                    let mut chunk = vec![0u8; CHUNK];
-                    match tokio::time::timeout(STALL, object.read(&mut chunk)).await {
-                        Ok(Ok(0)) => return,
-                        Ok(Ok(n)) => {
-                            chunk.truncate(n);
-                            // A blocking send on this thread of its own; the load stops reading when it ends.
-                            if sender.send(Ok(chunk)).is_err() {
-                                return;
-                            }
-                        }
+                    let Some(chunk) = next else { return };
+                    // A blocking send on this thread of its own; the load stops reading when it ends.
+                    if sender.send(Ok(chunk.to_vec())).is_err() {
+                        return;
+                    }
+                    next = match tokio::time::timeout(STALL, reader.next()).await {
+                        Ok(Ok(chunk)) => chunk,
                         Ok(Err(_)) | Err(_) => {
                             let _ = sender.send(Err(()));
                             return;
                         }
-                    }
+                    };
                 }
             });
         })
@@ -817,7 +823,7 @@ async fn load_items(session: &mut Session, dump: &mut Dump) -> Result<(), Stop> 
 fn run_load(
     input: &StartInput,
     target: Target,
-    nats: &Nats,
+    source: &DumpSource,
     sender: &mpsc::Sender<Begin>,
     load: &Load,
 ) -> Answer {
@@ -851,7 +857,7 @@ fn run_load(
             return refuse(Answer::not_empty(before));
         }
         let deadline = load.hard.checked_sub(RECOUNT).unwrap_or(load.hard);
-        let Ok((object, read)) = open_object(nats, &input.dump, deadline) else {
+        let Ok((object, read)) = open_object(source, &input.dump, deadline) else {
             session.close().await;
             return refuse(file_refused());
         };

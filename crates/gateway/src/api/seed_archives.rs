@@ -1,12 +1,11 @@
 //! `POST /seed-archives`: takes a seed archive, an Incus export of a container that becomes a Project's default
-//! (`seed_archive` on `POST /instances`), and keeps it in the transfer object store, where the agent that creates the
-//! default reads it. The body is the archive itself; the answer is its name, SHA-256 and size. The archive leaves the
-//! store once a create imported it, or after a day.
+//! (`seed_archive` on `POST /instances`), and keeps it in the Gateway's own `<prefix>-seed-archives` bucket, which no
+//! node may read. The create copies it into its node's own bucket ([`crate::objects`]), where that node's agent reads
+//! it. The body is the archive itself; the answer is its name, SHA-256 and size. The archive leaves the store once a
+//! create imported it, or after a day.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use async_nats::jetstream::{self, object_store};
 use axum::{body::Body, http::StatusCode, response::IntoResponse, response::Response};
 use futures::StreamExt as _;
 use laravel::{container::Inject, routing::Router};
@@ -17,9 +16,6 @@ use tokio_util::io::StreamReader;
 use super::{ApiError, ApiResult, data};
 use crate::AppState;
 use crate::api::instances::SEED_ARCHIVE_LIMIT;
-
-/// An archive nobody imported leaves the store after a day, as an abandoned transfer does.
-const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub fn routes(route: &mut Router) {
     route.post("/seed-archives", upload);
@@ -46,24 +42,6 @@ impl Tally {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-async fn store(
-    client: &async_nats::Client,
-    name: String,
-) -> Result<object_store::ObjectStore, String> {
-    let js = jetstream::new(client.clone());
-    if let Ok(store) = js.get_object_store(&name).await {
-        return Ok(store);
-    }
-    js.create_object_store(object_store::Config {
-        bucket: name,
-        description: Some("Orbit Instance transfers".into()),
-        max_age: MAX_AGE,
-        ..Default::default()
-    })
-    .await
-    .map_err(|e| format!("transfer bucket: {e}"))
 }
 
 fn unavailable(e: &str) -> ApiError {
@@ -99,8 +77,8 @@ async fn upload(state: Inject<AppState>, body: Body) -> ApiResult<Response> {
     let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(first) }).chain(chunks);
     let mut reader = StreamReader::new(Box::pin(stream));
     let name = format!("seed-{}", uuid::Uuid::new_v4().simple());
-    let bucket = orbit_proto::subject::transfer_bucket(&state.subject_prefix);
-    let store = store(&state.nats, bucket)
+    let bucket = crate::objects::seed_archive_bucket(&state.subject_prefix);
+    let store = crate::objects::bucket(&state.nats, bucket)
         .await
         .map_err(|e| unavailable(&e))?;
     if let Err(e) = store.put(name.as_str(), &mut reader).await {

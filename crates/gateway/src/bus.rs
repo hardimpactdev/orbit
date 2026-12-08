@@ -357,6 +357,8 @@ pub mod fake {
         pending: Mutex<Vec<(String, super::Receipt)>>,
         /// Acts as an agent from before the optional order inputs ([`old_agent`]).
         old: AtomicBool,
+        /// Each object the Gateway moved between buckets, as `<from> -> <to>: <name>` ([`crate::objects`]).
+        objects: Mutex<Vec<String>>,
     }
 
     impl Agent {
@@ -373,7 +375,18 @@ pub mod fake {
                 resent: Mutex::default(),
                 pending: Mutex::default(),
                 old: AtomicBool::new(false),
+                objects: Mutex::default(),
             })
+        }
+
+        /// Records an object move between buckets in place of the object store.
+        pub fn object_moved(&self, entry: String) {
+            self.objects.lock().unwrap().push(entry);
+        }
+
+        /// The object moves so far, as [`Self::object_moved`] recorded them.
+        pub fn object_moves(&self) -> Vec<String> {
+            self.objects.lock().unwrap().clone()
         }
 
         /// Acts as an agent from before the optional order inputs: it names no feature in its heartbeat and refuses an
@@ -541,6 +554,7 @@ pub mod fake {
         const SLEEP: &[&str] = &["instance_id"];
         const CONVERGE: &[&str] = &["roles", "full", "settings"];
         const SYNC_ENVIRONMENT: &[&str] = &["instance_id", "application", "set", "replace"];
+        const TRANSFER_EXPORT: &[&str] = &["instance_id", "transfer"];
         const TRANSFER_IMPORT: &[&str] = &["instance_id", "transfer", "sha256", "bytes", "conn"];
         const LOGS: &[&str] = &["instance_id", "application", "lines"];
         const LOG_SOURCE: &[&str] = &["type", "instance_id", "application", "process_id", "name"];
@@ -581,6 +595,7 @@ pub mod fake {
                 action::INSTANCE_SLEEP => unknown(params, SLEEP),
                 action::NODE_CONVERGE => unknown(params, CONVERGE),
                 action::INSTANCE_SYNC_ENVIRONMENT => unknown(params, SYNC_ENVIRONMENT),
+                action::INSTANCE_TRANSFER_EXPORT => unknown(params, TRANSFER_EXPORT),
                 action::INSTANCE_TRANSFER_IMPORT => unknown(params, TRANSFER_IMPORT),
                 action::INSTANCE_LOGS => unknown(params, LOGS),
                 action::LOG_STREAMS_APPLY => {

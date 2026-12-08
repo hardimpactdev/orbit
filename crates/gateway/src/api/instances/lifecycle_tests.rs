@@ -274,6 +274,39 @@ async fn a_web_transfer_to_an_old_agent_is_refused(app: Application) {
     assert!(operations_of("instance.transfer").await.is_empty());
 }
 
+/// The export moves through both nodes' buckets, which an agent from before them cannot use: a transfer with such an
+/// agent on either node is refused before anything moves.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_transfer_with_an_old_agent_is_refused_for_the_object_buckets(app: Application) {
+    let s = state(&app).await;
+    s.bus.agent().unwrap().as_old_agent();
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "node.agent_outdated");
+    assert!(
+        res.to_string()
+            .contains(orbit_proto::feature::OBJECT_NODE_BUCKETS),
+        "{res}"
+    );
+    assert!(operations_of("instance.transfer").await.is_empty());
+    // An old agent refuses the export's `bucket`.
+    assert!(
+        crate::bus::fake::old_agent::refusal(
+            action::INSTANCE_TRANSFER_EXPORT,
+            &json!({"instance_id": 1, "transfer": "t", "bucket": "orbit-out-a"})
+        )
+        .is_some()
+    );
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn a_default_with_copies_does_not_transfer(app: Application) {
     let s = state(&app).await;
@@ -483,6 +516,23 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
         .position(|x| *x == ("b", action::INSTANCE_WAKE))
         .unwrap();
     assert!(import_at < env_at && env_at < wake_at, "{kinds:?}");
+    // The export goes into the source's out-bucket; the Gateway hands it to the destination's in-bucket, which the
+    // destination reads through the relay, and drops it there once imported.
+    let p = &s.subject_prefix;
+    let export_at = kinds
+        .iter()
+        .position(|x| *x == ("a", action::INSTANCE_TRANSFER_EXPORT))
+        .unwrap();
+    assert_eq!(runs[export_at].params["bucket"], format!("{p}-out-a"));
+    assert!(runs[import_at].params.get("bucket").is_none());
+    let transfer = runs[export_at].params["transfer"].as_str().unwrap();
+    assert_eq!(
+        agent.object_moves(),
+        vec![
+            format!("{p}-out-a -> {p}-in-b: {transfer}"),
+            format!("{p}-in-b -> deleted: {transfer}"),
+        ]
+    );
     // The wake on the destination keeps the address the import reported, not the source's.
     assert_eq!(runs[wake_at].params["address"], "10.253.1.20");
     // The destination writes its own gateway into FrankenPHP's configuration: the import names the web folders.
@@ -1093,6 +1143,15 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
             .find(|r| r.kind == action::INSTANCE_TRANSFER_RESTORE && r.params["transfer"] == name)
             .unwrap();
         assert_eq!(restore.params["address"], "10.253.0.20", "{name}");
+        // The export leaves both nodes' buckets.
+        let p = &s.subject_prefix;
+        let moves = agent.object_moves();
+        for gone in [
+            format!("{p}-in-b -> deleted: {name}"),
+            format!("{p}-out-a -> deleted: {name}"),
+        ] {
+            assert!(moves.contains(&gone), "{name}: {moves:?}");
+        }
         assert_eq!(
             idb::get(id).await.unwrap().unwrap().power,
             "awake",

@@ -59,7 +59,7 @@ pub struct Context {
     /// Names, ports and folders the role steps use.
     pub roles: roles::Settings,
     pub nats: Option<Nats>,
-    /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names the transfer bucket.
+    /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names this node's object buckets.
     pub subject_prefix: String,
     /// The node's live log streams.
     pub logs: logs::Hub,

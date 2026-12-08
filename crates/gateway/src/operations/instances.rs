@@ -496,6 +496,26 @@ pub(crate) fn web(i: &Instance, p: &Project) -> Value {
     )
 }
 
+/// Copies an uploaded seed archive from the Gateway's bucket into `node`'s in-bucket, where only that node reads it
+/// (through the object relay). The upload stays until the create succeeded, so a retry copies it again.
+async fn seed_archive_on_node(
+    state: &AppState,
+    node: &str,
+    archive: Value,
+) -> Result<Value, String> {
+    state
+        .features(node)
+        .require(orbit_proto::feature::OBJECT_NODE_BUCKETS)?;
+    let name = archive["name"]
+        .as_str()
+        .ok_or("seed_archive: no name")?
+        .to_owned();
+    crate::objects::hand_over(state, crate::objects::Source::SeedArchives, node, &name)
+        .await
+        .map_err(|e| format!("instance.seed_archive_missing: {e}"))?;
+    Ok(archive)
+}
+
 async fn create_phases(
     state: &AppState,
     id: i64,
@@ -532,6 +552,10 @@ async fn create_phases(
                     .await?
                     .map(|t| t.token);
             let conn = conn_params(&i, &p).await?;
+            let seed_archive = match seed_archive {
+                Some(archive) => Some(seed_archive_on_node(state, &i.node, archive).await?),
+                None => None,
+            };
             let plan = jobs::plan_instance_processes(&process_target(&i, &p, true).await?).await?;
             let params = json!({
                 "instance_id": i.id,
@@ -556,6 +580,11 @@ async fn create_phases(
                     return Err(e);
                 }
             };
+            // The node imported the seed archive: it leaves the node's in-bucket and the Gateway's bucket.
+            if let Some(name) = seed_archive.as_ref().and_then(|a| a["name"].as_str()) {
+                crate::objects::delete(state, crate::objects::Place::In(&i.node), name).await;
+                crate::objects::delete(state, crate::objects::Place::SeedArchives, name).await;
+            }
             let units = &made["started"];
             laravel::db::transaction(async |_| jobs::apply_instance_plan(&plan, units).await)
                 .await

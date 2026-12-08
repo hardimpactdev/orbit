@@ -81,6 +81,16 @@ async fn start(
                 "Import or store environment configuration before a transfer.",
             ));
         }
+        // The export moves through each node's own object bucket: both agents must take the bucket's name.
+        for node in [&i.node, &body.node] {
+            let features = state.features(node);
+            if !features.has(orbit_proto::feature::OBJECT_NODE_BUCKETS) {
+                return Err(ApiError::conflict(
+                    crate::heartbeats::AGENT_OUTDATED,
+                    features.outdated(orbit_proto::feature::OBJECT_NODE_BUCKETS),
+                ));
+            }
+        }
         // The destination rewrites the web server's files for its own bridge: its agent must take them.
         let project = db::projects::get_project_by_id(i.project_id)
             .await?

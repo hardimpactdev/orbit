@@ -1,6 +1,6 @@
 //! `database:import`: the caller uploads a PostgreSQL dump (`pg_dump` plain format, `.sql` or gzipped) as the request
-//! body; the Gateway streams it into the JetStream object store `<prefix>-database-dumps`, computing its SHA-256 and
-//! size as it goes, then starts `database.import` on the server's node and polls `database.import_read` until the
+//! body; the Gateway streams it into the server node's in-bucket `<prefix>-in-<node>` ([`crate::objects`]), which only
+//! that node reads (through the Gateway's object relay), computing its SHA-256 and size as it goes, then starts `database.import` on the server's node and polls `database.import_read` until the
 //! load ends. The object is deleted at the end, whatever the outcome.
 //!
 //! The Operation's result and error codes follow Orbit's `DatabaseImport::outcome`: success answers
@@ -17,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_nats::jetstream::{self, object_store};
 use axum::{
     body::{Body, Bytes},
     extract::Path,
@@ -53,8 +52,6 @@ const LOAD_BUDGET: Duration = Duration::from_secs(3600 + 120);
 pub(super) fn upload_timeout() -> Timeout {
     Timeout::after(Duration::from_secs(3600))
 }
-/// How long an object stays in the bucket when no import deletes it (a Gateway that stopped mid-import).
-const OBJECT_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
 /// One database record: its id and when it was made, so a record made again under the same id is another one.
 type Key = (i64, DateTime<Utc>);
@@ -88,27 +85,6 @@ impl Drop for Hold {
     fn drop(&mut self) {
         IMPORTING.lock().expect("importing").remove(&self.0);
     }
-}
-
-/// The bucket the Gateway puts dumps in.
-pub fn bucket(prefix: &str) -> String {
-    format!("{prefix}-database-dumps")
-}
-
-async fn store(state: &AppState) -> Result<object_store::ObjectStore, String> {
-    let js = jetstream::new(state.nats.clone());
-    let name = bucket(&state.subject_prefix);
-    if let Ok(store) = js.get_object_store(&name).await {
-        return Ok(store);
-    }
-    js.create_object_store(object_store::Config {
-        bucket: name,
-        description: Some("Orbit database dumps on their way to an import".into()),
-        max_age: OBJECT_MAX_AGE,
-        ..Default::default()
-    })
-    .await
-    .map_err(|e| format!("dump bucket: {e}"))
 }
 
 /// The request body as a reader that counts and hashes every byte it hands out and stops past [`DUMP_MAX`].
@@ -244,20 +220,29 @@ pub(super) async fn import(
     };
     let import = uuid::Uuid::new_v4().simple().to_string();
     let object = format!("{import}{}", if gzip { ".sql.gz" } else { ".sql" });
-    let store = store(&state).await.map_err(store_unavailable)?;
-    if let Err(err) = store.put(object.as_str(), &mut upload).await {
-        // A partial object may be left; it goes now, or with the bucket's age limit.
-        let _ = store.delete(&object).await;
+    // The agent reads the dump through the object relay: an older agent reads JetStream itself, which its NATS user
+    // may not.
+    let features = state.features(&server.node);
+    if !features.has(orbit_proto::feature::OBJECT_NODE_BUCKETS) {
+        return Err(ApiError::conflict(
+            crate::heartbeats::AGENT_OUTDATED,
+            features.outdated(orbit_proto::feature::OBJECT_NODE_BUCKETS),
+        ));
+    }
+    let bucket = orbit_proto::object::in_bucket(&state.subject_prefix, &server.node);
+    if let Err(err) = crate::objects::put_for_node(&state, &server.node, &object, &mut upload).await
+    {
+        // A partial object went with the failed put, or leaves with the bucket's age limit.
         return Err(if upload.too_large {
             too_large()
         } else if upload.failed {
             upload_failed()
         } else {
-            store_unavailable(err.to_string())
+            store_unavailable(err)
         });
     }
     let (size, sha256) = (upload.size, upload.sha256_hex());
-    let dump = json!({"bucket": bucket(&state.subject_prefix), "name": object, "size": size, "sha256": sha256});
+    let dump = json!({"bucket": bucket, "name": object, "size": size, "sha256": sha256});
     params["import"] = json!(import);
     params["dump"] = dump.clone();
     let input = json!({
@@ -275,12 +260,12 @@ pub(super) async fn import(
     {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = store.delete(&object).await;
+            crate::objects::delete(&state, crate::objects::Place::In(&server.node), &object).await;
             return Err(err);
         }
     };
     operations::run(&state, op.clone(), move |s| async move {
-        let res = job(s, node, hold, store, object, import, params).await;
+        let res = job(s, node, hold, object, import, params).await;
         drop(claim);
         res
     });
@@ -308,15 +293,12 @@ async fn job(
     state: AppState,
     node: String,
     hold: Hold,
-    store: object_store::ObjectStore,
     object: String,
     import: String,
     params: Value,
 ) -> JobResult {
     let res = load(&state, &node, &import, params).await;
-    if let Err(err) = store.delete(&object).await {
-        tracing::warn!(%err, %object, "delete database dump");
-    }
+    crate::objects::delete(&state, crate::objects::Place::In(&node), &object).await;
     drop(hold);
     res
 }
@@ -476,6 +458,24 @@ mod tests {
                 crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
             );
         })
+    }
+
+    /// The node reads the dump through the object relay, which an agent from before it does not: the import is refused
+    /// before the dump is stored.
+    #[laravel::test(app = flaky_reads_app)]
+    async fn an_import_to_an_old_agent_is_refused(app: Application) {
+        let s = state(&app).await;
+        super::super::sql::tests::active_database().await;
+        s.bus.agent().unwrap().as_old_agent();
+        let res = s
+            .app
+            .request(Method::POST, "/api/v1/database-connections/shop/import")
+            .token("t")
+            .body(&b"SELECT 1;"[..])
+            .await;
+        assert_eq!(res.status(), StatusCode::CONFLICT, "{}", res.text());
+        assert!(res.text().contains("node.agent_outdated"), "{}", res.text());
+        assert!(!busy(&ddb::get_database("shop").await.unwrap().unwrap()));
     }
 
     /// One failed read neither ends the import nor lets go of the load the agent still runs.

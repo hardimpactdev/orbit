@@ -3095,13 +3095,16 @@ dependencies = [
 name = "orbit-proto"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "crypto_box",
  "curve25519-dalek",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
  "uuid",
  "zeroize",
 ]

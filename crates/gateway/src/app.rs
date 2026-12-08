@@ -183,6 +183,14 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
                 std::process::exit(1);
             });
+            let (relay, prefix) = (state.nats.clone(), state.subject_prefix.to_string());
+            laravel::task::spawn(async move {
+                // Without the object relay no agent can read an object; systemd restarts the Gateway.
+                if let Err(err) = crate::objects::serve(relay, prefix).await {
+                    tracing::error!(%err, "object relay ended");
+                }
+                std::process::exit(1);
+            });
             let receipts = state
                 .bus
                 .setup()

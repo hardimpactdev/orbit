@@ -14,6 +14,7 @@ mod import;
 mod logs;
 mod mcp;
 mod nats_auth;
+mod objects;
 mod operations;
 mod presets;
 mod realtime;

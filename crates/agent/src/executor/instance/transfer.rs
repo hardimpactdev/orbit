@@ -4,8 +4,10 @@
 //! Orbit moved a host checkout: Swamp packed it on the source, copied the archive to its own node and on to the
 //! destination over pinned SSH, bound to its SHA-256 and size, and unpacked it there; container Instances were refused.
 //! Omega's Instances are containers, so the archive is the container's Incus export, and NATS carries it in place of
-//! Swamp: the source agent puts it into the JetStream object store bucket `<prefix>-transfers`, and the destination
-//! agent reads it back, checks the same SHA-256 and size, and imports it. The bytes never enter an action's answer.
+//! Swamp: the source agent writes it into its own out-bucket (`bucket`, publish only), the Gateway checks it and copies
+//! it into the destination's in-bucket, and the destination agent reads it back through the Gateway's object relay,
+//! checks the same SHA-256 and size, and imports it ([`orbit_proto::object`]). The bytes never enter an action's
+//! answer. The agent makes no bucket and reads none itself.
 //!
 //! The Gateway runs the flow: export on the source (the container stops; downtime starts), import on the destination,
 //! `instance.start` there (units with the destination's values), the Route moved to the destination, then
@@ -14,20 +16,15 @@
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use async_nats::jetstream::{self, object_store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt as _;
 
 use super::{Context, address, container_name, incus, parse, power_discard, project, settings};
 
 /// The largest export a transfer moves, as Orbit's archive relay allowed.
 const BYTE_LIMIT: u64 = 16 << 30;
-/// An abandoned object leaves the bucket after a day.
-const OBJECT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest an export, upload, download or import may take.
 const MOVE_SECONDS: u64 = 3600;
 
@@ -36,6 +33,8 @@ const MOVE_SECONDS: u64 = 3600;
 struct ExportParams {
     instance_id: u64,
     transfer: String,
+    /// This node's out-bucket, which the Gateway made.
+    bucket: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,29 +69,6 @@ fn archive(ctx: &Context, transfer: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{transfer}.tar.zst")))
 }
 
-fn bucket(ctx: &Context) -> String {
-    orbit_proto::subject::transfer_bucket(&ctx.subject_prefix)
-}
-
-/// The transfer bucket, made when it does not exist yet.
-async fn store(
-    client: &async_nats::Client,
-    name: String,
-) -> Result<object_store::ObjectStore, String> {
-    let js = jetstream::new(client.clone());
-    if let Ok(store) = js.get_object_store(&name).await {
-        return Ok(store);
-    }
-    js.create_object_store(object_store::Config {
-        bucket: name,
-        description: Some("Orbit Instance transfers".into()),
-        max_age: OBJECT_MAX_AGE,
-        ..Default::default()
-    })
-    .await
-    .map_err(|e| format!("transfer bucket: {e}"))
-}
-
 /// Brings the source container to Stopped for its export and drops the address its NIC reserves. A container that is
 /// not stopped wakes through the power path first: a Frozen one is restored and unfrozen under the power lock, its swap
 /// limits closed and its asleep marker removed, so nothing of its sleep goes into the export. Then it stops. The reserved
@@ -116,6 +92,9 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: ExportParams = parse(params)?;
     if !valid_transfer(&p.transfer) {
         return Err("params.transfer is 8 to 64 letters, digits, - or _".into());
+    }
+    if p.bucket != orbit_proto::object::out_bucket(&ctx.subject_prefix, &ctx.node) {
+        return Err("params.bucket is not this node's out-bucket".into());
     }
     let nats = ctx
         .nats
@@ -157,12 +136,11 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
             ));
         }
         nats.runtime.block_on(async {
-            let store = store(&nats.client, bucket(ctx)).await?;
             let mut reader = tokio::fs::File::open(&file)
                 .await
                 .map_err(|e| format!("open export: {e}"))?;
-            store
-                .put(p.transfer.as_str(), &mut reader)
+            let js = async_nats::jetstream::new(nats.client.clone());
+            orbit_proto::object::write(&js, &p.bucket, &p.transfer, &mut reader, BYTE_LIMIT)
                 .await
                 .map_err(|e| format!("instance.transfer_send_failed: {e}"))
         })?;
@@ -202,13 +180,9 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     let file_arg = file.to_string_lossy().into_owned();
     let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
     let result = (|| {
-        let (sha256, bytes) = nats.runtime.block_on(receive(
-            &nats.client,
-            bucket(ctx),
-            &p.transfer,
-            &file,
-            p.bytes,
-        ))?;
+        let (sha256, bytes) =
+            nats.runtime
+                .block_on(receive(ctx, &nats.client, &p.transfer, &file, p.bytes))?;
         if sha256 != p.sha256 || bytes != p.bytes {
             return Err("instance.transfer_archive_mismatch: the received export is not the one that was sent".into());
         }
@@ -252,7 +226,7 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
             Ok(address) => Ok(json!({"container": name, "address": address})),
             Err(e) => {
                 // What this import made goes, whichever step failed: the container (none existed before) and the
-                // Instance's ACL. The export stays in the bucket for a retry.
+                // Instance's ACL. The export stays in the in-bucket for a retry.
                 let _ = incus::ensure(
                     &project,
                     &name,
@@ -270,9 +244,6 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         }
     })();
     let _ = fs::remove_file(&file);
-    if result.is_ok() {
-        delete_object(ctx, &p.transfer);
-    }
     result
 }
 
@@ -305,19 +276,11 @@ pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> 
     // the asleep marker: the Gateway's rollback wake renders the stale units before it releases visitors.
     super::power::awake(ctx, p.instance_id, Some(&p.address), RESTORE_MARKER)?;
     let address = address(&project, &name)?;
-    if let Some(nats) = &ctx.nats {
-        let _ = nats.runtime.block_on(async {
-            store(&nats.client, bucket(ctx))
-                .await?
-                .delete(&p.transfer)
-                .await
-                .map_err(|e| e.to_string())
-        });
-    }
     Ok(json!({"container": name, "address": address}))
 }
 
-/// A seed archive: the export of a container that becomes a Project's default, read from the transfer bucket.
+/// A seed archive: the export of a container that becomes a Project's default, read through the Gateway's object relay
+/// from this node's in-bucket, where the Gateway copied it.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SeedArchive {
@@ -354,7 +317,7 @@ pub(super) fn foreign_devices(devices: &serde_json::Map<String, Value>) -> Vec<S
 /// Makes the stopped container `name` from a seed archive: receives it, checks its SHA-256 and size, imports it into
 /// the Instance pool, refuses one that carries a device other than its root disk, and gives it the project's profile,
 /// [`settings`] and a new ID map. The workspace mark of the old Instance goes, so the create checks out on its own.
-/// The archive leaves the bucket once imported.
+/// The Gateway drops the archive once the create succeeded.
 pub(super) fn import_seed_archive(
     ctx: &Context,
     project: &str,
@@ -370,8 +333,8 @@ pub(super) fn import_seed_archive(
     let file_arg = file.to_string_lossy().into_owned();
     let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
     let received = nats.runtime.block_on(receive(
+        ctx,
         &nats.client,
-        bucket(ctx),
         &archive.name,
         &file,
         archive.bytes,
@@ -397,7 +360,6 @@ pub(super) fn import_seed_archive(
         );
         return Err(e);
     }
-    delete_object(ctx, &archive.name);
     Ok("archive")
 }
 
@@ -464,54 +426,33 @@ fn shape_seed(ctx: &Context, project: &str, name: &str) -> Result<(), String> {
     )
 }
 
-fn delete_object(ctx: &Context, transfer: &str) {
-    if let Some(nats) = &ctx.nats {
-        let result = nats.runtime.block_on(async {
-            store(&nats.client, bucket(ctx))
-                .await?
-                .delete(transfer)
-                .await
-                .map_err(|e| e.to_string())
-        });
-        if let Err(err) = result {
-            tracing::warn!(%err, "transfer object delete failed; it expires in a day");
-        }
-    }
-}
-
-/// Reads object `transfer` into `file`, at most `limit` bytes, and returns its SHA-256 and size.
+/// Reads object `transfer` from this node's in-bucket through the Gateway's object relay into `file`, at most `limit`
+/// bytes, and returns its SHA-256 and size.
 async fn receive(
+    ctx: &Context,
     client: &async_nats::Client,
-    bucket: String,
     transfer: &str,
     file: &Path,
     limit: u64,
 ) -> Result<(String, u64), String> {
-    let store = store(client, bucket).await?;
-    let mut object = store
-        .get(transfer)
-        .await
-        .map_err(|e| format!("instance.transfer_receive_failed: {e}"))?;
+    let mut object =
+        orbit_proto::object::Reader::new(client.clone(), &ctx.subject_prefix, &ctx.node, transfer);
     let mut out = File::create(file).map_err(|e| format!("create {}: {e}", file.display()))?;
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
-    let mut buffer = vec![0u8; 256 * 1024];
-    loop {
-        let n = object
-            .read(&mut buffer)
-            .await
-            .map_err(|e| format!("instance.transfer_receive_failed: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        bytes += n as u64;
+    while let Some(chunk) = object
+        .next()
+        .await
+        .map_err(|e| format!("instance.transfer_receive_failed: {e}"))?
+    {
+        bytes += chunk.len() as u64;
         if bytes > limit {
             return Err(
                 "instance.transfer_archive_mismatch: the export is longer than sent".into(),
             );
         }
-        hash.update(&buffer[..n]);
-        out.write_all(&buffer[..n])
+        hash.update(&chunk);
+        out.write_all(&chunk)
             .map_err(|e| format!("write export: {e}"))?;
     }
     out.sync_all().map_err(|e| format!("write export: {e}"))?;
