@@ -64,7 +64,7 @@ sequenceDiagram
     else MySQL (mysql)
       A->>PG: Inspect account, hosts, grants and schema<br/>sqlx TLS · mysql.user · USER_ATTRIBUTES
       %%> What it does:
-      %%> - connects over TLS as admin via `sqlx`; refuses missing `'<user>'@'%'` or accounts at other hosts (`database.ownership_unproven`), any global privilege besides `USAGE`, the global grant option (`WITH GRANT OPTION`), dynamic privilege (`mysql.global_grants`) or role (`database.role_elevated`), locked or passwordless accounts (`database.owner_login_failed`), and accounts tagged by another record (`database.name_conflict`)
+      %%> - connects over TLS as admin via `sqlx`; refuses missing `'<user>'@'%'` or accounts at other hosts (`database.ownership_unproven`), any global privilege besides `USAGE`, the global grant option (`WITH GRANT OPTION`), dynamic privilege (`mysql.global_grants`), role, or grant on the `mysql` schema, its tables or columns (`database.role_elevated`), locked or passwordless accounts (`database.owner_login_failed`), and accounts tagged by another record (`database.name_conflict`)
       %%> - verifies `database` exists (`database.not_found`) and `'<user>'@'%'` holds grants on it (`database.ownership_unproven`)
       A->>PG: Prove wrong-password refusal and TLS login<br/>sqlx TLS · CURRENT_USER · DATABASE
       %%> What it does:

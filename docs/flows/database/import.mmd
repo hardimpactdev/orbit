@@ -52,7 +52,7 @@ sequenceDiagram
       A->>PG: Verify login, identity and emptiness<br/>PG: owner & OID · MySQL TLS: UUID & sql_mode
       %%> Checks:
       %%> - PostgreSQL: proves unprivileged database ownership, records `oid:postmaster_start` binding, and confirms zero relations outside system schemas (`database.not_empty`)
-      %%> - MySQL (TLS required): proves `CURRENT_USER()` matches `'<owner>@%'`, `DATABASE()` matches, zero global privileges or roles, records `@@server_uuid`, `@@max_allowed_packet`, and `@@SESSION.sql_mode`, and confirms zero tables/views (`database.not_empty`)
+      %%> - MySQL (TLS required): proves `CURRENT_USER()` matches `'<owner>@%'`, `DATABASE()` matches, zero global privileges, roles or grants on the `mysql` schema, records `@@server_uuid`, `@@max_allowed_packet`, and `@@SESSION.sql_mode`, and confirms zero tables/views (`database.not_empty`)
       %%> - opens the dump object in JetStream verifying its admitted size (`database.import_file_refused`)
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>loading · or finished refusal
       loop every 2 s until finished or lost

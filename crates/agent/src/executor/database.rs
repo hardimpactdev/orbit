@@ -2619,13 +2619,64 @@ mod tests {
             "GRANT USAGE ON *.* TO 'grant_owner'@'%' WITH GRANT OPTION",
             "CREATE DATABASE grant_db",
             "GRANT ALL PRIVILEGES ON `grant_db`.* TO 'grant_owner'@'%'",
+            // A reader of `mysql.*` reads every account's credentials into its own tables.
+            "CREATE USER 'reader_owner'@'%' IDENTIFIED BY 'reader-owner-pw-1234'",
+            "GRANT SELECT ON `mysql`.* TO 'reader_owner'@'%'",
+            "CREATE DATABASE reader_db",
+            "GRANT ALL PRIVILEGES ON `reader_db`.* TO 'reader_owner'@'%'",
+            "CREATE USER 'table_owner'@'%' IDENTIFIED BY 'table-owner-pw-1234'",
+            "GRANT SELECT ON `mysql`.`user` TO 'table_owner'@'%'",
+            "CREATE DATABASE table_db",
+            "GRANT ALL PRIVILEGES ON `table_db`.* TO 'table_owner'@'%'",
+            "CREATE USER 'plain_owner'@'%' IDENTIFIED BY 'plain-owner-pw-1234'",
+            "CREATE DATABASE plain_db",
+            // The wildcard-escaped name, as Orbit grants it.
+            "GRANT ALL PRIVILEGES ON `plain\\_db`.* TO 'plain_owner'@'%'",
         ]);
+        let import_owner = |user: &str, pw: &str, db: &str| -> bool {
+            session::block_on(import::owner_proven(
+                Driver::Mysql,
+                address,
+                port,
+                user,
+                pw,
+                db,
+            ))
+            .unwrap()
+        };
+        // A plain owner passes import's owner check and registers.
+        assert!(
+            import_owner("plain_owner", "plain-owner-pw-1234", "plain_db"),
+            "a plain owner passes database.import's owner check"
+        );
+        let registered = register(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw_2,
+                "database": "plain_db",
+                "username": "plain_owner",
+                "password": "plain-owner-pw-1234",
+                "attempt": ATTEMPT,
+            }),
+        )
+        .expect("a plain owner registers");
+        assert_eq!(registered["registered"], true);
         for (db, user, pw) in [
+            ("reader_db", "reader_owner", "reader-owner-pw-1234"),
+            ("table_db", "table_owner", "table-owner-pw-1234"),
             ("sys_db", "sys_owner", "sys-owner-pw-1234"),
             ("global_db", "global_owner", "global-owner-pw-1234"),
             ("role_db", "role_owner", "role-owner-pw-1234"),
             ("grant_db", "grant_owner", "grant-owner-pw-1234"),
         ] {
+            // database.import proves the same rule from the owner's own session before it runs any dump SQL.
+            assert!(
+                !import_owner(user, pw, db),
+                "{user}: database.import must refuse an elevated owner"
+            );
             let err = register(
                 &ctx,
                 &json!({
@@ -2641,19 +2692,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.starts_with("database.role_elevated:"), "{user}: {err}");
-            // database.import proves the same rule from the owner's own session before it runs any dump SQL.
-            assert!(
-                !session::block_on(import::owner_proven(
-                    Driver::Mysql,
-                    address,
-                    port,
-                    user,
-                    pw,
-                    db
-                ))
-                .unwrap(),
-                "{user}: database.import must refuse an elevated owner"
-            );
+            eprintln!("[mysql] {user}: register and import refuse");
         }
 
         // A foreign owner and its database: the create refuses before any change and a lenient destroy keeps both.

@@ -63,7 +63,7 @@ sequenceDiagram
     else MySQL (mysql)
       A->>PG: Set account and exact grants<br/>sqlx TLS · '&lt;user&gt;'@'%' · SELECT or ALL PRIVILEGES
       %%> What it does:
-      %%> - connects over `sqlx` (TLS required) with session logging silenced, refuses non-`%` host rows or non-standard existing accounts, and before any change existing accounts with any global privilege besides `USAGE`, the global grant option, a dynamic privilege or a role (`database.name_conflict`), and when `known_user` is `false` allows an existing account only if `password` logs in
+      %%> - connects over `sqlx` (TLS required) with session logging silenced, refuses non-`%` host rows or non-standard existing accounts, and before any change existing accounts with any global privilege besides `USAGE`, the global grant option, a dynamic privilege, a role or a grant on the `mysql` schema (`database.name_conflict`), and when `known_user` is `false` allows an existing account only if `password` logs in
       %%> - saves the previous `(plugin, authentication_string)` on known-user rotation, creates new accounts locked (`ACCOUNT LOCK`) or alters existing ones, applies exact `SELECT` or `ALL PRIVILEGES` on the wildcard-escaped database, and unlocks
       A->>PG: Verify login and SHOW GRANTS over TCP<br/>sqlx TLS · wrong-password refusal · exact grants
       %%> What it does:

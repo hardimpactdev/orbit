@@ -649,7 +649,7 @@ impl Session {
                 .await
                 .ok()?;
                 let (user, name, uuid, packet, mode, role) = row;
-                let elevated = privilege::my_session_elevated(connection, owner).await?;
+                let elevated = privilege::my_session_elevated(connection).await?;
                 (user == format!("{owner}@%")
                     && name.as_deref() == Some(database)
                     && role == "NONE"
