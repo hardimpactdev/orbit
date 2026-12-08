@@ -9,7 +9,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde::Deserialize;
 
-use crate::{invalid, parse, strings, Failure, System};
+use crate::{invalid, parse, strings, Changes, Failure, System};
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
@@ -17,14 +17,18 @@ static UNIT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z0-9@_.:-]{1,200}\.(service|timer|socket)$").expect("a valid pattern")
 });
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    unit: String,
-    enabled: bool,
-    state: State,
-    /// How long the unit may take to leave a transitional state (`activating`, `deactivating`) and settle.
-    budget_ms: u64,
+/// A systemd unit's desired enablement and activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
+pub struct UnitEnsure {
+    /// Unit name with its service, timer or socket suffix.
+    pub unit: String,
+    /// Whether the unit is enabled.
+    pub enabled: bool,
+    /// Desired terminal state.
+    pub state: UnitState,
+    /// Time for the unit to reach its terminal state.
+    pub budget_ms: u64,
 }
 
 /// The longest settle budget an order may give.
@@ -36,10 +40,14 @@ const MIN_BUDGET_MS: u64 = 1_000;
 /// How often a settling unit is read again.
 const INTERVAL: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum State {
+/// The requested terminal state of a unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Deserialize), serde(rename_all = "snake_case"))]
+#[non_exhaustive]
+pub enum UnitState {
+    /// The unit is active.
     Running,
+    /// The unit is inactive.
     Stopped,
 }
 
@@ -50,11 +58,7 @@ enum State {
 ///
 /// `host.input_invalid` for a unit name, budget or field outside the admitted shape, and `unit.ensure_failed` for a failed
 /// change, a unit still in transition when its budget ends, or a read-back that differs.
-pub fn unit_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    if !input.is_object() {
-        return Err(invalid("unit"));
-    }
-    let input: Input = parse(input)?;
+pub fn unit_ensure(system: &impl System, input: &UnitEnsure) -> Result<Changes, Failure> {
     if !UNIT.is_match(&input.unit)
         || input.unit.starts_with('-')
         || input.budget_ms < MIN_BUDGET_MS
@@ -62,11 +66,11 @@ pub fn unit_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     {
         return Err(invalid("unit"));
     }
-    plain(system, &input)
+    plain(system, input).map(|count| Changes { count })
 }
 
 /// One deadline, `--no-block` starts and stops, and a poll until the unit has settled.
-fn plain(system: &impl System, input: &Input) -> Result<u32, Failure> {
+fn plain(system: &impl System, input: &UnitEnsure) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("unit.ensure_failed", detail);
     // The budget bounds the whole action: every call gets at most the time left, and a start or stop does not wait on the
     // unit (`--no-block`); the action polls the unit itself.
@@ -101,7 +105,7 @@ fn plain(system: &impl System, input: &Input) -> Result<u32, Failure> {
             }
         }
     };
-    let want_running = input.state == State::Running;
+    let want_running = input.state == UnitState::Running;
     let mut changes = 0;
     let (enabled, running, _) = settled().map_err(failed)?;
     if enabled != input.enabled {

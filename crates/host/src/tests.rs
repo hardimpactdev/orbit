@@ -8,6 +8,36 @@ use serde_json::json;
 
 use super::*;
 
+// These fixtures describe requests as JSON for readability. The primitives take Rust types.
+fn file_ensure(system: &impl System, fixture: &serde_json::Value) -> Result<u32, Failure> {
+    super::file_ensure(system, parse(fixture)?).map(|response| response.count)
+}
+
+fn file_read(system: &impl System, fixture: &serde_json::Value) -> Result<Read, Failure> {
+    if ["content", "entries"]
+        .into_iter()
+        .any(|key| fixture.get(key).is_some_and(|value| !value.is_object()))
+        || fixture
+            .pointer("/entries/after")
+            .is_some_and(serde_json::Value::is_null)
+    {
+        return Err(invalid("invalid read fixture"));
+    }
+    super::file_read(system, &parse(fixture)?)
+}
+
+pub(super) fn unit_ensure(
+    system: &impl System,
+    fixture: &serde_json::Value,
+) -> Result<u32, Failure> {
+    if !fixture.is_object() {
+        return Err(invalid("invalid unit fixture"));
+    }
+    super::unit_ensure(system, &parse(fixture)?).map(|response| response.count)
+}
+
+use super::probe_tests::probe_fixture as probe;
+
 /// An observer run before a scripted command answers, to inspect on-disk state while it runs.
 type OnRun = Box<dyn Fn(&[String])>;
 
@@ -1364,21 +1394,6 @@ fn file_read_refuses_a_content_length_outside_one_to_32_kib_and_any_other_shape(
         )
         .expect_err("refused")
         .code,
-        "host.input_invalid"
-    );
-    // A positional order holds the path alone, as before content existed.
-    assert!(matches!(
-        file_read(&fake, &json!(["/etc/app.conf"])).expect("positional"),
-        Read::Present {
-            content: None,
-            size: None,
-            ..
-        }
-    ));
-    assert_eq!(
-        file_read(&fake, &json!(["/etc/app.conf", {"offset": 0, "length": 1}]))
-            .expect_err("positional range")
-            .code,
         "host.input_invalid"
     );
 }

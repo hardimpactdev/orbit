@@ -1,5 +1,5 @@
-//! The node's Incus for the Instance actions, through `orbit-incus` (the REST API over its socket) and `orbit-host` (files
-//! inside a container). Errors carry the primitive's code and its detail, which names paths and never content.
+//! Instance actions use the node's Incus socket for container state and file operations.
+//! Errors carry the primitive's code and detail, which names paths and never content.
 
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use orbit_incus::{
     DeviceRequest, FileInfo, FileKind, FileOwner, FilePath, Inner, InstanceQuery, InstanceRead,
     InstanceRequest, InstanceState, Local, LocalCommand, Session, Socket,
 };
-use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 /// An `orbit-incus` failure as an action error.
 pub fn incus_error(failure: orbit_incus::Failure) -> String {
@@ -376,30 +376,15 @@ pub fn push_file_changed(
     mode: &str,
     content: &[u8],
 ) -> Result<bool, String> {
-    let at = json!({"instance": {"project": project, "name": name}});
-    let mut system = orbit_host::NodeSystem::new();
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    // The first folder below `/` is always there (`/etc`, `/var`, `/srv`, `/tmp`).
-    for depth in 2..parts.len() {
-        let folder = format!("/{}", parts[..depth].join("/"));
-        orbit_host::file_ensure(
-            &system,
-            &json!({"state": "directory", "at": at, "path": folder,
-                "owner": {"uid": 0, "gid": 0, "mode": "0755"}}),
-        )
-        .map_err(host_error)?;
-    }
-    let blob = system.blob(content.to_vec());
-    orbit_host::file_ensure(
-        &system,
-        &json!({"state": "file", "at": at, "path": path, "content": blob,
-            "owner": {"uid": uid, "gid": gid, "mode": mode}}),
-    )
-    .map(|changes| changes > 0)
-    .map_err(host_error)
+    let client = Local::default();
+    let file = FilePath::new(project, name, path).map_err(incus_error)?;
+    let owner = file_owner(uid, gid, mode)?;
+    let deadline = after(300);
+    ensure_parents(&client, project, name, path, deadline)?;
+    ensure_file(&client, file, owner, content, deadline)
 }
 
-/// Copies the node's plain file `source` to `path` in the container with that numeric owner and mode.
+/// Copies the node's plain file `source` to an existing directory in the container.
 pub fn push_node_file(
     project: &str,
     name: &str,
@@ -407,94 +392,168 @@ pub fn push_node_file(
     path: &str,
     owner: (u32, u32, &str),
 ) -> Result<(), String> {
+    let path = FilePath::new(project, name, path).map_err(incus_error)?;
     let (uid, gid, mode) = owner;
-    orbit_host::file_ensure(
-        &orbit_host::NodeSystem::new(),
-        &json!({"state": "file", "at": {"instance": {"project": project, "name": name}}, "path": path,
-            "content": {"node_file": source}, "owner": {"uid": uid, "gid": gid, "mode": mode}}),
-    )
-    .map(drop)
-    .map_err(host_error)
+    let owner = file_owner(uid, gid, mode)?;
+    let content = orbit_host::read_file_source(source).map_err(host_error)?;
+    ensure_file(&Local::default(), path, owner, &content, after(300)).map(drop)
 }
 
-/// Removes `path` in the container; a path that is not there changes nothing.
+fn file_owner(uid: u32, gid: u32, mode: &str) -> Result<FileOwner, String> {
+    let mode = u32::from_str_radix(mode, 8)
+        .ok()
+        .filter(|bits| mode.len() <= 4 && *bits <= 0o7777)
+        .ok_or("host.input_invalid: file mode")?;
+    Ok(FileOwner { uid, gid, mode })
+}
+
+const ROOT_DIR: FileOwner = FileOwner {
+    uid: 0,
+    gid: 0,
+    mode: 0o755,
+};
+
+fn ensure_parents(
+    client: &Local,
+    project: &str,
+    name: &str,
+    path: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    for (end, _) in path.match_indices('/').skip(1) {
+        let folder = &path[..end];
+        let path = FilePath::new(project, name, folder).map_err(incus_error)?;
+        match client.stat_file(path, deadline).map_err(incus_error)? {
+            Some(info) if info.kind == FileKind::Directory => continue,
+            Some(_) => return Err(format!("file.ensure_failed: {folder} is not a directory")),
+            None => client
+                .make_dir(path, ROOT_DIR, deadline)
+                .map_err(incus_error)?,
+        }
+        let info = client.stat_file(path, deadline).map_err(incus_error)?;
+        if !info.is_some_and(|info| info.kind == FileKind::Directory && info.owner == ROOT_DIR) {
+            return Err(format!("file.ensure_failed: {folder} read-back"));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_file(
+    client: &Local,
+    path: FilePath<'_>,
+    owner: FileOwner,
+    content: &[u8],
+    deadline: Instant,
+) -> Result<bool, String> {
+    let wanted = Sha256::digest(content);
+    let matches = || {
+        let mut digest = Sha256::new();
+        let held = client
+            .get_file(path, &mut digest, deadline)
+            .map_err(incus_error)?;
+        Ok::<_, String>(held == Some(owner) && digest.finalize() == wanted)
+    };
+
+    match client.stat_file(path, deadline).map_err(incus_error)? {
+        Some(info) if info.kind != FileKind::File => {
+            return Err("file.ensure_failed: destination is not a regular file".into());
+        }
+        Some(info) if info.owner == owner => {
+            if matches()? {
+                return Ok(false);
+            }
+        }
+        Some(_) => {
+            // The daemon applies permission and ownership headers only when creating a file.
+            client.delete_file(path, deadline).map_err(incus_error)?;
+        }
+        None => {
+            if let Some(parent) = path.parent() {
+                let info = client.stat_file(parent, deadline).map_err(incus_error)?;
+                if !info.is_some_and(|info| info.kind == FileKind::Directory) {
+                    return Err("file.ensure_failed: parent is not a directory".into());
+                }
+            }
+        }
+    }
+    client
+        .put_file(path, owner, content.len() as u64, content, deadline)
+        .map_err(incus_error)?;
+    if !matches()? {
+        return Err("file.ensure_failed: file read-back".into());
+    }
+    Ok(true)
+}
+
+/// Removes a file or link in the container. A missing path changes nothing.
 pub fn remove_file(project: &str, name: &str, path: &str) -> Result<(), String> {
-    orbit_host::file_ensure(
-        &orbit_host::NodeSystem::new(),
-        &json!({"state": "absent", "at": {"instance": {"project": project, "name": name}}, "path": path}),
-    )
-    .map(drop)
-    .map_err(host_error)
+    let client = Local::default();
+    let path = FilePath::new(project, name, path).map_err(incus_error)?;
+    let deadline = after(300);
+    match client.stat_file(path, deadline).map_err(incus_error)? {
+        None => Ok(()),
+        Some(info) if info.kind == FileKind::Directory => {
+            Err("file.input_invalid: removal path is a directory".into())
+        }
+        Some(_) => client
+            .delete_file(path, deadline)
+            .map(drop)
+            .map_err(incus_error),
+    }
 }
 
 /// The systemd unit path masked inside every Instance container so services ordered after
-/// `network-online.target` do not wait for DHCP DNS that `raw.dnsmasq=port=0` intentionally omits
-/// (Orbit's `InstanceImage::WaitOnlineUnit` and `instance.prepare`).
+/// `network-online.target` do not wait for DHCP DNS that `raw.dnsmasq=port=0` intentionally omits.
 pub const WAIT_ONLINE_UNIT_PATH: &str = "/etc/systemd/system/systemd-networkd-wait-online.service";
 
-fn mask_wait_online_argv(project: &str, name: &str) -> [String; 10] {
-    [
-        "incus".to_owned(),
-        "--project".to_owned(),
-        project.to_owned(),
-        "file".to_owned(),
-        "create".to_owned(),
-        "--create-dirs".to_owned(),
-        "--type=symlink".to_owned(),
-        "--force".to_owned(),
-        format!("{name}{WAIT_ONLINE_UNIT_PATH}"),
-        "/dev/null".to_owned(),
-    ]
-}
-
-/// Masks `systemd-networkd-wait-online.service` inside `name` by linking it to `/dev/null`.
-/// Works on both stopped and running containers (ported from Orbit's `instance.prepare` and
-/// `instance-container-phase.yml`).
+/// Masks `systemd-networkd-wait-online.service` in a stopped or running container.
 pub fn mask_wait_online(project: &str, name: &str) -> Result<(), String> {
-    let argv = mask_wait_online_argv(project, name);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    command(30, &refs).map(drop)
+    ensure_wait_online_masked(project, name).map(drop)
 }
 
-/// Whether `systemd-networkd-wait-online.service` inside `name` is already masked to `/dev/null`.
-fn is_wait_online_masked(project: &str, name: &str, running: bool) -> Result<bool, String> {
-    if running {
-        return Ok(exec(
-            project,
-            name,
-            15,
-            &["readlink", "--", WAIT_ONLINE_UNIT_PATH],
-        )
-        .ok()
-        .is_some_and(|target| target.trim() == "/dev/null"));
-    }
-    let read = orbit_host::file_read(
-        &orbit_host::NodeSystem::new(),
-        &json!({
-            "at": {"instance": {"project": project, "name": name}},
-            "path": WAIT_ONLINE_UNIT_PATH,
-        }),
-    )
-    .map_err(host_error)?;
-    let doc = serde_json::to_value(read).map_err(|e| e.to_string())?;
-    if doc["state"] != "present" || doc["type"] != "symlink" {
-        return Ok(false);
-    }
-    let query =
-        format!("/1.0/instances/{name}/files?project={project}&path={WAIT_ONLINE_UNIT_PATH}");
-    Ok(command(15, &["incus", "query", "--raw", &query])
-        .ok()
-        .is_some_and(|target| target.trim() == "/dev/null"))
+/// Ensures the wait-online mask points to `/dev/null` and reports whether it changed.
+pub fn ensure_wait_online_masked(project: &str, name: &str) -> Result<bool, String> {
+    ensure_mask(&Local::default(), project, name, after(30))
 }
 
-/// Ensures `systemd-networkd-wait-online.service` inside `name` is masked to `/dev/null`.
-/// Answers whether the mask was written.
-pub fn ensure_wait_online_masked(project: &str, name: &str, running: bool) -> Result<bool, String> {
-    if is_wait_online_masked(project, name, running)? {
-        return Ok(false);
+fn ensure_mask(
+    client: &Local,
+    project: &str,
+    name: &str,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let path = FilePath::new(project, name, WAIT_ONLINE_UNIT_PATH).map_err(incus_error)?;
+    match client.stat_file(path, deadline).map_err(incus_error)? {
+        Some(info) if info.kind == FileKind::Directory => {
+            return Err("file.ensure_failed: wait-online mask path is a directory".into());
+        }
+        Some(info) => {
+            if info.kind == FileKind::Symlink && is_wait_online_masked(client, path, deadline)? {
+                return Ok(false);
+            }
+            client.delete_file(path, deadline).map_err(incus_error)?;
+        }
+        None => ensure_parents(client, project, name, WAIT_ONLINE_UNIT_PATH, deadline)?,
     }
-    mask_wait_online(project, name)?;
+    client
+        .make_symlink(path, "/dev/null", deadline)
+        .map_err(incus_error)?;
+    if !is_wait_online_masked(client, path, deadline)? {
+        return Err("file.ensure_failed: wait-online mask read-back".into());
+    }
     Ok(true)
+}
+
+fn is_wait_online_masked(
+    client: &Local,
+    path: FilePath<'_>,
+    deadline: Instant,
+) -> Result<bool, String> {
+    Ok(client
+        .read_symlink(path, deadline)
+        .map_err(incus_error)?
+        .as_deref()
+        == Some("/dev/null"))
 }
 
 /// A plain file of the container: its numeric owner, group and mode.
@@ -700,23 +759,122 @@ mod tests {
         assert!(incus_error(failure).starts_with("incus.input_invalid: "));
     }
 
+    const OK: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const MISSING: &[u8] = b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+
+    fn response(kind: &str, mode: &str, body: &[u8]) -> Vec<u8> {
+        let mut bytes = format!(
+            "HTTP/1.0 200 OK\r\nX-Incus-type: {kind}\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: {mode}\r\nContent-Length: {}\r\n\r\n",
+            body.len(),
+        )
+        .into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
     #[test]
-    fn mask_wait_online_argv_creates_forced_dev_null_symlink() {
-        let argv = mask_wait_online_argv("orbit-omega-instances", "instance-7");
-        assert_eq!(
-            argv,
-            [
-                "incus",
-                "--project",
-                "orbit-omega-instances",
-                "file",
-                "create",
-                "--create-dirs",
-                "--type=symlink",
-                "--force",
-                "instance-7/etc/systemd/system/systemd-networkd-wait-online.service",
-                "/dev/null",
-            ]
+    fn repairs_a_conflicting_wait_online_link_and_keeps_the_repaired_link() {
+        let fake = orbit_incus::fake::Fake::new();
+        let local = Local::at(&fake.socket());
+        let target = "/1.0/instances/demo/files?project=orbit-dev&path=%2Fetc%2Fsystemd%2Fsystem%2Fsystemd-networkd-wait-online.service";
+        let exchange = |method, headers: &[&str], body: &[u8], reply: &[u8]| {
+            fake.file_exchange(&format!("{method} {target} HTTP/1.0"), headers, body, reply);
+        };
+        let head = response("symlink", "0777", b"");
+        let masked = response("symlink", "0777", b"/dev/null");
+        exchange("HEAD", &[], b"", &head);
+        exchange(
+            "GET",
+            &[],
+            b"",
+            &response("symlink", "0777", b"/etc/other-unit"),
         );
+        exchange("DELETE", &[], b"", OK);
+        exchange("POST", &["X-Incus-type: symlink"], b"/dev/null", OK);
+        exchange("GET", &[], b"", &masked);
+        exchange("HEAD", &[], b"", &head);
+        exchange("GET", &[], b"", &masked);
+        let deadline = after(5);
+        assert!(ensure_mask(&local, "orbit-dev", "demo", deadline).expect("repair the link"));
+        assert!(!ensure_mask(&local, "orbit-dev", "demo", deadline).expect("keep the link"));
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn creates_missing_wait_online_parents_while_the_guest_is_stopped() {
+        let fake = orbit_incus::fake::Fake::new();
+        let local = Local::at(&fake.socket());
+        let exchange = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            fake.file_exchange(
+                &format!(
+                    "{method} /1.0/instances/demo/files?project=orbit-dev&path={path} HTTP/1.0"
+                ),
+                headers,
+                body,
+                reply,
+            );
+        };
+        let mask = "%2Fetc%2Fsystemd%2Fsystem%2Fsystemd-networkd-wait-online.service";
+        let directory = response("directory", "0755", b"");
+        exchange("HEAD", mask, &[], b"", MISSING);
+        exchange("HEAD", "%2Fetc", &[], b"", &directory);
+        exchange("HEAD", "%2Fetc%2Fsystemd", &[], b"", &directory);
+        exchange("HEAD", "%2Fetc%2Fsystemd%2Fsystem", &[], b"", MISSING);
+        exchange(
+            "POST",
+            "%2Fetc%2Fsystemd%2Fsystem",
+            &["X-Incus-type: directory", "X-Incus-mode: 0755"],
+            b"",
+            OK,
+        );
+        exchange("HEAD", "%2Fetc%2Fsystemd%2Fsystem", &[], b"", &directory);
+        exchange("POST", mask, &["X-Incus-type: symlink"], b"/dev/null", OK);
+        exchange(
+            "GET",
+            mask,
+            &[],
+            b"",
+            &response("symlink", "0777", b"/dev/null"),
+        );
+        assert!(ensure_mask(&local, "orbit-dev", "demo", after(5)).expect("create the mask"));
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn file_convergence_recreates_wrong_metadata_and_verifies_content() {
+        let fake = orbit_incus::fake::Fake::new();
+        let local = Local::at(&fake.socket());
+        let target = "/1.0/instances/demo/files?project=orbit-dev&path=%2Fetc%2Fsettings";
+        let path = FilePath::new("orbit-dev", "demo", "/etc/settings").expect("path");
+        let exchange = |method, headers: &[&str], body: &[u8], reply: &[u8]| {
+            fake.file_exchange(&format!("{method} {target} HTTP/1.0"), headers, body, reply);
+        };
+        let content = b"settings=1\n";
+        let owner = FileOwner {
+            uid: 0,
+            gid: 0,
+            mode: 0o600,
+        };
+        let read_back = response("file", "0600", content);
+        exchange("HEAD", &[], b"", &response("file", "0644", b""));
+        exchange("DELETE", &[], b"", OK);
+        exchange(
+            "POST",
+            &["X-Incus-type: file", "X-Incus-mode: 0600"],
+            content,
+            OK,
+        );
+        exchange("GET", &[], b"", &read_back);
+        exchange("HEAD", &[], b"", &response("file", "0600", b""));
+        exchange("GET", &[], b"", &read_back);
+        exchange("HEAD", &[], b"", &response("symlink", "0777", b""));
+        let deadline = after(5);
+        assert!(ensure_file(&local, path, owner, content, deadline).expect("update the mode"));
+        assert!(!ensure_file(&local, path, owner, content, deadline).expect("same file"));
+        assert!(
+            ensure_file(&local, path, owner, content, deadline).is_err(),
+            "a final link must be left alone"
+        );
+        fake.assert_file_exchanges_finished();
     }
 }

@@ -1,9 +1,9 @@
 //! Host primitives. Each acts on one resource that any Linux host can have; the caller sends every path, name, owner, mode,
 //! lock and unit.
 //!
-//! - [`file_ensure`]: one file, folder or link, or its absence, on the node or inside one Incus instance on it.
+//! - [`file_ensure`]: one file, folder or link, or its absence, on the Node.
 //! - [`file_read`]: the digest, type, owner and mode of one path, and one range of a plain file's bytes when asked, read
-//!   only, on the node or inside one Incus instance on it.
+//!   only, on the Node.
 //! - [`dotenv_edit`]: the dotenv editor on bytes the caller holds, with removal of lines Orbit wrote and a report by key
 //!   name; [`dotenv_check`] checks its input.
 //! - [`manager_ensure`]: the systemd manager has loaded its unit files.
@@ -16,7 +16,6 @@
 //! Every command is fixed here; none comes from the input. File content arrives as a blob the caller handed the
 //! [`NodeSystem`] ([`NodeSystem::blob`]), checked by its SHA-256.
 
-mod at;
 mod dotenv;
 mod egress;
 mod file;
@@ -29,8 +28,6 @@ mod read;
 mod swap;
 mod unit;
 
-#[cfg(test)]
-mod at_tests;
 #[cfg(test)]
 mod package_tests;
 #[cfg(test)]
@@ -48,6 +45,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+#[cfg(test)]
 use serde::Deserialize;
 
 pub use dotenv::{
@@ -55,14 +53,14 @@ pub use dotenv::{
     Written as DotenvWritten,
 };
 pub use egress::{curl_proxy, egress_proxy, plain_proxy};
-pub use file::file_ensure;
+pub use file::{file_ensure, read_file_source, FileEnsure};
 pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed};
-pub use probe::{probe, probe_status};
+pub use probe::{probe, probe_status, ProbeHeader, ProbeRequest, ProbeResponse, ProbeStatus};
 pub use publish::{file_publish, FileMode};
-pub use read::{file_read, Content, Read};
+pub use read::{file_read, Content, FileRead, Listing, Read, ReadEntries, ReadRange};
 pub use swap::{swap_file, Swap};
-pub use unit::{manager_ensure, unit_ensure};
+pub use unit::{manager_ensure, unit_ensure, UnitEnsure, UnitState};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
@@ -100,6 +98,21 @@ impl std::fmt::Display for Failure {
 }
 
 impl std::error::Error for Failure {}
+
+/// The number of changes made by a convergence request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Changes {
+    /// Zero when the resource already matched the request.
+    pub count: u32,
+}
+
+impl Changes {
+    /// Whether the request changed the resource.
+    #[must_use]
+    pub fn changed(self) -> bool {
+        self.count != 0
+    }
+}
 
 /// What the primitives need from the host. The Node itself in production; a double in the tests.
 pub trait System {
@@ -270,17 +283,6 @@ pub trait System {
             .ok_or_else(|| format!("no group {name}"))
     }
 
-    /// The uid, gid and permission bits of a path, without following a final link.
-    ///
-    /// # Errors
-    ///
-    /// The system error.
-    fn owner_of(&self, path: &Path) -> Result<(u32, u32, u32), String> {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-        Ok((meta.uid(), meta.gid(), meta.mode() & 0o7777))
-    }
-
     /// The uid, gid and permission bits of an open file, in the caller's user namespace. The descriptor names the inode, so
     /// a replaced directory entry is not consulted.
     ///
@@ -383,11 +385,13 @@ impl NodeSystem {
     }
 
     /// Holds `content` for this system's primitives and answers the reference an input names it by.
-    pub fn blob(&mut self, content: impl Into<Vec<u8>>) -> serde_json::Value {
+    pub fn blob(&mut self, content: impl Into<Vec<u8>>) -> BlobRef {
         let content = content.into();
         let digest = sha256(&content);
         self.blobs.insert(digest.clone(), content);
-        serde_json::json!({"blob": {"sha256": digest}})
+        BlobRef {
+            blob: BlobDigest { sha256: digest },
+        }
     }
 }
 
@@ -459,15 +463,15 @@ impl Exit {
     }
 }
 
-/// A blob reference in an order: `{"blob": {"sha256": "…"}}`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BlobRef {
+/// A reference to the content registered with a Node system.
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
+pub struct BlobRef {
     pub(crate) blob: BlobDigest,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
 pub(crate) struct BlobDigest {
     pub(crate) sha256: String,
 }
@@ -491,14 +495,16 @@ impl BlobRef {
     }
 }
 
-/// The owner and mode the Gateway names for a placed file or folder.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Owner {
-    pub(crate) user: String,
-    pub(crate) group: String,
-    /// Octal, such as `0644`.
-    pub(crate) mode: String,
+/// Owner and permissions of a file or directory on the Node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
+pub struct Owner {
+    /// Local user name.
+    pub user: String,
+    /// Local group name.
+    pub group: String,
+    /// Octal permissions, such as `0644`.
+    pub mode: String,
 }
 
 /// An owner resolved to ids, with its mode.

@@ -87,6 +87,8 @@ sequenceDiagram
 Every order is desired state: it reads, changes only what differs, and answers a change count. A converge sends the same
 orders; unchanged phases may be skipped by digest, but the check always runs.
 
+On an app-dev Node, Orbit can repair a stopped Instance's network configuration and wait-online mask through the local container socket. A running Instance reloads systemd when the mask changes. Node files and units use typed requests inside the agent.
+
 ## Role remove
 
 The agent stops applying registry updates before websocket teardown starts. If preflight refuses removal, the watcher returns to its previous state. If teardown fails after preflight, the watcher stays off until the listener is configured again.

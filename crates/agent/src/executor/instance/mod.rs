@@ -39,6 +39,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use orbit_host::{UnitEnsure, UnitState};
 use orbit_incus::{
     InstanceRequest, InstanceState, SnapshotRequest, SnapshotSource, State, UnshiftSource,
 };
@@ -761,10 +762,15 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let started = orbit_host::unit_ensure(
         &orbit_host::NodeSystem::new(),
-        &json!({"unit": unit, "enabled": true, "state": "running", "budget_ms": 60_000}),
+        &UnitEnsure {
+            unit: unit.clone(),
+            enabled: true,
+            state: UnitState::Running,
+            budget_ms: 60_000,
+        },
     )
     .map_err(incus::host_error)?
-        > 0;
+    .changed();
     let (mail, changed) = mail_path(s, &project, &name, p.instance_id, &p.application, p.mail)?;
     if mail["proxy"]["status"] != "skipped" {
         mail::check(&project, &name, 20)?;

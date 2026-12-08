@@ -1279,7 +1279,7 @@ fn converge_container_no_dns(
             }
         }
     }
-    let mask_changed = incus::ensure_wait_online_masked(project, name, running)?;
+    let mask_changed = incus::ensure_wait_online_masked(project, name)?;
     if mask_changed {
         changed = true;
     }

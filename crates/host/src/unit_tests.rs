@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::{manager_ensure, unit_ensure, Exit, System};
+use crate::{manager_ensure, Exit, System};
+
+use super::tests::unit_ensure;
 
 /// One unit as `systemctl show` reports it, the verbs that fail, every `systemctl` argv it was given with its time limit, and
 /// a clock that each call moves by its cost, up to the call's time limit.

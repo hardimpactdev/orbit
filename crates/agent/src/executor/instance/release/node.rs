@@ -10,6 +10,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use orbit_host::{ProbeHeader, ProbeRequest, ProbeStatus};
 use orbit_incus::{
     AclRequest, ConfigRequest, DeviceRequest, FileKind, FilePath, InstanceQuery, InstanceRequest,
     InstanceState, Local, SnapshotSource, Socket, State, VolumeRequest,
@@ -829,16 +830,29 @@ fi"#;
     }
 }
 
-fn readiness_probe_order(address: &str, health_path: &str, domain: &str, budget_ms: u64) -> Value {
-    json!({
-        "url": format!("http://{address}:{}{health_path}", render::WEB_PORT),
-        "status": 200,
-        "budget_ms": budget_ms,
-        "headers": [
-            {"name": "Host", "value": domain},
-            {"name": "X-Forwarded-Proto", "value": "https"},
+fn readiness_probe_order(
+    address: &str,
+    health_path: &str,
+    domain: &str,
+    budget_ms: u64,
+) -> ProbeRequest {
+    ProbeRequest {
+        url: format!("http://{address}:{}{health_path}", render::WEB_PORT),
+        status: ProbeStatus::Exact(200),
+        budget_ms,
+        headers: vec![
+            ProbeHeader {
+                name: "Host".into(),
+                value: domain.into(),
+            },
+            ProbeHeader {
+                name: "X-Forwarded-Proto".into(),
+                value: "https".into(),
+            },
         ],
-    })
+        ca: None,
+        resolve: None,
+    }
 }
 
 fn public_probe_order(
@@ -846,19 +860,17 @@ fn public_probe_order(
     port: u16,
     health_path: &str,
     ca: Option<&str>,
-    status: Value,
+    status: ProbeStatus,
     budget_ms: u64,
-) -> Value {
-    let mut order = json!({
-        "url": format!("https://{domain}:{port}{health_path}"),
-        "status": status,
-        "budget_ms": budget_ms,
-        "resolve": format!("{domain}:{port}:127.0.0.1"),
-    });
-    if let Some(ca) = ca {
-        order["ca"] = json!(ca);
+) -> ProbeRequest {
+    ProbeRequest {
+        url: format!("https://{domain}:{port}{health_path}"),
+        status,
+        budget_ms,
+        headers: Vec::new(),
+        resolve: Some(format!("{domain}:{port}:127.0.0.1")),
+        ca: ca.map(str::to_owned),
     }
-    order
 }
 
 /// Runs Orbit's readiness probe against `address` through [`orbit_host::probe`]: three consecutive rounds where every
@@ -943,7 +955,7 @@ fn probe_public(
                 port,
                 health_path,
                 route_ca,
-                json!(200),
+                ProbeStatus::Exact(200),
                 left_ms.min(5_000),
             );
             match orbit_host::probe(system, &order) {
@@ -982,9 +994,16 @@ fn observe_public_statuses(
             } else {
                 None
             };
-            let order =
-                public_probe_order(&r.domain, port, health_path, route_ca, json!("any"), 5_000);
+            let order = public_probe_order(
+                &r.domain,
+                port,
+                health_path,
+                route_ca,
+                ProbeStatus::Any,
+                5_000,
+            );
             orbit_host::probe_status(system, &order)
+                .map(|response| response.status)
                 .map_err(|_| format!("deployment.not_ready: cannot observe {}", r.domain))
         })
         .collect()

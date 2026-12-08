@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use orbit_host::{FileEnsure, UnitEnsure, UnitState};
 use orbit_proxy::UpstreamProxy;
-use serde_json::json;
 
 use super::{Owned, Settings, Step, check, runner};
 
@@ -189,7 +189,12 @@ fn cleanup_legacy(prefix: &str) -> Result<bool, String> {
         |unit| {
             orbit_host::unit_ensure(
                 &system,
-                &json!({"unit": unit, "enabled": false, "state": "stopped", "budget_ms": 60_000}),
+                &UnitEnsure {
+                    unit: unit.into(),
+                    enabled: false,
+                    state: UnitState::Stopped,
+                    budget_ms: 60_000,
+                },
             )
             .map(drop)
             .map_err(host_err)
@@ -198,9 +203,12 @@ fn cleanup_legacy(prefix: &str) -> Result<bool, String> {
         |path| {
             orbit_host::file_ensure(
                 &system,
-                &json!({"state": "absent", "path": path, "recursive": true}),
+                FileEnsure::Absent {
+                    path: path.into(),
+                    recursive: true,
+                },
             )
-            .map(|n| n > 0)
+            .map(orbit_host::Changes::changed)
             .map_err(host_err)
         },
     )
@@ -309,9 +317,14 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
         unit_ensure: |unit: &str| {
             orbit_host::unit_ensure(
                 &system,
-                &json!({"unit": unit, "enabled": true, "state": "running", "budget_ms": 60_000}),
+                &UnitEnsure {
+                    unit: unit.into(),
+                    enabled: true,
+                    state: UnitState::Running,
+                    budget_ms: 60_000,
+                },
             )
-            .map(|n| n > 0)
+            .map(orbit_host::Changes::changed)
             .map_err(host_err)
         },
         restart_unit: |unit: &str| runner::command(&["systemctl", "restart", unit]).map(drop),

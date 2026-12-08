@@ -1,19 +1,13 @@
 //! `file.ensure`: one file, folder or link, with its owner and mode, or its absence. Lifted from `Site::file`, `Site::link`
 //! and `replace` of the route family. A file's content is a blob, or the bytes of another plain file on the same host.
-//!
-//! With `at`, the path is inside one Incus instance on the Node, reached through `incus file` alone ([`crate::at`]): a file
-//! with a numeric owner and content from a blob or a plain file on the Node (`node_file`), a folder, or the absence of either.
 
 use std::fs as stdfs;
 use std::io::Read as _;
 use std::os::unix::fs::{fchown, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
-use serde::Deserialize;
-
-use crate::at::{objects, At, Held, Ids, Kind};
 use crate::fs;
-use crate::{absolute, invalid, parse, sha256, BlobRef, Failure, Owner, System, DIGEST};
+use crate::{absolute, invalid, sha256, BlobRef, Changes, Failure, Owner, System, DIGEST};
 
 /// `O_DIRECTORY`: the open fails unless the path is a folder.
 const DIRECTORY: i32 = 0o200_000;
@@ -22,77 +16,59 @@ const NONBLOCK: i32 = 0o4000;
 /// `ELOOP`: an `O_NOFOLLOW` open met a link.
 const LOOP: i32 = 40;
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-enum Input {
-    /// A plain file with this content: a blob in `content`, or the bytes of the plain file at `source_path`, which must hash
-    /// to `source_sha256` when it is set. Exactly one of the two is set. When `from_sha256` is set, a live file must still
-    /// hold that digest, or already the content, else nothing changes.
+/// The desired state of a path on the Node.
+#[derive(Debug)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[cfg_attr(
+    test,
+    serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)
+)]
+#[non_exhaustive]
+pub enum FileEnsure {
+    /// A regular file with supplied content and an optional guard on its old digest.
     File {
+        /// Absolute destination path.
         path: String,
+        /// Registered content to write. Supply exactly one of this and `source_path`.
         content: Option<BlobRef>,
+        /// Absolute path of a regular file on the same Node.
         source_path: Option<String>,
+        /// Expected SHA-256 of the named source file.
         source_sha256: Option<String>,
+        /// Desired owner and permissions.
         owner: Owner,
+        /// SHA-256 the destination must still hold, unless it already holds the desired content.
         from_sha256: Option<String>,
     },
-    /// A folder, made with its parents when missing.
-    Directory { path: String, owner: Owner },
-    /// A link to `target`, replaced atomically when it differs; an empty folder in its place is removed, a full one fails.
-    Link {
+    /// A directory, made with its parents when missing.
+    Directory {
+        /// Absolute directory path.
         path: String,
+        /// Desired owner and permissions.
+        owner: Owner,
+    },
+    /// A link replaced atomically when its target differs. An empty directory in its place can be removed.
+    Link {
+        /// Absolute link path.
+        path: String,
+        /// Target stored in the link.
         target: String,
+        /// Local user who owns the link.
         user: String,
+        /// Local group that owns the link.
         group: String,
     },
-    /// Nothing at the path. A folder goes with its content only when `recursive` is set.
+    /// Nothing at the path.
     Absent {
+        /// Absolute path to remove.
         path: String,
-        #[serde(default)]
+        /// Whether to remove the directory and its contents together.
+        #[cfg_attr(test, serde(default))]
         recursive: bool,
     },
 }
 
-/// What an order with `at` asks for inside the instance.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-enum InInput {
-    /// A plain file with this content, owner and mode, written whole when any of them differs. A `node_file` must hash to
-    /// `source_sha256` when it is set.
-    File {
-        at: At,
-        path: String,
-        content: InContent,
-        source_sha256: Option<String>,
-        owner: Ids,
-    },
-    /// A folder, made with the owner and mode when missing; its parent must be a folder. A folder that is there answers 0
-    /// without an owner or mode check.
-    Directory { at: At, path: String, owner: Ids },
-    /// Nothing at the path. A folder goes with its tree only when `recursive` is set.
-    Absent {
-        at: At,
-        path: String,
-        #[serde(default)]
-        recursive: bool,
-    },
-}
-
-/// A file's content inside an instance: a blob, or the bytes of the plain file at an absolute path on the Node.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum InContent {
-    Blob(BlobRef),
-    Node(NodeFile),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NodeFile {
-    node_file: String,
-}
-
-/// Converges the path and answers how many changes it made: `0` on a repeat. With `at`, see [`file_in`].
+/// Converges the path and answers how many changes it made: `0` on a repeat.
 ///
 /// # Errors
 ///
@@ -100,14 +76,14 @@ struct NodeFile {
 /// read, `file.source_missing`, `file.source_link`, `file.source_not_file`, `file.source_alias` or `file.source_mismatch`
 /// for a source path that is not a plain file of its own with the named digest, `owned_revision_conflict` when a guarded
 /// file changed outside the render, and `file.ensure_failed` for any failed change, read or read-back.
-pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    if input.get("at").is_some() {
-        return file_in(system, input);
-    }
-    let input: Input = parse(input)?;
+pub fn file_ensure(system: &impl System, input: FileEnsure) -> Result<Changes, Failure> {
+    ensure(system, input).map(|count| Changes { count })
+}
+
+fn ensure(system: &impl System, input: FileEnsure) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("file.ensure_failed", detail);
     match input {
-        Input::File {
+        FileEnsure::File {
             path,
             content,
             source_path,
@@ -177,7 +153,7 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             }
             Ok(u32::from(changed))
         }
-        Input::Directory { path, owner } => {
+        FileEnsure::Directory { path, owner } => {
             if !absolute(&path) || !owner.valid() {
                 return Err(invalid("directory"));
             }
@@ -222,7 +198,7 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             }
             Ok(changes)
         }
-        Input::Link {
+        FileEnsure::Link {
             path,
             target,
             user,
@@ -240,7 +216,7 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             let gid = system.group(&group).map_err(failed)?;
             link(system, &system.path(&path), &target, uid, gid).map_err(failed)
         }
-        Input::Absent { path, recursive } => {
+        FileEnsure::Absent { path, recursive } => {
             if !absolute(&path) {
                 return Err(invalid("absent"));
             }
@@ -265,144 +241,16 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     }
 }
 
-/// Converges the path inside the instance through `incus file`, and answers 1 for a write or a removal and 0 when the path
-/// already holds what the order names. It first reads what the entry itself is ([`At::kind`]): a final link is never
-/// followed, written through or reported gone.
-///
-/// A file is read with `incus file pull --archive`, which keeps its owner and mode: when its digest, uid, gid and mode all
-/// match, nothing is written. Otherwise it is pushed and read back the same way, and all four must match. A folder's own
-/// owner and mode have no such read, so a folder that is there answers 0 without a check; a missing one is made in a parent
-/// folder, and its owner and mode are read back from its empty copy.
+/// Reads a Node file for transfer, rejecting a final symlink or a non-regular file.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for a name, path, mode or member outside the admitted shape; `file.input_invalid` for a folder to
-/// remove without `recursive`; the source and blob failures of the content; `file.ensure_failed` for a failed `incus file`
-/// call or read-back, a link or another type than the one asked for, and a parent that is not a folder.
-fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    if !objects(
-        input,
-        &[
-            &["at"],
-            &["at", "instance"],
-            &["owner"],
-            &["content"],
-            &["content", "blob"],
-        ],
-    ) {
-        return Err(invalid("at, owner and content are objects"));
+/// Returns an error for an invalid path or a source that is missing or cannot be read.
+pub fn read_file_source(path: &str) -> Result<Vec<u8>, Failure> {
+    if !absolute(path) {
+        return Err(invalid("file source path"));
     }
-    let input: InInput = parse(input)?;
-    let failed = |detail: String| Failure::new("file.ensure_failed", detail);
-    let parent = |at: &At, path: &str| -> Result<(), Failure> {
-        match path.rsplit_once('/') {
-            Some(("", _)) => Ok(()),
-            Some((parent, _)) if at.kind(system, parent).map_err(failed)? == Some(Kind::Folder) => {
-                Ok(())
-            }
-            _ => Err(failed(format!("the parent of {path} is not a folder"))),
-        }
-    };
-    match input {
-        InInput::File {
-            at,
-            path,
-            content,
-            source_sha256,
-            owner,
-        } => {
-            let digest = source_sha256
-                .as_ref()
-                .is_some_and(|digest| !DIGEST.is_match(digest));
-            let (true, true, false, Some(mode)) =
-                (at.valid(), absolute(&path), digest, owner.bits())
-            else {
-                return Err(invalid("file"));
-            };
-            let bytes = match content {
-                InContent::Blob(blob) if source_sha256.is_none() => blob.bytes(system)?,
-                InContent::Node(NodeFile { node_file }) if absolute(&node_file) => {
-                    let (bytes, _) = source(&system.path(&node_file), &node_file)?;
-                    if source_sha256
-                        .as_ref()
-                        .is_some_and(|expected| sha256(&bytes) != *expected)
-                    {
-                        return Err(Failure::new(
-                            "file.source_mismatch",
-                            format!("{node_file} does not hash to source_sha256"),
-                        ));
-                    }
-                    bytes
-                }
-                _ => return Err(invalid("file content")),
-            };
-            let wanted = Held {
-                sha256: sha256(&bytes),
-                uid: owner.uid,
-                gid: owner.gid,
-                mode,
-            };
-            match at.kind(system, &path).map_err(failed)? {
-                Some(Kind::File) => {
-                    if at.held(system, &path).map_err(failed)?.as_ref() == Some(&wanted) {
-                        return Ok(0);
-                    }
-                }
-                Some(kind) => return Err(failed(format!("{path} is a {kind:?}, not a file"))),
-                None => parent(&at, &path)?,
-            }
-            at.push(system, &path, &bytes, owner.uid, owner.gid, mode)
-                .map_err(failed)?;
-            if at.kind(system, &path).map_err(failed)? != Some(Kind::File)
-                || at.held(system, &path).map_err(failed)? != Some(wanted)
-            {
-                return Err(failed(format!("{path} read-back")));
-            }
-            Ok(1)
-        }
-        InInput::Directory { at, path, owner } => {
-            let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.bits()) else {
-                return Err(invalid("directory"));
-            };
-            match at.kind(system, &path).map_err(failed)? {
-                Some(Kind::Folder) => return Ok(0),
-                Some(kind) => return Err(failed(format!("{path} is a {kind:?}, not a folder"))),
-                None => parent(&at, &path)?,
-            }
-            at.directory(system, &path, owner.uid, owner.gid, mode)
-                .map_err(failed)?;
-            if at.kind(system, &path).map_err(failed)? != Some(Kind::Folder)
-                || at.folder(system, &path).map_err(failed)? != (owner.uid, owner.gid, mode)
-            {
-                return Err(failed(format!("{path} read-back")));
-            }
-            Ok(1)
-        }
-        InInput::Absent {
-            at,
-            path,
-            recursive,
-        } => {
-            if !at.valid() || !absolute(&path) {
-                return Err(invalid("absent"));
-            }
-            match at.kind(system, &path).map_err(failed)? {
-                None => return Ok(0),
-                Some(Kind::Folder) if !recursive => {
-                    return Err(Failure::new(
-                        "file.input_invalid",
-                        format!("{path} is a folder and recursive is not set"),
-                    ))
-                }
-                Some(Kind::Folder) => at.delete_tree(system, &path).map_err(failed)?,
-                Some(_) => at.delete(system, &path).map_err(failed)?,
-            }
-            if at.kind(system, &path).map_err(failed)?.is_some() {
-                return Err(failed(format!("{path} read-back")));
-            }
-            Ok(1)
-        }
-    }
+    source(Path::new(path), path).map(|(bytes, _)| bytes)
 }
 
 /// The bytes and identity of the plain file at `source`, opened without following a link. A source that cannot be read

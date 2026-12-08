@@ -11,11 +11,10 @@
 
 use std::time::{Duration, Instant};
 
-use orbit_incus::{FilePath, Local};
-use serde_json::json;
+use orbit_incus::{FileKind, FilePath, Local};
 
 use super::conn;
-use super::incus::{host_error, incus_error};
+use super::incus::incus_error;
 
 /// Where systemd links a unit enabled at boot, and the names of the prefix's units it may hold there.
 const BOOT_LINKS: [(&str, &str, &str); 2] = [
@@ -89,13 +88,26 @@ impl Stopped for Container<'_> {
     }
 
     fn remove(&mut self, path: &str) -> Result<(), String> {
-        orbit_host::file_ensure(
-            &orbit_host::NodeSystem::new(),
-            &json!({"state": "absent", "recursive": true, "path": path,
-                "at": {"instance": {"project": self.project, "name": self.name}}}),
+        self.remove_on(
+            &Local::default(),
+            path,
+            Instant::now() + Duration::from_secs(300),
         )
-        .map(drop)
-        .map_err(host_error)
+    }
+}
+
+impl Container<'_> {
+    fn remove_on(&self, client: &Local, path: &str, deadline: Instant) -> Result<(), String> {
+        let path = FilePath::new(self.project, self.name, path).map_err(incus_error)?;
+        let Some(info) = client.stat_file(path, deadline).map_err(incus_error)? else {
+            return Ok(());
+        };
+        let removed = if info.kind == FileKind::Directory {
+            client.delete_tree(path, deadline)
+        } else {
+            client.delete_file(path, deadline)
+        };
+        removed.map(drop).map_err(incus_error)
     }
 }
 
@@ -103,6 +115,46 @@ impl Stopped for Container<'_> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn stopped_copy_deletes_a_directory_tree_and_only_the_symlink_itself() {
+        let fake = orbit_incus::fake::Fake::new();
+        let client = Local::at(&fake.socket());
+        let copy = Container {
+            project: "orbit-dev",
+            name: "demo",
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (path, target, kind, headers) in [
+            (
+                "/var/state",
+                "%2Fvar%2Fstate",
+                "directory",
+                ["Content-Length: 0", "X-Incus-force: true"].as_slice(),
+            ),
+            (
+                "/etc/link",
+                "%2Fetc%2Flink",
+                "symlink",
+                ["Content-Length: 0"].as_slice(),
+            ),
+        ] {
+            let url = format!("/1.0/instances/demo/files?project=orbit-dev&path={target} HTTP/1.0");
+            let head = format!(
+                "HTTP/1.0 200 OK\r\nX-Incus-type: {kind}\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: 0\r\n\r\n",
+            );
+            fake.file_exchange(&format!("HEAD {url}"), &[], b"", head.as_bytes());
+            fake.file_exchange(
+                &format!("DELETE {url}"),
+                headers,
+                b"",
+                b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+            );
+            copy.remove_on(&client, path, deadline)
+                .expect("remove copy entry");
+        }
+        fake.assert_file_exchanges_finished();
+    }
 
     #[derive(Default)]
     struct Fake {

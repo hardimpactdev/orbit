@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use orbit_host::{FileEnsure, NodeSystem, Owner, UnitEnsure, UnitState};
 use serde_json::{Value, json};
 
 use super::{Owned, Step};
@@ -83,20 +84,18 @@ fn host_error(failure: orbit_host::Failure) -> String {
     format!("{}: {}", failure.code, failure.detail)
 }
 
-/// `file_ensure` on the node, with `content` held for it. Answers whether it changed anything.
-fn ensure(order: Value, content: Option<&[u8]>) -> Result<bool, String> {
-    let mut system = orbit_host::NodeSystem::new();
-    let mut order = order;
-    if let Some(content) = content {
-        order["content"] = system.blob(content.to_vec());
-    }
-    orbit_host::file_ensure(&system, &order)
-        .map(|changes| changes > 0)
+fn ensure(request: FileEnsure) -> Result<bool, String> {
+    orbit_host::file_ensure(&NodeSystem::new(), request)
+        .map(orbit_host::Changes::changed)
         .map_err(host_error)
 }
 
-fn owner(o: &Owned) -> Value {
-    json!({"user": o.owner, "group": o.group, "mode": format!("{:04o}", o.mode)})
+fn owner(o: &Owned) -> Owner {
+    Owner {
+        user: o.owner.clone(),
+        group: o.group.clone(),
+        mode: format!("{:04o}", o.mode),
+    }
 }
 
 impl Run {
@@ -131,10 +130,10 @@ impl Run {
             }
             Step::Packages(names) => self.packages(names),
             Step::User { name, home } => user(name, home),
-            Step::Dir(o) => ensure(
-                json!({"state": "directory", "path": o.path, "owner": owner(o)}),
-                None,
-            ),
+            Step::Dir(o) => ensure(FileEnsure::Directory {
+                path: o.path.clone(),
+                owner: owner(o),
+            }),
             Step::File {
                 owned,
                 content,
@@ -153,10 +152,10 @@ impl Run {
                 // The unit's drop-in folder, which other drop-ins may share.
                 if let Some(folder) = Path::new(&owned.path).parent().and_then(Path::to_str) {
                     let folder = Owned::root(folder, 0o755);
-                    ensure(
-                        json!({"state": "directory", "path": folder.path, "owner": owner(&folder)}),
-                        None,
-                    )?;
+                    ensure(FileEnsure::Directory {
+                        owner: owner(&folder),
+                        path: folder.path,
+                    })?;
                 }
                 let changed = write_file(owned, content.as_bytes(), None)?;
                 // Not marked: a drop-in orders the unit's next start and never restarts a running unit.
@@ -264,10 +263,10 @@ impl Run {
             Step::Caddy(change) => change.apply(&self.changed),
             Step::RemoveUnit { unit } => self.remove_unit(unit),
             Step::Remove { path } => {
-                let changed = ensure(
-                    json!({"state": "absent", "path": path, "recursive": true}),
-                    None,
-                )?;
+                let changed = ensure(FileEnsure::Absent {
+                    path: path.clone(),
+                    recursive: true,
+                })?;
                 // A removed drop-in, like a written one, reloads systemd at once and restarts nothing.
                 if changed && is_drop_in(path) {
                     manager()?;
@@ -352,10 +351,15 @@ impl Run {
         }
         let started = orbit_host::unit_ensure(
             &orbit_host::NodeSystem::new(),
-            &json!({"unit": unit, "enabled": true, "state": "running", "budget_ms": 60_000}),
+            &UnitEnsure {
+                unit: unit.into(),
+                enabled: true,
+                state: UnitState::Running,
+                budget_ms: 60_000,
+            },
         )
         .map_err(host_error)?
-            > 0;
+        .changed();
         if started {
             // A unit that just started runs the files on disk now.
             return Ok(true);
@@ -400,10 +404,18 @@ impl Run {
         }
         orbit_host::unit_ensure(
             &orbit_host::NodeSystem::new(),
-            &json!({"unit": unit, "enabled": false, "state": "stopped", "budget_ms": 60_000}),
+            &UnitEnsure {
+                unit: unit.into(),
+                enabled: false,
+                state: UnitState::Stopped,
+                budget_ms: 60_000,
+            },
         )
         .map_err(host_error)?;
-        ensure(json!({"state": "absent", "path": path}), None)?;
+        ensure(FileEnsure::Absent {
+            path,
+            recursive: false,
+        })?;
         manager()?;
         Ok(true)
     }
@@ -561,29 +573,46 @@ pub(super) fn write_file(
     content: &[u8],
     check: Option<&[String]>,
 ) -> Result<bool, String> {
+    let mut system = NodeSystem::new();
+    let content = system.blob(content);
+    let write = |path| {
+        orbit_host::file_ensure(
+            &system,
+            FileEnsure::File {
+                path,
+                content: Some(content.clone()),
+                source_path: None,
+                source_sha256: None,
+                owner: owner(o),
+                from_sha256: None,
+            },
+        )
+        .map(orbit_host::Changes::changed)
+        .map_err(host_error)
+    };
+
     if let Some(check) = check {
         let staged = format!("{}.new", o.path);
-        ensure(
-            json!({"state": "file", "path": staged, "owner": owner(o)}),
-            Some(content),
-        )?;
+        write(staged.clone())?;
         let argv: Vec<String> = check.iter().map(|a| a.replace("{}", &staged)).collect();
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
         let checked = command(&argv);
-        ensure(json!({"state": "absent", "path": staged}), None)?;
+        ensure(FileEnsure::Absent {
+            path: staged,
+            recursive: false,
+        })?;
         checked.map_err(|err| format!("check failed: {err}"))?;
     }
-    ensure(
-        json!({"state": "file", "path": o.path, "owner": owner(o)}),
-        Some(content),
-    )
+    write(o.path.clone())
 }
 
 fn link(path: &str, target: &str) -> Result<bool, String> {
-    ensure(
-        json!({"state": "link", "path": path, "target": target, "user": "root", "group": "root"}),
-        None,
-    )
+    ensure(FileEnsure::Link {
+        path: path.into(),
+        target: target.into(),
+        user: "root".into(),
+        group: "root".into(),
+    })
 }
 
 /// Verifies `path` (`/etc/os-release`) names Ubuntu on one of `releases` without sourcing shell

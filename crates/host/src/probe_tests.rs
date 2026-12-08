@@ -10,6 +10,70 @@ use serde_json::{json, Value};
 
 use super::*;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fixture {
+    url: String,
+    budget_ms: u64,
+    #[serde(default)]
+    headers: Vec<ProbeHeader>,
+    ca: Option<String>,
+    resolve: Option<String>,
+    status: Option<Value>,
+}
+
+fn request(input: &Value) -> Result<ProbeRequest, Failure> {
+    let bad = || invalid("invalid probe fixture");
+    if !input.is_object()
+        || ["ca", "resolve", "status"]
+            .into_iter()
+            .any(|key| input.get(key).is_some_and(Value::is_null))
+        || input
+            .get("headers")
+            .and_then(Value::as_array)
+            .is_some_and(|headers| headers.iter().any(|header| !header.is_object()))
+    {
+        return Err(bad());
+    }
+    let Fixture {
+        url,
+        budget_ms,
+        headers,
+        ca,
+        resolve,
+        status,
+    } = parse(input)?;
+    let status = match status {
+        None => ProbeStatus::Success,
+        Some(Value::String(status)) if status == "any" => ProbeStatus::Any,
+        Some(Value::Number(status)) => ProbeStatus::Exact(
+            status
+                .as_u64()
+                .and_then(|code| u16::try_from(code).ok())
+                .ok_or_else(bad)?,
+        ),
+        _ => return Err(bad()),
+    };
+    Ok(ProbeRequest {
+        url,
+        budget_ms,
+        headers,
+        status,
+        ca,
+        resolve,
+    })
+}
+
+pub(super) fn probe_fixture(system: &impl System, input: &Value) -> Result<(), Failure> {
+    super::probe(system, &request(input)?).map(drop)
+}
+
+pub(super) fn probe_status_fixture(system: &impl System, input: &Value) -> Result<u16, Failure> {
+    super::probe_status(system, &request(input)?).map(|response| response.status)
+}
+
+use self::{probe_fixture as probe, probe_status_fixture as probe_status};
+
 /// What curl answers: its exit code and its standard output's bytes.
 type Reply = Result<(Option<i32>, Vec<u8>), String>;
 

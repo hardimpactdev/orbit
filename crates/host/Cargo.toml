@@ -4,7 +4,7 @@ version.workspace = true
 edition = "2021"
 license.workspace = true
 rust-version = "1.89"
-description = "Host primitives: files, dotenv keys, systemd units, HTTP probes, PostgreSQL databases and roles, and locks, on the node or inside one Incus instance"
+description = "Node primitives for files, dotenv keys, systemd units, HTTP probes, packages, and locks"
 
 [dependencies]
 base64 = "0.22"

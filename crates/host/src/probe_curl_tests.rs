@@ -12,6 +12,8 @@ use serde_json::json;
 
 use super::*;
 
+use super::probe_tests::{probe_fixture as probe, probe_status_fixture as probe_status};
+
 /// Serves `response` to every connection on a free local port, until the test process ends.
 fn serve(response: Vec<u8>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");

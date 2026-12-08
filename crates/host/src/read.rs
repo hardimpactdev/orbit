@@ -1,18 +1,13 @@
-//! `file.read`: the digest, type, owner and mode of one path, read only, and a plain file's bytes only when asked, by range. It
-//! never follows a final link: the Gateway sends the digest back as a guard (`from_sha256`) on the write that follows, and
-//! joins the ranges of a file larger than one reply against that one digest.
-//!
-//! With `at`, the path is inside one Incus instance on the Node, read through `incus file` alone ([`crate::at`]): what the
-//! entry itself is, and a plain file's digest, owner, mode and range from one `--archive` copy.
+//! Reads Node paths without following a final symlink. A regular file's digest can guard a subsequent write.
+//! Each requested byte range is read from the same open file as its digest.
 
 use std::fs as stdfs;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::at::{At, Kind};
 use crate::fs::NOFOLLOW;
-use crate::{absolute, invalid, parse, Failure, System};
+use crate::{absolute, invalid, Failure, System};
 
 /// `O_PATH`: the descriptor names the path itself, a link included, and opens nothing for reading.
 const PATH: i32 = 0o10_000_000;
@@ -23,8 +18,6 @@ const NONBLOCK: i32 = 0o4000;
 const NOATIME: i32 = 0o1_000_000;
 /// The most bytes one range holds: its base64 (about 43.7 KiB) and the rest of the answer fit one reply.
 const MOST: u32 = 32 * 1024;
-/// With `at`, the most bytes one `incus file pull` may write on the Node: 1 MiB, and one byte more that marks a larger entry.
-pub(crate) const STAGED: u64 = 1024 * 1024 + 1;
 /// `O_DIRECTORY`: the open fails unless the path is a folder.
 const DIRECTORY: i32 = 0o200_000;
 /// The most directory names one `entries` answer holds, and the most a stored symlink target holds.
@@ -33,42 +26,58 @@ const TARGET_BOUND: usize = 4096;
 /// How many directory names are read before the answer is truncated without a further scan.
 const SCAN: usize = 4096;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    path: String,
+/// A Node path and an optional request for file bytes or directory entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Deserialize), serde(deny_unknown_fields))]
+pub struct FileRead {
+    /// Absolute path on the Node.
+    pub path: String,
+    /// Optional byte range of a regular file.
+    pub content: Option<ReadRange>,
+    /// Optional directory page or symlink target.
+    pub entries: Option<ReadEntries>,
 }
 
-/// The range `content` asks for. It is read by name only, from an object, so a positional order decodes as before it existed.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Range {
-    offset: u64,
-    length: u32,
+/// The byte range to include alongside a regular file's digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Deserialize), serde(deny_unknown_fields))]
+pub struct ReadRange {
+    /// Starting byte offset.
+    pub offset: u64,
+    /// Number of bytes requested, between 1 and 32768.
+    pub length: u32,
 }
 
-/// How many directory names to answer. `after` is the last name a previous answer returned. A symlink answers its stored
-/// target instead, and never the path it names.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entries {
-    limit: u32,
-    /// The last directory name already returned. Absent on the first read.
-    #[serde(default)]
-    after: Option<String>,
+/// A page of directory entries. A symlink returns its stored target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Deserialize), serde(deny_unknown_fields))]
+pub struct ReadEntries {
+    /// Maximum number of names, between 1 and 64.
+    pub limit: u32,
+    /// Last directory name from the previous page.
+    pub after: Option<String>,
 }
 
 /// What `entries` adds. A symlink's `target` is the stored text. A directory's `names` are its own names, at most `limit`,
 /// sorted. `truncated` is a target or a directory that does not fit. `absent` is any other type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Listing {
     /// The stored symlink target, not followed.
-    Target { target: String },
+    Target {
+        /// The target stored in the link.
+        target: String,
+    },
     /// The stored target or the directory does not fit the bound.
     Truncated,
     /// The directory's own names.
-    Names { names: Vec<String>, truncated: bool },
+    Names {
+        /// Sorted child names in this page.
+        names: Vec<String>,
+        /// Whether more names might follow.
+        truncated: bool,
+    },
     /// The path is not a symlink and not a directory.
     Absent,
 }
@@ -116,107 +125,49 @@ pub enum Read {
         #[serde(skip_serializing_if = "Option::is_none")]
         listing: Option<Listing>,
     },
-    /// Something is at the path inside an instance (`at`): `file`, `directory` or `symlink`, the entry itself. Only a plain
-    /// file has a digest, owner, group and mode, which no `incus file` subcommand reads for a folder or a link.
-    #[serde(rename = "present")]
-    Inside {
-        /// `file`, `directory` or `symlink`; a device or a pipe reads as a file.
-        #[serde(rename = "type")]
-        kind: &'static str,
-        /// The SHA-256 of a plain file's bytes, in lower-case hex.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sha256: Option<String>,
-        /// A plain file's numeric owner inside the instance.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        uid: Option<u32>,
-        /// A plain file's numeric group inside the instance.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        gid: Option<u32>,
-        /// A plain file's octal permission bits.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        mode: Option<String>,
-        /// The asked range of a plain file, read from the copy that `sha256` digests.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        content: Option<Content>,
-        /// The plain file's length in bytes, with `content` only.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        size: Option<u64>,
-    },
 }
 
-/// Reads the path without following a final link and answers what it holds, with `content` also the bytes of one range of a
-/// plain file. Changes nothing. With `at`, see [`read_in`].
+/// Reads the path itself and optionally includes the requested byte range or directory page.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for an input outside the admitted shape, and `file.read_failed` for any read that fails or `content`
-/// on anything but a plain file: only a path that is not there answers absent.
-pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
-    let (input, at) = crate::at::take(input)?;
-    let (input, range, entries) = match &input {
-        serde_json::Value::Object(fields)
-            if ["content", "entries"]
-                .iter()
-                .any(|field| fields.contains_key(*field)) =>
-        {
-            let mut fields = fields.clone();
-            let range = fields.remove("content");
-            let entries = fields.remove("entries");
-            (serde_json::Value::Object(fields), range, entries)
-        }
-        _ => (input, None, None),
-    };
-    let input: Input = parse(&input)?;
-    if !absolute(&input.path) || (entries.is_some() && !crate::bounded(&input.path)) {
+/// Returns `host.input_invalid` for invalid paths or options and `file.read_failed` for failed reads.
+pub fn file_read(system: &impl System, input: &FileRead) -> Result<Read, Failure> {
+    let FileRead {
+        path,
+        content,
+        entries,
+    } = input;
+    if !absolute(path) || (entries.is_some() && !crate::bounded(path)) {
         return Err(invalid("path"));
     }
-    let entries = match entries {
-        None => None,
-        Some(_) if at.is_some() || range.is_some() => {
-            return Err(invalid("entries: alone, on the Node"))
-        }
-        Some(value @ serde_json::Value::Object(_)) => {
-            if value.get("after").is_some_and(serde_json::Value::is_null) {
-                return Err(invalid("entries after: one directory name"));
-            }
-            Some(parse::<Entries>(&value)?)
-        }
-        Some(_) => return Err(invalid("entries: an object")),
-    };
-    if entries
-        .as_ref()
-        .is_some_and(|entries| entries.limit == 0 || entries.limit > LIST_LIMIT)
-    {
-        return Err(invalid("entries limit: 1 to 64"));
+    if content.is_some() && entries.is_some() {
+        return Err(invalid("entries: request without content"));
     }
-    if entries
-        .as_ref()
-        .is_some_and(|entries| entries.after.as_ref().is_some_and(|after| !one_name(after)))
-    {
-        return Err(invalid("entries after: one directory name"));
+    if entries.as_ref().is_some_and(|entries| {
+        !(1..=LIST_LIMIT).contains(&entries.limit)
+            || entries.after.as_ref().is_some_and(|after| !one_name(after))
+    }) {
+        return Err(invalid("entries limit or pagination name"));
     }
-    // Present at all, `null` included, it is an object of `offset` and a `length` of 1 to 32 KiB.
-    let range = match range {
-        None => None,
-        Some(range @ serde_json::Value::Object(_)) => Some(parse::<Range>(&range)?),
-        Some(_) => return Err(invalid("content: an object")),
-    };
-    if range
+    if content
         .as_ref()
-        .is_some_and(|range| range.length == 0 || range.length > MOST)
+        .is_some_and(|range| !(1..=MOST).contains(&range.length))
     {
         return Err(invalid("content length: 1 to 32768"));
     }
-    match (at, entries) {
-        (Some(at), None) => read_in(system, &at, &input.path, range.as_ref()),
-        (None, Some(entries)) => read_listed(system, &input.path, &entries),
-        (None, None) => read_node(system, &input.path, range.as_ref()),
-        (Some(_), Some(_)) => Err(invalid("entries: alone, on the Node")),
+    match entries {
+        Some(entries) => read_listed(system, path, entries),
+        None => read_node(system, path, content.as_ref()),
     }
 }
 
 /// The Node's own path, read without following a final link.
-fn read_node(system: &impl System, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
+fn read_node(
+    system: &impl System,
+    shown: &str,
+    range: Option<&ReadRange>,
+) -> Result<Read, Failure> {
     let failed =
         |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let path = system.path(shown);
@@ -283,7 +234,7 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>) -> Result
 
 /// The Node path with `entries`: a symlink answers its stored target, a directory its own names up to `limit`, and any
 /// other type answers the listing absent. The open does not follow a final link, and a name is never joined onto the path.
-fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<Read, Failure> {
+fn read_listed(system: &impl System, shown: &str, entries: &ReadEntries) -> Result<Read, Failure> {
     let failed =
         |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let path = system.path(shown);
@@ -415,70 +366,9 @@ fn listing_fits(read: &Read) -> bool {
     crate::output_fits(&serde_json::json!(read).to_string())
 }
 
-/// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or
-/// `present` with `type` `file`, `directory` or `symlink`. A final link is never followed. A plain file is copied once with
-/// `incus file pull --archive` into a private folder on the Node, and its digest, numeric owner, mode and asked range come
-/// from that one copy; a folder or a link answers its type alone. Each pull writes at most [`STAGED`] bytes on the Node.
-///
-/// # Errors
-///
-/// `file.read_failed` for a failed `incus file` call, a copy that is not a plain file or that reaches [`STAGED`] bytes, a
-/// staged copy whose owner or bytes cannot be read, and `content` on a folder or a link.
-fn read_in(
-    system: &impl System,
-    at: &At,
-    shown: &str,
-    range: Option<&Range>,
-) -> Result<Read, Failure> {
-    let failed = |detail: String| Failure::new("file.read_failed", format!("{shown}: {detail}"));
-    let kind = match at
-        .kind_within(system, shown, Some(STAGED))
-        .map_err(failed)?
-    {
-        None => return Ok(Read::Absent),
-        Some(Kind::File) => "file",
-        Some(Kind::Folder) => "directory",
-        Some(Kind::Link) => "symlink",
-    };
-    if kind != "file" {
-        if range.is_some() {
-            return Err(failed(format!("content of a {kind}")));
-        }
-        return Ok(Read::Inside {
-            kind,
-            sha256: None,
-            uid: None,
-            gid: None,
-            mode: None,
-            content: None,
-            size: None,
-        });
-    }
-    let read = at
-        .archived(system, shown, Some(STAGED), |copy| {
-            let (uid, gid, mode) = system.owner_of(copy)?;
-            let mut stream = stdfs::File::open(copy).map_err(|error| error.to_string())?;
-            let (sha256, content, size) =
-                pass(&mut stream, range).map_err(|error| error.to_string())?;
-            Ok(Read::Inside {
-                kind,
-                sha256: Some(sha256),
-                uid: Some(uid),
-                gid: Some(gid),
-                mode: Some(format!("{:04o}", mode & 0o7777)),
-                content,
-                size,
-            })
-        })
-        .map_err(failed)?;
-    // The entry went between the two calls: nothing is there now.
-    Ok(read.unwrap_or(Read::Absent))
-}
-
-/// The digest of every byte of `stream`, the asked range of them, and with a range the length read.
 fn pass(
     stream: &mut impl std::io::Read,
-    range: Option<&Range>,
+    range: Option<&ReadRange>,
 ) -> std::io::Result<(String, Option<Content>, Option<u64>)> {
     let mut tee = Tee {
         hasher: sha2::Sha256::default(),
@@ -508,7 +398,7 @@ struct Tee<'a> {
     hasher: sha2::Sha256,
     /// How many bytes have passed: the file's length once the pass ends.
     at: u64,
-    range: Option<&'a Range>,
+    range: Option<&'a ReadRange>,
     bytes: Vec<u8>,
 }
 
