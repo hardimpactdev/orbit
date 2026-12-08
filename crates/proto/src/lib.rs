@@ -249,9 +249,9 @@ pub mod action {
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
     /// and the node's fresh state digest.
     pub const NODE_CONVERGE: &str = "node.converge";
-    /// Params `{"sites": [{"id", "domain", "publication", "upstream", "vite_upstream"?, "wake"?}]}`: every Route the
-    /// node's Caddy serves. The agent writes one site file per Route, validates, swaps and reloads. A site with
-    /// `"vite_upstream"` proxies `/__orbit/vite` and `/__orbit/vite/*` to the Instance's dev server.
+    /// Params `{"sites": [{"id", "domain", "publication", "upstream", "wake"?}]}`: every Route the node's Caddy serves.
+    /// The agent writes one site file per Route, validates, swaps and reloads. A development Route goes whole to the
+    /// container's FrankenPHP, which proxies `/__orbit/vite` to the dev server itself.
     pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
     /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
@@ -343,11 +343,16 @@ pub mod action {
     /// a visit to the Gateway's activation endpoint), then an Incus freeze with memory pushed to swap; a container whose
     /// memory does not fit in swap is stopped instead. Refuses while Caddy's loaded Route lacks the wake handler.
     pub const INSTANCE_SLEEP: &str = "instance.sleep";
-    /// Params `{"instance_id", "web"?, "ready_seconds"?, "address"?, "hold_marker"?}`. Wakes a sleeping Instance:
+    /// Params `{"instance_id", "web"?, "ready_seconds"?, "address"?, "dev_env"?}`. Wakes a sleeping Instance:
     /// prefetches its swapped memory, unfreezes it (or boots a container that sleep stopped), waits for its web port,
-    /// then removes the asleep marker. With `hold_marker` it waits for systemd and keeps the marker, so the Gateway can
-    /// render stale Process units before a second wake of the running container releases visitors.
+    /// then removes the asleep marker. With `dev_env` (`{"domain"?, "dev_servers"}`, as [`INSTANCE_DEV_ENV`] takes it)
+    /// it first writes the container's `instance.env` and restarts the running dev servers when the file changed, all
+    /// before visitors reach it.
     pub const INSTANCE_WAKE: &str = "instance.wake";
+    /// Params `{"instance_id", "domain"?, "dev_servers": [{"process_id", "name"}]}`. Writes a development container's
+    /// `/etc/<prefix>/instance.env` (`APP_URL`, `ORBIT_DEV_SERVER_ORIGIN`) for `domain`; when the file changed and the
+    /// container runs, restarts each running dev server named. Answers `{changed, restarted}`.
+    pub const INSTANCE_DEV_ENV: &str = "instance.dev_env";
     /// Params `{"instance_id", "github_token"}`. Puts a new token of the GitHub App in a running development Instance,
     /// where its workspace's Git and `gh` read it, as Orbit's refresher timer does.
     pub const INSTANCE_GITHUB_TOKEN: &str = "instance.github_token";
@@ -489,6 +494,7 @@ pub mod action {
         INSTANCE_SLEEP,
         INSTANCE_WAKE,
         INSTANCE_GITHUB_TOKEN,
+        INSTANCE_DEV_ENV,
         INSTANCE_ACTIVITY,
         INSTANCE_LOGS,
         INSTANCE_TRANSFER_EXPORT,

@@ -103,6 +103,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_MAILPIT_SETUP => instance::mailpit_setup(ctx, &req.params),
         action::INSTANCE_SLEEP => instance::sleep(ctx, &req.params),
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params),
+        action::INSTANCE_DEV_ENV => instance::dev_env(ctx, &req.params),
         action::INSTANCE_ACTIVITY => instance::activity(ctx, &req.params),
         action::INSTANCE_GITHUB_TOKEN => instance::github_token(ctx, &req.params),
         action::INSTANCE_LOGS => logs::instance_logs(ctx, &req.params),

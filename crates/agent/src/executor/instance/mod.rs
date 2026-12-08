@@ -22,6 +22,7 @@
 
 mod attach;
 pub(crate) mod conn;
+pub(super) mod dev_env;
 mod env;
 mod environment;
 mod github;
@@ -47,6 +48,7 @@ use orbit_incus::Session;
 
 pub use attach::connection_environment;
 pub use conn::{session_issue, session_revoke};
+pub use dev_env::dev_env;
 pub use environment::sync_environment;
 pub use machine::{setup, source_read};
 pub use release::{Live, capacity_read, live, release_environment, release_read, rollback};

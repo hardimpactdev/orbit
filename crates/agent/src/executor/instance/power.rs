@@ -105,18 +105,16 @@ struct WakeParams {
     /// NIC first and refuses (`instance.address_changed`) when the container comes up with another.
     #[serde(default)]
     address: Option<String>,
-    /// Keep the asleep marker: the Gateway renders the Instance's stale Process units next, then wakes it again to
-    /// check the web and release visitors. Such a wake waits for systemd instead of the web port.
+    /// The container's `instance.env`: written, and the running dev servers restarted when it changed, while the asleep
+    /// marker still keeps visitors away.
     #[serde(default)]
-    hold_marker: bool,
+    dev_env: Option<super::dev_env::DevEnv>,
 }
 
 impl WakeParams {
-    /// How the wake checks the container: a held wake leaves readiness and the asleep marker to the wake after it.
+    /// How the wake checks the container before it releases visitors.
     fn probe(&self) -> WebProbe {
-        if self.hold_marker {
-            WebProbe::Lifecycle
-        } else if self.web {
+        if self.web {
             WebProbe::Required
         } else {
             WebProbe::NotConfigured
@@ -265,8 +263,9 @@ pub fn wake_headless(ctx: &Context, instance_id: u64) -> Result<(), String> {
 }
 
 /// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, ...}`. A failed
-/// wake keeps the marker, so Caddy keeps visitors away from an app that does not answer; so does a `hold_marker` wake,
-/// until the Gateway wakes the running container again.
+/// wake keeps the marker, so Caddy keeps visitors away from an app that does not answer. With `dev_env`, the first wake
+/// keeps the marker and waits for systemd, the container's `instance.env` follows the Instance's domain, and a second
+/// wake of the running container checks the web and releases visitors.
 pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: WakeParams = parse(params)?;
     let _ = checked_id(p.instance_id)?;
@@ -276,11 +275,25 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err(format!("params.ready_seconds is 1 to {MAX_READY_SECONDS}"));
     }
     let ready = p.ready_seconds.map(Duration::from_secs);
-    let (how, receipt) =
-        wake_container(ctx, p.instance_id, p.probe(), ready, p.address.as_deref())?;
-    if p.hold_marker {
-        wait_systemd(&project(&ctx.roles), &container_name(p.instance_id))?;
-    }
+    let pin = p.address.as_deref();
+    let (how, receipt) = match &p.dev_env {
+        None => wake_container(ctx, p.instance_id, p.probe(), ready, pin)?,
+        Some(env) => {
+            let (project, name) = (project(&ctx.roles), container_name(p.instance_id));
+            let held = wake_container(ctx, p.instance_id, WebProbe::Lifecycle, ready, pin)?;
+            wait_systemd(&project, &name)?;
+            super::dev_env::apply(
+                &ctx.roles.prefix,
+                &mut super::dev_env::Incus {
+                    project: &project,
+                    name: &name,
+                },
+                env,
+            )?;
+            wake_container(ctx, p.instance_id, p.probe(), ready, pin)?;
+            held
+        }
+    };
     let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
     answer["wake"] = json!(how);
     Ok(answer)
@@ -399,13 +412,10 @@ mod tests {
             probe(json!({"instance_id": 3, "web": false})),
             WebProbe::NotConfigured
         );
-        // A held wake keeps the asleep marker whether or not the Instance serves web.
-        for web in [true, false] {
-            assert_eq!(
-                probe(json!({"instance_id": 3, "web": web, "hold_marker": true})),
-                WebProbe::Lifecycle
-            );
-        }
+        let p: WakeParams = parse(&json!({"instance_id": 3, "dev_env": {"domain": "a.orbit",
+            "dev_servers": [{"process_id": 9, "name": "vite"}]}}))
+        .unwrap();
+        assert_eq!(p.dev_env.unwrap().domain.as_deref(), Some("a.orbit"));
         assert_eq!(Marker::Release.probe(), WebProbe::NotConfigured);
         assert_eq!(Marker::Hold.probe(), WebProbe::Lifecycle);
         assert_eq!(

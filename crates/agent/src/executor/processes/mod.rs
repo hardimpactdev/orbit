@@ -190,9 +190,6 @@ pub struct CreateInput {
     /// A file systemd reads values from when it exists, such as the application's `.env`.
     #[serde(default)]
     pub environment_file: Option<String>,
-    /// Environment variables systemd unsets for the unit (`UnsetEnvironment=...`).
-    #[serde(default)]
-    pub unset_environment: Vec<String>,
     #[serde(default)]
     pub required_mount_paths: Vec<String>,
     #[serde(default)]
@@ -213,7 +210,7 @@ pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let (production, params) = production(params)?;
     let input: CreateInput = parse(&params)?;
     let at = Where::of(input.instance_id, production)?;
-    let placed = place(ctx, input)?;
+    let placed = place(ctx, input, production)?;
     on_target!(ctx, at, node => create(&mut node, &environment_dir(ctx), placed.spec, placed.start)
         .map_err(|e| e.to_string()))
 }
@@ -258,9 +255,12 @@ struct Placed {
 /// The spec of `input` where it runs. On the node the unit runs as the named account or the
 /// agent user. In a container it runs as the app account with the runtime folder's `PATH`, the
 /// same in development and production containers, and a bare program name resolves to that
-/// runtime folder's build (Orbit's `ContainerProcessCommands`).
-fn place(ctx: &Context, input: CreateInput) -> Result<Placed, String> {
+/// runtime folder's build (Orbit's `ContainerProcessCommands`). A development container's unit also reads its
+/// `instance.env`.
+fn place(ctx: &Context, input: CreateInput, production: bool) -> Result<Placed, String> {
     let s = &ctx.roles;
+    let instance_env = (input.instance_id.is_some() && !production)
+        .then(|| crate::executor::instance::dev_env::path(&s.prefix));
     let (user, command, placement) = match input.instance_id {
         None => (
             input.user.unwrap_or_else(|| s.user().to_owned()),
@@ -295,7 +295,7 @@ fn place(ctx: &Context, input: CreateInput) -> Result<Placed, String> {
                 .restart_policy
                 .unwrap_or_else(|| DEFAULT_RESTART_POLICY.into()),
             environment_file: input.environment_file,
-            unset_environment: input.unset_environment,
+            instance_env,
             placement,
         },
     })
@@ -720,7 +720,7 @@ pub fn install_instance_definitions_action(ctx: &Context, params: &Value) -> Res
             return Err(invalid("each Process belongs to the Instance").to_string());
         }
         p.instance_id = Some(input.instance_id);
-        placed.push(place(ctx, p)?);
+        placed.push(place(ctx, p, false)?);
     }
     let mut node = in_container(ctx, input.instance_id)?;
     install_definitions(&mut node, &environment_dir(ctx), placed).map_err(|e| e.to_string())
@@ -744,7 +744,7 @@ pub fn install_release_definitions(
         }
         input.instance_id = Some(instance_id);
         input.start = false;
-        placed.push(place(ctx, input)?);
+        placed.push(place(ctx, input, true)?);
     }
     let mut node = node_with(ctx, container.clone(), container.clone());
     install_definitions(&mut node, &environment_dir(ctx), placed).map_err(|e| e.to_string())
@@ -905,6 +905,7 @@ mod tests {
         place(
             &crate::executor::tests::ctx(),
             serde_json::from_value(params).unwrap(),
+            false,
         )
         .unwrap()
     }
@@ -1221,6 +1222,10 @@ mod tests {
         }));
         assert_eq!(p.spec.user, APP_USER);
         assert_eq!(
+            p.spec.instance_env.as_deref(),
+            Some("/etc/orbit/instance.env")
+        );
+        assert_eq!(
             p.spec.placement,
             Placement::Container {
                 home: APP_HOME.into(),
@@ -1232,7 +1237,7 @@ mod tests {
             "command": ["/bin/true"], "start": false
         }))
         .unwrap();
-        let err = place(&ctx, input).err().unwrap();
+        let err = place(&ctx, input, false).err().unwrap();
         assert!(err.starts_with("process.invalid"), "{err}");
     }
 
@@ -1246,7 +1251,8 @@ mod tests {
             "start": true
         }))
         .unwrap();
-        let p = place(&ctx, input).unwrap();
+        let p = place(&ctx, input, true).unwrap();
+        assert_eq!(p.spec.instance_env, None);
         let path = instances::path(&ctx.roles);
         assert!(path.starts_with("/opt/orbit-runtime/current/"), "{path}");
         assert_eq!(
@@ -1494,7 +1500,9 @@ mod tests {
                 "start": true
             }))
             .unwrap();
-            let mut spec = place(&crate::executor::tests::ctx(), input).unwrap().spec;
+            let mut spec = place(&crate::executor::tests::ctx(), input, false)
+                .unwrap()
+                .spec;
             spec.placement = Placement::Container {
                 home: root.display().to_string(),
                 path: "/usr/bin:/bin".into(),

@@ -682,7 +682,7 @@ impl<'a> Node<'a> {
             0,
             0,
             "0644",
-            render::web_config(&p.web, &proxy).as_bytes(),
+            render::web_config(&p.web, &proxy, render::Mode::Production)?.as_bytes(),
         )?;
         push_file(
             &self.project,

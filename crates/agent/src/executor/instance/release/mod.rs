@@ -114,7 +114,7 @@ fn check(p: &ReleaseParams) -> Result<(), String> {
         return Err("params.repository_url must be an https URL".into());
     }
     if !in_workspace(&p.application)
-        || !in_workspace(&p.web.root)
+        || !p.web.root.as_deref().is_some_and(in_workspace)
         || !in_workspace(&p.web.application)
     {
         return Err("params.application and params.web must be inside the workspace".into());

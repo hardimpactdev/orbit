@@ -29,9 +29,9 @@ pub struct Spec {
     pub restart_policy: String,
     /// A file systemd reads values from when it exists, such as the application's `.env`.
     pub environment_file: Option<String>,
-    /// Environment variables systemd unsets for the unit (`UnsetEnvironment=...`), such as
-    /// `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY` on dev-server presets.
-    pub unset_environment: Vec<String>,
+    /// A development container's `instance.env`, read last when it exists, so the Instance's domain
+    /// (`APP_URL`, `ORBIT_DEV_SERVER_ORIGIN`) wins over the Process's own values.
+    pub instance_env: Option<String>,
     pub placement: Placement,
 }
 
@@ -123,11 +123,13 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
         }
         (Some(_), Placement::Container { .. }) => {}
     }
-    if spec.unset_environment.len() > 64
-        || !spec.unset_environment.iter().all(|k| environment_key(k))
-        || has_duplicates(&spec.unset_environment)
-    {
-        return bad("unset environment names are unique identifiers");
+    match (&spec.instance_env, &spec.placement) {
+        (None, _) => {}
+        (Some(_), Placement::Node) => return bad("a node Process has no instance.env"),
+        (Some(file), Placement::Container { .. }) if !valid_mount(file) => {
+            return bad("the instance.env is an absolute path");
+        }
+        (Some(_), Placement::Container { .. }) => {}
     }
     if let Placement::Container { home, path } = &spec.placement
         && (!valid_mount(home) || path.contains(['\0', '\r', '\n', '"', '%', '$']))
@@ -200,12 +202,8 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
     if let Some((path, _)) = &environment {
         let _ = writeln!(content, "EnvironmentFile={}", directive_path(path));
     }
-    if !spec.unset_environment.is_empty() {
-        let _ = writeln!(
-            content,
-            "UnsetEnvironment={}",
-            spec.unset_environment.join(" ")
-        );
+    if let Some(file) = &spec.instance_env {
+        let _ = writeln!(content, "EnvironmentFile=-{}", directive_path(file));
     }
     let command = spec
         .command
@@ -295,7 +293,7 @@ mod tests {
             required_mount_paths: vec!["/srv/work directory".into()],
             restart_policy: "unless-stopped".into(),
             environment_file: None,
-            unset_environment: Vec::new(),
+            instance_env: None,
             placement: Placement::Node,
         }
     }
@@ -386,31 +384,38 @@ mod tests {
         assert!(!files.content.contains("a\"b"));
     }
 
-    /// Orbit's dev-server preset unit: omits the application's `.env` EnvironmentFile and emits
-    /// `UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY` (SystemdProcessRenderer.php:64,117).
+    /// A development container's unit reads `instance.env` last, so the Instance's domain wins over the Process's
+    /// own values; a dev-server preset reads no application `.env`.
     #[test]
-    fn renders_dev_server_preset_unit_with_unset_environment_and_no_dotenv() {
+    fn a_development_unit_reads_instance_env_last() {
         let mut s = spec();
         s.user = "www-data".into();
         s.working_directory = Some("/srv/workspace".into());
         s.required_mount_paths.clear();
-        s.restart_policy = "always".into();
         s.command = vec!["/opt/rt/current/bin/vp".into(), "dev".into()];
         s.environment_file = None;
-        s.unset_environment = vec!["VITE_DEV_SERVER_CERT".into(), "VITE_DEV_SERVER_KEY".into()];
+        s.instance_env = Some("/etc/orbit/instance.env".into());
         s.placement = Placement::Container {
             home: "/var/www".into(),
             path: "/opt/rt/current/bin:/usr/bin:/bin".into(),
         };
         let files = render(&s, "orbit", "/etc/orbit/processes").unwrap();
-        assert!(!files.content.contains("EnvironmentFile=-"));
-        assert!(
-            files
-                .content
-                .contains("UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY\n"),
-            "{}",
-            files.content
-        );
+        let (own, _) = files.environment.as_ref().unwrap();
+        let own_at = files
+            .content
+            .find(&format!("EnvironmentFile={own}"))
+            .unwrap();
+        let instance_at = files
+            .content
+            .find("EnvironmentFile=-/etc/orbit/instance.env\n")
+            .unwrap();
+        assert!(own_at < instance_at, "{}", files.content);
+        assert!(!files.content.contains("/srv/workspace/.env"));
+        assert!(!files.content.contains("UnsetEnvironment"));
+        // A node Process has no instance.env.
+        s.placement = Placement::Node;
+        s.user = "orbit".into();
+        assert!(render(&s, "orbit", "/e").is_err());
     }
 
     /// A changed environment is a new file, and so a new unit; the same values are the same file.
@@ -449,9 +454,7 @@ mod tests {
             Box::new(|s| s.environment_file = Some("../.env".into())),
             Box::new(|s| s.environment_file = Some("/srv/workspace/.env".into())),
             Box::new(|s| s.environment_file = Some("/etc/orbit/gateway.env".into())),
-            Box::new(|s| s.unset_environment = vec!["1BAD".into()]),
-            Box::new(|s| s.unset_environment = vec!["A\nUser=root".into()]),
-            Box::new(|s| s.unset_environment = vec!["A".into(), "A".into()]),
+            Box::new(|s| s.instance_env = Some("/etc/orbit/instance.env".into())),
             Box::new(|s| {
                 s.placement = Placement::Container {
                     home: "/var/www".into(),

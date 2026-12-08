@@ -42,9 +42,6 @@ pub struct Site {
     pub domain: String,
     pub public: bool,
     pub upstream: Upstream,
-    /// Optional dev-server upstream (`http://<container>:5173`) for `/__orbit/vite` and
-    /// `/__orbit/vite/*` (Orbit's `with_development_server`).
-    pub vite_upstream: Option<String>,
     /// The wake handler of a development Instance's Route.
     pub wake: Option<Wake>,
 }
@@ -138,22 +135,6 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
             if !token(domain) || matches!(&upstream, Upstream::Url(u) if !token(u)) {
                 return Err(format!("site {domain:?} has an invalid domain or upstream"));
             }
-            let vite_upstream = match &v["vite_upstream"] {
-                Value::Null => None,
-                Value::String(u)
-                    if (u.starts_with("http://") || u.starts_with("https://")) && token(u) =>
-                {
-                    Some(u.clone())
-                }
-                _ => {
-                    return Err("site.vite_upstream must be an http or https upstream".into());
-                }
-            };
-            if vite_upstream.is_some() && matches!(upstream, Upstream::Release(_)) {
-                return Err(
-                    "site.vite_upstream: a production Route has no development server".into(),
-                );
-            }
             let wake = parse_wake(&v["wake"])?;
             if wake.is_some() && matches!(upstream, Upstream::Release(_)) {
                 return Err("site.wake: a production Route has no wake handler yet".into());
@@ -163,7 +144,6 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
                 domain: domain.into(),
                 public,
                 upstream,
-                vite_upstream,
                 wake,
             })
         })
@@ -219,13 +199,9 @@ pub fn render_for(site: &Site, hibernation: &str, production: &str, local_http: 
         // Slice 6 (ADR 0265) adds the production wake handler around this import.
         Upstream::Release(id) => format!("import {}", upstream_file(production, *id)),
     };
-    let routed = match &site.vite_upstream {
-        None => application,
-        Some(vite) => with_development_server(&application, vite),
-    };
     let handlers = match &site.wake {
-        None => routed,
-        Some(wake) => container_wake(wake, hibernation, &routed),
+        None => application,
+        Some(wake) => container_wake(wake, hibernation, &application),
     };
     let mut out = format!(
         "# Managed by Orbit: route {id}. route.caddy_converge rewrites this file.\n\
@@ -251,19 +227,6 @@ pub fn proxy(upstream: &str) -> String {
         "reverse_proxy {upstream} {{\n        flush_interval -1\n        \
          transport http {{\n            read_timeout 1h\n            response_header_timeout 1h\n            \
          network_proxy none\n        }}\n    }}"
-    )
-}
-
-/// Routes `/__orbit/vite` and `/__orbit/vite/*` to the Instance's dev server and every other
-/// request to `application` (ported from Orbit's `route_publication/caddy/routes.rs`:
-/// `with_development_server`).
-fn with_development_server(application: &str, vite_upstream: &str) -> String {
-    let vite = proxy(vite_upstream).replace('\n', "\n    ");
-    let app = application.replace('\n', "\n    ");
-    format!(
-        "@orbit_vite {{\n        path /__orbit/vite /__orbit/vite/*\n    }}\n    \
-         handle @orbit_vite {{\n        {vite}\n    }}\n    \
-         handle {{\n        {app}\n    }}"
     )
 }
 
@@ -539,7 +502,6 @@ mod tests {
             domain: "docs.orbit".into(),
             public: false,
             upstream: Upstream::Url("http://127.0.0.1:9000".into()),
-            vite_upstream: None,
             wake: None,
         };
         assert_eq!(
@@ -569,7 +531,6 @@ mod tests {
             domain: "shop.orbit".into(),
             public: false,
             upstream: Upstream::Url("http://10.0.3.7:8080".into()),
-            vite_upstream: None,
             wake: Some(Wake {
                 instance_id: 7,
                 origin: "http://10.0.0.1:8080".into(),
@@ -626,40 +587,24 @@ mod tests {
         }
     }
 
+    /// Node Caddy sends a development Route whole to the container's FrankenPHP, which owns `/__orbit/vite`.
     #[test]
-    fn a_dev_server_route_proxies_orbit_vite_paths_to_the_dev_port() {
+    fn a_development_site_never_names_the_dev_server() {
         let params = json!({"sites": [{
             "id": 6,
             "domain": "nckrtl.orbit",
             "publication": "private",
             "upstream": "http://10.0.3.7:8080",
-            "vite_upstream": "http://10.0.3.7:5173",
             "wake": {"instance_id": 7, "activation_origin": "http://10.0.0.1:8080"}
         }]});
         let site = parse(&params).unwrap().remove(0);
         let text = render(&site, "/var/lib/orbit/caddy/hibernation", PROD);
-        assert!(text.contains("@orbit_vite {\n"), "{text}");
-        assert!(
-            text.contains("path /__orbit/vite /__orbit/vite/*\n"),
-            "{text}"
-        );
-        assert!(text.contains("handle @orbit_vite {\n"), "{text}");
-        assert!(
-            text.contains("reverse_proxy http://10.0.3.7:5173 {"),
-            "{text}"
-        );
         assert!(
             text.contains("reverse_proxy http://10.0.3.7:8080 {"),
             "{text}"
         );
         assert!(text.contains("forward_auth @orbit_asleep"), "{text}");
-        for bad in [
-            json!({"id": 6, "domain": "a.orbit", "publication": "private", "upstream": "http://x:8080", "vite_upstream": "ftp://x:5173"}),
-            json!({"id": 6, "domain": "a.orbit", "publication": "private", "upstream": "http://x:8080", "vite_upstream": "http://x:5173 {"}),
-            json!({"id": 6, "domain": "a.orbit", "publication": "private", "release": 3, "vite_upstream": "http://x:5173"}),
-        ] {
-            assert!(parse(&json!({"sites": [bad]})).is_err(), "{bad}");
-        }
+        assert!(!text.contains("vite") && !text.contains("5173"), "{text}");
     }
 
     #[test]
@@ -713,7 +658,6 @@ mod tests {
             domain: "nckrtl.omega".into(),
             public: false,
             upstream: Upstream::Url("http://10.253.2.15:8080".into()),
-            vite_upstream: None,
             wake: None,
         };
         let plain = render_for(&site, "/h", "/p", false);

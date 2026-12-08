@@ -37,6 +37,7 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
             | action::INSTANCE_RELEASE_ENVIRONMENT
             | action::INSTANCE_SLEEP
             | action::INSTANCE_WAKE
+            | action::INSTANCE_DEV_ENV
             | action::INSTANCE_TRANSFER_EXPORT
             | action::INSTANCE_TRANSFER_IMPORT
             | action::INSTANCE_TRANSFER_RESTORE

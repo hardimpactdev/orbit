@@ -20,7 +20,12 @@ pub struct File {
 
 /// Every node-bound file of a container on the node whose bridge gateway is `gateway` and whose Mailpit listens on
 /// `smtp_port`. `web` is the Instance's web server, when it serves web pages.
-pub fn files(s: &Settings, gateway: &str, smtp_port: u16, web: Option<&Web>) -> Vec<File> {
+pub fn files(
+    s: &Settings,
+    gateway: &str,
+    smtp_port: u16,
+    web: Option<&Web>,
+) -> Result<Vec<File>, String> {
     let mut files: Vec<File> = instances::node_bound_files(s, &egress::origin(gateway))
         .into_iter()
         .map(|(path, content)| File {
@@ -39,7 +44,7 @@ pub fn files(s: &Settings, gateway: &str, smtp_port: u16, web: Option<&Web>) -> 
         };
         files.push(File {
             path: names.web_config(),
-            content: render::web_config(web, gateway),
+            content: render::web_config(web, gateway, render::Mode::Development)?,
             only_over: None,
         });
     }
@@ -54,14 +59,14 @@ pub fn files(s: &Settings, gateway: &str, smtp_port: u16, web: Option<&Web>) -> 
                 only_over: Some(mail::MARKER),
             }),
     );
-    files
+    Ok(files)
 }
 
 /// Writes this node's [`files`] into container `name`.
 pub fn rewrite(s: &Settings, project: &str, name: &str, web: Option<&Web>) -> Result<(), String> {
     let s = s.effective();
     let gateway = bridge_gateway(&s)?;
-    for file in files(&s, &gateway, s.mailpit_smtp_port, web) {
+    for file in files(&s, &gateway, s.mailpit_smtp_port, web)? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?
                 .is_some_and(|(bytes, _)| bytes.starts_with(marker.as_bytes()));
@@ -93,11 +98,11 @@ mod tests {
     fn every_node_bound_file_names_the_destination() {
         let s = settings("orbit-omega");
         let web = Web {
-            root: "/srv/workspace/public".into(),
+            root: Some("/srv/workspace/public".into()),
             application: "/srv/workspace".into(),
         };
-        let a = files(&s, "10.10.0.1", 1025, Some(&web));
-        let b = files(&s, "10.20.0.1", 2025, Some(&web));
+        let a = files(&s, "10.10.0.1", 1025, Some(&web)).unwrap();
+        let b = files(&s, "10.20.0.1", 2025, Some(&web)).unwrap();
         let paths = |f: &[File]| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&a), paths(&b));
         for want in [
@@ -159,7 +164,7 @@ mod tests {
         );
         // An Instance without web pages has no FrankenPHP configuration to write.
         assert!(
-            !paths(&files(&s, "10.20.0.1", 2025, None))
+            !paths(&files(&s, "10.20.0.1", 2025, None).unwrap())
                 .iter()
                 .any(|p| p.ends_with("Caddyfile"))
         );

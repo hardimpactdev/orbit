@@ -31,21 +31,91 @@ impl Names<'_> {
     }
 }
 
-/// The web server's settings: the web root and the application folder FrankenPHP starts in.
+/// The web server's settings: the web root and the application folder FrankenPHP starts in. A development Instance
+/// without a web root is a frontend app: FrankenPHP serves it from its dev server.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Web {
-    pub root: String,
+    #[serde(default)]
+    pub root: Option<String>,
     pub application: String,
 }
 
-/// FrankenPHP's configuration: Orbit's template, trusting only the bridge address the node's Caddy comes from.
-pub fn web_config(web: &Web, proxy: &str) -> String {
-    let root = web.root.replace('\\', "\\\\").replace('"', "\\\"");
-    CADDYFILE
+/// Which container FrankenPHP serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// A development container: `/__orbit/vite` goes to the dev server on [`DEV_SERVER_PORT`].
+    Development,
+    /// A production release: PHP only.
+    Production,
+}
+
+/// The port a dev-server preset (`vite`, `vp-dev`) listens on in the container.
+pub const DEV_SERVER_PORT: u16 = 5173;
+
+/// The same-origin path FrankenPHP proxies to the dev server; the presets run under `--base=/__orbit/vite/`.
+pub const DEV_SERVER_PATH: &str = "/__orbit/vite";
+
+/// FrankenPHP's configuration: Orbit's template, trusting only the bridge address the node's Caddy comes from. A
+/// development container proxies `/__orbit/vite*` to its dev server on loopback, with `Host: localhost:5173` so Vite
+/// accepts the request whatever domain the Route has; a frontend app (no web root) sends every path there.
+pub fn web_config(web: &Web, proxy: &str, mode: Mode) -> Result<String, String> {
+    let mut site = String::new();
+    if mode == Mode::Development {
+        site.push_str(&format!(
+            "    handle {DEV_SERVER_PATH}* {{\n{}    }}\n",
+            dev_server_proxy("        ")
+        ));
+    }
+    match (&web.root, mode) {
+        (Some(root), _) => {
+            let root = root.replace('\\', "\\\\").replace('"', "\\\"");
+            site.push_str(
+                &PHP_SITE
+                    .replace("__ORBIT_PROXY__", proxy)
+                    .replace("__ORBIT_ROOT__", &root),
+            );
+        }
+        (None, Mode::Development) => {
+            site.push_str(&format!(
+                "    handle {{\n{}    }}\n",
+                dev_server_proxy("        ")
+            ));
+        }
+        (None, Mode::Production) => {
+            return Err("params.web.root: a production release serves a web root".into());
+        }
+    }
+    Ok(CADDYFILE
         .replace("__ORBIT_PROXY__", proxy)
         .replace("__ORBIT_PORT__", &WEB_PORT.to_string())
-        .replace("__ORBIT_ROOT__", &root)
+        .replace("__ORBIT_SITE__", &site))
+}
+
+/// The PHP app: HTTPS facts for a request the node's Caddy forwarded, PHP for everything.
+const PHP_SITE: &str = r#"    root * "__ORBIT_ROOT__"
+    @node_https {
+        remote_ip __ORBIT_PROXY__/32
+        header X-Forwarded-Proto https
+    }
+    handle @node_https {
+        php_server {
+            env HTTPS on
+            env REQUEST_SCHEME https
+            env SERVER_PORT 443
+            env REMOTE_ADDR {client_ip}
+        }
+    }
+    handle {
+        php_server
+    }
+"#;
+
+/// A `reverse_proxy` to the dev server, indented by `indent`.
+fn dev_server_proxy(indent: &str) -> String {
+    format!(
+        "{indent}reverse_proxy 127.0.0.1:{DEV_SERVER_PORT} {{\n{indent}    header_up Host localhost:{DEV_SERVER_PORT}\n{indent}}}\n"
+    )
 }
 
 pub fn web_unit(n: &Names, web: &Web) -> String {
@@ -89,19 +159,105 @@ mod tests {
         }
     }
 
-    #[test]
-    fn web_config_fills_orbit_template() {
-        let web = Web {
-            root: "/srv/workspace/public".into(),
+    fn php() -> Web {
+        Web {
+            root: Some("/srv/workspace/public".into()),
             application: "/srv/workspace".into(),
-        };
-        let c = web_config(&web, "10.253.0.1");
+        }
+    }
+
+    fn frontend() -> Web {
+        Web {
+            root: None,
+            application: "/srv/workspace".into(),
+        }
+    }
+
+    const VITE_BLOCK: &str = "    handle /__orbit/vite* {
+        reverse_proxy 127.0.0.1:5173 {
+            header_up Host localhost:5173
+        }
+    }
+";
+
+    #[test]
+    fn a_development_container_proxies_the_dev_server_path() {
+        let c = web_config(&php(), "10.253.0.1", Mode::Development).unwrap();
         assert!(c.contains("trusted_proxies static 10.253.0.1/32"));
+        assert!(c.contains("remote_ip 10.253.0.1/32"));
         assert!(c.contains(":8080 {"));
         assert!(c.contains("root * \"/srv/workspace/public\""));
+        assert!(c.contains(VITE_BLOCK), "{c}");
+        // The dev server path comes before PHP, so Laravel never sees it.
+        assert!(c.find("/__orbit/vite*").unwrap() < c.find("php_server").unwrap());
         assert!(!c.contains("__ORBIT_"));
-        let u = web_unit(&names(), &web);
+        let u = web_unit(&names(), &php());
         assert!(u.contains("ExecStart=/opt/rt/current/php/8.5/bin/frankenphp run --config /etc/orbit-omega/frankenphp.Caddyfile --adapter caddyfile"));
         assert!(u.contains("User=www-data\n"));
+    }
+
+    #[test]
+    fn a_frontend_app_goes_to_its_dev_server_and_production_serves_php_only() {
+        let c = web_config(&frontend(), "10.253.0.1", Mode::Development).unwrap();
+        assert!(c.contains(VITE_BLOCK));
+        assert!(c.contains(
+            "    handle {
+        reverse_proxy 127.0.0.1:5173 {
+            header_up Host localhost:5173
+        }
+    }
+"
+        ));
+        assert!(!c.contains("php_server") && !c.contains("root *"), "{c}");
+
+        let prod = web_config(&php(), "10.253.0.1", Mode::Production).unwrap();
+        assert!(
+            !prod.contains("5173") && !prod.contains("__orbit"),
+            "{prod}"
+        );
+        assert!(prod.contains("php_server"));
+        assert!(web_config(&frontend(), "10.253.0.1", Mode::Production).is_err());
+    }
+
+    /// FrankenPHP accepts every rendered configuration (`frankenphp adapt`). Runs where `ORBIT_TEST_FRANKENPHP` names a
+    /// FrankenPHP binary, such as a node's `/opt/<prefix>-runtime/current/php/8.5/bin/frankenphp`.
+    #[test]
+    fn frankenphp_adapts_every_rendered_configuration() {
+        let Ok(binary) = std::env::var("ORBIT_TEST_FRANKENPHP") else {
+            eprintln!("ORBIT_TEST_FRANKENPHP is not set; skipping frankenphp adapt");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (label, web, mode) in [
+            ("dev", php(), Mode::Development),
+            ("frontend", frontend(), Mode::Development),
+            ("prod", php(), Mode::Production),
+        ] {
+            let path = dir.path().join(format!("{label}.Caddyfile"));
+            std::fs::write(&path, web_config(&web, "10.253.0.1", mode).unwrap()).unwrap();
+            let out = std::process::Command::new(&binary)
+                .args(["adapt", "--adapter", "caddyfile", "--config"])
+                .arg(&path)
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{label}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let text = json.to_string();
+            assert_eq!(
+                text.contains("\"Host\":[\"localhost:5173\"]"),
+                mode == Mode::Development,
+                "{label}: {text}"
+            );
+            assert_eq!(text.contains("127.0.0.1:5173"), mode == Mode::Development);
+        }
     }
 }

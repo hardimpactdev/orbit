@@ -77,6 +77,9 @@ struct CreateParams {
     /// Each Process as `process.create` takes it; `start` names its desired state. They hold environment values.
     #[serde(default)]
     processes: Vec<Value>,
+    /// The container's `instance.env`, written before any unit starts.
+    #[serde(default)]
+    dev_env: super::dev_env::DevEnv,
     /// Take the seed: the Project's default.
     #[serde(default)]
     seed: bool,
@@ -154,7 +157,7 @@ fn valid_input(p: &str) -> bool {
 
 fn check_web(web: Option<&Web>) -> Result<(), String> {
     if let Some(w) = web
-        && (!in_workspace(&w.root) || !in_workspace(&w.application))
+        && (w.root.as_deref().is_some_and(|r| !in_workspace(r)) || !in_workspace(&w.application))
     {
         return Err("params.web paths must be inside the workspace".into());
     }
@@ -200,6 +203,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     m.mail = p.mail;
     m.web = p.web;
     m.processes = p.processes;
+    m.dev_env = Some(p.dev_env);
     let plan = phases::CreatePlan {
         instance_id: p.instance_id,
         steps: &p.steps,
@@ -329,6 +333,8 @@ struct Container<'a> {
     environment: Option<Environment>,
     web: Option<Web>,
     processes: Vec<Value>,
+    /// A create's `instance.env`.
+    dev_env: Option<super::dev_env::DevEnv>,
     /// The units [`Machine::start_units`] waited for, which the check reads again.
     units: Vec<String>,
     mail: mail::Mail,
@@ -359,6 +365,7 @@ impl<'a> Container<'a> {
             environment: None,
             web: None,
             processes: Vec::new(),
+            dev_env: None,
             units: Vec::new(),
             mail: mail::Mail::default(),
             conn: None,
@@ -1112,6 +1119,9 @@ impl Machine for Container<'_> {
             path: &path,
             php_bin: &php_bin,
         };
+        if let Some(env) = &self.dev_env {
+            super::dev_env::apply(&s.prefix, &mut super::dev_env::Incus { project, name }, env)?;
+        }
         let mut units = Vec::new();
         if let Some(web) = &self.web {
             let proxy = bridge_gateway(s)?;
@@ -1122,7 +1132,7 @@ impl Machine for Container<'_> {
                 0,
                 0,
                 "0644",
-                render::web_config(web, &proxy).as_bytes(),
+                render::web_config(web, &proxy, render::Mode::Development)?.as_bytes(),
             )?;
             push_file(
                 project,
