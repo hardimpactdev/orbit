@@ -1,14 +1,14 @@
-# Builds one version of a shared runtime folder:
+# Builds one version of the runtime folder:
 #   <root>/<version>/{php/<php>,composer,node,vite-plus,vite-plus-home,bin/{composer,node,npm,npx,vp}}
-# and the Vite+ home it links at <root>/vite-plus/<vp-home-id> (Orbit's instance-folder.yml and
-# instance-vite-plus-home.yml). A version that exists with a complete Vite+ home is complete: the version is
-# built under a staging name and renamed last, and the Vite+ home writes `.complete` last.
-# Args: root version php-archive php-version composer-phar node-archive node-version vp-archive vp-version vp-lock vp-home-id npm-cache.
+# and the Vite+ home it links at <root>/vite-plus/<vp-home-id>. A version that exists with a complete Vite+ home is
+# complete: the version is built under a staging name and renamed last, and the Vite+ home writes `.complete` last.
+# The Vite+ home is `vp`'s own setup from the pinned release archive: it installs `vite-plus` from the archive's
+# vp-install-lock.yaml with the pnpm version the binary pins, run by the pinned Node, which is also the home's default.
+# Args: root version php-archive php-version composer-phar node-archive node-version vp-archive vp-version vp-home-id.
 # Prints `changed` or `unchanged`.
 set -eu
 root=$1 version=$2 php_archive=$3 php_version=$4 composer=$5
-node_archive=$6 node_version=$7 vp_archive=$8 vp_version=$9
-vp_lock=${10} vp_home_id=${11} npm_cache=${12}
+node_archive=$6 node_version=$7 vp_archive=$8 vp_version=$9 vp_home_id=${10}
 
 vp_home="$root/vite-plus/$vp_home_id"
 if [ -d "$root/$version" ] && [ -f "$vp_home/.complete" ]; then
@@ -22,40 +22,30 @@ fix_owner() {
 	fi
 }
 
+# Runs `vp` with the Vite+ home and a scratch HOME, so its setup writes nothing outside the home.
+vp_in_home() {
+	HOME="$scratch" VP_HOME="$vp_home" VP_NO_UPDATE_CHECK=1 CI=1 PATH=/usr/bin:/bin "$@"
+}
+
 build_vp_home() {
-	src_vp=$1 src_bin=$2
+	src_vp=$1
 	rm -rf "$vp_home"
-	mkdir -p "$vp_home/bin" "$vp_home/node_modules" "$vp_home/recipe/runtime" "$vp_home/js_runtime/node/$node_version" "$npm_cache"
-	install -m 0755 "$src_vp" "$vp_home/bin/vp"
-	: > "$vp_home/bin/.vp-setup-complete"
-	chmod 0644 "$vp_home/bin/.vp-setup-complete"
-	printf '{"name":"orbit-recipe-vite-plus","version":"%s","private":true,"dependencies":{"vite-plus":"%s"}}\n' \
-		"$vp_version" "$vp_version" > "$vp_home/recipe/runtime/package.json"
-	chmod 0644 "$vp_home/recipe/runtime/package.json"
-	cp "$vp_lock" "$vp_home/recipe/runtime/package-lock.json"
-	chmod 0644 "$vp_home/recipe/runtime/package-lock.json"
-	HOME="$npm_cache" \
-		PATH="$src_bin:/usr/bin:/bin" \
-		npm_config_cache="$npm_cache" \
-		NODE_USE_ENV_PROXY=1 \
-		"$src_bin/npm" ci --ignore-scripts --no-audit --no-fund --prefix "$vp_home/recipe/runtime" >/dev/null
-	ln -s "$vp_home/recipe/runtime/node_modules/vite-plus" "$vp_home/node_modules/vite-plus"
-	ln -s vp "$vp_home/bin/node"
-	ln -s vp "$vp_home/bin/npm"
-	ln -s vp "$vp_home/bin/npx"
+	scratch=$(mktemp -d)
+	mkdir -p "$vp_home/js_runtime/node/$node_version"
 	tar -xJf "$node_archive" -C "$vp_home/js_runtime/node/$node_version" --strip-components=1 --no-same-owner
-	(
-		cd "$vp_home"
-		VP_HOME="$vp_home" VP_NO_UPDATE_CHECK=1 PATH="$vp_home/bin:$src_bin:/usr/bin:/bin" \
-			"$vp_home/bin/vp" env default "$node_version" >/dev/null
-	)
-	got=$(
-		cd "$vp_home"
-		VP_HOME="$vp_home" VP_NO_UPDATE_CHECK=1 PATH="$vp_home/bin:$src_bin:/usr/bin:/bin" \
-			"$vp_home/bin/vp" env exec node --version
-	)
+	vp_in_home env VP_SETUP_NODE_VERSION="$node_version" VP_SELF_SETUP_NO_MODIFY_PATH=1 VP_SELF_SETUP_SHELL=sh \
+		"$src_vp" >/dev/null
+	vp_in_home "$vp_home/bin/vp" env default "$node_version" >/dev/null
+	got=$(cd "$vp_home" && vp_in_home "$vp_home/bin/vp" env exec node --version)
+	rm -rf "$scratch"
 	if [ "$got" != "v$node_version" ]; then
 		echo "the Vite+ home runs Node $got, not v$node_version" >&2
+		rm -rf "$vp_home"
+		exit 1
+	fi
+	if [ ! -f "$vp_home/$vp_version/node_modules/vite-plus/package.json" ] ||
+		[ "$(ls "$vp_home/js_runtime/node")" != "$node_version" ]; then
+		echo "the Vite+ home is not vite-plus $vp_version on Node $node_version alone" >&2
 		rm -rf "$vp_home"
 		exit 1
 	fi
@@ -66,7 +56,7 @@ build_vp_home() {
 }
 
 if [ -d "$root/$version" ]; then
-	build_vp_home "$root/$version/vite-plus/vp" "$root/$version/bin"
+	build_vp_home "$root/$version/vite-plus/vp"
 	echo changed
 	exit 0
 fi
@@ -84,7 +74,7 @@ ln -s "../node/$node_dir/bin/npm" "$stage/bin/npm"
 ln -s "../node/$node_dir/bin/npx" "$stage/bin/npx"
 tar -xzf "$vp_archive" -C "$stage/vite-plus" --no-same-owner
 if [ ! -f "$vp_home/.complete" ]; then
-	build_vp_home "$stage/vite-plus/vp" "$stage/bin"
+	build_vp_home "$stage/vite-plus/vp"
 fi
 ln -s "$vp_home" "$stage/vite-plus-home"
 ln -s ../vite-plus-home/bin/vp "$stage/bin/vp"

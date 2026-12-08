@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use super::Context;
 use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
-use super::roles::{instances, runtime::Flavor};
+use super::roles::instances;
 use guest::{Container, Guest};
 use spec::{Desired, ExecutionContext, Intent};
 
@@ -701,21 +701,15 @@ fn check_container_running(status: Option<&str>) -> Result<(), ScheduleError> {
 
 /// The Instance's container (or a production Instance's live release), which must exist and run.
 fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, String> {
-    let (project, name, live, flavor) = if production {
+    let (project, name, live) = if production {
         let live = instance::live(ctx, instance_id)?
             .ok_or_else(|| ScheduleError::TargetUnavailable {}.to_string())?;
-        (
-            live.project.clone(),
-            live.name.clone(),
-            Some(live),
-            Flavor::Production,
-        )
+        (live.project.clone(), live.name.clone(), Some(live))
     } else {
         (
             instance::project(&ctx.roles),
             instance::container_name(instance_id),
             None,
-            instance::FLAVOR,
         )
     };
     let found = incus::instance(&project, &name)?;
@@ -728,7 +722,7 @@ fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, 
             uid: 0,
             gid: 0,
         },
-        path: instances::path(&ctx.roles, flavor),
+        path: instances::path(&ctx.roles),
         _live: live,
     })
 }

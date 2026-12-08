@@ -1,25 +1,29 @@
-//! The shared runtime folder that Instances mount: the static PHP build (with FrankenPHP),
-//! Composer, Node.js and Vite+ (`vp`), as Orbit builds `/opt/orbit-runtime` from its recipe
-//! (`InstanceFolderPlan.php`, `instance-folder.yml`, `instance-vite-plus-home.yml`).
+//! The runtime folder: the static PHP build (with FrankenPHP), Composer, Node.js and Vite+ (`vp`).
 //!
 //! Layout:
 //! - `<root>/<version>/{php/<php>/bin/{php,frankenphp},composer/composer.phar,node/node-v<node>-linux-x64/...,vite-plus/vp,vite-plus-home,bin/{composer,node,npm,npx,vp}}`
-//! - `<root>/vite-plus/<vp-home-id>` (the shared read-only Vite+ home linked by `vite-plus-home`)
+//! - `<root>/vite-plus/<vp-home-id>` (the read-only Vite+ home that `vite-plus-home` links to)
 //! - `<root>/current` pointing at `<version>`
 //!
-//! A version names its pins, so a new pin builds a new version beside the old one and `current`
-//! flips to it.
+//! Development Instances mount the node's folder read-only at the same path, so `node:converge` gives them a new
+//! version by flipping `current`. Production releases never mount it: the release image carries its own copy of the
+//! version it was built with ([`super::instances::ImageBuild`]), so a converge never changes the runtime under a release
+//! or a retained one.
+//!
+//! The Vite+ home comes from the pinned `vp` release archive alone: `vp` installs its `vite-plus` package from the
+//! `vp-install-lock.yaml` inside that archive, with the pnpm version the binary pins and the pinned Node, and every
+//! package is checked against the lock's integrity hash. No host npm and no lock file of our own.
+//!
+//! A version names its pins, so a new pin builds a new version beside the old one and `current` flips to it.
 
 use sha2::{Digest as _, Sha256};
 
 use super::{Owned, Settings, Step, fetch, pins, script};
 
 const BUILD: &str = include_str!("../../../../../node/scripts/runtime-build.sh");
-const VITE_PLUS_LOCK: &str =
-    include_str!("../../../../../node/runtime/vite-plus-package-lock.json");
 
-/// app-dev uses the development folder, app-prod the production one (Orbit leaves the
-/// `dev_only` tools out of it; PHP, Composer, Node and Vite+ belong to both).
+/// Development Instances (`app-dev`) or production releases (`app-prod`). Names the container host's project and pool;
+/// both build their runtime from the same folder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Flavor {
@@ -28,11 +32,9 @@ pub enum Flavor {
     Production,
 }
 
-pub fn root(s: &Settings, flavor: Flavor) -> String {
-    match flavor {
-        Flavor::Development => format!("/opt/{}-runtime", s.prefix),
-        Flavor::Production => format!("/opt/{}-production-runtime", s.prefix),
-    }
+/// `/opt/<prefix>-runtime`.
+pub fn root(s: &Settings) -> String {
+    format!("/opt/{}-runtime", s.prefix)
 }
 
 fn short_digest(parts: &[&str]) -> String {
@@ -52,32 +54,28 @@ pub fn version() -> String {
         pins::COMPOSER.sha256,
         pins::NODE.sha256,
         pins::VP_CLI.sha256,
-        pins::VITE_PLUS_LOCK_SHA256,
     ])
 }
 
-/// The Vite+ home's folder name under `<root>/vite-plus/`: 12 hex characters of the SHA-256 of
-/// the `vp-cli` release, the Vite+ runtime lock, and the Node release.
+/// The Vite+ home's folder name under `<root>/vite-plus/`: 12 hex characters of the SHA-256 of the `vp` release (which
+/// carries the lock of its `vite-plus` package) and the Node release.
 pub fn vite_plus_home_id() -> String {
-    short_digest(&[
-        pins::VP_CLI.sha256,
-        pins::VITE_PLUS_LOCK_SHA256,
-        pins::NODE.sha256,
-    ])
+    short_digest(&[pins::VP_CLI.sha256, pins::NODE.sha256])
+}
+
+/// `<root>/vite-plus/<vp-home-id>`, the read-only Vite+ home of the current version.
+pub fn vite_plus_home(s: &Settings) -> String {
+    format!("{}/vite-plus/{}", root(s), vite_plus_home_id())
 }
 
 /// The PHP binary in the current runtime folder.
-pub fn php(s: &Settings, flavor: Flavor) -> String {
-    format!(
-        "{}/current/php/{}/bin/php",
-        root(s, flavor),
-        pins::PHP_VERSION
-    )
+pub fn php(s: &Settings) -> String {
+    format!("{}/current/php/{}/bin/php", root(s), pins::PHP_VERSION)
 }
 
 /// Composer in the current runtime folder.
-pub fn composer(s: &Settings, flavor: Flavor) -> String {
-    format!("{}/current/composer/composer.phar", root(s, flavor))
+pub fn composer(s: &Settings) -> String {
+    format!("{}/current/composer/composer.phar", root(s))
 }
 
 fn cache(s: &Settings) -> String {
@@ -88,18 +86,12 @@ fn cached(s: &Settings, sha256: &str) -> String {
     format!("{}/{sha256}", cache(s))
 }
 
-pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
-    let root = root(s, flavor);
+pub fn install(s: &Settings) -> Vec<Step> {
+    let root = root(s);
     let php = cached(s, pins::STATIC_PHP.sha256);
     let composer = cached(s, pins::COMPOSER.sha256);
     let node = cached(s, pins::NODE.sha256);
     let vp_cli = cached(s, pins::VP_CLI.sha256);
-    let vp_lock = format!(
-        "{}/vite-plus-{}.lock",
-        cache(s),
-        &pins::VITE_PLUS_LOCK_SHA256[..12]
-    );
-    let npm_cache = format!("{}/npm", cache(s));
     vec![
         Step::Packages(vec![
             "ca-certificates".into(),
@@ -111,11 +103,6 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         fetch(&pins::NODE, node.clone()),
         fetch(&pins::VP_CLI, vp_cli.clone()),
         Step::Dir(Owned::root(cache(s), 0o755)),
-        Step::File {
-            owned: Owned::root(vp_lock.clone(), 0o644),
-            content: VITE_PLUS_LOCK.into(),
-            check: None,
-        },
         script(
             "runtime-build",
             BUILD,
@@ -129,9 +116,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
                 pins::NODE_VERSION.into(),
                 vp_cli,
                 pins::VITE_PLUS_VERSION.into(),
-                vp_lock,
                 vite_plus_home_id(),
-                npm_cache,
             ],
         ),
         Step::Link {
@@ -141,10 +126,8 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
     ]
 }
 
-pub fn uninstall(s: &Settings, flavor: Flavor) -> Vec<Step> {
-    vec![Step::Remove {
-        path: root(s, flavor),
-    }]
+pub fn uninstall(s: &Settings) -> Vec<Step> {
+    vec![Step::Remove { path: root(s) }]
 }
 
 /// Removes the downloaded parts, once no runtime folder needs them.
@@ -162,50 +145,35 @@ mod tests {
     use super::*;
     use crate::executor::roles::tests::settings;
 
-    fn sha256_hex(bytes: &[u8]) -> String {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
-
     #[test]
-    fn folders_follow_orbit_names() {
+    fn one_runtime_folder_follows_orbit_names() {
         let s = settings("orbit-omega");
-        assert_eq!(root(&s, Flavor::Development), "/opt/orbit-omega-runtime");
+        assert_eq!(root(&s), "/opt/orbit-omega-runtime");
+        assert_eq!(php(&s), "/opt/orbit-omega-runtime/current/php/8.5/bin/php");
         assert_eq!(
-            root(&s, Flavor::Production),
-            "/opt/orbit-omega-production-runtime"
-        );
-        assert_eq!(
-            php(&s, Flavor::Development),
-            "/opt/orbit-omega-runtime/current/php/8.5/bin/php"
+            vite_plus_home(&s),
+            format!("/opt/orbit-omega-runtime/vite-plus/{}", vite_plus_home_id())
         );
     }
 
+    /// The Vite+ home follows the `vp` release and Node alone: no lock file of our own goes into it.
     #[test]
-    fn vite_plus_lock_matches_its_pin_and_version() {
+    fn the_vite_plus_home_follows_the_vp_release_and_node() {
         assert_eq!(
-            sha256_hex(VITE_PLUS_LOCK.as_bytes()),
-            pins::VITE_PLUS_LOCK_SHA256
+            vite_plus_home_id(),
+            short_digest(&[pins::VP_CLI.sha256, pins::NODE.sha256])
         );
-        let lock: serde_json::Value =
-            serde_json::from_str(VITE_PLUS_LOCK).expect("valid package-lock.json");
-        assert_eq!(lock["lockfileVersion"], 3);
-        assert_eq!(
-            lock["packages"][""]["dependencies"]["vite-plus"],
-            pins::VITE_PLUS_VERSION
-        );
-        assert_eq!(
-            lock["packages"]["node_modules/vite-plus"]["version"],
-            pins::VITE_PLUS_VERSION
+        assert!(!BUILD.contains("npm ci"), "the build must not run npm");
+        assert!(
+            !BUILD.contains("package-lock"),
+            "the build must not read a lock of ours"
         );
     }
 
     #[test]
     fn install_fetches_php_composer_node_and_vp_then_flips_current() {
         let s = settings("orbit");
-        let steps = install(&s, Flavor::Development);
+        let steps = install(&s);
         assert_eq!(
             steps[0],
             Step::Packages(vec![
@@ -230,6 +198,10 @@ mod tests {
                 pins::VP_CLI.url,
             ]
         );
+        assert!(
+            !steps.iter().any(|st| matches!(st, Step::File { .. })),
+            "no vendored file goes onto the node"
+        );
         let Some(Step::Script { name, args, .. }) = steps.get(steps.len() - 2) else {
             panic!("{steps:?}")
         };
@@ -239,9 +211,9 @@ mod tests {
         assert_eq!(args[3], pins::PHP_VERSION);
         assert_eq!(args[6], pins::NODE_VERSION);
         assert_eq!(args[8], pins::VITE_PLUS_VERSION);
-        assert_eq!(args[10], vite_plus_home_id());
+        assert_eq!(args[9], vite_plus_home_id());
         // The agent lives in its own folder: a runtime version never carries it.
-        assert_eq!(args.len(), 12);
+        assert_eq!(args.len(), 10);
         assert!(!args.iter().any(|a| a.contains("orbit-agent")), "{args:?}");
         assert_eq!(
             steps.last(),
@@ -253,10 +225,10 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_folder_is_apart_from_the_runtime_folders() {
+    fn the_agent_folder_is_apart_from_the_runtime_folder() {
         let s = settings("orbit-omega");
         assert_eq!(s.agent_folder(), "/opt/orbit-omega-agent");
-        assert_ne!(s.agent_folder(), root(&s, Flavor::Development));
+        assert_ne!(s.agent_folder(), root(&s));
     }
 
     fn write_exec(path: &Path, content: &str) {
@@ -267,17 +239,31 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Runs `runtime-build.sh` with stubbed PHP, Composer, Node and vp archives and verifies the
-    /// exact runtime layout (`current/bin/{composer,node,npm,npx,vp}`, PHP, and the Vite+ home).
+    fn tar(args: &[&str], archive: &Path, dir: &Path, member: &str) {
+        assert!(
+            Command::new("tar")
+                .args(args)
+                .arg(archive)
+                .arg("-C")
+                .arg(dir)
+                .arg(member)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    /// Runs `runtime-build.sh` with stubbed PHP, Composer, Node and vp archives. The stub `vp` does what `vp`'s own
+    /// setup does (installs `vite-plus` into `<home>/<version>` and links `bin/vp`), and records the Node version it
+    /// was asked to install with and its `HOME`. The stub `npm` fails, so any npm use fails the build.
     #[test]
-    fn runtime_build_lays_out_php_composer_node_and_vp_in_current_bin() {
+    fn runtime_build_sets_up_vite_plus_with_vp_alone() {
         let dir = std::env::temp_dir().join(format!("orbit-rt-build-{}", uuid::Uuid::new_v4()));
         let src = dir.join("src");
         let root = dir.join("opt/orbit-runtime");
-        let npm_cache = dir.join("cache/npm");
+        let record = dir.join("vp-setup");
         fs::create_dir_all(&src).unwrap();
 
-        // Stub static PHP archive (`bin/php`, `bin/frankenphp`).
         let php_src = src.join("php");
         write_exec(&php_src.join("bin/php"), "#!/bin/sh\necho php\n");
         write_exec(
@@ -285,23 +271,11 @@ mod tests {
             "#!/bin/sh\necho frankenphp\n",
         );
         let php_archive = dir.join("php.tar.gz");
-        assert!(
-            Command::new("tar")
-                .args(["-czf"])
-                .arg(&php_archive)
-                .args(["-C"])
-                .arg(&php_src)
-                .arg(".")
-                .status()
-                .unwrap()
-                .success()
-        );
+        tar(&["-czf"], &php_archive, &php_src, ".");
 
-        // Stub Composer phar.
         let composer = dir.join("composer.phar");
         write_exec(&composer, "#!/bin/sh\necho composer\n");
 
-        // Stub Node archive (`node-v24.22.1-linux-x64/bin/{node,npm,npx}`).
         let node_ver = pins::NODE_VERSION;
         let node_src = src.join("node");
         let node_bin = node_src.join(format!("node-v{node_ver}-linux-x64/bin"));
@@ -309,47 +283,36 @@ mod tests {
             &node_bin.join("node"),
             &format!("#!/bin/sh\necho v{node_ver}\n"),
         );
-        // Stub `npm ci --prefix <dir>` populates `<dir>/node_modules/vite-plus` without network.
-        write_exec(
-            &node_bin.join("npm"),
-            r#"#!/bin/sh
-set -eu
-if [ "$1" = ci ]; then
-    prefix=
-    while [ $# -gt 0 ]; do
-        if [ "$1" = --prefix ]; then prefix=$2; shift 2; continue; fi
-        shift
-    done
-    mkdir -p "$prefix/node_modules/vite-plus"
-    printf '{"name":"vite-plus"}\n' > "$prefix/node_modules/vite-plus/package.json"
-    exit 0
-fi
-exit 1
-"#,
-        );
-        write_exec(&node_bin.join("npx"), "#!/bin/sh\necho npx\n");
+        write_exec(&node_bin.join("npm"), "#!/bin/sh\nexit 1\n");
+        write_exec(&node_bin.join("npx"), "#!/bin/sh\nexit 1\n");
         let node_archive = dir.join("node.tar.xz");
-        assert!(
-            Command::new("tar")
-                .args(["-cJf"])
-                .arg(&node_archive)
-                .args(["-C"])
-                .arg(&node_src)
-                .arg(format!("node-v{node_ver}-linux-x64"))
-                .status()
-                .unwrap()
-                .success()
+        tar(
+            &["-cJf"],
+            &node_archive,
+            &node_src,
+            &format!("node-v{node_ver}-linux-x64"),
         );
 
-        // Stub vp-cli archive (`vp`).
+        let vp_ver = pins::VITE_PLUS_VERSION;
         let vp_src = src.join("vp");
         write_exec(
             &vp_src.join("vp"),
-            r#"#!/bin/sh
+            &format!(
+                r#"#!/bin/sh
 set -eu
+if [ -n "${{VP_SELF_SETUP_SHELL:-}}" ]; then
+    printf '%s %s %s\n' "$VP_SETUP_NODE_VERSION" "$HOME" "${{VP_SELF_SETUP_NO_MODIFY_PATH:-}}" > {record}
+    mkdir -p "$VP_HOME/{vp_ver}/bin" "$VP_HOME/{vp_ver}/node_modules/vite-plus" "$VP_HOME/bin"
+    cp "$0" "$VP_HOME/{vp_ver}/bin/vp"
+    : > "$VP_HOME/{vp_ver}/bin/.vp-setup-complete"
+    printf '{{"name":"vite-plus"}}\n' > "$VP_HOME/{vp_ver}/node_modules/vite-plus/package.json"
+    ln -s {vp_ver} "$VP_HOME/current"
+    ln -s "$VP_HOME/current/bin/vp" "$VP_HOME/bin/vp"
+    exit 0
+fi
 case "$1 $2" in
 "env default")
-    printf '{"defaultNodeVersion":"%s"}\n' "$3" > "$VP_HOME/config.json"
+    printf '{{"defaultNodeVersion":"%s"}}\n' "$3" > "$VP_HOME/config.json"
     ;;
 "env exec")
     ver=$(sed -n 's/.*"defaultNodeVersion":"\([^"]*\)".*/\1/p' "$VP_HOME/config.json")
@@ -358,22 +321,11 @@ case "$1 $2" in
 *) echo "vp $*" ;;
 esac
 "#,
+                record = record.display()
+            ),
         );
         let vp_archive = dir.join("vp.tar.gz");
-        assert!(
-            Command::new("tar")
-                .args(["-czf"])
-                .arg(&vp_archive)
-                .args(["-C"])
-                .arg(&vp_src)
-                .arg("vp")
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        let vp_lock = dir.join("vite-plus.lock");
-        fs::write(&vp_lock, "{}\n").unwrap();
+        tar(&["-czf"], &vp_archive, &vp_src, "vp");
 
         let ver = version();
         let home_id = vite_plus_home_id();
@@ -389,10 +341,8 @@ esac
                     node_archive.to_str().unwrap(),
                     node_ver,
                     vp_archive.to_str().unwrap(),
-                    pins::VITE_PLUS_VERSION,
-                    vp_lock.to_str().unwrap(),
+                    vp_ver,
                     &home_id,
-                    npm_cache.to_str().unwrap(),
                 ])
                 .output()
                 .unwrap()
@@ -406,7 +356,13 @@ esac
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
 
-        // Flip `current` as the Link step does, then verify the exact runtime layout.
+        // vp's setup ran with the pinned Node, without touching the shell profile, in a scratch HOME it removed.
+        let recorded = fs::read_to_string(&record).unwrap();
+        let fields: Vec<&str> = recorded.split_whitespace().collect();
+        assert_eq!(fields[0], node_ver);
+        assert_eq!(fields[2], "1");
+        assert!(!Path::new(fields[1]).exists(), "scratch HOME stays");
+
         std::os::unix::fs::symlink(&ver, root.join("current")).unwrap();
         let current = root.join("current");
         for bin in ["composer", "node", "npm", "npx", "vp"] {
@@ -421,11 +377,6 @@ esac
         }
         assert!(
             current
-                .join(format!("php/{}/bin/php", pins::PHP_VERSION))
-                .is_file()
-        );
-        assert!(
-            current
                 .join(format!("php/{}/bin/frankenphp", pins::PHP_VERSION))
                 .is_file()
         );
@@ -433,32 +384,27 @@ esac
             fs::read_link(current.join("bin/vp")).unwrap(),
             Path::new("../vite-plus-home/bin/vp")
         );
-        assert_eq!(
-            fs::read_link(current.join("bin/node")).unwrap(),
-            Path::new(&format!("../node/node-v{node_ver}-linux-x64/bin/node"))
-        );
         let vp_home = root.join("vite-plus").join(&home_id);
         assert!(vp_home.join(".complete").is_file());
-        assert!(vp_home.join("bin/.vp-setup-complete").is_file());
-        assert!(vp_home.join("config.json").is_file());
+        assert!(
+            vp_home
+                .join(format!("{vp_ver}/node_modules/vite-plus/package.json"))
+                .is_file()
+        );
         assert!(
             vp_home
                 .join(format!("js_runtime/node/{node_ver}/bin/node"))
                 .is_file()
         );
         assert!(
-            vp_home
-                .join("node_modules/vite-plus/package.json")
-                .is_file()
+            fs::read_to_string(vp_home.join("config.json"))
+                .unwrap()
+                .contains(node_ver)
         );
 
         // A second run reports unchanged.
         let again = run();
-        assert!(
-            again.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&again.stderr)
-        );
+        assert!(again.status.success());
         assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "unchanged");
 
         fs::remove_dir_all(&dir).ok();

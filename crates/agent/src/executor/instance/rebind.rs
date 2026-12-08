@@ -7,7 +7,7 @@
 
 use super::super::roles::{Settings, egress, instances};
 use super::render::{self, Names, Web};
-use super::{FLAVOR, bridge_gateway, incus, mail};
+use super::{bridge_gateway, incus, mail};
 
 /// One file to write, and whether it is written only over an Orbit-managed file already there (the mail proxies exist
 /// only once the mail path was set up).
@@ -21,7 +21,7 @@ pub struct File {
 /// Every node-bound file of a container on the node whose bridge gateway is `gateway` and whose Mailpit listens on
 /// `smtp_port`. `web` is the Instance's web server, when it serves web pages.
 pub fn files(s: &Settings, gateway: &str, smtp_port: u16, web: Option<&Web>) -> Vec<File> {
-    let mut files: Vec<File> = instances::node_bound_files(s, FLAVOR, &egress::origin(gateway))
+    let mut files: Vec<File> = instances::node_bound_files(s, &egress::origin(gateway))
         .into_iter()
         .map(|(path, content)| File {
             path,
@@ -30,8 +30,8 @@ pub fn files(s: &Settings, gateway: &str, smtp_port: u16, web: Option<&Web>) -> 
         })
         .collect();
     if let Some(web) = web {
-        let path = instances::path(s, FLAVOR);
-        let php_bin = instances::php_bin(s, FLAVOR);
+        let path = instances::path(s);
+        let php_bin = instances::php_bin(s);
         let names = Names {
             prefix: &s.prefix,
             path: &path,

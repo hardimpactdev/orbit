@@ -5,7 +5,7 @@ use super::{Settings, Step, caddy, instances, mailpit, runtime};
 
 pub fn install(s: &Settings) -> Vec<Step> {
     let mut steps = caddy::install(s);
-    steps.extend(runtime::install(s, runtime::Flavor::Development));
+    steps.extend(runtime::install(s));
     steps.extend(instances::install(s, runtime::Flavor::Development));
     // After the container host: Mailpit's SMTP listens on the bridge's address.
     steps.extend(mailpit::install(s));

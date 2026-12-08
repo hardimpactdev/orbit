@@ -1096,8 +1096,8 @@ impl Machine for Container<'_> {
     fn start_units(&mut self) -> Result<Value, String> {
         let s = &self.ctx.roles;
         let (project, name) = (&self.project, &self.name);
-        let path = instances::path(s, FLAVOR);
-        let php_bin = instances::php_bin(s, FLAVOR);
+        let path = instances::path(s);
+        let php_bin = instances::php_bin(s);
         let n = Names {
             prefix: &s.prefix,
             path: &path,

@@ -8,9 +8,10 @@
 //! `zfs_parent_dataset` configured makes `<zfs_parent_dataset>/<pool>` as a ZFS Incus pool tagged
 //! with [`pool_owner`], and caps the ZFS ARC (`zfs_arc_max`). A nested node without
 //! `zfs_parent_dataset` gets a btrfs pool in [`nested_pool_source`], which the role makes on the
-//! node's btrfs root and removes with the role. Containers get the shared development runtime
-//! folder read-only at the same path and reach the internet only through the node's Squid egress
-//! proxy on the bridge's gateway address.
+//! node's btrfs root and removes with the role. Development containers get the node's runtime
+//! folder read-only at the same path; production release containers carry a copy of it in their
+//! image instead. Containers reach the internet only through the node's egress proxy on the
+//! bridge's gateway address.
 //!
 //! The pool, bridge, project and profile go through `orbit-incus` ([`converge`]). The image build
 //! and the removal stay scripts: `orbit-incus` has no image primitives.
@@ -120,21 +121,18 @@ pub fn image(s: &Settings) -> String {
     format!("{}-instance", s.prefix)
 }
 
-/// The PHP build's folder in the flavor's runtime folder, as containers see it.
-pub fn php_bin(s: &Settings, flavor: Flavor) -> String {
-    format!(
-        "{}/current/php/{}/bin",
-        runtime::root(s, flavor),
-        pins::PHP_VERSION
-    )
+/// The PHP build's folder in the runtime folder, as containers see it: mounted from the node in a development
+/// container, part of the image in a release container, at the same path.
+pub fn php_bin(s: &Settings) -> String {
+    format!("{}/current/php/{}/bin", runtime::root(s), pins::PHP_VERSION)
 }
 
 /// The `PATH` of every process in a container: the runtime folder's PHP and programs first.
-pub fn path(s: &Settings, flavor: Flavor) -> String {
+pub fn path(s: &Settings) -> String {
     format!(
         "{}:{}/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        php_bin(s, flavor),
-        runtime::root(s, flavor)
+        php_bin(s),
+        runtime::root(s)
     )
 }
 
@@ -143,8 +141,9 @@ fn incus_deb(s: &Settings, name: &str) -> String {
 }
 
 /// The writable Vite+ home inside every Instance container (Orbit's `/var/lib/orbit/vite-plus-home`).
-/// Links `bin`, `js_runtime`, `node_modules`, `recipe` and `config.json` to the read-only shared
-/// runtime folder's `current/vite-plus-home`, keeping `cache` writable by `agent` and `www-data`.
+/// Links `bin`, `current`, the `vp` version folder, `js_runtime` and `config.json` to the read-only
+/// runtime folder's `current/vite-plus-home`, keeping `cache` and `package_manager` writable by
+/// `agent` and `www-data`.
 pub fn vp_home(s: &Settings) -> String {
     format!("{}/vite-plus-home", s.lib())
 }
@@ -199,16 +198,16 @@ fn assignments(path: &str, env: &[(&str, String)]) -> String {
 /// The container files that name the node's egress proxy (`http://<gateway>:3128`): the runtime environment of systemd
 /// units and login shells, and apt's proxy. The image prepare script writes the same files when the image is built on
 /// a node; `instance.transfer_import` writes them for the destination node, whose bridge gateway may differ.
-pub fn node_bound_files(s: &Settings, flavor: Flavor, proxy: &str) -> Vec<(String, String)> {
-    let runtime = runtime::root(s, flavor);
+pub fn node_bound_files(s: &Settings, proxy: &str) -> Vec<(String, String)> {
+    let runtime = runtime::root(s);
     let env = environment(&vp_home(s), Some(proxy));
-    let shell_path = format!("{}:{runtime}/current/bin:$PATH", php_bin(s, flavor));
+    let shell_path = format!("{}:{runtime}/current/bin:$PATH", php_bin(s));
     let mut files = vec![
         (
             format!("/etc/systemd/system.conf.d/90-{}-runtime.conf", s.prefix),
             format!(
                 "# Managed by Orbit.\n[Manager]\nDefaultEnvironment={}\n",
-                assignments(&path(s, flavor), &env)
+                assignments(&path(s), &env)
             ),
         ),
         (
@@ -256,6 +255,7 @@ fn render_prepare_script(
             ("workspace", WORKSPACE),
             ("vp_home", vp_home),
             ("shared_vp_home", &shared_vp_home),
+            ("vp_version", pins::VITE_PLUS_VERSION),
             ("apt_proxy", &apt_proxy),
             ("systemd_environment", &assignments(path, &env)),
             ("shell_environment", &assignments(&shell_path, &env)),
@@ -287,6 +287,16 @@ pub fn container_no_dns_files(prefix: &str) -> [(String, &'static str, &'static 
     ]
 }
 
+/// The runtime version a production image carries: `<root>/<version>`, its Vite+ home, and `current` pointing at it.
+/// Each release container is a copy of the image it was built from, so it keeps this version through every later
+/// converge, and so does a rollback to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bake {
+    pub root: String,
+    pub version: String,
+    pub vite_plus_home: String,
+}
+
 /// What [`Step::InstanceImage`] needs to build the node's Instance image once the bridge (and
 /// therefore the node's egress proxy address `http://<gateway>:3128`) exists. Carries the embedded
 /// `prepare` and `build_script` templates so `check::plan_digest` changes whenever the image
@@ -304,6 +314,8 @@ pub struct ImageBuild {
     pub path: String,
     pub vp_home: String,
     pub apt_egress_conf: String,
+    /// The runtime the image carries: production only. A development image mounts the node's folder instead.
+    pub bake: Option<Bake>,
     pub prepare: &'static str,
     pub build_script: &'static str,
 }
@@ -317,11 +329,16 @@ impl ImageBuild {
             stock: STOCK_IMAGE.to_owned(),
             prefix: s.prefix.clone(),
             flavor,
-            runtime: runtime::root(s, flavor),
-            php_bin: php_bin(s, flavor),
-            path: path(s, flavor),
+            runtime: runtime::root(s),
+            php_bin: php_bin(s),
+            path: path(s),
             vp_home: vp_home(s),
             apt_egress_conf: apt_egress_conf(s),
+            bake: (flavor == Flavor::Production).then(|| Bake {
+                root: runtime::root(s),
+                version: runtime::version(),
+                vite_plus_home: runtime::vite_plus_home(s),
+            }),
             prepare: PREPARE,
             build_script: IMAGE,
         }
@@ -341,22 +358,29 @@ impl ImageBuild {
     }
 }
 
+/// The image build script's arguments: `project stable stock prepare`, then the baked runtime's
+/// `root version vite-plus-home` or three empty strings.
+fn image_args(build: &ImageBuild, prepare: String) -> Vec<String> {
+    let mut args = vec![
+        build.project.clone(),
+        build.image.clone(),
+        build.stock.clone(),
+        prepare,
+    ];
+    match &build.bake {
+        Some(b) => args.extend([b.root.clone(), b.version.clone(), b.vite_plus_home.clone()]),
+        None => args.extend([String::new(), String::new(), String::new()]),
+    }
+    args
+}
+
 /// Builds the Instance image using the bridge's egress proxy (`http://<gateway>:3128`).
 pub fn build_image(build: &ImageBuild) -> Result<bool, String> {
     let gateway = crate::executor::instance::incus::bridge_address(&build.bridge)?
         .ok_or_else(|| format!("bridge {} has no IPv4 address", build.bridge))?;
     let proxy = egress::origin(&gateway);
     let prepare = build.render_prepare(&proxy);
-    runner::run_script(
-        IMAGE,
-        &[
-            build.project.clone(),
-            build.image.clone(),
-            build.stock.clone(),
-            prepare,
-        ],
-        None,
-    )
+    runner::run_script(IMAGE, &image_args(build, prepare), None)
 }
 
 pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
@@ -385,8 +409,8 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         zfs_parent_dataset: s.zfs_parent_dataset.clone(),
         zfs_arc_max: s.zfs_arc_max,
         zfs_arc_conf: zfs_arc_conf(s),
-        runtime: runtime::root(s, flavor),
-        path: path(s, flavor),
+        runtime: (flavor == Flavor::Development).then(|| runtime::root(s)),
+        path: path(s),
         vp_home: vp_home(s),
         egress: egress::Config::from_settings(s),
         guard_acl: access::guard_acl(s),
@@ -717,8 +741,9 @@ pub struct Host {
     pub zfs_arc_max: Option<u64>,
     /// `/etc/modprobe.d/<prefix>-instances-zfs.conf`.
     pub zfs_arc_conf: String,
-    /// The runtime folder every container mounts read-only at its own path.
-    pub runtime: String,
+    /// The runtime folder development containers mount read-only at its own path. Release containers mount none: their
+    /// image carries the runtime ([`Bake`]).
+    pub runtime: Option<String>,
     /// The `PATH` of every process a container session starts.
     pub path: String,
     /// The writable Vite+ home inside every container ([`vp_home`]).
@@ -793,25 +818,31 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
 }
 
 /// The project's default profile: the root disk on the pool, `eth0` on the bridge isolated from the
-/// other ports behind the guard ACL ([`access`]) with IPv4/MAC filtering, and the runtime folder
-/// read-only at its own path, idmapped unless the node is nested (an idmapped mount fails below
-/// the host). Every session gets the runtime folder's `PATH`, Vite+ home, and `proxy`
-/// (`http://<gateway>:3128`) as its egress proxy.
-pub fn profile(host: &Host, proxy: Option<&str>, nested: bool) -> serde_json::Value {
+/// other ports behind the guard ACL ([`access`]) with IPv4/MAC filtering, and, for development
+/// containers, the runtime folder read-only at its own path without an idmap (`shift: false`): its
+/// files are root's and world-readable, so the container reads them as `nobody`. Every session gets
+/// the runtime folder's `PATH`, Vite+ home, and `proxy` (`http://<gateway>:3128`) as its egress
+/// proxy.
+pub fn profile(host: &Host, proxy: Option<&str>) -> serde_json::Value {
     let mut config = BTreeMap::from([("environment.PATH".to_owned(), host.path.clone())]);
     for (key, value) in environment(&host.vp_home, proxy) {
         config.insert(format!("environment.{key}"), value);
     }
+    let mut devices = json!({
+        "root": {"type": "disk", "path": "/", "pool": host.pool},
+        "eth0": access::nic(&host.bridge, &host.guard_acl),
+    });
+    let mut host_sources = Vec::new();
+    if let Some(runtime) = &host.runtime {
+        devices["runtime"] = json!({"type": "disk", "source": runtime, "path": runtime, "readonly": "true",
+            "shift": "false"});
+        host_sources.push(runtime.clone());
+    }
     json!({
         "project": host.project, "name": "default", "state": "present", "timeout_ms": 60_000,
         "config": config,
-        "devices": {
-            "root": {"type": "disk", "path": "/", "pool": host.pool},
-            "eth0": access::nic(&host.bridge, &host.guard_acl),
-            "runtime": {"type": "disk", "source": host.runtime, "path": host.runtime, "readonly": "true",
-                "shift": if nested { "false" } else { "true" }},
-        },
-        "host_sources": [host.runtime],
+        "devices": devices,
+        "host_sources": host_sources,
     })
 }
 
@@ -1008,7 +1039,7 @@ pub fn converge(
     }))
     .map_err(incus)?;
     let proxy = egress::origin(gateway);
-    changes += orbit_incus::profile_ensure(&profile(host, Some(&proxy), nested)).map_err(incus)?;
+    changes += orbit_incus::profile_ensure(&profile(host, Some(&proxy))).map_err(incus)?;
     let (existing, problems) = converge_existing_instances(host, gateway, dev_addresses)?;
     if existing {
         changes += 1;
@@ -1975,7 +2006,7 @@ mod tests {
     #[test]
     fn containers_find_the_runtime_php_first() {
         let s = settings("orbit-omega");
-        assert!(path(&s, Flavor::Development).starts_with(
+        assert!(path(&s).starts_with(
             "/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:"
         ));
         let p = prepare(&s, Flavor::Development);
@@ -1988,6 +2019,11 @@ mod tests {
         assert!(p.contains(
             "ln -s /opt/orbit-omega-runtime/current/vite-plus-home/$part /var/lib/orbit-omega/vite-plus-home/$part"
         ));
+        // The parts vp reads; `cache` and `package_manager` stay writable in the container.
+        assert!(p.contains(&format!(
+            "for part in bin current {} js_runtime config.json; do",
+            pins::VITE_PLUS_VERSION
+        )));
         assert!(!p.contains("/etc/apt/apt.conf.d/90orbit-omega-egress"));
     }
 
@@ -2043,7 +2079,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("orbit-node-bound-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = prepare(&s, Flavor::Development);
-        let files = node_bound_files(&s, Flavor::Development, proxy);
+        let files = node_bound_files(&s, proxy);
         assert_eq!(files.len(), 3);
         for (path, content) in &files {
             let local = dir.join(path.trim_start_matches('/').replace('/', "_"));
@@ -2709,7 +2745,39 @@ exit 0
             panic!("{steps:?}")
         };
         assert_eq!(host.project, "orbit-releases");
-        assert_eq!(host.runtime, "/opt/orbit-production-runtime");
+        // Release containers mount no runtime: the image carries the version it was built with.
+        assert_eq!(host.runtime, None);
+        assert_eq!(
+            img.bake,
+            Some(Bake {
+                root: "/opt/orbit-runtime".into(),
+                version: runtime::version(),
+                vite_plus_home: runtime::vite_plus_home(&s),
+            })
+        );
+    }
+
+    /// A production image build copies the runtime version in and names it in the image digest; a development image
+    /// build carries none.
+    #[test]
+    fn only_the_release_image_bakes_the_runtime() {
+        let s = settings("orbit");
+        let dev = ImageBuild::from_settings(&s, Flavor::Development);
+        assert_eq!(dev.bake, None);
+        let args = image_args(&dev, "prepare".into());
+        assert_eq!(&args[4..], ["", "", ""]);
+        let prod = ImageBuild::from_settings(&s, Flavor::Production);
+        let args = image_args(&prod, "prepare".into());
+        assert_eq!(
+            &args[4..],
+            [
+                "/opt/orbit-runtime".to_owned(),
+                runtime::version(),
+                runtime::vite_plus_home(&s)
+            ]
+        );
+        assert!(IMAGE.contains(r#""$stock" "$prepare" "$version""#));
+        assert!(IMAGE.contains(r#"ln -sfn "$version" "$runtime/current""#));
     }
 
     #[test]
@@ -2754,7 +2822,7 @@ exit 0
     }
 
     #[test]
-    fn the_profile_mounts_the_runtime_folder_shifted_unless_nested_and_sets_the_proxy() {
+    fn the_profile_mounts_the_runtime_folder_unshifted_for_development_and_sets_the_proxy() {
         let s = settings("orbit");
         let host = Host {
             project: "orbit-instances".into(),
@@ -2765,8 +2833,8 @@ exit 0
             zfs_parent_dataset: None,
             zfs_arc_max: None,
             zfs_arc_conf: zfs_arc_conf(&s),
-            runtime: "/opt/orbit-runtime".into(),
-            path: path(&s, Flavor::Development),
+            runtime: Some("/opt/orbit-runtime".into()),
+            path: path(&s),
             vp_home: vp_home(&s),
             egress: egress::Config::from_settings(&s),
             guard_acl: "orbit-instances".into(),
@@ -2777,7 +2845,7 @@ exit 0
             conn_deferrals: s.conn_deferrals(),
             address_problems: s.address_problems(),
         };
-        let real = profile(&host, Some("http://10.253.0.1:3128"), false);
+        let real = profile(&host, Some("http://10.253.0.1:3128"));
         // Every container sits behind the guard ACL with IPv4/MAC filtering and rejects what no rule allows.
         assert_eq!(real["devices"]["eth0"]["security.acls"], "orbit-instances");
         assert_eq!(
@@ -2786,7 +2854,7 @@ exit 0
         );
         assert_eq!(real["devices"]["eth0"]["security.ipv4_filtering"], "true");
         assert_eq!(real["devices"]["eth0"]["security.mac_filtering"], "true");
-        assert_eq!(real["devices"]["runtime"]["shift"], "true");
+        assert_eq!(real["devices"]["runtime"]["shift"], "false");
         assert_eq!(real["devices"]["runtime"]["readonly"], "true");
         assert_eq!(real["devices"]["eth0"]["security.port_isolation"], "true");
         assert_eq!(real["devices"]["root"]["pool"], "orbit-instances");
@@ -2809,11 +2877,14 @@ exit 0
         );
         assert_eq!(real["config"]["environment.VP_NO_UPDATE_CHECK"], "1");
         assert_eq!(real["config"]["environment.NODE_USE_ENV_PROXY"], "1");
-        assert_eq!(
-            profile(&host, Some("http://10.253.0.1:3128"), true)["devices"]["runtime"]["shift"],
-            "false"
-        );
-        let plain = profile(&host, None, false);
+        let releases = Host {
+            runtime: None,
+            ..host.clone()
+        };
+        let release = profile(&releases, Some("http://10.253.0.1:3128"));
+        assert!(release["devices"].get("runtime").is_none());
+        assert_eq!(release["host_sources"], json!([]));
+        let plain = profile(&host, None);
         assert!(plain["config"].get("environment.http_proxy").is_none());
         assert!(
             plain["config"]

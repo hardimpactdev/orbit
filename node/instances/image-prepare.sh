@@ -25,7 +25,7 @@ setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- {{works
 install -d -o agent -g www-data -m 2770 {{vp_home}}
 setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- {{vp_home}}
 install -d -o agent -g www-data -m 2770 {{vp_home}}/cache
-for part in bin js_runtime node_modules recipe config.json; do
+for part in bin current {{vp_version}} js_runtime config.json; do
     ln -s {{shared_vp_home}}/$part {{vp_home}}/$part
 done
 {{apt_proxy}}mkdir -p /etc/netplan

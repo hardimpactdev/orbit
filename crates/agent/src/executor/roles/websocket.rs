@@ -115,14 +115,13 @@ pub fn install(s: &Settings) -> Vec<Step> {
 
 /// The install steps with the Caddy `server` that serves the node's sites, which serves the registry endpoint too.
 fn install_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
-    let flavor = runtime::Flavor::Development;
     let user = s.user().to_string();
-    let php = runtime::php(s, flavor);
+    let php = runtime::php(s);
     let unit_path = format!("/etc/systemd/system/{}", unit(s));
     let caddy_group = &server.group;
     let dropin = caddy_dropin(s, server);
     let mut steps = caddy::install_for(s, server);
-    steps.extend(runtime::install(s, flavor));
+    steps.extend(runtime::install(s));
     steps.extend([
         Step::Packages(vec!["git".into(), "unzip".into()]),
         Step::User {
@@ -144,7 +143,7 @@ fn install_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
             repository: pins::REVERB_REPOSITORY.into(),
             reference: pins::REVERB_REF.into(),
             php: php.clone(),
-            composer: runtime::composer(s, flavor),
+            composer: runtime::composer(s),
         }),
         Step::Dir(Owned::root(conf(s), 0o750)),
         Step::SecretFile {
@@ -233,7 +232,7 @@ fn install_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
                 env_file(s),
                 registry_env(s),
                 notification_env(s),
-                format!("{}/current", runtime::root(s, flavor)),
+                format!("{}/current", runtime::root(s)),
             ],
             reload_when: vec![],
         },

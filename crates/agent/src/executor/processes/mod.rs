@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use super::Context;
 use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
-use super::roles::{instances, runtime, runtime::Flavor};
+use super::roles::{instances, runtime};
 use container::Container;
 use render::{DEFAULT_RESTART_POLICY, Placement, Spec};
 use unit::{
@@ -114,13 +114,6 @@ impl Where {
             (Some(id), false) => Ok(Self::Instance(id)),
             (Some(id), true) => Ok(Self::Release(id)),
             (None, true) => Err(invalid("a production Process names its instance_id").to_string()),
-        }
-    }
-
-    fn flavor(self) -> Flavor {
-        match self {
-            Self::Release(_) => Flavor::Production,
-            _ => instance::FLAVOR,
         }
     }
 }
@@ -218,7 +211,7 @@ pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let (production, params) = production(params)?;
     let input: CreateInput = parse(&params)?;
     let at = Where::of(input.instance_id, production)?;
-    let placed = place(ctx, input, at.flavor())?;
+    let placed = place(ctx, input)?;
     on_target!(ctx, at, node => create(&mut node, &environment_dir(ctx), placed.spec, placed.start)
         .map_err(|e| e.to_string()))
 }
@@ -261,10 +254,10 @@ struct Placed {
 }
 
 /// The spec of `input` where it runs. On the node the unit runs as the named account or the
-/// agent user. In a container it runs as the app account with the `PATH` of the container's
-/// `flavor`, and a bare program name resolves to that runtime folder's build (Orbit's
-/// `ContainerProcessCommands`).
-fn place(ctx: &Context, input: CreateInput, flavor: Flavor) -> Result<Placed, String> {
+/// agent user. In a container it runs as the app account with the runtime folder's `PATH`, the
+/// same in development and production containers, and a bare program name resolves to that
+/// runtime folder's build (Orbit's `ContainerProcessCommands`).
+fn place(ctx: &Context, input: CreateInput) -> Result<Placed, String> {
     let s = &ctx.roles;
     let (user, command, placement) = match input.instance_id {
         None => (
@@ -278,10 +271,10 @@ fn place(ctx: &Context, input: CreateInput, flavor: Flavor) -> Result<Placed, St
             }
             (
                 APP_USER.to_owned(),
-                resolve(ctx, input.command, flavor),
+                resolve(ctx, input.command),
                 Placement::Container {
                     home: APP_HOME.into(),
-                    path: instances::path(s, flavor),
+                    path: instances::path(s),
                 },
             )
         }
@@ -307,13 +300,14 @@ fn place(ctx: &Context, input: CreateInput, flavor: Flavor) -> Result<Placed, St
 }
 
 /// A bare program name resolves to the runtime folder's PHP build or programs, which every
-/// Instance container mounts at the same path; any other name stays for systemd's search path.
-fn resolve(ctx: &Context, command: Vec<String>, flavor: Flavor) -> Vec<String> {
+/// Instance container has at the same path (mounted in development, in the image in production);
+/// any other name stays for systemd's search path.
+fn resolve(ctx: &Context, command: Vec<String>) -> Vec<String> {
     let s = &ctx.roles;
     resolve_in(
         command,
-        &instances::php_bin(s, flavor),
-        &format!("{}/current/bin", runtime::root(s, flavor)),
+        &instances::php_bin(s),
+        &format!("{}/current/bin", runtime::root(s)),
     )
 }
 
@@ -733,7 +727,7 @@ pub fn install_instance_definitions_action(ctx: &Context, params: &Value) -> Res
             return Err(invalid("each Process belongs to the Instance").to_string());
         }
         p.instance_id = Some(input.instance_id);
-        placed.push(place(ctx, p, instance::FLAVOR)?);
+        placed.push(place(ctx, p)?);
     }
     let mut node = in_container(ctx, input.instance_id)?;
     install_definitions(&mut node, &environment_dir(ctx), placed).map_err(|e| e.to_string())
@@ -757,7 +751,7 @@ pub fn install_release_definitions(
         }
         input.instance_id = Some(instance_id);
         input.start = false;
-        placed.push(place(ctx, input, Flavor::Production)?);
+        placed.push(place(ctx, input)?);
     }
     let mut node = node_with(ctx, container.clone(), container.clone());
     install_definitions(&mut node, &environment_dir(ctx), placed).map_err(|e| e.to_string())
@@ -918,7 +912,6 @@ mod tests {
         place(
             &crate::executor::tests::ctx(),
             serde_json::from_value(params).unwrap(),
-            instance::FLAVOR,
         )
         .unwrap()
     }
@@ -1238,7 +1231,7 @@ mod tests {
             p.spec.placement,
             Placement::Container {
                 home: APP_HOME.into(),
-                path: instances::path(&ctx.roles, instance::FLAVOR),
+                path: instances::path(&ctx.roles),
             }
         );
         let input: CreateInput = serde_json::from_value(json!({
@@ -1246,22 +1239,23 @@ mod tests {
             "command": ["/bin/true"], "start": false
         }))
         .unwrap();
-        let err = place(&ctx, input, instance::FLAVOR).err().unwrap();
+        let err = place(&ctx, input).err().unwrap();
         assert!(err.starts_with("process.invalid"), "{err}");
     }
 
-    /// A production Instance's Process runs in a release container with the production runtime's `PATH`.
+    /// A production Instance's Process runs in a release container with the `PATH` of the runtime its image carries,
+    /// at the same path as in development.
     #[test]
-    fn a_release_process_runs_with_the_production_runtime_path() {
+    fn a_release_process_runs_with_the_image_runtime_path() {
         let ctx = crate::executor::tests::ctx();
         let input: CreateInput = serde_json::from_value(json!({
             "instance_id": 9, "process_id": 5, "name": "queue", "command": ["php", "artisan", "queue:work"],
             "start": true
         }))
         .unwrap();
-        let p = place(&ctx, input, Flavor::Production).unwrap();
-        let path = instances::path(&ctx.roles, Flavor::Production);
-        assert!(path.starts_with("/opt/orbit-production-runtime/"), "{path}");
+        let p = place(&ctx, input).unwrap();
+        let path = instances::path(&ctx.roles);
+        assert!(path.starts_with("/opt/orbit-runtime/current/"), "{path}");
         assert_eq!(
             p.spec.placement,
             Placement::Container {
@@ -1504,9 +1498,7 @@ mod tests {
                 "start": true
             }))
             .unwrap();
-            let mut spec = place(&crate::executor::tests::ctx(), input, instance::FLAVOR)
-                .unwrap()
-                .spec;
+            let mut spec = place(&crate::executor::tests::ctx(), input).unwrap().spec;
             spec.placement = Placement::Container {
                 home: root.display().to_string(),
                 path: "/usr/bin:/bin".into(),

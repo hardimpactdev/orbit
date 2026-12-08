@@ -1,11 +1,11 @@
-//! app-prod: ready to serve production Instances. Caddy in front, and the production runtime
-//! folder that release containers mount.
+//! app-prod: ready to serve production Instances. Caddy in front, and the runtime folder the
+//! release image is built with: release containers carry their own copy and mount nothing.
 
 use super::{Settings, Step, caddy, instances, runtime};
 
 pub fn install(s: &Settings) -> Vec<Step> {
     let mut steps = caddy::install(s);
-    steps.extend(runtime::install(s, runtime::Flavor::Production));
+    steps.extend(runtime::install(s));
     steps.extend(instances::install(s, runtime::Flavor::Production));
     steps
 }
@@ -16,12 +16,42 @@ mod tests {
     use crate::executor::roles::tests::settings;
 
     #[test]
-    fn installs_caddy_and_the_production_runtime() {
+    fn installs_caddy_and_bakes_the_runtime_into_the_release_image() {
         let s = settings("orbit");
         let steps = install(&s);
         assert!(steps.iter().any(|st| matches!(st,
             Step::Caddy(caddy::Publish::Service { unit, .. }) if unit == "orbit-caddy.service")));
-        assert!(steps.iter().any(|st| matches!(st,
-            Step::Link { path, .. } if path == "/opt/orbit-production-runtime/current")));
+        // The runtime folder builds before the image that copies it.
+        let link = steps
+            .iter()
+            .position(
+                |st| matches!(st, Step::Link { path, .. } if path == "/opt/orbit-runtime/current"),
+            )
+            .expect("the runtime folder");
+        let image = steps
+            .iter()
+            .position(|st| matches!(st, Step::InstanceImage(_)))
+            .expect("the release image");
+        assert!(link < image);
+        let Step::InstanceImage(build) = &steps[image] else {
+            unreachable!()
+        };
+        assert_eq!(
+            build.bake,
+            Some(instances::Bake {
+                root: "/opt/orbit-runtime".into(),
+                version: runtime::version(),
+                vite_plus_home: runtime::vite_plus_home(&s),
+            })
+        );
+        // No step names a mutable production runtime folder.
+        assert!(!format!("{steps:?}").contains("production-runtime"));
+        // Release containers mount no runtime folder.
+        let Some(Step::InstanceHost(host)) =
+            steps.iter().find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("the release host")
+        };
+        assert_eq!(host.runtime, None);
     }
 }

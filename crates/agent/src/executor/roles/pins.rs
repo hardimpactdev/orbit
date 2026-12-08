@@ -2,8 +2,7 @@
 //!
 //! - Caddy: `apps/gateway/app/Infrastructure/Nodes/AgentCaddyPackage.php` (`RELEASE`, `AMD64_SHA256`).
 //! - Static PHP with FrankenPHP, Composer, Node and Vite+: `instances.php`, `instances.runtime.{composer,node,vite-plus}`
-//!   and `tools.{node,vp,vp-cli}` in `apps/gateway/resources/machine-software/core.yaml`, with
-//!   `vite-plus-package-lock.json` (`node/runtime/vite-plus-package-lock.json`).
+//!   and `tools.{node,vp,vp-cli}` in `apps/gateway/resources/machine-software/core.yaml`.
 //! - PostgreSQL: `DatabaseDriver::Pgsql => '18'` in `StoreDatabaseServerRequest.php`.
 //! - Reverb: `websocket.repository` and `websocket.ref` in `apps/gateway/config/orbit.php`.
 //! - Conn Server: the newest `linux_x64` release in `apps/gateway/resources/machine-software/conn-server-releases.yaml`.
@@ -42,15 +41,13 @@ pub const NODE: Artifact = Artifact {
     sha256: "6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6",
 };
 
-/// Vite+ 1.4.0 (`tools.vp-cli`, `tools.vp` and `instances.runtime.vite-plus` in Orbit's `core.yaml`).
+/// Vite+ 1.4.0 (`tools.vp-cli`, `tools.vp` and `instances.runtime.vite-plus` in Orbit's `core.yaml`). The archive holds
+/// `vp` and the `vp-install-lock.yaml` its setup installs the `vite-plus` package from, so this digest pins both.
 pub const VITE_PLUS_VERSION: &str = "1.4.0";
 pub const VP_CLI: Artifact = Artifact {
     url: "https://github.com/voidzero-dev/vite-plus/releases/download/v1.4.0/vp-x86_64-unknown-linux-gnu.tar.gz",
     sha256: "992558abc9621384434a22d80e06e117615680f14a3e17a58eb287fd30a07694",
 };
-/// SHA-256 of `node/runtime/vite-plus-package-lock.json` (`tools.vp.lock_sha256` in Orbit's `core.yaml`).
-pub const VITE_PLUS_LOCK_SHA256: &str =
-    "e7f3f6faaf20a62d2860fe195d3a6fac894f53038b1d096fb45824b0656a054a";
 
 /// PostgreSQL 18 (`postgres:18`), pinned to its multi-platform index digest.
 pub const POSTGRES_IMAGE: &str =

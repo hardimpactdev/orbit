@@ -666,8 +666,8 @@ impl<'a> Node<'a> {
             "0640",
             p.environment.as_bytes(),
         )?;
-        let path = instances::path(s, FLAVOR);
-        let php_bin = instances::php_bin(s, FLAVOR);
+        let path = instances::path(s);
+        let php_bin = instances::php_bin(s);
         let n = Names {
             prefix: &s.prefix,
             path: &path,

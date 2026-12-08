@@ -361,11 +361,9 @@ impl Owned {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     Caddy,
-    /// `/opt/<prefix>-runtime`, the development runtime folder.
+    /// `/opt/<prefix>-runtime`, the runtime folder development containers mount and release images copy.
     Runtime,
-    /// `/opt/<prefix>-production-runtime`, the production runtime folder.
-    ProductionRuntime,
-    /// `/var/cache/<prefix>/runtime-parts`, the downloads both runtime folders build from.
+    /// `/var/cache/<prefix>/runtime-parts`, the downloads the runtime folder builds from.
     RuntimeCache,
     /// The development container host: Incus, the bridge, the Instance project and its image.
     InstanceHost,
@@ -395,7 +393,7 @@ pub fn parts(role: &str) -> &'static [Part] {
             Part::EgressProxy,
             Part::ReleaseHost,
             Part::Caddy,
-            Part::ProductionRuntime,
+            Part::Runtime,
             Part::RuntimeCache,
         ],
         "websocket" => &[Part::Caddy, Part::Runtime, Part::RuntimeCache],
@@ -470,8 +468,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
     for part in going {
         steps.extend(match part {
             Part::Caddy => caddy::uninstall(s),
-            Part::Runtime => runtime::uninstall(s, runtime::Flavor::Development),
-            Part::ProductionRuntime => runtime::uninstall(s, runtime::Flavor::Production),
+            Part::Runtime => runtime::uninstall(s),
             Part::RuntimeCache => runtime::uninstall_cache(s),
             Part::InstanceHost => instances::uninstall(s, runtime::Flavor::Development),
             Part::ReleaseHost => instances::uninstall(s, runtime::Flavor::Production),
@@ -487,12 +484,9 @@ fn refusal(part: Part, s: &Settings) -> Option<Step> {
     match part {
         Part::InstanceHost => Some(instances::removal_check(s, runtime::Flavor::Development)),
         Part::ReleaseHost => Some(instances::removal_check(s, runtime::Flavor::Production)),
-        Part::Caddy
-        | Part::Runtime
-        | Part::ProductionRuntime
-        | Part::RuntimeCache
-        | Part::EgressProxy
-        | Part::Mailpit => None,
+        Part::Caddy | Part::Runtime | Part::RuntimeCache | Part::EgressProxy | Part::Mailpit => {
+            None
+        }
     }
 }
 
@@ -711,7 +705,8 @@ pub(crate) mod tests {
                 unit: "orbit-mailpit.service".into()
             }]
         );
-        assert!(with_prod.contains(&Step::Remove {
+        // app-prod builds its release image from the same runtime folder, so the folder stays.
+        assert!(!with_prod.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()
         }));
         assert!(!with_prod.contains(&Step::Remove {
