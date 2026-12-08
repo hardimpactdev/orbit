@@ -1,120 +1,88 @@
-//! Isolated UFW coexistence shim for shared hosts (such as Beast) where an external active `ufw` owns host policy.
-//!
-//! Pure Orbit nodes never install or run `ufw`; on those hosts [`is_active`] is `false` and the bridge helpers are
-//! no-ops. When an external `ufw` is active, [`ensure_bridge`] adds two static rules scoped to the Instance bridge
-//! (`allow in on <bridge>` and `route allow in on <bridge> out on docker0` — never `to any`). This is the only module
-//! in the workspace that invokes the `ufw` CLI.
+//! The only UFW integration. It adds or removes two static Instance bridge rules on shared hosts.
 
-use std::process::Command;
+use std::{io, process::Command};
 
 use crate::policy;
 
 const UFW: &str = "ufw";
 
-fn run(ufw: &str, args: &[&str]) -> Result<Option<String>, String> {
-    let out = match Command::new(ufw).args(args).output() {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("ufw: {e}")),
+fn run(ufw: &str, args: &[&str]) -> io::Result<Option<String>> {
+    let output = match Command::new(ufw).env("LC_ALL", "C").args(args).output() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
     };
-    out.status
-        .success()
-        .then(|| Some(String::from_utf8_lossy(&out.stdout).into_owned()))
-        .ok_or_else(|| format!("ufw exited with {}", out.status))
+    let status = output.status;
+    if !status.success() {
+        return Err(io::Error::other(format!("ufw exited with {status}")));
+    }
+    Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
-fn has_comment(added: &str, comment: &str) -> bool {
-    added
-        .lines()
-        .any(|l| l.trim_end().ends_with(&format!(" comment '{comment}'")))
-}
-
-/// Whether an external `ufw` is installed and active on this host.
-#[must_use]
-pub fn is_active() -> bool {
-    is_active_with(UFW)
-}
-
-pub(crate) fn is_active_with(ufw: &str) -> bool {
-    matches!(run(ufw, &["status"]), Ok(Some(s)) if s.lines().any(|l| l.trim() == "Status: active"))
-}
-
-/// Ensures the two static bridge coexistence rules when an external `ufw` is active.
-///
+/// Reports whether external UFW owns the host firewall.
 /// # Errors
-///
-/// Returns an error if `bridge` is invalid or `ufw` fails while reading or adding a rule.
+/// Returns an error when the command fails or its status is unrecognizable.
+pub fn is_active() -> io::Result<bool> {
+    status(UFW)
+}
+
+fn status(ufw: &str) -> io::Result<bool> {
+    let output = run(ufw, &["status"])?;
+    match output
+        .as_deref()
+        .map(|text| text.lines().next().map(str::trim))
+    {
+        Some(Some("Status: active")) => Ok(true),
+        None | Some(Some("Status: inactive")) => Ok(false),
+        _ => Err(io::Error::other("unrecognized ufw status")),
+    }
+}
+
+/// Adds missing coexistence rules when UFW is active.
+/// # Errors
+/// Returns an error for an invalid interface or failed UFW command.
 pub fn ensure_bridge(bridge: &str) -> Result<bool, String> {
-    ensure_bridge_with(bridge, UFW)
+    bridge_rules(UFW, bridge, Change::Ensure).map_err(|err| err.to_string())
 }
 
-pub(crate) fn ensure_bridge_with(bridge: &str, ufw: &str) -> Result<bool, String> {
-    if !policy::valid_interface(bridge) {
-        return Err(format!("invalid bridge interface name: {bridge}"));
-    }
-    let Some(added) = is_active_with(ufw)
-        .then(|| run(ufw, &["show", "added"]))
-        .transpose()?
-        .flatten()
-    else {
-        return Ok(false);
-    };
-    let (c_in, c_dk) = (format!("{bridge}-in"), format!("{bridge}-docker"));
-    let specs: [(&str, &[&str]); 2] = [
-        (&c_in, &["allow", "in", "on", bridge, "comment", &c_in]),
-        (
-            &c_dk,
-            &[
-                "route", "allow", "in", "on", bridge, "out", "on", "docker0", "comment", &c_dk,
-            ],
-        ),
-    ];
-    let mut changed = false;
-    for (c, args) in specs {
-        if !has_comment(&added, c) {
-            run(ufw, args)?;
-            changed = true;
-        }
-    }
-    Ok(changed)
-}
-
-/// Removes the two static bridge coexistence rules when `ufw` is installed.
-///
+/// Removes coexistence rules on an installed UFW, even when inactive.
 /// # Errors
-///
-/// Returns an error if `bridge` is invalid or `ufw` fails while deleting a rule.
+/// Returns an error for an invalid interface or failed UFW command.
 pub fn remove_bridge(bridge: &str) -> Result<bool, String> {
-    remove_bridge_with(bridge, UFW)
+    bridge_rules(UFW, bridge, Change::Remove).map_err(|err| err.to_string())
 }
 
-pub(crate) fn remove_bridge_with(bridge: &str, ufw: &str) -> Result<bool, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Ensure,
+    Remove,
+}
+
+fn bridge_rules(ufw: &str, bridge: &str, change: Change) -> io::Result<bool> {
     if !policy::valid_interface(bridge) {
-        return Err(format!("invalid bridge interface name: {bridge}"));
+        return Err(io::Error::other(format!(
+            "invalid bridge interface name: {bridge}"
+        )));
+    }
+    let remove = change == Change::Remove;
+    if !remove && !status(ufw)? {
+        return Ok(false);
     }
     let Some(added) = run(ufw, &["show", "added"])? else {
         return Ok(false);
     };
-    let (c_in, c_dk) = (format!("{bridge}-in"), format!("{bridge}-docker"));
-    let specs: [(&str, &[&str]); 2] = [
-        (
-            &c_in,
-            &[
-                "--force", "delete", "allow", "in", "on", bridge, "comment", &c_in,
-            ],
-        ),
-        (
-            &c_dk,
-            &[
-                "--force", "route", "delete", "allow", "in", "on", bridge, "out", "on", "docker0",
-                "comment", &c_dk,
-            ],
-        ),
-    ];
+    let force = if remove { &["--force"][..] } else { &[][..] };
+    let delete = if remove { &["delete"][..] } else { &[][..] };
+    let input = ["allow", "in", "on", bridge];
     let mut changed = false;
-    for (c, args) in specs {
-        if has_comment(&added, c) {
-            run(ufw, args)?;
+    for (route, tail, suffix) in [
+        (&[][..], &[][..], "in"),
+        (&["route"][..], &["out", "on", "docker0"][..], "docker"),
+    ] {
+        let comment = format!("{bridge}-{suffix}");
+        let ending = format!(" comment '{comment}'");
+        if added.lines().any(|line| line.trim_end().ends_with(&ending)) == remove {
+            let args = [force, route, delete, &input, tail, &["comment", &comment]].concat();
+            run(ufw, &args)?.ok_or(io::ErrorKind::NotFound)?;
             changed = true;
         }
     }

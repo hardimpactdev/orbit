@@ -147,57 +147,57 @@ pub fn host_policy_for(
     }
 }
 
-fn detected_mode() -> PolicyMode {
-    if orbit_firewall::ufw_shim::is_active() {
-        PolicyMode::Coexist
-    } else {
-        PolicyMode::Enforce
+fn detected_mode(status: std::io::Result<bool>) -> Result<PolicyMode, String> {
+    match status {
+        Ok(true) => Ok(PolicyMode::Coexist),
+        Ok(false) => Ok(PolicyMode::Enforce),
+        Err(err) => Err(format!("firewall.mode_unknown: {err}")),
     }
 }
 
-fn firewall_for(roles: &roles::Settings) -> Firewall<NodeNetfilter> {
-    let mode = detected_mode();
+fn firewall_for(roles: &roles::Settings) -> Result<Firewall<NodeNetfilter>, String> {
+    let mode = detected_mode(orbit_firewall::ufw_shim::is_active())?;
     let policy = host_policy_for(roles, mode, ssh_ports_from_disk(Path::new("/etc/ssh")));
-    Firewall {
+    Ok(Firewall {
         netfilter: NodeNetfilter,
         table: table(&roles.prefix),
         dir: format!("{}/firewall", roles.state).into(),
         policy,
-    }
+    })
 }
 
-fn firewall(ctx: &Context) -> Firewall<NodeNetfilter> {
+fn firewall(ctx: &Context) -> Result<Firewall<NodeNetfilter>, String> {
     firewall_for(&ctx.roles)
 }
 
 /// `firewall.allow`.
 pub fn allow(ctx: &Context, params: &Value) -> Result<Value, String> {
-    firewall(ctx)
+    firewall(ctx)?
         .ensure(Verdict::Allow, params)
         .map_err(|e| e.to_string())
 }
 
 /// `firewall.deny`.
 pub fn deny(ctx: &Context, params: &Value) -> Result<Value, String> {
-    firewall(ctx)
+    firewall(ctx)?
         .ensure(Verdict::Deny, params)
         .map_err(|e| e.to_string())
 }
 
 /// `firewall.remove`.
 pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
-    firewall(ctx).remove(params).map_err(|e| e.to_string())
+    firewall(ctx)?.remove(params).map_err(|e| e.to_string())
 }
 
 /// `firewall.list`.
 pub fn list(ctx: &Context, _params: &Value) -> Result<Value, String> {
-    firewall(ctx).list().map_err(|e| e.to_string())
+    firewall(ctx)?.list().map_err(|e| e.to_string())
 }
 
 /// At agent start, BEFORE connecting to NATS: loads the node's firewall table and any saved operator rules into the
 /// kernel, since nftables forgets its tables at reboot.
 pub fn restore(roles: &roles::Settings) {
-    match firewall_for(roles).restore() {
+    match firewall_for(roles).and_then(|fw| fw.restore().map_err(|err| err.to_string())) {
         Ok(None) => {}
         Ok(Some(changed)) => tracing::info!(changed, "firewall rules restored"),
         Err(err) => tracing::error!(%err, "firewall restore failed"),
@@ -212,7 +212,7 @@ pub fn sync(roles: &roles::Settings) -> Result<(), String> {
         tracing::debug!("skipping firewall sync without root privileges");
         return Ok(());
     }
-    let fw = firewall_for(roles);
+    let fw = firewall_for(roles)?;
     if fw.policy.mode == PolicyMode::Coexist {
         return Ok(());
     }
