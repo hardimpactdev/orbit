@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::phpactor::Policy as IndexPolicy;
+use super::phpactor::{Pending as PendingIndex, Policy as IndexPolicy};
 use crate::executor::progress;
 
 /// One of the Project's setup steps (`instance.create`) or dev deploy steps (`instance.deploy`), as the Gateway sends
@@ -136,8 +136,9 @@ pub trait Machine {
     /// Checks the workspace is on its branch at `commit` and every running unit is active.
     fn check(&mut self, commit: &str) -> Result<(), String>;
 
-    /// Warms the Phpactor cache for the seed. Returns whether the cache was rebuilt.
-    fn php_index(&mut self, policy: IndexPolicy) -> Result<bool, String>;
+    /// Warms the Phpactor cache for the seed. Returns an index that has yet to reach the seed.
+    fn php_index(&mut self, policy: IndexPolicy) -> Result<Option<PendingIndex>, String>;
+    fn php_index_seeded(&mut self, index: PendingIndex) -> Result<(), String>;
     fn snapshots(&mut self) -> Result<Vec<String>, String>;
     /// Stops the Instance's active units; answers them.
     fn stop_units(&mut self) -> Result<Vec<String>, String>;
@@ -377,8 +378,10 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Stri
     if current == (true, true) {
         let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
         let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
-        if php_index(m, &mut phases, plan.instance_id, plan.php_index)? {
-            phases.run("seed", || seed(m, &commit, false, plan.attachments, true))?;
+        if let Some(indexed) = php_index(m, &mut phases, plan.instance_id, plan.php_index)? {
+            phases.run("seed", || {
+                seed(m, &commit, false, plan.attachments, Some(indexed))
+            })?;
         }
         return Ok(json!({
             "deployed": false,
@@ -422,17 +425,17 @@ fn php_index(
     phases: &mut Phases,
     instance_id: u64,
     policy: IndexPolicy,
-) -> Result<bool, String> {
+) -> Result<Option<PendingIndex>, String> {
     if policy == IndexPolicy::Skip {
-        return Ok(false);
+        return Ok(None);
     }
     phases.run("php_index", || {
         Ok(match m.php_index(policy) {
-            Ok(true) => Outcome::Done(true),
-            Ok(false) => Outcome::Skipped(false),
+            Ok(Some(indexed)) => Outcome::Done(Some(indexed)),
+            Ok(None) => Outcome::Skipped(None),
             Err(error) => {
                 tracing::warn!(instance_id, %error, "Phpactor indexing failed");
-                Outcome::Failed(false)
+                Outcome::Failed(None)
             }
         })
     })
@@ -530,7 +533,7 @@ fn seed(
     commit: &str,
     retake: bool,
     detach: bool,
-    indexed: bool,
+    indexed: Option<PendingIndex>,
 ) -> Result<Outcome<Value>, String> {
     let seed = format!("seed-{commit}");
     let next = format!("next-{commit}");
@@ -548,7 +551,7 @@ fn seed(
     for stale in names.iter().filter(|n| n.starts_with("next-")) {
         m.snapshot_delete(stale)?;
     }
-    let take = indexed || (!finished_earlier && (retake || !names.contains(&seed)));
+    let take = indexed.is_some() || (!finished_earlier && (retake || !names.contains(&seed)));
     if take {
         let units = m.stop_units()?;
         let taken = (if detach { m.detach() } else { Ok(()) })
@@ -596,6 +599,11 @@ fn seed(
         .filter(|n| n.starts_with("seed-") && *n != seed)
     {
         m.snapshot_delete(&old)?;
+    }
+    if let Some(indexed) = indexed
+        && let Err(error) = m.php_index_seeded(indexed)
+    {
+        tracing::warn!(%commit, %error, "could not mark the Phpactor index as seeded");
     }
     let out = json!({"snapshot": seed, "commit": commit});
     Ok(if take || finished_earlier {
@@ -791,9 +799,14 @@ mod tests {
                 Err("deployment.processes_inactive".into())
             }
         }
-        fn php_index(&mut self, _policy: IndexPolicy) -> Result<bool, String> {
+        fn php_index(&mut self, _policy: IndexPolicy) -> Result<Option<PendingIndex>, String> {
             self.call("php_index")?;
-            Ok(std::mem::take(&mut self.index_pending))
+            Ok(self.index_pending.then(|| PendingIndex("unused".into())))
+        }
+        fn php_index_seeded(&mut self, _index: PendingIndex) -> Result<(), String> {
+            self.call("php_index_seeded")?;
+            self.index_pending = false;
+            Ok(())
         }
         fn snapshots(&mut self) -> Result<Vec<String>, String> {
             Ok(self.snapshots.clone())
@@ -1189,7 +1202,7 @@ mod tests {
         let mut m = fresh();
         m.snapshots = vec!["seed-c0".into()];
         m.fail_at = Some("snapshot_create:next-c1".into());
-        let err = match seed(&mut m, "c1", true, false, false) {
+        let err = match seed(&mut m, "c1", true, false, None) {
             Err(e) => e,
             Ok(_) => panic!("the take failed"),
         };
@@ -1278,6 +1291,28 @@ mod tests {
         assert_eq!(retried["phases"]["php_index"]["state"], "done");
         assert_eq!(retried["phases"]["seed"]["state"], "done");
         assert!(m.units_active);
+    }
+
+    #[test]
+    fn a_failed_same_commit_snapshot_leaves_the_warm_index_pending() {
+        let mut m = fresh();
+        create(&mut m, &plan(&[])).unwrap();
+        m.index_pending = true;
+        m.fail_at = Some("snapshot_create:next-c1".into());
+        let deploy_plan = DeployPlan {
+            php_index: IndexPolicy::Php,
+            ..deploy_plan(&[])
+        };
+
+        assert!(deploy(&mut m, &deploy_plan).is_err());
+        assert!(m.index_pending);
+        assert_eq!(m.snapshots, ["seed-c1"]);
+        assert!(m.units_active);
+
+        let retried = deploy(&mut m, &deploy_plan).unwrap();
+        assert_eq!(retried["phases"]["seed"]["state"], "done");
+        assert!(!m.index_pending);
+        assert_eq!(m.snapshots, ["seed-c1"]);
     }
 
     #[test]

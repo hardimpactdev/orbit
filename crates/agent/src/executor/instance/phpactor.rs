@@ -29,13 +29,17 @@ pub(super) enum Policy {
     Composer,
 }
 
+/// A warm index whose seed still needs to be published.
+#[derive(Debug)]
+pub(super) struct Pending(pub(super) String);
+
 pub(super) fn index(
     settings: &Settings,
     project: &str,
     name: &str,
     application: &str,
     policy: Policy,
-) -> Result<bool, String> {
+) -> Result<Option<Pending>, String> {
     let guest = Container {
         local: Local::default(),
         project,
@@ -52,6 +56,14 @@ pub(super) fn index(
         &phpactor,
         &instances::path(settings),
     )
+}
+
+pub(super) fn seeded(project: &str, name: &str, pending: Pending) -> Result<(), String> {
+    let path = FilePath::new(project, name, &pending.0).map_err(|error| error.code.to_owned())?;
+    Local::default()
+        .delete_file(path, Instant::now() + FILE_LIMIT)
+        .map(drop)
+        .map_err(|error| error.code.into())
 }
 
 trait Guest {
@@ -171,21 +183,24 @@ fn ensure(
     php: &str,
     phpactor: &str,
     path: &str,
-) -> Result<bool, String> {
+) -> Result<Option<Pending>, String> {
     if policy == Policy::Skip || guest.config()?.contains_key(ADOPTED_SEED) {
-        return Ok(false);
+        return Ok(None);
     }
     if policy == Policy::Composer
         && !guest.regular_file(&format!("{WORKSPACE}/composer.json"))?
-        && !guest.regular_file(&format!("{application}/composer.json"))?
+        && (application == WORKSPACE
+            || !guest.regular_file(&format!("{application}/composer.json"))?)
     {
-        return Ok(false);
+        return Ok(None);
     }
 
-    let marker = marker(guest, application)?;
+    let index = index_dir(guest, application)?;
+    let marker = format!("{index}/.orbit-fingerprint");
+    let pending = Pending(format!("{index}/.orbit-pending-seed"));
     let digest = source_fingerprint(guest, application)?;
     if guest.fingerprint(&marker)?.as_deref() == Some(digest.as_bytes()) {
-        return Ok(false);
+        return Ok(guest.regular_file(&pending.0)?.then_some(pending));
     }
 
     guest.remove(&marker)?;
@@ -211,11 +226,13 @@ fn ensure(
         r#"--config-extra={"indexer.index_path":"%cache%/index/%project_id%","indexer.parallel_workers":1}"#,
     ]);
     guest.exec(&argv, None, Instant::now() + BUILD_LIMIT, 64 * 1024)?;
+    // Publish the fingerprint only after recording that the next seed needs to carry this index.
+    guest.save(&pending.0, b"")?;
     guest.save(&marker, digest.as_bytes())?;
-    Ok(true)
+    Ok(Some(pending))
 }
 
-fn marker(guest: &impl Guest, application: &str) -> Result<String, String> {
+fn index_dir(guest: &impl Guest, application: &str) -> Result<String, String> {
     // Phpactor names its default index after the application's basename and the first six MD5 digits of its path.
     let path_hash = guest.exec(
         &["/usr/bin/md5sum"],
@@ -232,9 +249,7 @@ fn marker(guest: &impl Guest, application: &str) -> Result<String, String> {
         .rsplit('/')
         .next()
         .ok_or("invalid application path")?;
-    Ok(format!(
-        "{CACHE}/phpactor/index/{name}-{project_id}/.orbit-fingerprint"
-    ))
+    Ok(format!("{CACHE}/phpactor/index/{name}-{project_id}"))
 }
 
 fn source_fingerprint(guest: &impl Guest, application: &str) -> Result<String, String> {
@@ -305,6 +320,7 @@ mod tests {
     use super::*;
 
     const MARKER: &str = "/home/agent/.cache/phpactor/index/workspace-123abc/.orbit-fingerprint";
+    const PENDING: &str = "/home/agent/.cache/phpactor/index/workspace-123abc/.orbit-pending-seed";
 
     #[derive(Default)]
     struct Fake {
@@ -312,6 +328,7 @@ mod tests {
         composer: bool,
         files: Vec<u8>,
         marker: RefCell<Option<Vec<u8>>>,
+        pending: Cell<bool>,
         calls: RefCell<Vec<&'static str>>,
         build_limit: Cell<Duration>,
         build_error: Option<&'static str>,
@@ -324,6 +341,10 @@ mod tests {
         }
 
         fn regular_file(&self, path: &str) -> Result<bool, String> {
+            if path == PENDING {
+                self.calls.borrow_mut().push("pending");
+                return Ok(self.pending.get());
+            }
             assert_eq!(path, "/srv/workspace/composer.json");
             self.calls.borrow_mut().push("composer");
             Ok(self.composer)
@@ -343,6 +364,11 @@ mod tests {
         }
 
         fn save(&self, path: &str, digest: &[u8]) -> Result<(), String> {
+            if path == PENDING {
+                self.calls.borrow_mut().push("stage");
+                self.pending.set(true);
+                return Ok(());
+            }
             assert_eq!(path, MARKER);
             self.calls.borrow_mut().push("save");
             self.marker.replace(Some(digest.to_vec()));
@@ -383,7 +409,7 @@ mod tests {
         }
     }
 
-    fn ensure_index(guest: &Fake, policy: Policy) -> Result<bool, String> {
+    fn ensure_index(guest: &Fake, policy: Policy) -> Result<Option<Pending>, String> {
         ensure(
             guest,
             WORKSPACE,
@@ -400,20 +426,36 @@ mod tests {
             files: b"hash-b  ./b.php\0hash-a  ./a.php\0".to_vec(),
             ..Fake::default()
         };
-        assert!(ensure_index(&guest, Policy::Php).unwrap());
+        assert!(ensure_index(&guest, Policy::Php).unwrap().is_some());
         assert_eq!(
             *guest.calls.borrow(),
-            ["config", "scan", "fingerprint", "remove", "build", "save"]
+            [
+                "config",
+                "scan",
+                "fingerprint",
+                "remove",
+                "build",
+                "stage",
+                "save"
+            ]
         );
         assert_eq!(guest.marker.borrow().as_ref().unwrap().len(), 64);
 
         guest.calls.get_mut().clear();
         guest.files = b"hash-a  ./a.php\0hash-b  ./b.php\0".to_vec();
-        assert!(!ensure_index(&guest, Policy::Php).unwrap());
-        assert_eq!(*guest.calls.borrow(), ["config", "scan", "fingerprint"]);
+        assert!(
+            ensure_index(&guest, Policy::Php).unwrap().is_some(),
+            "resume publishing the seed without rebuilding"
+        );
+        guest.pending.set(false);
+        assert!(ensure_index(&guest, Policy::Php).unwrap().is_none());
+        assert_eq!(
+            *guest.calls.borrow(),
+            ["config", "scan", "fingerprint", "pending"].repeat(2)
+        );
 
         guest.files = b"hash-a  ./a.php\0changed  ./b.php\0".to_vec();
-        assert!(ensure_index(&guest, Policy::Php).unwrap());
+        assert!(ensure_index(&guest, Policy::Php).unwrap().is_some());
     }
 
     #[test]
@@ -445,7 +487,7 @@ mod tests {
             marker: RefCell::new(Some(b"adopted-fingerprint".to_vec())),
             ..Fake::default()
         };
-        assert!(!ensure_index(&guest, Policy::Php).unwrap());
+        assert!(ensure_index(&guest, Policy::Php).unwrap().is_none());
         assert_eq!(*guest.calls.borrow(), ["config"]);
         assert_eq!(
             guest.marker.borrow().as_deref(),
@@ -456,11 +498,11 @@ mod tests {
     #[test]
     fn non_php_projects_and_monorepos_without_composer_do_not_scan_or_index() {
         let mut guest = Fake::default();
-        assert!(!ensure_index(&guest, Policy::Skip).unwrap());
+        assert!(ensure_index(&guest, Policy::Skip).unwrap().is_none());
         assert!(guest.calls.borrow().is_empty());
-        assert!(!ensure_index(&guest, Policy::Composer).unwrap());
-        assert_eq!(*guest.calls.borrow(), ["config", "composer", "composer"]);
+        assert!(ensure_index(&guest, Policy::Composer).unwrap().is_none());
+        assert_eq!(*guest.calls.borrow(), ["config", "composer"]);
         guest.composer = true;
-        assert!(ensure_index(&guest, Policy::Composer).unwrap());
+        assert!(ensure_index(&guest, Policy::Composer).unwrap().is_some());
     }
 }

@@ -1172,7 +1172,10 @@ impl Machine for Container<'_> {
             .map_err(|e| format!("deployment.processes_inactive: {e}"))
     }
 
-    fn php_index(&mut self, policy: super::phpactor::Policy) -> Result<bool, String> {
+    fn php_index(
+        &mut self,
+        policy: super::phpactor::Policy,
+    ) -> Result<Option<super::phpactor::Pending>, String> {
         super::phpactor::index(
             &self.ctx.roles,
             &self.project,
@@ -1180,6 +1183,10 @@ impl Machine for Container<'_> {
             &self.application,
             policy,
         )
+    }
+
+    fn php_index_seeded(&mut self, index: super::phpactor::Pending) -> Result<(), String> {
+        super::phpactor::seeded(&self.project, &self.name, index)
     }
 
     fn snapshots(&mut self) -> Result<Vec<String>, String> {
@@ -1463,7 +1470,16 @@ mod tests {
             }
             Ok(())
         }
-        fn php_index(&mut self, _policy: super::super::phpactor::Policy) -> Result<bool, String> {
+        fn php_index(
+            &mut self,
+            _policy: super::super::phpactor::Policy,
+        ) -> Result<Option<super::super::phpactor::Pending>, String> {
+            panic!("the Git pipeline fixture has no Phpactor runtime")
+        }
+        fn php_index_seeded(
+            &mut self,
+            _index: super::super::phpactor::Pending,
+        ) -> Result<(), String> {
             panic!("the Git pipeline fixture has no Phpactor runtime")
         }
         fn snapshots(&mut self) -> Result<Vec<String>, String> {
