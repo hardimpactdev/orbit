@@ -9,13 +9,42 @@
 //! The switch only shows or hides a feature. Routes and MCP tools always register, so the schema does not depend on
 //! the switch, and turning an extension off keeps its data.
 
+mod host;
+pub mod live;
+
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use laravel::routing::Router;
-use serde_json::Value;
+use laravel::{db::Migrations, routing::Router};
+use serde_json::{Map, Value, json};
+
+pub use host::{
+    DatabaseConnection, DockerPort, DockerProcess, DockerRestart, DockerVolume, Host, HostLock,
+    HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts,
+    ProjectFacts, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess,
+};
+
+/// The peer identity established by the Gateway for the current request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Caller {
+    /// The connection comes from the registered address of this node.
+    Node(String),
+    /// The request passed authentication, but its peer address identifies no node.
+    Unidentified,
+}
+
+impl Caller {
+    /// The calling node, when the Gateway could identify it.
+    pub fn node(&self) -> Option<&str> {
+        match self {
+            Self::Node(node) => Some(node),
+            Self::Unidentified => None,
+        }
+    }
+}
 
 /// A refusal with an HTTP status and an error code, such as an enable check that is not met yet. The Gateway renders
 /// it as its error envelope, `{"error": {"code", "message"}}`.
@@ -27,6 +56,8 @@ pub struct Refusal {
     pub code: &'static str,
     /// What went wrong and what to do about it.
     pub message: String,
+    /// Optional structured data in the HTTP or MCP error envelope.
+    pub details: Option<Value>,
 }
 
 impl Refusal {
@@ -36,7 +67,24 @@ impl Refusal {
             status,
             code,
             message: message.into(),
+            details: None,
         }
+    }
+
+    /// Includes structured details in the error envelope.
+    #[must_use]
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// The HTTP or MCP error envelope.
+    pub fn body(&self) -> Value {
+        let mut error = json!({"code": self.code, "message": self.message});
+        if let Some(details) = &self.details {
+            error["details"] = details.clone();
+        }
+        json!({"error": error})
     }
 
     /// A 409 refusal: the request conflicts with the current state.
@@ -53,11 +101,28 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+impl axum::response::IntoResponse for Refusal {
+    fn into_response(self) -> axum::response::Response {
+        let status = axum::http::StatusCode::from_u16(self.status)
+            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        (status, axum::Json(self.body())).into_response()
+    }
+}
+
+impl laravel::http::IntoResponse for Refusal {
+    fn into_response(self) -> laravel::http::Response {
+        laravel::http::IntoResponse::into_response(axum::response::IntoResponse::into_response(
+            self,
+        ))
+    }
+}
+
 /// What an MCP tool call returns: the API's JSON, or a refusal.
 pub type ToolResult = Result<Value, Refusal>;
 
-/// The function an MCP tool runs with its arguments.
-pub type ToolCall = Arc<dyn Fn(Value) -> BoxFuture<'static, ToolResult> + Send + Sync>;
+/// The function an MCP tool runs with the Gateway host, the authenticated caller, and wire arguments.
+pub type ToolCall =
+    Arc<dyn Fn(Arc<dyn Host>, Caller, Value) -> BoxFuture<'static, ToolResult> + Send + Sync>;
 
 /// An MCP tool an extension adds. The Gateway lists it only while the extension is on, and refuses a call while it is
 /// off.
@@ -93,7 +158,7 @@ impl Tool {
         call: F,
     ) -> Self
     where
-        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        F: Fn(Arc<dyn Host>, Caller, Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ToolResult> + Send + 'static,
     {
         Self {
@@ -101,7 +166,7 @@ impl Tool {
             description,
             input_schema,
             read_only: false,
-            call: Arc::new(move |arguments| Box::pin(call(arguments))),
+            call: Arc::new(move |host, caller, arguments| Box::pin(call(host, caller, arguments))),
         }
     }
 
@@ -148,6 +213,40 @@ pub trait Extension: Send + Sync + 'static {
     /// The extension's MCP tools. They always register; the Gateway hides them while the switch is off.
     fn tools(&self) -> Vec<Tool> {
         Vec::new()
+    }
+
+    /// Migrations for extension-owned tables. The Gateway runs them regardless of the switch.
+    /// Use unique names that sort after any migrations they depend on.
+    fn migrations(&self) -> Migrations {
+        Migrations::default()
+    }
+
+    /// Wire field names the extension owns on Project reads and updates while enabled.
+    fn project_settings(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Returns public Project settings by their declared field names, including defaults.
+    fn show_project_settings(
+        &self,
+        _project_id: i64,
+    ) -> BoxFuture<'_, HostResult<Map<String, Value>>> {
+        Box::pin(async { Ok(Map::new()) })
+    }
+
+    /// Validates and stores supplied Project settings in the caller's SQLite transaction.
+    fn update_project_settings(
+        &self,
+        _project_id: i64,
+        _changes: Map<String, Value>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Checks or cleans up extension-owned records in the Project destroy transaction.
+    /// Runs even while disabled. Returning a refusal rolls the transaction back.
+    fn destroying_project(&self, _project_id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -219,13 +318,21 @@ impl Registry {
     ///
     /// # Panics
     ///
-    /// Panics when another extension already has its slug: the composition is wrong, and the Gateway must not start.
+    /// Panics if the extension slug or any declared Project setting duplicates an existing declaration.
     pub fn register(&mut self, extension: impl Extension) {
         assert!(
             self.find(extension.slug()).is_none(),
             "two extensions have the slug {}",
             extension.slug()
         );
+        let settings = extension.project_settings();
+        for (index, &setting) in settings.iter().enumerate() {
+            assert!(
+                !settings[..index].contains(&setting)
+                    && self.project_setting_owner(setting).is_none(),
+                "Project setting {setting} is declared more than once"
+            );
+        }
         self.extensions.push(Arc::new(extension));
     }
 
@@ -237,6 +344,20 @@ impl Registry {
     /// The extension with this slug.
     pub fn find(&self, slug: &str) -> Option<&dyn Extension> {
         self.iter().find(|e| e.slug() == slug)
+    }
+
+    /// Collects the migrations of every registered extension.
+    pub fn migrations(&self) -> Migrations {
+        let mut migrations = Migrations::default();
+        for extension in self.iter() {
+            migrations.add(extension.migrations());
+        }
+        migrations
+    }
+
+    /// Finds the registered owner of a Project setting.
+    pub fn project_setting_owner(&self, name: &str) -> Option<&dyn Extension> {
+        self.iter().find(|e| e.project_settings().contains(&name))
     }
 
     fn known(&self, slug: &str) -> Result<&dyn Extension, SwitchError<std::convert::Infallible>> {
@@ -285,8 +406,8 @@ impl Registry {
     ///
     /// # Errors
     ///
-    /// [`SwitchError::Unknown`], [`SwitchError::Required`], the hook's [`SwitchError::Hook`] (the switch is already
-    /// off), or [`SwitchError::Store`].
+    /// [`SwitchError::Unknown`], [`SwitchError::Required`], the hook's [`SwitchError::Hook`] or
+    /// [`SwitchError::Store`]. The Gateway rolls back the switch change if the hook refuses.
     pub async fn disable<S: Switches>(
         &self,
         slug: &str,

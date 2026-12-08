@@ -6,6 +6,7 @@ mod bootstrap;
 mod bus;
 mod converge;
 mod db;
+mod extension_host;
 mod extensions;
 mod firewall;
 mod github;

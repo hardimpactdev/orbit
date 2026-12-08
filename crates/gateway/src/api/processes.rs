@@ -355,12 +355,7 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
     let mut e = Errors::default();
     let owner = parse_owner(&mut e, body.get("target_type"), body.get("target_id"));
     let name = body.get("name").and_then(Value::as_str);
-    if !name.is_some_and(valid_name) {
-        e.add(
-            "name",
-            "is required: 1 to 63 lowercase letters, digits or inner hyphens",
-        );
-    }
+    check_create_name(&mut e, name);
     match body.get("runtime").and_then(Value::as_str) {
         Some("systemd") => {}
         Some("docker") => return validate_docker_create(e, owner, name, &body),
@@ -462,6 +457,15 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
     })
 }
 
+fn check_create_name(errors: &mut Errors, name: Option<&str>) {
+    if !name.is_some_and(valid_name) {
+        errors.add(
+            "name",
+            "is required: 1 to 63 lowercase letters, digits or inner hyphens",
+        );
+    }
+}
+
 /// `start`: true when absent.
 fn parse_start(e: &mut Errors, body: &Map<String, Value>) -> bool {
     match body.get("start") {
@@ -532,11 +536,63 @@ async fn create(
 ) -> ApiResult<Response> {
     let Json(StrictValue(body)) = body?;
     let tool = body.get("tool").cloned();
-    let runtime = body.get("runtime").cloned();
-    let mut body = validate_create(body)?;
+    let body = validate_create(body)?;
+    Ok(accepted(create_operation(&state, body, tool).await?))
+}
+
+/// Starts the same node-owned Docker Process as the HTTP API, using a typed request.
+pub(crate) async fn create_docker(
+    state: &AppState,
+    process: orbit_extension::DockerProcess,
+) -> ApiResult<db::Operation> {
+    let mut errors = Errors::default();
+    if process.node.is_empty() {
+        errors.add("target_id", "is required: the node name");
+    }
+    check_create_name(&mut errors, Some(&process.name));
+    let environment: Map<String, Value> = process
+        .environment
+        .into_iter()
+        .map(|(key, value)| (key, json!(value.expose())))
+        .collect();
+    let ports: Vec<_> = process
+        .ports
+        .into_iter()
+        .map(|p| format!("{}:{}:{}", p.host, p.published, p.container))
+        .collect();
+    // Use the existing encrypted Docker spec and its validation for both callers.
+    let mut spec = Map::from_iter([
+        ("image".into(), json!(process.image)),
+        ("environment".into(), Value::Object(environment)),
+        ("ports".into(), json!(ports)),
+        ("volumes".into(), json!(process.volumes)),
+    ]);
+    if let Some(policy) = process.restart_policy {
+        spec.insert("restart_policy".into(), json!(policy));
+    }
+    if let Some(check) = process.health_check {
+        spec.insert("health_check".into(), json!(check));
+    }
+    docker::check(&mut errors, &mut spec);
+    errors.finish()?;
+    let body = CreateBody {
+        owner: Owner::Node(process.node),
+        name: process.name,
+        runtime: "docker",
+        spec,
+        start: process.start == orbit_extension::StartProcess::Running,
+    };
+    create_operation(state, body, None).await
+}
+
+async fn create_operation(
+    state: &AppState,
+    mut body: CreateBody,
+    tool: Option<Value>,
+) -> ApiResult<db::Operation> {
     let start = body.start;
     if let Owner::Instance(i) = body.owner {
-        wait_for_instance(&state, i).await?;
+        wait_for_instance(state, i).await?;
     }
     // The name check, the Process and its Operation are one transaction.
     let (p, op) = super::transaction(async move || {
@@ -583,12 +639,7 @@ async fn create(
             Utc::now(),
         )
         .await?;
-        let tool = super::tools::process_tool(
-            &node,
-            runtime.as_ref().and_then(Value::as_str).unwrap_or_default(),
-            tool.as_ref(),
-        )
-        .await?;
+        let tool = super::tools::process_tool(&node, body.runtime, tool.as_ref()).await?;
         crate::db::tools::set_process_tool(p.id, tool).await?;
         let input = json!({
             "process": p.id, "name": p.name, "target_type": target_type,
@@ -598,8 +649,8 @@ async fn create(
         Ok((p, op))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| jobs::create(s, p.id, start));
-    Ok(accepted(op))
+    operations::run(state, op.clone(), move |s| jobs::create(s, p.id, start));
+    Ok(op)
 }
 
 // ---- update ----
@@ -1015,9 +1066,17 @@ async fn destroy(
             })?),
         }
     };
+    Ok(accepted(destroy_operation(&state, &raw, confirm).await?))
+}
+
+pub(crate) async fn destroy_operation(
+    state: &AppState,
+    raw: &str,
+    confirm: Option<i64>,
+) -> ApiResult<db::Operation> {
     let (p, op) = begin(
-        &state,
-        &raw,
+        state,
+        raw,
         kind::PROCESS_DESTROY,
         TargetUse::Inspection,
         |p| match (p.instance_id, confirm) {
@@ -1037,8 +1096,8 @@ async fn destroy(
         },
     )
     .await?;
-    operations::run(&state, op.clone(), move |s| jobs::destroy(s, p.id));
-    Ok(accepted(op))
+    operations::run(state, op.clone(), move |s| jobs::destroy(s, p.id));
+    Ok(op)
 }
 
 // ---- logs ----

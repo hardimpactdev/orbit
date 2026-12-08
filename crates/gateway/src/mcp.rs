@@ -22,7 +22,7 @@ use axum::{
 use chrono::Utc;
 use futures::future::BoxFuture;
 use laravel::{container::Inject, routing::Router};
-use orbit_extension::ToolCall;
+use orbit_extension::{Host, ToolCall};
 use serde_json::{Value, json};
 
 use crate::{
@@ -313,7 +313,6 @@ async fn handle(
             .get(audit::REQUEST_ID_HEADER)
             .and_then(|v| v.to_str().ok()),
     );
-    let caller_ip = peer.ip().to_canonical().to_string();
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return with_request_id(
             rpc_error(
@@ -349,7 +348,7 @@ async fn handle(
             Ok(tools) => rpc_result(id, json!({ "tools": tools })),
             Err(err) => rpc_error(StatusCode::INTERNAL_SERVER_ERROR, id, -32603, &err.text()),
         },
-        "tools/call" => call(&state, id, params, &request_id, Some(&caller_ip)).await,
+        "tools/call" => call(&state, id, params, &request_id, peer.ip()).await,
         _ => rpc_error(StatusCode::NOT_FOUND, id, -32601, "Method not found."),
     };
     with_request_id(response, &request_id)
@@ -375,12 +374,24 @@ async fn list() -> ApiResult<Vec<Value>> {
         .collect())
 }
 
+async fn extension_call(
+    call: ToolCall,
+    peer: std::net::IpAddr,
+    arguments: Value,
+) -> ApiResult<Value> {
+    let caller = crate::extension_host::caller(peer).await?;
+    let host = laravel::container::resolve::<dyn Host>().await?;
+    call(host.into(), caller, arguments)
+        .await
+        .map_err(ApiError::from)
+}
+
 async fn call(
     state: &AppState,
     id: &Value,
     params: &Value,
     request_id: &str,
-    caller_ip: Option<&str>,
+    peer: std::net::IpAddr,
 ) -> Response {
     let started = Instant::now();
     let created_at = Utc::now();
@@ -401,7 +412,7 @@ async fn call(
     let outcome = if let Some(slug) = entry.extension {
         match db::extensions::is_enabled(slug).await {
             Ok(true) => match entry.call {
-                Call::Extension(call) => call(arguments.clone()).await.map_err(ApiError::from),
+                Call::Extension(call) => extension_call(call, peer, arguments.clone()).await,
                 _ => unreachable!("extension entries always use Call::Extension"),
             },
             Ok(false) => Err(ext::disabled(slug)),
@@ -416,7 +427,7 @@ async fn call(
             Call::CoreState(call) => call(state.clone(), arguments.clone())
                 .await
                 .map(|data| json!({ "data": data })),
-            Call::Extension(call) => call(arguments.clone()).await.map_err(ApiError::from),
+            Call::Extension(_) => unreachable!("extension entries have an extension slug"),
         }
     };
     let http_status = match &outcome {
@@ -430,7 +441,7 @@ async fn call(
         tool: entry.name,
         read_only: entry.read_only,
         path: &path,
-        caller_ip,
+        caller_ip: Some(&peer.to_canonical().to_string()),
         arguments: &arguments,
         target,
         outcome: &outcome,

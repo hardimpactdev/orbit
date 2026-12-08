@@ -1,0 +1,413 @@
+//! Adapts the Gateway's typed services for extensions.
+
+use std::{net::IpAddr, sync::Arc, time::Duration};
+
+use futures::future::BoxFuture;
+use laravel::db::AnyConnection;
+use orbit_extension::{
+    Caller, DatabaseConnection, DockerProcess, Host, HostLock, HostResult, InstanceFacts,
+    NodeFacts, OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal, RouteCreate,
+    RouteFacts, Secret, live::PendingEvent,
+};
+use uuid::Uuid;
+
+use crate::{
+    AppState, api,
+    db::{self, databases, instances, processes, projects, routes},
+    locks::{self, Key, ResourceKind},
+    realtime,
+};
+
+pub(crate) struct GatewayHost {
+    state: Arc<AppState>,
+}
+
+impl GatewayHost {
+    pub(crate) fn new(state: Arc<AppState>) -> Self {
+        Self { state }
+    }
+}
+
+/// Uses the same registered-address lookup as Conn's session admission.
+pub(crate) async fn caller(peer: IpAddr) -> api::ApiResult<Caller> {
+    Ok(api::conn::caller::node(peer)
+        .await?
+        .map_or(Caller::Unidentified, Caller::Node))
+}
+
+fn db_error(error: laravel::Error) -> Refusal {
+    api::ApiError::from(error).into()
+}
+
+fn operation_facts(op: db::Operation) -> OperationFacts {
+    OperationFacts {
+        id: op.id,
+        kind: op.kind,
+        node: op.node,
+        status: match op.status {
+            db::Status::Running => OperationStatus::Running,
+            db::Status::Succeeded => OperationStatus::Succeeded,
+            db::Status::Failed => OperationStatus::Failed,
+        },
+        error: op.error,
+    }
+}
+
+fn outside_transaction() -> HostResult<()> {
+    if locks::in_transaction() {
+        return Err(Refusal::new(
+            500,
+            "extension.transaction_open",
+            "This Host call requires the SQLite transaction to finish first.",
+        ));
+    }
+    Ok(())
+}
+
+impl Host for GatewayHost {
+    fn database(&self) -> HostResult<AnyConnection> {
+        laravel::db::default_connection().map_err(db_error)
+    }
+
+    fn nats(&self) -> HostResult<async_nats::Client> {
+        outside_transaction()?;
+        Ok(self.state.nats.clone())
+    }
+
+    fn subject_prefix(&self) -> &str {
+        &self.state.subject_prefix
+    }
+
+    fn domain_suffix(&self) -> &str {
+        &self.state.domain_suffix
+    }
+
+    fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
+        Box::pin(async move {
+            Ok(db::get_node(name)
+                .await
+                .map_err(db_error)?
+                .map(|node| NodeFacts {
+                    online: self.state.presence.is_online(&node.name),
+                    private_address: api::private_address(&node).ok(),
+                    name: node.name,
+                    platform: node.platform,
+                    roles: node
+                        .roles
+                        .into_iter()
+                        .filter(|r| r.status == "active")
+                        .map(|r| r.role)
+                        .collect(),
+                }))
+        })
+    }
+
+    fn database_connection<'a>(
+        &'a self,
+        slug: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<DatabaseConnection>>> {
+        Box::pin(async move {
+            let Some(database) = databases::get_database(slug).await.map_err(db_error)? else {
+                return Ok(None);
+            };
+            let server = databases::get_server_by_id(database.server_id)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| {
+                    Refusal::new(
+                        500,
+                        "internal",
+                        "The database connection's server is missing.",
+                    )
+                })?;
+            let port = u16::try_from(server.port).map_err(|_| {
+                Refusal::new(500, "internal", "The database server port is invalid.")
+            })?;
+            Ok(Some(DatabaseConnection {
+                slug: database.slug,
+                driver: database.driver,
+                status: database.status,
+                database: database.database,
+                node: server.node,
+                host: server.address,
+                port,
+                username: database.username,
+                password: Secret::new(database.password.into_inner()),
+            }))
+        })
+    }
+
+    fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>> {
+        Box::pin(async move {
+            Ok(projects::get_project(slug)
+                .await
+                .map_err(db_error)?
+                .map(|p| ProjectFacts {
+                    id: p.id,
+                    slug: p.slug,
+                    name: p.name,
+                    repository_url: p.repository_url,
+                    default_branch: p.default_branch,
+                }))
+        })
+    }
+
+    fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+        Box::pin(async move {
+            Ok(instances::get(id)
+                .await
+                .map_err(db_error)?
+                .map(|i| InstanceFacts {
+                    id: i.id,
+                    project_id: i.project_id,
+                    node: i.node,
+                    name: i.name,
+                    branch: i.branch,
+                    domain: i.domain,
+                    status: i.status,
+                    power: i.power,
+                }))
+        })
+    }
+
+    fn process<'a>(
+        &'a self,
+        node: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<ProcessFacts>>> {
+        Box::pin(async move {
+            let owner = processes::Owner::Node(node.to_owned());
+            Ok(processes::find_by_name(&owner, name)
+                .await
+                .map_err(db_error)?
+                .map(|p| ProcessFacts {
+                    id: p.id,
+                    node: p.node,
+                    name: p.name,
+                    status: p.status,
+                }))
+        })
+    }
+
+    fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(operation_facts(
+                api::processes::create_docker(&self.state, process).await?,
+            ))
+        })
+    }
+
+    fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(operation_facts(
+                api::processes::destroy_operation(&self.state, &id.to_string(), None).await?,
+            ))
+        })
+    }
+
+    fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>> {
+        Box::pin(async move {
+            Ok(routes::by_domain(domain)
+                .await
+                .map_err(db_error)?
+                .map(|r| RouteFacts {
+                    id: r.id,
+                    domain: r.domain,
+                    node: r.node,
+                    upstream: r.upstream,
+                    status: r.status,
+                }))
+        })
+    }
+
+    fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(operation_facts(
+                api::routes::create_for_extension(&self.state, route).await?,
+            ))
+        })
+    }
+
+    fn route_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(operation_facts(
+                api::routes::destroy_for_extension(&self.state, id).await?,
+            ))
+        })
+    }
+
+    fn operation(&self, id: Uuid) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        Box::pin(async move {
+            Ok(db::get_operation(id)
+                .await
+                .map_err(db_error)?
+                .map(operation_facts))
+        })
+    }
+
+    fn wait_operation(
+        &self,
+        id: Uuid,
+        timeout: Duration,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let mut releases = self.state.locks.releases(Some(timeout));
+            loop {
+                let operation = self.operation(id).await?.ok_or_else(|| {
+                    Refusal::new(404, "not_found", format!("Operation {id} not found."))
+                })?;
+                if operation.status != OperationStatus::Running {
+                    return Ok(operation);
+                }
+                if !releases.next().await {
+                    return Err(Refusal::conflict(
+                        "operation.running",
+                        "The Operation is still running.",
+                    ));
+                }
+            }
+        })
+    }
+
+    fn try_lock(&self, extension: &'static str, key: &str) -> HostResult<HostLock> {
+        let key = Key::new(ResourceKind::Extension(extension), key);
+        self.state
+            .locks
+            .try_claim([key])
+            .map(HostLock::new)
+            .map_err(|_| {
+                Refusal::conflict(
+                    "extension.busy",
+                    "Another request holds this extension resource.",
+                )
+            })
+    }
+
+    fn enabled_dependents<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>> {
+        Box::pin(async move {
+            let enabled = db::extensions::enabled().await.map_err(db_error)?;
+            Ok(crate::extensions::registry()
+                .iter()
+                .filter(|extension| {
+                    extension.dependencies().contains(&slug)
+                        && enabled.iter().any(|e| e == extension.slug())
+                })
+                .map(|extension| extension.slug().to_owned())
+                .collect())
+        })
+    }
+
+    fn publish_live(&self, event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(realtime::publish_extension(event))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use axum::http::{Method, StatusCode};
+    use chrono::Utc;
+    use laravel::Application;
+    use orbit_extension::{RoutePublication, RouteTarget, StartProcess};
+    use serde_json::json;
+
+    use super::*;
+    use crate::api::tests::{call, state};
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn typed_mutations_share_http_admission_and_refusal_details(app: Application) {
+        let s = state(&app).await;
+        let host = app.resolve::<dyn Host>().await;
+        let docker = host
+            .process_create(DockerProcess {
+                node: "edge".into(),
+                name: "workload".into(),
+                image: "redis:latest".into(),
+                environment: BTreeMap::new(),
+                ports: Vec::new(),
+                volumes: Vec::new(),
+                restart_policy: None,
+                health_check: None,
+                start: StartProcess::Running,
+            })
+            .await
+            .unwrap_err();
+        let http = call(
+            &s,
+            Method::POST,
+            "/api/v1/processes",
+            Some(json!({
+                "target_type": "node", "target_id": "edge", "name": "workload",
+                "runtime": "docker", "image": "redis:latest"
+            })),
+        )
+        .await;
+        assert_eq!(http, (StatusCode::UNPROCESSABLE_ENTITY, docker.body()));
+
+        let route = host
+            .route_create(RouteCreate {
+                domain: "workload.orbit".into(),
+                publication: RoutePublication::Private,
+                target: RouteTarget::Proxy {
+                    node: "edge".into(),
+                    upstream: "file:///tmp".into(),
+                },
+            })
+            .await
+            .unwrap_err();
+        let http = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": "workload.orbit", "publication": "private",
+                "node": "edge", "upstream": "file:///tmp"
+            })),
+        )
+        .await;
+        assert_eq!(http, (StatusCode::UNPROCESSABLE_ENTITY, route.body()));
+        assert_eq!(crate::api::tests::operation_count().await, 0);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn extension_claims_share_the_gateway_lock_map_and_settled_operations_wake_waiters(
+        app: Application,
+    ) {
+        let host = app.resolve::<dyn Host>().await;
+        let claim = host.try_lock("probe", "resource").unwrap();
+        assert_eq!(
+            host.try_lock("probe", "resource").unwrap_err().code,
+            "extension.busy"
+        );
+        assert!(host.try_lock("another", "resource").is_ok());
+        drop(claim);
+        assert!(host.try_lock("probe", "resource").is_ok());
+
+        db::insert_node("edge", "10.1.2.3", &[], Utc::now())
+            .await
+            .unwrap();
+        let mut op = crate::operations::record("edge", "probe.test", json!({}))
+            .await
+            .unwrap();
+        let timeout = host
+            .wait_operation(op.id, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(timeout.code, "operation.running");
+
+        let wait = host.wait_operation(op.id, Duration::from_secs(2));
+        let finish = async {
+            op.status = db::Status::Succeeded;
+            op.finished_at = Some(Utc::now());
+            db::finish_operation(&op).await.unwrap();
+        };
+        let (settled, ()) = tokio::join!(wait, finish);
+        assert_eq!(settled.unwrap().status, OperationStatus::Succeeded);
+    }
+}

@@ -3154,10 +3154,15 @@ dependencies = [
 name = "orbit-extension"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
+ "axum",
  "futures",
  "laravel-rust",
+ "orbit-proto",
+ "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

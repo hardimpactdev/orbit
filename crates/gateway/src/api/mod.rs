@@ -2,7 +2,7 @@
 
 pub(crate) mod activity;
 pub(crate) mod audit;
-mod conn;
+pub(crate) mod conn;
 pub(crate) mod converge;
 pub(crate) mod databases;
 pub(crate) mod extensions;
@@ -410,7 +410,23 @@ impl From<orbit_extension::Refusal> for ApiError {
     fn from(refusal: orbit_extension::Refusal) -> Self {
         let status =
             StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        Self::new(status, refusal.code, refusal.message)
+        Self {
+            status,
+            code: refusal.code,
+            message: refusal.message,
+            details: refusal.details,
+        }
+    }
+}
+
+impl From<ApiError> for orbit_extension::Refusal {
+    fn from(error: ApiError) -> Self {
+        Self {
+            status: error.status.as_u16(),
+            code: error.code,
+            message: error.message,
+            details: error.details,
+        }
     }
 }
 

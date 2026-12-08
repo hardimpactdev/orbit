@@ -48,6 +48,8 @@ pub enum ResourceKind {
     IdempotencyKey,
     /// A websocket registry mutation and its KV publication.
     WebsocketRegistry,
+    /// A claim scoped to an extension-owned resource.
+    Extension(&'static str),
 }
 
 /// One lockable resource.

@@ -50,7 +50,9 @@ pub(crate) fn sqlite(path: &str) -> ConnectionConfig {
 }
 
 fn migrations() -> laravel::db::Migrations {
-    laravel::db::migrations!("database/migrations")
+    let mut migrations = laravel::db::migrations!("database/migrations");
+    migrations.add(crate::extensions::registry().migrations());
+    migrations
 }
 
 /// The application without services: configuration, database, middleware and routes. `listen` is
@@ -72,6 +74,13 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             config.database.default = CONNECTION.into();
         })
         .with_migrations(migrations())
+        .with_services(|services| {
+            services.singleton_as(|app| async move {
+                let state = app.resolve::<AppState>().await?;
+                Ok(Arc::new(crate::extension_host::GatewayHost::new(state))
+                    as Arc<dyn orbit_extension::Host>)
+            });
+        })
         .with_middleware(|middleware, _| {
             // The API answers any Host it is reached on, takes JSON as sent, and has no browser clients.
             middleware
@@ -403,12 +412,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            // Each migration file ran once.
-            let files =
-                std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/database/migrations"))
-                    .unwrap()
-                    .count();
-            assert_eq!(ran, files as i64);
+            // Each registered core or extension migration ran once.
+            assert_eq!(ran, migrations().by_name().len() as i64);
             crate::db::ping().await.unwrap();
         }));
         // SQLite header bytes 18 and 19 are 2 in WAL mode.

@@ -1,0 +1,363 @@
+//! Typed access to the Gateway services that extensions build on.
+
+use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
+
+use futures::future::BoxFuture;
+use laravel::db::AnyConnection;
+use orbit_proto::HealthCheck;
+use uuid::Uuid;
+
+use crate::{Refusal, live::PendingEvent};
+
+/// The result of a Host call, including the core family's refusal.
+pub type HostResult<T> = Result<T, Refusal>;
+
+/// A value that must be explicitly exposed and is always redacted in Debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps a secret for storage or transport by the receiving service.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Borrows the secret for the service that consumes it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret([REDACTED])")
+    }
+}
+
+/// A node's placement facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeFacts {
+    /// The node's name.
+    pub name: String,
+    /// Its operating system.
+    pub platform: String,
+    /// Whether its presence is current.
+    pub online: bool,
+    /// Its private IPv4 address, if registered.
+    pub private_address: Option<Ipv4Addr>,
+    /// Its active core roles.
+    pub roles: Vec<String>,
+}
+
+/// Credentials and network address for a managed database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseConnection {
+    /// The connection's slug.
+    pub slug: String,
+    /// Its driver, such as `pgsql` or `redis`.
+    pub driver: String,
+    /// The connection's lifecycle state.
+    pub status: String,
+    /// The database name on the server.
+    pub database: String,
+    /// The node that runs the server.
+    pub node: String,
+    /// The server's published address, when available.
+    pub host: Option<String>,
+    /// The server's port.
+    pub port: u16,
+    /// The database login.
+    pub username: String,
+    /// The database password.
+    pub password: Secret,
+}
+
+/// A Project's identity and source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectFacts {
+    /// The Project's stable ID.
+    pub id: i64,
+    /// The Project's API slug.
+    pub slug: String,
+    /// Its display name.
+    pub name: String,
+    /// Its repository URL, if it has one.
+    pub repository_url: Option<String>,
+    /// Its configured source branch, if any.
+    pub default_branch: Option<String>,
+}
+
+/// An Instance's placement and lifecycle facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceFacts {
+    /// The Instance's stable ID.
+    pub id: i64,
+    /// Its owning Project.
+    pub project_id: i64,
+    /// Its serving node.
+    pub node: String,
+    /// Its name within the Project.
+    pub name: String,
+    /// Its source branch, once resolved.
+    pub branch: Option<String>,
+    /// Its published domain, if any.
+    pub domain: Option<String>,
+    /// Its lifecycle state.
+    pub status: String,
+    /// Its power state.
+    pub power: String,
+}
+
+/// A node-owned Process, with its lifecycle facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessFacts {
+    /// The Process ID.
+    pub id: i64,
+    /// Its node.
+    pub node: String,
+    /// Its name on the node.
+    pub name: String,
+    /// Its lifecycle state.
+    pub status: String,
+}
+
+/// A TCP port a Docker Process publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DockerPort {
+    /// The IPv4 address to bind on the node.
+    pub host: Ipv4Addr,
+    /// The port on the node.
+    pub published: u16,
+    /// The port inside the container.
+    pub container: u16,
+}
+
+/// A named volume or absolute bind mount on a Docker Process.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DockerVolume {
+    /// A volume name or absolute path on the node.
+    pub source: String,
+    /// The absolute path in the container.
+    pub target: String,
+    /// Whether the container may only read the volume.
+    pub read_only: bool,
+}
+
+/// How Docker restarts a Process after it exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum DockerRestart {
+    /// Leaves the Process stopped.
+    Never,
+    /// Restarts even after an explicit stop when the Docker daemon restarts.
+    Always,
+    /// Restarts unless explicitly stopped.
+    UnlessStopped,
+}
+
+/// Whether to start a Process as part of creating it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StartProcess {
+    /// Creates and starts the Process.
+    Running,
+    /// Creates the Process in the stopped state.
+    Stopped,
+}
+
+/// A node-owned Docker workload created through the Process family.
+#[derive(Debug, Clone)]
+pub struct DockerProcess {
+    /// The node to place it on.
+    pub node: String,
+    /// The Process name on that node.
+    pub name: String,
+    /// The digest-pinned image to run.
+    pub image: String,
+    /// Environment supplied to the container.
+    pub environment: BTreeMap<String, Secret>,
+    /// Published TCP ports.
+    pub ports: Vec<DockerPort>,
+    /// Named volumes and bind mounts.
+    pub volumes: Vec<DockerVolume>,
+    /// An optional Docker restart policy.
+    pub restart_policy: Option<DockerRestart>,
+    /// An optional health check using the shared Process rules.
+    pub health_check: Option<HealthCheck>,
+    /// The desired state at creation.
+    pub start: StartProcess,
+}
+
+/// A Route's record and current state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteFacts {
+    /// The Route ID.
+    pub id: i64,
+    /// The domain it serves.
+    pub domain: String,
+    /// Its serving node.
+    pub node: String,
+    /// Its external upstream, if any.
+    pub upstream: Option<String>,
+    /// Its lifecycle state.
+    pub status: String,
+}
+
+/// Where a Route sends requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "each target must map explicitly to core Route admission"
+)]
+pub enum RouteTarget {
+    /// An Instance's app server.
+    Instance(i64),
+    /// A URL proxied by the named node.
+    Proxy {
+        /// The serving node.
+        node: String,
+        /// The upstream URL.
+        upstream: String,
+    },
+}
+
+/// Who can reach a Route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "each audience must map explicitly to core Route admission"
+)]
+pub enum RoutePublication {
+    /// A private Route under the fleet domain suffix.
+    Private,
+    /// A Route published on public ingress.
+    Public,
+}
+
+/// A Route requested through the core Route family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteCreate {
+    /// The requested DNS name.
+    pub domain: String,
+    /// Whether the Route is private or public.
+    pub publication: RoutePublication,
+    /// The destination to proxy.
+    pub target: RouteTarget,
+}
+
+/// The lifecycle state of an Operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OperationStatus {
+    /// The Gateway is still running the job.
+    Running,
+    /// The job finished successfully.
+    Succeeded,
+    /// The job failed or was interrupted.
+    Failed,
+}
+
+/// An Operation's public identity and outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationFacts {
+    /// The Operation ID.
+    pub id: Uuid,
+    /// The Operation kind, such as `process.create`.
+    pub kind: String,
+    /// Its target node.
+    pub node: String,
+    /// Its lifecycle state.
+    pub status: OperationStatus,
+    /// The redacted failure message, if it failed.
+    pub error: Option<String>,
+}
+
+/// Holds an extension-scoped claim until dropped.
+pub struct HostLock {
+    _guard: Box<dyn Send + Sync>,
+}
+
+impl HostLock {
+    /// Wraps the Gateway's lock guard and takes ownership of its lifetime.
+    pub fn new(guard: impl Send + Sync + 'static) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+impl fmt::Debug for HostLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostLock").finish_non_exhaustive()
+    }
+}
+
+/// The Gateway services available through HTTP injection and MCP tool calls.
+///
+/// Route and Process mutations run the core family's admission and start its usual Operation.
+/// Run mutations and NATS I/O outside SQLite transactions. Use [`crate::live::publish`]
+/// within a transaction to enqueue a client event for its commit.
+pub trait Host: Send + Sync + 'static {
+    /// The Gateway database, joining the caller's transaction. Query only extension-owned tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the Gateway database is unavailable.
+    fn database(&self) -> HostResult<AnyConnection>;
+    /// The Gateway's NATS client for extension-owned subjects and KV.
+    ///
+    /// # Errors
+    ///
+    /// Refuses while a Gateway database transaction is open.
+    fn nats(&self) -> HostResult<async_nats::Client>;
+    /// The prefix of subjects for this fleet.
+    fn subject_prefix(&self) -> &str;
+    /// The DNS suffix used by private Routes in this fleet.
+    fn domain_suffix(&self) -> &str;
+    /// A node by name.
+    fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>>;
+    /// A managed database connection by slug.
+    fn database_connection<'a>(
+        &'a self,
+        slug: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<DatabaseConnection>>>;
+    /// A Project by slug.
+    fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
+    /// An Instance by ID.
+    fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
+    /// A node-owned Process by node and name.
+    fn process<'a>(
+        &'a self,
+        node: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<ProcessFacts>>>;
+    /// Creates a Docker Process using the core Process family.
+    fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Destroys a node-owned Process using the core Process family.
+    fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// A Route by domain.
+    fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>>;
+    /// Creates a Route using the core Route family.
+    fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Destroys a Route using the core Route family.
+    fn route_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Looks up an Operation.
+    fn operation(&self, id: Uuid) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
+    /// Waits on the Gateway's completion notification until the Operation settles or the deadline expires.
+    fn wait_operation(
+        &self,
+        id: Uuid,
+        timeout: Duration,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Claims a key in the extension's namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns `extension.busy` if another caller holds the key.
+    fn try_lock(&self, extension: &'static str, key: &str) -> HostResult<HostLock>;
+    /// The enabled extensions that depend on the named extension.
+    fn enabled_dependents<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>>;
+    /// Queues a validated client event for the current transaction's commit.
+    fn publish_live(&self, event: PendingEvent) -> BoxFuture<'_, HostResult<()>>;
+}

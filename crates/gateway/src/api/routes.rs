@@ -22,6 +22,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use laravel::{container::Inject, routing::Router};
+use orbit_extension::{RouteCreate, RoutePublication, RouteTarget};
 use orbit_proto::action;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -429,6 +430,38 @@ async fn create(
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
+    Ok(accepted(create_operation(&state, body).await?))
+}
+
+pub(crate) async fn create_for_extension(
+    state: &AppState,
+    request: RouteCreate,
+) -> ApiResult<db::Operation> {
+    let (instance_id, node, upstream) = match request.target {
+        RouteTarget::Instance(id) => (Some(id), None, None),
+        RouteTarget::Proxy { node, upstream } => (None, Some(node), Some(upstream)),
+    };
+    let publication = match request.publication {
+        RoutePublication::Private => "private",
+        RoutePublication::Public => "public",
+    };
+    create_operation(
+        state,
+        CreateBody {
+            domain: request.domain,
+            publication: Some(publication.into()),
+            instance_id,
+            node,
+            upstream,
+            web_root: None,
+            process_id: None,
+            ingress_node_id: None,
+        },
+    )
+    .await
+}
+
+async fn create_operation(state: &AppState, body: CreateBody) -> ApiResult<db::Operation> {
     let mut new = validate_create(&body, &state.domain_suffix)?;
     if let Some(id) = new.instance_id {
         let target = rdb::instance_target(id)
@@ -437,7 +470,7 @@ async fn create(
         servable(&target)?;
         new.node = target.node;
     }
-    serving_node(&state, &new.node).await?;
+    serving_node(state, &new.node).await?;
     let (id, op) = super::transaction(async || {
         if let Some(instance) = new.instance_id {
             ensure_instances_free(&[instance]).await?;
@@ -477,7 +510,7 @@ async fn create(
                     .ok_or_else(|| domain_conflict(&new.domain))?
             }
         };
-        ensure_route_free(&state, id)?;
+        ensure_route_free(state, id)?;
         let input = json!({"route_id": id, "domain": new.domain, "publication": new.publication,
             "instance_id": new.instance_id, "web_root": new.web_root, "upstream": new.upstream});
         let op = operations::record(&new.node, kind::CREATE, input).await?;
@@ -485,10 +518,10 @@ async fn create(
     })
     .await?;
     let node = new.node.clone();
-    operations::run(&state, op.clone(), move |s| async move {
+    operations::run(state, op.clone(), move |s| async move {
         create_job(s, node, id).await
     });
-    Ok(accepted(op))
+    Ok(op)
 }
 
 async fn create_job(state: AppState, node: String, id: i64) -> JobResult {
@@ -654,8 +687,20 @@ async fn destroy(
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let DestroyBody { force } = optional_json(&body)?;
-    let route = find(&id).await?;
+    let body = optional_json(&body)?;
+    Ok(accepted(destroy_operation(&state, &id, body).await?))
+}
+
+pub(crate) async fn destroy_for_extension(state: &AppState, id: i64) -> ApiResult<db::Operation> {
+    destroy_operation(state, &id.to_string(), DestroyBody::default()).await
+}
+
+async fn destroy_operation(
+    state: &AppState,
+    id: &str,
+    DestroyBody { force }: DestroyBody,
+) -> ApiResult<db::Operation> {
+    let route = find(id).await?;
     if route.status == "removing" {
         return Err(ApiError::conflict(
             "operation.target_busy",
@@ -664,7 +709,7 @@ async fn destroy(
     }
     assert_detachable(&route).await?;
     // Forced on an unavailable node: the record goes now; the node's next converge drops the site.
-    let contact = match serving_node(&state, &route.node).await {
+    let contact = match serving_node(state, &route.node).await {
         Ok(_) => true,
         Err(e) if force && e.code == "route.executor_unavailable" => false,
         Err(e) => return Err(e),
@@ -672,7 +717,7 @@ async fn destroy(
     // Checked again with the write, so an Instance that became active meanwhile still keeps its Route
     // and another Operation on the Route cannot slip past admission.
     let (route, previous, op) = super::transaction(async || {
-        let route = find(&id).await?;
+        let route = find(id).await?;
         if route.status == "removing" {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -680,7 +725,7 @@ async fn destroy(
             ));
         }
         assert_detachable(&route).await?;
-        ensure_route_free(&state, route.id)?;
+        ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
         let previous = route.status.clone();
         rdb::set_status(route.id, "removing", Utc::now()).await?;
@@ -691,10 +736,10 @@ async fn destroy(
     })
     .await?;
     let node = route.node.clone();
-    operations::run(&state, op.clone(), move |s| async move {
+    operations::run(state, op.clone(), move |s| async move {
         destroy_job(s, node, route.id, previous, contact).await
     });
-    Ok(accepted(op))
+    Ok(op)
 }
 
 /// Orbit's `route_destroy::project_success` and `RouteAssociationGuard::assertTargetsDetachable`:

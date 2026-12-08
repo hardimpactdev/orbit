@@ -16,6 +16,10 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use orbit_extension::{
+    HostResult, Refusal,
+    live::{Audience, PendingEvent, RecordId},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -46,12 +50,40 @@ pub const EVENT_TYPES: &[&str] = &[
 ];
 
 /// A committed change's event, before it is decoded for clients.
-#[derive(Debug, Clone)]
-pub struct Pending {
+struct Pending {
     kind: &'static str,
-    record_id: String,
-    snapshot: String,
+    data: EventData,
     at: String,
+}
+
+enum EventData {
+    Core {
+        record_id: String,
+        snapshot: String,
+    },
+    Extension {
+        id: RecordId,
+        audience: Audience,
+        data: Vec<u8>,
+    },
+}
+
+impl Pending {
+    fn subject(&self, prefix: &str) -> String {
+        match self.data {
+            EventData::Extension {
+                audience: Audience::Profile(id),
+                ..
+            } => {
+                format!("{prefix}.profiles.{id}.{}", self.kind)
+            }
+            EventData::Core { .. }
+            | EventData::Extension {
+                audience: Audience::Fleet,
+                ..
+            } => orbit_proto::subject::events(prefix, self.kind),
+        }
+    }
 }
 
 /// Where committed events wait for the publisher: an unbounded channel, so queuing never blocks a commit.
@@ -221,13 +253,11 @@ fn event_type(record: Record<'_>, change: &str) -> &'static str {
         .unwrap_or_else(|| panic!("no {change} event for {}", record.prefix()))
 }
 
-/// Queues `record`'s event with `snapshot` for the commit of the current transaction (right away outside one). It never
-/// waits on NATS: after the commit the event goes to the publisher's channel.
-async fn queue(kind: &'static str, record_id: String, snapshot: String) -> db::Result<()> {
+/// Adds an event to the shared outbox for the current transaction's commit.
+async fn queue(kind: &'static str, data: EventData) -> db::Result<()> {
     let event = Pending {
         kind,
-        record_id,
-        snapshot,
+        data,
         at: Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
     };
     laravel::db::after_commit(move || async move {
@@ -238,6 +268,20 @@ async fn queue(kind: &'static str, record_id: String, snapshot: String) -> db::R
         Ok(())
     })
     .await
+}
+
+pub(crate) async fn publish_extension(event: PendingEvent) -> HostResult<()> {
+    let (kind, id, audience, data) = event.into_parts();
+    if EVENT_TYPES.contains(&kind) {
+        return Err(Refusal::new(
+            422,
+            "live.invalid_event",
+            "The live event type belongs to a core record.",
+        ));
+    }
+    queue(kind, EventData::Extension { id, audience, data })
+        .await
+        .map_err(|_| Refusal::new(500, "live.unavailable", "Could not queue the live event."))
 }
 
 /// `<record>.created`, with the snapshot read now. Call it after the insert, in the same transaction.
@@ -254,7 +298,14 @@ async fn changed(record: Record<'_>, change: &str) -> db::Result<()> {
     let Some(snapshot) = record.read(record.snapshot_sql()).await? else {
         return Ok(());
     };
-    queue(event_type(record, change), record.id(), snapshot).await
+    queue(
+        event_type(record, change),
+        EventData::Core {
+            record_id: record.id(),
+            snapshot,
+        },
+    )
+    .await
 }
 
 /// `<record>.deleted`, with the short snapshot read now. Call it before the delete, in the same transaction.
@@ -265,7 +316,14 @@ pub async fn deleted(record: Record<'_>) -> db::Result<()> {
     let Some(snapshot) = record.read(statement).await? else {
         return Ok(());
     };
-    queue(event_type(record, "deleted"), record.id(), snapshot).await
+    queue(
+        event_type(record, "deleted"),
+        EventData::Core {
+            record_id: record.id(),
+            snapshot,
+        },
+    )
+    .await
 }
 
 /// What a `DELETE FROM processes ...` returns for [`processes_deleted_rows`]: each row's id and `process.deleted`
@@ -283,8 +341,10 @@ pub async fn processes_deleted_rows(rows: &[laravel::db::AnyRow]) -> db::Result<
         let id: i64 = r.try_get(0)?;
         queue(
             event_type(Record::Process(id), "deleted"),
-            id.to_string(),
-            r.try_get(1)?,
+            EventData::Core {
+                record_id: id.to_string(),
+                snapshot: r.try_get(1)?,
+            },
         )
         .await?;
     }
@@ -584,11 +644,23 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
 
 /// One envelope, or None when the event carries no valid snapshot.
 fn envelope(state: &AppState, event: &Pending) -> Option<Value> {
-    let mut data = decode_snapshot(state, event.kind, &event.snapshot)?;
+    let (id, mut data) = match &event.data {
+        EventData::Core {
+            record_id,
+            snapshot,
+        } => (
+            envelope_id(record_id),
+            decode_snapshot(state, event.kind, snapshot)?,
+        ),
+        EventData::Extension { id, data, .. } => (
+            serde_json::to_value(id).ok()?,
+            serde_json::from_slice(data).ok()?,
+        ),
+    };
     redact_strings(&mut data);
     Some(json!({
         "type": event.kind,
-        "id": envelope_id(&event.record_id),
+        "id": id,
         "at": event.at,
         "data": data,
     }))
@@ -625,7 +697,7 @@ where
         let Some(envelope) = envelope(state, &event) else {
             continue;
         };
-        let subject = orbit_proto::subject::events(&state.subject_prefix, event.kind);
+        let subject = event.subject(&state.subject_prefix);
         if publish(subject, envelope.to_string().into_bytes()).await {
             sent += 1;
         }
@@ -649,7 +721,7 @@ pub async fn run(state: AppState) {
             let Some(envelope) = envelope(&state, event) else {
                 continue;
             };
-            let subject = orbit_proto::subject::events(&state.subject_prefix, event.kind);
+            let subject = event.subject(&state.subject_prefix);
             if let Err(err) = state
                 .nats
                 .publish(subject, envelope.to_string().into())

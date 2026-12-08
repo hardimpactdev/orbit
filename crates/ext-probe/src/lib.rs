@@ -31,7 +31,7 @@ impl Extension for Probe {
                 "probe-ping",
                 "Answers with pong.",
                 json!({"type": "object", "properties": {}}),
-                async |_| -> ToolResult { Ok(ping()) },
+                async |_, _, _| -> ToolResult { Ok(ping()) },
             )
             .read_only(),
         ]
