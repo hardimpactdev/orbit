@@ -1110,15 +1110,20 @@ async fn record_step_in_tx(step: &str, result: &Value, now: DateTime<Utc>) -> db
     Ok(())
 }
 
-/// Writes the stored `APP_URL` to Instance `id`'s `.env`: the line itself on an active development Instance, the whole
-/// `.env` of a production Instance's live release. `false` when the Instance has nothing to write to now (not active,
-/// asleep, or no live release); its next deploy or `env:sync` writes the stored value.
+/// Writes the stored `APP_URL` to Instance `id`'s `.env` (and re-projects/restarts any dev-server
+/// preset Processes on a development Instance so allowed hosts and dev-server origins follow the
+/// new domain): the line itself on an active development Instance, the whole `.env` of a
+/// production Instance's live release. `false` when the Instance has nothing to write to now (not
+/// active, asleep, or no live release); its next deploy or `env:sync` writes the stored value.
 async fn write_app_url(state: &AppState, id: i64) -> Result<bool, String> {
     use crate::db::instances as idb;
     let Some(i) = idb::get(id).await.map_err(db_err)? else {
         return Ok(false);
     };
     if i.status != idb::status::ACTIVE || (!i.is_production() && i.power != idb::power::AWAKE) {
+        if !i.is_production() {
+            operations::processes::sync_dev_server_environment(state, id, "dev-server-env").await?;
+        }
         return Ok(false);
     }
     if i.is_production() {
@@ -1129,6 +1134,7 @@ async fn write_app_url(state: &AppState, id: i64) -> Result<bool, String> {
     } else {
         let keys = vec!["APP_URL".to_owned()];
         operations::environment::job(state.clone(), id, "update".into(), keys, false).await?;
+        operations::processes::sync_dev_server_environment(state, id, "dev-server-env").await?;
     }
     Ok(true)
 }

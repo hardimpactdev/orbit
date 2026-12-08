@@ -1884,3 +1884,159 @@ fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and
         );
     }));
 }
+
+#[test]
+fn route_change_and_instance_rename_reproject_and_restart_dev_server_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, _| {
+        Ok(match kind {
+            action::PROCESS_CREATE => json!({"state": "active", "changed": true}),
+            _ => json!({}),
+        })
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let now = Utc::now();
+        db::insert_node("dev", "10.0.0.8", &[], now).await.unwrap();
+        db::set_role("dev", "app-dev", "active", now).await.unwrap();
+        db::record_seal_key("dev", &agent.seal_key("dev"))
+            .await
+            .unwrap();
+        db::record_heartbeat("dev", "0.1.0", now).await.unwrap();
+        let def =
+            crate::api::instances::tests::instance_on("dev", "shop", "laravel-app", "active").await;
+        let def_rec = idb::get(def).await.unwrap().unwrap();
+        // Create a copy Instance with domain `feat-a.shop.orbit` and a `vite` preset Process.
+        let copy = idb::insert(
+            &idb::NewInstance {
+                project_id: def_rec.project_id,
+                node: "dev".into(),
+                name: "feat-a".into(),
+                branch: Some("feat-a".into()),
+                root: None,
+                domain: Some("feat-a.shop.orbit".into()),
+                source_instance_id: Some(def),
+                environment: serde_json::Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        idb::set_status(copy.id, idb::status::ACTIVE, now)
+            .await
+            .unwrap();
+        idb::set_container(copy.id, "c2", "10.253.0.31", "feat-a", "abc1234", now)
+            .await
+            .unwrap();
+        let route_id = rdb::insert(
+            &rdb::NewRoute {
+                domain: "feat-a.shop.orbit".into(),
+                publication: "private".into(),
+                node: "dev".into(),
+                instance_id: Some(copy.id),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route_id, "active", now).await.unwrap();
+        db::projects::save_project_process(
+            &db::projects::ProjectProcess {
+                id: "pp-vite".into(),
+                project_id: def_rec.project_id,
+                name: "vite".into(),
+                environments: vec!["development".into()],
+                spec: json!({
+                    "runtime": "systemd",
+                    "preset": "vite",
+                    "preset_version": 1,
+                    "command": crate::presets::definition_command("vite").unwrap(),
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let copy_rec = idb::get(copy.id).await.unwrap().unwrap();
+        let proj = db::projects::get_project_by_id(def_rec.project_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let plan = crate::operations::processes::plan_instance_processes(
+            &crate::operations::processes::InstanceTarget {
+                instance_id: copy_rec.id,
+                node: "dev".into(),
+                project_id: proj.id,
+                role: crate::operations::processes::InstanceRole::Copy,
+                application: "/srv/workspace".into(),
+                route_domain: Some("feat-a.shop.orbit".into()),
+                route_domains: vec!["feat-a.shop.orbit".into()],
+            },
+        )
+        .await
+        .unwrap();
+        crate::operations::processes::apply_instance_plan(&plan, &json!([]))
+            .await
+            .unwrap();
+        let vite_id = plan.records[0].id;
+        let before = db::processes::get_process(vite_id).await.unwrap().unwrap();
+        assert_eq!(
+            before.spec["environment"]["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
+            "feat-a.shop.orbit"
+        );
+
+        // Rename the copy Instance from `feat-a.shop.orbit` to `feat-b.shop.orbit`.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{}/rename", copy.id),
+            Some(json!({"domain": "feat-b.shop.orbit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // The Process spec in SQLite and the agent PROCESS_CREATE order must both carry
+        // `feat-b.shop.orbit` (no stale `feat-a.shop.orbit`), omit environment_file, and unset
+        // VITE_DEV_SERVER_CERT/KEY.
+        let after = db::processes::get_process(vite_id).await.unwrap().unwrap();
+        let env = &after.spec["environment"];
+        assert_eq!(
+            env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
+            "feat-b.shop.orbit"
+        );
+        assert_eq!(env["VITE_APP_URL"], "https://feat-b.shop.orbit");
+        assert_eq!(env["ORBIT_DEV_SERVER_HOST"], "feat-b.shop.orbit");
+        assert_eq!(
+            env["ORBIT_DEV_SERVER_ORIGIN"],
+            "https://feat-b.shop.orbit/__orbit/vite"
+        );
+        let creates: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::PROCESS_CREATE)
+            .collect();
+        assert_eq!(creates.len(), 1, "rename must restart the dev-server preset");
+        assert_eq!(creates[0].params["process_id"], vite_id);
+        assert_eq!(creates[0].params["start"], true);
+        assert_eq!(
+            creates[0].params["environment"]["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
+            "feat-b.shop.orbit"
+        );
+        assert!(creates[0].params.get("environment_file").is_none());
+        assert_eq!(
+            creates[0].params["unset_environment"],
+            json!(["VITE_DEV_SERVER_CERT", "VITE_DEV_SERVER_KEY"])
+        );
+    }));
+}

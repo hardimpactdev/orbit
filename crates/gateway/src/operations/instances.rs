@@ -420,7 +420,9 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
 /// The Route domains of Instance `i`: primary domain plus every authoritative Route domain
 /// (active Routes, falling back to pending Routes during initial create, as in Orbit's
 /// `SystemdProcessRenderer::environmentProjection`).
-async fn instance_route_domains(i: &Instance) -> Result<(Option<String>, Vec<String>), String> {
+pub(crate) async fn instance_route_domains(
+    i: &Instance,
+) -> Result<(Option<String>, Vec<String>), String> {
     let all = rdb::for_instance(i.id).await.map_err(db_err)?;
     let mut routes: Vec<String> = all
         .iter()

@@ -404,6 +404,111 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     Ok(out)
 }
 
+/// Re-projects Orbit's development-server environment onto Instance `instance_id`'s dev-server
+/// preset Processes after a Route domain change (`route:create`, `route:update`,
+/// `route:target:set`, `instance:rename`), and re-renders/restarts active preset units when the
+/// Instance is active and awake so `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS`, `DEV_SERVER_ORIGIN`,
+/// `VITE_APP_URL`, and `ORBIT_DEV_SERVER_*` stay current.
+pub async fn sync_dev_server_environment(
+    state: &AppState,
+    instance_id: i64,
+    step_prefix: &str,
+) -> Result<usize, String> {
+    let Some(i) = idb::get(instance_id).await.map_err(db_err)? else {
+        return Ok(0);
+    };
+    if i.is_production() {
+        return Ok(0);
+    }
+    let all = pdb::list_processes(&Owner::Instance(instance_id), None, usize::MAX >> 1)
+        .await
+        .map_err(db_err)?;
+    let has_preset = all
+        .iter()
+        .any(|p| presets::preset_of(&p.spec).is_some());
+    if !has_preset {
+        return Ok(0);
+    }
+    let (route_domain, route_domains) = super::instances::instance_route_domains(&i).await?;
+    let has_vp_dev = all
+        .iter()
+        .any(|p| presets::preset_of(&p.spec) == Some(presets::VP_DEV));
+    let live = i.status == idb::status::ACTIVE && i.power == idb::power::AWAKE;
+    let mut updated = 0usize;
+    for p in &all {
+        let Some(preset) = presets::preset_of(&p.spec) else {
+            continue;
+        };
+        let mut new_spec = p.spec.clone();
+        new_spec.remove("environment_file");
+        let mut env = new_spec
+            .get("environment")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let definition_env = match &p.project_process_id {
+            Some(pp_id) => db::projects::find_project_process(i.project_id, pp_id)
+                .await
+                .map_err(db_err)?
+                .and_then(|d| d.spec.get("environment").and_then(Value::as_object).cloned()),
+            None => None,
+        };
+        if preset == presets::VP_DEV
+            && !definition_env
+                .as_ref()
+                .is_some_and(|e| e.contains_key(presets::DEV_SERVER_ORIGIN))
+        {
+            env.remove(presets::DEV_SERVER_ORIGIN);
+        }
+        if preset == presets::VITE
+            && !definition_env
+                .as_ref()
+                .is_some_and(|e| e.contains_key(presets::VITE_APP_URL))
+        {
+            env.remove(presets::VITE_APP_URL);
+        }
+        presets::project_environment(
+            Some(preset),
+            has_vp_dev,
+            route_domain.as_deref(),
+            &route_domains,
+            &mut env,
+        );
+        if env.is_empty() {
+            new_spec.remove("environment");
+        } else {
+            new_spec.insert("environment".into(), Value::Object(env));
+        }
+        if new_spec == p.spec {
+            continue;
+        }
+        let now = Utc::now();
+        if live && p.status == "active" {
+            require_online(state, &i.node).await?;
+            let candidate = Process {
+                spec: new_spec.clone(),
+                ..p.clone()
+            };
+            let out = super::send_step(
+                state,
+                &i.node,
+                action::PROCESS_CREATE,
+                &format!("{step_prefix}-{}", p.id),
+                create_params(&candidate, p.desired_state == RUNNING),
+            )
+            .await?;
+            pdb::set_spec(p.id, &new_spec, now).await.map_err(db_err)?;
+            pdb::set_state(p.id, "active", None, out["state"].as_str(), now)
+                .await
+                .map_err(db_err)?;
+        } else {
+            pdb::set_spec(p.id, &new_spec, now).await.map_err(db_err)?;
+        }
+        updated += 1;
+    }
+    Ok(updated)
+}
+
 /// Which kind of Instance receives a Project process plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceRole {
