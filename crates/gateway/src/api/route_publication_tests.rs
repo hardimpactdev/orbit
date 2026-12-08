@@ -410,10 +410,8 @@ fn a_route_rollback_writes_the_restored_app_url_back() {
 fn a_route_rollback_without_a_previous_app_url_removes_the_line() {
     fn failing_render(kind: &str, params: &Value) -> Result<Value, String> {
         match kind {
-            action::PROCESS_CREATE
-                if params["environment"]["ORBIT_DEV_SERVER_HOST"] == "new.shop.orbit" =>
-            {
-                Err("process.start_failed: vp dev exited".into())
+            action::INSTANCE_DEV_ENV if params["domain"] == "new.shop.orbit" => {
+                Err("instance.exec_failed: vp dev exited".into())
             }
             _ => Ok(json!({})),
         }
@@ -1559,7 +1557,8 @@ fn target_set_updates_new_target_domain_and_app_url() {
             kinds,
             [
                 action::ROUTE_CADDY_CONVERGE,
-                action::INSTANCE_SYNC_ENVIRONMENT
+                action::INSTANCE_SYNC_ENVIRONMENT,
+                action::INSTANCE_DEV_ENV
             ]
         );
         assert_eq!(
@@ -1678,7 +1677,8 @@ fn route_create_records_instance_domain_and_writes_app_url() {
             kinds,
             [
                 action::ROUTE_CADDY_CONVERGE,
-                action::INSTANCE_SYNC_ENVIRONMENT
+                action::INSTANCE_SYNC_ENVIRONMENT,
+                action::INSTANCE_DEV_ENV
             ]
         );
         assert_eq!(
@@ -1989,6 +1989,7 @@ fn identical_route_create_restarts_failed_route_and_activates_it() {
             [
                 action::ROUTE_CADDY_CONVERGE,
                 action::INSTANCE_SYNC_ENVIRONMENT,
+                action::INSTANCE_DEV_ENV
             ]
         );
         let sites = restart_runs[0].params["sites"].as_array().unwrap();

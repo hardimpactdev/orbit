@@ -1783,23 +1783,22 @@ mod tests {
                 "{colliding}: {err}"
             );
         }
-        // A reserved ORBIT_DEV_SERVER_PORT binds nothing: the unit renders Orbit's own value.
-        let reserved = definition(
+        // An ORBIT_DEV_SERVER_PORT value binds nothing; a PATH the unit sets itself is dropped.
+        let other = definition(
             "custom",
             &["development"],
             json!({"runtime": "systemd", "command": ["node", "srv.js"],
-                   "environment": {"ORBIT_DEV_SERVER_PORT": "5173", "QUEUE": "default"}}),
+                   "environment": {"ORBIT_DEV_SERVER_PORT": "5173", "PATH": "/bad", "QUEUE": "default"}}),
         );
         let planned = plan(
-            &[vp.clone(), reserved],
+            &[vp.clone(), other],
             InstanceRole::Default,
             "/srv/workspace",
         )
         .unwrap();
         assert_eq!(
             planned[1].spec["environment"],
-            json!({"QUEUE": "default"}),
-            "the stored spec keeps no reserved key"
+            json!({"ORBIT_DEV_SERVER_PORT": "5173", "QUEUE": "default"})
         );
     }
 
