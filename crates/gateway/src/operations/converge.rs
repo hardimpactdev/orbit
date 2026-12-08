@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use orbit_proto::{
-    action, is_singleton_role,
+    action, feature, is_singleton_role,
     state::{NodeState, STATE_INTERVAL_SECS},
 };
 use serde::{Deserialize, Serialize};
@@ -380,7 +380,7 @@ async fn apply(
     }
     let mut role_outcomes = None;
     if !work.roles.is_empty() {
-        let params = role_params(target, &work.roles, full).await?;
+        let params = role_params(&state.features(&target.node), target, &work.roles, full).await?;
         let res = send_order(
             state,
             &target.node,
@@ -433,8 +433,10 @@ async fn apply(
 /// The agent's `node.converge` params for `roles`, the roles of `target` that converge now. Carries the node's database
 /// servers when any converge role binds them, and, when `app-dev` converges, each active development Instance's
 /// recorded address: the agent pins a running container's unpinned NIC to it, and refuses to pin one that holds
-/// another, since Caddy routes to the recorded address.
+/// another, since Caddy routes to the recorded address. Each goes only to an agent that takes it (`features`): an older
+/// agent converges its roles without them, as it always did, so the converge that updates it still runs.
 pub(crate) async fn role_params(
+    features: &crate::heartbeats::Features,
     target: &Target,
     roles: &[String],
     full: bool,
@@ -449,11 +451,12 @@ pub(crate) async fn role_params(
         .await
         .map_err(db_err)?;
     let has_database_role = target.roles.iter().any(|(r, _)| r == "database");
-    if !db_servers.is_empty()
-        || (has_database_role
-            && roles
-                .iter()
-                .any(|r| matches!(r.as_str(), "database" | "app-dev" | "app-prod")))
+    if features.has(feature::CONVERGE_DATABASE_SERVERS)
+        && (!db_servers.is_empty()
+            || (has_database_role
+                && roles
+                    .iter()
+                    .any(|r| matches!(r.as_str(), "database" | "app-dev" | "app-prod"))))
     {
         params["database_servers"] = json!(
             db_servers
@@ -462,7 +465,7 @@ pub(crate) async fn role_params(
                 .collect::<Vec<_>>()
         );
     }
-    if roles.iter().any(|r| r == "app-dev") {
+    if roles.iter().any(|r| r == "app-dev") && features.has(feature::CONVERGE_INSTANCES) {
         params["instances"] = json!(
             db::instances::development_addresses(&target.node)
                 .await

@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 
 use super::tests::instance_on;
 use crate::api::tests::{TestState, call, state};
-use crate::bus::{Bus, fake::Agent};
+use crate::bus::{
+    Bus,
+    fake::{Agent, old_agent},
+};
 use crate::db::{self, instances as idb, routes as rdb};
 use crate::operations;
 
@@ -249,6 +252,26 @@ async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
     let (status, res) = post(&s, &uri, Some(json!({"node": "b"}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(code(&res), "instance.lifecycle_busy");
+}
+
+/// The destination rewrites the web server's files with `web`, which an agent from before it refuses: a transfer of a
+/// web Project to such a node is refused before anything moves.
+#[laravel::test(app = transfer_agent_app)]
+async fn a_web_transfer_to_an_old_agent_is_refused(app: Application) {
+    let s = state(&app).await;
+    s.bus.agent().unwrap().as_old_agent();
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "node.agent_outdated");
+    assert!(operations_of("instance.transfer").await.is_empty());
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1083,9 +1106,10 @@ async fn sleep_asks_for_the_wake_check_only_with_an_active_app_route(_app: Appli
     idb::set_container(id, "instance-1", "10.253.0.30", "main", "abc", Utc::now())
         .await
         .unwrap();
+    let new = crate::heartbeats::Features::all("dev");
     let route = |i: &idb::Instance| {
-        let i = i.clone();
-        async move { operations::power::sleep_params(&i).await.unwrap() }
+        let (i, new) = (i.clone(), new.clone());
+        async move { operations::power::sleep_params(&new, &i).await.unwrap() }
     };
     let inst = idb::get(id).await.unwrap().unwrap();
     // The recorded upstream goes along: the sleep reserves it on the NIC, and so does a wake that boots.
@@ -1093,10 +1117,20 @@ async fn sleep_asks_for_the_wake_check_only_with_an_active_app_route(_app: Appli
         route(&inst).await,
         json!({"instance_id": id, "route": false, "address": "10.253.0.30"})
     );
-    let wake = operations::power::wake_params(&inst, 30, inst.address.as_deref())
+    let wake = operations::power::wake_params(&new, &inst, 30, inst.address.as_deref())
         .await
         .unwrap();
     assert_eq!(wake["address"], "10.253.0.30");
+    // An agent from before `route` and `address` checks the wake handler and keeps its NIC as it is: it gets neither.
+    let old = crate::heartbeats::Features::of("dev", None);
+    let sleep = operations::power::sleep_params(&old, &inst).await.unwrap();
+    assert_eq!(sleep, json!({"instance_id": id}));
+    assert_eq!(old_agent::refusal(action::INSTANCE_SLEEP, &sleep), None);
+    let wake = operations::power::wake_params(&old, &inst, 30, inst.address.as_deref())
+        .await
+        .unwrap();
+    assert!(wake.get("address").is_none(), "{wake}");
+    assert_eq!(old_agent::refusal(action::INSTANCE_WAKE, &wake), None);
 
     let insert = |domain: &str, upstream: Option<&str>| rdb::NewRoute {
         domain: domain.into(),
@@ -1127,7 +1161,8 @@ async fn sleep_asks_for_the_wake_check_only_with_an_active_app_route(_app: Appli
     rdb::set_status(app_route, "active", Utc::now())
         .await
         .unwrap();
-    assert_eq!(route(&inst).await["route"], true);
+    // An active app Route: the sleep says nothing, and the agent checks the wake handler.
+    assert!(route(&inst).await.get("route").is_none());
 }
 
 /// A running clone holds its candidate: destroy answers Orbit's `instance.clone_in_progress`, and sleep, wake,
@@ -1277,4 +1312,65 @@ async fn logs_of_a_production_instance_name_its_flavor(app: Application) {
         .unwrap();
     assert_eq!(read.params["flavor"], "production");
     assert_eq!(read.params["instance_id"], id);
+}
+
+/// An agent from before `flavor` reads only development containers: a production Instance's log on its node answers
+/// `node.agent_outdated` and sends nothing, and a development Instance's read carries no `flavor`, so it still works.
+#[laravel::test(app = logs_app)]
+async fn logs_on_an_old_agent_send_no_flavor(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    agent.as_old_agent();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let dev = instance_on("dev", "shop", "laravel-app", "active").await;
+    idb::set_container(dev, "instance-1", "10.253.0.30", "main", "abc", Utc::now())
+        .await
+        .unwrap();
+    let prod = instance_on("dev", "live", "laravel-app", "active").await;
+    idb::set_production(prod, prod, "main", "abc", Utc::now())
+        .await
+        .unwrap();
+    idb::set_container(
+        prod,
+        "instance-2-0123456789ab",
+        "10.241.0.2",
+        "main",
+        "abc",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let (status, res) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{prod}/logs?lines=5"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.agent_outdated");
+    assert!(agent.runs().iter().all(|r| r.kind != action::INSTANCE_LOGS));
+
+    // The fake answers a development read with an error; what matters is that the old agent took the params.
+    let _ = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{dev}/logs?lines=5"),
+        None,
+    )
+    .await;
+    let read = agent
+        .runs()
+        .into_iter()
+        .find(|r| r.kind == action::INSTANCE_LOGS)
+        .unwrap();
+    assert!(read.params.get("flavor").is_none(), "{}", read.params);
+    assert_eq!(
+        old_agent::refusal(action::INSTANCE_LOGS, &read.params),
+        None
+    );
 }

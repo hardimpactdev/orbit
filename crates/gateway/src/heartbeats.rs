@@ -13,7 +13,7 @@
 //! - Once the subscriber is current and settled, a node with no fresh heartbeat is
 //!   [`Liveness::NotSeen`] (never heard) or [`Liveness::Offline`] (heard before).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -119,6 +119,81 @@ struct SubscriberState {
     last_received_at: Option<DateTime<Utc>>,
     /// Whether the heartbeat subscription is currently active and connected.
     connected: bool,
+}
+
+/// The error code of an order that needs an optional input the node's agent does not take.
+pub const AGENT_OUTDATED: &str = "node.agent_outdated";
+
+/// The optional order inputs a node's agent takes ([`orbit_proto::feature`]), as its newest heartbeat names them. A node
+/// whose agent sent no heartbeat since the Gateway started, or an agent from before the features, takes none: the
+/// Gateway then sends only the fields such an agent knows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Features {
+    node: String,
+    names: BTreeSet<String>,
+}
+
+impl Features {
+    /// The features `node`'s heartbeat `newest` names.
+    #[must_use]
+    pub fn of(node: &str, newest: Option<&Heartbeat>) -> Self {
+        Self {
+            node: node.to_owned(),
+            names: newest
+                .map(|hb| hb.features.iter().cloned().collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// An agent that takes every feature of this build.
+    #[must_use]
+    pub fn all(node: &str) -> Self {
+        Self {
+            node: node.to_owned(),
+            names: orbit_proto::feature::ALL
+                .iter()
+                .map(|f| (*f).to_owned())
+                .collect(),
+        }
+    }
+
+    /// Whether the agent takes `feature`.
+    #[must_use]
+    pub fn has(&self, feature: &str) -> bool {
+        self.names.contains(feature)
+    }
+
+    /// `node.agent_outdated` unless the agent takes `feature`: the order needs it and the agent would refuse it.
+    pub fn require(&self, feature: &str) -> Result<(), String> {
+        if self.has(feature) {
+            return Ok(());
+        }
+        Err(format!("{AGENT_OUTDATED}: {}", self.outdated(feature)))
+    }
+
+    /// Why an order that needs `feature` cannot go to this agent.
+    #[must_use]
+    pub fn outdated(&self, feature: &str) -> String {
+        format!(
+            "the agent on node {} does not take {feature}; converge the node's agent first",
+            self.node
+        )
+    }
+}
+
+impl AppState {
+    /// The optional order inputs `node`'s agent takes ([`Features`]).
+    #[must_use]
+    pub fn features(&self, node: &str) -> Features {
+        // Tests: the fake agent says, or a current agent where there is none.
+        #[cfg(test)]
+        return self
+            .bus
+            .agent()
+            .map_or_else(|| Features::all(node), |agent| agent.features(node));
+        #[cfg(not(test))]
+        Features::of(node, self.agents.newest(node).as_ref())
+    }
 }
 
 /// The newest heartbeat each known node sent (its runtime version, binary digest and last agent
@@ -461,6 +536,33 @@ pub(crate) async fn handle_message(state: &AppState, msg: async_nats::Message, n
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node's features are what its newest heartbeat names: none from an agent before them, or before any heartbeat.
+    #[test]
+    fn features_come_from_the_newest_heartbeat() {
+        let old: Heartbeat = serde_json::from_value(json!({
+            "node": "n1", "version": "0.1.0", "seal_key": "k",
+            "started_at": "2026-12-07T10:00:00Z", "sent_at": "2026-12-07T10:00:05Z"
+        }))
+        .unwrap();
+        let features = Features::of("n1", Some(&old));
+        assert!(!features.has(orbit_proto::feature::WAKE_HOLD_MARKER));
+        assert_eq!(
+            features.require(orbit_proto::feature::LOGS_FLAVOR),
+            Err("node.agent_outdated: the agent on node n1 does not take instance.logs.flavor; converge the node's agent first".into())
+        );
+        assert_eq!(Features::of("n1", None), Features::of("n1", Some(&old)));
+
+        let mut new = old;
+        new.features = vec![orbit_proto::feature::WAKE_HOLD_MARKER.into()];
+        let features = Features::of("n1", Some(&new));
+        assert!(features.has(orbit_proto::feature::WAKE_HOLD_MARKER));
+        assert!(!features.has(orbit_proto::feature::WAKE_ADDRESS));
+        assert_eq!(
+            features.require(orbit_proto::feature::WAKE_HOLD_MARKER),
+            Ok(())
+        );
+    }
 
     fn settled_agents(now: DateTime<Utc>) -> Agents {
         let agents = Agents::default();

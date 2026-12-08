@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use laravel::{container::Inject, routing::Router};
-use orbit_proto::action;
+use orbit_proto::{action, feature};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -56,6 +56,13 @@ async fn logs(
     let p = project_of(&i).await?;
     let app = application(&i, &p);
     let values = redact::values(Some(&i.environment));
+    let features = state.features(&i.node);
+    if i.is_production() && !features.has(feature::LOGS_FLAVOR) {
+        return Err(ApiError::conflict(
+            crate::heartbeats::AGENT_OUTDATED,
+            features.outdated(feature::LOGS_FLAVOR),
+        ));
+    }
     if q.follow == Some(true) {
         let mut source = log_params(&i, &app);
         source["type"] = json!("instance");
@@ -80,8 +87,12 @@ async fn logs(
     Ok(data(json!({"id": i.id, "name": i.name, "lines": lines, "logs": text})).into_response())
 }
 
-/// What names the log on the agent: the Instance, its application folder, and whether it is a development container or
-/// a production Instance's live release.
+/// What names the log on the agent: the Instance, its application folder, and `flavor: "production"` for a production
+/// Instance's live release (a development container's log without it).
 fn log_params(i: &crate::db::instances::Instance, application: &str) -> serde_json::Value {
-    json!({"instance_id": i.id, "application": application, "flavor": i.kind})
+    let mut params = json!({"instance_id": i.id, "application": application});
+    if i.is_production() {
+        params["flavor"] = json!("production");
+    }
+    params
 }

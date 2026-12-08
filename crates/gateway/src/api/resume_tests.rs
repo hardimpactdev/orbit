@@ -1451,6 +1451,7 @@ fn an_agent_tool_update_resumes_and_waits_for_the_swap_again() {
                     at: Utc::now(),
                 }),
                 seal_key: String::new(),
+                features: Vec::new(),
             })
         },
         async |done, runs| {

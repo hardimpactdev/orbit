@@ -56,7 +56,9 @@ fn power(s: &Settings) -> Result<&'static Power, String> {
 struct SleepParams {
     instance_id: u64,
     /// Whether Caddy publishes a wake site for the Instance. Only then must its loaded configuration send a marked
-    /// visit to the wake handler before the sleep; an Instance without a Route has no visit to wake it.
+    /// visit to the wake handler before the sleep; an Instance without a Route has no visit to wake it. The Gateway
+    /// sends it only when false, so a sleep without it checks the wake handler.
+    #[serde(default = "yes")]
     route: bool,
     /// The address the Gateway records as the container's upstream. The sleep reserves it on the NIC first, so a
     /// container that sleep stops boots with it again.
@@ -407,7 +409,8 @@ mod tests {
         );
     }
 
-    /// The Gateway says whether the Instance has a Route; a sleep without one skips the wake-handler check.
+    /// The Gateway says when the Instance has no Route; a sleep without one skips the wake-handler check. A sleep that
+    /// does not say checks it.
     #[test]
     fn sleep_params_carry_the_route() {
         let p: SleepParams = parse(&json!({"instance_id": 3, "route": false})).unwrap();
@@ -417,7 +420,11 @@ mod tests {
                 .unwrap()
                 .route
         );
-        assert!(parse::<SleepParams>(&json!({"instance_id": 3})).is_err());
+        assert!(
+            parse::<SleepParams>(&json!({"instance_id": 3}))
+                .unwrap()
+                .route
+        );
         let p: SleepParams =
             parse(&json!({"instance_id": 3, "route": true, "address": "10.253.0.30"})).unwrap();
         assert_eq!(p.address.as_deref(), Some("10.253.0.30"));

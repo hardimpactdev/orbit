@@ -78,6 +78,8 @@ enum Named {
     Instance {
         instance_id: u64,
         application: String,
+        /// `production` for a live release; a development container's log when absent.
+        #[serde(default)]
         flavor: Flavor,
     },
     /// A Process's journal.
@@ -179,6 +181,8 @@ pub fn streams_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
 struct InstanceLogsParams {
     instance_id: u64,
     application: String,
+    /// `production` for a live release; a development container's log when absent.
+    #[serde(default)]
     flavor: Flavor,
     lines: u64,
 }
@@ -217,6 +221,32 @@ fn redacted_text(raw: Vec<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Gateway names `flavor` only for a production Instance: a log without it is a development container's.
+    #[test]
+    fn a_log_without_a_flavor_is_a_development_container_s() {
+        let p: InstanceLogsParams = serde_json::from_value(
+            json!({"instance_id": 3, "application": "/srv/workspace/shop", "lines": 5}),
+        )
+        .unwrap();
+        assert_eq!(p.flavor, Flavor::Development);
+        let named: Named = serde_json::from_value(
+            json!({"type": "instance", "instance_id": 3, "application": "/srv/workspace/shop"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            named,
+            Named::Instance {
+                flavor: Flavor::Development,
+                ..
+            }
+        ));
+        let p: InstanceLogsParams = serde_json::from_value(
+            json!({"instance_id": 3, "application": "/srv/workspace/shop", "lines": 5, "flavor": "production"}),
+        )
+        .unwrap();
+        assert_eq!(p.flavor, Flavor::Production);
+    }
 
     #[test]
     fn stream_ids_are_32_lowercase_hex() {

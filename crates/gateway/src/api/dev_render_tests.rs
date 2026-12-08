@@ -445,6 +445,59 @@ fn a_wake_holds_the_marker_until_the_units_render() {
     }));
 }
 
+/// A Gateway upgraded before its agents still wakes an Instance on a node that runs the agent from before `hold_marker`
+/// and `address`: that agent refuses an unknown field, so the wake goes as it knows it, and the stale units render
+/// after it. Every path that wakes first (here a sleep, then a deploy's wake) works the same.
+#[test]
+fn a_wake_succeeds_against_an_old_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(render_answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, _) = dev_instance_with_route(&agent).await;
+        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", Utc::now())
+            .await
+            .unwrap();
+        active_process(i, "queue", json!(["/usr/bin/php", "artisan", "queue:work"])).await;
+        agent.as_old_agent();
+        idb::set_power(i, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let from = agent.runs().len();
+
+        run_ok(&s, Method::POST, &format!("/api/v1/instances/{i}/wake")).await;
+        let order: Vec<String> = agent.runs()[from..]
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_WAKE || r.kind == action::PROCESS_CREATE)
+            .map(|r| r.kind.clone())
+            .collect();
+        assert_eq!(order, [action::INSTANCE_WAKE, action::PROCESS_CREATE]);
+        assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
+
+        run_ok(&s, Method::POST, &format!("/api/v1/instances/{i}/sleep")).await;
+        assert_eq!(
+            idb::get(i).await.unwrap().unwrap().power,
+            idb::power::ASLEEP
+        );
+        let asleep = idb::get(i).await.unwrap().unwrap();
+        crate::operations::power::ensure_awake(&s, &asleep, Some("deploy-wake"))
+            .await
+            .unwrap();
+        assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
+        for run in &agent.runs()[from..] {
+            assert_eq!(
+                crate::bus::fake::old_agent::refusal(&run.kind, &run.params),
+                None,
+                "{}",
+                run.kind
+            );
+        }
+    }));
+}
+
 /// Fails the next `route.caddy_converge` once armed, so a transfer rolls back after its forward render.
 static FAIL_NEXT_CONVERGE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

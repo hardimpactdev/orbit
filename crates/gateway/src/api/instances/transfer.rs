@@ -81,6 +81,24 @@ async fn start(
                 "Import or store environment configuration before a transfer.",
             ));
         }
+        // The destination rewrites the web server's files for its own bridge: its agent must take them.
+        let project = db::projects::get_project_by_id(i.project_id)
+            .await?
+            .ok_or_else(|| {
+                ApiError::conflict(
+                    "instance.lifecycle_conflict",
+                    "The Instance's Project was removed.",
+                )
+            })?;
+        if !operations::instances::web(&i, &project).is_null() {
+            let features = state.features(&body.node);
+            if !features.has(orbit_proto::feature::TRANSFER_IMPORT_WEB) {
+                return Err(ApiError::conflict(
+                    crate::heartbeats::AGENT_OUTDATED,
+                    features.outdated(orbit_proto::feature::TRANSFER_IMPORT_WEB),
+                ));
+            }
+        }
         operations::attach::for_node(&i, &body.node, &state.domain_suffix)
             .await
             .map_err(operations::attach::NodeRenderError::into_api_error)?;

@@ -355,6 +355,8 @@ pub mod fake {
         runs: Mutex<Vec<Run>>,
         resent: Mutex<Vec<String>>,
         pending: Mutex<Vec<(String, super::Receipt)>>,
+        /// Acts as an agent from before the optional order inputs ([`old_agent`]).
+        old: AtomicBool,
     }
 
     impl Agent {
@@ -370,7 +372,23 @@ pub mod fake {
                 runs: Mutex::default(),
                 resent: Mutex::default(),
                 pending: Mutex::default(),
+                old: AtomicBool::new(false),
             })
+        }
+
+        /// Acts as an agent from before the optional order inputs: it names no feature in its heartbeat and refuses an
+        /// order with a field its params do not know ([`old_agent::refusal`]).
+        pub fn as_old_agent(&self) {
+            self.old.store(true, Ordering::SeqCst);
+        }
+
+        /// The features the agent names in its heartbeat: every one, or none as an old agent.
+        pub fn features(&self, node: &str) -> crate::heartbeats::Features {
+            if self.old.load(Ordering::SeqCst) {
+                crate::heartbeats::Features::of(node, None)
+            } else {
+                crate::heartbeats::Features::all(node)
+            }
         }
 
         /// The node's public seal key, made on first use, as the agent's first start makes it.
@@ -459,7 +477,15 @@ pub mod fake {
                         .open(node, key)
                         .expect("the order opens with the node's key")
                 };
-                let outcome = (self.answer)(&order.kind, &params);
+                let refused = self
+                    .old
+                    .load(Ordering::SeqCst)
+                    .then(|| old_agent::refusal(&order.kind, &params))
+                    .flatten();
+                let outcome = match refused {
+                    Some(error) => Err(error),
+                    None => (self.answer)(&order.kind, &params),
+                };
                 self.runs.lock().unwrap().push(Run {
                     node: node.to_owned(),
                     order: order.id.clone(),
@@ -502,6 +528,92 @@ pub mod fake {
             } else {
                 Some(result)
             }
+        }
+    }
+
+    /// The params of the agent at `0e40689` (the standing nodes' agent) for each action that has since gained an
+    /// optional input. Each of its params structs has `deny_unknown_fields`, so it refuses any other field.
+    pub mod old_agent {
+        use orbit_proto::action;
+        use serde_json::Value;
+
+        const WAKE: &[&str] = &["instance_id", "web", "ready_seconds"];
+        const SLEEP: &[&str] = &["instance_id"];
+        const CONVERGE: &[&str] = &["roles", "full", "settings"];
+        const SYNC_ENVIRONMENT: &[&str] = &["instance_id", "application", "set", "replace"];
+        const TRANSFER_IMPORT: &[&str] = &["instance_id", "transfer", "sha256", "bytes", "conn"];
+        const LOGS: &[&str] = &["instance_id", "application", "lines"];
+        const LOG_SOURCE: &[&str] = &["type", "instance_id", "application", "process_id", "name"];
+        /// `process.create` of a systemd Process (after the agent took `flavor` off).
+        const CREATE: &[&str] = &[
+            "instance_id",
+            "process_id",
+            "name",
+            "user",
+            "working_directory",
+            "command",
+            "environment",
+            "environment_file",
+            "required_mount_paths",
+            "restart_policy",
+            "start",
+            "flavor",
+        ];
+        const DOCKER: &[&str] = &[
+            "process_id",
+            "name",
+            "runtime",
+            "image",
+            "environment",
+            "mounts",
+            "ports",
+            "restart_policy",
+            "health_check",
+            "start",
+        ];
+        const DEPENDENT: &[&str] = &["instance_id", "process_id", "name", "health_check"];
+
+        /// The old agent's refusal of `params` for `kind`, as serde words it, or `None` when it takes them.
+        pub fn refusal(kind: &str, params: &Value) -> Option<String> {
+            let docker = params["runtime"] == "docker";
+            match kind {
+                action::INSTANCE_WAKE => unknown(params, WAKE),
+                action::INSTANCE_SLEEP => unknown(params, SLEEP),
+                action::NODE_CONVERGE => unknown(params, CONVERGE),
+                action::INSTANCE_SYNC_ENVIRONMENT => unknown(params, SYNC_ENVIRONMENT),
+                action::INSTANCE_TRANSFER_IMPORT => unknown(params, TRANSFER_IMPORT),
+                action::INSTANCE_LOGS => unknown(params, LOGS),
+                action::LOG_STREAMS_APPLY => {
+                    each(&params["streams"], |s| unknown(&s["source"], LOG_SOURCE))
+                }
+                action::PROCESS_CREATE | action::PROCESS_UPDATE if docker => {
+                    unknown(params, DOCKER)
+                }
+                action::PROCESS_CREATE => unknown(params, CREATE),
+                action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
+                | action::INSTANCE_CREATE
+                | action::INSTANCE_DEPLOY => each(&params["processes"], |p| unknown(p, CREATE)),
+                action::TOOL_INSTALL | action::TOOL_UPDATE => {
+                    each(&params["processes"], |p| unknown(p, DEPENDENT))
+                }
+                action::TOOL_CONVERGE => each(&params["tools"], |t| {
+                    each(&t["processes"], |p| unknown(p, DEPENDENT))
+                }),
+                _ => None,
+            }
+            .map(|e| format!("invalid params: {e}"))
+        }
+
+        fn unknown(params: &Value, known: &[&str]) -> Option<String> {
+            params
+                .as_object()?
+                .keys()
+                .find(|k| !known.contains(&k.as_str()))
+                .map(|k| format!("unknown field `{k}`"))
+        }
+
+        fn each(list: &Value, check: impl Fn(&Value) -> Option<String>) -> Option<String> {
+            list.as_array()?.iter().find_map(check)
         }
     }
 }
