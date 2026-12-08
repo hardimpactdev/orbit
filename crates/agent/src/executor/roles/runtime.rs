@@ -68,16 +68,6 @@ pub fn vite_plus_home(s: &Settings) -> String {
     format!("{}/vite-plus/{}", root(s), vite_plus_home_id())
 }
 
-/// The PHP binary in the current runtime folder.
-pub fn php(s: &Settings) -> String {
-    format!("{}/current/php/{}/bin/php", root(s), pins::PHP_VERSION)
-}
-
-/// Composer in the current runtime folder.
-pub fn composer(s: &Settings) -> String {
-    format!("{}/current/composer/composer.phar", root(s))
-}
-
 fn cache(s: &Settings) -> String {
     format!("{}/runtime-parts", s.cache())
 }
@@ -149,7 +139,6 @@ mod tests {
     fn one_runtime_folder_follows_orbit_names() {
         let s = settings("orbit-omega");
         assert_eq!(root(&s), "/opt/orbit-omega-runtime");
-        assert_eq!(php(&s), "/opt/orbit-omega-runtime/current/php/8.5/bin/php");
         assert_eq!(
             vite_plus_home(&s),
             format!("/opt/orbit-omega-runtime/vite-plus/{}", vite_plus_home_id())

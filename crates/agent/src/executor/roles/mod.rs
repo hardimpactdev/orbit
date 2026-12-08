@@ -15,7 +15,6 @@ pub mod egress;
 pub mod instances;
 pub mod mailpit;
 pub mod pins;
-pub mod reverb_release;
 pub(crate) mod runner;
 pub mod runtime;
 pub mod websocket;
@@ -272,12 +271,6 @@ pub enum Step {
         owned: Owned,
         content: Secret,
     },
-    /// A file written once, with every `{{secret}}` replaced by a fresh random value. A file
-    /// that exists is kept, so the secret survives later runs.
-    SecretFile {
-        owned: Owned,
-        template: String,
-    },
     /// A symlink at `path` pointing to `target`.
     Link {
         path: String,
@@ -362,8 +355,10 @@ pub enum Step {
         /// The binary's path in the tarball.
         source: String,
     },
-    /// The websocket role's Reverb release, built and checked before the link switches ([`reverb_release`]).
-    ReverbRelease(reverb_release::Release),
+    /// Ensure the websocket role's pinned Reverb container is running.
+    ReverbContainer(websocket::Container),
+    /// Remove the websocket role's container.
+    RemoveReverb(String),
     /// Mailpit's settings file from the Instance bridge's address ([`mailpit::Bind`]).
     MailpitBind(mailpit::Bind),
     /// A change to the node's Caddy through its admin socket ([`caddy::Change`]).
@@ -449,7 +444,7 @@ pub fn parts(role: &str) -> &'static [Part] {
             Part::Runtime,
             Part::RuntimeCache,
         ],
-        "websocket" => &[Part::Caddy, Part::Runtime, Part::RuntimeCache],
+        "websocket" => &[Part::Caddy],
         // The public edge: Caddy only.
         "ingress" => &[Part::Caddy],
         _ => &[],
@@ -607,10 +602,7 @@ pub(crate) mod tests {
         match step {
             Step::OsRelease { .. } | Step::Packages(_) | Step::WaitHttp { .. } => vec![],
             Step::User { name, home } => vec![name.clone(), home.clone()],
-            Step::Dir(o)
-            | Step::File { owned: o, .. }
-            | Step::KeyFile { owned: o, .. }
-            | Step::SecretFile { owned: o, .. } => {
+            Step::Dir(o) | Step::File { owned: o, .. } | Step::KeyFile { owned: o, .. } => {
                 vec![o.path.clone()]
             }
             Step::Link { path, .. } | Step::Remove { path } => vec![sysctl_name(path)],
@@ -649,7 +641,8 @@ pub(crate) mod tests {
             }
             Step::RemoveUnit { unit } => vec![unit.clone()],
             Step::RemoveUser { name } => vec![name.clone()],
-            Step::ReverbRelease(r) => vec![r.install.clone(), format!("{}.releases", r.install)],
+            Step::ReverbContainer(r) => vec![r.directory.clone()],
+            Step::RemoveReverb(name) => vec![name.clone()],
             Step::Release { package, .. } => {
                 vec![format!("{}/tools/{package}", s.opt())]
             }
@@ -741,12 +734,14 @@ pub(crate) mod tests {
             path: "/var/cache/orbit/runtime-parts".into()
         }));
 
-        // websocket shares Caddy and the runtime folder, not Mailpit, the egress proxy or the container host; Mailpit goes first.
+        // The websocket role keeps Caddy. App-dev owns the other parts.
         let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);
         let mut expected = vec![instances::removal_check(&s, runtime::Flavor::Development)];
         expected.extend(mailpit::uninstall(&s));
         expected.extend(egress::uninstall(&s));
         expected.extend(instances::uninstall(&s, runtime::Flavor::Development));
+        expected.extend(runtime::uninstall(&s));
+        expected.extend(runtime::uninstall_cache(&s));
         assert_eq!(with_ws, expected);
     }
 

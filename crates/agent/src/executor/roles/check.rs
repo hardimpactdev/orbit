@@ -299,14 +299,12 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
         .flat_map(|step| match step {
             Step::Dir(o)
             | Step::File { owned: o, .. }
-            | Step::SecretFile { owned: o, .. }
             | Step::KeyFile { owned: o, .. }
             | Step::DropIn { owned: o, .. }
             | Step::Sysctl { owned: o, .. } => {
                 vec![o.path.clone()]
             }
             Step::Link { path, .. } => vec![path.clone()],
-            Step::ReverbRelease(r) => vec![r.install.clone()],
             Step::InstanceHost(host) => vec![unit_file(&host.egress.unit)],
             _ => Vec::new(),
         })
@@ -420,7 +418,6 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::File { owned, content, .. } => {
             fs::read(&owned.path).is_ok_and(|have| have == content.as_bytes()) && owned_as(owned)
         }
-        Step::SecretFile { owned, .. } => owned_as(owned),
         Step::KeyFile { owned, content } => {
             fs::read(&owned.path).is_ok_and(|have| have == content.0.as_bytes()) && owned_as(owned)
         }
@@ -458,7 +455,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         ),
         // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
         Step::MailpitBind(bind) => owned_as(&bind.file),
-        Step::ReverbRelease(r) => super::reverb_release::in_place(r),
+        Step::ReverbContainer(r) => super::websocket::in_place(r),
         // OS check, container hosts, image build, database removal, scripts and waits
         // are not read: the plan digest of the last apply covers them.
         Step::OsRelease { .. }
@@ -470,6 +467,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         | Step::InstanceHost(_)
         | Step::InstanceImage(_)
         | Step::DatabaseRemove { .. }
+        | Step::RemoveReverb(_)
         | Step::Caddy(_)
         | Step::WaitHttp { .. } => true,
         // Read once for all roles into [`Facts`]; [`drift`] names each server whose container is down.
@@ -702,29 +700,11 @@ mod tests {
         let steps = roles::install("websocket", &roles::tests::settings("orbit"));
         let paths = watched_paths(&steps);
         assert!(paths.contains(&"/etc/orbit/caddy/caddy.json".to_string()));
-        assert!(paths.contains(&"/opt/orbit-runtime/current".to_string()));
-        assert!(paths.contains(&"/etc/orbit/websocket/env".to_string()));
+        assert!(paths.contains(&"/var/lib/orbit/reverb".to_string()));
+        assert!(paths.contains(
+            &"/etc/systemd/system/orbit-caddy.service.d/orbit-websocket.conf".to_string()
+        ));
         assert!(paths.iter().all(|p| p.starts_with('/')));
-    }
-
-    #[test]
-    fn a_secret_file_is_checked_without_reading_it() {
-        let dir = temp("secret");
-        let (user, group) = me();
-        let p = dir.join("secret").to_str().unwrap().to_string();
-        fs::write(&p, "anything").unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
-        let step = Step::SecretFile {
-            owned: Owned::new(&p, &user, &group, 0o600),
-            template: "{{secret}}".into(),
-        };
-        assert!(drift(std::slice::from_ref(&step), &Facts::default()).is_empty());
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(
-            drift(std::slice::from_ref(&step), &Facts::default()),
-            [format!("secret file {p}")]
-        );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn running(started_us: u64) -> Unit {

@@ -154,22 +154,6 @@ pub enum Handler {
         #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<String>,
     },
-    /// Sets variables; Orbit sets the file server's `root`.
-    Vars {
-        root: String,
-    },
-    Headers {
-        response: HeaderOps,
-    },
-    Rewrite {
-        uri: String,
-    },
-    FileServer {},
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HeaderOps {
-    pub set: BTreeMap<String, Vec<String>>,
 }
 
 /// `reverse_proxy`.
@@ -210,24 +194,10 @@ pub struct NetworkProxy {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TransportTls {}
 
-/// The TLS app: certificates loaded from files, the names to manage, and who issues them.
+/// The TLS app's managed certificates and their issuers.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Tls {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub certificates: Option<Certificates>,
     pub automation: Automation,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Certificates {
-    pub load_files: Vec<LoadedFile>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct LoadedFile {
-    pub certificate: String,
-    pub key: String,
-    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

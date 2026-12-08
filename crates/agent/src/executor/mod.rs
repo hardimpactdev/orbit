@@ -61,6 +61,8 @@ pub struct Context {
     pub nats: Option<Nats>,
     /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names this node's object buckets.
     pub subject_prefix: String,
+    /// Enables the registry subscription after the websocket listener comes up.
+    pub websocket_enabled: tokio::sync::watch::Sender<bool>,
     /// The node's live log streams.
     pub logs: logs::Hub,
     /// The private DNS server the `vpn` node runs.
@@ -73,7 +75,13 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     let result = match req.kind.as_str() {
         action::PING => ping::ping(ctx, &req.params),
         action::ROLE_ADD => role::add(ctx, &req.params),
-        action::ROLE_REMOVE => role::remove(ctx, &req.params),
+        action::ROLE_REMOVE => {
+            let removed = role::remove(ctx, &req.params);
+            if removed.is_ok() && req.params["role"] == "websocket" {
+                ctx.websocket_enabled.send_replace(false);
+            }
+            removed
+        }
         action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
         action::NODE_SETUP => node_setup::node_setup(ctx, &req.params),
         action::NODE_CONVERGE => converge::converge(ctx, &req.params),
@@ -89,9 +97,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_DESTROY => database::server_destroy(ctx, &req.params),
         action::DATABASE_IMPORT => database::import::import(ctx, &req.params),
         action::DATABASE_WRITE => database::read::write(&req.params),
-        action::WEBSOCKET_REGISTRY_APPLY => websocket::registry_apply(ctx, &req.params),
-        action::WEBSOCKET_APP_ROTATE => websocket::app_rotate(ctx, &req.params),
-        action::WEBSOCKET_RUNTIME_READ => websocket::runtime_read(ctx, &req.params),
+        action::WEBSOCKET_LISTENER => websocket::listener(ctx, &req.params),
         action::INSTANCE_CREATE => instance::create(ctx, &req.params),
         action::INSTANCE_DEPLOY => instance::deploy(ctx, &req.params),
         action::INSTANCE_DESTROY => instance::destroy(ctx, &req.params),
@@ -212,6 +218,7 @@ pub(crate) mod tests {
                 },
             },
             nats: None,
+            websocket_enabled: tokio::sync::watch::Sender::new(false),
             subject_prefix: "orbit".into(),
             logs: logs::Hub::detached(),
             dns: vpn::dns::Dns::detached(&state),
@@ -354,12 +361,17 @@ pub(crate) mod tests {
                 "database.write",
                 "params must hold driver, address, port, database, username, password and sql",
             ),
-            ("websocket.app_rotate", "params.check.app_id is required"),
         ] {
             let res = dispatch(&ctx, &req(kind));
             assert_eq!(res.error.as_deref(), Some(error), "{kind}");
         }
-        assert!(dispatch(&ctx, &req("websocket.runtime_read")).ok);
+        let listener = dispatch(&ctx, &req(action::WEBSOCKET_LISTENER));
+        assert!(
+            listener
+                .error
+                .as_deref()
+                .is_some_and(|err| err.starts_with("params.listener:"))
+        );
     }
 
     #[test]
@@ -604,7 +616,7 @@ pub(crate) mod tests {
 
         let ws = finalize(
             Uuid::new_v4(),
-            action::WEBSOCKET_REGISTRY_APPLY,
+            action::WEBSOCKET_LISTENER,
             Ok(json!({"listener": {"certificate": cert}})),
         );
         assert_eq!(ws.output["listener"]["certificate"], cert);

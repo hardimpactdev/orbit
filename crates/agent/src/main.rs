@@ -16,6 +16,7 @@ use orbit_proto::{
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Clone)]
 pub struct Config {
     pub nats_url: String,
     /// `ORBIT_NATS_CREDENTIALS`: the file with the node's NATS nkey seed.
@@ -198,19 +199,14 @@ async fn serve() -> anyhow::Result<()> {
             subject::log_stream(&prefix, &node, stream)
         })
     };
-    // Reverb's boots and reports reach the node through its Caddy; the listener waits for the websocket role.
-    {
-        let (settings, client, subject, runtime) = (
-            config.roles.clone(),
-            client.clone(),
-            subject::websocket_runtime(&config.subject_prefix, &config.node),
-            tokio::runtime::Handle::current(),
-        );
-        std::thread::Builder::new()
-            .name("websocket-runtime".into())
-            .spawn(move || observer::websocket_runtime::serve(settings, client, subject, runtime))
-            .context("start the websocket runtime listener")?;
-    }
+    let enabled =
+        std::path::Path::new(&executor::roles::websocket::apps_dir(&config.roles)).is_dir();
+    let (websocket_enabled, enable) = tokio::sync::watch::channel(enabled);
+    let registry = tokio::spawn(observer::websocket_apps::run(
+        config.clone(),
+        std::sync::Arc::clone(&seal),
+        enable,
+    ));
     // The vpn node's private DNS; it serves the saved zone again after a restart.
     let dns = executor::vpn::dns::Dns::start(
         tokio::runtime::Handle::current(),
@@ -252,6 +248,7 @@ async fn serve() -> anyhow::Result<()> {
             runtime: tokio::runtime::Handle::current(),
         }),
         subject_prefix: config.subject_prefix.clone(),
+        websocket_enabled,
         logs,
         dns,
     };
@@ -299,6 +296,7 @@ async fn serve() -> anyhow::Result<()> {
         res = executor => res??,
         res = calls => res??,
         res = wake => res??,
+        res = registry => res??,
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
     Ok(())

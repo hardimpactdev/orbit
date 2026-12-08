@@ -272,15 +272,8 @@ fn caddy_counts_requests_per_host_and_writes_no_access_log() {
 }
 
 #[test]
-fn the_websocket_role_adds_its_listener_and_registry_servers() {
+fn the_websocket_role_adds_its_listener() {
     let websocket = Websocket {
-        registry: Some(Registry {
-            port: 8791,
-            certificate: "/etc/orbit/websocket-registry/registry.crt".into(),
-            key: "/etc/orbit/websocket-registry/registry.key".into(),
-            root: "/var/lib/orbit/websocket-registry".into(),
-            runtime_socket: "/run/orbit/websocket-runtime.sock".into(),
-        }),
         listener: Some(Listener {
             hostname: "reverb.orbit".into(),
             binds: vec!["10.0.0.7".parse().unwrap(), "10.253.0.1".parse().unwrap()],
@@ -311,22 +304,6 @@ fn the_websocket_role_adds_its_listener_and_registry_servers() {
     assert_eq!(
         config["apps"]["tls"]["automation"]["policies"],
         json!([{"subjects": ["reverb.orbit"], "issuers": [{"module": "internal", "ca": "orbit"}]}])
-    );
-    let registry = &servers["websocket_registry"];
-    assert_eq!(registry["listen"], json!(["127.0.0.1:8791"]));
-    assert_eq!(
-        registry["routes"][0]["match"],
-        json!([{"header": {"Authorization": ["Bearer {env.REVERB_REGISTRY_TOKEN}"]}}])
-    );
-    assert_eq!(registry["routes"][1]["handle"][0]["status_code"], 403);
-    assert_eq!(
-        registry["tls_connection_policies"],
-        json!([{"certificate_selection": {"any_tag": ["orbit-websocket-registry"]}}])
-    );
-    assert_eq!(
-        config["apps"]["tls"]["certificates"]["load_files"],
-        json!([{"certificate": "/etc/orbit/websocket-registry/registry.crt",
-            "key": "/etc/orbit/websocket-registry/registry.key", "tags": ["orbit-websocket-registry"]}])
     );
 }
 

@@ -14,6 +14,7 @@ pub mod rpc;
 pub mod seal;
 pub mod state;
 pub mod version;
+pub mod websocket_apps;
 
 pub use health_check::{DEFAULT_HEALTH_SECONDS, HealthCheck, HealthCheckError, MAX_HEALTH_SECONDS};
 pub use role_settings::{RoleSettingError, RoleSettings};
@@ -286,15 +287,8 @@ pub mod action {
     /// Params `{"address", "database", "username", "password", "sql"}`. One statement as the connection's login; answers
     /// `{"row_count", "truncated"}`.
     pub const DATABASE_WRITE: &str = "database.write";
-    /// Params `{"snapshot", "check": {"app_id", "key", "secret", "previous_secret"}}`. Publishes the registry with an
-    /// app's new secret and checks that Reverb takes the new secret and refuses the previous one.
-    pub const WEBSOCKET_APP_ROTATE: &str = "websocket.app_rotate";
-    /// No params. The boot and report the node's Reverb last gave (`websocket:runtime:boot` and `:report`).
-    pub const WEBSOCKET_RUNTIME_READ: &str = "websocket.runtime_read";
-    /// Params `{"snapshot", "check": {"app_id", "key", "secret", "present"} | null, "listener"}`. Publishes the
-    /// websocket registry to Reverb and checks that Reverb serves (or dropped) the app; with no check, that Reverb
-    /// reports the snapshot's revision.
-    pub const WEBSOCKET_REGISTRY_APPLY: &str = "websocket.registry_apply";
+    /// Params `{"listener": {"hostname", "address"}}`. Sets Caddy's private Reverb listener.
+    pub const WEBSOCKET_LISTENER: &str = "websocket.listener";
     /// One whole action: the Instance's container (from the Instance image, or a copy of its default's seed `source`),
     /// its branch checked out, its `.env`, the Project's setup steps, its Process units, FrankenPHP and the Processes
     /// started, its Conn Server (`conn`), and for a default its seed `seed-<commit>`. Each phase skips what is already there, so a resent order
@@ -481,9 +475,7 @@ pub mod action {
         DATABASE_SERVER_CLOSE,
         DATABASE_IMPORT,
         DATABASE_WRITE,
-        WEBSOCKET_APP_ROTATE,
-        WEBSOCKET_RUNTIME_READ,
-        WEBSOCKET_REGISTRY_APPLY,
+        WEBSOCKET_LISTENER,
         INSTANCE_CREATE,
         INSTANCE_MAILPIT_SETUP,
         INSTANCE_DEPLOY,
@@ -587,16 +579,6 @@ pub mod subject {
             .strip_prefix(".agent.")?
             .strip_suffix(".receipts")
             .filter(|node| super::is_subject_token(node))
-    }
-
-    /// `<prefix>.agent.<node>.websocket_runtime`: the node's Reverb runtime after each accepted boot or report.
-    pub fn websocket_runtime(prefix: &str, node: &str) -> String {
-        format!("{prefix}.agent.{node}.websocket_runtime")
-    }
-
-    /// Wildcard that matches every node's websocket runtime.
-    pub fn websocket_runtime_all(prefix: &str) -> String {
-        format!("{prefix}.agent.*.websocket_runtime")
     }
 
     /// `<prefix>.agent.<node>.schedule_runs`: one [`super::ScheduleRun`] request per ended Schedule run. The Gateway
@@ -987,14 +969,6 @@ mod tests {
         assert!(is_order_id("4c1f-0a.3"));
         assert!(!is_order_id("../etc"));
         assert!(!is_order_id(""));
-        assert_eq!(
-            subject::websocket_runtime("omega", "beast"),
-            "omega.agent.beast.websocket_runtime"
-        );
-        assert_eq!(
-            subject::websocket_runtime_all(p),
-            "orbit.agent.*.websocket_runtime"
-        );
         assert_eq!(
             subject::log_stream("omega", "beast", "3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"),
             "omega.logs.beast.3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"

@@ -97,9 +97,9 @@ pub const DATABASE_POOL_ACTION_BASE: Duration = Duration::from_secs(15 * 60);
 /// limit.
 pub const DATABASE_POOL_ACTION_PER_NAME: Duration = Duration::from_secs(5 * 60);
 
-/// How long the Gateway waits for `websocket.registry_apply`: Reverb's 25 s check, and Caddy's reload of the listener
+/// How long the Gateway waits for `websocket.listener`: Reverb's 25 s check, and Caddy's reload of the listener
 /// for Instances with its local authority.
-pub const REGISTRY_ACTION_TIMEOUT: Duration = Duration::from_secs(90);
+pub const WEBSOCKET_LISTENER_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long instance.sleep or instance.wake may take: a sleep reclaims the container's memory, and a wake waits up to
 /// 300 s for the web to answer.
@@ -156,7 +156,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::DATABASE_REGISTER
         | action::DATABASE_TEST_CLEAN
         | action::DATABASE_DESTROY => database_pool_timeout(1),
-        action::WEBSOCKET_REGISTRY_APPLY => REGISTRY_ACTION_TIMEOUT,
+        action::WEBSOCKET_LISTENER => WEBSOCKET_LISTENER_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
 }
@@ -406,24 +406,6 @@ impl Drop for PendingHold {
             self.locks.release(self.id);
         }
     }
-}
-
-/// Records a running Operation and spawns `job` with the secret it needs and no record holds. The secret lives only in
-/// the job's task, never in the database: a Gateway restart fails the Operation, and the caller runs it again.
-pub async fn start_with_secret<Fut>(
-    state: &AppState,
-    node: &str,
-    kind: &str,
-    input: Value,
-    secret: Value,
-    job: impl FnOnce(AppState, Value) -> Fut,
-) -> crate::db::Result<Operation>
-where
-    Fut: Future<Output = JobResult> + Send + 'static,
-{
-    let op = record(node, kind, input).await?;
-    run(state, op.clone(), move |s| job(s, secret));
-    Ok(op)
 }
 
 /// Spawns the job of an Operation [`record`] stored.
@@ -777,7 +759,7 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
 
 /// Sends `role.add` (always with the node's full [`orbit_proto::RoleSettings`], `{}` when empty, and the node's PKI
 /// when it serves sites, [`crate::pki::for_roles`];
-/// for `websocket`, also applies the current app registry so Reverb serves existing apps at once;
+/// for `websocket`, also configures the Instance listener;
 /// for a role that makes the Instance bridge, also binds the node's services to it ([`rebind_bridge`])),
 /// then records the role `active` on success or `failed` if any step fails.
 async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
@@ -808,7 +790,7 @@ async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
         if role == "websocket" {
             let registry = crate::api::websockets::apply_on(state.clone(), node.to_owned())
                 .await
-                .map_err(|e| format!("websocket registry on {node}: {e}"))?;
+                .map_err(|e| format!("websocket listener on {node}: {e}"))?;
             match out.as_object_mut() {
                 Some(map) => {
                     map.insert("registry".into(), registry);
@@ -839,7 +821,7 @@ async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
 const BRIDGE_ROLES: [&str; 2] = ["app-dev", "app-prod"];
 
 /// Binds the node's bridge-reachable services to its Instance bridge as it is now, after a role that makes the
-/// bridge was added or removed: Reverb's listener for Instances (the app registry again, when the node's `websocket`
+/// bridge was added or removed: Reverb's listener for Instances (when the node's `websocket`
 /// role is active) and each active database server (`database_server.create` again). Each records the bridge address
 /// it binds, so an Instance on the node reaches it over the bridge. The agent reads the bridge itself; nothing that
 /// already binds it changes.
@@ -850,11 +832,11 @@ pub(crate) async fn rebind_bridge(state: &AppState, node: &str) -> Result<Value,
         .map_err(db_err)?
         .is_some_and(|r| r.status == "active");
     if websocket {
-        let order = step_order_id(action::WEBSOCKET_REGISTRY_APPLY, "role-bridge");
+        let order = step_order_id(action::WEBSOCKET_LISTENER, "role-bridge");
         let registry =
             crate::api::websockets::apply_on_order(state.clone(), node.to_owned(), order)
                 .await
-                .map_err(|e| format!("websocket registry on {node}: {e}"))?;
+                .map_err(|e| format!("websocket listener on {node}: {e}"))?;
         out.insert("registry".into(), registry);
     }
     let mut servers = Vec::new();
@@ -1176,27 +1158,6 @@ pub async fn send_step(
     params: Value,
 ) -> JobResult {
     send_order(state, node, kind, params, order_id(kind, Some(step))).await
-}
-
-/// Sends one action of `kind` to each node at once and answers in the same order. Each target gets
-/// a named step (`node-<i>`) in the list's order before anything is sent, so a job that runs again
-/// after a Gateway restart gives each node the order id it had before.
-pub async fn send_actions(
-    state: &AppState,
-    kind: &str,
-    sends: Vec<(String, Value)>,
-) -> Vec<JobResult> {
-    let orders: Vec<_> = sends
-        .into_iter()
-        .enumerate()
-        .map(|(i, (node, params))| (node, params, order_id(kind, Some(&format!("node-{i}")))))
-        .collect();
-    futures::future::join_all(
-        orders.into_iter().map(|(node, params, id)| async move {
-            send_order(state, &node, kind, params, id).await
-        }),
-    )
-    .await
 }
 
 /// Asks `node` one call ([`orbit_proto::rpc`]) and returns its reply, within [`call_timeout`]. The call is sealed to the
@@ -1547,8 +1508,8 @@ mod tests {
             DATABASE_SERVER_ACTION_TIMEOUT
         );
         assert_eq!(
-            action_timeout(action::WEBSOCKET_REGISTRY_APPLY),
-            REGISTRY_ACTION_TIMEOUT
+            action_timeout(action::WEBSOCKET_LISTENER),
+            WEBSOCKET_LISTENER_TIMEOUT
         );
     }
 

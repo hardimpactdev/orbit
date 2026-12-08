@@ -29,11 +29,10 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
         action::DATABASE_SERVER_CREATE => {
             json!({"addresses": ["10.0.0.8"], "bridge_address": null})
         }
-        action::WEBSOCKET_REGISTRY_APPLY => json!({
+        action::WEBSOCKET_LISTENER => json!({
             "epoch": "e1", "revision": params["snapshot"]["revision"],
             "listener": {"bridge_address": "10.253.0.1"},
         }),
-        action::WEBSOCKET_APP_ROTATE => json!({"revision": params["snapshot"]["revision"]}),
         action::INSTANCE_CREATE => json!({
             "container": "instance-99",
             "address": "10.253.0.99",
@@ -852,7 +851,7 @@ fn node_add_resumes_a_role_install_in_flight_and_sends_the_next_role_under_its_o
 }
 
 /// Finding 5: when `node.add` stops after `role.add` for `websocket` succeeds but before
-/// `websocket.registry_apply` finishes, the role is still `pending` (not `active`), so a resumed
+/// `websocket.listener` finishes, the role is still `pending` (not `active`), so a resumed
 /// `node.add` does not skip it and completes `apply_on` before marking `websocket` active.
 #[test]
 fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
@@ -870,7 +869,7 @@ fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
     let id = laravel::testing::__run(first.scope(async || {
         crate::app::migrate().await.unwrap();
         let state = state(&first).await;
-        agent.hold_kind(action::WEBSOCKET_REGISTRY_APPLY);
+        agent.hold_kind(action::WEBSOCKET_LISTENER);
         let body = json!({
             "name": "n",
             "host": "10.0.0.9",
@@ -889,7 +888,7 @@ fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
             if agent
                 .runs()
                 .iter()
-                .any(|r| r.kind == action::WEBSOCKET_REGISTRY_APPLY)
+                .any(|r| r.kind == action::WEBSOCKET_LISTENER)
             {
                 break;
             }
@@ -899,8 +898,8 @@ fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
             agent
                 .runs()
                 .iter()
-                .any(|r| r.kind == action::WEBSOCKET_REGISTRY_APPLY),
-            "websocket.registry_apply never reached the agent"
+                .any(|r| r.kind == action::WEBSOCKET_LISTENER),
+            "websocket.listener never reached the agent"
         );
         // Because apply_on has not finished yet, websocket must still be `pending`, never `active`.
         assert_eq!(roles_of_n().await, [("websocket".into(), "pending".into())]);
@@ -2029,7 +2028,7 @@ fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
         ];
 
         let wire = agent.wire_orders();
-        assert!(wire.len() >= 11, "expected wire orders for all endpoints");
+        assert!(wire.len() >= 9, "expected sealed orders for node actions");
         for w in &wire {
             assert_wire_order_is_sealed(&w.order, &secrets);
         }

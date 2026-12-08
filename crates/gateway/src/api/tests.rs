@@ -519,7 +519,7 @@ fn refusing_database() -> Application {
         let agent = crate::bus::fake::Agent::new(|kind, params| {
             if kind == orbit_proto::action::ROLE_ADD && params["role"] == "database" {
                 Err("apt-get install failed".into())
-            } else if kind == orbit_proto::action::WEBSOCKET_REGISTRY_APPLY {
+            } else if kind == orbit_proto::action::WEBSOCKET_LISTENER {
                 Ok(
                     json!({"epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
                     "listener": {"bridge_address": null}}),
@@ -1134,7 +1134,7 @@ async fn debug_action_refuses_kinds_with_own_endpoint_and_secrets(app: Applicati
         "database.create",
         "process.create",
         "process.logs",
-        "websocket.registry_apply",
+        "websocket.listener",
         "no.such_action",
     ] {
         let (status, _) = call(
@@ -2923,7 +2923,7 @@ fn node_add_fences_role_add_and_only_touches_its_own_target_roles() {
 /// retry is admitted instead of answering `409 role.exists` and a non-private-host websocket node
 /// never poisons `websocket:app:*` with `422`.
 #[test]
-fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
+fn websocket_role_add_listener_failure_leaves_role_failed_and_retryable() {
     use laravel::crypt::{Cipher, Encrypter};
     use orbit_proto::action;
     use std::sync::{
@@ -2935,13 +2935,13 @@ fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("gateway.db");
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
-    static FAIL_REGISTRY: AtomicBool = AtomicBool::new(true);
-    FAIL_REGISTRY.store(true, Ordering::SeqCst);
+    static FAIL_LISTENER: AtomicBool = AtomicBool::new(true);
+    FAIL_LISTENER.store(true, Ordering::SeqCst);
     let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
         action::ROLE_ADD => Ok(json!({"role": params["role"]})),
-        action::WEBSOCKET_REGISTRY_APPLY => {
-            if FAIL_REGISTRY.load(Ordering::SeqCst) {
-                Err("registry timeout".into())
+        action::WEBSOCKET_LISTENER => {
+            if FAIL_LISTENER.load(Ordering::SeqCst) {
+                Err("listener timeout".into())
             } else {
                 Ok(json!({
                     "epoch": "e1",
@@ -2957,7 +2957,7 @@ fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
         crate::app::migrate().await.unwrap();
         let state = state(&app).await;
 
-        // 1. Registry apply failure on a private-host node leaves role `failed` and retryable.
+        // 1. Listener setup failure on a private-host node leaves role `failed` and retryable.
         db::insert_node("ws", "10.0.0.50", &[], Utc::now())
             .await
             .unwrap();
@@ -2982,7 +2982,7 @@ fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
             done1["error"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("websocket registry on ws"),
+                .contains("websocket listener on ws"),
             "{done1}"
         );
         assert_eq!(
@@ -2995,8 +2995,8 @@ fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
             "websocket role must not be marked active when apply_on fails"
         );
 
-        // Retry succeeds once registry apply works (not refused with 409 role.exists).
-        FAIL_REGISTRY.store(false, Ordering::SeqCst);
+        // Retry succeeds once listener setup works (not refused with 409 role.exists).
+        FAIL_LISTENER.store(false, Ordering::SeqCst);
         let (status, op2) = call(
             &state,
             Method::POST,

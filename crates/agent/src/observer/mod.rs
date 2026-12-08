@@ -5,7 +5,7 @@ pub mod packages;
 pub mod schedule_runs;
 pub mod state;
 
-pub mod websocket_runtime;
+pub mod websocket_apps;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

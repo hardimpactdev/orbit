@@ -455,7 +455,7 @@ mod tests {
     fn websocket_serving_app() -> Application {
         crate::app::testing_with(|s| {
             let agent = crate::bus::fake::Agent::new(|kind, params| {
-                if kind == orbit_proto::action::WEBSOCKET_REGISTRY_APPLY {
+                if kind == orbit_proto::action::WEBSOCKET_LISTENER {
                     Ok(json!({
                         "epoch": params["snapshot"]["epoch"],
                         "revision": params["snapshot"]["revision"],

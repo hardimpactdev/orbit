@@ -29,20 +29,7 @@ pub struct State {
 /// The websocket role's servers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Websocket {
-    pub registry: Option<Registry>,
     pub listener: Option<Listener>,
-}
-
-/// Reverb's registry endpoint on `127.0.0.1:<port>`, with its own certificate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Registry {
-    pub port: u16,
-    pub certificate: String,
-    pub key: String,
-    /// The folder of the snapshot the agent writes.
-    pub root: String,
-    /// The agent's socket for Reverb's boots and reports.
-    pub runtime_socket: String,
 }
 
 /// Reverb's listener for Instances: `hostname` on `port` at `binds`, to Reverb on `127.0.0.1:<upstream>`.

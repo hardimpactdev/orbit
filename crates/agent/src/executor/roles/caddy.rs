@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use super::{Owned, Secret, Settings, Step, fetch, pins, render, script};
 use crate::caddy::config::KeyPair;
-use crate::caddy::{self, Authority, Base, Registry, State};
+use crate::caddy::{self, Authority, Base, State};
 
 const UNIT: &str = include_str!("../../../../../node/systemd/caddy.service");
 const BINARY: &str = include_str!("../../../../../node/scripts/caddy-binary.sh");
@@ -131,8 +131,8 @@ pub enum Change {
         target: Target,
         reread_when: Vec<String>,
     },
-    /// Sets the websocket role's registry endpoint; `None` drops it and Reverb's listener.
-    Websocket(Target, Option<Registry>),
+    /// Drops Reverb's listener when the websocket role is removed.
+    RemoveWebsocket(Target),
     /// Forgets every site once Caddy is removed.
     Forget(Target),
 }
@@ -142,8 +142,7 @@ impl Change {
     pub(super) fn describe(&self) -> String {
         match self {
             Self::Load { target: t, .. } => format!("caddy load {}", t.admin_socket),
-            Self::Websocket(t, Some(_)) => format!("caddy websocket servers {}", t.admin_socket),
-            Self::Websocket(t, None) => format!("caddy drop websocket servers {}", t.admin_socket),
+            Self::RemoveWebsocket(t) => format!("caddy drop websocket listener {}", t.admin_socket),
             Self::Forget(t) => format!("caddy forget {}", t.state),
         }
     }
@@ -152,7 +151,7 @@ impl Change {
     #[cfg(test)]
     pub(super) fn names(&self) -> Vec<String> {
         let t = match self {
-            Self::Load { target: t, .. } | Self::Websocket(t, _) | Self::Forget(t) => t,
+            Self::Load { target: t, .. } | Self::RemoveWebsocket(t) | Self::Forget(t) => t,
         };
         vec![t.admin_socket.clone(), t.state.clone()]
     }
@@ -169,9 +168,9 @@ impl Change {
                     let reread = reread_when.iter().any(|p| changed.contains(p));
                     target.node().bootstrap(reread).await.map(|_| true)
                 }
-                Self::Websocket(t, registry) => t
+                Self::RemoveWebsocket(t) => t
                     .node()
-                    .set_registry(registry.clone())
+                    .set_listener(None)
                     .await
                     .map(|a| a != caddy::Applied::Unchanged),
                 Self::Forget(t) => {

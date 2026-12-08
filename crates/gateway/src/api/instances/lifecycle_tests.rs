@@ -284,7 +284,7 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
     .unwrap();
     idb::set_environment(id, &initial_env, now).await.unwrap();
 
-    // Without any confirmed websocket listener, transfer is refused at admission (`websocket.registry_pending`).
+    // Without an active websocket listener, transfer is refused at admission (`websocket.runtime_unavailable`).
     let (status, res) = post(
         &s,
         &format!("/api/v1/instances/{id}/transfer"),
@@ -292,7 +292,7 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
-    assert_eq!(code(&res), "websocket.registry_pending");
+    assert_eq!(code(&res), "websocket.runtime_unavailable");
 
     for n in ["a", "b"] {
         db::set_role(n, "websocket", "active", now).await.unwrap();

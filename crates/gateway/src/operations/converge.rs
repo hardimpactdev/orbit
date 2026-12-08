@@ -13,9 +13,7 @@
 //! from its journal. A resumed job that recorded no plan yet plans from the states the Gateway seeded from the bucket
 //! at start.
 //!
-//! A node with the `websocket` role that is not yet `active` (for example `failed`) or owes the current app registry
-//! revision ([`crate::db::websockets::node_confirms_current`]) also takes it (`websocket.registry_apply`), whether or
-//! not its other items match, and `websocket` is recorded `active` only after `websocket.registry_apply` succeeds.
+//! A node with a missing websocket listener configures it before the role becomes active.
 //!
 //! A node whose fresh report names another Instance bridge address than its `websocket` record or an active database
 //! server holds (the bridge came or went after they started) takes the registry or `database_server.create` again, so
@@ -78,12 +76,12 @@ fn changes_agent(work: &Plan) -> bool {
 /// Converges `targets`. `claim` holds the nodes until the job ends.
 pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim) -> JobResult {
     let started = Instant::now();
-    // Each node's `node.converge`, `tool.converge` and `websocket.registry_apply` orders, whether it needs them or not.
+    // Each node's `node.converge`, `tool.converge` and `websocket.listener` orders, whether it needs them or not.
     let orders: Vec<Orders> = (0..targets.len())
         .map(|i| Orders {
             roles: step_order_id(action::NODE_CONVERGE, &format!("node-{i}")),
             tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
-            registry: step_order_id(action::WEBSOCKET_REGISTRY_APPLY, &format!("node-{i}")),
+            registry: step_order_id(action::WEBSOCKET_LISTENER, &format!("node-{i}")),
         })
         .collect();
     let mut prepared = plans(&state, &targets, full).await?;
@@ -304,13 +302,14 @@ async fn apply(
         None => false,
         Some(before) => {
             before != "active"
-                || !crate::db::websockets::node_confirms_current(&target.node)
+                || crate::db::websockets::node_record(&target.node)
                     .await
                     .map_err(db_err)?
+                    .is_none()
         }
     };
     let ws_activation = if websocket {
-        WebsocketActivation::AfterRegistry
+        WebsocketActivation::AfterListener
     } else {
         WebsocketActivation::Immediate
     };
@@ -369,7 +368,7 @@ async fn apply(
             orders.registry,
         )
         .await
-        .map_err(|e| format!("websocket registry: {e}"))?;
+        .map_err(|e| format!("websocket listener: {e}"))?;
         record_websocket_active(target, &work.unchanged, role_outcomes.as_ref()).await?;
     }
     if !rebind.servers.is_empty() {
@@ -543,11 +542,11 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
 }
 
 /// Whether `record_roles` activates `websocket` right away or leaves its activation until
-/// `websocket.registry_apply` succeeds.
+/// `websocket.listener` succeeds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WebsocketActivation {
     Immediate,
-    AfterRegistry,
+    AfterListener,
 }
 
 /// Persists a role status change, guarding singleton activations against concurrent holders.
@@ -579,7 +578,7 @@ async fn set_role_status(node: &str, role: &str, before: &str, status: &str) -> 
     Ok(())
 }
 
-/// Promotes `websocket` to `active` after `apply_on_order` confirms the registry, using the same
+/// Promotes `websocket` to `active` after `apply_on_order` configures the listener, using the same
 /// singleton check as [`record_roles`].
 async fn record_websocket_active(
     target: &Target,
@@ -602,8 +601,8 @@ async fn record_websocket_active(
 
 /// Records each role's status after a converge: a role that is in sync or converged is active;
 /// a role that failed stays active when it was, else it is failed. A role the agent did not reach
-/// keeps its status. Under [`WebsocketActivation::AfterRegistry`], promoting `websocket` to
-/// `active` is deferred until `websocket.registry_apply` succeeds (failures are still recorded).
+/// keeps its status. Under [`WebsocketActivation::AfterListener`], promoting `websocket` to
+/// `active` is deferred until `websocket.listener` succeeds (failures are still recorded).
 /// Returns the failed role and its error.
 async fn record_roles(
     target: &Target,
@@ -630,7 +629,7 @@ async fn record_roles(
             _ => continue,
         };
         if role == "websocket"
-            && ws_activation == WebsocketActivation::AfterRegistry
+            && ws_activation == WebsocketActivation::AfterListener
             && status == "active"
         {
             continue;

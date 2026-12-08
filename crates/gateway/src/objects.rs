@@ -283,7 +283,7 @@ async fn answer(
 }
 
 /// Whether `reply` is in node `node`'s own inbox (`_INBOX.<node>.…`).
-fn own_inbox(node: &str, reply: &str) -> bool {
+pub(crate) fn own_inbox(node: &str, reply: &str) -> bool {
     reply
         .strip_prefix(&subject::inbox(node))
         .and_then(|rest| rest.strip_prefix('.'))

@@ -128,8 +128,7 @@ pub fn database_values(
         .collect()
 }
 
-/// The websocket node an Instance on `instance_node` uses, from `records` (the nodes that confirmed the app,
-/// [`wdb::confirmed`]): its own node when that is one of them, else the first one by name.
+/// Prefer the Instance's own websocket listener, then the first listener by name.
 pub fn listener_for<'a>(
     instance_node: &str,
     records: &'a [wdb::NodeRecord],
@@ -191,7 +190,7 @@ pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Val
         .map(|t| t.prefix)
         .collect();
     let records = match wdb::target(i.id).await? {
-        Some(app) => wdb::confirmed(app.revision).await?,
+        Some(_) => wdb::node_records().await?,
         None => Vec::new(),
     };
     Ok(access(
@@ -208,7 +207,7 @@ pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Val
 pub enum NodeRenderError {
     Database(laravel::Error),
     NetworkUnavailable(String),
-    WebsocketPending(String),
+    WebsocketUnavailable(String),
 }
 
 impl NodeRenderError {
@@ -220,8 +219,8 @@ impl NodeRenderError {
                 "database.network_unavailable",
                 msg,
             ),
-            Self::WebsocketPending(msg) => {
-                crate::api::ApiError::conflict("websocket.registry_pending", msg)
+            Self::WebsocketUnavailable(msg) => {
+                crate::api::ApiError::conflict("websocket.runtime_unavailable", msg)
             }
         }
     }
@@ -230,7 +229,7 @@ impl NodeRenderError {
         match self {
             Self::Database(err) => db_err(err),
             Self::NetworkUnavailable(msg) => format!("database.network_unavailable: {msg}"),
-            Self::WebsocketPending(msg) => format!("websocket.registry_pending: {msg}"),
+            Self::WebsocketUnavailable(msg) => format!("websocket.runtime_unavailable: {msg}"),
         }
     }
 }
@@ -276,16 +275,16 @@ pub async fn for_node(
     }
     let ws = wdb::target(i.id).await.map_err(NodeRenderError::Database)?;
     let records = match &ws {
-        Some(app) => wdb::confirmed(app.revision)
+        Some(_) => wdb::node_records()
             .await
             .map_err(NodeRenderError::Database)?,
         None => Vec::new(),
     };
     let listener = if let Some(app) = &ws {
         let l = listener_for(target_node, &records).ok_or_else(|| {
-            NodeRenderError::WebsocketPending(format!(
-                "no websocket node has confirmed websocket app {} (registry revision {}); run websocket:sync",
-                app.name, app.revision
+            NodeRenderError::WebsocketUnavailable(format!(
+                "no active websocket listener for app {}",
+                app.name
             ))
         })?;
         env.extend(reverb_values(app, suffix));

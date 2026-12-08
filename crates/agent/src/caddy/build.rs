@@ -15,13 +15,12 @@
 use std::collections::BTreeMap;
 
 use super::config::{
-    Admin, AdminConfig, Apps, Automation, CertificateAuthority, CertificateSelection, Certificates,
-    Config, ConnectionPolicy, Handler, HeaderOps, Http, Issuer, LoadedFile, Log, Logging, Matcher,
-    Metrics, NetworkProxy, Pki, Policy, RemoteIp, ReverseProxy, Route, Server, Storage, Tls,
-    Transport, TransportTls, TrustedProxies, Upstream,
+    Admin, AdminConfig, Apps, Automation, CertificateAuthority, Config, Handler, Http, Issuer, Log,
+    Logging, Matcher, Metrics, NetworkProxy, Pki, Policy, RemoteIp, ReverseProxy, Route, Server,
+    Storage, Tls, Transport, TransportTls, TrustedProxies, Upstream,
 };
 use super::site::{Dial, Publication, Site};
-use super::state::{Authority, Listener, Registry, State};
+use super::state::{Authority, Listener, State};
 
 /// The server of the node's sites on the HTTPS port.
 pub const SITES: &str = "orbit";
@@ -29,12 +28,8 @@ pub const SITES: &str = "orbit";
 pub const LOOPBACK_HTTP: &str = "orbit_http";
 /// Reverb's listener for Instances (websocket role).
 pub const WEBSOCKET: &str = "websocket";
-/// Reverb's registry endpoint on loopback (websocket role).
-pub const WEBSOCKET_REGISTRY: &str = "websocket_registry";
 /// The certificate authority of private sites: the node's intermediate under the Fleet Root CA.
 pub const AUTHORITY: &str = "orbit";
-/// The tag of the registry endpoint's certificate.
-const REGISTRY_TAG: &str = "orbit-websocket-registry";
 /// One hour in nanoseconds, Caddy's duration unit.
 const HOUR: u64 = 3_600_000_000_000;
 /// The answer of a production Route before its first release.
@@ -167,20 +162,10 @@ pub fn config(base: &Base, state: &State) -> Config {
         );
     }
 
-    let mut load_files = Vec::new();
     if let Some(listener) = &state.websocket.listener {
         private.push(listener.hostname.clone());
         servers.insert(WEBSOCKET.to_owned(), listener_server(listener));
     }
-    if let Some(registry) = &state.websocket.registry {
-        load_files.push(LoadedFile {
-            certificate: registry.certificate.clone(),
-            key: registry.key.clone(),
-            tags: vec![REGISTRY_TAG.to_owned()],
-        });
-        servers.insert(WEBSOCKET_REGISTRY.to_owned(), registry_server(registry));
-    }
-
     // Public names first: a private wildcard never takes a public name it covers.
     let mut policies = Vec::new();
     if !public.is_empty() {
@@ -216,7 +201,6 @@ pub fn config(base: &Base, state: &State) -> Config {
                 metrics: Metrics { per_host: true },
             },
             tls: Tls {
-                certificates: (!load_files.is_empty()).then_some(Certificates { load_files }),
                 automation: Automation { policies },
             },
             pki: Some(Pki {
@@ -413,98 +397,6 @@ fn listener_server(listener: &Listener) -> Server {
             ..Route::default()
         }],
         tls_connection_policies: Vec::new(),
-        trusted_proxies: None,
-    }
-}
-
-/// Reverb's registry endpoint on loopback: with the registry token, `GET /websocket-registry` serves the snapshot the
-/// agent writes and `/websocket-registry/processes/*` goes to the agent's runtime socket. Caddy reads the token from
-/// its environment (the websocket role's drop-in), so it never enters the configuration.
-fn registry_server(registry: &Registry) -> Server {
-    let group = || Some("registry".to_owned());
-    let set = |name: &str, value: &str| Handler::Headers {
-        response: HeaderOps {
-            set: BTreeMap::from([(name.to_owned(), vec![value.to_owned()])]),
-        },
-    };
-    let authorized = vec![
-        Route {
-            group: group(),
-            matches: vec![Matcher {
-                path: vec!["/websocket-registry".into()],
-                ..Matcher::default()
-            }],
-            handle: vec![Handler::Subroute {
-                routes: vec![Route {
-                    handle: vec![
-                        Handler::Vars {
-                            root: registry.root.clone(),
-                        },
-                        set("Content-Type", "application/json"),
-                        set("Cache-Control", "no-store"),
-                        Handler::Rewrite {
-                            uri: "/snapshot.json".into(),
-                        },
-                        Handler::FileServer {},
-                    ],
-                    ..Route::default()
-                }],
-            }],
-            ..Route::default()
-        },
-        Route {
-            group: group(),
-            matches: vec![Matcher {
-                path: vec!["/websocket-registry/processes/*".into()],
-                ..Matcher::default()
-            }],
-            handle: vec![Handler::ReverseProxy(Box::new(ReverseProxy {
-                upstreams: vec![Upstream {
-                    dial: format!("unix/{}", registry.runtime_socket),
-                }],
-                ..ReverseProxy::default()
-            }))],
-            ..Route::default()
-        },
-        Route {
-            handle: vec![Handler::StaticResponse {
-                status_code: 404,
-                headers: BTreeMap::new(),
-                body: None,
-            }],
-            ..Route::default()
-        },
-    ];
-    Server {
-        listen: vec![format!("127.0.0.1:{}", registry.port)],
-        routes: vec![
-            Route {
-                matches: vec![Matcher {
-                    header: BTreeMap::from([(
-                        "Authorization".to_owned(),
-                        vec!["Bearer {env.REVERB_REGISTRY_TOKEN}".to_owned()],
-                    )]),
-                    ..Matcher::default()
-                }],
-                handle: vec![Handler::Subroute { routes: authorized }],
-                terminal: true,
-                ..Route::default()
-            },
-            Route {
-                handle: vec![Handler::StaticResponse {
-                    status_code: 403,
-                    headers: BTreeMap::new(),
-                    body: None,
-                }],
-                ..Route::default()
-            },
-        ],
-        tls_connection_policies: vec![ConnectionPolicy {
-            matches: None,
-            certificate_selection: Some(CertificateSelection {
-                any_tag: vec![REGISTRY_TAG.to_owned()],
-            }),
-        }],
         trusted_proxies: None,
     }
 }

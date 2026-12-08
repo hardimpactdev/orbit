@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -29,7 +28,6 @@ pub(super) fn describe(step: &Step) -> String {
         Step::User { name, .. } => format!("user {name}"),
         Step::Dir(o) => format!("dir {}", o.path),
         Step::File { owned, .. } => format!("file {}", owned.path),
-        Step::SecretFile { owned, .. } => format!("secret file {}", owned.path),
         Step::KeyFile { owned, .. } => format!("key file {}", owned.path),
         Step::DropIn { owned, .. } => format!("drop-in {}", owned.path),
         Step::Sysctl { owned, key, value } => format!("sysctl {key} = {value} in {}", owned.path),
@@ -50,7 +48,8 @@ pub(super) fn describe(step: &Step) -> String {
         Step::Release {
             package, version, ..
         } => format!("release tool {package} {version}"),
-        Step::ReverbRelease(r) => format!("reverb release {} at {}", r.install, r.reference),
+        Step::ReverbContainer(r) => format!("reverb container {}", r.name),
+        Step::RemoveReverb(name) => format!("remove Reverb container {name}"),
         Step::MailpitBind(b) => format!("mailpit settings {}", b.file.path),
         Step::Caddy(c) => c.describe(),
         Step::RemoveUnit { unit } => format!("remove unit {unit}"),
@@ -149,17 +148,6 @@ impl Run {
                 let changed = write_file(owned, content.0.as_bytes(), None)?;
                 self.mark(&owned.path, changed);
                 Ok(changed)
-            }
-            Step::SecretFile { owned, template } => {
-                if Path::new(&owned.path).exists() {
-                    // The secret stays: the same bytes again converge only the owner and mode.
-                    let held = fs::read(&owned.path).map_err(|e| e.to_string())?;
-                    return write_file(owned, &held, None);
-                }
-                let content = template.replace("{{secret}}", &secret()?);
-                write_file(owned, content.as_bytes(), None)?;
-                self.mark(&owned.path, true);
-                Ok(true)
             }
             Step::DropIn { owned, content } => {
                 // The unit's drop-in folder, which other drop-ins may share.
@@ -260,16 +248,8 @@ impl Run {
                 self.mark(&link, changed);
                 Ok(changed)
             }
-            Step::ReverbRelease(release) => {
-                let changed = super::reverb_release::converge(
-                    &mut super::reverb_release::Native,
-                    release,
-                    orbit_host::egress_proxy().as_deref(),
-                )?;
-                // Reverb's Service step restarts on the link.
-                self.mark(&release.install, changed);
-                Ok(changed)
-            }
+            Step::ReverbContainer(container) => super::websocket::converge(container),
+            Step::RemoveReverb(name) => super::websocket::remove(name),
             Step::MailpitBind(bind) => {
                 let gateway = crate::executor::instance::incus::bridge_address(&bind.bridge)?
                     .ok_or_else(|| format!("bridge {} has no IPv4 address", bind.bridge))?;
@@ -604,15 +584,6 @@ fn link(path: &str, target: &str) -> Result<bool, String> {
         json!({"state": "link", "path": path, "target": target, "user": "root", "group": "root"}),
         None,
     )
-}
-
-/// 16 random bytes as 32 hex characters.
-fn secret() -> Result<String, String> {
-    let mut buf = [0u8; 16];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .map_err(|e| format!("read /dev/urandom: {e}"))?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Verifies `path` (`/etc/os-release`) names Ubuntu on one of `releases` without sourcing shell
@@ -1017,13 +988,5 @@ exit 1
         fs::write(&file, "ID=ubuntu\nVERSION_CODENAME=$(id)\n").unwrap();
         let err = check_os_release(&file, &releases).unwrap_err();
         assert!(err.starts_with("role.os_unsupported:"), "{err}");
-    }
-
-    #[test]
-    fn secrets_are_fresh_hex() {
-        let (a, b) = (secret().unwrap(), secret().unwrap());
-        assert_eq!(a.len(), 32);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b);
     }
 }

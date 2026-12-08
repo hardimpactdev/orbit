@@ -147,7 +147,7 @@ fn catalogue() -> Vec<Entry> {
         },
         Entry {
             name: "websocket-sync",
-            description: "Send the current WebSocket registry to every websocket node again and wait for each node's Reverb to report it, without a new revision or a restart. Starts a websocket.sync Operation; refuses with websocket.runtime_unavailable when no websocket node is online.",
+            description: "Republish the WebSocket registry and prompt connected nodes to fetch it. Starts a websocket.sync Operation and keeps the current revision. Refuses with websocket.runtime_unavailable when no websocket node is online.",
             input_schema: json!({"type": "object", "properties": {}}),
             read_only: false,
             extension: None,

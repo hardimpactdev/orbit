@@ -241,8 +241,18 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 // Automatic deployment of production Instances, every minute at second 30.
                 operations::auto_deploy::run(deploys).await;
             });
-            // Websocket nodes that missed a registry change take it once they are online.
-            laravel::task::spawn(crate::api::websockets::catch_up((*state).clone()));
+            let requests = crate::websocket_apps::start(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("websocket registry: {err:#}")))?;
+            let websocket = (*state).clone();
+            laravel::task::spawn(async move {
+                crate::websocket_apps::serve(websocket, requests).await;
+                tracing::error!("websocket snapshot subscription ended");
+                std::process::exit(1);
+            });
+            crate::websocket_apps::sync(&state).await.map_err(|err| {
+                laravel::Error::msg(format!("publish websocket registry: {err:#}"))
+            })?;
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
         })

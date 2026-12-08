@@ -6,7 +6,10 @@ use laravel::db::AnyRow;
 
 use super::{Encrypted, Result, encrypt, sql, time, ts};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+
+/// Reserved for Orbit's control plane, outside the Project app registry.
+pub const GATEWAY_APP: &str = "gateway";
 
 /// Orbit's limit on apps in one registry.
 pub const APP_LIMIT: i64 = 10_000;
@@ -22,8 +25,7 @@ pub struct App {
     pub secret: Encrypted<String>,
     pub credential_generation: i64,
     pub created_at: DateTime<Utc>,
-    /// The registry revision of the app's last change (create or rotate): a node that confirmed it serves the app as
-    /// stored.
+    /// The registry revision of the app's last change.
     pub revision: i64,
 }
 
@@ -123,14 +125,16 @@ pub struct Rotated {
 /// the app is gone.
 pub async fn rotate(
     app: i64,
+    key: &str,
     secret: &str,
     values: &serde_json::Map<String, Value>,
 ) -> Result<Option<Rotated>> {
     crate::db::transaction(async |_| {
-        let changed = sql("UPDATE websocket_apps SET secret = ?2, credential_generation = credential_generation + 1
+        let changed = sql("UPDATE websocket_apps SET secret = ?2, key = ?3, credential_generation = credential_generation + 1
                            WHERE id = ?1")?
         .bind(app)
         .bind(&encrypt(secret.to_owned()).await?)
+        .bind(key)
         .update()
         .await?;
         if changed == 0 {
@@ -232,31 +236,34 @@ pub async fn delete_target(instance_id: i64, app: i64) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// The whole registry as Reverb loads it, with secrets (Orbit's `WebSocketRegistry::snapshot`).
-pub async fn snapshot() -> Result<Value> {
-    crate::db::transaction(async |_| {
-        let v = version().await?;
-
-        let apps = sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps ORDER BY app_id")?.select().await?
-            .iter()
-            .map(|a| {
-                row(a).map(|a| {
-                    json!({
-                        "app_id": a.app_id, "key": a.key, "secret": a.secret.as_str(),
-                        "credential_generation": a.credential_generation,
-                        "allowed_origins": ["*"], "ping_interval": 60, "activity_timeout": 30,
-                        "max_message_size": 10000, "max_connections": null,
-                        "accept_client_events_from": "members", "rate_limiting": null, "options": {},
-                    })
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"schema_version": 1, "epoch": v.epoch, "revision": v.revision, "apps": apps}))
-    })
-    .await
+impl App {
+    pub fn registry_entry(&self) -> orbit_proto::websocket_apps::App {
+        orbit_proto::websocket_apps::App {
+            app_id: self.app_id.clone(),
+            key: self.key.clone(),
+            secret: self.secret.as_str().to_owned(),
+            credential_generation: self.credential_generation,
+        }
+    }
 }
 
-/// What one websocket node last applied: its registry revision and Reverb's listener for Instances.
+/// Read the version and page in one transaction so a client can detect a change between pages.
+pub async fn snapshot_page(
+    after: Option<&str>,
+    limit: usize,
+) -> Result<orbit_proto::websocket_apps::Page> {
+    crate::db::transaction(async |_| {
+        let v = version().await?;
+        let rows = sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision
+                        FROM websocket_apps WHERE name <> ?3 AND (?1 IS NULL OR app_id > ?1) ORDER BY app_id LIMIT ?2")?
+            .bind(after).bind((limit + 1) as i64).bind(GATEWAY_APP).select().await?;
+        let apps: Vec<_> = rows.iter().take(limit).map(|r| row(r).map(|a| a.registry_entry())).collect::<Result<_>>()?;
+        let next = if rows.len() > limit { apps.last().map(|a| a.app_id.clone()) } else { None };
+        Ok(orbit_proto::websocket_apps::Page { epoch: v.epoch, revision: v.revision, apps, next })
+    }).await
+}
+
+/// A websocket node’s listener for Instances and the registry version when it was configured.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NodeRecord {
     pub node: String,
@@ -280,8 +287,7 @@ fn node_row(r: &AnyRow) -> Result<NodeRecord> {
     })
 }
 
-/// Records what a node applied. A lower revision of the same epoch than the one recorded changes nothing, so a slow
-/// answer never moves the record back.
+/// Records the listener configuration and its time.
 pub async fn record_node(r: &NodeRecord) -> Result<()> {
     sql("INSERT INTO websocket_nodes (node, epoch, revision, address, bridge_address, applied_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -311,23 +317,6 @@ pub async fn node_records() -> Result<Vec<NodeRecord>> {
         .collect()
 }
 
-/// Whether a record confirms `revision` of the registry `epoch`.
-fn confirms(r: &NodeRecord, epoch: &str, revision: i64) -> bool {
-    r.epoch == epoch && r.revision >= revision
-}
-
-/// The nodes with an active websocket role whose record confirms the current epoch at `revision` or later: the nodes
-/// that serve every app change up to `revision`. An Instance's app is reached only through one of these.
-pub async fn confirmed(revision: i64) -> Result<Vec<NodeRecord>> {
-    let v = version().await?;
-    let active = role_holders().await?;
-    Ok(node_records()
-        .await?
-        .into_iter()
-        .filter(|r| active.contains(&r.node) && confirms(r, &v.epoch, revision))
-        .collect())
-}
-
 /// The nodes where the websocket role is active, by name.
 pub async fn role_holders() -> Result<Vec<String>> {
     sql("SELECT node FROM node_roles WHERE role = 'websocket' AND status = 'active' ORDER BY node")?
@@ -338,17 +327,7 @@ pub async fn role_holders() -> Result<Vec<String>> {
         .collect()
 }
 
-/// Whether `node` holds a `websocket_nodes` record confirming the current registry epoch and
-/// revision, regardless of its `node_roles` status (used by `node.converge` to decide whether a
-/// `websocket` role — active or failed — needs `websocket.registry_apply`).
-pub async fn node_confirms_current(node: &str) -> Result<bool> {
-    let v = version().await?;
-    Ok(node_record(node)
-        .await?
-        .is_some_and(|r| confirms(&r, &v.epoch, v.revision)))
-}
-
-/// What `node` last applied, whatever its role status.
+/// The configured listener for `node`, regardless of its role status.
 pub async fn node_record(node: &str) -> Result<Option<NodeRecord>> {
     sql(
         "SELECT node, epoch, revision, address, bridge_address, applied_at
@@ -362,106 +341,9 @@ pub async fn node_record(node: &str) -> Result<Option<NodeRecord>> {
     .transpose()
 }
 
-/// The nodes with an active websocket role that still owe the current revision: no record, another epoch, or a lower
-/// revision. Each takes the registry when it is online ([`crate::api::websockets::catch_up`]).
-pub async fn owing() -> Result<Vec<String>> {
-    let v = version().await?;
-    let records = node_records().await?;
-    Ok(role_holders()
-        .await?
-        .into_iter()
-        .filter(|n| {
-            !records
-                .iter()
-                .any(|r| &r.node == n && confirms(r, &v.epoch, v.revision))
-        })
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[laravel::test(app = crate::app::testing)]
-    async fn a_node_record_never_moves_back_within_an_epoch() {
-        crate::db::insert_node("ws", "10.0.0.7", &[], Utc::now())
-            .await
-            .unwrap();
-        crate::db::set_role("ws", "websocket", "active", Utc::now())
-            .await
-            .unwrap();
-        let mut r = NodeRecord {
-            node: "ws".into(),
-            epoch: "e1".into(),
-            revision: 5,
-            address: "10.0.0.7".into(),
-            bridge_address: Some("10.253.0.1".into()),
-            applied_at: Utc::now(),
-        };
-        record_node(&r).await.unwrap();
-        r.revision = 4;
-        record_node(&r).await.unwrap();
-        assert_eq!(node_records().await.unwrap()[0].revision, 5);
-        r.revision = 6;
-        record_node(&r).await.unwrap();
-        assert_eq!(node_records().await.unwrap()[0].revision, 6);
-        // A new epoch starts over.
-        r.epoch = "e2".into();
-        r.revision = 1;
-        record_node(&r).await.unwrap();
-        let got = node_records().await.unwrap();
-        assert_eq!((got[0].epoch.as_str(), got[0].revision), ("e2", 1));
-    }
-
-    /// A node's record counts only while its websocket role is active, and goes with the role, so no Instance is
-    /// pointed at a listener that was removed or moved away.
-    #[laravel::test(app = crate::app::testing)]
-    async fn a_node_record_goes_with_its_websocket_role() {
-        for name in ["a", "b"] {
-            crate::db::insert_node(name, "10.0.0.7", &[], Utc::now())
-                .await
-                .unwrap();
-            crate::db::set_role(name, "websocket", "active", Utc::now())
-                .await
-                .unwrap();
-            record_node(&NodeRecord {
-                node: name.into(),
-                epoch: "e1".into(),
-                revision: 1,
-                address: "10.0.0.7".into(),
-                bridge_address: None,
-                applied_at: Utc::now(),
-            })
-            .await
-            .unwrap();
-        }
-        let nodes = async || -> Vec<String> {
-            node_records()
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|r| r.node)
-                .collect()
-        };
-        assert_eq!(nodes().await, ["a", "b"]);
-        crate::db::set_role("b", "websocket", "removing", Utc::now())
-            .await
-            .unwrap();
-        assert_eq!(nodes().await, ["a"]);
-        crate::db::delete_role("a", "websocket").await.unwrap();
-        assert!(nodes().await.is_empty());
-        let left: i64 = sql("SELECT COUNT(*) FROM websocket_nodes WHERE node = 'a'")
-            .unwrap()
-            .scalar()
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(left, 0);
-        // The only websocket node gone, an attach finds no listener.
-        assert!(
-            crate::operations::attach::listener_for("x", &node_records().await.unwrap()).is_none()
-        );
-    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn changes_advance_the_revision_and_the_snapshot_holds_secrets() {
@@ -479,10 +361,9 @@ mod tests {
                 .unwrap(),
             Err(CreateRefused::NameTaken)
         );
-        let snap = snapshot().await.unwrap();
-        assert_eq!(snap["revision"], 2);
-        assert_eq!(snap["apps"][0]["secret"], "sec1");
-        assert_eq!(snap["apps"][0]["accept_client_events_from"], "members");
+        let snap = snapshot_page(None, 128).await.unwrap();
+        assert_eq!(snap.revision, 2);
+        assert_eq!(snap.apps[0].secret, "sec1");
         assert!(
             !serde_json::to_string(&get("app").await.unwrap())
                 .unwrap()
@@ -490,6 +371,6 @@ mod tests {
         );
         assert_eq!(delete("app").await.unwrap().unwrap().revision, 3);
         assert!(delete("app").await.unwrap().is_none());
-        assert_eq!(snapshot().await.unwrap()["apps"], json!([]));
+        assert!(snapshot_page(None, 128).await.unwrap().apps.is_empty());
     }
 }

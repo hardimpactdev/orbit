@@ -37,7 +37,7 @@ use tokio::sync::{Mutex, MutexGuard};
 pub use build::Base;
 pub use client::Admin;
 pub use site::{Dial, Site};
-pub use state::{Authority, Listener, Registry, State};
+pub use state::{Authority, Listener, State};
 
 /// How a change reached Caddy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -201,27 +201,15 @@ impl Caddy {
         held.commit(state, &touched).await
     }
 
-    /// Sets the websocket role's registry endpoint. `None` (the role goes) drops Reverb's listener too; while Caddy
-    /// does not run it only updates the state, which the next load serves.
-    pub async fn set_registry(&self, registry: Option<Registry>) -> Result<Applied, String> {
-        let mut held = self.hold().await?;
-        let mut state = held.state().clone();
-        if registry.is_none() {
-            state.websocket.listener = None;
-        }
-        state.websocket.registry = registry;
-        if state.websocket.registry.is_none() && !self.admin.socket().exists() {
-            held.stage(state)?;
-            return Ok(Applied::Unchanged);
-        }
-        held.commit(state, &[]).await
-    }
-
     /// Sets Reverb's listener for Instances (`None` once the websocket role goes).
     pub async fn set_listener(&self, listener: Option<Listener>) -> Result<Applied, String> {
         let mut held = self.hold().await?;
         let mut state = held.state().clone();
         state.websocket.listener = listener;
+        if state.websocket.listener.is_none() && !self.admin.socket().exists() {
+            held.stage(state)?;
+            return Ok(Applied::Unchanged);
+        }
         held.commit(state, &[]).await
     }
 }

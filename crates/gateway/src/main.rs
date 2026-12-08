@@ -26,6 +26,7 @@ mod schedule_runs;
 mod secret;
 mod source;
 mod ssh;
+mod websocket_apps;
 
 use std::process::ExitCode;
 use std::sync::Arc;

@@ -16,6 +16,7 @@ orbit-proxy = { path = "../proxy" }
 orbit-redact = { path = "../redact" }
 anyhow.workspace = true
 async-nats.workspace = true
+bollard = "0.18"
 chrono.workspace = true
 futures.workspace = true
 serde.workspace = true

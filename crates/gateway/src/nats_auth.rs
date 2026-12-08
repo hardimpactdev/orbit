@@ -101,7 +101,7 @@ pub fn issue_node_key() -> (String, String) {
 /// ([`orbit_proto::kv`]), receive replies on its own inbox and the Gateway's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Gateway's object relay for its own in-bucket's objects
 /// ([`orbit_proto::object`]). Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
-pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) {
+pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<String>, Vec<String>) {
     let orders = stream::orders(prefix);
     let consumer = stream::node_consumer(node);
     let mut publish = vec![
@@ -112,7 +112,6 @@ pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) 
         orbit_proto::kv::presence_subject(prefix, node),
         orbit_proto::kv::node_state_subject(prefix, node),
         subject::progress(prefix, node),
-        subject::websocket_runtime(prefix, node),
         subject::schedule_runs(prefix, node),
         subject::power(prefix, node),
         subject::log_stream(prefix, node, ">"),
@@ -122,10 +121,14 @@ pub fn node_permissions(prefix: &str, node: &str) -> (Vec<String>, Vec<String>) 
         orbit_proto::object::out_bucket(prefix, node)
     ));
     publish.push(subject::object_read(prefix, node));
-    let subscribe = vec![
+    let mut subscribe = vec![
         format!("{}.>", subject::inbox(node)),
         subject::rpc(prefix, node),
     ];
+    if websocket {
+        publish.push(orbit_proto::websocket_apps::snapshot_subject(prefix, node));
+        subscribe.push(orbit_proto::websocket_apps::subject(prefix, ">"));
+    }
     (publish, subscribe)
 }
 
@@ -142,7 +145,7 @@ pub fn client_permissions(prefix: &str) -> (Vec<String>, Vec<String>) {
 /// Who a connection proved to be.
 #[derive(Debug, PartialEq)]
 enum Admitted {
-    Node(String),
+    Node(String, bool),
     Client,
 }
 
@@ -229,9 +232,9 @@ impl Keys {
     /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be.
     fn user_jwt(&self, user_nkey: &str, prefix: &str, who: &Admitted, now: i64) -> String {
         let (name, (publish, subscribe), responses) = match who {
-            Admitted::Node(node) => (
+            Admitted::Node(node, websocket) => (
                 format!("node-{node}"),
-                node_permissions(prefix, node),
+                node_permissions(prefix, node, *websocket),
                 Some(NODE_RESPONSES),
             ),
             Admitted::Client => ("api-client".to_owned(), client_permissions(prefix), None),
@@ -287,7 +290,13 @@ impl Keys {
             token,
             req.as_bytes(),
             chrono::Utc::now().timestamp(),
-            async |key: String| db::node_by_nats_key(&key).await.ok().flatten(),
+            async |key: String| {
+                db::node_by_nats_key(&key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|node| (node, false))
+            },
         )
         .await
         .expect("readable auth request is answered");
@@ -319,7 +328,7 @@ impl Keys {
 async fn identify<F, Fut>(req: &Request, token: &str, node_for: F) -> Result<Admitted, &'static str>
 where
     F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Option<String>>,
+    Fut: Future<Output = Option<(String, bool)>>,
 {
     if let Some(sent) = &req.token {
         if !(req.plain_client || req.websocket_client) {
@@ -342,7 +351,7 @@ where
     }
     node_for(nkey.clone())
         .await
-        .map(Admitted::Node)
+        .map(|(node, websocket)| Admitted::Node(node, websocket))
         .ok_or("nats.node_unknown")
 }
 
@@ -358,7 +367,7 @@ pub(crate) async fn authorize<F, Fut>(
 ) -> Option<String>
 where
     F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Option<String>>,
+    Fut: Future<Output = Option<(String, bool)>>,
 {
     let req = request(payload)?;
     let answer = match identify(&req, token, node_for).await {
@@ -381,7 +390,16 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
         let Some(reply) = msg.reply else { continue };
         let now = chrono::Utc::now().timestamp();
         let node_for = async |key: String| match db::node_by_nats_key(&key).await {
-            Ok(node) => node,
+            Ok(Some(node)) => {
+                let websocket = crate::websocket_apps::authorized(&node)
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::error!(%err, "look up a websocket role");
+                        false
+                    });
+                Some((node, websocket))
+            }
+            Ok(None) => None,
             Err(err) => {
                 tracing::error!(%err, "look up a NATS key");
                 None
@@ -426,6 +444,14 @@ pub(crate) mod tests {
 
     impl Live {
         pub(crate) async fn start(nodes: &[(&str, &KeyPair)]) -> Option<Self> {
+            let roles = nodes
+                .iter()
+                .map(|(node, key)| (*node, *key, false))
+                .collect::<Vec<_>>();
+            Self::with_websocket_roles(&roles).await
+        }
+
+        async fn with_websocket_roles(nodes: &[(&str, &KeyPair, bool)]) -> Option<Self> {
             let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
                 eprintln!("ORBIT_TEST_NATS_SERVER is not set; skipping the nats-server run");
                 return None;
@@ -466,9 +492,9 @@ pub(crate) mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             let gateway = gateway.expect("the Gateway connects to nats-server");
-            let known: std::collections::HashMap<String, String> = nodes
+            let known: std::collections::HashMap<_, _> = nodes
                 .iter()
-                .map(|(node, key)| (key.public_key(), (*node).to_owned()))
+                .map(|(node, key, websocket)| (key.public_key(), ((*node).to_owned(), *websocket)))
                 .collect();
             let mut requests = gateway.subscribe(AUTH_SUBJECT).await.unwrap();
             let answers = gateway.clone();
@@ -519,6 +545,133 @@ pub(crate) mod tests {
                 .map(str::to_owned)
                 .collect()
         }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn websocket_registry_has_role_scoped_push_and_private_snapshot_replies(
+        app: laravel::Application,
+    ) {
+        use orbit_proto::{seal::SealKey, websocket_apps as wire};
+        use std::time::Duration;
+
+        let (ws, worker) = (KeyPair::new_user(), KeyPair::new_user());
+        let Some(live) =
+            Live::with_websocket_roles(&[("ws", &ws, true), ("worker", &worker, false)]).await
+        else {
+            return;
+        };
+        let mut state = (*app.resolve::<AppState>().await).clone();
+        state.nats = live.gateway.clone();
+        state.subject_prefix = "omega".into();
+        db::insert_node("ws", "10.0.0.7", &["websocket".into()], chrono::Utc::now())
+            .await
+            .unwrap();
+        db::set_role("ws", "websocket", "active", chrono::Utc::now())
+            .await
+            .unwrap();
+        let seal = SealKey::generate();
+        db::record_seal_key("ws", &seal.public()).await.unwrap();
+        db::websockets::create(
+            "gateway",
+            "reserved",
+            "gateway-key",
+            "gateway-secret",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let v = db::websockets::create("chat", "test-app", "key", "secret", chrono::Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = crate::websocket_apps::start(&state).await.unwrap();
+        laravel::task::spawn(crate::websocket_apps::serve(state.clone(), requests));
+
+        let (ws, worker) = (
+            live.node("ws", &ws).await,
+            live.node("worker", &worker).await,
+        );
+        let mut updates = ws.subscribe(wire::subject("omega", ">")).await.unwrap();
+        let mut refused = worker.subscribe(wire::subject("omega", ">")).await.unwrap();
+        let mut other_inbox = worker.subscribe("_INBOX.worker.registry").await.unwrap();
+        let mut other_bucket = ws.subscribe("$KV.omega_other.>").await.unwrap();
+        ws.flush().await.unwrap();
+        worker.flush().await.unwrap();
+
+        let app = db::websockets::get("chat").await.unwrap().unwrap();
+        crate::websocket_apps::upsert(&state, &app, &v)
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), updates.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let sealed: wire::SealedApps = serde_json::from_slice(&msg.payload).unwrap();
+        let body = seal.open_sealed(&sealed["ws"]).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<wire::App>(&body).unwrap().app_id,
+            "test-app"
+        );
+        assert!(SealKey::generate().open_sealed(&sealed["ws"]).is_err());
+        assert_eq!(sealed.len(), 1);
+        live.gateway
+            .publish("$KV.omega_other.private", "other".into())
+            .await
+            .unwrap();
+        let topic = wire::snapshot_subject("omega", "ws");
+        let body = serde_json::to_vec(&wire::PageRequest::default()).unwrap();
+        let response = ws
+            .request(topic.clone(), body.clone().into())
+            .await
+            .unwrap();
+        let opened = seal
+            .open_sealed(std::str::from_utf8(&response.payload).unwrap())
+            .unwrap();
+        let page: wire::Page = serde_json::from_slice(&opened).unwrap();
+        assert_eq!(page.revision, v.revision);
+        assert_eq!(page.apps.len(), 1);
+        assert_eq!(page.apps[0].app_id, "test-app");
+        ws.publish_with_reply(topic, "_INBOX.worker.registry", body.into())
+            .await
+            .unwrap();
+        ws.publish(
+            format!("$JS.API.STREAM.INFO.KV_{}", wire::bucket("omega")),
+            "{}".into(),
+        )
+        .await
+        .unwrap();
+        ws.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_millis(250), async {
+            tokio::select! {
+                Some(_) = refused.next() => panic!("a non-websocket node received registry updates"),
+                Some(_) = other_bucket.next() => panic!("a websocket node received another bucket"),
+                Some(_) = other_inbox.next() => panic!("the snapshot reached another node's inbox"),
+            }
+        }).await.expect_err("the denied subjects stay quiet");
+        let violations = live.violations();
+        for denied in [
+            "$JS.API.STREAM.INFO.KV_omega_websocket_apps",
+            "$KV.omega_websocket_apps.>",
+            "$KV.omega_other.>",
+        ] {
+            assert!(
+                violations.iter().any(|entry| entry.contains(denied)),
+                "{denied}"
+            );
+        }
+        let deleted = db::websockets::delete("chat").await.unwrap().unwrap();
+        crate::websocket_apps::delete(&state, "test-app", &deleted)
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), updates.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg.headers.unwrap().get("KV-Operation").unwrap().as_str(),
+            "PURGE"
+        );
     }
 
     /// Makes `bucket` as the Gateway does.
@@ -792,6 +945,7 @@ pub(crate) mod tests {
             .publish_with_reply(subject::rpc("omega", "a"), "_INBOX.gw.call-1", "ask".into())
             .await
             .unwrap();
+        live.gateway.flush().await.unwrap();
         let call = tokio::time::timeout(Duration::from_secs(2), own.next())
             .await
             .expect("node a gets its call")
@@ -1053,7 +1207,7 @@ pub(crate) mod tests {
             "api-token",
             payload,
             1000,
-            async |key: String| (key == public).then(|| "a".to_owned()),
+            async |key: String| (key == public).then(|| ("a".to_owned(), false)),
         )
         .await
         .expect("a readable request is answered");
@@ -1113,7 +1267,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_node_may_not_publish_orders_or_touch_another_node() {
-        let (publish, subscribe) = node_permissions("omega", "a");
+        let (publish, subscribe) = node_permissions("omega", "a", false);
         for subject in publish.iter().chain(&subscribe) {
             assert!(!subject.contains(".b."), "{subject}");
             assert!(!subject.contains("node-b"), "{subject}");
@@ -1187,7 +1341,7 @@ pub(crate) mod tests {
     async fn an_unreadable_request_gets_no_answer() {
         assert!(
             authorize(&keys(), "omega", "api-token", b"not a jwt", 0, async |_| {
-                Some("a".to_owned())
+                Some(("a".to_owned(), false))
             })
             .await
             .is_none()

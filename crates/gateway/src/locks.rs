@@ -46,6 +46,8 @@ pub enum ResourceKind {
     Capacity,
     /// One caller's idempotency key while its request is admitted.
     IdempotencyKey,
+    /// A websocket registry mutation and its KV publication.
+    WebsocketRegistry,
 }
 
 /// One lockable resource.

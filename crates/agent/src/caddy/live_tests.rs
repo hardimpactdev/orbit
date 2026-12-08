@@ -603,8 +603,8 @@ async fn private_sites_and_the_websocket_servers_serve_over_tls() {
     let Some(live) = Live::start().await else {
         return;
     };
-    let (Ok(curl), Ok(openssl)) = (which("curl"), which("openssl")) else {
-        eprintln!("no curl or openssl: skipping the TLS check");
+    let Ok(curl) = which("curl") else {
+        eprintln!("no curl: skipping the TLS check");
         return;
     };
     let a = backend("a").await;
@@ -612,49 +612,6 @@ async fn private_sites_and_the_websocket_servers_serve_over_tls() {
     let base = live.caddy.base();
     live.caddy
         .reconcile(vec![dev(1, "a.orbit", a)], &[])
-        .await
-        .unwrap();
-    let (cert, key) = (
-        live.path().join("registry.crt"),
-        live.path().join("registry.key"),
-    );
-    let made = std::process::Command::new(openssl)
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-nodes",
-            "-days",
-            "1",
-        ])
-        .args([
-            "-subj",
-            "/CN=127.0.0.1",
-            "-addext",
-            "subjectAltName=IP:127.0.0.1",
-            "-keyout",
-        ])
-        .arg(&key)
-        .arg("-out")
-        .arg(&cert)
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
-    let registry_dir = live.path().join("registry");
-    std::fs::create_dir_all(&registry_dir).unwrap();
-    std::fs::write(registry_dir.join("snapshot.json"), br#"{"revision":3}"#).unwrap();
-    let registry_port = free_port();
-    live.caddy
-        .set_registry(Some(Registry {
-            port: registry_port,
-            certificate: cert.display().to_string(),
-            key: key.display().to_string(),
-            root: registry_dir.display().to_string(),
-            runtime_socket: live.path().join("runtime.sock").display().to_string(),
-        }))
         .await
         .unwrap();
     let listener_port = free_port();
@@ -719,29 +676,6 @@ async fn private_sites_and_the_websocket_servers_serve_over_tls() {
         ]),
         " 403"
     );
-    let registry = format!("https://127.0.0.1:{registry_port}/websocket-registry");
-    let cert = cert.display().to_string();
-    assert_eq!(
-        curl(&[
-            "--cacert",
-            &cert,
-            "-H",
-            "Authorization: Bearer registry-token",
-            &registry
-        ]),
-        r#"{"revision":3} 200"#
-    );
-    assert_eq!(
-        curl(&[
-            "--cacert",
-            &cert,
-            "-H",
-            "Authorization: Bearer other",
-            &registry
-        ]),
-        " 403"
-    );
-    assert_eq!(curl(&["--cacert", &cert, &registry]), " 403");
 }
 
 #[tokio::test(flavor = "multi_thread")]
