@@ -4,7 +4,7 @@ set -eu
 # Processes; `agent` (2750) owns the workspace and runs the setup steps, with passwordless sudo. instance-image.sh has
 # read the package index through the proxy.
 export DEBIAN_FRONTEND=noninteractive
-apt-get install --yes -q --no-install-recommends ca-certificates acl git nftables sudo bind9-dnsutils gcc libc6-dev binutils
+apt-get install --yes -q --no-install-recommends ca-certificates acl git sudo gcc libc6-dev binutils
 mkdir -p /etc/cloud
 touch /etc/cloud/cloud-init.disabled
 if id ubuntu >/dev/null 2>&1; then userdel --remove ubuntu; fi
