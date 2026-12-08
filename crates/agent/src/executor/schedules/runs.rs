@@ -1,20 +1,18 @@
 //! The records of ended Schedule runs in the node's Instance containers (both development
 //! Instances and production release containers).
 //!
-//! Each Schedule's service ends with an `ExecStopPost` that writes `<runs>/<id>` as root (see `spec::stop_post`):
-//! `<unix seconds> <SERVICE_RESULT> <EXIT_CODE> <EXIT_STATUS>`. [`collect`] scans running development
-//! containers, running production release containers (live or draining), and parked production
-//! releases that still hold a pending run record; the observer reports each one to the Gateway
-//! (`schedule_runs`) and [`acknowledge`] removes it once the Gateway holds it. A record that changed
-//! since it was read (a newer run ended) stays for the next read.
-//!
-//! The old agent reported the same facts from its `schedules-complete` `ExecStopPost`, over TLS to
-//! `POST /schedules/{id}/complete` (`apps/agent/src/commands/schedules/runtime.rs`). The container cannot reach NATS, so
-//! the record waits in the container and the agent carries it.
+//! Each Schedule records its result in the guest. The observer reads running containers and sends results to the
+//! Gateway. Stopping a release moves its remaining records to a local queue so the observer can deliver them after
+//! the container stops. A result stays queued until the Gateway acknowledges it.
 
-use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
+use orbit_incus::{FilePath, Local};
 use orbit_proto::{ScheduleRun, ScheduleRunStatus};
 
 use super::super::instance::{self, incus};
@@ -58,6 +56,7 @@ pub struct Ended {
     /// The record's text, which [`acknowledge`] compares before it deletes the record.
     pub record: String,
     pub run: ScheduleRun,
+    queued_at: Option<PathBuf>,
 }
 
 /// Parses one line of [`READ`]. Answers `None` for a line that is not a whole, valid record.
@@ -88,6 +87,7 @@ fn parse_in(
         container: container.to_owned(),
         running,
         record: format!("{seconds} {result} {code} {status}"),
+        queued_at: None,
         run: ScheduleRun {
             instance_id,
             schedule_id: (*id).to_owned(),
@@ -171,70 +171,20 @@ trait Backend {
     fn delete_file(&self, project: &str, container: &str, path: &str) -> Result<(), String>;
 }
 
-fn is_not_found(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("not found") || lower.contains("no such file")
+#[derive(Default)]
+struct Incus(Local);
+
+fn file<'a>(project: &'a str, container: &'a str, path: &'a str) -> Result<FilePath<'a>, String> {
+    FilePath::new(project, container, path).map_err(incus::incus_error)
 }
 
-/// Runs `incus` commands for [`Incus`]. Tests plug in a fake CLI to exercise real command
-/// construction without touching the host's Incus daemon.
-trait Runner {
-    fn command(&self, secs: u64, argv: &[&str]) -> Result<String, String>;
-    fn exec(
-        &self,
-        project: &str,
-        container: &str,
-        secs: u64,
-        argv: &[&str],
-    ) -> Result<String, String>;
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(SECS)
 }
 
-struct SystemRunner;
-
-impl Runner for SystemRunner {
-    fn command(&self, secs: u64, argv: &[&str]) -> Result<String, String> {
-        incus::command(secs, argv)
-    }
-
-    fn exec(
-        &self,
-        project: &str,
-        container: &str,
-        secs: u64,
-        argv: &[&str],
-    ) -> Result<String, String> {
-        incus::exec(project, container, secs, argv)
-    }
-}
-
-/// Percent-encodes a query parameter value (as `orbit_host::at::At::state` does).
-fn encode_query(value: &str, keep: &[u8]) -> String {
-    use std::fmt::Write as _;
-    value.bytes().fold(String::new(), |mut text, byte| {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || keep.contains(&byte) {
-            text.push(char::from(byte));
-        } else {
-            let _ = write!(text, "%{byte:02X}");
-        }
-        text
-    })
-}
-
-/// `/1.0/instances/<container>/files?project=<project>&path=<path>`: `incus query` refuses
-/// `--project`, so the project goes in the query string alongside `path`.
-fn files_url(project: &str, container: &str, path: &str) -> String {
-    format!(
-        "/1.0/instances/{container}/files?project={}&path={}",
-        encode_query(project, b""),
-        encode_query(path, b"/"),
-    )
-}
-
-struct Incus<R = SystemRunner>(R);
-
-impl<R: Runner> Backend for Incus<R> {
+impl Backend for Incus {
     fn list(&self, project: &str) -> Result<String, String> {
-        self.0.command(
+        incus::command(
             SECS,
             &[
                 "incus",
@@ -250,16 +200,13 @@ impl<R: Runner> Backend for Incus<R> {
     }
 
     fn exec(&self, project: &str, container: &str, argv: &[&str]) -> Result<String, String> {
-        self.0.exec(project, container, SECS, argv)
+        incus::exec(project, container, SECS, argv)
     }
 
     fn list_files(&self, project: &str, container: &str, dir: &str) -> Result<Vec<String>, String> {
-        let url = files_url(project, container, dir);
-        match self.0.command(SECS, &["incus", "query", "--", &url]) {
-            Ok(out) => serde_json::from_str(&out).map_err(|e| format!("parse file list: {e}")),
-            Err(err) if is_not_found(&err) => Ok(Vec::new()),
-            Err(err) => Err(err),
-        }
+        self.0
+            .list_files(file(project, container, dir)?, deadline())
+            .map_err(incus::incus_error)
     }
 
     fn read_file(
@@ -268,32 +215,33 @@ impl<R: Runner> Backend for Incus<R> {
         container: &str,
         path: &str,
     ) -> Result<Option<String>, String> {
-        let url = files_url(project, container, path);
-        match self.0.command(SECS, &["incus", "query", "--", &url]) {
-            Ok(out) => Ok(Some(out)),
-            Err(err) if is_not_found(&err) => Ok(None),
-            Err(err) => Err(err),
-        }
+        let mut bytes = Vec::new();
+        let found = self
+            .0
+            .get_file(file(project, container, path)?, &mut bytes, deadline())
+            .map_err(incus::incus_error)?;
+        found
+            .map(|_| String::from_utf8(bytes).map_err(|error| error.utf8_error().to_string()))
+            .transpose()
     }
 
     fn delete_file(&self, project: &str, container: &str, path: &str) -> Result<(), String> {
-        let url = files_url(project, container, path);
-        match self
-            .0
-            .command(SECS, &["incus", "query", "-X", "DELETE", "--", &url])
-        {
-            Ok(_) => Ok(()),
-            Err(err) if is_not_found(&err) => Ok(()),
-            Err(err) => Err(err),
-        }
+        self.0
+            .delete_file(file(project, container, path)?, deadline())
+            .map(drop)
+            .map_err(incus::incus_error)
     }
 }
 
-/// Every run record in the node's development Instance containers and production release
-/// containers (live releases and parked releases that still hold a pending run). A container
-/// that cannot be read is left for the next read.
+/// The observer reads running containers and the node's queue of runs from stopped releases.
 pub fn collect(s: &Settings) -> Result<Vec<Ended>, String> {
-    collect_with(&Incus(SystemRunner), s)
+    let mut queued = read_queue(&queue(s))?;
+    match collect_with(&Incus::default(), s) {
+        Ok(running) => queued.extend(running),
+        Err(error) if queued.is_empty() => return Err(error),
+        Err(error) => tracing::debug!(%error, "read running Schedule records"),
+    }
+    Ok(queued)
 }
 
 fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, String> {
@@ -329,12 +277,10 @@ fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, Strin
     match backend.list(&prod_project) {
         Ok(list) => {
             let containers = release_containers(&list);
-            let mut live_running: HashMap<u64, String> = HashMap::new();
             for (id, name, running) in &containers {
                 if !running {
                     continue;
                 }
-                live_running.entry(*id).or_insert_with(|| name.clone());
                 match backend.exec(
                     &prod_project,
                     name,
@@ -345,46 +291,6 @@ fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, Strin
                             .filter_map(|line| parse_in(&prod_project, name, true, *id, line)),
                     ),
                     Err(err) => tracing::warn!(%err, container = %name, "read Schedule runs"),
-                }
-            }
-            for (id, name, running) in &containers {
-                if *running {
-                    continue;
-                }
-                let entries = match backend.list_files(&prod_project, name, &folder) {
-                    Ok(entries) => entries,
-                    Err(err) => {
-                        tracing::warn!(%err, container = %name, "list parked Schedule runs");
-                        continue;
-                    }
-                };
-                for entry in entries {
-                    if !spec::valid_id(&entry) {
-                        continue;
-                    }
-                    let path = format!("{folder}/{entry}");
-                    let content = match backend.read_file(&prod_project, name, &path) {
-                        Ok(Some(content)) => content,
-                        Ok(None) => continue,
-                        Err(err) => {
-                            tracing::warn!(%err, container = %name, schedule = %entry, "read parked Schedule run");
-                            continue;
-                        }
-                    };
-                    let timer = match live_running.get(id) {
-                        Some(live) => {
-                            let unit = format!("{units}{entry}.timer");
-                            backend
-                                .exec(&prod_project, live, &["sh", "-c", TIMER_STATE, "sh", &unit])
-                                .map(|o| o.trim().to_owned())
-                                .unwrap_or_else(|_| "disabled -".to_owned())
-                        }
-                        None => "disabled -".to_owned(),
-                    };
-                    let line = format!("{entry} {} {timer}", content.trim());
-                    if let Some(record) = parse_in(&prod_project, name, false, *id, &line) {
-                        ended.push(record);
-                    }
                 }
             }
         }
@@ -400,9 +306,120 @@ fn collect_with(backend: &dyn Backend, s: &Settings) -> Result<Vec<Ended>, Strin
     Ok(ended)
 }
 
+fn queue(s: &Settings) -> PathBuf {
+    PathBuf::from(s.lib()).join("agent/schedule-runs")
+}
+
+fn read_queue(queue: &Path) -> Result<Vec<Ended>, String> {
+    let entries = match fs::read_dir(queue) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("read Schedule run queue: {error}")),
+    };
+    let mut queued = Vec::new();
+    for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        match serde_json::from_slice::<ScheduleRun>(&bytes) {
+            Ok(run) => queued.push(Ended {
+                project: String::new(),
+                container: String::new(),
+                running: false,
+                record: String::new(),
+                run,
+                queued_at: Some(path),
+            }),
+            Err(error) => tracing::warn!(%error, "read queued Schedule run"),
+        }
+    }
+    Ok(queued)
+}
+
+/// Moves the final Schedule records of a stopped release into the node's durable queue.
+pub fn drain_stopped(s: &Settings, project: &str, container: &str, id: u64) -> Result<(), String> {
+    drain_with(&Incus::default(), s, &queue(s), project, container, id)
+}
+
+fn drain_with(
+    backend: &dyn Backend,
+    s: &Settings,
+    queue: &Path,
+    project: &str,
+    container: &str,
+    id: u64,
+) -> Result<(), String> {
+    let folder = folder(&s.prefix);
+    let entries = backend.list_files(project, container, &folder)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let live = backend.list(project).ok().and_then(|list| {
+        release_containers(&list)
+            .into_iter()
+            .find(|(instance, _, running)| *instance == id && *running)
+            .map(|(_, name, _)| name)
+    });
+    for entry in entries.into_iter().filter(|entry| spec::valid_id(entry)) {
+        let path = format!("{folder}/{entry}");
+        let Some(content) = backend.read_file(project, container, &path)? else {
+            continue;
+        };
+        let timer = live.as_ref().and_then(|live| {
+            let unit = format!("{}-schedule-{entry}.timer", s.prefix);
+            backend
+                .exec(project, live, &["sh", "-c", TIMER_STATE, "sh", &unit])
+                .ok()
+        });
+        let line = format!(
+            "{entry} {} {}",
+            content.trim(),
+            timer.as_deref().map_or("disabled -", str::trim)
+        );
+        let Some(record) = parse_in(project, container, false, id, &line) else {
+            continue;
+        };
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(queue)
+            .map_err(|error| format!("create Schedule run queue: {error}"))?;
+        let parent = queue
+            .parent()
+            .ok_or("the Schedule run queue has no parent")?;
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| format!("sync Schedule run queue parent: {error}"))?;
+        let name = format!(
+            "{container}-{entry}-{}.json",
+            record.run.finished_at.timestamp()
+        );
+        let bytes = serde_json::to_vec(&record.run).map_err(|error| error.to_string())?;
+        orbit_host::file_publish(
+            &queue.join(name),
+            &bytes,
+            orbit_host::FileMode {
+                owner: None,
+                mode: 0o600,
+            },
+        )
+        .map_err(|error| format!("queue Schedule run: {error}"))?;
+        backend.delete_file(project, container, &path)?;
+    }
+    Ok(())
+}
+
 /// Deletes the record of `ended` when it still holds the run that was reported.
 pub fn acknowledge(s: &Settings, ended: &Ended) -> Result<(), String> {
-    acknowledge_with(&Incus(SystemRunner), s, ended)
+    if let Some(path) = &ended.queued_at {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("remove queued Schedule run: {error}")),
+        };
+    }
+    acknowledge_with(&Incus::default(), s, ended)
 }
 
 fn acknowledge_with(backend: &dyn Backend, s: &Settings, ended: &Ended) -> Result<(), String> {
@@ -449,6 +466,7 @@ fn acknowledge_with(backend: &dyn Backend, s: &Settings, ended: &Ended) -> Resul
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::process::Command;
 
     const ID: &str = "123e4567-e89b-42d3-a456-426614174000";
@@ -643,7 +661,7 @@ mod tests {
     /// and a parked release with a pending run, ignores prepare-instance-*, and acknowledges both
     /// in their own project and container (preserving newer records).
     #[test]
-    fn collects_and_acknowledges_live_and_parked_production_release_runs() {
+    fn a_stopped_release_queues_its_runs_until_the_gateway_acknowledges_them() {
         let s = crate::executor::tests::ctx().roles;
         let prod = instances::project(&s, Flavor::Production);
         let live = "instance-7-aaaaaaaaaaaa";
@@ -682,7 +700,11 @@ mod tests {
         );
 
         let ended = collect_with(&backend, &s).unwrap();
-        assert_eq!(ended.len(), 2, "{ended:?}");
+        assert_eq!(ended.len(), 1, "only the live release is read: {ended:?}");
+        let pending = tempfile::tempdir().expect("queue directory");
+        drain_with(&backend, &s, pending.path(), &prod, parked, 7).expect("queue parked runs");
+        let queued = read_queue(pending.path()).expect("durable runs");
+        assert_eq!(queued.len(), 1, "only a complete run is queued");
         let live_run = ended.iter().find(|e| e.run.schedule_id == ID).unwrap();
         assert_eq!(live_run.project, prod);
         assert_eq!(live_run.container, live);
@@ -691,9 +713,8 @@ mod tests {
         assert_eq!(live_run.run.status, ScheduleRunStatus::Success);
         assert_eq!(live_run.run.timer_state, "enabled");
 
-        let parked_run = ended.iter().find(|e| e.run.schedule_id == OTHER).unwrap();
-        assert_eq!(parked_run.project, prod);
-        assert_eq!(parked_run.container, parked);
+        let parked_run = &queued[0];
+        assert_eq!(parked_run.run.schedule_id, OTHER);
         assert!(!parked_run.running);
         assert_eq!(parked_run.run.instance_id, 7);
         assert_eq!(parked_run.run.status, ScheduleRunStatus::Error);
@@ -703,7 +724,12 @@ mod tests {
 
         // Acknowledge removes both records from their respective release containers.
         acknowledge_with(&backend, &s, live_run).unwrap();
-        acknowledge_with(&backend, &s, parked_run).unwrap();
+        acknowledge(&s, parked_run).unwrap();
+        assert!(
+            read_queue(pending.path())
+                .expect("queue after acknowledgement")
+                .is_empty()
+        );
         assert!(
             !backend.files.borrow()[&(prod.clone(), live.into())].contains_key(ID),
             "live run record must be deleted"
@@ -770,134 +796,5 @@ mod tests {
         assert!(!record.exists());
         assert_eq!(sh(READ, &[folder, "orbit-schedule-"]), "");
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// Exercises the real [`Incus`] backend's command construction for parked production releases:
-    /// refuses `--project` on `incus query` (matching real Incus), requires `?project=` in the
-    /// query URL, and verifies collect + acknowledge end to end.
-    #[test]
-    fn incus_query_puts_project_in_url_and_never_passes_project_flag() {
-        struct FakeCli {
-            prod_project: String,
-            parked: String,
-            folder: String,
-            files: RefCell<HashMap<String, String>>,
-            commands: RefCell<Vec<Vec<String>>>,
-        }
-
-        impl Runner for FakeCli {
-            fn command(&self, _secs: u64, argv: &[&str]) -> Result<String, String> {
-                self.commands
-                    .borrow_mut()
-                    .push(argv.iter().map(|a| (*a).to_owned()).collect());
-                match argv {
-                    ["incus", "list", "--project", project, ..] => {
-                        if *project == self.prod_project {
-                            Ok(format!("{},STOPPED\n", self.parked))
-                        } else {
-                            Err("Error: Project not found".into())
-                        }
-                    }
-                    ["incus", "query", rest @ ..] => {
-                        assert!(
-                            !rest.contains(&"--project"),
-                            "incus query refuses --project: {argv:?}"
-                        );
-                        let (method, url) = match rest {
-                            ["--", url] => ("GET", *url),
-                            ["-X", "DELETE", "--", url] => ("DELETE", *url),
-                            other => panic!("unexpected incus query args: {other:?}"),
-                        };
-                        let prefix = format!(
-                            "/1.0/instances/{}/files?project={}&path=",
-                            self.parked, self.prod_project
-                        );
-                        let path = url
-                            .strip_prefix(&prefix)
-                            .unwrap_or_else(|| panic!("bad query URL {url}, expected {prefix}..."));
-                        match method {
-                            "GET" if path == self.folder => {
-                                let mut names: Vec<String> =
-                                    self.files.borrow().keys().cloned().collect();
-                                names.sort();
-                                Ok(serde_json::to_string(&names).unwrap())
-                            }
-                            "GET" => {
-                                let id = path
-                                    .strip_prefix(&format!("{}/", self.folder))
-                                    .expect("file path under folder");
-                                self.files
-                                    .borrow()
-                                    .get(id)
-                                    .cloned()
-                                    .ok_or_else(|| "Error: not found".into())
-                            }
-                            "DELETE" => {
-                                let id = path
-                                    .strip_prefix(&format!("{}/", self.folder))
-                                    .expect("file path under folder");
-                                self.files.borrow_mut().remove(id);
-                                Ok(String::new())
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
-                    other => panic!("unexpected incus command: {other:?}"),
-                }
-            }
-
-            fn exec(
-                &self,
-                _project: &str,
-                _container: &str,
-                _secs: u64,
-                argv: &[&str],
-            ) -> Result<String, String> {
-                panic!("parked container must not use incus exec: {argv:?}")
-            }
-        }
-
-        let s = crate::executor::tests::ctx().roles;
-        let prod_project = instances::project(&s, Flavor::Production);
-        let parked = "instance-7-bbbbbbbbbbbb".to_owned();
-        let cli = FakeCli {
-            prod_project: prod_project.clone(),
-            parked: parked.clone(),
-            folder: folder(&s.prefix),
-            files: RefCell::new(HashMap::from([(
-                OTHER.into(),
-                "1765000100 exit-code exited 2\n".into(),
-            )])),
-            commands: RefCell::new(Vec::new()),
-        };
-        let backend = Incus(cli);
-
-        let ended = collect_with(&backend, &s).unwrap();
-        assert_eq!(ended.len(), 1, "{ended:?}");
-        assert_eq!(ended[0].run.schedule_id, OTHER);
-        assert_eq!(ended[0].run.exit_code, Some(2));
-        assert!(!ended[0].running);
-
-        acknowledge_with(&backend, &s, &ended[0]).unwrap();
-        assert!(
-            backend.0.files.borrow().is_empty(),
-            "acknowledged run record must be deleted"
-        );
-        let queries: Vec<Vec<String>> = backend
-            .0
-            .commands
-            .borrow()
-            .iter()
-            .filter(|c| c.get(1).map(String::as_str) == Some("query"))
-            .cloned()
-            .collect();
-        // list_files + read_file (collect) + read_file + delete_file (acknowledge)
-        assert_eq!(queries.len(), 4, "{queries:?}");
-        assert!(queries.iter().all(|q| !q.iter().any(|a| a == "--project")));
-        assert!(
-            queries[3].iter().any(|a| a == "DELETE"),
-            "acknowledge must DELETE via query: {:?}",
-            queries[3]
-        );
     }
 }

@@ -74,7 +74,7 @@ One binary contains two modules:
 
 - **Observer (`observer/`).** Puts a heartbeat into the presence bucket every 5 seconds (including the node's public seal key), watches role files and package state, puts keyed state digests into the node state bucket, and supports read-only Tool Manager scans. A node counts as online for 15 seconds after its last presence put. Puts from unregistered node names are ignored until the node is added with [`node:add`](/api/node/add).
 - **Executor (`executor/`).** Pulls whole-action orders from JetStream, keeps a root-only results journal, and executes actions through focused Rust crates:
-  - `orbit-incus` — talks directly to Incus over its Unix socket for containers, snapshots, pools, projects, profiles, networks, devices, file transfers, and container exec. File transfers stream over one request per file.
+  - `orbit-incus` uses typed Rust requests for Incus resources and streams files and command output over the local Unix socket. A container Process stages its unit over the file API, then validates and publishes it in one exec. A Schedule stages its script and units over the file API and applies them together in the guest. The agent queues final Schedule run records on the node when a release stops and retains them until the Gateway acknowledges them.
   - `orbit-host` — manages files, `.env` editing, systemd units, HTTP probes, apt packages, PostgreSQL helpers, and locks on the host or inside an Incus container.
   - `orbit-git` — handles repository mirrors, fetches, bundles, and checkouts with in-memory credentials.
   - `orbit-docker` — talks directly to the Docker Engine API over its Unix socket for managed database containers, images, and volumes.

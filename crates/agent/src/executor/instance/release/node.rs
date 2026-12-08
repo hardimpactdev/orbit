@@ -1524,13 +1524,17 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
     }
 
     fn parked(&mut self, sha: &str) -> Result<bool, String> {
-        Ok(match incus::instance(&self.project, &self.name(sha))? {
-            None => true,
-            Some(c) => {
-                c.status == "Stopped"
-                    && c.config.get("boot.autostart").map(String::as_str) == Some("false")
-            }
-        })
+        let name = self.name(sha);
+        let Some(container) = incus::instance(&self.project, &name)? else {
+            return Ok(true);
+        };
+        let stopped = container.status == "Stopped"
+            && container.config.get("boot.autostart").map(String::as_str) == Some("false");
+        if stopped {
+            // A retry can find the release stopped before its final run records were queued.
+            schedules::runs::drain_stopped(self.s(), &self.project, &name, self.id)?;
+        }
+        Ok(stopped)
     }
 
     fn running(&mut self, sha: &str) -> Result<bool, String> {
@@ -1542,7 +1546,8 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
     fn retire(&mut self, sha: &str) -> Result<(), String> {
         let name = self.name(sha);
         self.set_autostart(sha, false)?;
-        stop_release(None, &self.project, &name)
+        stop_release(None, &self.project, &name)?;
+        schedules::runs::drain_stopped(self.s(), &self.project, &name, self.id)
     }
 
     fn discard(&mut self, sha: &str) -> Result<(), String> {

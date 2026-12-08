@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use super::Context;
 use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
 use super::roles::instances;
-use guest::{Container, Guest};
+use guest::{Container, Guest, Publication};
 use spec::{Desired, ExecutionContext, Intent};
 
 /// The most lines and bytes one `schedule.logs` read returns, as for `process.logs`.
@@ -194,26 +194,8 @@ impl<G: Guest> Target<G> {
         mode: u32,
         marker: &str,
     ) -> Result<bool, ScheduleError> {
-        let Some(meta) = self
-            .guest
-            .meta(path)
-            .map_err(|_| failed("inspect-artifacts"))?
-        else {
-            return Ok(false);
-        };
-        let ours = meta.regular
-            && meta.uid == self.uid
-            && meta.gid == group
-            && meta.mode & 0o7777 == mode
-            && self
-                .guest
-                .read(path)
-                .is_ok_and(|text| text.lines().any(|line| line == marker));
-        if ours {
-            Ok(true)
-        } else {
-            Err(ScheduleError::ArtifactConflict {})
-        }
+        self.previous_file(path, group, mode, marker)
+            .map(|file| file.is_some())
     }
 
     /// `/etc/<prefix>` is root's, passable by every account, and nothing else.
@@ -242,30 +224,23 @@ impl<G: Guest> Target<G> {
         mode: u32,
         marker: &str,
     ) -> Result<Option<String>, ScheduleError> {
-        Ok(if self.owned(path, group, mode, marker)? {
-            Some(
-                self.guest
-                    .read(path)
-                    .map_err(|_| failed("inspect-artifacts"))?,
-            )
-        } else {
-            None
-        })
-    }
-
-    fn settle(&mut self, timer: &str, enabled: bool) -> bool {
-        if enabled {
-            self.guest.systemctl(&["enable", "--now", timer])
-                && self.guest.unit_state("is-enabled", timer) == "enabled"
-                && self.guest.unit_state("is-active", timer) == "active"
-        } else {
-            self.guest.systemctl(&["disable", "--now", timer])
-                && self.guest.unit_state("is-enabled", timer) == "disabled"
-                && matches!(
-                    self.guest.unit_state("is-active", timer).as_str(),
-                    "inactive" | "failed"
-                )
+        let Some(meta) = self
+            .guest
+            .meta(path)
+            .map_err(|_| failed("inspect-artifacts"))?
+        else {
+            return Ok(None);
+        };
+        if meta.regular
+            && meta.uid == self.uid
+            && meta.gid == group
+            && meta.mode & 0o7777 == mode
+            && let Ok(text) = self.guest.read(path)
+            && text.lines().any(|line| line == marker)
+        {
+            return Ok(Some(text));
         }
+        Err(ScheduleError::ArtifactConflict {})
     }
 
     fn restore(&mut self, paths: &Paths, previous: &Previous, group: u32) -> bool {
@@ -311,16 +286,8 @@ impl<G: Guest> Target<G> {
     pub fn install(&mut self, input: &Intent) -> Result<(), ScheduleError> {
         let paths = self.paths(&input.id)?;
         input.context.validate()?;
-        if !self
-            .guest
-            .runnable(&input.context.user, &input.context.working_directory)
-        {
-            return Err(ScheduleError::TargetUnavailable {});
-        }
-        let group = self
-            .guest
-            .group_id(&input.context.group)
-            .ok_or_else(|| failed("schedule-group"))?;
+        let preparation = self.guest.prepare(input, &paths.timer_unit)?;
+        let group = preparation.group;
         let artifacts = spec::render(input, &paths)?;
         let (unit_marker, script_marker) =
             (spec::unit_marker(&input.id), spec::script_marker(&input.id));
@@ -329,55 +296,45 @@ impl<G: Guest> Target<G> {
             script: self.previous_file(&paths.script, group, 0o750, &script_marker)?,
             service: self.previous_file(&paths.service, gid, 0o644, &unit_marker)?,
             timer: self.previous_file(&paths.timer, gid, 0o644, &unit_marker)?,
-            enabled: self.guest.unit_state("is-enabled", &paths.timer_unit) == "enabled",
-            active: self.guest.unit_state("is-active", &paths.timer_unit) == "active",
+            enabled: preparation.enabled,
+            active: preparation.active,
         };
-        if !self.guest.analyze(&["calendar", &input.calendar]) {
+        if !preparation.calendar_valid {
             return Err(ScheduleError::CalendarInvalid {});
         }
         self.shared_orbit_directory()?;
         let candidates = self.candidates();
+        let script = format!("{candidates}/{}.sh", input.id);
         let service = format!("{candidates}/{}", paths.service_unit);
         let timer = format!("{candidates}/{}", paths.timer_unit);
         let result = (|| -> Result<(), ScheduleError> {
-            for directory in [self.scripts(), candidates.clone()] {
+            for (directory, mode) in [(self.scripts(), 0o755), (candidates, 0o700)] {
                 self.guest
                     .make_dirs(&directory)
                     .map_err(|_| failed("install"))?;
                 self.guest
-                    .chmod(&directory, 0o755)
+                    .chmod(&directory, mode)
                     .map_err(|_| failed("install"))?;
             }
-            let (uid, gid) = (self.uid, self.gid);
-            self.guest
-                .write(&service, &artifacts.service, uid, gid, 0o644)
-                .map_err(|_| failed("install"))?;
-            self.guest
-                .write(&timer, &artifacts.timer, uid, gid, 0o644)
-                .map_err(|_| failed("install"))?;
-            self.guest
-                .systemctl(&["disable", "--now", &paths.timer_unit]);
-            self.guest
-                .write(&paths.script, &artifacts.script, uid, group, 0o750)
-                .map_err(|_| failed("install"))?;
-            if !self.guest.analyze(&["verify", &service, &timer]) {
-                return Err(failed("verify"));
+            for (path, contents, gid, mode) in [
+                (&script, &artifacts.script, group, 0o750),
+                (&service, &artifacts.service, self.gid, 0o644),
+                (&timer, &artifacts.timer, self.gid, 0o644),
+            ] {
+                self.guest
+                    .stage(path, contents, self.uid, gid, mode)
+                    .map_err(|_| failed("install"))?;
             }
-            self.guest
-                .rename(&service, &paths.service)
-                .map_err(|_| failed("install"))?;
-            self.guest
-                .rename(&timer, &paths.timer)
-                .map_err(|_| failed("install"))?;
-            if !self.guest.systemctl(&["daemon-reload"])
-                || !self.settle(&paths.timer_unit, input.desired == Desired::Enabled)
-            {
-                return Err(failed("install"));
-            }
-            Ok(())
+            self.guest.publish(Publication {
+                paths: &paths,
+                script: &script,
+                service: &service,
+                timer: &timer,
+                enabled: input.desired == Desired::Enabled,
+            })
         })();
         if result.is_err() {
-            for candidate in [&service, &timer] {
+            for candidate in [&script, &service, &timer] {
                 let _ = self.guest.remove(candidate);
             }
             if !self.restore(&paths, &previous, group) {
@@ -401,7 +358,7 @@ impl<G: Guest> Target<G> {
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), ScheduleError> {
         let paths = self.paths(id)?;
         self.require_timer(&paths, id)?;
-        if self.settle(&paths.timer_unit, enabled) {
+        if self.guest.settle(&paths.timer_unit, enabled) {
             Ok(())
         } else {
             Err(failed(if enabled { "enable" } else { "disable" }))
@@ -727,20 +684,16 @@ fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, 
     })
 }
 
-/// The timer's state after a change.
-fn timer_state<G: Guest>(t: &mut Target<G>, paths: &Paths) -> Value {
-    json!({
-        "service": paths.service_unit,
-        "timer": paths.timer_unit,
-        "enabled": t.guest.unit_state("is-enabled", &paths.timer_unit) == "enabled",
-        "active": t.guest.unit_state("is-active", &paths.timer_unit) == "active",
-    })
+/// The timer state verified by the publication or enable operation.
+fn timer_state(paths: &Paths, enabled: bool) -> Value {
+    json!({"service": paths.service_unit, "timer": paths.timer_unit, "enabled": enabled, "active": enabled})
 }
 
 fn create<G: Guest>(t: &mut Target<G>, path: &str, d: &Definition) -> Result<Value, ScheduleError> {
-    t.install(&intent(path, d)?)?;
+    let input = intent(path, d)?;
+    t.install(&input)?;
     let paths = t.paths(&d.schedule_id)?;
-    Ok(timer_state(t, &paths))
+    Ok(timer_state(&paths, input.desired == Desired::Enabled))
 }
 
 /// Params [`CreateParams`]. Answers `{service, timer, enabled, active}`.
@@ -767,7 +720,7 @@ fn set_enabled_action(ctx: &Context, params: &Value, enabled: bool) -> Result<Va
     let run = |t: &mut Target<Container>| -> Result<Value, ScheduleError> {
         t.set_enabled(&p.schedule_id, enabled)?;
         let paths = t.paths(&p.schedule_id)?;
-        Ok(timer_state(t, &paths))
+        Ok(timer_state(&paths, enabled))
     };
     run(t).map_err(|e| e.to_string())
 }
