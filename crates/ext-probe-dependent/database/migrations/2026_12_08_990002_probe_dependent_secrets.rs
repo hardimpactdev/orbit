@@ -1,6 +1,6 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub(crate) async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(
         "CREATE TABLE probe_dependent_secrets (
             id INTEGER PRIMARY KEY,

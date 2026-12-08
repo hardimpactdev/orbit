@@ -4,7 +4,7 @@ use axum::{Extension as RequestExtension, Json};
 use futures::future::BoxFuture;
 use laravel::{
     container::Inject,
-    db::{AnyConnection, Migrations},
+    db::{Connection, Migrations},
 };
 use orbit_extension::{
     Api, Caller, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, Refusal, Registry,
@@ -16,6 +16,8 @@ use serde_json::{Map, Value, json};
 /// The probe's switch slug.
 pub const SLUG: &str = "probe";
 const SETTING: &str = "probe_setting";
+
+laravel::db::migrations!(fn probe_migrations = "database/migrations");
 
 #[derive(Debug)]
 struct Probe;
@@ -48,7 +50,7 @@ impl Extension for Probe {
     }
 
     fn migrations(&self) -> Migrations {
-        laravel::db::migrations!("database/migrations")
+        probe_migrations()
     }
 
     fn encrypted_tables(&self) -> &'static [EncryptedTable] {
@@ -167,7 +169,7 @@ async fn describe_caller(host: &dyn Host, caller: Caller) -> HostResult<Value> {
     Ok(json!({"data": {"node": node.name, "online": node.online}}))
 }
 
-async fn database() -> HostResult<AnyConnection> {
+async fn database() -> HostResult<Connection> {
     laravel::container::resolve::<dyn Host>()
         .await
         .map_err(database_error)?

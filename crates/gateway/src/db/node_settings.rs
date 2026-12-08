@@ -1,6 +1,6 @@
 //! What `node:update` writes: a node's name, platform and WireGuard public key.
 
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 
 use super::{Result, sql};
 use crate::realtime::{self, Record};

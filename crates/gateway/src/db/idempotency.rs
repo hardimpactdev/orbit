@@ -5,7 +5,7 @@
 //! expire and survive Gateway restarts.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -88,7 +88,7 @@ pub struct NewRecord<'a> {
     pub operation_id: Uuid,
 }
 
-fn row(r: &AnyRow) -> Result<Record> {
+fn row(r: &Row) -> Result<Record> {
     let op_id: String = r.try_get(5)?;
     let operation_id = op_id
         .parse()

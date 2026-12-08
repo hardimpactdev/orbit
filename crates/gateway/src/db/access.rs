@@ -143,7 +143,7 @@ pub(crate) async fn remove_node_grants(node: &str) -> Result<()> {
 
 /// The nodes `node` holds a grant to (`can_access`) and the nodes that hold one to it (`accessible_by`), by name.
 pub async fn grants_of(node: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let names = |rows: Vec<laravel::db::AnyRow>| -> Result<Vec<String>> {
+    let names = |rows: Vec<laravel::db::Row>| -> Result<Vec<String>> {
         rows.iter().map(|r| r.try_get(0)).collect()
     };
     let can = sql("SELECT serving FROM node_access WHERE consumer = ?1 ORDER BY serving")?

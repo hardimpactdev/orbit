@@ -4,7 +4,7 @@
 //! no view serializes them.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 
 use super::{Encrypted, Result, encrypt, sql, time, ts};
 use serde::Serialize;
@@ -27,7 +27,7 @@ pub struct Server {
     pub updated_at: DateTime<Utc>,
 }
 
-fn server_row(r: &AnyRow) -> Result<Server> {
+fn server_row(r: &Row) -> Result<Server> {
     Ok(Server {
         id: r.try_get(0)?,
         slug: r.try_get(1)?,
@@ -329,7 +329,7 @@ pub struct Database {
     pub test_processes: Option<i64>,
 }
 
-fn database_row(r: &AnyRow) -> Result<Database> {
+fn database_row(r: &Row) -> Result<Database> {
     Ok(Database {
         id: r.try_get(0)?,
         slug: r.try_get(1)?,
@@ -895,7 +895,7 @@ pub struct TestLease {
     pub expires_at: DateTime<Utc>,
 }
 
-fn test_lease_row(r: &AnyRow) -> Result<TestLease> {
+fn test_lease_row(r: &Row) -> Result<TestLease> {
     Ok(TestLease {
         id: r.try_get(0)?,
         connection_id: r.try_get(1)?,

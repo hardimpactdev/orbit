@@ -370,7 +370,7 @@ macro_rules! process_deleted_returning {
 pub(crate) use process_deleted_returning;
 
 /// `process.deleted` for each row a delete with [`process_deleted_returning`] returned. Returns how many went.
-pub async fn processes_deleted_rows(rows: &[laravel::db::AnyRow]) -> db::Result<usize> {
+pub async fn processes_deleted_rows(rows: &[laravel::db::Row]) -> db::Result<usize> {
     for r in rows {
         let id: i64 = r.try_get(0)?;
         queue(

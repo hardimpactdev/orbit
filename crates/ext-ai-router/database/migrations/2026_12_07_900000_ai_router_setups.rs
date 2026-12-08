@@ -1,8 +1,8 @@
 //! One fleet-wide AI Router setup, with `CLIProxyAPI` credentials encrypted by `APP_KEY`.
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub(crate) async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(
         "CREATE TABLE ai_router_setups (
             id             INTEGER PRIMARY KEY CHECK (id = 1),

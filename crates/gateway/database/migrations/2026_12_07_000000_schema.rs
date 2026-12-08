@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 const NAME: &str = "2026_12_07_000000_schema";
 
@@ -630,7 +630,7 @@ const SCHEMA: &[&str] = &[
     r#"CREATE UNIQUE INDEX processes_instance_name ON processes (instance_id, name) WHERE instance_id IS NOT NULL AND NOT (status = 'creating' AND project_copy = 1)"#,
 ];
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let recorded = tx
         .query("SELECT 1 FROM migrations WHERE migration = ?1")
         .bind(NAME)
@@ -654,7 +654,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 
 /// Adds Cluster records to both new Gateways and databases with the schema already recorded.
-async fn ensure_clusters(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn ensure_clusters(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let has_lan_ip = tx
         .query("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'lan_ip'")
         .scalar::<i64>()
@@ -699,7 +699,7 @@ async fn ensure_clusters(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 
 /// Adds the failure code to an existing Operation record without interpreting its diagnostic text.
-async fn ensure_operation_error_code(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn ensure_operation_error_code(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let installed = tx
         .query("SELECT 1 FROM pragma_table_info('operations') WHERE name = 'error_code'")
         .scalar::<i64>()
@@ -719,7 +719,7 @@ async fn ensure_operation_error_code(tx: &mut AnyTransaction<'_>) -> laravel::Re
 }
 
 /// Adds the release journal to fresh and already migrated Gateways.
-async fn ensure_gateway_releases(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn ensure_gateway_releases(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(
         "CREATE TABLE IF NOT EXISTS gateway_releases (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -749,7 +749,7 @@ async fn ensure_gateway_releases(tx: &mut AnyTransaction<'_>) -> laravel::Result
 }
 
 /// Installs the consumer foreign key in the collapsed schema, including databases that already recorded it.
-async fn ensure_conn_held_sessions(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn ensure_conn_held_sessions(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let installed = tx
         .query("SELECT 1 FROM pragma_foreign_key_list('conn_held_sessions') WHERE \"from\" = 'consumer'")
         .scalar::<i64>()
@@ -801,7 +801,7 @@ async fn ensure_conn_held_sessions(tx: &mut AnyTransaction<'_>) -> laravel::Resu
 }
 
 /// Already-adopted databases also contain rows written before input rules were enforced.
-async fn ensure_audit_scrub(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn ensure_audit_scrub(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     use crate::api::audit;
     use serde_json::Value;
 
@@ -858,7 +858,7 @@ async fn ensure_audit_scrub(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> 
     Ok(())
 }
 
-async fn ensure_node_access(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn ensure_node_access(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // All access schema changes and the backfill commit together. This column marks completion.
     let installed = tx
         .query("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'wireguard_ip'")
@@ -924,7 +924,7 @@ async fn ensure_node_access(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> 
 
 /// Takes a database the earlier chain built as this schema: answers whether it did. A fresh database has no `nodes`
 /// table and is not adopted.
-async fn adopt(tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
+async fn adopt(tx: &mut Transaction<'_>) -> laravel::Result<bool> {
     let built: Option<i64> = tx
         .query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nodes'")
         .scalar()

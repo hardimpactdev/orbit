@@ -2,7 +2,7 @@
 //! (`conn_held_sessions`).
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::{Deserialize, Serialize};
 
 use super::{Encrypted, Result, encrypt, sql, ts};
@@ -20,7 +20,7 @@ pub struct Environment {
     pub environment_id: Option<String>,
 }
 
-fn environment(r: &AnyRow) -> Result<Environment> {
+fn environment(r: &Row) -> Result<Environment> {
     Ok(Environment {
         instance_id: r.try_get(0)?,
         node: r.try_get(1)?,
@@ -169,7 +169,7 @@ pub struct Held {
     pub token: Option<String>,
 }
 
-fn held(r: &AnyRow) -> Result<Held> {
+fn held(r: &Row) -> Result<Held> {
     Ok(Held {
         id: r.try_get(0)?,
         instance_id: r.try_get(1)?,

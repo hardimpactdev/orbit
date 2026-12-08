@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -43,7 +43,7 @@ pub(crate) struct Record {
 const SELECT: &str = "SELECT id, operation_id, sha, trigger, previous, restore_from, outcome,
     snapshot, error_code, message, created_at, updated_at FROM gateway_releases";
 
-fn row(row: &AnyRow) -> Result<Record> {
+fn row(row: &Row) -> Result<Record> {
     let invalid = |field| laravel::Error::msg(format!("invalid stored Gateway release {field}"));
     Ok(Record {
         id: row.try_get(0)?,
@@ -104,8 +104,8 @@ pub(crate) async fn admit(node: &str, input: Admission<'_>) -> Result<(db::Opera
     Ok((op, record))
 }
 
-fn sql(query: String) -> Result<laravel::db::AnyQuery<'static>> {
-    Ok(laravel::db::default_connection()?.query(laravel::db::sqlx::AssertSqlSafe(query)))
+fn sql(query: String) -> Result<laravel::db::Query<'static>> {
+    Ok(laravel::db::default_connection()?.query(laravel::db::AssertSqlSafe(query)))
 }
 
 pub(crate) async fn active() -> Result<bool> {

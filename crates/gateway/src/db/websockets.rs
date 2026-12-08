@@ -2,7 +2,7 @@
 //! every app change advances (Orbit's `websocket_registry` and `websocket_apps`).
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 
 use super::{Encrypted, Result, encrypt, sql, time, ts};
 use serde::Serialize;
@@ -29,7 +29,7 @@ pub struct App {
     pub revision: i64,
 }
 
-fn row(r: &AnyRow) -> Result<App> {
+fn row(r: &Row) -> Result<App> {
     Ok(App {
         id: r.try_get(0)?,
         name: r.try_get(1)?,
@@ -290,7 +290,7 @@ pub struct NodeRecord {
     pub applied_at: DateTime<Utc>,
 }
 
-fn node_row(r: &AnyRow) -> Result<NodeRecord> {
+fn node_row(r: &Row) -> Result<NodeRecord> {
     Ok(NodeRecord {
         node: r.try_get(0)?,
         epoch: r.try_get(1)?,

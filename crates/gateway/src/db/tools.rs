@@ -2,7 +2,7 @@
 //! encrypted `auth` column and never leaves this module except as the agent's input.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -91,7 +91,7 @@ macro_rules! tool_select {
     };
 }
 
-fn tool_row(r: &AnyRow) -> Result<Tool> {
+fn tool_row(r: &Row) -> Result<Tool> {
     let release: Option<String> = r.try_get(7)?;
     Ok(Tool {
         id: r.try_get(0)?,
@@ -443,7 +443,7 @@ macro_rules! repository_select {
     };
 }
 
-fn repository_row(r: &AnyRow) -> Result<AptRepository> {
+fn repository_row(r: &Row) -> Result<AptRepository> {
     Ok(AptRepository {
         id: r.try_get(0)?,
         node: r.try_get(1)?,

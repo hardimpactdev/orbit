@@ -1,7 +1,7 @@
 //! Projects and their project processes.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 
 use super::{Result, encrypt, json, secret_map, sql, time, ts};
 use serde::Serialize;
@@ -29,7 +29,7 @@ pub struct Project {
     pub updated_at: DateTime<Utc>,
 }
 
-fn project_row(r: &AnyRow) -> Result<Project> {
+fn project_row(r: &Row) -> Result<Project> {
     Ok(Project {
         id: r.try_get(0)?,
         name: r.try_get(1)?,
@@ -223,7 +223,7 @@ pub struct ProjectProcess {
     pub spec: Map<String, Value>,
 }
 
-fn process_row(r: &AnyRow) -> Result<ProjectProcess> {
+fn process_row(r: &Row) -> Result<ProjectProcess> {
     Ok(ProjectProcess {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,

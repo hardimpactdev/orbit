@@ -1,7 +1,7 @@
 //! Processes: running units on a node, each owned by an Instance or by the node itself.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 
 use super::{Result, encrypt, secret_map, sql, time, ts};
 use crate::realtime::{self, Record};
@@ -46,7 +46,7 @@ pub struct NewProcess {
     pub desired_state: String,
 }
 
-fn row(r: &AnyRow) -> Result<Process> {
+fn row(r: &Row) -> Result<Process> {
     Ok(Process {
         id: r.try_get(0)?,
         node: r.try_get(1)?,

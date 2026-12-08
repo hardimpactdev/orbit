@@ -3,7 +3,7 @@
 //! one. Rows hold no command output and no secret.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -77,7 +77,7 @@ macro_rules! columns {
     };
 }
 
-fn row(r: &AnyRow) -> Result<Deployment> {
+fn row(r: &Row) -> Result<Deployment> {
     Ok(Deployment {
         id: r.try_get(0)?,
         instance_id: r.try_get(1)?,

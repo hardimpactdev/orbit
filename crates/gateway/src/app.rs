@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::Application;
-use laravel::config::{Env, database::ConnectionConfig, logging::LogLevel};
-use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
+use laravel::config::{
+    Env,
+    database::{ConnectionConfig, SqliteJournalMode, SqliteOptions, SqliteSynchronous},
+    logging::LogLevel,
+};
 use laravel::foundation::{ApplicationBuilder, StartupError};
 use laravel::http::middleware::{
     ConvertEmptyStringsToNull, HandleCors, SpoofMethods, TrimStrings, TrustHosts,
@@ -14,6 +17,12 @@ use laravel::http::middleware::{
 
 use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, presence};
 
+laravel::db::migrations!(fn gateway_migrations = "database/migrations");
+
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Laravel registers the migration in a private module and startup reuses it for databases that already recorded it"
+)]
 #[path = "../database/migrations/2026_12_07_000000_schema.rs"]
 mod schema_migration;
 
@@ -42,7 +51,7 @@ pub fn listen_address(listen: &str) -> anyhow::Result<(String, u16)> {
 /// one rusqlite connection, and a transaction never waits on another writer.
 pub(crate) fn sqlite(path: &str) -> ConnectionConfig {
     ConnectionConfig::sqlite(
-        SqliteConnectOptions::new()
+        SqliteOptions::new()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -52,12 +61,8 @@ pub(crate) fn sqlite(path: &str) -> ConnectionConfig {
     .max_connections(1)
 }
 
-#[expect(
-    clippy::duplicate_mod,
-    reason = "Laravel registers the migration in a private module and startup reuses it for databases that already recorded it"
-)]
 fn migrations() -> laravel::db::Migrations {
-    let mut migrations = laravel::db::migrations!("database/migrations");
+    let mut migrations = gateway_migrations();
     migrations.add(crate::extensions::registry().migrations());
     migrations
 }
@@ -482,6 +487,8 @@ pub fn testing_on_changed(
 
 #[cfg(test)]
 mod tests {
+    use laravel_database::db::migrations::MigrationsInternals as _;
+
     use super::*;
 
     #[test]

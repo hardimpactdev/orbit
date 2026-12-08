@@ -1,7 +1,7 @@
 //! Routes: a domain a node's Caddy serves, with what it forwards to.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 
 use super::{Result, sql, time, ts};
 use crate::realtime::{self, Record};
@@ -28,7 +28,7 @@ pub struct Route {
     pub updated_at: DateTime<Utc>,
 }
 
-fn row(r: &AnyRow) -> Result<Route> {
+fn row(r: &Row) -> Result<Route> {
     Ok(Route {
         id: r.try_get(0)?,
         domain: r.try_get(1)?,

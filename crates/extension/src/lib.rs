@@ -18,7 +18,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use laravel::db::{AnyTransaction, Migrations};
+use laravel::db::{Migrations, Transaction};
 
 mod api;
 pub use api::{Api, Operation};
@@ -173,7 +173,7 @@ pub trait Extension: Send + Sync + 'static {
     /// An unreadable value or failed write aborts the Gateway's entire rotation transaction.
     fn rotate_keys<'a>(
         &'a self,
-        tx: &'a mut AnyTransaction<'_>,
+        tx: &'a mut Transaction<'_>,
     ) -> BoxFuture<'a, Result<usize, KeyRotationError>> {
         Box::pin(async move {
             let mut written = 0;

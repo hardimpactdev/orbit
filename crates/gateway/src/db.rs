@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use laravel::crypt::Encryptable;
 pub use laravel::crypt::Encrypted;
-use laravel::db::{AnyQuery, AnyRow};
+use laravel::db::{Query, Row};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -42,7 +42,7 @@ pub type Result<T> = laravel::Result<T>;
 #[allow(clippy::disallowed_methods)]
 pub(crate) async fn transaction<T, F>(callback: F) -> Result<T>
 where
-    F: AsyncFnOnce(&mut laravel::db::AnyTransaction<'_>) -> Result<T>,
+    F: AsyncFnOnce(&mut laravel::db::Transaction<'_>) -> Result<T>,
 {
     crate::locks::IN_TRANSACTION
         .scope((), laravel::db::transaction(callback))
@@ -50,7 +50,7 @@ where
 }
 
 /// A query with SQLite's own `?N` placeholders on the default connection.
-pub(crate) fn sql(sql: &'static str) -> Result<AnyQuery<'static>> {
+pub(crate) fn sql(sql: &'static str) -> Result<Query<'static>> {
     Ok(laravel::db::default_connection()?.query(sql))
 }
 
@@ -59,11 +59,11 @@ pub(crate) fn ts(t: DateTime<Utc>) -> String {
     t.format("%F %T%.f%:z").to_string()
 }
 
-pub(crate) fn time(r: &AnyRow, i: usize) -> Result<DateTime<Utc>> {
+pub(crate) fn time(r: &Row, i: usize) -> Result<DateTime<Utc>> {
     parse_time(&r.try_get::<String>(i)?)
 }
 
-pub(crate) fn opt_time(r: &AnyRow, i: usize) -> Result<Option<DateTime<Utc>>> {
+pub(crate) fn opt_time(r: &Row, i: usize) -> Result<Option<DateTime<Utc>>> {
     r.try_get::<Option<String>>(i)?
         .map(|s| parse_time(&s))
         .transpose()
@@ -77,7 +77,7 @@ pub(crate) fn parse_time(s: &str) -> Result<DateTime<Utc>> {
 }
 
 /// A JSON text column.
-pub(crate) fn json<T: serde::de::DeserializeOwned>(r: &AnyRow, i: usize) -> Result<T> {
+pub(crate) fn json<T: serde::de::DeserializeOwned>(r: &Row, i: usize) -> Result<T> {
     serde_json::from_str(&r.try_get::<String>(i)?)
         .map_err(|e| laravel::Error::msg(format!("stored JSON in column {i}: {e}")))
 }
@@ -88,10 +88,7 @@ pub async fn encrypt<T: Encryptable>(plain: T) -> Result<Encrypted<T>> {
 }
 
 /// An encrypted JSON object column, such as a Process spec with its environment values.
-pub(crate) fn secret_map(
-    r: &AnyRow,
-    i: usize,
-) -> Result<serde_json::Map<String, serde_json::Value>> {
+pub(crate) fn secret_map(r: &Row, i: usize) -> Result<serde_json::Map<String, serde_json::Value>> {
     match r.try_get::<Encrypted<serde_json::Value>>(i)?.into_inner() {
         serde_json::Value::Object(map) => Ok(map),
         _ => Err(laravel::Error::msg(format!(
@@ -312,7 +309,7 @@ pub async fn record_version(name: &str, version: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-fn node_row(r: &AnyRow) -> Result<Node> {
+fn node_row(r: &Row) -> Result<Node> {
     Ok(Node {
         name: r.try_get(0)?,
         host: r.try_get(1)?,
@@ -447,7 +444,7 @@ pub async fn node_seal_key(name: &str) -> Result<Option<Option<String>>> {
 
 // ---- roles ----
 
-fn role_row(r: &AnyRow) -> Result<Role> {
+fn role_row(r: &Row) -> Result<Role> {
     Ok(Role {
         role: r.try_get(0)?,
         status: r.try_get(1)?,
@@ -799,7 +796,7 @@ pub async fn operation_step(operation: Uuid, step: &str) -> Result<Option<Operat
 }
 
 /// Returns (rowid, operation); the rowid orders operations and backs list cursors.
-fn operation_row(r: &AnyRow) -> Result<(i64, Operation)> {
+fn operation_row(r: &Row) -> Result<(i64, Operation)> {
     let json = |s: String| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s));
     let id: String = r.try_get(1)?;
     Ok((

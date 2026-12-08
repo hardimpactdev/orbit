@@ -2,7 +2,7 @@
 //! drift last read from the node.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::Serialize;
 
 use super::{Result, opt_time, sql, time, ts};
@@ -61,7 +61,7 @@ macro_rules! select {
     };
 }
 
-fn row(r: &AnyRow) -> Result<Rule> {
+fn row(r: &Row) -> Result<Rule> {
     Ok(Rule {
         id: r.try_get(0)?,
         node: r.try_get(1)?,

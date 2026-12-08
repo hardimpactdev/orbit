@@ -2,7 +2,7 @@
 //! `activity_list.rs`, `activity_http.rs` and `read_audit.rs`, on an Omega `activities` table.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -79,7 +79,7 @@ impl Activity {
     }
 }
 
-fn activity_row(r: &AnyRow) -> Result<Activity> {
+fn activity_row(r: &Row) -> Result<Activity> {
     let properties: String = r.try_get(14)?;
     Ok(Activity {
         id: r.try_get(0)?,

@@ -1,7 +1,7 @@
 //! Stored Clusters and their exclusive node memberships.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::Serialize;
 
 use super::{Result, json, sql, time, ts};
@@ -83,7 +83,7 @@ async fn read(id: Option<i64>) -> Result<Vec<Cluster>> {
     .collect()
 }
 
-fn row(row: &AnyRow) -> Result<Cluster> {
+fn row(row: &Row) -> Result<Cluster> {
     let tld: Option<String> = row.try_get(2)?;
     let upstream: Option<String> = row.try_get(7)?;
     let old_orbit = upstream.zip(tld.as_ref()).map(|(upstream, tld)| OldOrbit {

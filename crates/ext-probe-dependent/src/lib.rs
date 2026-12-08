@@ -7,6 +7,8 @@ use orbit_extension::{EncryptedColumn, EncryptedTable, Extension, Registry};
 /// The switch slug.
 pub const SLUG: &str = "probe-dependent";
 
+laravel::db::migrations!(fn probe_dependent_migrations = "database/migrations");
+
 #[derive(Debug)]
 struct ProbeDependent;
 
@@ -24,7 +26,7 @@ impl Extension for ProbeDependent {
     }
 
     fn migrations(&self) -> Migrations {
-        laravel::db::migrations!("database/migrations")
+        probe_dependent_migrations()
     }
 
     fn encrypted_tables(&self) -> &'static [EncryptedTable] {

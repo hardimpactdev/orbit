@@ -9,9 +9,9 @@ version = "0.1.0"
 
 [workspace.dependencies]
 anyhow = "1"
-laravel-rust = { version = "=0.1.4", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
 # The migrator laravel-rust's `migrate` command uses; the Gateway migrates when it starts.
-laravel-database = { package = "laravel-rust-database", version = "=0.1.4", default-features = false }
+laravel-database = { package = "laravel-rust-database", version = "=0.3.0", default-features = false }
 async-nats = "0.53"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }

@@ -2,7 +2,7 @@
 //! and a Project schedule's spec, which holds the command, is too.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -71,7 +71,7 @@ macro_rules! select {
     };
 }
 
-fn row(r: &AnyRow) -> Result<Schedule> {
+fn row(r: &Row) -> Result<Schedule> {
     Ok(Schedule {
         id: r.try_get(0)?,
         instance_id: r.try_get(1)?,
@@ -295,7 +295,7 @@ impl ProjectScheduleSpec {
     }
 }
 
-fn project_schedule_row(r: &AnyRow) -> Result<ProjectSchedule> {
+fn project_schedule_row(r: &Row) -> Result<ProjectSchedule> {
     Ok(ProjectSchedule {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,

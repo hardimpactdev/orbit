@@ -2,7 +2,7 @@ use std::fmt;
 
 use laravel::{
     crypt::{Encryptable, Encrypted},
-    db::{AnyTransaction, sqlx::AssertSqlSafe},
+    db::{AssertSqlSafe, Transaction},
     model::FillValue,
 };
 use serde_json::Value;
@@ -40,10 +40,7 @@ impl EncryptedTable {
     /// # Errors
     ///
     /// Returns a redacted error if a value cannot be read, decrypted, or rewritten.
-    pub async fn rotate_keys(
-        &self,
-        tx: &mut AnyTransaction<'_>,
-    ) -> Result<usize, KeyRotationError> {
+    pub async fn rotate_keys(&self, tx: &mut Transaction<'_>) -> Result<usize, KeyRotationError> {
         let mut written = 0;
         for column in self.columns {
             written += match column {
@@ -56,7 +53,7 @@ impl EncryptedTable {
 
     async fn rotate_column<T: Encryptable>(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         column: &'static str,
     ) -> Result<usize, KeyRotationError> {
         let error = |action| KeyRotationError {
@@ -130,9 +127,12 @@ impl std::error::Error for KeyRotationError {}
 mod tests {
     use laravel::{
         Application,
-        config::{Env, database::ConnectionConfig},
+        config::{
+            Env,
+            database::{ConnectionConfig, SqliteOptions},
+        },
         crypt::{Cipher, Encrypter, encrypt_string},
-        db::{self, sqlx::sqlite::SqliteConnectOptions},
+        db,
     };
 
     use super::*;
@@ -171,9 +171,8 @@ mod tests {
                 ("APP_PREVIOUS_KEYS", old),
             ]))
             .with_config(|config, _| {
-                let database =
-                    ConnectionConfig::sqlite(SqliteConnectOptions::new().in_memory(true))
-                        .max_connections(1);
+                let database = ConnectionConfig::sqlite(SqliteOptions::new().in_memory(true))
+                    .max_connections(1);
                 config.database.add_connection("primary", database);
                 config.database.default = "primary".into();
             })

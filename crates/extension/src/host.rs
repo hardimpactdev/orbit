@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
 
 use futures::future::BoxFuture;
-use laravel::db::AnyConnection;
+use laravel::db::Connection;
 use orbit_proto::HealthCheck;
 use uuid::Uuid;
 
@@ -304,7 +304,7 @@ pub trait Host: Send + Sync + 'static {
     /// # Errors
     ///
     /// Returns a refusal if the Gateway database is unavailable.
-    fn database(&self) -> HostResult<AnyConnection>;
+    fn database(&self) -> HostResult<Connection>;
     /// The Gateway's NATS client for extension-owned subjects and KV.
     ///
     /// # Errors

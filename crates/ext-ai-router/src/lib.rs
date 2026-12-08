@@ -7,6 +7,8 @@ use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, Registry}
 
 const SLUG: &str = "ai-router";
 
+laravel::db::migrations!(fn ai_router_migrations = "database/migrations");
+
 #[derive(Debug)]
 struct AiRouter;
 
@@ -25,7 +27,7 @@ impl Extension for AiRouter {
     }
 
     fn migrations(&self) -> Migrations {
-        laravel::db::migrations!("database/migrations")
+        ai_router_migrations()
     }
 
     fn encrypted_tables(&self) -> &'static [EncryptedTable] {

@@ -2,7 +2,7 @@
 //! the last installation list read from GitHub, and at most one pending registration.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::{Deserialize, Serialize};
 
 use super::{Encrypted, Result, encrypt, opt_time, sql, time, ts};
@@ -83,7 +83,7 @@ pub enum RepositorySelection {
 
 const APP_COLUMNS: &str = "SELECT app_id, slug, name, owner, owner_type, url, private_key, webhook_secret, installations, observed_at FROM github_app WHERE id = 1";
 
-fn app_row(r: &AnyRow) -> Result<App> {
+fn app_row(r: &Row) -> Result<App> {
     let installations = r
         .try_get::<Option<String>>(8)?
         .map(|text| {

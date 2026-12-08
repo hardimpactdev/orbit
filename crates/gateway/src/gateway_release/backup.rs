@@ -4,10 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use laravel::db::sqlx::{
-    self, Connection as _, SqliteConnection, SqliteTransaction,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode},
-};
+use rusqlite::{Connection, OpenFlags, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -85,26 +82,32 @@ fn original_path(database: &Path, operation: Uuid) -> PathBuf {
     database.with_file_name(format!(".orbit-release-{operation}.db"))
 }
 
-fn options(path: &Path) -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
-        .filename(path)
-        .busy_timeout(Duration::from_secs(5))
+fn open_database(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(conn)
 }
 
 async fn close_wal(path: &Path) -> Result<()> {
-    // Switching to DELETE checkpoints SQLite and refuses if a different process still holds the database.
-    let mut conn =
-        SqliteConnection::connect_with(&options(path).journal_mode(SqliteJournalMode::Delete))
-            .await?;
-    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-        .fetch_one(&mut conn)
-        .await?;
-    ensure!(
-        mode == "delete",
-        "SQLite did not checkpoint the stopped Gateway database"
-    );
-    conn.close().await?;
-    Ok(())
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        // Switching to DELETE checkpoints SQLite and refuses if a different process still holds the database.
+        let conn = open_database(&path)?;
+        let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+        ensure!(
+            mode == "delete",
+            "SQLite did not checkpoint the stopped Gateway database"
+        );
+        conn.close().map_err(|(_, err)| err)?;
+        Ok(())
+    })
+    .await?
 }
 
 /// Called only with the Gateway unit stopped. Stage the restore on the database filesystem
@@ -116,9 +119,12 @@ pub(super) async fn restore(database: &Path, source: &Path, operation: Uuid) -> 
         .context("missing Gateway database directory")?;
     let staged = tempfile::NamedTempFile::new_in(parent)?;
     tokio::fs::copy(source.join(DATABASE), staged.path()).await?;
-    let mut conn = SqliteConnection::connect_with(&options(staged.path())).await?;
-    copy_releases(&mut conn, database).await?;
-    conn.close().await?;
+    let live = database.to_owned();
+    let staged = tokio::task::spawn_blocking(move || {
+        copy_releases(staged.path(), &live)?;
+        Ok::<_, anyhow::Error>(staged)
+    })
+    .await??;
     staged.as_file().sync_all()?;
 
     fs::hard_link(database, original_path(database, operation))?;
@@ -128,26 +134,25 @@ pub(super) async fn restore(database: &Path, source: &Path, operation: Uuid) -> 
     Ok(())
 }
 
-async fn copy_releases(conn: &mut SqliteConnection, database: &Path) -> Result<()> {
+fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
     let source = database.to_str().context("invalid Gateway database path")?;
     // The source is stopped and SQLite already checkpointed it. A read-only URI also prevents
     // this connection from accidentally writing into it during the copy.
     let source = reqwest::Url::from_file_path(source)
         .map_err(|()| anyhow::anyhow!("invalid Gateway database URI"))?;
-    sqlx::query("ATTACH DATABASE ? AS live")
-        .bind(format!("{source}?mode=ro"))
-        .execute(&mut *conn)
-        .await?;
-    let mut tx = conn.begin().await?;
-    replace_release_records(&mut tx).await?;
-    tx.commit().await?;
+    let mut conn = open_database(staged)?;
+    conn.execute("ATTACH DATABASE ? AS live", [format!("{source}?mode=ro")])?;
+    let tx = conn.transaction()?;
+    replace_release_records(&tx)?;
+    tx.commit()?;
+    conn.close().map_err(|(_, err)| err)?;
     Ok(())
 }
 
-async fn replace_release_records(tx: &mut SqliteTransaction<'_>) -> Result<()> {
+fn replace_release_records(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     // The snapshot includes the old release job that took it. Only the live release history
     // and its idempotency keys should survive a restore. Do not replay old, in-flight jobs.
-    sqlx::raw_sql(
+    tx.execute_batch(
         "DELETE FROM gateway_releases;
          DELETE FROM operation_progress WHERE operation_id IN (SELECT id FROM operations WHERE kind = 'gateway.release');
          DELETE FROM operations WHERE kind = 'gateway.release';
@@ -168,9 +173,6 @@ async fn replace_release_records(tx: &mut SqliteTransaction<'_>) -> Result<()> {
            SELECT caller, scope, key, fingerprint, secret_verifier, operation_id, created_at
            FROM live.operation_idempotency_keys WHERE scope = 'gateway.release';",
     )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 /// Restores the exactly quiesced database after a failed explicit restore. The same hard link
@@ -250,12 +252,12 @@ mod tests {
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        let mut backup = SqliteConnection::connect_with(&options(&target.join(DATABASE)))
-            .await
-            .unwrap();
-        let data: Vec<i64> = sqlx::query_scalar("SELECT n FROM sample")
-            .fetch_all(&mut backup)
-            .await
+        let backup = open_database(&target.join(DATABASE)).unwrap();
+        let mut query = backup.prepare("SELECT n FROM sample").unwrap();
+        let data: Vec<i64> = query
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(data, [42]);
     }
@@ -320,45 +322,44 @@ mod tests {
         drop(app);
 
         restore(&path, &target, operation).await.unwrap();
-        let mut db = SqliteConnection::connect_with(&options(&path))
-            .await
-            .unwrap();
-        let sample: i64 = sqlx::query_scalar("SELECT n FROM sample")
-            .fetch_one(&mut db)
-            .await
+        let db = open_database(&path).unwrap();
+        let sample: i64 = db
+            .query_row("SELECT n FROM sample", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sample, 1);
-        let (id, status, outcome): (String, String, String) = sqlx::query_as(
-            "SELECT operation_id, status, outcome FROM gateway_releases JOIN operations ON operation_id = operations.id WHERE outcome = 'queued'"
-        ).fetch_one(&mut db).await.unwrap();
+        let (id, status, outcome): (String, String, String) = db.query_row(
+            "SELECT operation_id, status, outcome FROM gateway_releases JOIN operations ON operation_id = operations.id WHERE outcome = 'queued'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
         assert_eq!(id, operation.to_string());
         assert_eq!(status, "running");
         assert_eq!(outcome, "queued");
-        let stale: (String, String) =
-            sqlx::query_as("SELECT status, error_code FROM operations WHERE kind = 'node.add'")
-                .fetch_one(&mut db)
-                .await
-                .unwrap();
+        let stale: (String, String) = db
+            .query_row(
+                "SELECT status, error_code FROM operations WHERE kind = 'node.add'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(stale.0, "failed");
         assert_eq!(stale.1, "operation.interrupted_by_database_restore");
-        let (operation_code, release_code): (String, String) = sqlx::query_as(
-            "SELECT operations.error_code, gateway_releases.error_code FROM gateway_releases
+        let (operation_code, release_code): (String, String) = db
+            .query_row(
+                "SELECT operations.error_code, gateway_releases.error_code FROM gateway_releases
              JOIN operations ON operation_id = operations.id WHERE outcome = 'failed'",
-        )
-        .fetch_one(&mut db)
-        .await
-        .unwrap();
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(operation_code, "gateway.release_prepare_failed");
         assert_eq!(release_code, operation_code);
-        db.close().await.unwrap();
+        db.close().unwrap();
 
         undo_restore(&path, operation).await.unwrap();
-        let mut db = SqliteConnection::connect_with(&options(&path))
-            .await
-            .unwrap();
-        let sample: i64 = sqlx::query_scalar("SELECT n FROM sample")
-            .fetch_one(&mut db)
-            .await
+        let db = open_database(&path).unwrap();
+        let sample: i64 = db
+            .query_row("SELECT n FROM sample", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sample, 2);
     }

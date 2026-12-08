@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
-use laravel::db::AnyConnection;
+use laravel::db::Connection;
 use orbit_extension::{
     DatabaseConnection, DockerProcess, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
     OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal, RouteCreate, RouteFacts,
@@ -58,7 +58,7 @@ fn outside_transaction() -> HostResult<()> {
 }
 
 impl Host for GatewayHost {
-    fn database(&self) -> HostResult<AnyConnection> {
+    fn database(&self) -> HostResult<Connection> {
         laravel::db::default_connection().map_err(db_error)
     }
 

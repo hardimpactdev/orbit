@@ -1,7 +1,7 @@
 //! Instances and their Projects' setup steps.
 
 use chrono::{DateTime, Utc};
-use laravel::db::AnyRow;
+use laravel::db::Row;
 
 use super::{Encrypted, Result, encrypt, sql, time, ts};
 use crate::realtime::{self, Record};
@@ -116,7 +116,7 @@ macro_rules! columns {
 }
 
 /// An Instance row without its environment; [`load`] reads that from `instance_environment`.
-fn row(r: &AnyRow) -> Result<Instance> {
+fn row(r: &Row) -> Result<Instance> {
     Ok(Instance {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,
@@ -161,7 +161,7 @@ fn row(r: &AnyRow) -> Result<Instance> {
 }
 
 /// The Instance with its `.env` values.
-async fn load(r: &AnyRow) -> Result<Instance> {
+async fn load(r: &Row) -> Result<Instance> {
     let mut i = row(r)?;
     i.environment = environment(i.id).await?;
     Ok(i)

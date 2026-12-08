@@ -1,7 +1,7 @@
 //! A Project's dev deploy steps and teardown steps, each an ordered list. Commands are secrets: they are stored
 //! encrypted and never logged.
 
-use laravel::db::AnyRow;
+use laravel::db::Row;
 use serde::Serialize;
 
 use super::{Encrypted, Result, encrypt, json, sql};
@@ -44,7 +44,7 @@ pub mod phase {
     pub const AFTER: &str = "after_activation";
 }
 
-fn command(r: &AnyRow, i: usize) -> Result<String> {
+fn command(r: &Row, i: usize) -> Result<String> {
     Ok(r.try_get::<Encrypted<String>>(i)?.into_inner())
 }
 
