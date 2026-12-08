@@ -18,7 +18,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use laravel::db::{Migrations, Transaction};
+use laravel::{
+    container::Registrar,
+    db::{Migrations, Transaction},
+};
 
 mod api;
 pub use api::{Api, Operation};
@@ -147,6 +150,15 @@ pub trait Extension: Send + Sync + 'static {
     /// The disable hook. It runs after the switch turns off and must be safe to repeat. Disabling is not teardown:
     /// the extension's data stays.
     fn disable(&self) -> BoxFuture<'_, Result<(), Refusal>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Registers application-local services used by this extension.
+    fn services(&self, _services: &mut Registrar) {}
+
+    /// Reconciles background work against the committed switch. The Gateway calls this at boot
+    /// for enabled extensions and after switch changes, outside the switch transaction.
+    fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

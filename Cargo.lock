@@ -3165,10 +3165,18 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "axum",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
  "laravel-rust",
+ "laravel-rust-core",
  "orbit-extension",
+ "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "url",
 ]
 
@@ -4509,7 +4517,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4669,6 +4677,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

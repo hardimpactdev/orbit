@@ -1,9 +1,18 @@
 //! AI Router setup and its Gateway-owned snapshot storage.
 
+mod aliases;
+mod collector;
+mod grpc;
 mod lifecycle;
+mod quota;
+mod runtime;
+mod snapshot;
 
-use laravel::db::Migrations;
-use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, Registry};
+use futures::future::BoxFuture;
+use laravel::{container::Registrar, db::Migrations};
+use orbit_extension::{
+    Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, Registry,
+};
 
 const SLUG: &str = "ai-router";
 
@@ -24,6 +33,22 @@ impl Extension for AiRouter {
     fn routes(&self, route: &mut Api<'_>) {
         route.post("ai-router:setup", "/ai-router", lifecycle::setup);
         route.delete("ai-router:destroy", "/ai-router", lifecycle::destroy);
+    }
+
+    fn services(&self, services: &mut Registrar) {
+        services.instance(runtime::Collector::default());
+    }
+
+    fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async {
+            let host = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(lifecycle::database_error)?;
+            let collector = laravel::resolve::<runtime::Collector>()
+                .await
+                .map_err(lifecycle::database_error)?;
+            collector.reconcile(&*host).await
+        })
     }
 
     fn migrations(&self) -> Migrations {

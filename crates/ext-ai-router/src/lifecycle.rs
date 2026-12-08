@@ -10,7 +10,8 @@ use orbit_extension::{Host, HostResult, Refusal};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-const SNAPSHOT_BUCKET: &str = "orbit_ai_router_snapshot";
+use crate::{runtime::Collector, snapshot::BUCKET};
+
 const LOCK_KEY: &str = "setup";
 const MAX_FIELD_LENGTH: usize = 512;
 
@@ -95,7 +96,11 @@ fn status(host: &dyn Host, state: SetupState) -> Json<SetupResponse> {
     })
 }
 
-pub(super) async fn setup(host: Inject<dyn Host>, body: Bytes) -> HostResult<Json<SetupResponse>> {
+pub(super) async fn setup(
+    host: Inject<dyn Host>,
+    collector: Inject<Collector>,
+    body: Bytes,
+) -> HostResult<Json<SetupResponse>> {
     let input = SetupInput::parse(&body)?;
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
     let db = host.database()?;
@@ -108,7 +113,7 @@ pub(super) async fn setup(host: Inject<dyn Host>, body: Bytes) -> HostResult<Jso
     // With the same config, JetStream create also succeeds for an existing bucket and keeps its entries.
     jetstream::new(host.nats()?)
         .create_key_value(jetstream::kv::Config {
-            bucket: SNAPSHOT_BUCKET.to_owned(),
+            bucket: BUCKET.to_owned(),
             ..Default::default()
         })
         .await
@@ -127,10 +132,14 @@ pub(super) async fn setup(host: Inject<dyn Host>, body: Bytes) -> HostResult<Jso
     .await
     .map_err(database_error)?;
 
+    collector.reconcile(&*host).await?;
     Ok(status(&*host, SetupState::Configured))
 }
 
-pub(super) async fn destroy(host: Inject<dyn Host>) -> HostResult<Json<SetupResponse>> {
+pub(super) async fn destroy(
+    host: Inject<dyn Host>,
+    collector: Inject<Collector>,
+) -> HostResult<Json<SetupResponse>> {
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
     if let Some(dependent) = host.enabled_dependents(super::SLUG).await?.first() {
         return Err(Refusal::conflict(
@@ -138,23 +147,28 @@ pub(super) async fn destroy(host: Inject<dyn Host>) -> HostResult<Json<SetupResp
             format!("The {dependent} extension needs ai-router. Disable it first."),
         ));
     }
-    let db = host.database()?;
+    let result = collector.while_stopped(remove(&*host)).await;
+    if result.is_err() {
+        // A failed destroy can leave the setup configured. Resume it if the switch is still on.
+        let _ = collector.reconcile(&*host).await;
+    }
+    result?;
+    Ok(status(&*host, SetupState::Removed))
+}
 
+async fn remove(host: &dyn Host) -> HostResult<()> {
     // Clean up even without a row, in case a prior setup stopped after JetStream created the bucket.
-    match jetstream::new(host.nats()?)
-        .delete_key_value(SNAPSHOT_BUCKET)
-        .await
-    {
+    match jetstream::new(host.nats()?).delete_key_value(BUCKET).await {
         Ok(result) if result.success => (),
         Err(error) if bucket_missing(&error) => (),
         _ => return Err(snapshot_unavailable()),
     }
-
-    db.query("DELETE FROM ai_router_setups WHERE id = 1")
+    host.database()?
+        .query("DELETE FROM ai_router_setups WHERE id = 1")
         .statement()
         .await
         .map_err(database_error)?;
-    Ok(status(&*host, SetupState::Removed))
+    Ok(())
 }
 
 async fn encrypt(plain: String) -> HostResult<Encrypted<String>> {
@@ -163,7 +177,7 @@ async fn encrypt(plain: String) -> HostResult<Encrypted<String>> {
         .map_err(database_error)
 }
 
-fn database_error(_: laravel::Error) -> Refusal {
+pub(crate) fn database_error(_: laravel::Error) -> Refusal {
     Refusal::new(
         500,
         "internal",

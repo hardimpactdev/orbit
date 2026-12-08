@@ -4,15 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The AI Router extension and its CLIProxyAPI setup."
+description = "The AI Router extension and its in-process CLIProxyAPI collector."
 
 [dependencies]
 orbit-extension = { path = "../extension" }
 async-nats.workspace = true
 axum.workspace = true
+base64 = "0.22"
+chrono.workspace = true
+futures.workspace = true
+laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
 laravel-rust.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider"] }
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing.workspace = true
 url = "2"
 
 [lints]

@@ -79,15 +79,33 @@ pub async fn list() -> ApiResult<Value> {
 
 /// `extension:enable`: refuses while a dependency is off, runs the enable check, then turns the switch on.
 pub async fn enable(slug: &str) -> ApiResult<Value> {
-    transaction(async || registry().enable(slug, &Store).await.map_err(refusal)).await?;
+    transaction(async || {
+        registry().enable(slug, &Store).await.map_err(refusal)?;
+        reconcile_after_commit(slug).await
+    })
+    .await?;
     Ok(json!({"name": slug, "enabled": true}))
 }
 
 /// `extension:disable`: refuses while an enabled extension depends on it, turns the switch off, then runs the disable
 /// hook. The extension's data stays.
 pub async fn disable(slug: &str) -> ApiResult<Value> {
-    transaction(async || registry().disable(slug, &Store).await.map_err(refusal)).await?;
+    transaction(async || {
+        registry().disable(slug, &Store).await.map_err(refusal)?;
+        reconcile_after_commit(slug).await
+    })
+    .await?;
     Ok(json!({"name": slug, "enabled": false}))
+}
+
+async fn reconcile_after_commit(slug: &str) -> ApiResult<()> {
+    let slug = slug.to_owned();
+    laravel::db::after_commit(move || async move {
+        crate::extensions::reconcile_runtime(&slug).await;
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }
 
 fn refusal(error: SwitchError<laravel::Error>) -> ApiError {

@@ -208,6 +208,194 @@ async fn ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
     .await;
 }
 
+#[tokio::test]
+async fn ai_router_collector_publishes_refreshes_and_cancels() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+        time::Duration,
+    };
+
+    use axum::{
+        Json, Router,
+        body::{Body, Bytes},
+        extract::{Query, State},
+        http::HeaderMap,
+        response::{IntoResponse, Response},
+        routing::{get, post},
+    };
+    use futures::{StreamExt as _, stream};
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time::timeout,
+    };
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    const KEY: &str = "fixture-management-secret";
+    const CLIENT: &str = "fixture-client-secret";
+    const TOKEN: &str = "fixture-oauth-secret";
+
+    #[derive(Clone)]
+    struct Mock {
+        block: Arc<AtomicBool>,
+        used: Arc<AtomicU64>,
+        blocked: mpsc::UnboundedSender<oneshot::Receiver<()>>,
+    }
+
+    fn authorized(headers: &HeaderMap) {
+        assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+    }
+
+    async fn auth_files(State(mock): State<Mock>, headers: HeaderMap) -> Response {
+        authorized(&headers);
+        if mock.block.load(Ordering::SeqCst) {
+            let (closed, observe) = oneshot::channel();
+            mock.blocked.send(observe).unwrap();
+            return Body::from_stream(stream::once(async move {
+                let _closed = closed;
+                std::future::pending::<Result<Bytes, std::convert::Infallible>>().await
+            }))
+            .into_response();
+        }
+        Json(json!({"files": [{
+            "name": "nick codex.json", "auth_index": "codex-1", "provider": "OpenAI",
+            "email": "nick@example.test", "access_token": TOKEN, "status_message": TOKEN,
+            "id_token": {"chatgpt_account_id": "codex-upstream", "private": TOKEN}
+        }]}))
+        .into_response()
+    }
+
+    async fn models(
+        headers: HeaderMap,
+        Query(query): Query<std::collections::BTreeMap<String, String>>,
+    ) -> Json<Value> {
+        authorized(&headers);
+        assert_eq!(query["name"], "nick codex.json");
+        Json(json!({"models": [{"id": "gpt-5.2", "owned_by": "OpenAI", "key": TOKEN}]}))
+    }
+
+    async fn quota(
+        State(mock): State<Mock>,
+        headers: HeaderMap,
+        Json(call): Json<Value>,
+    ) -> Json<Value> {
+        authorized(&headers);
+        assert_eq!(call["auth_index"], "codex-1");
+        assert_eq!(call["header"]["Authorization"], "Bearer $TOKEN$");
+        assert_eq!(call["header"]["ChatGPT-Account-Id"], "codex-upstream");
+        assert_eq!(call["url"], "https://chatgpt.com/backend-api/wham/usage");
+        Json(
+            json!({"status_code": 200, "body": json!({"rate_limit": {"primary_window": {
+            "limit_window_seconds": 18_000, "used_percent": mock.used.load(Ordering::SeqCst)
+        }}, "token": TOKEN}).to_string()}),
+        )
+    }
+
+    let Some(server) = crate::nats_auth::tests::Live::boot().await else {
+        return;
+    };
+    let (blocked, mut requests) = mpsc::unbounded_channel();
+    let mock = Mock {
+        block: Arc::default(),
+        used: Arc::new(AtomicU64::new(25)),
+        blocked,
+    };
+    let router = Router::new()
+        .route("/proxy/v0/management/auth-files", get(auth_files))
+        .route("/proxy/v0/management/auth-files/models", get(models))
+        .route("/proxy/v0/management/api-call", post(quota))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let input = json!({
+        "cliproxy_url": format!("http://{}/proxy", listener.local_addr().unwrap()),
+        "cliproxy_management_key": KEY,
+        "cliproxy_client_key": CLIENT,
+    });
+    let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let js = async_nats::jetstream::new(server.gateway.clone());
+    let nats = server.gateway.clone();
+    let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
+    app.scope(async || {
+        let s = state(&app).await;
+        let setup = async || {
+            let (status, body) = call(&s, Method::POST, AI_ROUTER_PATH, Some(input.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        };
+        assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+        setup().await;
+        let bucket = js.get_key_value(AI_ROUTER_BUCKET).await.unwrap();
+        let mut updates = bucket.watch_with_history("snapshot").await.unwrap();
+        let mut snapshot = async || {
+            let entry = timeout(LIMIT, updates.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let raw = std::str::from_utf8(&entry.value).unwrap();
+            for secret in [KEY, CLIENT, TOKEN, "codex-upstream"] {
+                assert!(!raw.contains(secret));
+            }
+            serde_json::from_slice::<Value>(&entry.value).unwrap()
+        };
+        let first = snapshot().await;
+        assert_eq!(first["accounts"][0]["id"], "codex-1");
+        assert_eq!(first["accounts"][0]["windows"][0]["used_percent"], 25.);
+        assert_eq!(first["providers"][0]["provider"], "codex");
+        assert_eq!(
+            first["models"],
+            json!([{"id": "gpt-5.2", "provider": "codex"}])
+        );
+        assert_eq!(first["offered"], json!({"codex": ["gpt-5.2"]}));
+        assert!(first["collected_at"].is_string());
+
+        mock.used.store(60, Ordering::SeqCst);
+        setup().await; // Same config, so this must wake the existing worker between ticks.
+        let second = snapshot().await;
+        assert_eq!(second["accounts"][0]["windows"][0]["used_percent"], 60.);
+
+        mock.block.store(true, Ordering::SeqCst);
+        setup().await;
+        let superseded = timeout(LIMIT, requests.recv()).await.unwrap().unwrap();
+        setup().await;
+        assert!(
+            timeout(LIMIT, superseded).await.unwrap().is_err(),
+            "setup preempts the preceding refresh"
+        );
+        let disabled = timeout(LIMIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            timeout(LIMIT, switch(&s, "ai-router", "disable"))
+                .await
+                .unwrap()
+                .0,
+            StatusCode::OK
+        );
+        assert!(
+            timeout(LIMIT, disabled).await.unwrap().is_err(),
+            "disable cancels the HTTP response"
+        );
+        let retained = bucket.get("snapshot").await.unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&retained).unwrap(), second);
+
+        // Enabling with persisted setup starts a fresh worker without another setup call.
+        assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
+        let destroyed = timeout(LIMIT, requests.recv()).await.unwrap().unwrap();
+        let (status, body) = timeout(LIMIT, call(&s, Method::DELETE, AI_ROUTER_PATH, None))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            timeout(LIMIT, destroyed).await.unwrap().is_err(),
+            "destroy cancels the HTTP response"
+        );
+        assert!(js.get_key_value(AI_ROUTER_BUCKET).await.is_err());
+    })
+    .await;
+    upstream.abort();
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn the_list_shows_every_extension_and_a_new_install_starts_with_all_off(app: Application) {
     let s = state(&app).await;

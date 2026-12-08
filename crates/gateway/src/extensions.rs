@@ -13,6 +13,14 @@ pub fn registry() -> &'static Registry {
     &REGISTRY
 }
 
+pub async fn reconcile_runtime(slug: &str) {
+    if let Some(extension) = registry().find(slug)
+        && let Err(error) = extension.reconcile_runtime().await
+    {
+        tracing::warn!(extension = slug, code = %error.code, "extension runtime could not be reconciled");
+    }
+}
+
 fn compose() -> Registry {
     let mut registry = Registry::new();
     orbit_ext_ai_router::register(&mut registry);

@@ -281,6 +281,10 @@ impl Host for GatewayHost {
             })
     }
 
+    fn extension_enabled<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move { db::extensions::is_enabled(slug).await.map_err(db_error) })
+    }
+
     fn enabled_dependents<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>> {
         Box::pin(async move {
             let enabled = db::extensions::enabled().await.map_err(db_error)?;

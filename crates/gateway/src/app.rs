@@ -100,6 +100,9 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
         })
         .with_migrations(migrations())
         .with_services(|services| {
+            for extension in crate::extensions::registry().iter() {
+                extension.services(services);
+            }
             services.singleton_as(|app| async move {
                 let state = app.resolve::<AppState>().await?;
                 Ok(Arc::new(crate::extension_host::GatewayHost::new(state))
@@ -228,6 +231,9 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 crate::access::record_serving(serving).await?;
             }
             let state = app.resolve::<AppState>().await?;
+            for slug in crate::db::extensions::enabled().await? {
+                crate::extensions::reconcile_runtime(&slug).await;
+            }
             // Agents can request a snapshot as soon as the auth callout admits them.
             let requests = crate::websocket_apps::start(&state)
                 .await

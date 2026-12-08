@@ -356,6 +356,8 @@ pub trait Host: Send + Sync + 'static {
     ///
     /// Returns `extension.busy` if another caller holds the key.
     fn try_lock(&self, extension: &'static str, key: &str) -> HostResult<HostLock>;
+    /// Whether an extension's switch is on.
+    fn extension_enabled<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<bool>>;
     /// The enabled extensions that depend on the named extension.
     fn enabled_dependents<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Vec<String>>>;
     /// Queues a validated client event for the current transaction's commit.
