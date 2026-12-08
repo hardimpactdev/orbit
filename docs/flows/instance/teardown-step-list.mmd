@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/teardown-step-list.mmd
   %% command: instance:teardown-step:list
   %% kind: instance.teardown_step.list
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: reads ordered steps with encrypted commands from project_teardown_steps without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,12 +12,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: instance:teardown-step:list<br/>GET /api/v1/projects/{project}/teardown-steps
   %%> Request:
-  %%> - `GET /api/v1/projects/{project}/teardown-steps` with a bearer token
+  %%> - `GET /api/v1/projects/{project}/teardown-steps`
   %%> - path parameter: `project` (slug)
   %%> - MCP: `tools/call instance-teardown-step-list`
-  Note over G: Authenticate<br/>bearer token
+  Note over G: Authenticate<br/>WireGuard peer
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   G->>D: Load Project and teardown steps<br/>projects · project_teardown_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found` if absent)
@@ -29,7 +28,7 @@ sequenceDiagram
     D-->>G: Ordered teardown steps
     G-->>C: 200 OK<br/>data[]
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, or `500 internal`
   end

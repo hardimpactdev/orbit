@@ -12,12 +12,11 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Show the GitHub App<br/>GET /api/v1/github/app
   %%> Request:
-  %%> - `GET /api/v1/github/app` with bearer token
+  %%> - `GET /api/v1/github/app`
   %%> - MCP: `tools/call github-app-show` (read-only)
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and access checks (403)
-  Note over G: Authenticate<br/>Authorization bearer
+  Note over G: Authenticate<br/>WireGuard peer
   %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   %%> - records `github:app:show` in Activity (read-sampled on success)
   alt allowed
     G->>D: Read stored App or registration<br/>github_app · github_app_registration
@@ -30,6 +29,6 @@ sequenceDiagram
     %%> - no GitHub API call, no node contact, no Operation, no NATS order
     %% deviation: returns { "data": ... } without meta wrapper and 404 github.app_missing when unconfigured — standard single-record API envelope
     G-->>C: 200 App or 404 missing<br/>registered · pending · app_missing
-  else unauthorized
-    G--xC: Error reply<br/>401 unauthorized
+  else peer refused
+    G--xC: Error reply<br/>403 peer.identity_unknown · node_access.required
   end

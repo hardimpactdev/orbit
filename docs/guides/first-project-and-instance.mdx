@@ -7,7 +7,7 @@ This guide takes a Git repository from zero to a running development copy on an 
 
 ## Before you start
 
-- A running Orbit Gateway (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`, or a coding agent connected to Orbit's MCP server.
+- A running Orbit Gateway reachable from an authorized WireGuard node (examples below use `https://gateway.orbit`), or a coding agent connected to Orbit's MCP server.
 - An online node with an active `app-dev` role (see [Add a node](/guides/add-a-node)). The examples below target a node named `app-dev`.
 
 <Steps>
@@ -16,7 +16,6 @@ This guide takes a Git repository from zero to a running development copy on an 
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/projects" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{
         "slug": "acme",
@@ -59,7 +58,6 @@ This guide takes a Git repository from zero to a running development copy on an 
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/projects/acme/processes" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{
         "name": "queue",
@@ -96,7 +94,6 @@ This guide takes a Git repository from zero to a running development copy on an 
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/instances" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{
         "project": "acme",
@@ -137,8 +134,7 @@ This guide takes a Git repository from zero to a running development copy on an 
     Poll [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) after `poll_after_seconds` until `status` is `succeeded` or `failed`. While running, `data.progress` lists each phase as the node reports it (`container`, `checkout`, `environment`, `steps`, `processes`, `start`, `seed`).
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/operations/7f3a1c8e-9b2d-4e5a-8c1f-6a2b3c4d5e6f" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+    curl -sS "https://gateway.orbit/api/v1/operations/7f3a1c8e-9b2d-4e5a-8c1f-6a2b3c4d5e6f"
     ```
 
     See [Follow an Operation](/guides/follow-an-operation) for handling polling intervals, progress phases, and error states.
@@ -146,8 +142,7 @@ This guide takes a Git repository from zero to a running development copy on an 
     Once the Operation succeeds, inspect the Instance by its numeric `id` (`1`) with [`instance:show`](/api/instance/show) (MCP tool: `instance-show`):
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/instances/1" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+    curl -sS "https://gateway.orbit/api/v1/instances/1"
     ```
 
     Response (`200 OK`):
@@ -191,7 +186,6 @@ This guide takes a Git repository from zero to a running development copy on an 
 
     ```bash
     curl -sS -X PUT "https://gateway.orbit/api/v1/instances/1/database-connections/acme-dev" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{}'
     ```
@@ -224,8 +218,7 @@ This guide takes a Git repository from zero to a running development copy on an 
     **Attach a websocket app** with [`instance:websocket:add`](/api/instance/websocket-add) (MCP tool: `instance-websocket-add`, no request body):
 
     ```bash
-    curl -sS -X PUT "https://gateway.orbit/api/v1/instances/1/websocket-apps/acme" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+    curl -sS -X PUT "https://gateway.orbit/api/v1/instances/1/websocket-apps/acme"
     ```
 
     Response (`202 Accepted` with an `instance.websocket_add` Operation):

@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/teardown-step-destroy.mmd
   %% command: instance:teardown-step:destroy
   %% kind: instance.teardown_step.destroy
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: returns 404 teardown_step.not_found for missing steps without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,12 +12,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: instance:teardown-step:destroy<br/>DELETE /api/v1/projects/{project}/teardown-steps/{step}
   %%> Request:
-  %%> - `DELETE /api/v1/projects/{project}/teardown-steps/{step}` with a bearer token
+  %%> - `DELETE /api/v1/projects/{project}/teardown-steps/{step}`
   %%> - path parameters: `project` (slug), `step` (name)
   %%> - MCP: `tools/call instance-teardown-step-destroy`
-  Note over G: Authenticate<br/>bearer token
+  Note over G: Authenticate<br/>WireGuard peer
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   G->>D: Load Project and current steps<br/>projects · project_teardown_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found`) and finds the step by `name` (`404 teardown_step.not_found`) in one transaction
@@ -31,7 +30,7 @@ sequenceDiagram
     D-->>G: Deleted
     G-->>C: 200 OK<br/>data (deleted step)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `404 teardown_step.not_found`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `404 teardown_step.not_found`, or `500 internal`
   end

@@ -7,7 +7,7 @@ description: "List a Project's schedules, without their commands."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the Gateway database and returns `200 OK` with no node contact and no Operation. Project schedules are ordered by `name`. Each item's `spec` leaves `command` out; use [`project:schedule:show`](/api/project-schedule/show) to read the command.
 - **Query parameters** (unknown parameters are refused with `422 validation_failed`):
   - `limit`: optional integer from `1` to `200` (default `50`).
@@ -20,7 +20,6 @@ description: "List a Project's schedules, without their commands."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `schedule-definitions` path and `project:schedule-definition:list` command to `project:schedule:list` (`GET /api/v1/projects/{project}/schedules`).
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Removed the PHP/Rust proxy contrast from the chart notes; list items omit `spec.command` and paginate with `limit` and `cursor`.
 </Accordion>
 
@@ -28,7 +27,7 @@ description: "List a Project's schedules, without their commands."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `422` | `validation_failed` | `limit` or `cursor` is invalid, or an unknown query parameter was sent. |
 | `500` | `internal` | Internal database error. |

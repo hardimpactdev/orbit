@@ -7,7 +7,7 @@ description: "Delete a Project schedule."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Deletes the Project schedule record from the Gateway database and returns `200 OK` with the deleted record (including `spec.command`). Makes no node contact and starts no Operation. Schedules already recorded from it stay on their Instances with `project_schedule_id` set to `null`.
 - **Response fields**: `id` (UUID), `project_id`, `name`, `environments`, and `spec` with `command`, `calendar`, and `timeout_seconds`.
 
@@ -17,7 +17,6 @@ description: "Delete a Project schedule."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `schedule-definitions` path and `project:schedule-definition:destroy` command to `project:schedule:destroy` (`DELETE /api/v1/projects/{project}/schedules/{schedule}`).
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -25,6 +24,6 @@ description: "Delete a Project schedule."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
 | `500` | `internal` | Internal database error. |

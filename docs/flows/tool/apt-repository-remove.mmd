@@ -16,11 +16,11 @@ sequenceDiagram
   %%> - MCP: `tools/call tool-apt-repository-remove`
   Note over GW: Validate and record<br/>repository: removing · tool.apt_repository_remove
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and positive integer `repository` (`422 validation_failed`)
+  %%> - WireGuard peer identity and node access (`403`) and positive integer `repository` (`422 validation_failed`)
   %%> - the repository exists (`404 not_found`) and no Tool uses it (`409 tool.repository_in_use`)
   %%> - no other Operation holds the node (`409 node.busy`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted

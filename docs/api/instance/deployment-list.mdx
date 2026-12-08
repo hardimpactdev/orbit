@@ -8,13 +8,12 @@ description: "List an Instance's recorded deploys and rollbacks, newest first."
 Lists the deployment history the Gateway recorded for an Instance, newest first. Each [`instance:deploy`](/api/instance/deploy) and [`instance:rollback`](/api/instance/rollback) writes a row when its Operation starts and updates it when it finishes. Contacts no node and starts no Operation.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" \
-  https://gateway.example/api/v1/instances/14/deployments
+curl  https://gateway.example/api/v1/instances/14/deployments
 ```
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Retention**: Keeps the 50 newest finished deployments and every running deployment per Instance. Rows store no command output and no secrets.
 - **Fields**: Each item includes `id`, `instance_id`, `operation`, `kind` (`deploy` or `rollback`), `release` (first 12 hex digits of `commit`), `branch`, `commit`, `from_commit`, `started_at`, `finished_at`, `duration_seconds`, `status` (`running`, `succeeded`, or `failed`), `failed_step`, `error_code`, `selected_release` (12-char release verified serving at the end), `triggered_by` (`manual` or `automatic`), and `best_effort_steps`. Use [`instance:deployment:show`](/api/instance/deployment-show) to read the per-phase `events` list.
 
@@ -23,7 +22,6 @@ curl -H "Authorization: Bearer $TOKEN" \
 <div className="flow-at" data-chart="instance/deployment-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Returns the 50 newest finished runs plus every running one, newest first, omitting `events` (returned by `instance:deployment:show`); removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -31,6 +29,6 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `500` | `internal` | Internal database error. |

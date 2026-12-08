@@ -17,7 +17,7 @@ sequenceDiagram
   %%> - service names such as `smtp` as the port
   Note over GW: Validate, record the rule
   %%> Requirements:
-  %%> - the bearer token (`401 unauthorized`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
+  %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
   %%> - the port and source are valid (`422 validation_failed`); the Gateway sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
   %%> - no other firewall change runs on the node; the Gateway holds one per node (`409 operation.target_busy`)
   %%> - a deny includes no protected port, whatever its source and protocol: ports derived from Gateway config and node settings (SSH, WireGuard, gateway ports, role ports, database server ports) (`422 firewall_rule.protected_port`), so a deny never cuts the node off

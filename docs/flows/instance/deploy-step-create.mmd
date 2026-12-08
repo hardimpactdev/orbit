@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deploy-step-create.mmd
   %% command: instance:deploy-step:create
   %% kind: instance.deploy_step.create
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: enforces production cloning/active guard (409 deployment_config.unavailable), 32-step and 3600 s total timeout budget, encrypted command storage, and same-phase before/after placement without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,11 +12,11 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Add a deploy step<br/>POST /api/v1/instances/{instance}/deploy-steps
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/deploy-steps` with a bearer token
+  %%> - `POST /api/v1/instances/{instance}/deploy-steps`
   %%> - body: `name`, `command`, optional `phase` (`before_activation` default or `after_activation`), `timeout_seconds` (`1` to `900`, default `300`), `required` (`true` default), `before` or `after`
-  Note over G: Authenticate, check Instance, and validate<br/>bearer token · unique name · phase · budget
+  Note over G: Authenticate, check Instance, and validate<br/>WireGuard peer · unique name · phase · budget
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`), numeric Instance ID (`404 not_found`), production Instance `creating` or `active` with branch (`409 deployment_config.unavailable`)
+  %%> - WireGuard peer identity and node access (`403`), numeric Instance ID (`404 not_found`), production Instance `creating` or `active` with branch (`409 deployment_config.unavailable`)
   %%> - validates `name`, `command` (1 to 16 KiB, non-blank, no NUL), `phase`, `timeout_seconds` (`1` to `900`), mutually exclusive same-phase `before`/`after`, max 32 steps, max 3,600 s total (`422 validation.failed`)
   alt allowed
     G->>D: Insert step in phase order<br/>instance_deploy_steps (encrypted command)
@@ -28,5 +27,5 @@ sequenceDiagram
     D-->>G: Saved
     G-->>C: 201 Created<br/>data (DeployStep)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
   end

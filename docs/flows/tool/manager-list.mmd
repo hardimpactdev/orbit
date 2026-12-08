@@ -16,10 +16,10 @@ sequenceDiagram
   %%> - MCP: `tools/call tool-manager-list`
   Note over GW: Authenticate, validate, check node<br/>token · node · online
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`) and only `node` in the query (`422 validation_failed`)
+  %%> - requires WireGuard peer identity and node access (`403`) and only `node` in the query (`422 validation_failed`)
   %%> - the node exists (`404 not_found`) and is online (`503 node.unavailable`)
   alt refused or node offline
-    GW--xC: Error reply<br/>401 · 404 · 422 · 503 · 500
+    GW--xC: Error reply<br/>403 · 404 · 422 · 503 · 500
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else node online

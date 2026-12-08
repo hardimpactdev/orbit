@@ -12,12 +12,11 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Forget the GitHub App<br/>DELETE /api/v1/github/app
   %%> Request:
-  %%> - `DELETE /api/v1/github/app` with bearer token
+  %%> - `DELETE /api/v1/github/app`
   %%> - MCP: `tools/call github-app-destroy`
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and access checks (403); no CLI confirmation prompt
-  Note over G: Authenticate<br/>Authorization bearer
+  Note over G: Authenticate<br/>WireGuard peer
   %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   %%> - records `github:app:destroy` in Activity without secrets
   alt allowed
     G->>D: Delete stored App and registration<br/>github_app · github_app_registration
@@ -31,6 +30,6 @@ sequenceDiagram
     G-->>C: 200 Forgotten App or 404 missing<br/>settings_url · no secrets
     %%> Result:
     %%> - returns the forgotten App's public identity and `settings_url` where the owner can delete it on GitHub, with `installations: []`, `installations_status: "unknown"`, and `observed_at: null`
-  else unauthorized
-    G--xC: Error reply<br/>401 unauthorized
+  else peer refused
+    G--xC: Error reply<br/>403 peer.identity_unknown · node_access.required
   end

@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/setup-step-list.mmd
   %% command: instance:setup-step:list
   %% kind: instance.setup_step.list
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: looks up the Project by slug and returns ordered setup steps with inputs without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,10 +12,10 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: List setup steps<br/>GET /api/v1/projects/{project}/setup-steps
   %%> Request:
-  %%> - `GET /api/v1/projects/{project}/setup-steps` with a bearer token and Project `slug`
-  Note over G: Authenticate request<br/>bearer token
+  %%> - `GET /api/v1/projects/{project}/setup-steps` and Project `slug`
+  Note over G: Authenticate request<br/>WireGuard peer
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   alt allowed
     G->>D: Read the records<br/>projects · project_setup_steps
     %%> What it does:
@@ -29,7 +28,7 @@ sequenceDiagram
     %%> Result:
     %%> - the Project's setup steps in execution order (`name`, `command`, `timeout_seconds`, `inputs`)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, or `500 internal`
   end

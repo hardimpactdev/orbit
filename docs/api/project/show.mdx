@@ -7,7 +7,7 @@ description: "Show one Project by slug."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the Project record from the Gateway database by `slug`. Makes no node contact and starts no Operation.
 - **Instructions**: `instructions` holds the Project's Markdown guidance for its agents, or `null` when it has none.
 
@@ -16,7 +16,6 @@ description: "Show one Project by slug."
 <div className="flow-at" data-chart="project/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Removed the PHP/Rust proxy contrast and derived `task_check`/`merge_check` fields; looks up the Project by `slug` in `orbit-gateway`.
 - Replaced `agent_instructions` (derived from Project Documents) with the Project's stored `instructions` field (Markdown text or `null`).
 </Accordion>
@@ -25,6 +24,6 @@ description: "Show one Project by slug."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `500` | `internal` | Internal database error. |

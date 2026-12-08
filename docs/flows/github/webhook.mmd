@@ -1,13 +1,13 @@
 %% source: hardimpactdev/orbit:main:docs/cli/github/app-sync.mmd
 sequenceDiagram
-  %% deviation: new webhook endpoint (`POST /api/v1/github/webhook`) guarded by `X-Hub-Signature-256` instead of bearer-authenticated `github:app:sync`; reuses the same GitHub installation sync on installation events
+  %% deviation: new webhook endpoint (`POST /api/v1/github/webhook`) guarded by `X-Hub-Signature-256` instead of `github:app:sync`; reuses the same GitHub installation sync on installation events
   %% command: github:webhook
   %% kind: github.webhook
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane GH icon=server pill=target tone=purple
-  %% deviation: GitHub webhook delivery caller replaces CLI / MCP lane — no bearer token, no MCP tool, not recorded in Activity
+  %% deviation: GitHub webhook delivery caller replaces CLI / MCP lane — no WireGuard peer check, no MCP tool, not recorded in Activity
   participant C as GitHub<br/>Webhook delivery
   %% deviation: plain orbit-gateway label replaces Laravel API — plain Orbit naming
   participant GW as Gateway<br/>orbit-gateway
@@ -15,14 +15,14 @@ sequenceDiagram
   C->>GW: Deliver App webhook<br/>POST /api/v1/github/webhook
   %%> Request:
   %%> - `POST /api/v1/github/webhook` with `X-Hub-Signature-256: sha256=<hex>` and `X-GitHub-Event`
-  %%> - no bearer token; not recorded in Activity
+  %%> - no WireGuard peer check; not recorded in Activity
   %% deviation: HMAC-SHA256 verification against stored encrypted webhook_secret (`404 github.webhook_unconfigured`, `401 github.signature_invalid`) replaces Node access check
   Note over GW: Verify signature<br/>HMAC-SHA256 · constant time
   %%> Checks:
   %%> - loads stored App's `webhook_secret` (`404 github.webhook_unconfigured` if no App or no webhook secret is stored)
   %%> - verifies `X-Hub-Signature-256` over the raw request body in constant time (`401 github.signature_invalid`)
   alt missing secret or bad signature
-    GW--xC: Error reply<br/>401 · 404
+    GW--xC: Error reply<br/>403 · 404
     %%> Result:
     %%> - `404 github.webhook_unconfigured` or `401 github.signature_invalid`; does not contact GitHub
   else event is ping

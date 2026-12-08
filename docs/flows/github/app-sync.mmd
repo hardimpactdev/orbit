@@ -13,13 +13,12 @@ sequenceDiagram
   participant GH as GitHub<br/>App installations
   C->>GW: github:app:sync<br/>POST /api/v1/github/app/sync
   %%> Request:
-  %%> - `POST /api/v1/github/app/sync` with bearer token
+  %%> - `POST /api/v1/github/app/sync`
   %%> - MCP: `tools/call github-app-sync`
   %%> - no request body; safe to repeat
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard Node access grant; adds 500 github.key_invalid when stored RSA key cannot sign
-  Note over GW: Authenticate and sign JWT<br/>bearer · RS256 · 9 min
+  Note over GW: Authenticate and sign JWT<br/>WireGuard peer · RS256 · 9 min
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - WireGuard peer identity and node access (`403`)
   %%> - stored GitHub App exists (`404 github.app_missing`)
   %%> - stored RSA key signs a 9-minute RS256 App JWT backdated 1 minute (`500 github.key_invalid` if unusable); key and JWT never leave the Gateway
   GW->>GH: List installations<br/>GET /app/installations?per_page=100

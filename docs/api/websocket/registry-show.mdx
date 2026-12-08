@@ -15,5 +15,5 @@ Returns the registry's current `epoch` and `revision` and the configured Instanc
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `500` | `internal` | Internal database error. |

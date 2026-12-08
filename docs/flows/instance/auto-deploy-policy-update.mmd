@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/auto-deploy-policy-update.mmd
   %% command: instance:auto-deploy:policy:update
   %% kind: instance.auto_deploy.policy.update
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: request body accepts only merge_check (check run name or null) instead of Swamp tick state fields (history_version, route_operation_id, result, commit, head, pause) — the Gateway's own tick maintains tick state directly
   %% deviation: validates GitHub App and github.com repository when merge_check is non-null (409 instance.auto_deploy_gate_unreadable)
   autonumber
@@ -14,11 +13,11 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Update auto-deploy policy<br/>PUT /api/v1/instances/{instance}/auto-deploy/policy
   %%> Request:
-  %%> - `PUT /api/v1/instances/{instance}/auto-deploy/policy` with a bearer token
+  %%> - `PUT /api/v1/instances/{instance}/auto-deploy/policy`
   %%> - body: `{"merge_check": "<check-run-name>" | null}` (unknown fields refused with `422`)
-  Note over G: Authenticate, validate, and check gate<br/>bearer token · merge_check · GitHub App
+  Note over G: Authenticate, validate, and check gate<br/>WireGuard peer · merge_check · GitHub App
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`) and `merge_check` (1 to 255 trimmed non-control chars, or `null`) (`422 validation.failed`)
+  %%> - WireGuard peer identity and node access (`403`) and `merge_check` (1 to 255 trimmed non-control chars, or `null`) (`422 validation.failed`)
   %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
   %%> - when `merge_check` is non-null, Project uses `github_app` on `github.com/` (`409 instance.auto_deploy_gate_unreadable`)
   alt allowed
@@ -30,5 +29,5 @@ sequenceDiagram
     D-->>G: Updated Instance
     G-->>C: 200 Instance<br/>data
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
   end

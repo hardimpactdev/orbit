@@ -14,7 +14,7 @@ sequenceDiagram
   %%> - the node and the rule's id from `firewall-rule:list`
   Note over GW: Validate, mark removing
   %%> Requirements:
-  %%> - the bearer token (`401 unauthorized`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
+  %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
   %%> - the node has a rule with this id (`404 firewall_rule.not_found`); no order is sent otherwise
   %%> - no other firewall change runs on the node (`409 operation.target_busy`); the rule stays as it was
   %%> Result:

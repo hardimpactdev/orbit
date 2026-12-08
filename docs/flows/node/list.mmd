@@ -12,14 +12,13 @@ sequenceDiagram
   C->>GW: node:list<br/>GET /api/v1/nodes
   %%> Request:
   %%> - `GET /api/v1/nodes` with optional `limit` (1 to 200, default 50) and `cursor`
-  %% deviation: bearer token check (401 unauthorized) and cursor/limit validation (422 validation.failed) replace WireGuard shared Node authority (node_access.required) — bearer auth and cursor pagination
-  Note over GW: Check token and query<br/>bearer token · limit · cursor
+  Note over GW: Check token and query<br/>WireGuard peer · limit · cursor
   %%> Requirements:
-  %%> - requires a valid bearer token in `Authorization`
+  %%> - requires a valid WireGuard peer identity
   %%> - `limit` must be 1 to 200 and `cursor` must be valid
   alt caller refused
     %% path: access-refused
-    GW--xC: Unauthorized<br/>401 unauthorized
+    GW--xC: Forbidden<br/>403 peer.identity_unknown · node_access.required
     %%> Result:
     %%> - no records change
   else invalid query

@@ -18,19 +18,18 @@ sequenceDiagram
   %%> - `POST /api/v1/nodes` with `name`, `host`, `ssh_host_fingerprint`, and optional `ssh_port`, `ssh_user`, `ssh_key`, `login_user`, `http_port`, `https_port`, `harden_ssh`, `instance_proxy`, `settings`, and `roles`
   %%> What it does:
   %%> - registers the node, bootstraps `orbit-agent` over pinned SSH, runs `node.setup`, and applies its initial roles
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer/access checks; rejects duplicate names with 409 node.exists instead of re-converging an existing node — bearer auth and separate node:converge
   Note over GW: Validate, record the node<br/>SQLite · roles pending
   %%> Requirements:
-  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
+  %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - required: `name` (1–63 ASCII letters/digits/`-`/`_`), `host` (DNS name or IP), `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`), `instance_proxy` (`http://<host>:<port>`), `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `mailpit_smtp_port`, `mailpit_ui_port`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
   %%> - incompatible requested roles or a singleton role (`gateway`, `vpn`, `websocket`) already held by another node (not counting a `failed` role on a node that never checked in) return `422` (`node.role_conflict`); `vpn` can be assigned here (`vpn` is protected from generic mutation after enrollment); a node that never checked in is enrolled again in place under the same `name`; `409 node.exists` only once a node of that name has checked in; database errors return `500` (`internal`)
   %%> Result:
   %%> - sorts and deduplicates `roles`, inserts the node in SQLite (`version` starts as `null`) with each role set to `pending`
   %%> - records a `node.add` Operation (`status: running`) with its validated target parameters and a check-in deadline (default 600 seconds), spawns the background job, and returns only the Operation (no credentials in the HTTP reply)
   alt refused
-    GW--xC: Error reply<br/>401 · 409 · 422
+    GW--xC: Error reply<br/>403 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `409` (`node.exists`, `operation.target_busy` while another node Operation holds the name, or `operation.idempotency_conflict`), or `422` (`node.role_conflict` or `validation.failed` with message `The request data is invalid.` and per-field `details`); no Operation starts
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `409` (`node.exists`, `operation.target_busy` while another node Operation holds the name, or `operation.idempotency_conflict`), or `422` (`node.role_conflict` or `validation.failed` with message `The request data is invalid.` and per-field `details`); no Operation starts
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:

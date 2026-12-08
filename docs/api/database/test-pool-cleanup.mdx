@@ -7,7 +7,7 @@ description: "Reset expired (or forced) leased test databases on the server and 
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body** (optional; unknown fields are rejected with `422`):
   - `force`: optional boolean (default `false`). When `false`, cleans only expired leases (including leases expired when an Instance was destroyed). When `true`, cleans all currently leased slots.
@@ -30,7 +30,7 @@ description: "Reset expired (or forced) leased test databases on the server and 
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | The database connection, server, or node does not exist. |
 | `409` | `database.connection_inactive` | The database connection is not `active`. |
 | `409` | `database.test_pool_missing` | The database connection has no provisioned test database pool. |

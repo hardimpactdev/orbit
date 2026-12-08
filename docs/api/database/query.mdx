@@ -7,7 +7,7 @@ description: "Run one SQL statement on a database as its owner login: a bounded 
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: A write accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`), scoped to `database.write`. Reusing the same key for the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). A read starts no Operation and ignores the key. An invalid key returns `422` (`validation.failed`). `sql` is verified through an encrypted verifier and never stored in plain text. See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
   - `sql`: required string containing one SQL statement (at most 16,384 bytes).
@@ -36,7 +36,7 @@ description: "Run one SQL statement on a database as its owner login: a bounded 
 <Accordion title="Changes from Orbit">
 - Combined the separate `database/read` and `database/write` flow charts into one `database/query` chart with `read` and `write` branches.
 - Moved SQL validation from the Gateway to `orbit-agent` so the Gateway never inspects or stores SQL.
-- Replaced the CLI lane, WireGuard peer access checks, and `docker.container.read` with bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, a sealed `database.query` NATS request on `orbit.agent.{node}.rpc` for a read and a sealed `database.write` order over NATS JetStream (`<operation>.database.write.0` on `orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`) for a write, both dialing PostgreSQL or MySQL (TLS required) on the server's private address; Valkey (`redis`) connections return `422 database.driver_unsupported`.
+- Replaced the CLI lane and `docker.container.read` with optional `Idempotency-Key` safe retries, a sealed `database.query` NATS request on `orbit.agent.{node}.rpc` for a read and a sealed `database.write` order over NATS JetStream (`<operation>.database.write.0` on `orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`) for a write, both dialing PostgreSQL or MySQL (TLS required) on the server's private address; Valkey (`redis`) connections return `422 database.driver_unsupported`.
 - Kept Orbit's write-outcome recovery fence (plus SQLite and external database paths) in the chart as not built yet.
 - Write results return `row_count` and `truncated: false` without a `backend` field.
 </Accordion>
@@ -45,7 +45,7 @@ description: "Run one SQL statement on a database as its owner login: a bounded 
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No database connection has this slug, or its server or node is missing. |
 | `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing, or a server Operation is running on its database server. |
 | `409` | `database.connection_inactive` | The database is not `active`. |

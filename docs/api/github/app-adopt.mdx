@@ -13,14 +13,13 @@ jq -n --argjson app_id 123456 \
   --rawfile webhook_secret ./webhook-secret.txt \
   '{app_id: $app_id, private_key: $private_key, webhook_secret: ($webhook_secret | rtrimstr("\n"))}' \
 | curl -sS -X POST "https://gateway.orbit/api/v1/github/app/adopt" \
-    -H "Authorization: Bearer $ORBIT_TOKEN" \
     -H "Content-Type: application/json" \
     --data-binary @-
 ```
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized`). **HTTP only—no MCP tool** is exposed, so private keys and webhook secrets never enter an MCP transcript.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). **HTTP only—no MCP tool** is exposed, so private keys and webhook secrets never enter an MCP transcript.
 - **Activity**: Recorded as `github:app:adopt` with `private_key` and `webhook_secret` redacted. Makes no node contact and starts no Operation.
 - **Request body**: JSON object (`additionalProperties: false`). Malformed JSON returns a fixed error message without echoing the input.
 
@@ -47,7 +46,7 @@ jq -n --argjson app_id 123456 \
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `409` | `github.app_exists` | The Gateway already has a GitHub App. Run [`github:app:destroy`](/api/github/app-destroy) first. |
 | `422` | `validation_failed` | Malformed JSON, unknown field, non-positive `app_id`, invalid RSA PEM `private_key`, or invalid `webhook_secret`. |
 | `500` | `internal` | Internal database or encryption error. |

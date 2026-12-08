@@ -6,7 +6,7 @@ description: "How a Gateway owns a GitHub App through manifest registration or a
 Each Orbit Gateway can own one GitHub App to authenticate with GitHub without putting personal access tokens or standing credentials onto workload nodes. Public repositories need no App.
 
 <Note>
-  **What is built vs. being built:** GitHub App registration and installation ([`github:app:install`](/api/github/app-install), [`github:app:register`](/api/github/app-register), [`github:app:callback`](/api/github/app-callback)), inspection and sync ([`github:app:show`](/api/github/app-show), [`github:app:sync`](/api/github/app-sync)), removal ([`github:app:destroy`](/api/github/app-destroy)), HTTP-only adoption ([`github:app:adopt`](/api/github/app-adopt)), signed webhooks ([`github:webhook`](/api/github/webhook)), encrypted key storage and rotation, and Required check verification (`checks: read`) are built. [`github:token`](/api/github/token), repository tokens for Tasks and the coding factory (publishing, reviewing, and merging pull requests), `gh_cli` source access, and the green-commit walk for automatic deploys are being built.
+  **What is built vs. being built:** GitHub App registration and installation ([`github:app:install`](/api/github/app-install), [`github:app:register`](/api/github/app-register), [`github:app:callback`](/api/github/app-callback)), inspection and sync ([`github:app:show`](/api/github/app-show), [`github:app:sync`](/api/github/app-sync)), removal ([`github:app:destroy`](/api/github/app-destroy)), HTTP-only adoption ([`github:app:adopt`](/api/github/app-adopt)), signed webhooks ([`github:webhook`](/api/github/webhook)), short-lived repository tokens ([`github:token`](/api/github/token)), on-demand development Instance Git/gh credentials, encrypted key storage and rotation, and Required check verification (`checks: read`) are built. Repository tokens for Tasks and the coding factory, `gh_cli` source access, and the green-commit walk for automatic deploys are being built.
 </Note>
 
 ## What the App is for
@@ -66,7 +66,7 @@ None of these endpoints contact a node or start an Operation; each answers withi
 
 ## Webhook
 
-[`github:webhook`](/api/github/webhook) (`POST /api/v1/github/webhook`) lets GitHub notify the Gateway when installations change, without requiring a bearer token.
+[`github:webhook`](/api/github/webhook) (`POST /api/v1/github/webhook`) lets GitHub notify the Gateway when installations change, without a WireGuard peer check.
 
 - **Signature verification:** Every delivery must carry `X-Hub-Signature-256: sha256=<hex>` matching the HMAC-SHA256 of the raw request body under the App's stored `webhook_secret`, compared in constant time. Missing or invalid signatures return `401 github.signature_invalid` without contacting GitHub. If no webhook secret is stored (`webhook_configured: false` in `github:app:show`), the endpoint returns `404 github.webhook_unconfigured`.
 - **Event routing:**
@@ -100,6 +100,13 @@ When an Instance action fetches a `github_app` Project's github.com repository, 
 - `instance:create`, the development deploy and a production deploy each mint a new token every time their Operation's job runs, so a resumed Operation sends a new one. No token is stored. A rollback fetches nothing and mints nothing, so it works while GitHub is down.
 - The token travels in the order's sealed params. The agent gives it to Git only through askpass answers in the process environment. It never goes into an argument, a remote URL on disk, a log or an error. The branch lookup (`ls-remote`) and the fetch use the same path, including the node's egress relay.
 - Without a stored App, the fetch goes without a token. If the App is not installed on the repository, the fetch goes without a token only when GitHub confirms that the repository is public. A private repository the App cannot read fails the action with `source.github_app_denied`, which names the App and the repository.
+
+## On-demand tokens and dev container credentials
+
+The Gateway keeps a 45-minute in-RAM installation-token cache keyed by installation, repository, and permissions (leaving at least a 5-minute margin before GitHub expiry and confirming the current installation before reusing a cached entry):
+
+- **HTTP read tokens ([`github:token`](/api/github/token)):** Returns a short-lived `contents: read` and `pull_requests: read` token for one `github_app` Project's repository (rate-limited to 12 calls per Project per hour, `Cache-Control: no-store`).
+- **Development Instances:** Dev containers do not store standing GitHub credentials on disk. Each container uses an on-demand `git` credential helper and a `gh` wrapper that request a write token (`contents: write`, `pull_requests: write`, plus `workflows: write` when granted) from the local `orbit-agent`, which asks the Gateway over Core NATS request/reply and receives the token sealed to the node's seal key. The Gateway verifies the Instance's node placement and Project repository before answering.
 
 ## Key storage and rotation
 

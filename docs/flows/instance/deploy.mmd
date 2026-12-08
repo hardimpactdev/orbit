@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/container/deploy-default.mmd
   %% command: instance:deploy
   %% kind: instance.deploy
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: HTTP/MCP replaces CLI
   %% deviation: single whole-action instance.deploy order over NATS JetStream (orders, progress, receipts) replaces Swamp, Ansible, and ssh steps
   %% deviation: early-exit branch (deployed: false) when workspace and seed already match commit, and check phase runs before retaking seed
   %% not built yet: automatic every-minute deploy policy for development default Instances (automatic deploys are built for production Instances only)
@@ -20,11 +20,11 @@ sequenceDiagram
   participant A as app-dev agent<br/>orbit-agent · Incus
   C->>G: Deploy a Project's default<br/>POST /api/v1/instances/{instance}/deploy
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token, optional `Idempotency-Key` header, and optional full lowercase hex `commit` (40 or 64 chars)
+  %%> - `POST /api/v1/instances/{instance}/deploy`, optional `Idempotency-Key` header, and optional full lowercase hex `commit` (40 or 64 chars)
   %%> - when `commit` is omitted, deploys the head of the default's branch
-  Note over G: Authenticate and check guards<br/>bearer token · commit · default · busy
+  Note over G: Authenticate and check guards<br/>WireGuard peer · commit · default · busy
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `commit` if given (`422 validation.failed`, unknown fields refused)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `commit` if given (`422 validation.failed`, unknown fields refused)
   %%> - Instance exists (`404 not_found`), is a Project's `default` or a production Instance (`409 instance.deploy_unsupported`), is `active` with no other running lifecycle or attach Operation (`409 operation.target_busy`, after waiting up to 30 s for Process changes), and its Project holds a repository (`409 project.repository_required`)
   alt allowed
     G->>D: Record Operation<br/>instance.deploy
@@ -82,7 +82,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409` conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
   end

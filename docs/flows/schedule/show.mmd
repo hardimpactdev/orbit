@@ -10,12 +10,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: schedule:show<br/>GET /api/v1/schedules/{schedule}
   %%> Request:
-  %%> - `GET /api/v1/schedules/{schedule}` with a bearer token
+  %%> - `GET /api/v1/schedules/{schedule}`
   %%> - path parameter: `schedule` (UUID)
   %%> - MCP: `tools/call schedule-show`
-  Note over G: Authenticate and load Schedule<br/>bearer token · schedules
+  Note over G: Authenticate and load Schedule<br/>WireGuard peer · schedules
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   G->>D: Read one Schedule<br/>schedules (decrypt command)
   %%> What it does:
   %%> - looks up the Schedule by UUID (`404 not_found` if absent) and decrypts `command`
@@ -27,7 +27,7 @@ sequenceDiagram
     %%> Returns:
     %%> - the Schedule record including its decrypted `command`
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, or `500 internal`
   end

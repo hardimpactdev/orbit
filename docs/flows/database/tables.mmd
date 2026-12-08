@@ -11,18 +11,17 @@ sequenceDiagram
   participant E as Executor<br/>orbit-agent
   C->>G: Request tables<br/>optional include=columns
   %%> Request:
-  %%> - `GET /api/v1/database-connections/{database_connection}/tables` with bearer token
+  %%> - `GET /api/v1/database-connections/{database_connection}/tables`
   %%> - optional `include=columns` to return each table with its columns (replaces `database:describe` and `database:schema`)
-  %% deviation: bearer token auth (401) replaces WireGuard peer access check; guards check active/settled connection, active database role, online node, and recorded server private address
   Note over G: Authorize connection<br/>admit the read
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`); `include` is `columns` if set (`422 validation.failed`)
+  %%> - WireGuard peer identity and node access (`403`); `include` is `columns` if set (`422 validation.failed`)
   %%> - connection, server, and node exist (`404 not_found`); engine is `pgsql` or `mysql` (Valkey `redis` returns `422 database.driver_unsupported`)
   %%> - connection settled (`409 operation.target_busy`) and `active` (`409 database.connection_inactive`)
   %%> - node has active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); server has private address (`409 database.server_inactive`)
   %%> - no server Operation holds the server (`409 operation.target_busy`); the read takes no server fence and starts no Operation
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
     %% deviation: sealed NATS request/reply call on orbit.agent.{node}.rpc; agent dials PostgreSQL or MySQL (TLS) on server private address in READ ONLY tx (25 s)
     G->>E: Call database.tables or database.schema<br/>orbit.agent.{node}.rpc

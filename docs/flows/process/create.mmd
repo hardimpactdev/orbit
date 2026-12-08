@@ -7,7 +7,6 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP; bearer token auth (401) replaces WireGuard node-access check; Project process templates live under project:process:create
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
@@ -24,14 +23,14 @@ sequenceDiagram
   %% not built yet: production release directory validation
   Note over GW: Validate and record<br/>Process: creating · process.create
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), and strict JSON body (`422 validation.failed`)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch), and strict JSON body (`422 validation.failed`)
   %%> - `docker` runs on a node only (refused for an Instance); target node or Instance exists (`404 not_found`), a target node runs Linux (`422 process.platform_unsupported`), and `name` is free (`409 process.name_taken`)
   %%> - for an Instance, verifies the Instance is `active` and awake (`409 process.target_inactive`) and waits up to 30 s while another Operation holds the Instance (`409 process.operation_busy`)
   %%> Result:
   %%> - stores the spec encrypted at rest (no secrets in Operation input), defaults `working_directory` to the application folder and `environment_file` to `{application}/.env` for an Instance
   %%> - records the Process as `creating` and starts a `process.create` Operation as `running` (before a production Instance's first release, completes without node contact with `release: "pending"`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted

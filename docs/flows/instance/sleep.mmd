@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/sleep.mmd
   %% command: instance:sleep
   %% kind: instance.sleep
-  %% deviation: HTTP/MCP bearer auth replaces CLI, idle sweep, Conn callers, and WireGuard node access checks — idle sweep and Conn callers are not built yet
+  %% deviation: HTTP/MCP WireGuard peer identity replaces CLI, idle sweep, Conn callers, and WireGuard node access checks — idle sweep and Conn callers are not built yet
   %% deviation: No pre-admission signed live-guest read or 409 instance.executor_unavailable — admission checks Gateway records only, and the Operation verifies node online and container presence on execution
   %% deviation: Whole-action instance.sleep over NATS JetStream orders and receipts replaces signed executor attempts and explicit journal-read RPC — resent orders are answered from the agent's journal
   %% deviation: On instance.container_sleep_incomplete, the Gateway sends instance.wake so the container is not left unavailable
@@ -26,18 +26,18 @@ sequenceDiagram
   participant I as Target node<br/>Incus · cgroups · Caddy
   C->>GW: Request sleep<br/>POST /api/v1/instances/{instance}/sleep
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/sleep` with a bearer token and optional `Idempotency-Key` header
+  %%> - `POST /api/v1/instances/{instance}/sleep` and optional `Idempotency-Key` header
   %%> - the Gateway's idle check starts the same Operation for an Instance idle for a whole window (`ORBIT_HIBERNATION_*`)
   %%> Not built yet:
   %%> - Conn callers
   GW->>DB: Check access and state<br/>active · no lifecycle Operation
   %%> Guards:
-  %%> - bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
   %%> - Instance is `active` (`409 instance.lifecycle_conflict`) and no lifecycle Operation holds it (`409 instance.lifecycle_busy`)
   %%> Not built yet:
   %%> - task liveness guard and last read of T3 threads before sleep
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
     GW->>DB: Record Operation<br/>instance.sleep
     GW-->>C: 202 Accepted<br/>Operation handle · poll_after_seconds

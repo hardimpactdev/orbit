@@ -14,16 +14,16 @@ sequenceDiagram
   participant PG as Database server<br/>PostgreSQL · MySQL
   C->>G: database:test-pool:cleanup<br/>POST /api/v1/database-connections/{database}/test-pool/cleanup
   %%> Request:
-  %%> - `POST /api/v1/database-connections/{database}/test-pool/cleanup` with a bearer token in `Authorization` and optional `Idempotency-Key` header
+  %%> - `POST /api/v1/database-connections/{database}/test-pool/cleanup` and optional `Idempotency-Key` header
   %%> Input (optional JSON object; unknown fields refused with `422`):
   %%> - `force`: optional boolean (default `false`); `false` targets expired leases only (including leases expired when an Instance was destroyed), `true` targets all currently leased slots
   Note over G: Authenticate, validate and snapshot leases<br/>active pool · settled · online node
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; `202` replay on match; `409 operation.idempotency_conflict` on mismatch), and valid optional body (`422 validation.failed`)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; `202` replay on match; `409 operation.idempotency_conflict` on mismatch), and valid optional body (`422 validation.failed`)
   %%> - connection exists (`404 not_found`), engine is `pgsql` or `mysql` (`422 database.driver_unsupported`), status is `active` (`409 database.connection_inactive`), and test pool exists (`409 database.test_pool_missing`)
   %%> - connection is not `pending`, `removing`, or importing (`409 operation.target_busy`); server and node exist (`404 not_found`), node holds active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Failure:
     %%> - keeps all lease rows and starts no Operation
   else admitted

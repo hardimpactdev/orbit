@@ -31,7 +31,6 @@ sequenceDiagram
     %%> Status:
     %%> - being built: targets one specific pairing belonging to the selected node and environment (also selects held pairings by ID)
   end
-  %% deviation: bearer token auth replaces WireGuard peer identity — bearer auth only
   Note over GW: Select pairings to revoke<br/>conn.pairing_revoke · server lock
   %%> Requirements:
   %%> - the `conn` extension is enabled; the environment is recorded and the Gateway's admin session there has not expired (`conn.session_expired`)

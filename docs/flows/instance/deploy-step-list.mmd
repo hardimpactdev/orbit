@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deploy-step-list.mmd
   %% command: instance:deploy-step:list
   %% kind: instance.deploy_step.list
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: checks production Instance is cloning or active with a branch (409 deployment_config.unavailable) and returns before_activation steps first, then after_activation steps, without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,10 +12,10 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: List deploy steps<br/>GET /api/v1/instances/{instance}/deploy-steps
   %%> Request:
-  %%> - `GET /api/v1/instances/{instance}/deploy-steps` with a bearer token and numeric Instance ID
-  Note over G: Authenticate and check Instance<br/>bearer token · production with branch
+  %%> - `GET /api/v1/instances/{instance}/deploy-steps` and numeric Instance ID
+  Note over G: Authenticate and check Instance<br/>WireGuard peer · production with branch
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`) and numeric Instance ID (`404 not_found`)
+  %%> - requires WireGuard peer identity and node access (`403`) and numeric Instance ID (`404 not_found`)
   %%> - requires a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
   alt allowed
     G->>D: Read the records<br/>instance_deploy_steps
@@ -27,5 +26,5 @@ sequenceDiagram
     D-->>G: Ordered deploy steps
     G-->>C: 200 Steps<br/>data[]
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 500
   end

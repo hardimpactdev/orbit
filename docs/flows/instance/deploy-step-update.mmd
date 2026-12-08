@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deploy-step-update.mmd
   %% command: instance:deploy-step:update
   %% kind: instance.deploy_step.update
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: enforces production cloning/active guard (409 deployment_config.unavailable), 404 deploy_step.not_found, same-phase placement on phase change, and 3600 s total timeout budget without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,11 +12,11 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Update a deploy step<br/>PATCH /api/v1/instances/{instance}/deploy-steps/{step}
   %%> Request:
-  %%> - `PATCH /api/v1/instances/{instance}/deploy-steps/{step}` with a bearer token
+  %%> - `PATCH /api/v1/instances/{instance}/deploy-steps/{step}`
   %%> - body (at least one change): `command`, `phase`, `timeout_seconds`, `required`, `before`, or `after` (unknown fields including `name` are rejected with `422`)
-  Note over G: Authenticate, check Instance, and validate<br/>bearer token · step exists · phase · budget
+  Note over G: Authenticate, check Instance, and validate<br/>WireGuard peer · step exists · phase · budget
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`), numeric Instance ID (`404 not_found`), production Instance `creating` or `active` with branch (`409 deployment_config.unavailable`)
+  %%> - WireGuard peer identity and node access (`403`), numeric Instance ID (`404 not_found`), production Instance `creating` or `active` with branch (`409 deployment_config.unavailable`)
   %%> - requires at least one change and valid fields/same-phase placement/3,600 s total timeout (`422 validation.failed`); missing step returns `404 deploy_step.not_found`
   alt allowed
     G->>D: Update and reorder step<br/>instance_deploy_steps
@@ -28,5 +27,5 @@ sequenceDiagram
     D-->>G: Saved
     G-->>C: 200 OK<br/>data (DeployStep)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
   end

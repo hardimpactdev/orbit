@@ -8,7 +8,7 @@ description: "Update a named deploy step on a production Instance."
 Updates a named deploy step's command, phase, timeout, required flag, or order on a production Instance. Changes take effect on the next [`instance:deploy`](/api/instance/deploy); updating a step contacts no node and starts no Operation.
 
 ```sh
-curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -X PATCH -H "Content-Type: application/json" \
   -d '{"timeout_seconds":600,"required":false}' \
   https://gateway.example/api/v1/instances/14/deploy-steps/composer
 ```
@@ -27,7 +27,7 @@ Send at least one change. Unknown fields (including `name`) are rejected with `4
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
 - **Execution**: Updates the named step (`404 deploy_step.not_found` if absent) and rewrites the ordered list in one transaction, returning HTTP `200 OK` with the updated step.
 
@@ -36,7 +36,6 @@ Send at least one change. Unknown fields (including `name`) are rejected with `4
 <div className="flow-at" data-chart="instance/deploy-step-update"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), `404 deploy_step.not_found`, same-phase placement on phase change, and the 3,600-second total timeout budget in `orbit-gateway`; removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -44,7 +43,7 @@ Send at least one change. Unknown fields (including `name`) are rejected with `4
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `404` | `deploy_step.not_found` | No deploy step with this name exists on the Instance. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |

@@ -8,7 +8,7 @@ description: "Remove an apt repository's files from its node and delete its reco
 Use `tool:apt-repository-remove` to take an apt repository off a node. The agent deletes its source, keyring, preference, and login files. When it succeeds, the Gateway deletes the record. A repository that any Tool names cannot be removed (`409 tool.repository_in_use`); remove or update those Tools first.
 
 ```sh
-curl -X DELETE -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/apt-repositories/3
+curl -X DELETE https://gateway.example/api/v1/apt-repositories/3
 ```
 
 ## What happens
@@ -33,7 +33,7 @@ On success, `result` is `{name, status: "removed", removed}`, where `removed` li
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No repository has this ID. |
 | `409` | `tool.repository_in_use` | A Tool names this repository. |
 | `409` | `node.busy` | Another Operation holds the node. |

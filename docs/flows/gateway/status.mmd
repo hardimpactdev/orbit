@@ -14,10 +14,9 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/gateway/status`
   %%> - MCP: `tools/call gateway-status`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
-  Note over G: Check bearer token
+  Note over G: Check WireGuard peer and access
   %%> Authentication:
-  %%> - requires a valid bearer token in `Authorization`
+  %%> - requires a valid WireGuard peer identity
   alt allowed
     %% deviation: returns version, started_at, uptime_secs, nats_connected, database_ok and node counts instead of health, release and fleet targets — matches built Gateway status handler
     %% not built yet: release and fleet targets in gateway:status
@@ -33,7 +32,7 @@ sequenceDiagram
     %%> Returns:
     %%> - `version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes`
   else refused
-    G--xC: Error reply<br/>401 unauthorized
+    G--xC: Error reply<br/>403 peer.identity_unknown · node_access.required
     %%> Result:
-    %%> - returns `401` (`unauthorized`) on missing or invalid bearer token
+    %%> - returns `403` (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
   end

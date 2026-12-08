@@ -7,7 +7,7 @@ description: "Show one database connection without exposing credentials."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads one database connection from SQLite by `slug`, including `server`, `node`, `port`, `owner_instance_id`, `has_password`, `users`, and `users_count`. Makes no node contact and starts no Operation.
 - **Redaction**: Stored database and user passwords are never returned.
 
@@ -16,14 +16,14 @@ description: "Show one database connection without exposing credentials."
 <div className="flow-at" data-chart="database/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
-- Added explicit `401 unauthorized` and `404 not_found` branches and reflected the built `server`, `node`, `port`, `users`, `users_count`, and `has_password` fields.
+- Uses plain `orbit-gateway` naming.
+- Added explicit `403` and `404 not_found` branches and reflected the built `server`, `node`, `port`, `users`, `users_count`, and `has_password` fields.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No database connection has this slug. |
 | `500` | `internal` | Internal database error. |

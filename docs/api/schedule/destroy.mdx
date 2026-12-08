@@ -7,7 +7,7 @@ description: "Remove a Schedule from its Instance."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Marks the Schedule `removing` (clearing `failed_step` and `error_code`) and starts a `schedule.destroy` Operation (5-minute agent action timeout; a Gateway stop ends it `failed` with `operation.interrupted`). The Gateway sends a `schedule.destroy` order (`cascade: false`) over NATS JetStream (`orbit.agent.{node}.orders`, params sealed to the node's key). `orbit-agent` verifies file markers, disables and stops the timer, checks that no run is active (refusing with `schedule.run_active` if active), removes the timer, service, and script files, reloads systemd, and publishes a journaled receipt on `orbit.agent.{node}.receipts`. On success, the Gateway deletes the Schedule record. On failure, the Schedule becomes `failed` with `failed_step` and `error_code` (fallback `schedule.remove_failed`) and keeps its record so you can run `schedule:destroy` again.
 - **Admission**: The Instance must be awake (`409 schedule.target_inactive`); any lifecycle status is accepted, so a `failed` Instance still removes its Schedules. Waits up to 30 seconds while another Operation holds the Instance (`409 operation.target_busy` if it outlasts the wait).
 - **Instances**: When an Instance is destroyed, its Schedules are removed with its container and database records.
@@ -18,7 +18,7 @@ description: "Remove a Schedule from its Instance."
 <div className="flow-at" data-chart="schedule/destroy"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane (including `--yes` confirmation and `--project` definition deletion) with `HTTP / MCP` and bearer token authentication (`401 unauthorized`). Project schedules are deleted through [`project:schedule:destroy`](/api/project-schedule/destroy).
+- Replaced the CLI lane (including `--yes` confirmation and `--project` definition deletion) with `HTTP / MCP`. Project schedules are deleted through [`project:schedule:destroy`](/api/project-schedule/destroy).
 - Replaced Swamp trigger/workflow deletion and SSH/`cfgmgmt` removal steps with a `schedule.destroy` order over NATS JetStream (`orbit.agent.{node}.orders`, sealed params) and a journaled receipt (`orbit.agent.{node}.receipts`).
 - Standalone removal still checks that the container service is idle and refuses with `schedule.run_active` while a run is active; failed removals mark the Schedule `failed` for retry.
 </Accordion>
@@ -27,7 +27,7 @@ description: "Remove a Schedule from its Instance."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Schedule has this ID (or its Instance no longer exists). |
 | `409` | `operation.target_busy` | The Schedule is already `removing` or another Schedule Operation is running for it. |
 | `409` | `schedule.target_inactive` | The Instance is asleep. Wake it first. |

@@ -12,11 +12,10 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Show a Project<br/>GET /api/v1/projects/{project}
   %%> Request:
-  %%> - `GET /api/v1/projects/{project}` with a bearer token and Project `slug`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
-  Note over G: Authenticate request<br/>bearer token
+  %%> - `GET /api/v1/projects/{project}` and Project `slug`
+  Note over G: Authenticate request<br/>WireGuard peer
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   alt allowed
     %% deviation: returns stored instructions field instead of derived agent_instructions from Project Documents; returns data without meta wrapper — matches built Project schema
     %% not built yet: derived task_check and merge_check fields on project:show
@@ -30,7 +29,7 @@ sequenceDiagram
     %%> Result:
     %%> - the Project record in `data`
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, or `500 internal`
   end

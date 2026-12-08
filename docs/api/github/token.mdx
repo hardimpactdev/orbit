@@ -2,35 +2,40 @@
 title: "github:token"
 sidebarTitle: "github:token"
 openapi: "/openapi.json GET /api/v1/github/token"
-description: "Mint a short-lived GitHub App installation token for repository access."
+description: "Return a short-lived read-only GitHub App installation token for one Project's github.com repository."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the configured GitHub App credentials from the Gateway database, enforces the per-caller rate limit, requests a short-lived installation token from the GitHub API, and returns `token` and `expires_at` with `Cache-Control: no-store`. Makes no node contact and starts no Operation.
-- **Token scope and isolation**: Each call mints a new installation token used by development Instances to clone repositories, push branches, and open pull requests, and by clients to list branches and pull requests. Tokens are not shared across callers and are never written to Activity or logs.
-- **Rate limit**: Enforces a limit of 12 calls per hour per caller. Exceeding the limit returns `429` (`github_token.rate_limited`).
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Query parameter**: `project` (required string) — the Project's slug. Unknown query parameters are rejected with `422 validation.failed`.
+- **Execution**:
+  1. Looks up the Project (`404 not_found`) and verifies it uses `github_app` source access with a `github.com` repository (`422 github_token.repository_unavailable`).
+  2. Enforces the per-Project rate limit of 12 calls per hour (`429 github_token.rate_limited` with a `Retry-After` header in whole seconds). Cached token hits count toward the same hourly limit.
+  3. Confirms the GitHub App's current installation on the repository and returns a short-lived installation token from the Gateway's 45-minute in-RAM cache (or mints one if absent or within 5 minutes of expiry).
+  4. Returns HTTP `200 OK` with `Cache-Control: no-store` and `{"data": {"token", "expires_at", "repository", "permissions"}}`. Makes no node contact and starts no Operation.
+- **Permissions**: Read-only (`contents: read` and `pull_requests: read`, alongside GitHub's implicit `metadata: read`). Used by clients such as Conn to list branches and open pull requests. Tokens are never written to Activity or logs.
+- **Development Instances**: Dev containers do not call `github:token` and hold no standing credentials on disk. They use an on-demand `git` credential helper and a `gh` wrapper that request a write token (`contents: write`, `pull_requests: write`, plus `workflows: write` when granted) through the local `orbit-agent` over Core NATS request/reply, served from the same 45-minute in-RAM Gateway cache and sealed to the node's seal key.
 
 ## Flow
 
 <div className="flow-at" data-chart="github/token"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer verification (`403 github_token.peer_mismatch`) and container-only key lookup with bearer token authentication (`401 unauthorized`) and removed the PHP/Rust handler contrast.
-- Expanded token minting scope from public-repo `metadata: read` to GitHub App installation tokens used for cloning, pushing branches, opening PRs, and listing branches and PRs.
+- Scoped to one `github_app` Project's repository (`project` query parameter) with `contents: read` and `pull_requests: read`, backed by a 45-minute in-RAM installation-token cache in `orbit-gateway`.
+- Development Instances use an on-demand `git` credential helper and `gh` wrapper over Core NATS request/reply through `orbit-agent` instead of a background refresh or container credential file.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
-| `429` | `github_token.rate_limited` | More than 12 token requests in an hour from this caller. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `source.github_app_denied` | The GitHub App is not installed on the repository or lacks the required permissions. |
+| `404` | `not_found` | No Project has this slug. |
+| `422` | `validation.failed` | Missing `project` query parameter or unknown query field. |
+| `422` | `github_token.repository_unavailable` | The Project has no `github.com` repository read through the GitHub App. |
+| `429` | `github_token.rate_limited` | More than 12 token requests in an hour for this Project (`Retry-After` gives whole seconds to wait). |
 | `500` | `internal` | Internal Gateway error. |
-| `503` | `github_token.unconfigured` | No GitHub App credentials are configured on the Gateway. |
-| `503` | `github_token.unavailable` | GitHub did not return an installation token. |
+| `503` | `github_token.unconfigured` | No GitHub App is recorded on the Gateway. |
+| `503` | `github_token.unavailable` | GitHub could not be reached or did not return a valid installation token. |

@@ -7,7 +7,7 @@ description: "Show Gateway version, uptime, NATS state, database health, and nod
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads Gateway state directly from memory and SQLite. Makes no node contact and starts no Operation.
 - **Response**: Returns `version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes` (`total` and `online`, where `online` counts nodes that made a presence put within the last 15 seconds). If the SQLite query fails, `database_ok` is `false` and `nodes` is `null`.
 
@@ -16,7 +16,6 @@ description: "Show Gateway version, uptime, NATS state, database health, and nod
 <div className="flow-at" data-chart="gateway/status"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Removed the PHP and Rust handler contrast and used plain `orbit-gateway` naming.
 - Updated the database read and `200` response fields to match the current endpoint (`version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes`, returning `database_ok: false` and `nodes: null` if SQLite cannot be reached, in `data` without a `meta` wrapper); release and fleet targets are not built yet.
 </Accordion>
@@ -25,4 +24,4 @@ description: "Show Gateway version, uptime, NATS state, database health, and nod
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |

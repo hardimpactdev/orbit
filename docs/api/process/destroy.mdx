@@ -22,7 +22,7 @@ description: "Stop and remove a Process and its unit."
 <div className="flow-at" data-chart="process/destroy"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`), and moved Project process removal to [`project:process:destroy`](/api/project-process/destroy).
+- Replaced the CLI lane with `HTTP / MCP`, added and moved Project process removal to [`project:process:destroy`](/api/project-process/destroy).
 - Replaced Orbit's separate Rust-worker signed-order branch and Swamp/Ansible/ssh/`cfgmgmt` branch with a whole-action `process.destroy` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`) covering `systemd` on nodes, `docker` on nodes (keeping named volumes), and `systemd` in Instance containers.
 - Kept the Process record's existing status until node removal succeeds instead of setting `removing` on admission.
 - Kept Orbit's dependency guards (`process.required_by_instance_node_service`, `process.has_routes`, database-server ownership, active development Project-process refusal, `process.executor_unavailable`), scratch env-file pruning (`process.env_entry_invalid`), and `process.deleted` event emission in the chart as not built yet.
@@ -32,7 +32,7 @@ description: "Stop and remove a Process and its unit."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `operation.target_busy` | Another Operation already holds this Process. |
 | `409` | `process.operation_busy` | Another change of the Instance or of another of its Processes ran for the whole 30-second wait. Retry the request. |

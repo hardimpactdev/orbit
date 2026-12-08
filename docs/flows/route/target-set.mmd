@@ -7,7 +7,6 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard node-access checks
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
@@ -19,13 +18,13 @@ sequenceDiagram
   %% deviation: refuses a held Route (409 operation.target_busy) instead of queueing waiting Operations; supports single Instance target on the Route's serving node
   Note over GW: Guard, check Route hold and target<br/>targets unchanged
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - valid `instance_id` with no unknown fields (`422 validation.failed`), and Route, Instance, and serving node exist (`404 not_found`)
   %%> - Route is `active` (`409 route.target_conflict`; remove a `failed` Route with `route:destroy`)
   %%> - Route serves an Instance (not a custom proxy), any different prior Instance on the Route is not `active` (`409 route.target_conflict`), target Instance belongs to the same Project (`409 route.target_app_conflict`), is `active` (`409 route.target_inactive`), serves web pages, runs on the Route's node and has no other Route (`409 route.target_conflict`)
   %%> - serving node holds an active `app-dev`, `app-prod`, `websocket`, or `ingress` role and is online (`409 route.executor_unavailable`); no other Operation holds the Route, the new Instance or the previous Instance (`409 operation.target_busy`); database errors return `500` (`internal`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted

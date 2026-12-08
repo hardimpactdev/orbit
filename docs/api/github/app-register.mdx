@@ -9,7 +9,7 @@ Browser endpoint opened from the URL returned by [`github:app:install`](/api/git
 
 ## Behavior
 
-- **Authentication**: No bearer token (`security: []`). Guarded by the pending registration's single-use `state` parameter, checked in constant time against the stored SHA-256 digest. No MCP tool.
+- **Authentication**: No WireGuard peer check. Guarded by the pending registration's single-use `state` parameter, checked in constant time against the stored SHA-256 digest. No MCP tool.
 - **Activity**: Not recorded in Activity (browser route). Makes no node contact and starts no Operation.
 - **Query parameter**: `state` (required, non-empty string).
 - **Guards**:
@@ -22,7 +22,7 @@ Browser endpoint opened from the URL returned by [`github:app:install`](/api/git
 <div className="flow-at" data-chart="github/app-register"></div>
 
 <Accordion title="Changes from Orbit">
-- Browser-only route with no bearer token and no MCP tool, guarded by the SHA-256 digest of the pending single-use `state` (`422 github.registration_invalid`) instead of WireGuard peer verification (`403`) or a PHP passthrough.
+- Browser-only route with no WireGuard peer check and no MCP tool, guarded by the SHA-256 digest of the pending single-use `state` (`422 github.registration_invalid`) without a PHP passthrough.
 - Adds `Cache-Control: no-store` and `Referrer-Policy: no-referrer` headers and includes `hook_attributes` in the manifest when `webhook_url` is set.
 </Accordion>
 

@@ -22,7 +22,7 @@ sequenceDiagram
   %%> - MCP: `tools/call tool-adopt`
   Note over GW: Validate the request<br/>token · node · package · repository
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and known fields (`422 validation_failed`)
+  %%> - WireGuard peer identity and node access (`403`) and known fields (`422 validation_failed`)
   %%> - the node exists (`404 not_found`); only apt packages (`409 tool.adoption_unsupported`, `409 tool.core`)
   %%> - a named repository exists and is `ready` (`422 tool.repository_missing`, `409 tool.repository_not_ready`)
   Note over GW: Check the newest report<br/>younger than 75 s
@@ -33,7 +33,7 @@ sequenceDiagram
   %%> - the package is not reserved: a role's package (`409 tool.package_role_owned`) or a protected one (`409 tool.adoption_unsupported`)
   %%> - no other Operation holds the node (`409 node.busy`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
   else adopted
     Note over GW: Record ownership<br/>Tool: installed · owned
     %%> Result:

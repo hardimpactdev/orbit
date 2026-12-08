@@ -12,19 +12,19 @@ sequenceDiagram
   participant N as Instance container<br/>systemd oneshot service
   C->>GW: schedule:run<br/>POST /api/v1/schedules/{schedule}/run
   %%> Request:
-  %%> - `POST /api/v1/schedules/{schedule}/run` with a bearer token
+  %%> - `POST /api/v1/schedules/{schedule}/run`
   %%> - path parameter: `schedule` (UUID)
   %%> - MCP: `tools/call schedule-run`
   Note over GW: Admit active Schedule<br/>schedule.run Operation
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - WireGuard peer identity and node access (`403`)
   %%> - Schedule and its Instance exist (`404 not_found`)
   %%> - Schedule is `active` (`409 schedule.state_invalid`) and has no running Schedule Operation (`409 operation.target_busy`)
   %%> - Instance is `active` (`409 schedule.target_unavailable`) and awake (`409 schedule.target_inactive`)
   %%> Result:
   %%> - records a `schedule.run` Operation holding only `schedule_id` and `instance_id`; the timer keeps its state
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted

@@ -12,11 +12,10 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Remove a Project<br/>DELETE /api/v1/projects/{project}
   %%> Request:
-  %%> - `DELETE /api/v1/projects/{project}` with a bearer token and Project `slug`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
-  Note over G: Authenticate request<br/>bearer token
+  %%> - `DELETE /api/v1/projects/{project}` and Project `slug`
+  Note over G: Authenticate request<br/>WireGuard peer
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %% not built yet: task-group guard refusing project:destroy while task groups remain
   G->>D: Load Project and count Instances<br/>projects · instances
   %%> Checks:
@@ -35,7 +34,7 @@ sequenceDiagram
     %%> Result:
     %%> - the deleted Project record in `data`
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 project.has_instances`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409 project.has_instances`, or `500 internal`
   end

@@ -7,7 +7,7 @@ description: "Show one Instance with its Project, node, branch, container, Route
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads one Instance record and its owning Project from the Gateway database by numeric `id`, including `conn` (`environment_id` and `url` for a development Instance's Conn Server, or `null`). Stored `.env` secret values are never returned. Makes no node contact and starts no Operation.
 - **Production Instances**: `kind` is `production` (else `development`), `candidate_instance_id` names the Instance it was cloned from, `deployment_branch`, `shared_paths`, and `auto_deploy` show its production deployment configuration and policy state, and `release` shows the `live` and `old` commits and the live `artifact` as the node read them back after the last deploy or rollback. `container` and `address` name the live release container.
 
@@ -16,7 +16,6 @@ description: "Show one Instance with its Project, node, branch, container, Route
 <div className="flow-at" data-chart="instance/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Looks up the Instance by numeric `id` in `orbit-gateway` without the PHP/Rust proxy contrast; inline Routes and removal state projections are not built yet (production Instances include `auto_deploy`, `deployment_branch`, `shared_paths`, and `release`).
 </Accordion>
 
@@ -24,6 +23,6 @@ description: "Show one Instance with its Project, node, branch, container, Route
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `500` | `internal` | Internal database error. |

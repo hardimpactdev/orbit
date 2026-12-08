@@ -7,7 +7,7 @@ description: "Create a Project record in the Gateway."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Stores a Project record in the Gateway database and returns HTTP `201 Created`. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields are rejected with `422`.
 - **Fields and validation**:
   - `slug`: required, 1 to 63 ASCII letters, digits, `-`, or `_`.
@@ -31,7 +31,6 @@ description: "Create a Project record in the Gateway."
 <div className="flow-at" data-chart="project/create"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Replaced `node_id` with `node` name and added the optional `instructions` field directly on the Project record instead of storing agent instructions in Project Documents.
 - Kept the remote repository fact read in the chart as not built yet; task settings (`task_check`, `task_workspace_routed`) are not built yet.
 - Added the idempotent retry branch (`200 OK`) and built conflict error codes (`project.identity_conflict`, `project.node_conflict`, `project.repository_identity_conflict`, `project.code_conflict`, `project.codes_exhausted`).
@@ -41,7 +40,7 @@ description: "Create a Project record in the Gateway."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `409` | `project.identity_conflict` | A Project with this slug already exists with different fields. |
 | `409` | `project.node_conflict` | Another generic Project is already associated with this node. |
 | `409` | `project.repository_identity_conflict` | Another Project already owns this repository (matched regardless of HTTPS/SSH or `.git` spelling). |

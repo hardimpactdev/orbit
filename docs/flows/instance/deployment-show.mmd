@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deployment-show.mmd
   %% command: instance:deployment:show
   %% kind: instance.deployment.show
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: looks up the Deployment by numeric id and includes its phase events array without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,10 +12,10 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Show a deployment<br/>GET /api/v1/deployments/{deployment}
   %%> Request:
-  %%> - `GET /api/v1/deployments/{deployment}` with a bearer token and numeric Deployment ID
-  Note over G: Authenticate and parse ID<br/>bearer token · numeric id
+  %%> - `GET /api/v1/deployments/{deployment}` and numeric Deployment ID
+  Note over G: Authenticate and parse ID<br/>WireGuard peer · numeric id
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`) and numeric Deployment ID (`404 not_found`)
+  %%> - requires WireGuard peer identity and node access (`403`) and numeric Deployment ID (`404 not_found`)
   alt allowed
     G->>D: Read the deployment row<br/>deployments (including events)
     %%> What it does:
@@ -27,5 +26,5 @@ sequenceDiagram
     D-->>G: Deployment row
     G-->>C: 200 Deployment<br/>data
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
   end

@@ -7,7 +7,7 @@ description: "Change a dev deploy step."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Updates only the fields sent in the Gateway database and returns `200 OK` with the updated step. At least one field is required (`422 validation.failed` on an empty body). Makes no node contact and starts no Operation. Omitting `inputs` keeps the stored inputs; sending `inputs: null` or `[]` clears them.
 - **Validation** (unknown JSON fields are refused with `422 validation.failed`):
   - `command`: optional, 1 to 16 KiB (16,384 bytes), no NUL bytes. Stored encrypted with `APP_KEY` and shown in full only to authenticated callers.
@@ -21,7 +21,6 @@ description: "Change a dev deploy step."
 <div className="flow-at" data-chart="project/dev-deploy-step-update"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Stored steps in `project_dev_deploy_steps` with commands encrypted at rest and returned `404 development_deploy_step.not_found` when the step does not exist; removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -29,7 +28,7 @@ description: "Change a dev deploy step."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `404` | `development_deploy_step.not_found` | The Project has no dev deploy step of this name. |
 | `422` | `validation.failed` | `"The request data is invalid."` — no field was sent, a field is invalid or unknown, `before` and `after` are both set, a referenced step is unknown, or the 3,600-second budget is exceeded (per-field messages in `error.details`). |

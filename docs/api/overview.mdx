@@ -1,25 +1,37 @@
 ---
 title: "Using the API"
 sidebarTitle: "Overview"
-description: "HTTP API conventions for Orbit: bearer authentication, response envelopes, pagination, Operations, and errors."
+description: "HTTP API conventions for Orbit: WireGuard caller identity, response envelopes, pagination, Operations, and errors."
 ---
 
 Orbit exposes a versioned HTTP API under `/api/v1` and an MCP server backed by the same handlers. There is no CLI. Endpoints that are still under development are marked on their individual pages.
 
 ## Authentication
 
-Every `/api/v1` request requires a bearer token in the `Authorization` header:
+The HTTP API (`/api/v1`) and MCP server (`POST /mcp`) identify callers by their WireGuard peer address. A caller is the active node whose WireGuard address the socket connection comes from; a development Instance container reaches the Gateway through its host's address and acts as its host node. Forwarded client headers are ignored.
 
-```http
-Authorization: Bearer <token>
-```
+Access is controlled by node grants (`node:access:add` / `node:access:remove`):
 
-Requests without a valid token receive HTTP `401` with error code `unauthorized`.
+- **Control-plane and Gateway authority**: A node with an active `gateway` role, the Gateway's serving host, or a node with a grant to the Gateway node reaches every node and every route.
+- **Scoped grants**: A node without Gateway authority can read top-level collections (`GET /api/v1/nodes`, `instances`, `projects`, `operations`, `processes`, `routes`, `schedules`, `tools`, `firewall-rules`, `database-servers`, `database-connections`) if it holds at least one grant, and can act on a node (`/api/v1/nodes/{node}...`) or an Instance (`/api/v1/instances/{instance}...`) when it holds a grant to that serving node. Changing grants, issuing NATS credentials, assigning or relocating roles, fleet-wide converge, transferring Instances, `POST /mcp`, and all other `/api/v1` routes require Gateway authority.
+- **Browser origin check**: Cross-origin browser requests (`Sec-Fetch-Site` other than `same-origin` or `none`, or an `Origin` header that does not match the Gateway's scheme and host) are refused.
 
-`GET /health` does not require authentication and returns `{"status": "ok"}`.
+Refusals return HTTP `403`:
+
+- `peer.identity_unknown` — no active node matches the connection's WireGuard address.
+- `peer.origin_forbidden` — cross-origin browser request.
+- `node_access.required` — the caller lacks a grant to the serving node (`details` includes `consumer_node` and `serving_node`).
+
+Routes outside the WireGuard peer check:
+
+- `GET /health` requires no authentication and returns `{"status": "ok"}`.
+- [`github:app:register`](/api/github/app-register) (`GET /api/v1/github/app/register`) and [`github:app:callback`](/api/github/app-callback) (`GET /api/v1/github/app/callback`) are browser redirects guarded by a single-use registration state.
+- [`github:webhook`](/api/github/webhook) (`POST /api/v1/github/webhook`) verifies the `X-Hub-Signature-256` HMAC-SHA256 signature (`401 github.signature_invalid`).
+
+Live-event WebSocket clients never authenticate to NATS by WireGuard IP alone; they call [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`) to mint a 15-minute peer-bound scoped NATS WebSocket grant.
 
 <Note>
-  Agents authenticate to NATS with their own nkey and every order's params are sealed to the node's key (see [Nodes and roles](/concepts/nodes-and-roles#nats-access-and-sealed-orders)). HTTP API callers authenticate with the Gateway bearer token.
+  Agents authenticate to NATS with their own nkey and every order's params are sealed to the node's key (see [Nodes and roles](/concepts/nodes-and-roles#nats-access-and-sealed-orders)). HTTP API and MCP callers authenticate by their WireGuard peer address.
 </Note>
 
 ## Response envelopes
@@ -94,7 +106,7 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 Both `202 Accepted` and [`operation:show`](/api/operation/show) return public `input` with internal execution fields removed and secret text redacted; [`operation:show`](/api/operation/show) trims `input` to a compact view (scalars and strings up to 512 bytes) and includes `progress`, the phases a whole action reported in the order they started. [`operation:list`](/api/operation/list) returns compact summary rows (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, `poll_after_seconds`), omitting `input`, `result`, and `progress`.
 
 <Note>
-  **Safe retries:** Every Operation-starting HTTP endpoint accepts an optional `Idempotency-Key` header (`1`–`128` characters of `A-Z a-z 0-9 . _ : -`, scoped per bearer token and durable across Gateway downtime). Repeating the same key and request replays the original `202 Accepted` Operation; reusing the key with a different target or input returns `409` (`operation.idempotency_conflict`, or `websocket.idempotency_conflict` across WebSocket registry kinds); a malformed header returns `422` `validation.failed` with `details["Idempotency-Key"]`. Endpoints that start no Operation (reads, MCP, the GitHub webhook) ignore it. See [Safe retries](/concepts/operations#safe-retries).
+  **Safe retries:** Every Operation-starting HTTP endpoint accepts an optional `Idempotency-Key` header (`1`–`128` characters of `A-Z a-z 0-9 . _ : -`, scoped per calling node identity and Operation kind, and durable across Gateway downtime). Repeating the same key and request replays the original `202 Accepted` Operation; reusing the key with a different target or input returns `409` (`operation.idempotency_conflict`, or `websocket.idempotency_conflict` across WebSocket registry kinds); a malformed header returns `422` `validation.failed` with `details["Idempotency-Key"]`. Endpoints that start no Operation (reads, MCP, the GitHub webhook) ignore it. See [Safe retries](/concepts/operations#safe-retries).
 </Note>
 
 ## Errors
@@ -128,7 +140,7 @@ Common HTTP statuses and error codes:
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | Requested resource does not exist. |
 | `405` | `method_not_allowed` | HTTP method is not allowed on this path. |
 | `409` | `<resource>.<reason>` | Conflict with current resource state. |
@@ -145,6 +157,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | --- | --- | --- |
 | [`gateway:status`](/api/gateway/status) | `GET /api/v1/gateway/status` | Show Gateway health, uptime, NATS state, database health, and node counts. |
 | [`realtime:show`](/api/realtime/show) | `GET /api/v1/realtime` | Return the live-events WebSocket URL, NATS subject, and event types. |
+| [`realtime:auth`](/api/realtime/auth) | `POST /api/v1/realtime/auth` | Mint a 15-minute peer-bound scoped NATS WebSocket grant for live events. |
 
 ### Nodes
 
@@ -173,6 +186,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`project:show`](/api/project/show) | `GET /api/v1/projects/{project}` | Show one Project by slug. |
 | [`project:update`](/api/project/update) | `PATCH /api/v1/projects/{project}` | Update a Project's fields. |
 | [`project:destroy`](/api/project/destroy) | `DELETE /api/v1/projects/{project}` | Delete a Project that has no Instances. |
+| [`project:source`](/api/project/source) | `POST /api/v1/projects/{project}/source` | Read and classify a Project's source on an `app-dev` node. |
 
 ### Project processes
 
@@ -193,6 +207,7 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`instance:show`](/api/instance/show) | `GET /api/v1/instances/{instance}` | Show one Instance. |
 | [`instance:destroy`](/api/instance/destroy) | `DELETE /api/v1/instances/{instance}` | Remove an Instance and its container, Route, and Processes. |
 | [`instance:deploy`](/api/instance/deploy) | `POST /api/v1/instances/{instance}/deploy` | Deploy a commit to an Instance. |
+| [`instance:setup`](/api/instance/setup) | `POST /api/v1/instances/{instance}/setup` | Run a Project's setup steps inside an active development Instance. |
 | [`instance:setup-step:list`](/api/instance/setup-step-list) | `GET /api/v1/projects/{project}/setup-steps` | List a Project's setup steps in run order. |
 | [`instance:setup-step:create`](/api/instance/setup-step-create) | `POST /api/v1/projects/{project}/setup-steps` | Add a named setup step to a Project. |
 | [`instance:setup-step:update`](/api/instance/setup-step-update) | `PATCH /api/v1/projects/{project}/setup-steps/{step}` | Update a Project's setup step. |
@@ -255,6 +270,8 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`database:show`](/api/database/show) | `GET /api/v1/database-connections/{database_connection}` | Show one database connection without exposing credentials. |
 | [`database:destroy`](/api/database/destroy) | `DELETE /api/v1/database-connections/{database_connection}` | Drop a managed PostgreSQL database and its logins. |
 | [`database:user:create`](/api/database/user-create) | `POST /api/v1/database-connections/{database_connection}/users` | Create or update a scoped user login on a managed database. |
+| [`database:tables`](/api/database/tables) | `GET /api/v1/database-connections/{database_connection}/tables` | List tables (and optional columns) synchronously over NATS request/reply. |
+| [`database:query`](/api/database/query) | `POST /api/v1/database-connections/{database_connection}/query` | Run a read-only SQL query synchronously (`200 OK`) or a mutating SQL write (`202 Accepted`). |
 
 ### Websockets
 
@@ -297,13 +314,14 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
-| [`conn:environment:session`](/api/conn/environment-session) | `GET /api/v1/conn/environments/{environment}/session` | Read the calling node's held bearer session for an Instance's Conn Server, or mint one. |
+| [`conn:environment:session`](/api/conn/environment-session) | `GET /api/v1/conn/environments/{environment}/session` | Read the calling node's held session token for an Instance's Conn Server, or mint one. |
 
 ### Environment
 
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
 | [`env:update`](/api/env/update) | `PUT /api/v1/instances/{instance}/environment/{key}` | Store one encrypted environment variable for an Instance and write that line to its `.env` file. |
+| [`env:sync`](/api/env/sync) | `POST /api/v1/instances/{instance}/environment/sync` | Write all stored environment variables to an Instance's `.env` file or live release. |
 
 ### GitHub
 

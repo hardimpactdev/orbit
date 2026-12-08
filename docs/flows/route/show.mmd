@@ -14,10 +14,9 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/routes/{route}` with the numeric Route ID
   %%> - MCP: `tools/call route-show`
-  %% deviation: bearer token auth (401 unauthorized) replaces WireGuard peer and node-access checks (403)
-  Note over G: Check bearer token<br/>Authorization header
+  Note over G: Check WireGuard peer and access<br/>Authorization header
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   alt allowed
     %% deviation: single SQLite lookup by numeric id replaces separate custom-proxy and analytics batched selects; returns data without meta.request_id
     G->>D: Read the Route<br/>by numeric id
@@ -30,9 +29,9 @@ sequenceDiagram
     %%> - one Route with its domain, publication, node, target fields, and status
   else refused or failed
     %% not built yet: recording a failed-call Activity row with error_code and request_id
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`: missing or invalid bearer token
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`): unknown WireGuard peer, forbidden browser origin, or missing node access
     %%> - `404 not_found`: no Route has this ID
     %%> - `500 internal`: internal database error
   end

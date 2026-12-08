@@ -13,17 +13,17 @@ sequenceDiagram
   %% deviation: adds optional server slug filter and cursor pagination (limit, cursor, meta.next_cursor) — standard paginated list API
   C->>G: database:list<br/>GET /api/v1/database-connections
   %%> Request:
-  %%> - `GET /api/v1/database-connections` with a bearer token in `Authorization`
+  %%> - `GET /api/v1/database-connections`
   %%> - optional query parameters: `server` (filter by server slug), `limit` (1 to 200, default 50), and opaque `cursor`
-  %% deviation: bearer token check (401 unauthorized), query validation (422 validation.failed), and explicit refusal branch replace WireGuard peer and Gateway access checks (403) — bearer auth only
+  %% deviation: adds query validation (422 validation.failed)
   Note over G: Authenticate and validate query<br/>server · limit · cursor
   %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   %%> - validates `limit` (1 to 200) and decodes `cursor` (`422 validation.failed`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 422
+    G--xC: Error reply<br/>403 · 404 · 422
     %%> Failure:
-    %%> - returns `401` (`unauthorized`), `422` (`validation.failed`), or `404` (`not_found`) when `server` does not exist
+    %%> - returns `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `422` (`validation.failed`), or `404` (`not_found`) when `server` does not exist
   else valid
     opt server filter supplied
       G->>D: Resolve server by slug<br/>database_servers

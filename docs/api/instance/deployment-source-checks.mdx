@@ -8,8 +8,7 @@ description: "Read the Required merge check runs on a commit for a production In
 Reads the check runs matching a production Instance's configured `merge_check` gate on a commit through the stored [GitHub App](/concepts/github-app). The automatic deployment tick uses the same check to decide whether a commit is green. Contacts no node and starts no Operation.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" \
-  "https://gateway.example/api/v1/instances/14/deployment-source/checks?commit=2222222222222222222222222222222222222222"
+curl  "https://gateway.example/api/v1/instances/14/deployment-source/checks?commit=2222222222222222222222222222222222222222"
 ```
 
 ## Query parameters
@@ -22,7 +21,7 @@ Unknown query parameters are rejected with `422`.
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
 - **No gate configured**: When `auto_deploy.merge_check` is `null`, returns HTTP `200 OK` immediately with `{"gate": null, "checks": []}` (without a `state` field) and makes no GitHub API call.
 - **GitHub App requirement**: Reading a configured `merge_check` requires `source_access: "github_app"` on a `github.com/` repository, a stored GitHub App with a usable private key, and an installation of that App on the repository (`409 instance.auto_deploy_gate_unreadable`). Unlike `head` and `commits`, check runs are never read anonymously.
@@ -37,7 +36,6 @@ Unknown query parameters are rejected with `422`.
 <div className="flow-at" data-chart="instance/deployment-source-checks"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Returns `{gate: null, checks: []}` directly when no `merge_check` is configured; otherwise reads Required check runs exclusively through the stored GitHub App (`checks: read`) and computes `state` (`passed`, `pending`, `missing`, `failed`) for `github-actions` runs on that commit.
 - Validates the `commit` query parameter (`422 validation.failed`), enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), and removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
@@ -46,7 +44,7 @@ Unknown query parameters are rejected with `422`.
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
 | `409` | `instance.auto_deploy_gate_unreadable` | The Project does not use `github_app` on `github.com/`, no GitHub App is stored, the App is not installed on the repository, or its private key is unusable. |

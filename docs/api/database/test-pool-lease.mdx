@@ -7,7 +7,7 @@ description: "Lease one clean parallel test database slot from an Instance-owned
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Request body** (optional; unknown fields are rejected with `422`):
   - `instance_id`: optional numeric Instance ID using the lease (defaults to the connection's owning Instance while that Instance exists; a destroyed Instance no longer owns the connection). When provided, `env.DB_HOST` resolves to the container-reachable host (the Instance bridge address on the same node, else the server's private IPv4 address).
   - `holder`: optional label (`1` to `128` printable characters) identifying the test run; defaults to a generated UUID.
@@ -27,7 +27,7 @@ description: "Lease one clean parallel test database slot from an Instance-owned
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No database connection has this slug, or the named Instance or server does not exist. |
 | `409` | `database.connection_inactive` | The database connection is not `active`. |
 | `409` | `database.test_pool_missing` | The database connection has no provisioned test database pool. |

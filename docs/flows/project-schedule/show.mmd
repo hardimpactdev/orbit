@@ -10,12 +10,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: project:schedule:show<br/>GET /api/v1/projects/{project}/schedules/{schedule}
   %%> Request:
-  %%> - `GET /api/v1/projects/{project}/schedules/{schedule}` with a bearer token
+  %%> - `GET /api/v1/projects/{project}/schedules/{schedule}`
   %%> - path parameters: `project` (slug), `schedule` (name)
   %%> - MCP: `tools/call project-schedule-show`
-  Note over G: Authenticate<br/>bearer token
+  Note over G: Authenticate<br/>WireGuard peer
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   G->>D: Load Project and Project schedule<br/>projects · project_schedules
   %%> What it does:
   %%> - looks up the Project by `slug` and the Project schedule by `name` (`404 not_found` if either is absent)
@@ -26,7 +26,7 @@ sequenceDiagram
     D-->>G: Project schedule row
     G-->>C: 200 OK<br/>data (includes spec.command)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, or `500 internal`
   end

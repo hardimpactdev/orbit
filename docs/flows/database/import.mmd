@@ -17,19 +17,18 @@ sequenceDiagram
   participant PG as Database server<br/>PostgreSQL · MySQL
   C->>G: database:import<br/>POST /api/v1/database-connections/{database}/import
   %%> Request:
-  %%> - `POST /api/v1/database-connections/{database}/import` with a bearer token in `Authorization`
+  %%> - `POST /api/v1/database-connections/{database}/import`
   %%> Body:
   %%> - raw PostgreSQL `pg_dump` or MySQL `mysqldump` plain-format dump (`.sql` or gzipped), 1 byte to 4 GiB, up to 1 hour upload timeout
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer access check (node_access.required) — bearer auth with optional Idempotency-Key
   Note over G: Authenticate, check guards and take hold<br/>SQL driver · active · one import at a time
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - database, server, and node exist (`404 not_found`)
   %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`)
   %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
   %%> - engine is `pgsql` or `mysql` and both database and server are `active` (Valkey `redis` or inactive returns `422 database.import_unsupported`); server has a private address (`409 database.server_inactive`)
   alt refused before upload
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Failure:
     %%> - stores nothing and starts no Operation
   else admitted

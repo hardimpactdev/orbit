@@ -7,7 +7,7 @@ description: "List managed database connections ordered by slug with optional se
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Query parameters**:
   - `server`: optional database server slug to filter by.
   - `limit`: optional page size (1 to 200, default 50).
@@ -20,7 +20,7 @@ description: "List managed database connections ordered by slug with optional se
 <div className="flow-at" data-chart="database/list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
+- Uses plain `orbit-gateway` naming.
 - Added the optional `server` filter (`404 not_found` if unknown), cursor pagination (`limit`, `cursor`, `422 validation.failed`), an explicit refusal branch, and the built response fields (`server`, `node`, `port`, `users`, `users_count`, `has_password`).
 </Accordion>
 
@@ -28,7 +28,7 @@ description: "List managed database connections ordered by slug with optional se
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | The requested `server` filter slug does not exist. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside 1 to 200 or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

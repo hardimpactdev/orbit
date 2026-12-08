@@ -20,16 +20,16 @@ sequenceDiagram
   participant D as Destination node<br/>orbit-agent
   C->>GW: instance:transfer<br/>POST /api/v1/instances/{instance}/transfer {node}
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/transfer` with `{node}`, a bearer token, and optional `Idempotency-Key` header
+  %%> - `POST /api/v1/instances/{instance}/transfer` with `{node}`, and optional `Idempotency-Key` header
   %%> Not built yet:
   %%> - `--name` and `--sqlite-source-path`
   Note over GW: Preflight and admit<br/>both nodes online app-dev · distinct · settled
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), valid `{node}` (`422 validation.failed`)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), valid `{node}` (`422 validation.failed`)
   %%> - distinct nodes (`409 instance.same_node`), each with an active `app-dev` role (`409 instance.node_not_app_dev`) and online (`409 instance.node_inactive`)
   %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default (`409 instance.default_has_copies`), and a free Conn Server port on destination if Conn is attached (`409 conn.port_unavailable`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
     %% not built yet: pause Instance Schedules before transfer and hold Route-serving nodes
     opt Pause Schedules & hold Route nodes (not built yet)

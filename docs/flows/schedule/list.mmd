@@ -10,12 +10,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: schedule:list<br/>GET /api/v1/schedules
   %%> Request:
-  %%> - `GET /api/v1/schedules` with a bearer token
+  %%> - `GET /api/v1/schedules`
   %%> - optional query: `target_type` (`instance`), `target_id` (Instance ID), `limit` (`1` to `200`, default `50`), `cursor`
   %%> - MCP: `tools/call schedule-list`
-  Note over G: Authenticate and validate query<br/>bearer token · target · paging
+  Note over G: Authenticate and validate query<br/>WireGuard peer · target · paging
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - rejects unknown query parameters or invalid `limit`/`cursor` (`422 validation_failed`)
   %%> - rejects `target_type` other than `instance` (`422 schedule.target_invalid`)
   alt allowed
@@ -28,7 +28,7 @@ sequenceDiagram
     D-->>G: Schedule rows
     G-->>C: 200 OK<br/>data[] · meta.next_cursor
   else refused
-    G--xC: Error reply<br/>401 · 422 · 500
+    G--xC: Error reply<br/>403 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `422 schedule.target_invalid`, `422 validation_failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `422 schedule.target_invalid`, `422 validation_failed`, or `500 internal`
   end

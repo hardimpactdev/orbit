@@ -19,7 +19,7 @@ Not every API call starts a background job:
 
 When you call an asynchronous endpoint—such as [`node:add`](/api/node/add) or [`instance:create`](/api/instance/create)—the Gateway follows one admission sequence:
 
-1. Validates authentication, request inputs, and resource guards (returning `401`, `404`, `409` such as `operation.target_busy`, or `422` `validation.failed` with per-field `details` before recording anything if a check fails).
+1. Validates caller identity and access, request inputs, and resource guards (returning `403`, `404`, `409` such as `operation.target_busy`, or `422` `validation.failed` with per-field `details` before recording anything if a check fails).
 2. Writes a new Operation record with `status: "running"` and a unique UUID. A secret the job needs that no record holds yet stays in the job's memory and is never stored.
 3. Spawns the background job, which sends durable whole-action orders to target node agents and waits for receipts.
 4. Returns HTTP `202 Accepted` immediately with the Operation record and `poll_after_seconds`.
@@ -43,7 +43,7 @@ Every HTTP endpoint under `/api/v1` that starts an Operation accepts an optional
 - **Header format.** Pass a single `Idempotency-Key` header of `1` to `128` case-sensitive ASCII characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, or `-`. A malformed or repeated header fails before target lookup or admission with HTTP `422` `validation.failed`, message `"The request data is invalid."`, and `error.details["Idempotency-Key"]`.
 - **Matching replay.** Repeat the same HTTP request—same key, target, query, and body—to receive HTTP `202 Accepted` with the original Operation (its current view), even after the Operation finishes. Concurrent retries sharing the same caller and key are serialized so a racing retry replays the first admission rather than hitting a target conflict. Use a new `Idempotency-Key` to start a new run or explicitly retry after a failure.
 - **Conflicting reuse.** Reusing a key for the same Operation kind with a different target or input returns HTTP `409` `operation.idempotency_conflict`. For WebSocket registry operations (`websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate`, `websocket.sync`), reusing a key across different WebSocket kinds returns HTTP `409` `websocket.idempotency_conflict`.
-- **Scoping and durability.** Keys are scoped per authenticated bearer token (hashed before storage; tokens are never stored) and per Operation kind. Stored keys are persisted in SQLite alongside the Operation, never expire, and survive Gateway downtime. Requests that accept secrets exclude those fields from the plain fingerprint and verify them through an encrypted verifier. Only admissions that return `202 Accepted` store a key.
+- **Scoping and durability.** Keys are scoped per calling node identity (WireGuard address and node creation timestamp) and per Operation kind. Stored keys are persisted in SQLite alongside the Operation, never expire, and survive Gateway downtime. Requests that accept secrets exclude those fields from the plain fingerprint and verify them through an encrypted verifier. Only admissions that return `202 Accepted` store a key.
 - **Endpoints that ignore it.** Endpoints that start no Operation—such as synchronous reads, Gateway-only mutations, MCP (`POST /mcp`), the GitHub webhook (`POST /api/v1/github/webhook`), and [`conn:environment:session`](/api/conn/environment-session) (which deduplicates via its open `conn.session_hold` Operation)—ignore `Idempotency-Key`.
 
 ## Orders, receipts, and the results journal
@@ -225,7 +225,7 @@ Whether you are scripting against the HTTP API or calling Orbit from a coding ag
 
 ### Live events
 
-UI and HUD clients can subscribe to `orbit.events.>` over NATS or WebSocket using the API bearer token to receive `operation.created` and `operation.updated` record events as Operations advance, without polling. See [Live events](/concepts/live-events).
+UI and HUD clients can subscribe to `orbit.events.>` over NATS WebSockets using a short-lived grant from [`realtime:auth`](/api/realtime/auth) to receive `operation.created` and `operation.updated` record events as Operations advance, without polling. See [Live events](/concepts/live-events).
 
 ### Listing and filtering history
 

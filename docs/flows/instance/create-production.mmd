@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/container/create-production.mmd
   %% command: instance:clone
   %% kind: instance.clone
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks; accepts domain directly instead of --preview-name plus node TLD
+  %% deviation: HTTP/MCP replaces CLI
   %% deviation: NATS JetStream orders (instance.source_read, instance.create with flavor=production, route.caddy_converge) and journaled receipts replace Swamp, Ansible, ssh, and CSR signing
   %% deviation: failed clone marks Instance failed and withdraws Route (keeping domain reserved until destroy) instead of reusing reserved record on retry (instance.clone_retry_conflict)
   %% not built yet: --branch override and --sqlite-source-path copy on instance:clone
@@ -21,11 +21,11 @@ sequenceDiagram
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Clone a production Instance<br/>POST /api/v1/instances/{instance}/clone
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/clone` with a bearer token, optional `Idempotency-Key` header, and numeric candidate Instance ID
+  %%> - `POST /api/v1/instances/{instance}/clone`, optional `Idempotency-Key` header, and numeric candidate Instance ID
   %%> - body: `node` (active `app-prod` node), `name` (1 to 63 lowercase letters, digits or inner hyphens, not `default`), and `domain` (private under the Gateway suffix, else public)
   Note over G: Validate, reserve Instance<br/>render .env · Route
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused)
   %%> - candidate exists (`404 not_found`) and is an `active` development Instance of a web-serving Project (`409 instance.candidate_unavailable`), and no other Operation holds it (`409 instance.lifecycle_busy`); while the clone runs, it holds the candidate against other Operations
   %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), `name` (`409 instance.exists`) and `domain` (`409 route.domain_conflict`) are free
   %%> Records:
@@ -96,7 +96,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
   end

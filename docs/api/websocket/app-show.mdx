@@ -7,7 +7,7 @@ description: "Show one WebSocket app by name and the Instances that attach it."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads one WebSocket app from SQLite by `name`, including `id`, `app_id`, public `key`, `credential_generation`, `created_at`, and attached `instance_ids`. Makes no node contact and starts no Operation.
 - **Redaction**: The app's private `secret` is never returned.
 
@@ -16,14 +16,14 @@ description: "Show one WebSocket app by name and the Instances that attach it."
 <div className="flow-at" data-chart="websocket/app-show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
-- Added explicit `401 unauthorized` and `404 not_found` error branches and included the built `credential_generation` and `created_at` fields.
+- Uses plain `orbit-gateway` naming.
+- Added explicit `403` and `404 not_found` error branches and included the built `credential_generation` and `created_at` fields.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No WebSocket app has this name. |
 | `500` | `internal` | Internal database error. |

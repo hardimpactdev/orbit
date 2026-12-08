@@ -11,7 +11,7 @@ description: "Read the calling node's held bearer session for an Instance's Conn
 
 ## Behavior
 
-- **Authentication and access**: Requires a bearer token in the `Authorization` header (`401 unauthorized`) and a node access grant to the node serving the Instance's Conn Server (`403 node_access.required`).
+- **Authentication**: Authenticated by WireGuard peer identity and node access to the node serving the Instance's Conn Server (see [Authentication](/api/overview#authentication)).
 - **Existing held session (`200 OK`)**: If the calling node already holds an active session on this environment, returns HTTP `200 OK` immediately with `Cache-Control: no-store` and `environment_id`, `url`, `pairing_id`, `token_type` (`Bearer`), `access_token`, and `expires_at`. Makes no node contact and starts no Operation. Present `access_token` directly to `url` as a bearer token.
 - **Minting a held session (`202 Accepted`, `conn.session_hold`)**:
   1. Checks that the environment belongs to a container Instance (`409 conn.environment_not_instance`), the Instance is not being removed (`409 instance.removal_conflict`), the container is running (`409 conn.environment_asleep`), the Gateway's admin session is valid (`409 conn.session_expired`), and the serving node's `orbit-agent` reports hold support (`409 conn.executor_unavailable`).
@@ -28,7 +28,7 @@ description: "Read the calling node's held bearer session for an Instance's Conn
 <div className="flow-at" data-chart="conn/environment-session"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI caller lane with `HTTP / MCP` and replaced WireGuard identity with bearer token authentication (`401 unauthorized`).
+- Replaced the CLI caller lane with `HTTP / MCP`.
 - Replaced Swamp runs, vault copies, private temp files, and `curl` calls with a sealed `conn.session_hold` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`) executed by `orbit-agent`.
 - Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, and updated Operation polling to `GET /api/v1/operations/{id}` instead of `/api/v1/conn/operations/{id}`.
 - Kept Orbit's hourly/at-wake renewal sweep, pre-mint, and host-server unregister drain in the chart as not built yet.
@@ -39,7 +39,7 @@ description: "Read the calling node's held bearer session for an Instance's Conn
 <div className="flow-at" data-chart="conn/pairing-revoke"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI caller lane with `HTTP / MCP` and replaced WireGuard identity with bearer token authentication (`401 unauthorized`).
+- Replaced the CLI caller lane with `HTTP / MCP`.
 - Replaced Swamp runs, vault copies, WebSocket RPC, and `curl` calls with a sealed `conn.pairing_revoke` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`) executed by `orbit-agent`.
 - Replaced Laravel/T3 naming with `orbit-gateway` and `Conn Server`, and updated Operation polling to `GET /api/v1/operations/{id}`.
 - Kept the explicit revoke caller (`POST …/pairings/revoke` with optional `node_id` and `pairing_id`) in the chart as not built yet.
@@ -49,7 +49,6 @@ description: "Read the calling node's held bearer session for an Instance's Conn
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
 | `403` | `node_access.required` | The calling node has no access grant to the node serving this Conn Server. |
 | `404` | `not_found` | No Conn Server environment matches `{environment}`. |
 | `409` | `conn.environment_not_instance` | The environment does not belong to a container Instance. |

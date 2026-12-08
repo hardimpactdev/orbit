@@ -8,7 +8,7 @@ description: "Change a Process's command, environment or image."
 Changes a running Process. Send only the members to change; the others keep their stored values, and `null` clears an optional one. An Instance Process whose `working_directory` is cleared runs in the Instance's application folder again, as on [`process:create`](/api/process/create). A systemd Process keeps the `environment_file` it was placed with. The body cannot name one, not even `null` (`422`): systemd reads the file as root before it starts the Process as its user. For a docker Process, a new image is how you upgrade it.
 
 ```sh
-curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -X PATCH -H "Content-Type: application/json" \
   -d '{"environment": {"API_KEY": "…"}, "restart_policy": "always"}' \
   https://gateway.example/api/v1/processes/7
 ```
@@ -27,7 +27,7 @@ curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/js
 <div className="flow-at" data-chart="process/update"></div>
 
 <Accordion title="Changes from Orbit">
-- Split Project process template edits onto [`project:process:update`](/api/project-process/update) instead of sharing `process:update`; replaced CLI / MCP and WireGuard checks with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
+- Split Project process template edits onto [`project:process:update`](/api/project-process/update) instead of sharing `process:update`; replaced CLI / MCP with `HTTP / MCP`.
 - Refused in-place runtime changes (`422 process.target_unsupported`; destroy and create with the other runtime instead), so Orbit's remove-retired-unit step is omitted; added `tool` updates for `systemd` Processes.
 - Replaced Swamp, ssh, `cfgmgmt`, and multi-step engine plans with whole-action NATS JetStream orders (`process.create` for `systemd`, `process.update` for `docker`) on `orbit.agent.{node}.orders` and journaled receipts on `orbit.agent.{node}.receipts`.
 - Stores the merged spec only after the node confirms the update (keeping replaced environment values in `retired_secrets` for log redaction) and replaced Docker's `docker rm -f` + `docker run -d` with parking the current container beside the new one so failed checks roll back (`process.upgrade_rolled_back`) and restore the previous spec; omitted the Gateway scheduler / Horizon release-container branch.
@@ -38,7 +38,7 @@ curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/js
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `operation.target_busy` | Another Operation holds the Process. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `process.update` request. |

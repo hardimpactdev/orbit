@@ -9,12 +9,12 @@ Show the Gateway's stored GitHub App public state and the installations recorded
 
 ```bash
 curl -sS "https://gateway.orbit/api/v1/github/app" \
-  -H "Authorization: Bearer $ORBIT_TOKEN"
+ 
 ```
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized`). Also available as read-only MCP tool `github-app-show`.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)). Also available as read-only MCP tool `github-app-show`.
 - **Activity**: Recorded as `github:app:show` (read-sampled on success). Makes no GitHub API call, no node contact, and starts no Operation.
 - **States**:
   - **`registered`**: Returns `name`, `slug`, `app_id`, `owner`, `url`, `settings_url`, `webhook_configured` (whether an encrypted webhook secret is stored), `installations`, `installations_status`, and `observed_at`.
@@ -36,7 +36,7 @@ curl -sS "https://gateway.orbit/api/v1/github/app" \
 <div className="flow-at" data-chart="github/app-show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and access checks (`403`) and the PHP passthrough with bearer token authentication (`401 unauthorized`).
+- Handled directly in `orbit-gateway` without a PHP passthrough.
 - Added `webhook_configured` and `settings_url` to the response, returned `{ "data": ... }` without a `meta` wrapper, and removed `github.unavailable` because `github:app:show` reads only SQLite.
 </Accordion>
 
@@ -44,6 +44,6 @@ curl -sS "https://gateway.orbit/api/v1/github/app" \
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `github.app_missing` | The Gateway has no GitHub App and no pending registration. Run [`github:app:install`](/api/github/app-install) or [`github:app:adopt`](/api/github/app-adopt). |
 | `500` | `internal` | Internal database error. |

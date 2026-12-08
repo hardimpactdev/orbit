@@ -8,7 +8,7 @@ description: "Install a systemd service unit or Docker container as a Process on
 Use `process:create` to run one long-lived service as a systemd unit (on a node or inside an Instance's container) or as a Docker container (on a node, from a pinned image). For `systemd`, Orbit renders the unit, checks it with `systemd-analyze verify`, installs it, and starts it unless you send `start: false`. For `docker`, Orbit pulls the pinned image, creates the container with its mounts, ports, and health check, and starts it unless `start: false`.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -H "Content-Type: application/json" \
   -d '{"target_type":"node","target_id":"node-1","name":"queue","runtime":"systemd",
        "command":["/usr/bin/php","/srv/app/artisan","queue:work"],
        "environment":{"QUEUE_TOKEN":"..."}}' \
@@ -64,7 +64,7 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` (starts 
 <div className="flow-at" data-chart="process/create"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`), and moved Project process templates to [`project:process:create`](/api/project-process/create).
+- Replaced the CLI lane with `HTTP / MCP`, added and moved Project process templates to [`project:process:create`](/api/project-process/create).
 - Replaced Swamp, ssh, and `cfgmgmt` steps with a sealed whole-action `process.create` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`).
 - Defaulted `start` to `true` (Orbit defaulted to `false`), added `tool` linking for `systemd` Processes, required pinned `repository@sha256:<64 hex>` images for `docker` Processes on nodes, and dropped the Gateway scheduler / Horizon release-container branch.
 - Kept Orbit's Vite dev Process preset (`--preset=vp-dev`), Docker dev-band port guard (`instance.dev_band_reserved`), production release directory check, and explicit `required_mount_paths` `stat` pre-check in the chart as not built yet.
@@ -93,7 +93,7 @@ The node has up to 25 minutes to pull the image and create a `docker` Process; a
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | The target node or Instance does not exist. |
 | `409` | `process.name_taken` | Another Process of this owner already uses this name. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `process.create` request. |

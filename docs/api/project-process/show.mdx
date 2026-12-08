@@ -7,7 +7,7 @@ description: "Show one Project process template by `id`, including its command."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads one Project process from the Gateway database by Project `slug` and process `id` (the `id` that `project:process:list` answers). Makes no node contact and starts no Operation.
 - **Redaction**: Includes `spec.command` and all stored `spec` fields. Every value in `spec.environment` is returned as `[REDACTED]`.
 
@@ -17,7 +17,7 @@ description: "Show one Project process template by `id`, including its command."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `project:process-definition:show` (`/projects/{project}/process-definitions/{process_definition}`, `process_definitions`) to `project:process:show` (`/projects/{project}/processes/{process}`, `project_processes`).
-- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`).
+- Handled directly in `orbit-gateway` without PHP pass-through.
 - Returns `{ data }` without a `meta` object, including `spec.command` with `spec.environment` values replaced by `[REDACTED]`.
 </Accordion>
 
@@ -25,6 +25,6 @@ description: "Show one Project process template by `id`, including its command."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug, or no Project process has this `id` on the Project. |
 | `500` | `internal` | Internal database error. |

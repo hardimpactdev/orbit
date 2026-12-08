@@ -14,10 +14,9 @@ sequenceDiagram
   %%> Request:
   %%> - `POST /api/v1/projects/{project}/processes`, parameters `project`, body `name`, `environments`, `spec`
   %%> - MCP: `tools/call project-process-create`
-  %% deviation: bearer token auth (401 unauthorized) replaces WireGuard peer and node-access checks (403) and the PHP pass-through note
-  Note over G: Authenticate and validate<br/>bearer · strict JSON · spec
+  Note over G: Authenticate and validate<br/>WireGuard peer · strict JSON · spec
   %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   %%> - rejects duplicate JSON object keys and unsupported keys in the body, `spec`, or `spec.volumes` (`422 validation.failed`)
   %%> - validates `name`, `environments`, `spec.runtime` (`systemd` or `docker`), `spec.command`, `restart_policy`, `keep_alive`, and runtime- or development-only fields; normalizes omitted volume `read_only` to `false`
   alt allowed
@@ -30,7 +29,7 @@ sequenceDiagram
     %% deviation: single-record response returns data without meta, with spec.environment values replaced by [REDACTED]
     G-->>C: 201 Project process<br/>data (environment redacted)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 project_process.name_taken`, `422 validation.failed`, `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409 project_process.name_taken`, `422 validation.failed`, `500 internal`
   end

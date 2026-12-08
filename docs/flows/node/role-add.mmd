@@ -19,10 +19,9 @@ sequenceDiagram
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
   %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`) and optional per-node `settings` patch
-  %% deviation: bearer token check (401 unauthorized) and per-node claim shared by node lifecycle, role and converge Operations (409 operation.target_busy) replace WireGuard authority checks (node_access.required) — bearer auth only
   Note over GW: Check recorded state<br/>token · role · settings · lock
   %%> Requirements:
-  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
+  %%> - checks WireGuard peer identity and node access (`403`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - validates `role`, optional `settings`, and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)
   %%> - refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` in `settings` while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`)
   %%> - refuses protected role `vpn` (`422 validation.failed`, `details.role`: `Role [vpn] is protected from generic mutation.`); `vpn` can still be given at `node:add`
@@ -32,9 +31,9 @@ sequenceDiagram
   %%> - returns `500` (`internal`) on a database error
   alt caller refused
     %% path: access-refused
-    GW--xC: 401 unauthorized
+    GW--xC: 403 peer refused
     %%> On failure:
-    %%> - missing or invalid bearer token; no assignment or Operation changes
+    %%> - unknown WireGuard peer, forbidden browser origin, or missing node access; no assignment or Operation changes
   else invalid, protected, singleton, or conflicting role
     %% path: role-refused
     GW--xC: 422 validation.failed

@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/container/deploy-production.mmd
   %% command: instance:deploy
   %% kind: instance.deploy
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks; every production Instance uses release containers (no host-checkout branch)
+  %% deviation: HTTP/MCP replaces CLI
   %% deviation: NATS JetStream orders (instance.capacity_read, whole-action instance.deploy with flavor=production, instance.release_read) and journaled receipts replace Swamp workflows over ssh
   %% deviation: Gateway computes RAM and pool headroom with capacity reservations across parallel deploys; preparation stops between deploys instead of freezing into swap
   %% deviation: pre-verification failures switch back and run release_unused; unconditional post-deploy release_read updates Gateway records
@@ -22,12 +22,12 @@ sequenceDiagram
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Deploy a production Instance<br/>POST /api/v1/instances/{instance}/deploy
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token, optional `Idempotency-Key` header, and optional full lowercase hex `commit` (40 or 64 chars)
+  %%> - `POST /api/v1/instances/{instance}/deploy`, optional `Idempotency-Key` header, and optional full lowercase hex `commit` (40 or 64 chars)
   %%> - first deploy defaults to the clone's recorded commit; later deploys resolve the deployment branch's head when `commit` is omitted
   %%> - also started automatically by the Gateway's per-minute auto-deploy policy when enabled on the Instance
-  Note over G: Authenticate, hold Instance, check commit<br/>bearer token · active · busy
+  Note over G: Authenticate, hold Instance, check commit<br/>WireGuard peer · active · busy
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `commit` if given (`422 validation.failed`, unknown fields refused)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `commit` if given (`422 validation.failed`, unknown fields refused)
   %%> - Instance exists (`404 not_found`), is a production Instance (`409 instance.deploy_unsupported`), is `active` with no other running Operation (`409 operation.target_busy`), and its Project holds a repository (`409 project.repository_required`)
   alt allowed
     G->>D: Record Operation<br/>instance.deploy
@@ -114,7 +114,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409` conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
   end

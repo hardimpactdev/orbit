@@ -2,18 +2,18 @@
 title: "realtime:show"
 sidebarTitle: "realtime:show"
 openapi: "/openapi.json GET /api/v1/realtime"
-description: "Show the NATS URL, subject, and event types for subscribing to live record events."
+description: "Show the NATS WebSocket URL, subject, and event types for subscribing to live record events."
 ---
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header (`401 unauthorized` if missing or invalid).
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Returns the Gateway's live-event subscription details from configuration without contacting any node or starting an Operation. The response contains no secrets.
 - **Response fields**:
-  - `url`: NATS URL for clients from `ORBIT_REALTIME_URL` (for example `wss://gateway.orbit:4223`), or `null` when `ORBIT_REALTIME_URL` is not configured on the Gateway.
+  - `url`: NATS WebSocket URL for clients from `ORBIT_REALTIME_URL` (for example `wss://gateway.orbit:4223`), or `null` when `ORBIT_REALTIME_URL` is not configured on the Gateway.
   - `subject`: NATS wildcard subject to subscribe to (`<prefix>.events.>`, default `orbit.events.>`).
   - `events`: list of event types the Gateway publishes (`node.created`, `node.updated`, `node.deleted`, `instance.created`, `instance.updated`, `instance.deleted`, `route.created`, `route.updated`, `route.deleted`, `process.created`, `process.updated`, `process.deleted`, `operation.created`, `operation.updated`, `activity.created`). Each event arrives on `<prefix>.events.<type>`.
-- **Subscribing**: Connect to `url` with NATS (`nats.ws` in a browser, or a native NATS client on the NATS port), passing the API bearer token as the NATS `token`, and subscribe to `subject`. The Gateway's NATS auth callout grants subscribe-only access to `<prefix>.events.>` and denies publishing. Credentials expire after one hour and reconnect through the same check. There is no replay: reload lists over HTTP after a reconnect. See [Live events](/concepts/live-events).
+- **Subscribing**: Before connecting or reconnecting over WebSocket, call [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`) to mint a 15-minute peer-bound scoped NATS WebSocket grant, pass that token as the NATS `token`, and subscribe to `subject`. Browser WebSocket clients are never admitted by WireGuard IP alone. There is no replay: reload lists over HTTP after a reconnect. See [Live events](/concepts/live-events).
 
 ## Flow
 
@@ -21,8 +21,7 @@ description: "Show the NATS URL, subject, and event types for subscribing to liv
 
 <Accordion title="Changes from Orbit">
 - Replaced Reverb discovery (`url`, `key`, `channel: "orbit"`) with NATS live-event discovery (`url` from `ORBIT_REALTIME_URL`, `subject`, and `events`).
-- Replaced WireGuard peer identity and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Clients authenticate directly to NATS with the API bearer token through the Gateway's auth callout rather than calling a separate broadcasting auth endpoint.
+- Clients mint a 15-minute peer-bound NATS WebSocket grant via [`realtime:auth`](/api/realtime/auth) rather than calling a Reverb broadcasting auth endpoint.
 - HTTP API only; no CLI command or MCP tool is wired for `realtime:show`.
 </Accordion>
 
@@ -30,5 +29,5 @@ description: "Show the NATS URL, subject, and event types for subscribing to liv
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `500` | `internal` | Internal server error. |

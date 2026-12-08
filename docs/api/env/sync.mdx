@@ -8,14 +8,13 @@ description: "Write an Instance's stored environment variables into its .env fil
 Writes an Instance's stored encrypted environment variables into its `.env` file on its serving node. Works on both production and development Instances. Returns HTTP `202 Accepted` with a running Operation.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-  https://gateway.example/api/v1/instances/14/environment/sync
+curl -X POST https://gateway.example/api/v1/instances/14/environment/sync
 ```
 
 To replace a development Instance's `.env` with only the stored keys (dropping unlisted lines):
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -X POST -H "Content-Type: application/json" \
   -d '{"force":true}' \
   https://gateway.example/api/v1/instances/12/environment/sync
 ```
@@ -30,21 +29,21 @@ Optional JSON body. Unknown fields are rejected with `422`.
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Path parameter**: Numeric Instance ID (`{instance}`).
 - **Production Instances (`env.sync`)**:
   1. Verifies the Instance is `active` with no holding lifecycle or attachment Operation (`409 instance.lifecycle_busy`) and has a live release (`409 process.target_inactive`).
   2. Starts an `env.sync` Operation and returns HTTP `202 Accepted`.
-  3. Sends a NATS JetStream whole-action order (`instance.release_environment` on `orbit.agent.{node}.orders`) carrying the rendered `.env` and the running production Processes whose `restart_on_deploy` is not `false` (NATS authentication and sealed credentials are being built). The Gateway waits for the receipt up to 6 minutes plus 2.5 minutes per Process it cycles: the release lock (60 s), the configuration cache (120 s), the web server reload (60 s) and each Process check and cycle (30 s and 120 s), with 2 minutes to spare.
-  4. On the `app-prod` node, `orbit-agent` holds the release lock, confirms the live release container is running (`process.target_inactive` if stopped), writes `{application}/.env` (`0640`), runs `php artisan config:cache --no-interaction` when `bootstrap/cache/config.php` is present, reloads the web server unit, and cycles each active listed Process unit.
+  3. Sends a sealed NATS JetStream whole-action order (`instance.release_environment` on `orbit.agent.{node}.orders`) carrying the rendered `.env` and the running production Processes whose `restart_on_deploy` is not `false`. The Gateway waits for the receipt up to 6 minutes plus 2.5 minutes per Process it cycles: the release lock (60 s), the configuration cache (120 s), the web server reload (60 s) and each Process check and cycle (30 s and 120 s), with 2 minutes to spare.
+  4. On the `app-prod` node, `orbit-agent` holds the release lock, confirms the live release container is running (`process.target_inactive` if stopped), writes `{application}/.env` (`0640`) through typed Incus calls, runs `php artisan config:cache --no-interaction` when `bootstrap/cache/config.php` is present (keeping refresh output private), reloads the web server unit, and cycles each active listed Process unit.
   5. Reports the live commit, whether cached config was updated (`runtime`), and the cycled Process units in the Operation's `result`. Nothing is rolled back on failure; fix the error and repeat `env:sync`.
 - **Development Instances (`instance.sync_environment`)**:
   1. Verifies the Instance is `active` on an online node (`409 env.owner_unavailable`), has no holding Operation (`409 instance.lifecycle_busy`), is awake (`409 process.target_inactive`; env:sync does not wake it), and stores at least one key (`409 env.configuration_missing`).
   2. Starts an `instance.sync_environment` Operation (input holds key names and `force` only) and returns HTTP `202 Accepted`.
-  3. Reads the encrypted values from the Gateway database when the job runs and publishes an `instance.sync_environment` order on NATS JetStream (`orbit.agent.{node}.orders`).
-  4. On the `app-dev` node, `orbit-agent` updates every stored key in place inside `{application}/.env` (leaving unlisted lines, permissions, and owner intact, or replacing the file with only the stored keys when `force` is `true`) and cycles running units.
+  3. Reads the encrypted values from the Gateway database when the job runs and publishes a sealed `instance.sync_environment` order on NATS JetStream (`orbit.agent.{node}.orders`).
+  4. On the `app-dev` node, `orbit-agent` updates every stored key in place inside `{application}/.env` through typed Incus calls (leaving unlisted lines, permissions, and owner intact, or replacing the file with only the stored keys when `force` is `true`) and cycles running units.
   5. Marks the Operation `succeeded` with non-secret key names and counts (`changed`, `key_count`, `keys`, `environment`, and cycled unit names).
-- **Secrets**: Environment values never appear in HTTP responses, Operation inputs or results, or logs.
+- **Secrets**: Environment values never appear in HTTP responses, validation errors, Operation inputs or results, Activity records, or logs.
 - **Being built**: Pre-write foreign-key checks (`env.keys_not_observed`, `env.sync_would_drop_keys`), `.env.testing` rendering, placeholder expansion (`{{instance.domain}}`, `{{instance.environment}}`), and production database-endpoint drift checks are being built.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID until `status` is `succeeded` or `failed`.
 
@@ -53,7 +52,7 @@ Optional JSON body. Unknown fields are rejected with `422`.
 <div className="flow-at" data-chart="env/sync"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI caller lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication, and removed the PHP/Rust admission split and Swamp references.
+- Replaced the CLI caller lane with `HTTP / MCP` and removed the PHP/Rust admission split and Swamp references.
 - Replaced per-primitive planner steps with NATS JetStream whole-action orders (`instance.release_environment` for production Instances, Operation `env.sync`; `instance.sync_environment` for development Instances, Operation `instance.sync_environment`) and journaled receipts (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`).
 - Writes every stored key directly on development Instances (with optional `force: true` to replace the file) instead of waiting on a pending-key queue.
 - Kept Orbit's foreign-key observation refusal (`env.keys_not_observed` / `env.sync_would_drop_keys`), `orbit-env` `0640` group check, `.env.testing` render, and production database-endpoint drift check in the chart as not built yet.
@@ -63,7 +62,7 @@ Optional JSON body. Unknown fields are rejected with `422`.
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `env.owner_unavailable` | The development Instance is not `active`, or its serving node is offline. |
 | `409` | `env.configuration_missing` | The development Instance stores no environment variables to write. |

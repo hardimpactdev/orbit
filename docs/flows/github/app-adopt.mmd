@@ -17,17 +17,16 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Adopt existing App<br/>POST /api/v1/github/app/adopt
   %%> Request:
-  %%> - `POST /api/v1/github/app/adopt` with bearer token
+  %%> - `POST /api/v1/github/app/adopt`
   %%> - JSON body: `app_id` (> 0), `private_key` (PKCS#1 or PKCS#8 RSA PEM), optional `webhook_secret` (16-256 printable ASCII characters without spaces)
   %%> - HTTP only; no MCP tool
-  %% deviation: bearer token auth (401), key/secret validation (422 without echoing input), and single-App conflict check (409 github.app_exists) replace WireGuard peer and access checks (403)
-  Note over G: Authenticate and validate<br/>bearer · PEM · no existing App
+  Note over G: Authenticate and validate<br/>WireGuard peer · PEM · no existing App
   %%> Checks:
-  %%> - verifies bearer token (`401 unauthorized`)
+  %%> - verifies WireGuard peer identity and node access (`403`)
   %%> - validates `app_id`, RSA PEM `private_key`, optional `webhook_secret`, and rejects unknown fields (`422 validation_failed`, fixed message never echoes the key)
   %%> - confirms no App is stored yet (`409 github.app_exists`)
   alt refused
-    G--xC: Error reply<br/>401 · 409 · 422
+    G--xC: Error reply<br/>403 · 409 · 422
     %%> Result:
     %%> - stores nothing and does not call GitHub
   else valid and no App stored

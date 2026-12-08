@@ -14,10 +14,9 @@ sequenceDiagram
   C->>G: Show Process<br/>GET /api/v1/processes/{process}
   %%> Request:
   %%> - `GET /api/v1/processes/{process}` with the numeric Process ID
-  %% deviation: bearer token auth (401 unauthorized) replaces WireGuard peer and node-access checks (403); non-integer or missing ID returns 404 not_found
-  Note over G: Check bearer token<br/>Authorization header
+  Note over G: Check WireGuard peer and access<br/>Authorization header
   %%> Guards:
-  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
+  %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`))
   %%> - parses `process` as an integer (non-integer returns `404 not_found`)
   alt row exists
     G->>D: Read the record<br/>processes by ID
@@ -29,9 +28,9 @@ sequenceDiagram
     %% deviation: single-record response returns data without meta
     G-->>C: 200 Process<br/>data
   else refused or missing
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`: missing or invalid bearer token
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`): unknown WireGuard peer, forbidden browser origin, or missing node access
     %%> - `404 not_found`: no Process has this ID, or the path ID is not an integer
     %%> - `500 internal`: internal database error
   end

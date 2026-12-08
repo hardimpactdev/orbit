@@ -16,19 +16,19 @@ sequenceDiagram
   participant PG as Database server<br/>PostgreSQL · MySQL
   C->>G: database:query<br/>POST /api/v1/database-connections/{database}/query
   %%> Request:
-  %%> - `POST /api/v1/database-connections/{database}/query` with a bearer token in `Authorization`
+  %%> - `POST /api/v1/database-connections/{database}/query`
   %%> Input:
   %%> - JSON `{"sql": "...", "write": false}`; `write` accepts `true`, `false`, `1`, `0`, `"1"`, `"0"`, or `null`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access check (node_access.required) while keeping optional Idempotency-Key; SQL validation moved to orbit-agent so Gateway never inspects or stores SQL — bearer auth and zero-SQL-storage design
+  %% deviation: SQL validation moved to orbit-agent so Gateway never inspects or stores SQL
   Note over G: Authenticate, validate shape and check guards<br/>SQL driver · SQL not read or stored
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - `sql` is a string, `write` is valid, and no unknown fields are sent (`422 validation.failed`)
   %%> - database, server, and node exist (`404 not_found`); engine is `pgsql` or `mysql` (Valkey `redis` returns `422 database.driver_unsupported`)
   %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`) and is `active` (`409 database.connection_inactive`)
   %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`); server has a recorded private address (`409 database.server_inactive`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Failure:
     %%> - starts no Operation
   else read (write is false)

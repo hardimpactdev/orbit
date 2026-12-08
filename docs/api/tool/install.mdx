@@ -8,7 +8,7 @@ description: "Install an apt package or a release binary on a node as a Tool Orb
 Use `tool:install` to put a package on a node and have Orbit keep it there: an apt package, optionally from a signed [apt repository](/api/tool/apt-repository-add), or a binary from a checksummed release tarball such as the Conn Server. The Gateway records the [Tool](/concepts/tools), holds the node, and sends one `tool.install` action to the node's agent.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -H "Content-Type: application/json" \
   -d '{"node":"web-1","manager":"apt","package":"jq"}' \
   https://gateway.example/api/v1/tools
 ```
@@ -16,7 +16,7 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 A release Tool needs an exact version and its tarball:
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -H "Content-Type: application/json" \
   -d '{"node":"web-1","manager":"release","package":"conn-server","desired_version":"1.2.0",
        "release":{"url":"https://example.com/conn-server-1.2.0.tar.gz",
                   "sha256":"<64 lowercase hex>","source":"bin/conn-server",
@@ -76,7 +76,7 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `tool.core` | `manager` is `agent`. |
 | `409` | `tool.repository_not_ready` | The named repository is not `ready`. |

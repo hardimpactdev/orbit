@@ -8,7 +8,7 @@ description: "Add a named deploy step to a production Instance."
 Adds a named bash deploy step to a production Instance. The step runs during the next [`instance:deploy`](/api/instance/deploy); adding a step contacts no node and starts no Operation.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -X POST -H "Content-Type: application/json" \
   -d '{"name":"composer","command":"composer install --no-dev --optimize-autoloader","phase":"before_activation","timeout_seconds":300,"required":true}' \
   https://gateway.example/api/v1/instances/14/deploy-steps
 ```
@@ -28,7 +28,7 @@ Unknown fields are rejected with `422`.
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
 - **Execution**: Inserts the step in phase order (`before_activation` steps before `after_activation` steps) in one transaction and returns HTTP `201 Created` with the created step.
 
@@ -37,7 +37,6 @@ Unknown fields are rejected with `422`.
 <div className="flow-at" data-chart="instance/deploy-step-create"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), 32-step and 3,600-second total timeout budget, encrypted command storage, and same-phase `before`/`after` placement in `orbit-gateway`; removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -45,7 +44,7 @@ Unknown fields are rejected with `422`.
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
 | `422` | `validation.failed` | `"The request data is invalid."` — a field is missing, unknown, or invalid; `name` is already taken; both `before` and `after` are set; a placement target is not in the same phase; or the 32-step or 3,600-second limit is exceeded (per-field messages in `error.details`). |

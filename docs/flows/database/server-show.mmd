@@ -12,15 +12,14 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: database:server:show<br/>GET /api/v1/database-servers/{server}
   %%> Request:
-  %%> - `GET /api/v1/database-servers/{server}` with a bearer token in `Authorization`
-  %% deviation: bearer token check (401 unauthorized) and explicit 401/404 branches replace WireGuard peer and Gateway access checks (403) — bearer auth only
-  Note over G: Check bearer token
+  %%> - `GET /api/v1/database-servers/{server}`
+  Note over G: Check WireGuard peer and access
   %%> Authentication:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   alt token invalid
-    G--xC: 401 unauthorized
+    G--xC: 403 peer.identity_unknown · node_access.required
     %%> Result:
-    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
+    %%> - returns `403` (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
   else token valid
     G->>D: Resolve server by slug<br/>database_servers
     %%> What it does:

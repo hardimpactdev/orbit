@@ -8,7 +8,7 @@ description: "Put a development Instance to sleep to free its node's memory."
 Puts a development Instance to sleep. The node freezes its container, or stops it when its memory does not fit in swap, so an Instance nobody visits costs almost no memory. The next visit to one of its Routes wakes it again on its node (see [How a visit wakes the Instance](/concepts/sleep-transfer-and-logs#how-a-visit-wakes-the-instance)), and [`instance:wake`](/api/instance/wake) wakes it on request. The Gateway's idle check starts the same sleep for an Instance nobody visited for a whole idle window (see [How Orbit knows an Instance is idle](/concepts/sleep-transfer-and-logs#how-orbit-knows-an-instance-is-idle)).
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/instances/12/sleep
+curl -X POST https://gateway.example/api/v1/instances/12/sleep
 ```
 
 ## Behavior
@@ -25,7 +25,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 <div className="flow-at" data-chart="instance/sleep"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced CLI, idle sweep, Conn callers, and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`).
+- Replaced CLI, idle sweep, and Conn callers with `HTTP / MCP`.
 - Removed the pre-admission signed live-guest read and `409 instance.executor_unavailable`: admission checks Gateway records only, and the Operation checks node liveness and container presence on execution.
 - Replaced signed executor attempts and explicit journal-read RPC with sealed whole-action `instance.sleep` orders (`<operation>.instance.sleep.0`) on NATS JetStream (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`).
 - Added automatic recovery inside the Operation: `instance.container_sleep_incomplete` triggers `instance.wake` so the container is not left unavailable.
@@ -38,7 +38,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance matches this identifier. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance, including a running `instance:clone` that uses this Instance as its candidate. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active`. |

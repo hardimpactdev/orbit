@@ -1,0 +1,40 @@
+---
+title: "instance:setup"
+sidebarTitle: "instance:setup"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/setup"
+description: "Run a Project's current setup steps from start to finish inside an active development Instance."
+---
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Path parameter**: Numeric Instance ID (`{instance}`).
+- **Execution (`instance.setup`)**:
+  1. Verifies the Instance exists (`404 not_found`), is an active development Instance (`409 instance.setup_unavailable` for production or non-active Instances), and is not held by another lifecycle Operation (`409 operation.target_busy`).
+  2. Records an `instance.setup` Operation (`input: {"instance_id"}`) and returns HTTP `202 Accepted` (supports `Idempotency-Key`).
+  3. Checks the serving `app-dev` node is online and wakes the Instance first if it is asleep.
+  4. Loads the Project's current encrypted setup step list at dispatch and sends a sealed `instance.setup` order over NATS JetStream (`orbit.agent.<node>.orders`).
+  5. `orbit-agent` runs every step from the start of the list inside the Instance's container and stops at the first failure (`instance.setup_step_failed`).
+  6. Records the journaled receipt (`orbit.agent.<node>.receipts`) and marks the Operation `succeeded` or `failed`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/setup"></div>
+
+<Accordion title="Changes from Orbit">
+- Runs inside the development Instance's container via a sealed `instance.setup` NATS JetStream order instead of on a host checkout.
+- Wakes a sleeping development Instance automatically and loads the Project's current setup step list at dispatch.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No Instance has this numeric ID. |
+| `409` | `instance.setup_unavailable` | The Instance is a production Instance or is not `active`. |
+| `409` | `operation.target_busy` | Another lifecycle Operation currently holds this Instance. |
+| `409` | `operation.idempotency_conflict` | `Idempotency-Key` was reused with a different target or input. |
+| `422` | `validation.failed` | Invalid `Idempotency-Key` header. |
+| `500` | `internal` | Internal Gateway error. |

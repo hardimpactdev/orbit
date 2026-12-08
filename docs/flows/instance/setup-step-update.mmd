@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/setup-step-update.mmd
   %% command: instance:setup-step:update
   %% kind: instance.setup_step.update
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: adds inputs field, one step-list limit (900 s a step, 3,600 s a list, no rebalance), and aligns error codes (404 setup_step.not_found, 422 validation.failed) without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,11 +12,11 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Update a setup step<br/>PATCH /api/v1/projects/{project}/setup-steps/{step}
   %%> Request:
-  %%> - `PATCH /api/v1/projects/{project}/setup-steps/{step}` with a bearer token
+  %%> - `PATCH /api/v1/projects/{project}/setup-steps/{step}`
   %%> - body: at least one of `command`, `timeout_seconds`, `inputs`, or `before` or `after`
-  Note over G: Authenticate and validate fields<br/>bearer token · non-empty · fields
+  Note over G: Authenticate and validate fields<br/>WireGuard peer · non-empty · fields
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - requires at least one change and validates `command`, `timeout_seconds`, `inputs`, and JSON shape (`422 validation.failed`)
   G->>D: Load Project and current steps<br/>projects · project_setup_steps
   %%> What it does:
@@ -37,7 +36,7 @@ sequenceDiagram
     %%> Result:
     %%> - the updated setup step in `data`
   else refused
-    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found` or `setup_step.not_found`, `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found` or `setup_step.not_found`, `422 validation.failed`, or `500 internal`
   end

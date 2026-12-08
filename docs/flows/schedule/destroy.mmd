@@ -12,19 +12,19 @@ sequenceDiagram
   participant N as Instance container<br/>systemd · /etc/orbit/schedules
   C->>GW: schedule:destroy<br/>DELETE /api/v1/schedules/{schedule}
   %%> Request:
-  %%> - `DELETE /api/v1/schedules/{schedule}` with a bearer token
+  %%> - `DELETE /api/v1/schedules/{schedule}`
   %%> - path parameter: `schedule` (UUID)
   %%> - MCP: `tools/call schedule-destroy`
   Note over GW: Admit and mark removing<br/>Schedule: removing · schedule.destroy
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - WireGuard peer identity and node access (`403`)
   %%> - Schedule and its Instance exist (`404 not_found`)
   %%> - Schedule is not already `removing` and has no running Schedule Operation (`409 operation.target_busy`)
   %%> - Instance is awake in any lifecycle status (`409 schedule.target_inactive`)
   %%> Result:
   %%> - marks the Schedule `removing` (clearing `failed_step` and `error_code`) and records a `schedule.destroy` Operation
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 500
     %%> Failure:
     %%> - changes no record and contacts no node
   else admitted

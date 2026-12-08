@@ -21,7 +21,7 @@ Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `409` | `websocket.app_limit` | The Gateway already holds 10,000 WebSocket apps. |
 | `409` | `websocket.runtime_unavailable` | No online node has an active `websocket` role. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `websocket.app_create` request. |

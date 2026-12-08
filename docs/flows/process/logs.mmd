@@ -7,7 +7,6 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard checks; direct SSH and Reverb viewer-lease lanes are replaced by orbit-agent over NATS request/reply and HTTP streaming
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
@@ -18,12 +17,12 @@ sequenceDiagram
   %%> - MCP: `tools/call process-logs`
   Note over GW: Authenticate, validate, check node<br/>token · process · lines · online
   %%> Guards:
-  %%> - checks bearer authentication (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403` `peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
   %%> - validates `process` and `lines` in `1..1000` (`422 validation.failed`)
   %%> - looks up the Process by numeric ID (`404 not_found`), refuses a production Instance Process before its first release (`409 process.target_unavailable`), and refuses a sleeping Instance (`409 process.target_inactive`); a `failed` Instance still shows its logs
   %%> - checks the Process's node is online (`503 node.unavailable`)
   alt refused or node offline
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 503 · 500
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else bounded snapshot (node systemd or docker)

@@ -12,14 +12,14 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: database:test-pool:show<br/>GET /api/v1/database-connections/{database}/test-pool
   %%> Request:
-  %%> - `GET /api/v1/database-connections/{database}/test-pool` with a bearer token in `Authorization`
-  Note over G: Check bearer token
+  %%> - `GET /api/v1/database-connections/{database}/test-pool`
+  Note over G: Check WireGuard peer and access
   %%> Authentication:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   alt token invalid
-    G--xC: 401 unauthorized
+    G--xC: 403 peer.identity_unknown · node_access.required
     %%> Result:
-    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
+    %%> - returns `403` (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
   else token valid
     G->>D: Load connection, server and leases<br/>database_connections · database_servers · database_test_leases
     %%> What it does:

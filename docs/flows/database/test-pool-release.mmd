@@ -14,15 +14,15 @@ sequenceDiagram
   participant PG as Database server<br/>PostgreSQL · MySQL
   C->>G: database:test-pool:release<br/>DELETE /api/v1/database-connections/{database}/test-pool/leases/{lease}
   %%> Request:
-  %%> - `DELETE /api/v1/database-connections/{database}/test-pool/leases/{lease}` with a bearer token in `Authorization` and optional `Idempotency-Key` header
+  %%> - `DELETE /api/v1/database-connections/{database}/test-pool/leases/{lease}` and optional `Idempotency-Key` header
   Note over G: Authenticate, validate and check guards<br/>active pool · settled · online node · lease
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `202` replay on match; `409 operation.idempotency_conflict` on mismatch)
+  %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `202` replay on match; `409 operation.idempotency_conflict` on mismatch)
   %%> - connection exists (`404 not_found`), engine is `pgsql` or `mysql` (`422 database.driver_unsupported`), status is `active` (`409 database.connection_inactive`), and test pool exists (`409 database.test_pool_missing`)
   %%> - connection is not `pending`, `removing`, or importing (`409 operation.target_busy`); server and node exist (`404 not_found`), node holds active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
   %%> - numeric `lease` belongs to this connection (`404 not_found`); database errors return `500` (`internal`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Failure:
     %%> - keeps the lease row and starts no Operation
   else admitted

@@ -11,7 +11,7 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Allow-list**: `kind` must be one of the 12 allow-listed debug actions:
   - Diagnostics: `ping`
   - Instances: `instance.sleep`, `instance.wake`
@@ -32,14 +32,14 @@ description: "Debug endpoint that sends one allow-listed action order to a node 
 
 <Accordion title="Changes from Orbit">
 - Added as a debugging endpoint for allow-listed agent actions that do not yet have dedicated Gateway endpoints.
-- Uses bearer token authentication (`401 unauthorized`), strict allow-list and secret-redaction checks (`422 validation_failed`), and NATS JetStream orders (`orbit.agent.<node>.orders`) and receipts (`orbit.agent.<node>.receipts`) with `node.action` Operations.
+- Uses strict allow-list and secret-redaction checks (`422 validation_failed`), and NATS JetStream orders (`orbit.agent.<node>.orders`) and receipts (`orbit.agent.<node>.receipts`) with `node.action` Operations.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `422` | `validation_failed` | `kind` is not in the allow-list, `params` holds a secret, or the JSON body is invalid. |
 | `500` | `internal` | Internal database error. |

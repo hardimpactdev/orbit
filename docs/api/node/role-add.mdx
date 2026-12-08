@@ -7,7 +7,7 @@ description: "Assign a role to a node, or retry a failed role."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.role_add` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`).
 - **Request fields** (unknown fields are rejected with `422` `validation.failed`):
   - `role` (`string`, **required**): one of `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`.
@@ -47,7 +47,6 @@ description: "Assign a role to a node, or retry a failed role."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed local CLI validation and `--converge` (handled by `node:converge`), Analytics, Swamp, PHP pool, Metrics, and CI-runner phases.
-- Replaced WireGuard peer identity and node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp workflow and Ansible phases with an online heartbeat check, a per-node claim shared by node lifecycle, role and converge Operations (`409 operation.target_busy`), optional per-node `settings` patch support (`409 node.role_active` if changing `app-dev` storage settings while `app-dev` is active), and a sealed `role.add` JetStream order (`<operation>.role.add.<role>` on `orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` checks `/etc/os-release` first (`role.os_unsupported`) and installs the role's software directly on the node (for `app-dev`: ZFS child-dataset pool `<parent>/<pool>` or nested btrfs pool, ZFS ARC cap, per-node Incus project, IPv4/MAC NIC filtering behind the default-reject guard ACL, standalone `orbit-proxy.service` egress proxy as `orbit-proxy`, Caddy with loopback HTTP forwarding when `caddy_http_port != 80`, shared runtime, and Mailpit).
 - Kept Orbit's role certificate signing, fleet role-site publication, and private DNS publication steps in the chart as not built yet.
 - Noted retrying a `failed` role (including roles marked `failed` when `node:add` stops early) and clearing a failed role with `node:role:remove`.
@@ -58,7 +57,7 @@ description: "Assign a role to a node, or retry a failed role."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `role.exists` | The node already holds this role in `active` status. |
 | `409` | `node.role_active` | `settings` attempted to change `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing`. |

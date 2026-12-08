@@ -7,7 +7,7 @@ description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.s
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.add` with the same request replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`).
 - **Request fields** (unknown fields are rejected with `422` `validation.failed`, message `"The request data is invalid."`, with per-field messages in `error.details`):
   - `name` (`string`, **required**): 1 to 63 ASCII letters, digits, `-`, or `_`. Must not already belong to a node that has checked in, holds an `active` role, has a WireGuard key, or runs a non-Linux platform (`409` `node.exists`). A Linux node that never checked in (no heartbeat, version, `seal_key`, WireGuard key, or `active` role) can be re-enrolled in place.
@@ -62,14 +62,14 @@ description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.s
 - Added phase-based resume across Gateway downtime (`bootstrap`, `setup`, and each `active` role recorded so resume skips SSH bootstrap without rotating the NATS key, re-attaches to an in-flight `node.setup` or `role.add` via `<operation>.<kind>.<step>` order IDs, and skips completed phases).
 - Kept Orbit's WireGuard hub peering and private DNS publication steps in the chart as not built yet.
 - Documented every `node:add` JSON field (`ssh_port`, `ssh_user`, `ssh_key`, `login_user`, `http_port`, `https_port`, `harden_ssh`, `instance_proxy`, `settings`, `roles`), singleton role enforcement (`gateway`, `vpn`, `websocket`), and failed-role handling: when `node.add` fails at any step, every role it did not apply is marked `failed` (never left `pending`), so callers can retry it with `node:role:add` or clear it with `node:role:remove`.
-- Updated validation and error codes to match the current endpoint (`401 unauthorized`, `409 node.exists`, `409 operation.target_busy`, `409 operation.idempotency_conflict`, `422 node.role_conflict` for incompatible pairs or singleton roles already held by another node, `422 validation.failed`, `500 internal`).
+- Updated validation and error codes to match the current endpoint (`403`, `409 node.exists`, `409 operation.target_busy`, `409 operation.idempotency_conflict`, `422 node.role_conflict` for incompatible pairs or singleton roles already held by another node, `422 validation.failed`, `500 internal`).
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `409` | `node.exists` | A node with this name already exists and has checked in, holds an `active` role, has a WireGuard key, or is not a Linux node. |
 | `409` | `operation.target_busy` | Another node lifecycle, role, or converge Operation already holds this node. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.add` request. |

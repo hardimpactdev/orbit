@@ -18,12 +18,11 @@ sequenceDiagram
   %% not built yet: exact Route domain selector for {instance} path parameter — built handler takes numeric Instance ID only
   C->>G: Detach a database connection<br/>DELETE /api/v1/instances/{instance}/database-connections/{database}
   %%> Request:
-  %%> - `DELETE /api/v1/instances/{instance}/database-connections/{database}` with a bearer token, optional `Idempotency-Key` header, and optional `prefix` (default `DB`)
+  %%> - `DELETE /api/v1/instances/{instance}/database-connections/{database}`, optional `Idempotency-Key` header, and optional `prefix` (default `DB`)
   %%> - being built: exact Route domain selector and MCP tool `instance-database-remove`
-  %% deviation: bearer token check (401 unauthorized), Idempotency-Key safe retries (409 operation.idempotency_conflict), and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
-  Note over G: Authenticate and check guards<br/>bearer token · Instance · attachment
+  Note over G: Authenticate and check guards<br/>WireGuard peer · Instance · attachment
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `prefix` / JSON body (`422 validation.failed`)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `prefix` / JSON body (`422 validation.failed`)
   %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
   %%> - database exists (`404 not_found`) and is attached to this Instance under `prefix` (`404 database.attachment_missing`)
   alt allowed
@@ -72,7 +71,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found` or `database.attachment_missing`, `409 env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found` or `database.attachment_missing`, `409 env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
   end

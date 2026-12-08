@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deployment-source-checks.mmd
   %% command: instance:deployment-source:checks
   %% kind: instance.deployment_source.checks
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: returns {gate: null, checks: []} immediately when no merge_check is configured; otherwise reads check runs exclusively through the stored GitHub App (checks:read) and evaluates RequiredCheckState (passed, pending, missing, failed) for github-actions runs on that commit
   %% deviation: validates commit query param (422 validation.failed), enforces cloning/active production guard (409 deployment_config.unavailable), and removes the PHP/Rust proxy contrast
   autonumber
@@ -16,15 +15,15 @@ sequenceDiagram
   participant GH as GitHub API<br/>ORBIT_GITHUB_API_URL
   C->>G: Read merge check runs<br/>GET /api/v1/instances/{instance}/deployment-source/checks?commit={sha}
   %%> Request:
-  %%> - `GET /api/v1/instances/{instance}/deployment-source/checks?commit=<sha>` with a bearer token
+  %%> - `GET /api/v1/instances/{instance}/deployment-source/checks?commit=<sha>`
   %%> - `commit` must be a full lowercase hex commit ID (unknown query parameters refused with `422`)
   %%> - MCP: `tools/call instance-deployment-source-checks`
-  Note over G: Authenticate, validate, and check Instance<br/>bearer token · commit · production
+  Note over G: Authenticate, validate, and check Instance<br/>WireGuard peer · commit · production
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`), valid `commit` (`422 validation.failed`), and numeric Instance ID (`404 not_found`)
+  %%> - WireGuard peer identity and node access (`403`), valid `commit` (`422 validation.failed`), and numeric Instance ID (`404 not_found`)
   %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
   else no merge_check configured
     G-->>C: 200 No gate<br/>data: gate: null · checks: []
     %%> Result:

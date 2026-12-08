@@ -13,11 +13,11 @@ sequenceDiagram
   participant GH as GitHub<br/>App registration
   C->>GW: github:app:install<br/>POST /api/v1/github/app/install
   %%> Request:
-  %%> - `POST /api/v1/github/app/install` with bearer token (`401 unauthorized`)
+  %%> - `POST /api/v1/github/app/install` (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`))
   %%> - MCP: `tools/call github-app-install`
   %%> - optional JSON body: `name` (default `orbit`), `owner`, `gateway_url` (defaults to request `Host` + `X-Forwarded-Proto`; required over MCP), `webhook_url` (`https://` only)
   %%> - unknown fields or invalid values return `422 validation_failed`
-  %% deviation: shows both branches (no App starts registration with SHA-256 state hash and optional webhook_url; existing App returns its GitHub install URL and recorded accounts) and replaces WireGuard/CLI assumptions with bearer token auth
+  %% deviation: shows both branches (no App starts registration with SHA-256 state hash and optional webhook_url; existing App returns its GitHub install URL and recorded accounts) and replaces WireGuard/CLI assumptions auth
   alt App already registered
     GW-->>C: 200 Install step<br/>step: install · accounts
     %%> What you get:
@@ -36,7 +36,7 @@ sequenceDiagram
     %%> - open `url` in a browser that can reach `gateway_url`
     C->>GW: Open register page<br/>GET /api/v1/github/app/register?state=…
     %%> What it does:
-    %%> - browser loads the HTML manifest form without a bearer token (`github:app:register`)
+    %%> - browser loads the HTML manifest form without a WireGuard peer check (`github:app:register`)
     C->>GH: Confirm the App<br/>manifest · name · permissions
     %%> What it does:
     %%> - form posts the App manifest (seven permissions and optional `hook_attributes`) to GitHub
@@ -46,7 +46,7 @@ sequenceDiagram
     %%> - browser carries the one-time `code` and `state` back to `gateway_url`
     C->>GW: Open callback<br/>GET /api/v1/github/app/callback?state=…&code=…
     %%> What it does:
-    %%> - browser opens `github:app:callback` without a bearer token
+    %%> - browser opens `github:app:callback` without a WireGuard peer check
     Note over GW: Consume registration once<br/>SHA-256 state · not expired
     %%> Requirements:
     %%> - `state` matches the pending SHA-256 digest in constant time, is not expired, and `code` is valid

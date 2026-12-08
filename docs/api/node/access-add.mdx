@@ -2,21 +2,18 @@
 title: "node:access:add"
 sidebarTitle: "node:access:add"
 openapi: "/openapi.json PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}"
-description: "Grant one node access to another node's services."
+description: "Grant one node access to act on another node through the Gateway."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Purpose**: Grants `consumer_node_id` access to services hosted on `serving_node_id`, including Conn Servers running in its Instances.
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway authority (see [Authentication](/api/overview#authentication)).
+- **Purpose**: Grants `consumer_node_id` (a node name) access to act on `serving_node_id` (a node name) through the Gateway. Changes no network reachability.
 - **Execution**:
-  1. Verifies both `serving_node_id` and `consumer_node_id` exist as registered nodes (`404 not_found`).
-  2. Inserts the `node_access` grant in the Gateway database in one transaction and records an Activity row.
-  3. Returns HTTP `200 OK` with `consumer_node` (`id`, `name`), `serving_node` (`id`, `name`), and `already_exists`.
+  1. Serializes concurrent grant and removal requests for the same `(consumer, serving)` edge so a re-grant stays behind any in-flight revoke.
+  2. Verifies both `serving_node_id` and `consumer_node_id` exist as registered nodes (`404 not_found`).
+  3. Inserts the `node_access` grant in the Gateway database in one transaction.
+  4. Returns HTTP `200 OK` with `consumer_node` (`{"name"}`), `serving_node` (`{"name"}`), and `already_exists`.
 - **Idempotency**: Repeating a grant that already exists returns HTTP `200 OK` with `already_exists: true` and makes no change.
 - **Scope**: Contacts no node and starts no Operation, so it succeeds even when either node is offline.
 
@@ -25,15 +22,14 @@ description: "Grant one node access to another node's services."
 <div className="flow-at" data-chart="node/access-add"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer identity and access checks (`403`) with bearer token authentication (`401 unauthorized`) and removed the PHP/Rust handler contrast.
-- Reframed node access as granting one node access to another node's services and aligned error codes (`401`, `404`, `422`, `500`) with the current API page.
+- Uses node names in the path (`serving_node_id`, `consumer_node_id`) and returns `{ "name" }` objects in `consumer_node` and `serving_node`.
+- Serializes concurrent grant and removal requests on the same edge behind an in-process lock.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or caller lacks Gateway authority. |
 | `404` | `not_found` | Either `serving_node_id` or `consumer_node_id` does not exist. |
-| `422` | `validation_failed` | A path parameter is not a positive integer. |
 | `500` | `internal` | Internal database error. |

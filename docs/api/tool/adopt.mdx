@@ -8,7 +8,7 @@ description: "Take ownership of an apt package that is already installed on a no
 Use `tool:adopt` when a node already has an apt package and you want Orbit to own it: to update it, pin it, or remove it later. Orbit never takes over a package on its own, and [`tool:install`](/api/tool/install) refuses a package that is present but not owned. Adopting writes nothing on the node and starts no Operation. The Gateway checks the node's newest state report and records the Tool as `installed` and owned.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -H "Content-Type: application/json" \
   -d '{"node":"web-1","manager":"apt","package":"jq","desired_version":"1.7.1-3"}' \
   https://gateway.example/api/v1/tools/adopt
 ```
@@ -62,7 +62,7 @@ When the node already has a Tool for this package, adopt updates that record and
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `tool.core` | `manager` is `agent`. |
 | `409` | `tool.adoption_unsupported` | `manager` is `release`, or the package is protected. |

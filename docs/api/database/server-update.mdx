@@ -7,7 +7,7 @@ description: "Require a password for a database server's default user."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database_server.close` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
   - `require_password`: required boolean, must be `true`. Missing or `null` returns `422` (`validation.failed`, `"The request data is invalid."`, with `error.details.require_password`: `"The require password field is required."`); any other value returns it with `"The require_password field must be true."`.
@@ -25,7 +25,7 @@ description: "Require a password for a database server's default user."
 <div className="flow-at" data-chart="database/server-update"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane and WireGuard peer access checks with `HTTP / MCP`, bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, plain `orbit-gateway` and `orbit-agent` naming, and explicit admission refusal codes (`401`, `404`, `409`, `422`).
+- Replaced the CLI lane with `HTTP / MCP`, optional `Idempotency-Key` safe retries, plain `orbit-gateway` and `orbit-agent` naming, and explicit admission refusal codes (`403`, `404`, `409`, `422`).
 - Added `operation:show` polling to match the async API contract.
 </Accordion>
 
@@ -33,7 +33,7 @@ description: "Require a password for a database server's default user."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No database server has this slug, or its node does not exist. |
 | `409` | `database.server_inactive` | The Valkey server is not `active`. |
 | `409` | `database.server_in_use` | One or more connections on the Valkey server still have no password. |

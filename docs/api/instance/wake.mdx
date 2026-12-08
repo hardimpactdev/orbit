@@ -8,7 +8,7 @@ description: "Wake a sleeping development Instance."
 Wakes a development Instance that [`instance:sleep`](/api/instance/sleep) put to sleep. A visit to the Instance's Route does the same on its node without the Gateway (see [How a visit wakes the Instance](/concepts/sleep-transfer-and-logs#how-a-visit-wakes-the-instance)); use this endpoint to wake it before anyone visits.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/instances/12/wake
+curl -X POST https://gateway.example/api/v1/instances/12/wake
 ```
 
 ## Behavior
@@ -24,7 +24,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 <div className="flow-at" data-chart="instance/wake"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced CLI and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`). A visit wakes the Instance on its node through the agent's wake socket, without the Gateway, which only records the agent's notice.
+- Replaced the CLI lane with `HTTP / MCP`. A visit wakes the Instance on its node through the agent's wake socket, without the Gateway, which only records the agent's notice.
 - Replaced signed WebSocket wake plus Swamp fallback for stopped containers with a sealed whole-action `instance.wake` order (`<operation>.instance.wake.0`) on NATS JetStream (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); `orbit-agent` boots a stopped container itself when `instance.container_stopped` occurs.
 - The wake writes the container's `instance.env` (its domain) and cycles a running dev server when the file changed, before it points the Routes back at the container; no Process unit is rendered again.
 - Container `ldconfig -X` and `update-ca-certificates` updates on wake, waiting up to 30 s for a T3 server (`instance.t3_unready`), post-wake Conn session renewal and extension, and production Instance wake are kept in the flow as not built yet.
@@ -34,7 +34,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance matches this identifier. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance, including a running `instance:clone` that uses this Instance as its candidate. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active`. |

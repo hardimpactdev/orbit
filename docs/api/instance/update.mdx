@@ -8,7 +8,7 @@ description: "Change the deployment branch or shared paths of a production Insta
 Updates a production Instance's deployment branch (`deployment_branch`) or `shared_paths` override for future releases. The change is stored in the Gateway database without touching any node, deploy steps, or running release, and takes effect on the next [`instance:deploy`](/api/instance/deploy).
 
 ```sh
-curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -X PATCH -H "Content-Type: application/json" \
   -d '{"branch":"release","shared_paths":["storage","var/uploads"]}' \
   https://gateway.example/api/v1/instances/14
 ```
@@ -33,7 +33,7 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
 - **Execution**: Validates the whole body, updates `deployment_branch` and/or `shared_paths` in one transaction, and returns HTTP `200 OK` with the Instance (`deployment_branch`, unchanged `selected_branch`, and effective `shared_paths`).
 - **Automatic deploys**: Updating the deployment branch does not change `auto_deploy` settings, pause state, or history, but the next automatic deployment tick reads the new branch head. Use [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) and [`instance:auto-deploy:disable`](/api/instance/auto-deploy-disable) to manage automatic deployments.
@@ -44,7 +44,6 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 <div className="flow-at" data-chart="instance/update"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), validates Git branch syntax and shared path rules (`422 validation.failed`), and removed the PHP/Rust proxy contrast from the chart notes.
 - Kept the `never_sleep` idle-sleep override flag in the flow as not built yet.
 </Accordion>
@@ -53,7 +52,7 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
 | `422` | `validation.failed` | `"The request data is invalid."` — neither `branch` nor `shared_paths` was provided, a field is unknown, `branch` is not a valid Git branch name, or `shared_paths` breaks a path rule (per-field messages in `error.details`). |

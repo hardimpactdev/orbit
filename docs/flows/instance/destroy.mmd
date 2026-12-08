@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/container/destroy.mmd
   %% command: instance:destroy
   %% kind: instance.destroy
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: HTTP/MCP replaces CLI
   %% deviation: NATS JetStream orders (route.caddy_converge, instance.destroy) and journaled receipts replace Swamp, Ansible, and ssh steps
   %% deviation: covers both development (teardown steps + container/ACL/mirror/sleep cleanup) and production (flavor=production release containers + shared volume + release dir) in one chart
   %% deviation: failed destroy marks Instance failed for retry; admission uses operation.target_busy, instance.default_has_copies, and Idempotency-Key safe retries
@@ -21,10 +21,10 @@ sequenceDiagram
   participant A as Node agent<br/>orbit-agent · Incus
   C->>G: Destroy an Instance<br/>DELETE /api/v1/instances/{instance}
   %%> Request:
-  %%> - `DELETE /api/v1/instances/{instance}` with a bearer token, optional `Idempotency-Key` header, and numeric Instance `id` (no request body)
-    Note over G: Authenticate and check guards<br/>bearer token · busy · copies
+  %%> - `DELETE /api/v1/instances/{instance}`, optional `Idempotency-Key` header, and numeric Instance `id` (no request body)
+    Note over G: Authenticate and check guards<br/>WireGuard peer · busy · copies
     %%> Requirements:
-    %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
+    %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
     %%> - Instance is not the candidate of a running `instance.clone` (`409 instance.clone_in_progress`)
     %%> - Instance exists (`404 not_found`), is not `creating`, `destroying`, or held by a running lifecycle/attach Operation (`409 operation.target_busy`, after waiting up to 30 s for Process changes)
     %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
@@ -88,7 +88,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, `409 instance.default_has_copies`, `409 operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409 operation.target_busy`, `409 instance.default_has_copies`, `409 operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
   end

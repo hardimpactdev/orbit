@@ -8,7 +8,7 @@ description: "List the Tools Orbit manages on a node, including the agent Tool."
 Use `tool:list` to see every [Tool](/concepts/tools) recorded for one node: what Orbit should have there and what the last action did. It reads only the Gateway's records. It contacts no node and starts no Operation. To see what the node reports right now, use [`node:show`](/api/node/show) for drift or [`tool:scan`](/api/tool/scan) for every installed package.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/tools?node=web-1"
+curl "https://gateway.example/api/v1/tools?node=web-1"
 ```
 
 ## Query parameters
@@ -48,14 +48,13 @@ A Tool whose removal failed (`status: "failed"`, `failed_operation: "remove"`) s
 <Accordion title="Changes from Orbit">
 - Orbit filtered by `node_id`; this endpoint takes the node name in `node`.
 - Added `core` for the agent Tool, which every node has.
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `422` | `validation_failed` | `node` is missing, or the query has another parameter. |
 | `500` | `internal` | Internal database error. |

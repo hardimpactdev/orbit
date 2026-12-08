@@ -7,7 +7,7 @@ description: "Update a Project process template."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Replaces `name` and `environments`, merges sent `spec` fields onto the stored `spec` (stored encrypted at rest), and returns HTTP `200 OK` with the updated Project process (including `spec.command`). Makes no node contact and starts no Operation; existing Processes on Instances change only when [`instance:deploy`](/api/instance/deploy) converges them or a new Instance is created.
 - **Partial `spec` merge**:
   - `name`, `environments`, and `spec` are all required in the body.
@@ -26,7 +26,7 @@ description: "Update a Project process template."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `project:process-definition:update` (`/projects/{project}/process-definitions/{process_definition}`, `process_definitions`) to `project:process:update` (`/projects/{project}/processes/{process}`, `project_processes`).
-- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`) and strict JSON validation.
+- Handled directly in `orbit-gateway` with strict JSON validation.
 - Merges sent `spec` fields onto the stored `spec` (keeping omitted fields and `[REDACTED]` environment keys) and returns `{ data }` without a `meta` object.
 </Accordion>
 
@@ -34,7 +34,7 @@ description: "Update a Project process template."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug, or no Project process has this `id`. |
 | `409` | `project_process.name_taken` | Another Project process on this Project already uses the new name. |
 | `422` | `validation.failed` | `"The request data is invalid."` — body has duplicate or unsupported keys, invalid fields, or an invalid `[REDACTED]` value (per-field messages in `error.details`). |

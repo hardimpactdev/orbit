@@ -7,7 +7,7 @@ description: "List role assignments and statuses for one node."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the node's role assignments from SQLite, ordered by `role`. Makes no node contact and starts no Operation. Returns all assigned roles in `data` without pagination.
 - **Statuses**: Each role has `status` set to `pending`, `active`, `removing`, or `failed`.
 
@@ -17,7 +17,6 @@ description: "List role assignments and statuses for one node."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP`.
-- Replaced shared WireGuard node authority (`node_access.required`) with bearer token authentication (`401 unauthorized`).
 - Updated role statuses to match the current SQLite schema (`pending`, `active`, `removing`, `failed`) and removed Grafana references.
 </Accordion>
 
@@ -25,6 +24,6 @@ description: "List role assignments and statuses for one node."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `500` | `internal` | Internal database error. |

@@ -8,7 +8,7 @@ description: "List the signed apt repositories recorded for a node."
 Use `tool:apt-repository-list` to see the signed [apt repositories](/concepts/tools#apt-repositories) Orbit manages on one node, with their status and how many Tools use each. It reads only the Gateway's records. A repository's login is never shown.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/apt-repositories?node=web-1"
+curl "https://gateway.example/api/v1/apt-repositories?node=web-1"
 ```
 
 ## Query parameters
@@ -39,14 +39,13 @@ curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/apt-repos
 <Accordion title="Changes from Orbit">
 - Orbit filtered by `node_id`; this endpoint takes the node name in `node`.
 - A repository may hold an `auth` login. It is stored encrypted and never shown.
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `422` | `validation_failed` | `node` is missing, or the query has another parameter. |
 | `500` | `internal` | Internal database error. |

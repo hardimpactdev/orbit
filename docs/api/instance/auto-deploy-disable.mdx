@@ -8,13 +8,12 @@ description: "Turn automatic deployment off for a production Instance."
 Turns automatic deployment off for a production Instance so the Gateway's per-minute tick no longer deploys new commits until [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) is called again. Contacts no node and starts no Operation.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-  https://gateway.example/api/v1/instances/14/auto-deploy/disable
+curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/disable
 ```
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
 - **Execution**: Sets `auto_deploy.enabled` to `false` while keeping `merge_check` and `resumed_after` unchanged, and returns HTTP `200 OK` with the Instance. Repeating the call on an already disabled Instance is a safe no-op.
 
@@ -23,7 +22,6 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 <div className="flow-at" data-chart="instance/auto-deploy-disable"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Checks that the production Instance is cloning or active with a branch (`409 deployment_config.unavailable`) and clears `auto_deploy.enabled` in `orbit-gateway` without touching any node or Swamp schedule; removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -31,7 +29,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
 | `500` | `internal` | Internal database error. |

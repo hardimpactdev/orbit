@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:main:docs/cli/instance/release-list.mmd
   %% command: instance:release:list
   %% kind: instance.release_list
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: HTTP/MCP replaces CLI
   %% deviation: returns up to two retained release containers (verified live first, then old, each with 12-char release, full commit, and selected flag) from Instance readback columns instead of three directory names sorted by name from deployment history
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,10 +13,10 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: List retained releases<br/>GET /api/v1/instances/{instance}/releases
   %%> Request:
-  %%> - `GET /api/v1/instances/{instance}/releases` with a bearer token and numeric Instance ID
-  Note over G: Authenticate and check Instance<br/>bearer token · active production or default
+  %%> - `GET /api/v1/instances/{instance}/releases` and numeric Instance ID
+  Note over G: Authenticate and check Instance<br/>WireGuard peer · active production or default
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`) and numeric Instance ID (`404 not_found`)
+  %%> - WireGuard peer identity and node access (`403`) and numeric Instance ID (`404 not_found`)
   %%> - must be an `active` production Instance or a Project's `default` (`409 deployment.identity_invalid`)
   G->>D: Read Instance release state<br/>release_live · release_old
   %%> What it does:
@@ -34,7 +34,7 @@ sequenceDiagram
     %%> Result:
     %%> - a development default deploys in place and retains no releases
   else any other Instance or inactive production
-    G--xC: Error reply<br/>401 · 404 · 409 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 deployment.identity_invalid`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409 deployment.identity_invalid`, or `500 internal`
   end

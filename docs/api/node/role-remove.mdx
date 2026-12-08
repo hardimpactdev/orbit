@@ -7,7 +7,7 @@ description: "Remove an active role or clear a failed role from a node."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.role_remove` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`).
 - **Request body**: a JSON object with booleans `force` and `purge_data` (no other keys are accepted).
   - `force: true` is required to remove any role. Without it the request answers `422` (`validation.failed`) with message `"Use --force to remove this node role."` and `error.details` `{"field": "force", "reason": "destructive_consent_required", "role": "<role>"}`.
@@ -36,7 +36,7 @@ description: "Remove an active role or clear a failed role from a node."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed the `--offline` CLI flag; the JSON request body requires `force: true` (Orbit's `--force` consent) and optionally takes `purge_data`.
-- Replaced WireGuard access grants, per-primitive planner steps, Swamp/Router/CI-runner/PHP-pools/Metrics roles, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), a per-node claim shared by node lifecycle, role and converge Operations (`409 operation.target_busy`), an online check, and a sealed `role.remove` JetStream order (`<operation>.role.remove.0` on `orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` removes the role's software (for `app-dev`: Mailpit, `orbit-proxy.service` and `orbit-proxy` user, `/etc/modprobe.d/orbit-instances-zfs.conf`, the configured `instance_project`, guard ACL, bridge, and the ZFS or nested btrfs pool only when tagged `user.orbit.instance-host=true`, plus `/var/lib/orbit/instance-pool/pool` and non-mount `/var/lib/orbit/instance-pool` even on retries) while keeping shared parts and kept data unless `purge_data` is set.
+- Replaced per-primitive planner steps, Swamp/Router/CI-runner/PHP-pools/Metrics roles, and the never-touched shortcut with a per-node claim shared by node lifecycle, role and converge Operations (`409 operation.target_busy`), an online check, and a sealed `role.remove` JetStream order (`<operation>.role.remove.0` on `orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`) where `orbit-agent` removes the role's software (for `app-dev`: Mailpit, `orbit-proxy.service` and `orbit-proxy` user, `/etc/modprobe.d/orbit-instances-zfs.conf`, the configured `instance_project`, guard ACL, bridge, and the ZFS or nested btrfs pool only when tagged `user.orbit.instance-host=true`, plus `/var/lib/orbit/instance-pool/pool` and non-mount `/var/lib/orbit/instance-pool` even on retries) while keeping shared parts and kept data unless `purge_data` is set.
 - Kept Orbit's public recovery SSH restore when the last role leaves and fleet Caddy/DNS withdrawal in the chart as not built yet.
 - Recorded `previous` in `node.role_remove` `input`; a refusal before any host change keeps that status, and a failure after the agent changed the host marks the role `failed`; documented clearing `failed` roles left by `node:add` or `node:role:add`, dropping the `websocket` registry record on removal, and refusing protected `vpn` removal.
 - Updated error codes and failure recovery to match the current endpoint (`404 not_found`, `409 node_role.claim_busy`, `409 operation.target_busy`, `409 operation.idempotency_conflict`, `409 instance.host_busy`, `409 node.has_database_servers`, `409 node.has_routes`, `422 validation.failed` including unknown role and protected `vpn`, `500 internal`; keeping the previous role status only on a refusal before any host change, and marking the role `failed` on any later failure).
@@ -46,7 +46,7 @@ description: "Remove an active role or clear a failed role from a node."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name, or the node does not hold this role. |
 | `409` | `node_role.claim_busy` | The role is currently `pending` or `removing` (`error.details` gives `role`, `reason: "claim_active"`, and `status`). |
 | `409` | `operation.target_busy` | Another node lifecycle, role or converge Operation holds this node (`"Another Operation owns this target."`). |

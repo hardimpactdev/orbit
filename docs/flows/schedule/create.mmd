@@ -17,14 +17,14 @@ sequenceDiagram
   %%> - MCP: `tools/call schedule-create`
   Note over GW: Validate and record<br/>Schedule: provisioning · schedule.create
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and known JSON fields only (`422 validation_failed`)
+  %%> - WireGuard peer identity and node access (`403`) and known JSON fields only (`422 validation_failed`)
   %%> - valid `target_type`/`target_id` (`422 schedule.target_invalid`), `name` (`schedule.name_invalid`), systemd `calendar` without cron syntax (`schedule.calendar_invalid`), `command` (`schedule.command_invalid`), and `timeout_seconds` (`schedule.timeout_invalid`)
   %%> - Instance exists (`404 not_found`), is `active` (`409 schedule.target_unavailable`), and is awake (`409 schedule.target_inactive`)
   %%> - same `(target_id, name)` with identical `calendar`, `command`, and `timeout_seconds` retries install unless `removing` (`409 schedule.state_invalid`) or busy (`409 operation.target_busy`); other values refuse (`409 schedule.retry_conflict`)
   %%> Result:
   %%> - encrypts `command` at rest, sets status `provisioning`, and records a `schedule.create` Operation without `command` in its input
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted

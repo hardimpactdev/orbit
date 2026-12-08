@@ -7,7 +7,7 @@ description: "Show one Route with its domain, target, and status."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads one Route record from SQLite by numeric `id`. Makes no node contact and starts no Operation.
 - **Response**: Returns `id`, `domain`, `publication`, `node`, `instance_id`, `web_root`, `upstream`, `status`, `created_at`, `updated_at`, and `targets` (`[instance_id]` for an Instance Route, or `[]` for a custom proxy).
 
@@ -16,7 +16,7 @@ description: "Show one Route with its domain, target, and status."
 <div className="flow-at" data-chart="route/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) and Rust/PHP phase-2 notes with bearer token authentication (`401 unauthorized`) in `orbit-gateway`.
+- Handled directly in `orbit-gateway`.
 - Replaced separate custom-proxy and analytics batched selects with a single SQLite lookup by numeric `id` returning `{ data }` without `meta.request_id`.
 - Kept failed-call Activity row recording (`error_code`, `request_id`) in the chart as not built yet.
 </Accordion>
@@ -25,6 +25,6 @@ description: "Show one Route with its domain, target, and status."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Route has this ID. |
 | `500` | `internal` | Internal database error. |

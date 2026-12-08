@@ -8,7 +8,7 @@ description: "Publish a signed apt repository on a node so apt Tools can come fr
 Use `tool:apt-repository-add` to add a vendor's signed apt repository to a node, such as GitHub CLI's. An apt Tool can then name it in `repository`. The Gateway records the repository, holds the node, and sends one `tool.apt_repository_add` action. The agent checks the signing key and writes the source, keyring, and preference files described in [apt repositories](/concepts/tools#apt-repositories).
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -H "Content-Type: application/json" \
   -d '{"node":"web-1","name":"github-cli","definition":{
         "uris":["https://cli.github.com/packages"],"suites":["stable"],"components":["main"],
         "signing_key":{"url":"https://cli.github.com/packages/githubcli-archive-keyring.gpg",
@@ -64,7 +64,7 @@ On success, `result` is `{name, status: "ready", key_changed, sources, packages}
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `tool.repository_conflict` | Another repository serves the same URI and suite, or this name has another definition. |
 | `409` | `node.busy` | Another Operation holds the node. |

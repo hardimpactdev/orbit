@@ -7,7 +7,7 @@ description: "Delete a Project process template."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Deletes the Project process from the Gateway database and returns HTTP `200 OK` with the deleted record (including `spec.command`, with `spec.environment` values redacted as `[REDACTED]`). Makes no node contact and starts no Operation. Each Instance Process made from this Project process keeps running, with `project_process_id` set to `null`, until the Instance's next [`instance:deploy`](/api/instance/deploy) removes its unit and deletes its record. An Instance's own Processes, made with [`process:create`](/api/process/create), stay as they are.
 - **Re-creating the name**: A new Project process with the same name may be created at once. The next deploy installs it in the old Process's record, which then names the new Project process.
 
@@ -17,7 +17,7 @@ description: "Delete a Project process template."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `project:process-definition:destroy` (`/projects/{project}/process-definitions/{process_definition}`, `process_definitions`) to `project:process:destroy` (`/projects/{project}/processes/{process}`, `project_processes`).
-- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`).
+- Handled directly in `orbit-gateway` without PHP pass-through.
 - Returns `{ data }` without a `meta` object, with `spec.environment` values replaced by `[REDACTED]`.
 </Accordion>
 
@@ -25,6 +25,6 @@ description: "Delete a Project process template."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug, or no Project process has this `id`. |
 | `500` | `internal` | Internal database error. |

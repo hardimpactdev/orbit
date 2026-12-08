@@ -9,7 +9,7 @@ Orbit manages the Linux machines you own as one **fleet** through a single contr
 
 Your **fleet** is the set of machines enrolled in Orbit. A machine joins only when you register it explicitly, and the Gateway tracks every machine's identity, roles, live liveness, drift, and work history.
 
-The **Gateway** (`orbit-gateway`) is the control plane and single source of truth for the fleet. It exposes `/api/v1` and an MCP server (`POST /mcp`) backed by the same handlers, enforces bearer authentication, records every fleet change as an [Operation](/concepts/operations), and dispatches work to node agents.
+The **Gateway** (`orbit-gateway`) is the control plane and single source of truth for the fleet. It exposes `/api/v1` and an MCP server (`POST /mcp`) backed by the same handlers, enforces WireGuard peer identity and node access grants, records every fleet change as an [Operation](/concepts/operations), and dispatches work to node agents.
 
 ## Nodes
 

@@ -7,7 +7,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
 ## Before you start
 
-- A running Orbit Gateway (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`, or a coding agent connected to Orbit's MCP server.
+- A running Orbit Gateway reachable from an authorized WireGuard node (examples below use `https://gateway.orbit`), or a coding agent connected to Orbit's MCP server.
 
 <Steps>
   <Step title="Read the 202 Accepted reply" titleSize="h2">
@@ -18,7 +18,6 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     ```bash
     KEY="role-add-app-dev-database-1"
     curl -sS -i -X POST "https://gateway.orbit/api/v1/nodes/app-dev/roles" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Idempotency-Key: $KEY" \
       -H "Content-Type: application/json" \
       -d '{"role": "database"}'
@@ -58,8 +57,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     Sleep for `poll_after_seconds`, then call [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) with the Operation UUID. While `status` is `running`, `poll_after_seconds` starts at `2` seconds for the first 10 seconds, then grows by `1` second every `10` seconds up to a maximum of `15` seconds (reached at 140 seconds). Once finished, `poll_after_seconds` is `null`.
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/operations/4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+    curl -sS "https://gateway.orbit/api/v1/operations/4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"
     ```
 
     Repeat the wait-and-poll cycle while `data.status` is `"running"`. Always honor `data.poll_after_seconds` from the latest response instead of polling in a tight loop. For multi-phase Operations such as `instance.create` and `instance.deploy`, `data.progress` lists each phase (`{phase, state, seconds}`) as the agent reports it. A phase's `state` is `running`, `done`, `skipped` or `failed`. When the Operation ends, a phase still `running` becomes `done` if the Operation succeeded, or `interrupted` if it failed; the phase that failed shows `failed`.
@@ -67,8 +65,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     ```bash
     OP_ID="4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"
     while true; do
-      RESP=$(curl -sS "https://gateway.orbit/api/v1/operations/$OP_ID" \
-        -H "Authorization: Bearer $ORBIT_TOKEN")
+      RESP=$(curl -sS "https://gateway.orbit/api/v1/operations/$OP_ID")
       STATUS=$(printf '%s' "$RESP" | jq -r '.data.status')
       WAIT=$(printf '%s' "$RESP" | jq -r '.data.poll_after_seconds // 0')
       if [ "$STATUS" != "running" ]; then
@@ -216,7 +213,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     | Status | Code | Meaning |
     | --- | --- | --- |
-    | `401` | `unauthorized` | Missing or invalid bearer token. |
+    | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
     | `404` | `not_found` | Resource does not exist, or the Operation UUID is invalid. |
     | `409` | `<resource>.<reason>` | Resource conflict (such as `node.exists`, `node.busy`, `role.exists`, `role.busy`, `operation.idempotency_conflict`, or `websocket.idempotency_conflict`). |
     | `422` | `validation.failed` | Invalid field, filter, limit, cursor, or `Idempotency-Key` header (`error.details` lists per-field messages, including `details["Idempotency-Key"]`). |
@@ -229,8 +226,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     If a session disconnects, a coding agent loses an Operation ID, or the Gateway comes back after downtime, list active and resumed Operations with [`operation:list`](/api/operation/list) (MCP tool: `operation-list`) filtered by `status=running`.
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/operations?status=running" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+    curl -sS "https://gateway.orbit/api/v1/operations?status=running"
     ```
 
     Response (`200 OK`, newest first):

@@ -7,7 +7,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 
 ## Before you start
 
-- A running Orbit Gateway reachable at a URL (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`, or a coding agent connected to Orbit's MCP server.
+- A running Orbit Gateway reachable from an authorized WireGuard node (examples below use `https://gateway.orbit`), or a coding agent connected to Orbit's MCP server.
 - An **Ubuntu 26.04 (`resolute`)** machine reachable over key-only SSH as `root` (or as an existing `login_user`), using a key in the Gateway's key folder (`"gateway"` by default). Orbit checks `/etc/os-release` for Ubuntu 26.04 (`resolute`) before changing anything on the host.
 - The machine's SSH host key fingerprint (`SHA256:<base64>`, as `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints it).
 - If `login_user` (`orbit` by default) already exists on the machine, it must not have `uid 0`, its home must not be `/`, and its SSH and sudoers paths must be real files and directories—Orbit writes no file through a symlink.
@@ -24,7 +24,6 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/nodes" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{
         "name": "app-dev",
@@ -89,8 +88,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     Wait `poll_after_seconds`, then poll [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) with the Operation UUID until `status` is `succeeded` or `failed`. While `running`, `poll_after_seconds` starts at `2` seconds for the first 10 seconds and backs off by `1` second every `10` seconds up to `15` seconds; always honor the latest response.
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+    curl -sS "https://gateway.orbit/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"
     ```
 
     When the node checks in and its roles finish applying, `status` becomes `succeeded`, `poll_after_seconds` becomes `null`, and `result` reports the agent version, bootstrap and setup outcomes, added roles, and timings (`operation:show` returns a compact scalar `input`, omitting array fields such as `roles`):
@@ -137,8 +135,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     Inspect the enrolled node with [`node:show`](/api/node/show) (MCP tool: `node-show`) to confirm it is online, healthy, and has no drifted items.
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/nodes/app-dev" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+    curl -sS "https://gateway.orbit/api/v1/nodes/app-dev"
     ```
 
     Response (`200 OK`):
@@ -199,7 +196,6 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/nodes/app-dev/roles" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{"role": "database"}'
     ```
@@ -210,7 +206,6 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 
     ```bash
     curl -sS -X DELETE "https://gateway.orbit/api/v1/nodes/app-dev/roles/database" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{"force": true}'
     ```
@@ -219,7 +214,6 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 
     ```bash
     curl -sS -X DELETE "https://gateway.orbit/api/v1/nodes/app-dev/roles/database" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{"purge_data": true, "force": true}'
     ```
@@ -227,8 +221,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     To list only a node's current roles and statuses without starting an Operation, call [`node:role:list`](/api/node/role-list) (MCP tool: `node-role-list`):
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/nodes/app-dev/roles" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+    curl -sS "https://gateway.orbit/api/v1/nodes/app-dev/roles"
     ```
   </Step>
 
@@ -237,7 +230,6 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/nodes/app-dev/converge" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{}'
     ```

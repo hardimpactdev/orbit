@@ -1,0 +1,33 @@
+sequenceDiagram
+  %% source: none (new endpoint POST /api/v1/projects/{project}/source)
+  %% command: project:source
+  %% kind: project.detect
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane A icon=server pill=agent tone=amber
+  participant C as HTTP<br/>API client
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant A as Agent<br/>orbit-agent (app-dev)
+  C->>G: Read Project source<br/>POST /api/v1/projects/{project}/source
+  %%> Request:
+  %%> - `POST /api/v1/projects/{project}/source` with `{"node", "commit"?}` and optional `Idempotency-Key`
+  Note over G: Check WireGuard peer, access & body<br/>403 · 404 · 409 · 422
+  %%> Checks:
+  %%> - WireGuard peer identity and node access (`403`)
+  %%> - `node` exists (`422`) with an active `app-dev` role (`409 instance.host_unavailable`)
+  %%> - Project exists (`404`) and has a repository (`409 project.repository_required`)
+  alt admitted
+    G->>D: Record project.detect Operation
+    G-->>C: 202 Accepted<br/>Operation (running)
+    G->>A: Sealed project.source order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - fetches the default branch or `commit` through the typed Git client and reads `.env.example`, `composer.json`, `artisan`, `bin/console`, and `package.json`
+    A-->>G: Journaled receipt<br/>branch · head · files
+    Note over G: Classify facts & drop file contents
+    G->>D: Mark Operation succeeded<br/>result: branch · head · php_version · laravel · detected_type · template
+  else refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+  end

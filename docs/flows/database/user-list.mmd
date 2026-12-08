@@ -12,18 +12,17 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: database:user:list<br/>GET /api/v1/database-connections/{database}/users
   %%> Request:
-  %%> - `GET /api/v1/database-connections/{database}/users` with a bearer token in `Authorization`
-  %% deviation: bearer token check (401 unauthorized) and explicit 401/404 refusal branch replace WireGuard peer and Gateway access checks (403) — bearer auth only
+  %%> - `GET /api/v1/database-connections/{database}/users`
   Note over G: Authenticate and resolve database<br/>slug lookup
   %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   %%> - resolves the database connection by slug (`404 not_found`)
   alt refused
-    G--xC: Error reply<br/>401 · 404
+    G--xC: Error reply<br/>403 · 404
     %%> Failure:
-    %%> - returns `401` (`unauthorized`) or `404` (`not_found`)
+    %%> - returns `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`) or `404` (`not_found`)
   else found
-    %% deviation: omits id and created_by and returns database_connection, read_only, privileges, replication, and created_at — bearer-auth schema
+    %% deviation: omits id and created_by and returns database_connection, read_only, privileges, replication, and created_at — current schema
     G->>D: Read database users<br/>database_users ordered by username
     %%> What it does:
     %%> - loads every recorded user for the database ordered by `username`; makes no node contact

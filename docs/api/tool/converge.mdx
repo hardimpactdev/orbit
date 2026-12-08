@@ -8,7 +8,7 @@ description: "Send a node's Tools to its agent again, whatever the node reports.
 Use `tool:converge` to apply a node's Tools again: all of them, or the ones you name. Unlike [`node:converge`](/api/node/converge), it does not compare the node's report first. Every chosen Tool goes to the agent, which leaves a Tool that is already in place `unchanged`. Use `node:converge` for routine repair; it sends only the Tools that differ.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -X POST -H "Content-Type: application/json" \
   -d '{"tool_ids":[7,9]}' https://gateway.example/api/v1/nodes/web-1/tools/converge
 ```
 
@@ -47,7 +47,7 @@ On success, `result` is the agent's answer: `repositories` (`name`, `status`, op
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `node.busy` | Another Operation holds the node. |
 | `422` | `validation_failed` | The body is invalid, `tool_ids` is empty, or it names a Tool that is not on this node. |

@@ -18,11 +18,10 @@ sequenceDiagram
   C->>GW: node:remove<br/>DELETE /api/v1/nodes/{node}
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}` with an optional body `{"force": bool, "offline": bool}`; `offline` needs `force`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access grant check — bearer auth only
   %% deviation: no self-removal or control-node guard — the API has no caller node and Orbit has no control node
   Note over GW: Validate and record Operation<br/>node.remove · status: running
   %%> Requirements:
-  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
+  %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - checks that the node exists (`404 not_found`) and that no other node lifecycle, role or converge Operation holds it (`409 operation.target_busy`)
   %%> - a node with roles needs `force` (`422 node.confirmation_required`)
   %%> - refuses while the node owns Instances (including as a clone source), Database servers, Routes or firewall rules, or (online) Processes: `409 node.has_instances`, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes`; a Schedule lives on an Instance
@@ -32,9 +31,9 @@ sequenceDiagram
   %%> Result:
   %%> - starts a `node.remove` Operation with `input: {"offline", "force"}` and spawns the background job
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Errors:
-    %%> - `401`, `404`, `409` (`operation.target_busy`, `operation.idempotency_conflict`, or a guard above), or `422` (`validation.failed` or `node.confirmation_required`); no Operation starts
+    %%> - `403`, `404`, `409` (`operation.target_busy`, `operation.idempotency_conflict`, or a guard above), or `422` (`validation.failed` or `node.confirmation_required`); no Operation starts
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Next:

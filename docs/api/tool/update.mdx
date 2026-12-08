@@ -8,7 +8,7 @@ description: "Change a Tool's pinned version, repository, or release, including 
 Use `tool:update` to move a Tool Orbit owns to a new version or source. It is also how you set the version of the agent on a node: the agent Tool (`orbit-agent`) has no other write endpoint. The Gateway stores the new intent, holds the node, and sends one `tool.update` action.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -H "Content-Type: application/json" \
   -d '{"desired_version":"1.7.1-3"}' \
   https://gateway.example/api/v1/tools/7/update
 ```
@@ -16,7 +16,7 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 Set the agent's version with an exact version and its release pin, without `unit`:
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -H "Content-Type: application/json" \
   -d '{"desired_version":"2026.12.07-ab12cd3",
        "release":{"url":"https://example.com/orbit-agent-linux-x86_64.tar.gz",
                   "sha256":"<64 lowercase hex>","source":"orbit-agent"}}' \
@@ -70,7 +70,7 @@ To roll a new agent out to many nodes, set each node's version with `tool:update
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Tool has this ID. |
 | `409` | `tool.state_invalid` | Orbit does not own an installed package for this Tool. |
 | `409` | `tool.package_role_owned` | A Node role installs this package. |

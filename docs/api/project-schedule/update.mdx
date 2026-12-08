@@ -7,7 +7,7 @@ description: "Replace a Project schedule."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Replaces `name`, `environments`, and `spec` while keeping the record's UUID, and returns `200 OK` with no node contact and no Operation. Schedules already recorded from it keep their values; only Instances created afterwards receive the new specification.
 - **Validation** (all fields required; unknown JSON fields are refused with `422 validation_failed`):
   - `name`: 1 to 63 lowercase ASCII letters or digits in hyphen-joined parts (`^[a-z0-9]+(-[a-z0-9]+)*$`), unique within the Project.
@@ -22,7 +22,6 @@ description: "Replace a Project schedule."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `schedule-definitions` path and `project:schedule-definition:update` command to `project:schedule:update` (`PUT /api/v1/projects/{project}/schedules/{schedule}`).
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Accepts `development` in `environments` alongside `production`, refuses cron expressions in `spec.calendar`, and encrypts `spec` at rest.
 </Accordion>
 
@@ -30,7 +29,7 @@ description: "Replace a Project schedule."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug, or no Project schedule on it has this name. |
 | `409` | `project_schedule.name_taken` | Another Project schedule on this Project already uses the new name. |
 | `422` | `validation_failed` | A field is missing, invalid, or unknown. |

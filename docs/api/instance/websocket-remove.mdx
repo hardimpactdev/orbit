@@ -7,7 +7,7 @@ description: "Detach a WebSocket app from an Instance and remove its Reverb keys
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.websocket_remove` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**: None.
 - **Requirements**: The Instance holds this app, the Instance is `active`, its node is online, and no other lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running.
@@ -24,7 +24,6 @@ description: "Detach a WebSocket app from an Instance and remove its Reverb keys
 <div className="flow-at" data-chart="instance/websocket-remove"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the detach from a synchronous Gateway-only record write into an `instance.websocket_remove` Operation (`202 Accepted`) over sealed NATS JetStream orders (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that cleans up the container's network ACL, hosts line, and Orbit-written `.env` lines by SHA-256 fingerprint.
 - Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while removing the stored keys), and waits for running `instance.clone` and `instance.rollback` Operations.
 - Aligned refusal codes (`websocket.attachment_missing`, `env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive`, `409 operation.idempotency_conflict`) and `Idempotency-Key` safe retries with `orbit-gateway`.
@@ -35,7 +34,7 @@ description: "Detach a WebSocket app from an Instance and remove its Reverb keys
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | The Instance or WebSocket app does not exist. |
 | `404` | `websocket.attachment_missing` | This WebSocket app is not attached to the Instance. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |

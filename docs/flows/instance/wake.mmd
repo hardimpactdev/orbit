@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/wake.mmd
   %% command: instance:wake
   %% kind: instance.wake
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks; a visit wakes the Instance on its node through the agent's wake.sock, without the Gateway
+  %% deviation: HTTP/MCP replaces CLI
   %% deviation: Whole-action instance.wake over NATS JetStream orders and receipts replaces signed WebSocket wake plus Swamp fallback for stopped containers — the agent boots a stopped container itself
   %% not built yet: container ldconfig -X update on wake
   %% not built yet: wait up to 30 s for T3 server environment endpoint (instance.t3_unready)
@@ -20,14 +20,14 @@ sequenceDiagram
   participant N as app-dev Node<br/>Instance container · Caddy
   C->>GW: instance:wake<br/>POST /api/v1/instances/{instance}/wake
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/wake` with a bearer token and optional `Idempotency-Key` header
+  %%> - `POST /api/v1/instances/{instance}/wake` and optional `Idempotency-Key` header
   %%> - a visit to a sleeping Route never comes here: Caddy sends it to the agent's `wake.sock`, which runs the same wake on the node, proxies the visit, and tells the Gateway (`orbit.agent.{node}.power`)
   Note over GW: Admit<br/>active · no lifecycle Operation
   %%> Guards:
-  %%> - bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
   %%> - Instance is `active` (`409 instance.lifecycle_conflict`) and no lifecycle Operation holds it (`409 instance.lifecycle_busy`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
     GW-->>C: 202 Accepted<br/>instance.wake Operation · poll_after_seconds
     GW->>A: Publish instance.wake order<br/>orbit.agent.{node}.orders · <op>.instance.wake.0 · dev_env

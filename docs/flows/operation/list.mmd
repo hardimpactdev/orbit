@@ -16,10 +16,10 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/operations`, parameters `node`, `kind`, `status`, `limit`, `cursor`
   %%> - MCP: `tools/call operation-list`
-  %% deviation: bearer token check (401 unauthorized) and query validation (422 validation.failed) replace WireGuard peer and access check (403) — bearer auth only
+  %% deviation: adds query validation (422 validation.failed)
   Note over G: Check token and query<br/>token · status · limit · cursor
   %%> Validation:
-  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   %%> - validates `status` (`running`, `succeeded`, or `failed`), `limit` (1 to 200, default 50), and `cursor` (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
   alt allowed
     G->>D: Read the records<br/>operations · limit + 1
@@ -33,8 +33,8 @@ sequenceDiagram
     %%> Returns:
     %%> - `data[]` summary rows (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, `poll_after_seconds`, omitting `input`, `result`, and `progress`); `poll_after_seconds` backs off from `2` to `15` seconds while `running` (`2`, growing by `1` every `10` s after the first `10` s, capped at `15`) and is `null` once finished; `meta.next_cursor` is `null` on the last page
   else refused
-    G--xC: Error reply<br/>401 · 422
+    G--xC: Error reply<br/>403 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`) on missing or invalid bearer token
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
     %%> - `422` (`validation.failed`, message `The request data is invalid.`, per-field `details`) when `status`, `limit`, `cursor`, or the query string is invalid
   end

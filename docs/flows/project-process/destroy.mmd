@@ -14,10 +14,9 @@ sequenceDiagram
   %%> Request:
   %%> - `DELETE /api/v1/projects/{project}/processes/{process}`, parameters `project`, `process`
   %%> - MCP: `tools/call project-process-destroy`
-  %% deviation: bearer token auth (401 unauthorized) replaces WireGuard peer and node-access checks (403) and the PHP pass-through note
-  Note over G: Authenticate request<br/>bearer token
+  Note over G: Authenticate request<br/>WireGuard peer
   %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   alt allowed
     G->>D: Write the record<br/>project_processes
     %%> What it does:
@@ -28,7 +27,7 @@ sequenceDiagram
     %% deviation: single-record response returns data without meta, with spec.environment values replaced by [REDACTED]
     G-->>C: 200 Project process<br/>data (environment redacted)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `500 internal`
   end

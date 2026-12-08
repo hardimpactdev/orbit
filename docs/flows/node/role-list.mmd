@@ -11,14 +11,13 @@ sequenceDiagram
   C->>GW: node:role:list<br/>GET /api/v1/nodes/{node}/roles
   %%> Request:
   %%> - `GET /api/v1/nodes/{node}/roles`
-  %% deviation: bearer token check (401 unauthorized) before node lookup replaces WireGuard shared Node authority (node_access.required) — bearer auth only
-  Note over GW: Check bearer token and resolve node
+  Note over GW: Check WireGuard peer identity and resolve node
   %%> Requirements:
-  %%> - verifies the bearer token in `Authorization` and looks up `{node}` in SQLite
+  %%> - verifies the WireGuard peer identity and looks up `{node}` in SQLite
   %%> - returns `500` (`internal`) on a database error
   alt caller refused
     %% path: access-refused
-    GW--xC: Refused<br/>401 unauthorized
+    GW--xC: Refused<br/>403 peer.identity_unknown · node_access.required
     %%> Result:
     %%> - no assignments are returned
   else unknown node

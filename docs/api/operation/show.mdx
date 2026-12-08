@@ -7,7 +7,7 @@ description: "Show one Operation by UUID with its redacted compact input, status
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads one Operation record and its recorded `progress` phases from SQLite by UUID. A malformed UUID returns `404` (`not_found`). Makes no node contact and starts no Operation.
 - **Input**: `input` is the Operation's public input: internal execution fields are removed (`spec` and `content_hash` on `process.create` and `process.update` unless `keyed_runtime_digest` is `true`, `ownership` on `database_server.destroy`, and internal `rust_clone` member/nonce fields on `instance.clone`) and secret patterns in string values are redacted to `[REDACTED]`. `operation:show` returns a compact view of `input` keeping only scalars (`null`, booleans, numbers) and strings up to 512 bytes (dropping arrays, nested objects, and longer strings); initial `202 Accepted` responses return the full public input.
 - **Progress**: Includes `progress`, an array of `{phase, state, seconds}` entries reported by the agent on `orbit.agent.<node>.progress` in the order they started (empty when an Operation has no reported phases). A phase's `state` is `running`, `done`, `skipped` or `failed`. When the Operation ends, a phase still `running` becomes `done` if the Operation succeeded, or `interrupted` if it failed; the phase that failed shows `failed`. Reports that arrive after the Operation ends are ignored.
@@ -22,7 +22,6 @@ description: "Show one Operation by UUID with its redacted compact input, status
 <div className="flow-at" data-chart="operation/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Replaced the PHP and Rust handler contrast and `operation_steps` rows with the Operation record plus `progress` phases reported over NATS (`orbit.agent.<node>.progress`).
 - Added malformed UUID handling (`404 not_found`), `500` (`internal`) database error note, redacted compact public `input` (scalars and strings up to 512 bytes), 2-to-15-second `poll_after_seconds` backoff, and caller-visible resumed and interrupted states.
 </Accordion>
@@ -31,6 +30,6 @@ description: "Show one Operation by UUID with its redacted compact input, status
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Operation has this UUID, or `id` is not a valid UUID. |
 | `500` | `internal` | Internal database error. |

@@ -7,7 +7,7 @@ description: "List registered database servers ordered by slug with cursor pagin
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads database server records from SQLite ordered by `slug` and counts hosted databases for each server. Makes no node contact and starts no Operation.
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 - **Response**: Returns each server's `id`, `slug`, `driver`, `node`, `tag`, `port`, `status`, `address`, `bridge_address`, `databases_count`, `created_at`, and `updated_at`.
@@ -17,7 +17,7 @@ description: "List registered database servers ordered by slug with cursor pagin
 <div className="flow-at" data-chart="database/server-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
+- Uses plain `orbit-gateway` naming.
 - Added query validation (`limit`, `cursor`, `422 validation.failed`), an explicit refusal branch, cursor pagination (`meta.next_cursor`), and the built server fields (`node`, `created_at`, `updated_at`, without `process_id` or `default_open`).
 </Accordion>
 
@@ -25,6 +25,6 @@ description: "List registered database servers ordered by slug with cursor pagin
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside 1 to 200 or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

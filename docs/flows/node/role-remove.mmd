@@ -19,10 +19,9 @@ sequenceDiagram
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
   %%> - required body `{"force": true}` (missing `force` -> `422 validation.failed`, `destructive_consent_required`); optional `purge_data: true` also deletes kept role data (such as the database volume and root password)
-  %% deviation: bearer token check (401 unauthorized) and per-node claim shared by node lifecycle, role and converge Operations (409 operation.target_busy) replace WireGuard node-access grants — bearer auth only
   Note over GW: Validate and hold node<br/>token · body · node · role · lock
   %%> Requirements:
-  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
+  %%> - checks WireGuard peer identity and node access (`403`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - the body must hold `force: true` and may hold `purge_data`; it holds only `force` and `purge_data`, as JSON booleans (`422 validation.failed` with message `The request data is invalid.` and per-field `details`); `purge_data: true` without `force: true` is refused with `details.force`: `The force field must be true when purge data is requested.`
   %%> - removing any role needs `force: true` (`422 validation.failed`, `Use --force to remove this node role.`, `details.reason: destructive_consent_required`)
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
@@ -31,9 +30,9 @@ sequenceDiagram
   %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; database errors return `500` (`internal`)
   %%> - refuses while the role serves records, checked again inside the transaction and before the order: app-dev with development Instances and app-prod with production Instances (`409 instance.host_busy`), database with its server recorded (`409 node.has_database_servers`), the node's last Caddy role (app-dev, app-prod, websocket, ingress) while it serves Routes (`409 node.has_routes`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Errors:
-    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`node_role.claim_busy`, `operation.target_busy`, `operation.idempotency_conflict`, `instance.host_busy`, `node.has_database_servers`, or `node.has_routes`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details` for unknown role, protected `vpn`, invalid body, `purge_data` without `force`, or invalid `Idempotency-Key`); no Operation starts
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404` (`not_found`), `409` (`node_role.claim_busy`, `operation.target_busy`, `operation.idempotency_conflict`, `instance.host_busy`, `node.has_database_servers`, or `node.has_routes`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details` for unknown role, protected `vpn`, invalid body, `purge_data` without `force`, or invalid `Idempotency-Key`); no Operation starts
   else admitted
     %% deviation: records previous status in input; a refusal before any host change restores it, a later failure or a Gateway restart marks the role failed
     Note over GW: Mark removing<br/>save previous status · node.role_remove

@@ -7,7 +7,7 @@ description: "Add a named setup step to a Project."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Adds a named setup step to the Project in the Gateway database and returns HTTP `200 OK` with the created step. Changes Project configuration only; makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`. Steps run as `agent` in the application folder during [`instance:create`](/api/instance/create). [`instance:deploy`](/api/instance/deploy) runs the [dev deploy steps](/concepts/projects-and-instances#dev-deploy-steps) instead.
 - **Validation**:
   - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens, unique within the Project.
@@ -21,7 +21,6 @@ description: "Add a named setup step to a Project."
 <div className="flow-at" data-chart="instance/setup-step-create"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Added the `inputs` field and aligned the status code (`200 OK`) and validation errors (`422 validation.failed` for duplicate names, unknown target steps, and budget overflows) with `orbit-gateway`.
 - Every step list keeps one limit: 900 seconds a step and 3,600 seconds a list. The `rebalance` field is gone.
 - Removed the PHP/Rust proxy contrast from the chart notes.
@@ -31,7 +30,7 @@ description: "Add a named setup step to a Project."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid or unknown, `name` is already taken on this Project, `before` and `after` are both set, a referenced `before`/`after` step is unknown, or the 32-step or 3,600-second budget is exceeded (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

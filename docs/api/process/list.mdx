@@ -39,7 +39,7 @@ Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page).
 <div className="flow-at" data-chart="process/list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`) and query validation (`404 not_found`, `422 validation.failed`, `500 internal`); made `target_type` and `target_id` optional so callers can list the whole fleet or filter by `node`.
+- Added query validation (`404 not_found`, `422 validation.failed`, `500 internal`); made `target_type` and `target_id` optional so callers can list the whole fleet or filter by `node`.
 - Added cursor pagination (`limit`, `cursor`, `meta.next_cursor`) and omitted `cpu` and `memory_bytes` fields.
 - Removed the PHP and Rust handler contrast and used plain `orbit-gateway` naming.
 - Noted `[REDACTED]` environment secret redaction, both `systemd` and `docker` runtimes, and inclusion of units installed by `process.install_instance_definitions`.
@@ -49,7 +49,7 @@ Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page).
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | The node or Instance does not exist. |
 | `422` | `validation.failed` | `"The request data is invalid."` — only one of `target_type`/`target_id` was given, `node` was combined with `target_type` or `target_id`, or `target_type`, `target_id`, `limit`, or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

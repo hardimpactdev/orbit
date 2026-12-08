@@ -8,7 +8,7 @@ description: "Change a node's name, platform, an operator device's WireGuard pub
 Change what the Gateway records about a node: its `name`, its `platform`, an operator device's WireGuard public key, or its per-node role `settings`. The change is saved at once and the reply is the node; no Operation runs.
 
 ```bash
-curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -s -X PATCH -H 'Content-Type: application/json' \
   -d '{"settings":{"zfs_parent_dataset":"fast","caddy_http_port":8480,"caddy_https_port":8444}}' \
   $GATEWAY/api/v1/nodes/app-dev
 ```
@@ -46,14 +46,13 @@ curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application
 - `node:update` also takes the WireGuard key that `node:wireguard-key` set; `node:settings` folds in here with per-node role `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `mailpit_smtp_port`, `mailpit_ui_port`) and the `409 node.role_active` guard for `app-dev` project/pool/dataset changes.
 - Dropped with their features: `lan_ip`, `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
 - A node whose agent has connected keeps its name, since the agent connects to NATS under it.
-- Bearer token authentication replaces WireGuard peer identity and node access checks.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `node.platform_managed` | The node's agent has connected or the node holds a role; it keeps its platform. |
 | `409` | `node.rename_managed` | The node's agent has connected; its name stays. |

@@ -10,12 +10,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: project:schedule:list<br/>GET /api/v1/projects/{project}/schedules
   %%> Request:
-  %%> - `GET /api/v1/projects/{project}/schedules` with a bearer token
+  %%> - `GET /api/v1/projects/{project}/schedules`
   %%> - optional query: `limit` (`1` to `200`, default `50`), `cursor`
   %%> - MCP: `tools/call project-schedule-list`
-  Note over G: Authenticate and validate query<br/>bearer token · limit · cursor
+  Note over G: Authenticate and validate query<br/>WireGuard peer · limit · cursor
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - validates `limit` and `cursor` and rejects unknown query parameters (`422 validation_failed`)
   G->>D: Load Project and Project schedules<br/>projects · project_schedules
   %%> What it does:
@@ -27,7 +27,7 @@ sequenceDiagram
     D-->>G: Project schedule rows
     G-->>C: 200 OK<br/>data[] · meta.next_cursor
   else refused
-    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `422 validation_failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `422 validation_failed`, or `500 internal`
   end

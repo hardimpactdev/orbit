@@ -8,7 +8,7 @@ description: "Show which Tool Managers a node has and which of them Orbit writes
 Use `tool:manager:list` to see which Tool Managers are present on a node and which ones Orbit can install packages with. The Gateway asks the node's agent directly. It starts no Operation.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/tool-managers?node=web-1"
+curl "https://gateway.example/api/v1/tool-managers?node=web-1"
 ```
 
 ## Query parameters
@@ -37,14 +37,13 @@ The `agent` manager is not listed: it writes only `orbit-agent`, which every nod
 <Accordion title="Changes from Orbit">
 - Orbit took `node_id`; this endpoint takes the node name in `node`.
 - The Gateway asks the agent directly on each call, so the node must be online.
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `422` | `validation_failed` | `node` is missing, or the query has another parameter. |
 | `502` | `tool.manager_list_failed` | The agent answered with an error, or did not answer in time. |

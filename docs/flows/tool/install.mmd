@@ -17,7 +17,7 @@ sequenceDiagram
   %%> - MCP: `tools/call tool-install`
   Note over GW: Validate and record<br/>Tool: installing · tool.install
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and a body with known fields only (`422 validation_failed`)
+  %%> - WireGuard peer identity and node access (`403`) and a body with known fields only (`422 validation_failed`)
   %%> - the node exists (`404 not_found`); `agent` is refused (`409 tool.core`)
   %%> - the manager, package and pin are valid (`422 tool.manager_unsupported`, `tool.package_invalid`, `tool.release_invalid`)
   %%> - the package is not reserved on the node: a role installs it (`409 tool.package_role_owned`) or the host needs it (`409 tool.package_protected`)
@@ -27,7 +27,7 @@ sequenceDiagram
   %%> Result:
   %%> - records the Tool as `installing` (or `updating` when it is already installed) and starts a `tool.install` Operation
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted

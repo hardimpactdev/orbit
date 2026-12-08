@@ -16,14 +16,14 @@ sequenceDiagram
   %%> - MCP: `tools/call tool-apt-repository-add`
   Note over GW: Validate and record<br/>repository: adding · tool.apt_repository_add
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and known fields (`422 validation_failed`); the node exists (`404 not_found`)
+  %%> - WireGuard peer identity and node access (`403`) and known fields (`422 validation_failed`); the node exists (`404 not_found`)
   %%> - a valid name and definition (`422 tool.repository_invalid`)
   %%> - no other repository on the node serves the same URI and suite, and the name is not taken with another definition (`409 tool.repository_conflict`)
   %%> - no other Operation holds the node (`409 node.busy`)
   %%> Result:
   %%> - stores the definition and the encrypted login, and marks the repository `adding`
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted

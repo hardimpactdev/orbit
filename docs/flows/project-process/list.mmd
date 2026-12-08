@@ -14,10 +14,9 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/projects/{project}/processes`, parameter `project`, optional query `limit` (1..200, default 50) and `cursor`
   %%> - MCP: `tools/call project-process-list`
-  %% deviation: bearer token auth (401 unauthorized) and cursor pagination validation (422) replace WireGuard peer and node-access checks (403) and the PHP pass-through note
-  Note over G: Authenticate and check paging<br/>bearer · limit · cursor
+  Note over G: Authenticate and check paging<br/>WireGuard peer · limit · cursor
   %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   %%> - validates `limit` (1 to 200) and opaque `cursor` (`422 validation.failed`)
   alt allowed
     G->>D: Read the records<br/>project_processes
@@ -28,7 +27,7 @@ sequenceDiagram
     %%> - no node contact, no Operation, no NATS order
     G-->>C: 200 Project processes<br/>data[] · meta.next_cursor
   else refused
-    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `422 validation.failed`, `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `422 validation.failed`, `500 internal`
   end

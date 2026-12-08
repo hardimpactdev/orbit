@@ -15,7 +15,7 @@ curl -s -X POST -H "Content-Type: application/json" \
 
 ## Behavior
 
-- **Authentication.** The socket peer must match a WireGuard node with access to the Gateway. The access check runs before tool dispatch.
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)). The access check runs before tool dispatch.
 - **Transport**: Single stateless JSON-RPC 2.0 endpoint at `POST /mcp`. No `GET` event stream and no `/mcp/search` endpoint are served.
   - Invalid JSON returns HTTP `400` with JSON-RPC error `-32700`.
   - Notifications (requests without `id` or with `id: null`) return HTTP `202 Accepted` with no body.

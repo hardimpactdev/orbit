@@ -13,12 +13,11 @@ sequenceDiagram
   C->>G: realtime:show<br/>GET /api/v1/realtime
   %%> Request:
   %%> - `GET /api/v1/realtime`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
-  Note over G: Check bearer token<br/>Authorization header
+  Note over G: Check WireGuard peer and access<br/>403 on refusal
   %%> Why:
-  %%> - the caller is authenticated by its bearer token in `Authorization`
-  %%> - a missing or invalid token is refused with `401 unauthorized`
-  alt valid token
+  %%> - the caller is authenticated by WireGuard peer identity and Gateway access
+  %%> - an unknown peer, cross-origin browser request, or missing grant is refused with `403`
+  alt allowed
     %% deviation: reads ORBIT_REALTIME_URL, prefix and event types from Gateway config instead of Database Reverb/broadcast records — live events run over NATS instead of Reverb
     Note over G: Read realtime settings<br/>ORBIT_REALTIME_URL · prefix · event types
     %%> What it does:
@@ -26,12 +25,12 @@ sequenceDiagram
     %%> - holds no secrets
     %%> Not included:
     %%> - no database write, no node contact, no Operation, no NATS order
-    %% deviation: returns data with url, subject and events[] (no meta wrapper, no separate broadcasting auth endpoint) — clients connect directly to NATS with the bearer token
+    %% deviation: returns data with url, subject and events[] — clients mint a 15-minute grant via POST /api/v1/realtime/auth before connecting
     G-->>C: 200 Realtime<br/>url · subject · events[]
     %%> Result:
-    %%> - client connects to `url` with NATS (`nats.ws` or native NATS) using the API bearer token as the NATS `token` and subscribes to `subject`
+    %%> - client calls `POST /api/v1/realtime/auth` for a 15-minute scoped NATS WebSocket grant, connects to `url` with that `token`, and subscribes to `subject`
   else refused
-    G--xC: Error reply<br/>401 unauthorized
+    G--xC: Error reply<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required
     %%> Result:
-    %%> - the standard error envelope (`unauthorized`)
+    %%> - the standard error envelope (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
   end

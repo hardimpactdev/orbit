@@ -7,7 +7,7 @@ description: "List a database's tables, or include each table's column definitio
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: A read starts no Operation and ignores an `Idempotency-Key` header.
 - **Query parameters**:
   - `include`: optional. Pass `columns` to return each table together with its column definitions. Any other value or unknown query parameter returns `422` (`validation.failed`).
@@ -32,7 +32,7 @@ description: "List a database's tables, or include each table's column definitio
 
 <Accordion title="Changes from Orbit">
 - Folded `database:describe` and `database:schema` into `include=columns` on `database:tables`.
-- Replaced WireGuard peer access checks with bearer token authentication (`401 unauthorized`); the read is a sealed `database.tables` or `database.schema` NATS request on `orbit.agent.{node}.rpc`, dialing PostgreSQL or MySQL (TLS required) on the server's private address in a `READ ONLY` transaction; Valkey (`redis`) returns `422 database.driver_unsupported`.
+- The read is a sealed `database.tables` or `database.schema` NATS request on `orbit.agent.{node}.rpc`, dialing PostgreSQL or MySQL (TLS required) on the server's private address in a `READ ONLY` transaction; Valkey (`redis`) returns `422 database.driver_unsupported`.
 - The read always answers `200 OK` with the tables and starts no Operation.
 </Accordion>
 
@@ -40,7 +40,7 @@ description: "List a database's tables, or include each table's column definitio
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No database connection has this slug, or its server or node is missing. |
 | `409` | `operation.target_busy` | The database is `pending`, `removing`, or importing, or a server Operation is running on its database server. |
 | `409` | `database.connection_inactive` | The database is not `active`. |

@@ -7,7 +7,7 @@ description: "Update a named setup step on a Project."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Updates the named setup step on the Project in the Gateway database and returns HTTP `200 OK` with the updated step. Changes Project configuration only; makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`.
 - **Request body** (send at least one change, else `422` `validation.failed`):
   - `command`: replacement shell command (1 to 4096 characters, no NUL bytes).
@@ -20,7 +20,6 @@ description: "Update a named setup step on a Project."
 <div className="flow-at" data-chart="instance/setup-step-update"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Added the `inputs` field and aligned error codes (`404 setup_step.not_found`, `422 validation.failed`) with `orbit-gateway`.
 - Every step list keeps one limit: 900 seconds a step and 3,600 seconds a list. The `rebalance` field is gone.
 - Removed the PHP/Rust proxy contrast from the chart notes.
@@ -30,7 +29,7 @@ description: "Update a named setup step on a Project."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `404` | `setup_step.not_found` | No setup step with this name exists on the Project. |
 | `422` | `validation.failed` | `"The request data is invalid."` — no change was sent, a field is invalid or unknown, `before` and `after` are both set, a referenced `before`/`after` step is unknown, or the 3,600-second budget is exceeded (per-field messages in `error.details`). |

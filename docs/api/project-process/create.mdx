@@ -7,7 +7,7 @@ description: "Create a Project process template."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Stores a Project process in the Gateway database (with `spec` encrypted at rest) and returns HTTP `201 Created` with the saved record (including `spec.command`). Updates Project configuration only; makes no node contact and starts no Operation. [`instance:create`](/api/instance/create) and [`instance:deploy`](/api/instance/deploy) install matching templates (`development` or `production`) as [Processes](/api/process/create#processinstall_instance_definitions) inside each Instance's container (or live release container for production).
 - **Validation**:
   - Rejects duplicate JSON object keys and unsupported keys anywhere in the top-level body, `spec`, or `spec.volumes` items.
@@ -25,7 +25,7 @@ description: "Create a Project process template."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `project:process-definition:create` (`/projects/{project}/process-definitions`, `process_definitions`) to `project:process:create` (`/projects/{project}/processes`, `project_processes`).
-- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`) and strict JSON validation (rejecting duplicate and unsupported keys).
+- Handled directly in `orbit-gateway` with strict JSON validation (rejecting duplicate and unsupported keys).
 - Returns `{ data }` without a `meta` object, with `spec` encrypted at rest and `spec.environment` values replaced by `[REDACTED]`.
 </Accordion>
 
@@ -33,7 +33,7 @@ description: "Create a Project process template."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `409` | `project_process.name_taken` | Another Project process on this Project already uses this name. |
 | `422` | `validation.failed` | `"The request data is invalid."` — body is not a JSON object, has duplicate or unsupported keys, or fails validation (per-field messages in `error.details`). |

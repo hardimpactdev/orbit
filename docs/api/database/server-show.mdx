@@ -7,7 +7,7 @@ description: "Show one database server and the databases hosted on it."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads one database server from SQLite by `slug`, along with `databases_count` and its hosted `databases` ordered by `slug`. Makes no node contact and starts no Operation.
 - **Redaction**: Database passwords are never returned.
 
@@ -16,14 +16,14 @@ description: "Show one database server and the databases hosted on it."
 <div className="flow-at" data-chart="database/server-show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming.
-- Added explicit `401 unauthorized` and `404 not_found` branches and matched the built server and `databases` response view.
+- Uses plain `orbit-gateway` naming.
+- Added explicit `403` and `404 not_found` branches and matched the built server and `databases` response view.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No database server has this slug. |
 | `500` | `internal` | Internal database error. |

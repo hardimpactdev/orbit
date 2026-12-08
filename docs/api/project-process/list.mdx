@@ -7,7 +7,7 @@ description: "List Project processes ordered by name with cursor pagination."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the Project's process templates from the Gateway database ordered by `name`. Makes no node contact and starts no Operation.
 - **Redaction and summary**: Every value in `spec.environment` is returned as `[REDACTED]`. List responses omit `spec.command`; call [`project:process:show`](/api/project-process/show) to read the full `spec` including `command`.
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
@@ -18,7 +18,7 @@ description: "List Project processes ordered by name with cursor pagination."
 
 <Accordion title="Changes from Orbit">
 - Renamed Orbit's `project:process-definition:list` (`/projects/{project}/process-definitions`, `process_definitions`) to `project:process:list` (`/projects/{project}/processes`, `project_processes`).
-- Replaced WireGuard peer and node-access checks (`403`) and PHP pass-through with bearer token authentication (`401 unauthorized`) and cursor pagination (`limit` and `cursor`, `422 validation.failed`).
+- Handled directly in `orbit-gateway` with cursor pagination (`limit` and `cursor`, `422 validation.failed`).
 - Omits `spec.command` on list responses and replaces `spec.environment` values with `[REDACTED]`.
 </Accordion>
 
@@ -26,7 +26,7 @@ description: "List Project processes ordered by name with cursor pagination."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside 1 to 200 or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

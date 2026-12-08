@@ -1,0 +1,30 @@
+sequenceDiagram
+  %% source: none (new endpoint POST /api/v1/realtime/auth)
+  %% command: realtime:auth
+  %% kind: realtime.auth
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  participant C as HTTP<br/>WebSocket client
+  participant G as Gateway<br/>orbit-gateway
+  C->>G: realtime:auth<br/>POST /api/v1/realtime/auth
+  %%> Request:
+  %%> - `POST /api/v1/realtime/auth` with no body
+  Note over G: Check WireGuard peer, origin & Gateway access<br/>403 on refusal
+  %%> Checks:
+  %%> - requires active WireGuard peer identity (`403 peer.identity_unknown`)
+  %%> - refuses cross-origin browser requests (`403 peer.origin_forbidden`)
+  %%> - requires Gateway access (`403 node_access.required`)
+  alt allowed
+    Note over G: Sign 15-minute peer-bound NATS grant<br/>HMAC-SHA256 · node · peer IP · prefix
+    %%> What it does:
+    %%> - mints a signed token bound to the caller's node, canonical WireGuard IP, and subject prefix for 900 seconds
+    %%> - records `realtime:auth` in Activity with `input: null` and never logs the token
+    G-->>C: 200 Grant (Cache-Control: no-store)<br/>token · expires_at
+    %%> Result:
+    %%> - client passes `token` to NATS WebSocket `CONNECT`; callout grants subscribe-only access to `<prefix>.events.>` until `expires_at`
+  else refused
+    G--xC: Error reply<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required
+    %%> Result:
+    %%> - the standard error envelope (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
+  end

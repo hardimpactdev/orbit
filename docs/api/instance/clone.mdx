@@ -8,14 +8,14 @@ description: "Make a production Instance from a development candidate."
 Makes a production Instance of the candidate's Project on an `app-prod` node. The candidate is an active development Instance whose workspace holds the code to release. The clone records the production Instance with its own `.env` and its [Route](/concepts/routes), creates the shared custom volume and initial upstream file on the node, and publishes the Route. It starts no container: the first [`instance:deploy`](/api/instance/deploy) builds the first release at the commit the clone took. See [Production instances](/concepts/production-instances).
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -X POST -H "Content-Type: application/json" \
   -d '{"node":"web-1","name":"production","domain":"shop.example.com"}' \
   https://gateway.example/api/v1/instances/12/clone
 ```
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.clone` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Path parameter**: Numeric candidate Instance ID (`{instance}`).
 - **Request body** (unknown fields are rejected with `422`):
@@ -43,7 +43,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 <div className="flow-at" data-chart="instance/create-production"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`), and accepted `domain` directly instead of `--preview-name` plus node TLD.
+- Replaced the CLI lane with `HTTP / MCP` and accepted `domain` directly instead of `--preview-name` plus node TLD.
 - Replaced Swamp, Ansible, ssh, and CSR signing steps with sealed NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`).
 - `--branch`, `--sqlite-source-path`, and Schedule copies on clone are kept in the flow as not built yet.
 - On failure, marks the Instance `failed` and withdraws the Route (keeping its domain reserved until destroy) instead of reusing the reserved Instance record on retry (`instance.clone_retry_conflict`).
@@ -53,7 +53,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance matches this numeric candidate ID. |
 | `409` | `instance.candidate_unavailable` | The candidate is not an active development Instance, or its Project serves no web pages. |
 | `409` | `instance.lifecycle_busy` | Another Operation holds the candidate, such as a deploy, sleep, transfer or another clone. |

@@ -1,0 +1,36 @@
+sequenceDiagram
+  %% source: none (new endpoint POST /api/v1/instances/{instance}/setup)
+  %% command: instance:setup
+  %% kind: instance.setup
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane A icon=server pill=agent tone=amber
+  participant C as HTTP<br/>API client
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant A as Agent<br/>orbit-agent (app-dev)
+  C->>G: Run setup steps<br/>POST /api/v1/instances/{instance}/setup
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/setup` with optional `Idempotency-Key`
+  Note over G: Check WireGuard peer, access & Instance state<br/>403 · 404 · 409 · 422
+  %%> Checks:
+  %%> - WireGuard peer identity and node access (`403`)
+  %%> - active development Instance (`409 instance.setup_unavailable`) not held by another Operation (`409 operation.target_busy`)
+  alt admitted
+    G->>D: Record instance.setup Operation
+    G-->>C: 202 Accepted<br/>Operation (running)
+    opt Instance is asleep
+      G->>A: Wake Instance<br/>setup-wake
+      A-->>G: Awake
+    end
+    G->>D: Load current Project setup steps
+    G->>A: Sealed instance.setup order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - runs every setup step in order inside the container and stops at the first failure (`instance.setup_step_failed`)
+    A-->>G: Journaled receipt<br/>orbit.agent.{node}.receipts
+    G->>D: Mark Operation succeeded or failed
+  else refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+  end

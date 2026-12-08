@@ -7,7 +7,6 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  %% deviation: HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard node-access checks
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
@@ -18,14 +17,14 @@ sequenceDiagram
   %%> - MCP: `tools/call route-update`
   %% deviation: holds only its own Route and Instance (409 operation.target_busy on a held Route) instead of queueing waiting Operations; web_root accepts only null (FrankenPHP serves the Instance's own root); updates the Route row in place (with its Instance's own domain) instead of creating a pending replacement Route row
   %% not built yet: 200 OK no-op short-circuit (route.update_unchanged), custom-proxy refusal (route.kind_unsupported), immutable generated domain guard (route.domain_immutable), public-requires-production guard (route.reconciliation_required), and projection lock (app-dev.projection_busy)
-  Note over GW: Validate, check hold and domain<br/>bearer · domain · publication · node
+  Note over GW: Validate, check hold and domain<br/>WireGuard peer · domain · publication · node
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
   %%> - non-empty JSON object with valid `domain` (at least two labels, no wildcards), `publication`, and optional `web_root: null` (`422 validation.failed`)
   %%> - private domain ends in Gateway domain suffix; domain is not a reserved platform hostname (`409 route.domain_conflict`); Route exists (`404 not_found`) and is `active` (`409 route.target_conflict`)
   %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable`), no other Operation holds the Route or its Instance (`409 operation.target_busy`), and new domain is free (`409 route.domain_conflict`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Failure:
     %%> - records nothing and changes no node
   else nothing to change (not built yet)

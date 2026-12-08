@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/teardown-step-update.mmd
   %% command: instance:teardown-step:update
   %% kind: instance.teardown_step.update
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: one step-list limit (900 s a step, 3,600 s a list, no rebalance), 404 teardown_step.not_found, and 422 validation.failed without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,12 +12,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: instance:teardown-step:update<br/>PATCH /api/v1/projects/{project}/teardown-steps/{step}
   %%> Request:
-  %%> - `PATCH /api/v1/projects/{project}/teardown-steps/{step}` with a bearer token
+  %%> - `PATCH /api/v1/projects/{project}/teardown-steps/{step}`
   %%> - body: at least one of `command`, `timeout_seconds`, `before`, or `after`
   %%> - MCP: `tools/call instance-teardown-step-update`
   Note over G: Authenticate and validate fields<br/>token · change required · rules
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - requires at least one change (`422 validation.failed`)
   %%> - rejects unknown JSON fields (including `inputs`) and validates `command` and `timeout_seconds` (`422 validation.failed`)
   G->>D: Load Project and current steps<br/>projects · project_teardown_steps
@@ -38,7 +37,7 @@ sequenceDiagram
     D-->>G: Saved
     G-->>C: 200 OK<br/>data
   else refused
-    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `404 teardown_step.not_found`, `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `404 teardown_step.not_found`, `422 validation.failed`, or `500 internal`
   end

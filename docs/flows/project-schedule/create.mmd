@@ -10,12 +10,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: project:schedule:create<br/>POST /api/v1/projects/{project}/schedules
   %%> Request:
-  %%> - `POST /api/v1/projects/{project}/schedules` with a bearer token
+  %%> - `POST /api/v1/projects/{project}/schedules`
   %%> - body: `name`, `environments` (`production`, `development`), and `spec` (`command`, `calendar`, `timeout_seconds`)
   %%> - MCP: `tools/call project-schedule-create`
   Note over G: Authenticate and validate body<br/>token · name · environments · spec
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - rejects unknown JSON fields and validates `name`, `environments` (1 or 2 unique values), and `spec` (Schedule rules, no cron expressions) (`422 validation_failed`)
   G->>D: Load Project and check name<br/>projects · project_schedules
   %%> What it does:
@@ -29,7 +29,7 @@ sequenceDiagram
     D-->>G: Saved Project schedule
     G-->>C: 201 Created<br/>data (includes spec.command)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 project_schedule.name_taken`, `422 validation_failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409 project_schedule.name_taken`, `422 validation_failed`, or `500 internal`
   end

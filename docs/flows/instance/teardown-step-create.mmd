@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/teardown-step-create.mmd
   %% command: instance:teardown-step:create
   %% kind: instance.teardown_step.create
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: one step-list limit (900 s a step, 3,600 s a list, no rebalance), encrypted storage in project_teardown_steps, 201 Created, and 422 validation.failed without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,12 +12,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: instance:teardown-step:create<br/>POST /api/v1/projects/{project}/teardown-steps
   %%> Request:
-  %%> - `POST /api/v1/projects/{project}/teardown-steps` with a bearer token
+  %%> - `POST /api/v1/projects/{project}/teardown-steps`
   %%> - body: `name`, `command`, optional `timeout_seconds` (`1` to `900`, default `240`), and `before` or `after`
   %%> - MCP: `tools/call instance-teardown-step-create`
   Note over G: Authenticate and validate fields<br/>token · name · command · timeout
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - rejects unknown JSON fields (including `inputs`) and validates `name`, `command` (1 to 16 KiB, no NUL), and `timeout_seconds` (`1` to `900`) (`422 validation.failed`)
   G->>D: Load Project and current steps<br/>projects · project_teardown_steps
   %%> What it does:
@@ -36,7 +35,7 @@ sequenceDiagram
     D-->>G: Saved
     G-->>C: 201 Created<br/>data
   else refused
-    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `422 validation.failed`, or `500 internal`
   end

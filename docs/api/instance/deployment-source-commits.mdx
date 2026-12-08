@@ -8,8 +8,7 @@ description: "List first-parent commits on a production Instance's deployment br
 Lists up to 20 first-parent commits from a production Instance's deployment branch head back to a given `base` commit (exclusive), checking whether each commit descends from `base`. The automatic deployment tick uses the same walk when evaluating a `merge_check` gate. Contacts no node and starts no Operation.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" \
-  "https://gateway.example/api/v1/instances/14/deployment-source/commits?base=1111111111111111111111111111111111111111"
+curl  "https://gateway.example/api/v1/instances/14/deployment-source/commits?base=1111111111111111111111111111111111111111"
 ```
 
 ## Query parameters
@@ -22,7 +21,7 @@ Unknown query parameters are rejected with `422`.
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`). The Project must use `source_access: "github_app"` on a `github.com/` repository (`409 instance.auto_deploy_gate_unreadable`); `gh_cli` Projects and non-`github.com` repositories cannot be read by the Gateway.
 - **GitHub API access**: Reads GitHub's commits API (`per_page=100`) and compare API (`ORBIT_GITHUB_API_URL`). When the stored [GitHub App](/concepts/github-app) is installed on the repository, the Gateway authenticates with a short-lived `contents: read` installation token; otherwise it calls GitHub anonymously (public repositories only, 60 requests an hour).
 - **Walk limits**: Scans up to 100 commits on `deployment_branch` and returns at most 20 first-parent commits newest first. Each entry carries `sha`, `parents`, and `descends` (`true` when GitHub's compare API reports `ahead` or `identical` against `base`). `reached_base` is `true` when the walk reaches `base`; `truncated` is `true` when it stops early at the 20-commit candidate limit or the 100-commit scan limit.
@@ -32,7 +31,6 @@ Unknown query parameters are rejected with `422`.
 <div className="flow-at" data-chart="instance/deployment-source-commits"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Reads GitHub's commits and compare APIs (`ORBIT_GITHUB_API_URL`) with a GitHub App `contents: read` installation token when installed, or anonymously for public repositories (`409 instance.auto_deploy_gate_unreadable` for `gh_cli` or non-`github.com` Projects).
 - Validates the `base` query parameter (`422 validation.failed`), enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), and removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
@@ -41,7 +39,7 @@ Unknown query parameters are rejected with `422`.
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
 | `409` | `instance.auto_deploy_gate_unreadable` | The Project uses `gh_cli` or a non-`github.com` repository. |

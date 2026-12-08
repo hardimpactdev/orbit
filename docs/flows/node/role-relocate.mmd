@@ -20,17 +20,16 @@ sequenceDiagram
   %%> - `from` names the source; without it, the role's only holder is the source
   %%> - optional `Idempotency-Key` header (replays `202` on match, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
   %% deviation: dropped ingress (Orbit runs its own Caddy on every node and adopts none), swamp role refusal (node.role_relocate_swamp_held) and metrics role (operation-metrics-enable and follow_up Metrics reconcile) — Orbit has no swamp role (ADR 0271) and metrics belongs to an extension
-  %% deviation: bearer token auth (401 unauthorized), node names for from, and per-node lock (409 operation.target_busy) replace WireGuard node_access checks, SSH management checks, Cluster Router/Process admission guards, and cluster-wide Route publication hold — bearer auth and per-node lock
   Note over GW: Validate, hold both nodes
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and consent `force: true` (`422 validation.failed`)
+  %%> - WireGuard peer identity and node access (`403`) and consent `force: true` (`422 validation.failed`)
   %%> - relocatable, non-protected role (`vpn` refused with `422 validation.failed`), assigned and `active` on the source (`422 validation.failed`), and `from` owns the move (`422 validation.failed`)
   %%> - `{node}` does not hold the role (`409 role.exists`) and holds no conflicting role (`422 node.role_conflict`)
   %%> - both nodes run Linux (`422 operation.kind_unavailable` on macOS or iPadOS)
   %%> - no other node lifecycle, role or converge Operation holds either node (`409 operation.target_busy`)
   alt refused
     %% path: refused
-    GW--xC: 401 · 404 · 409 · 422
+    GW--xC: 403 · 404 · 409 · 422
   else admitted
     %% path: move
     Note over GW: Target role pending<br/>node.role_relocate
@@ -45,7 +44,7 @@ sequenceDiagram
       %%> - configures the private Instance listener and starts the agent’s registry subscription
       N-->>GW: Receipt on orbit.agent.{target}.receipts
     end
-    %% deviation: dropped gateway Ansible dns-route and vpn/metrics access grants — gateway role is a marker only and uses bearer auth
+    %% deviation: dropped gateway Ansible dns-route and vpn/metrics access grants — gateway role is a marker only and uses WireGuard peer identity
     %% not built yet: role certificate publication (role-certificate-publish) during node:role:relocate
     opt role needs a certificate (being built)
       GW->>N: Publish role certificate (being built)<br/>Orbit CA

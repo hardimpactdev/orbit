@@ -7,7 +7,7 @@ description: "Stop and disable a Schedule's timer."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Starts a `schedule.disable` Operation (5-minute agent action timeout; a Gateway stop ends it `failed` with `operation.interrupted`). The Gateway sends a `schedule.disable` order over NATS JetStream (`orbit.agent.{node}.orders`, params sealed to the node's key). `orbit-agent` stops and disables the systemd timer in the Instance's container and publishes a journaled receipt on `orbit.agent.{node}.receipts`. Any run already in flight finishes. On success, the Gateway records `desired_timer_state: "disabled"` and clears `failed_step` and `error_code`. On failure, the Schedule stays `active` with `failed_step` and `error_code` recorded (fallback `schedule.activation_failed`).
 - **Admission**: Only an `active` Schedule that no other running Schedule Operation holds, on an `active` Instance that is awake. Waits up to 30 seconds while another Operation holds the Instance (`409 operation.target_busy` if it outlasts the wait).
 - **Operation**: Answers `202 Accepted` with the Operation (`kind: "schedule.disable"`). Follow it with [`operation:show`](/api/operation/show). Its input holds only `schedule_id` and `instance_id`, never `command`. On success, `result` holds `schedule_id` and `timer` (`service`, `timer`, `enabled`, `active`).
@@ -17,7 +17,7 @@ description: "Stop and disable a Schedule's timer."
 <div className="flow-at" data-chart="schedule/disable"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard peer and node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane with `HTTP / MCP`.
 - Replaced Swamp trigger removal and SSH steps with a `schedule.disable` order over NATS JetStream (`orbit.agent.{node}.orders`, sealed params) and a journaled receipt (`orbit.agent.{node}.receipts`).
 </Accordion>
 
@@ -25,7 +25,7 @@ description: "Stop and disable a Schedule's timer."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Schedule has this ID (or its Instance no longer exists). |
 | `409` | `schedule.state_invalid` | The Schedule is not `active`. |
 | `409` | `schedule.target_unavailable` | The Instance is not `active`. |

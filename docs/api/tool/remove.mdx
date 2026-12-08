@@ -8,7 +8,7 @@ description: "Remove a Tool from a node and delete its record."
 Use `tool:remove` to take a Tool off a node. The agent removes a package Orbit owns. For a package Orbit does not own, it only updates the repository's preference, and the package stays. When the agent succeeds, the Gateway deletes the Tool record.
 
 ```sh
-curl -X DELETE -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/tools/7
+curl -X DELETE https://gateway.example/api/v1/tools/7
 ```
 
 The agent Tool cannot be removed (`409 tool.core`). A Tool that a [Process](/concepts/processes) runs cannot be removed while that Process names it (`409 tool.in_use`); [`tool:show`](/api/tool/show) lists those Processes.
@@ -37,7 +37,7 @@ On success, `result` is the agent's answer: `package`, `manager`, `status: "remo
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Tool has this ID. |
 | `409` | `tool.core` | The Tool is the agent Tool. |
 | `409` | `tool.in_use` | A Process runs this Tool. Remove the Process first. |

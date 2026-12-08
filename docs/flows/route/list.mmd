@@ -14,10 +14,9 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/routes` with optional `node`, `instance` (Instance ID), `limit` (1 to 200, default 50), and `cursor`
   %%> - MCP: `tools/call route-list`
-  %% deviation: bearer token auth (401 unauthorized) and filter/cursor validation (422) replace WireGuard peer and node-access checks (403)
-  Note over G: Check bearer token and query<br/>Authorization · filters · cursor
+  Note over G: Check WireGuard peer and access and query<br/>Authorization · filters · cursor
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - validates `instance`, `limit`, and `cursor` (`422 validation.failed`)
   alt allowed
     %% deviation: single SQLite query by id descending with cursor pagination replaces separate custom-proxy and analytics batched selects
@@ -31,9 +30,9 @@ sequenceDiagram
     %%> - the Route rows with `targets` and cursor pagination metadata (`null` on the last page)
   else refused or failed
     %% not built yet: recording a failed-call Activity row with error_code and request_id
-    G--xC: Error reply<br/>401 · 422 · 500
+    G--xC: Error reply<br/>403 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`: missing or invalid bearer token
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`): unknown WireGuard peer, forbidden browser origin, or missing node access
     %%> - `422 validation.failed`: invalid `instance`, `limit`, or `cursor`
     %%> - `500 internal`: internal database error
   end

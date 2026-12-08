@@ -8,12 +8,12 @@ description: "Deploy a commit to a Project's default development Instance or to 
 Deploys a Project's `default` development Instance: moves the default's Incus container to a new commit of its branch and retakes its seed, so new copies start from the new code. Existing copies do not change. On a production Instance it builds a new release in a new container and switches traffic to it; the previous release stays stopped for [`instance:rollback`](/api/instance/rollback). Production Instances also support automatic deploys via [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable); automatic deploys for development defaults are being built.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/instances/12/deploy
+curl -X POST https://gateway.example/api/v1/instances/12/deploy
 ```
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.deploy` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body** (optional; unknown fields are rejected with `422`):
   - `commit`: full lowercase hex Git commit (40 or 64 characters) on the first-parent chain of the Instance's branch. When omitted or `null`, a default deploys the head of its branch, a production Instance's first deploy builds the commit its clone took, and later production deploys resolve the remote head of the Instance's `deployment_branch` once and reuse that recorded commit if the Operation resumes after the Gateway stops and starts again.
@@ -48,7 +48,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 <div className="flow-at" data-chart="instance/deploy"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane with `HTTP / MCP`.
 - Replaced Swamp, Ansible, and ssh steps with a single sealed whole-action `instance.deploy` order on NATS JetStream (`orbit.agent.{node}.orders`), phase progress events (`orbit.agent.{node}.progress`), and a journaled receipt (`orbit.agent.{node}.receipts`).
 - Added the early-exit branch (`deployed: false`) when the workspace and seed already match the commit, and moved the `check` phase before the `seed` retake so a broken deploy never replaces the previous seed.
 - Automatic every-minute deploys for development defaults, the sleep/wake power helper, PHP version-link phase, Phpactor index phase, and nested-fleet sync are kept in the flow as not built yet.
@@ -59,7 +59,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 <div className="flow-at" data-chart="instance/deploy-production"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`), and removed the first host-checkout branch (every production Instance starts in release containers).
+- Replaced the CLI lane with `HTTP / MCP` and removed the first host-checkout branch (every production Instance starts in release containers).
 - Replaced Swamp workflow steps over ssh with sealed NATS JetStream orders (`instance.capacity_read`, one whole-action `instance.deploy` with `flavor: "production"`, and `instance.release_read`) and journaled receipts (`orbit.agent.{node}.receipts`).
 - Moved capacity arithmetic and the reservations across parallel deploys to `orbit-gateway` while the agent reads host and cgroup figures; preparation stops between deploys instead of freezing into swap.
 - Swap checks for frozen preparation, freezing preparation into swap (production sleep and wake), and guest-loopback SQL listeners are kept in the flow as not built yet.
@@ -70,7 +70,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `instance.deploy_unsupported` | The Instance is neither a Project's `default` nor a production Instance. |
 | `409` | `operation.target_busy` | The Instance is not `active`, or another Operation already holds it (a Route change of the Instance's Route holds it too). |

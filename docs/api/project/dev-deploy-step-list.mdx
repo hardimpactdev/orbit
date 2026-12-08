@@ -7,7 +7,7 @@ description: "List a Project's dev deploy steps in run order."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the Gateway database and returns `200 OK` with the Project's ordered dev deploy steps. Makes no node contact and starts no Operation. Each step has `name`, `command`, `timeout_seconds`, `required`, and `inputs`. Commands may hold secrets and are shown in full only to authenticated callers.
 - **Lifecycle**: Dev deploy steps run in order as `agent` in the application folder during [`instance:deploy`](/api/instance/deploy), after the checkout and before Processes start and the seed is taken again.
 
@@ -16,7 +16,6 @@ description: "List a Project's dev deploy steps in run order."
 <div className="flow-at" data-chart="project/dev-deploy-step-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Stored steps in `project_dev_deploy_steps` with commands encrypted at rest; removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -24,6 +23,6 @@ description: "List a Project's dev deploy steps in run order."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `500` | `internal` | Internal database error. |

@@ -7,7 +7,7 @@ description: "List Routes across the fleet newest first with cursor pagination."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Query parameters**:
   - `node`: optional node name; returns only Routes served on this node.
   - `instance`: optional numeric Instance ID; returns only Routes targeting that Instance.
@@ -21,7 +21,7 @@ description: "List Routes across the fleet newest first with cursor pagination."
 <div className="flow-at" data-chart="route/list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) and Rust/PHP phase-2 notes with bearer token authentication (`401 unauthorized`) in `orbit-gateway`.
+- Handled directly in `orbit-gateway`.
 - Replaced separate custom-proxy and analytics batched selects with a single SQLite `id DESC` query supporting optional `node`, `instance`, `limit`, and `cursor` parameters (`meta.next_cursor` instead of `meta.request_id`) and a `targets` array.
 - Kept failed-call Activity row recording (`error_code`, `request_id`) in the chart as not built yet.
 </Accordion>
@@ -30,6 +30,6 @@ description: "List Routes across the fleet newest first with cursor pagination."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `instance` is not an integer, `limit` is outside `1` to `200`, or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

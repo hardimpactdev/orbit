@@ -7,7 +7,7 @@ The Gateway publishes a live event whenever a fleet record commits a change so p
 
 ## Discovery
 
-Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) with your API bearer token to learn where to connect and what to subscribe to:
+Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from an authorized node to learn where to connect and what to subscribe to:
 
 ```json
 {
@@ -39,24 +39,26 @@ Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) with your AP
 
 ## Connecting and authenticating
 
-Browser clients connect to `url` over WebSocket using a NATS client such as `nats.ws`, passing the API bearer token as the NATS `token`. Native clients may connect to the standard NATS port with the same token.
+Every NATS WebSocket client—including Orbit HUD and Conn—mints a short-lived grant before connecting or reconnecting by calling [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`). Browser WebSockets are never admitted by WireGuard IP alone.
 
 ```js
 import { connect } from "nats.ws";
 
-const nc = await connect({ servers: url, token: bearer });
+const auth = await fetch("/api/v1/realtime/auth", { method: "POST" }).then((r) => r.json());
+const nc = await connect({ servers: url, token: auth.data.token });
 for await (const msg of nc.subscribe(subject)) {
   const event = JSON.parse(new TextDecoder().decode(msg.data));
   apply(event);
 }
 ```
 
-The Gateway's NATS auth callout checks the bearer token in constant time and issues a one-hour user credential with least-privilege permissions:
+The Gateway's NATS auth callout verifies the signed grant's signature, expiry, subject prefix, and WireGuard peer address, and issues a user credential valid until `expires_at` (15 minutes from mint) with least-privilege permissions:
 
 - **Subscribe only:** allowed only on `<prefix>.events.>` (default `orbit.events.>`).
 - **No publish:** publishing to any subject is denied.
-- **Wrong token:** refused immediately (`nats.token_invalid`).
-- **Renewal:** when the one-hour credential expires, the server disconnects the client and its reconnect runs through the same auth check.
+- **Peer-bound:** a grant is valid only from the WireGuard address that minted it.
+- **Invalid or expired grant:** refused immediately.
+- **Renewal:** before or when the 15-minute grant expires, call `POST /api/v1/realtime/auth` for a new grant and reconnect.
 
 Browser clients require a WebSocket listener on the Gateway's NATS server alongside `ORBIT_REALTIME_URL`.
 
@@ -129,7 +131,7 @@ Orbit's own live record events stream directly over NATS from the Gateway. Manag
 ## Next steps
 
 - Watch live fleet updates in [Orbit HUD](/guides/orbit-hud).
-- Inspect the discovery endpoint in [`realtime:show`](/api/realtime/show).
+- Inspect the discovery and grant endpoints in [`realtime:show`](/api/realtime/show) and [`realtime:auth`](/api/realtime/auth).
 - Read how the Gateway drives state changes in [Operations](/concepts/operations).
 - See how NATS connects the Gateway, agents, and live-event clients in [Architecture](/architecture).
 

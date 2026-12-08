@@ -22,7 +22,7 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 <div className="flow-at" data-chart="process/logs"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane with `HTTP / MCP`.
 - Replaced direct SSH journal reads with a sealed `process.logs` NATS request on `orbit.agent.{node}.rpc` for both `systemd` (node or Instance container) and `docker` (node).
 - Replaced Orbit's `--follow` Reverb viewer-lease flow and log-stream endpoints with direct HTTP NDJSON streaming via `follow=true` on this endpoint (for node `systemd` and `docker` Processes).
 - Kept `follow=true` for Instance container Processes in the chart as not built yet (currently refuses with `409 process.target_unsupported`).
@@ -32,7 +32,7 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `process.target_unsupported` | `follow=true` on an Instance's Process. |
 | `409` | `process.target_unavailable` | The Process belongs to a production Instance that has no release yet; its logs exist once the first release installs it. |

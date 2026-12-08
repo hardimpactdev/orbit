@@ -8,7 +8,7 @@ description: "Record an Instance's branch or replace its Route domain."
 Records the branch an Instance's checkout follows, or gives its own Route a new domain.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -X POST -H "Content-Type: application/json" \
   -d '{"branch": "feature/checkout", "domain": "checkout.shop.orbit"}' \
   https://gateway.example/api/v1/instances/12/rename
 ```
@@ -35,7 +35,7 @@ Send at least one field.
 <div className="flow-at" data-chart="instance/rename"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced CLI and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane with `HTTP / MCP`.
 - Implemented `domain` rename via [`route:update`](/api/route/update) (`202 Accepted` and `route.caddy_converge` over NATS JetStream orders and receipts) instead of refusing `--domain` with `operation.kind_unavailable`; signed orders are being built.
 - Accepts `Idempotency-Key` for domain changes (`409 operation.idempotency_conflict` on mismatch).
 - Verifies the requested `branch` live through `instance.source_read` on the online node (`409 instance.branch_not_checked_out` on mismatch, detached `HEAD`, or offline node) instead of reading stored background checkout facts; continuous Git checkout observation is kept in the flow as not built yet.
@@ -45,7 +45,7 @@ Send at least one field.
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance matches this identifier. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
 | `409` | `instance.production_refused` | The Instance is a production Instance. |

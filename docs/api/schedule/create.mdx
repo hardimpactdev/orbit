@@ -9,7 +9,7 @@ Use `schedule:create` to install one shell command on a systemd calendar inside 
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Records the Schedule as `provisioning` and starts a `schedule.create` Operation (5-minute agent action timeout; a Gateway stop ends it `failed` with `operation.interrupted`). The Gateway sends a `schedule.create` order over NATS JetStream (`orbit.agent.{node}.orders`, params sealed to the node's key). `orbit-agent` writes the script, service, and timer in the Instance's container, sets the timer, and publishes a journaled receipt on `orbit.agent.{node}.receipts`. On success the Schedule becomes `active`; on failure it becomes `failed` with `failed_step` and `error_code`.
 - **Production Instances**: The Schedule lives in the live release container. Every deploy and rollback installs the Instance's Schedules in the new release with `Persistent=false`, `DeferReactivation=true`, and their timers off; the switch turns off the previous release's timers first, then turns on the enabled ones in the new release, so only the serving release fires timers and rollbacks never fire catch-up runs. A run that already started finishes on its own. Before the first release a change is only recorded (`release: pending`). While a deploy, rollback, destroy, or another Instance lifecycle Operation runs, Schedule changes wait up to 30 seconds and then refuse with `409 operation.target_busy`; Schedule Operations hold the Instance against concurrent deploys, rollbacks, and automatic deploys. [`instance:clone`](/api/instance/clone) records the Project schedules whose `environments` include `production`.
 - **Working directory**: The command runs as `www-data` in a login Bash shell inside the Instance container: in the application folder for Laravel Projects, and in `/srv/workspace` for other Projects.
@@ -30,7 +30,7 @@ Use `schedule:create` to install one shell command on a systemd calendar inside 
 <div className="flow-at" data-chart="schedule/create"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard peer and node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane with `HTTP / MCP`.
 - Replaced Swamp workflows, SSH, and `cfgmgmt` steps with a `schedule.create` order over NATS JetStream (`orbit.agent.{node}.orders`, sealed params) and a journaled receipt (`orbit.agent.{node}.receipts`).
 - Schedules target Instances only (`target_type: "instance"`) and run exclusively as systemd timers inside the Instance container; cron expressions are refused at admission (`422 schedule.calendar_invalid`).
 - Project-level schedules are managed through [`project:schedule:create`](/api/project-schedule/create) rather than `--project` flags on `schedule:create`.
@@ -57,7 +57,7 @@ During [`instance:create`](/api/instance/create), the Gateway installs the Insta
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this ID. |
 | `409` | `schedule.target_unavailable` | The Instance is not `active`. |
 | `409` | `schedule.target_inactive` | The Instance is asleep. Wake it first. |

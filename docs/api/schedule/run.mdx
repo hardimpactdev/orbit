@@ -7,7 +7,7 @@ description: "Start one run of a Schedule now."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Starts a `schedule.run` Operation (30-second agent action timeout; a Gateway stop ends it `failed` with `operation.interrupted`). The Gateway sends a `schedule.run` order over NATS JetStream (`orbit.agent.{node}.orders`, params sealed to the node's key). `orbit-agent` checks the container, script ownership marker, and working directory, then starts the oneshot service with `systemctl start --no-block` without waiting for the command to finish, and publishes a journaled receipt on `orbit.agent.{node}.receipts`. The timer keeps its current state. On failure, the Schedule stays `active` with `failed_step` and `error_code` recorded (fallback `schedule.run_failed`).
 - **Admission**: Only an `active` Schedule that no other running Schedule Operation holds, on an `active` Instance that is awake. Waits up to 30 seconds while another Operation holds the Instance (`409 operation.target_busy` if it outlasts the wait).
 - **Operation**: Answers `202 Accepted` with the Operation (`kind: "schedule.run"`). Follow it with [`operation:show`](/api/operation/show). Its input holds only `schedule_id` and `instance_id`, never `command`. On success, `result` holds `schedule_id` and `run` (`service`).
@@ -17,7 +17,7 @@ description: "Start one run of a Schedule now."
 <div className="flow-at" data-chart="schedule/run"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane and retained host-timer trigger path with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane and retained host-timer trigger path with `HTTP / MCP`.
 - Replaced Swamp `task-command-run` workflows and SSH steps with a `schedule.run` order over NATS JetStream (`orbit.agent.{node}.orders`, sealed params) and a journaled receipt (`orbit.agent.{node}.receipts`).
 - Starts the container's oneshot systemd service non-blockingly (`systemctl start --no-block`) without waiting for completion or recording separate run history rows.
 </Accordion>
@@ -26,7 +26,7 @@ description: "Start one run of a Schedule now."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Schedule has this ID (or its Instance no longer exists). |
 | `409` | `schedule.state_invalid` | The Schedule is not `active`. |
 | `409` | `schedule.target_unavailable` | The Instance is not `active`. |

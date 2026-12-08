@@ -8,7 +8,7 @@ description: "Allow or deny traffic to one port or port range on a Linux node."
 Create one firewall rule on a Linux node: `action: allow` opens a port or range to a source, `action: deny` blocks it. The Gateway records the rule and the node's agent applies it in the node's own nftables table (see [Node firewall](/architecture#node-firewall)). The reply is the Operation that applies it; the rule, its status and its drift are in [`firewall-rule:list`](/api/firewall-rule/list).
 
 ```bash
-curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -s -H 'Content-Type: application/json' \
   -d '{"action":"allow","port":"5432","protocol":"tcp","source":"10.6.0.0/24","label":"office postgres"}' \
   $GATEWAY/api/v1/nodes/beast/firewall-rules
 ```
@@ -33,7 +33,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 <Accordion title="Changes from Orbit">
 - One `firewall-rule:create` with `action` replaces `firewall:allow` and `firewall:deny`; the Operation kinds stay `firewall.allow` and `firewall.deny`.
 - The agent writes the node's own nftables table over netlink instead of UFW, so `firewall_rule.executor_unavailable`, Idempotency-Key and `wait` are not part of this endpoint.
-- Bearer token authentication replaces WireGuard peer identity and node access checks. Nodes are named, not numbered.
+- Nodes are named, not numbered.
 - Error codes are `firewall_rule.*`: `firewall_rule.conflict`, `firewall_rule.overlap`, `firewall_rule.protected_port`, `firewall_rule.platform_unsupported`.
 </Accordion>
 
@@ -41,7 +41,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `firewall_rule.conflict` | The node has a rule with the same port, protocol and source and the other action. |
 | `409` | `firewall_rule.overlap` | A rule for both protocols would sit beside a `tcp` or `udp` rule on the same port and source, or the reverse. |

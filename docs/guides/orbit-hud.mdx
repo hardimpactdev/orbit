@@ -7,7 +7,7 @@ description: "Run Orbit HUD to watch nodes, Instances, Routes, Processes, Operat
 Orbit HUD is a live, read-only fleet panel for Orbit (`apps/hud`). It displays nodes, Instances, Routes, Processes, Operations with phase progress, and recent activity, updating as the Gateway commits each change. Run it as a Conn side panel (`orbit-hud`) or open it directly in a browser.
 
 <Note>
-  Orbit HUD only reads. It starts no Operations and sends no mutating requests. The HUD server forwards only `GET` and `HEAD` under `/api/` (other methods return HTTP `405` `hud.read_only`), and the live event stream grants subscribe-only access.
+  Orbit HUD only reads. It starts no Operations and sends no mutating requests. The HUD server forwards `GET` and `HEAD` under `/api/v1/*` plus same-origin `POST /api/v1/realtime/auth` (other methods return HTTP `405` `hud.read_only`, and cross-origin realtime auth returns `403` `hud.origin_forbidden`), and the live event stream grants subscribe-only access.
 </Note>
 
 <Frame caption="Orbit HUD dashboard showing fleet counts, a running Operation, recent activity, Gateway health, and a live event connection.">
@@ -34,16 +34,17 @@ Select any row in Nodes, Instances, Routes, Processes, or Operations to open its
   <img src="/images/hud/nodes-panel.png" alt="Orbit HUD Nodes section at side-panel width listing app-dev and app-prod with online status, roles, and heartbeat age" style={{ maxWidth: "360px", margin: "0 auto" }} />
 </Frame>
 
-## How live updates and tokens work
+## How live updates and grants work
 
 ```text
-browser / Conn ── GET /api/v1/* ─> HUD server ── + token ─> Gateway API
-               └─ ws /realtime ──> HUD server ── CONNECT ─> Gateway NATS
+browser / Conn ── GET /api/v1/* ─────────> HUD server ── WireGuard ─> Gateway API
+               ├─ POST /api/v1/realtime/auth ─> HUD server ──> 15-min NATS grant
+               └─ ws /realtime ──────────> HUD server ── CONNECT ───> Gateway NATS
 ```
 
-- **Token stays on the server.** The browser never holds `ORBIT_TOKEN`. The HUD server (`apps/hud/server.ts`) attaches `Authorization: Bearer` to read calls under `/api/v1/*` and injects `ORBIT_TOKEN` into the browser's NATS `CONNECT` line on `/realtime`.
+- **WireGuard identity and short-lived realtime grants.** Run the HUD server (`apps/hud/server.ts`) on an active node with Gateway access. It forwards read calls under `/api/v1/*` and same-origin `POST /api/v1/realtime/auth` requests to the Gateway. Before connecting or reconnecting to `/realtime`, the HUD requests a 15-minute peer-bound scoped NATS WebSocket grant from [`realtime:auth`](/api/realtime/auth) and renews it before expiry.
 - **Live record updates.** On load, the HUD fetches fleet lists from [`gateway:status`](/api/gateway/status), [`node:list`](/api/node/list), [`instance:list`](/api/instance/list), [`route:list`](/api/route/list), [`process:list`](/api/process/list), [`operation:list`](/api/operation/list), and [`activity:list`](/api/activity/list). It then subscribes once to `<prefix>.events.>` (see [Live events](/concepts/live-events)) and updates or removes each record as events arrive.
-- **WebSocket or plain NATS relay.** By default, the relay reads the Gateway's [`realtime:show`](/api/realtime/show) `url` (`ws://` or `wss://`). Set `ORBIT_HUD_NATS_URL=nats://<host>:4222` to relay over the Gateway's plain NATS TCP port instead, so a NATS server without a WebSocket listener works without extra NATS configuration.
+- **WebSocket relay.** By default, the relay reads the Gateway's [`realtime:show`](/api/realtime/show) `url` (`ws://` or `wss://`). Set `ORBIT_HUD_NATS_URL` to override the upstream WebSocket listener URL.
 - **Reconnect and polling fallback.** Because live events have no replay, the HUD reloads the lists after any reconnect. When neither `ORBIT_REALTIME_URL` on the Gateway nor `ORBIT_HUD_NATS_URL` is configured—or while the stream is disconnected—the HUD loads the lists every 30 seconds and shows **Polling** (or **Reconnecting** / **Offline**).
 - **Fast local cache.** Fleet lists are cached in IndexedDB per HUD origin so the panel paints immediately while new data loads, and a service worker caches the page shell.
 
@@ -61,11 +62,10 @@ The HUD server requires [Bun](https://bun.sh) and runs from `apps/hud`.
   </Step>
 
   <Step title="Start the server" titleSize="h3">
-    Export `ORBIT_GATEWAY_URL` and `ORBIT_TOKEN` in the environment (never pass tokens as command-line arguments):
+    Export `ORBIT_GATEWAY_URL` on a node with WireGuard access to the Gateway:
 
     ```bash
     export ORBIT_GATEWAY_URL="https://gateway.orbit:8080"
-    export ORBIT_TOKEN="your-gateway-bearer-token"
     bun run serve
     ```
 
@@ -78,8 +78,8 @@ The HUD server requires [Bun](https://bun.sh) and runs from `apps/hud`.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ORBIT_GATEWAY_URL` | Required | Base URL of your Orbit Gateway API (for example `https://gateway.orbit:8080`). |
-| `ORBIT_TOKEN` | Required | Gateway API bearer token. Keep it in the environment; never place it in a URL or argument. |
-| `ORBIT_HUD_NATS_URL` | Gateway `realtime:show` `url` | Optional override for the `/realtime` relay: a `ws://` or `wss://` NATS WebSocket listener, or `nats://host:port` for the plain NATS port. |
+| `ORBIT_HUD_ORIGIN` | Request origin | Public origin of the HUD when a reverse proxy changes the request scheme or host (used for same-origin `realtime:auth` checks). |
+| `ORBIT_HUD_NATS_URL` | Gateway `realtime:show` `url` | Optional override for the `/realtime` relay (`ws://` or `wss://` NATS WebSocket listener). |
 | `HOST` | `127.0.0.1` | Address the HUD server binds to. |
 | `PORT` | `5207` | Port the HUD server listens on. |
 

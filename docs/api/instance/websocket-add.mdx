@@ -7,7 +7,7 @@ description: "Attach a WebSocket app to an Instance and write its Reverb keys in
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.websocket_add` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target returns `409` (`operation.idempotency_conflict`). An unchanged `200 OK` call stores no key. An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**: None.
 - **Requirements**: The app is not the reserved `gateway` app, the numeric Instance ID is `active`, its node is online, no other lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running, and a configured listener on an active websocket node (`409 websocket.runtime_unavailable` otherwise). Orbit prefers the Instance’s own node, then the first listener by name.
@@ -27,7 +27,6 @@ Public websocket routing is being built; this endpoint attaches private Reverb a
 <div className="flow-at" data-chart="instance/websocket-add"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the attachment write from a synchronous Gateway-only record write into a short `instance.websocket_add` Operation (`202 Accepted`, or `200 OK` when unchanged) over sealed NATS JetStream orders (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that configures the container's network ACL and hosts entry.
 - Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while storing the keys for the next release), carries access into every release plan and candidate hosts lines, and waits for running `instance.clone` and `instance.rollback` Operations.
 - Aligned refusal codes (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive`, `websocket.runtime_unavailable`, `409 operation.idempotency_conflict`) and `Idempotency-Key` safe retries with `orbit-gateway`.
@@ -38,7 +37,7 @@ Public websocket routing is being built; this endpoint attaches private Reverb a
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | The Instance or WebSocket app does not exist. |
 | `409` | `websocket.app_reserved` | The reserved `gateway` WebSocket app cannot be attached to an Instance. |
 | `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |

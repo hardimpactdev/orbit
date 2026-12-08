@@ -7,7 +7,7 @@ description: "List a Project's setup steps in run order."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the Project's ordered list of setup steps from the Gateway database by Project `slug`. Makes no node contact and starts no Operation.
 - **Lifecycle**: Setup steps execute in order as `agent` in the application folder during [`instance:create`](/api/instance/create). [`instance:deploy`](/api/instance/deploy) runs the [dev deploy steps](/concepts/projects-and-instances#dev-deploy-steps) instead. Commands may hold secrets and are returned only to authenticated callers.
 
@@ -16,7 +16,6 @@ description: "List a Project's setup steps in run order."
 <div className="flow-at" data-chart="instance/setup-step-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Removed the PHP/Rust proxy contrast; looks up the Project by `slug` and returns ordered setup steps with `inputs` in `orbit-gateway`.
 </Accordion>
 
@@ -24,6 +23,6 @@ description: "List a Project's setup steps in run order."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `500` | `internal` | Internal database error. |

@@ -7,7 +7,7 @@ description: "Update one or more fields on a Project."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields and `null` values are rejected with `422`, except `instructions: null`, which clears the instructions.
 - **Rules**:
   - Send at least one updatable field (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, or `instructions`). An empty body returns `422` (`project.update_required`).
@@ -33,17 +33,17 @@ description: "Update one or more fields on a Project."
 <div className="flow-at" data-chart="project/update"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane with `HTTP / MCP`.
 - Dropped the `engine_composed` rollout switch (all Operations run natively without Swamp). The remote default-branch read and Instance source reconciliation are not built yet: a change that running Instances would have to follow is refused while they exist (task settings are also not built yet).
 - Added `instructions` as a nullable Project field (`null` clears it), replacing Project Documents `agent/AGENTS.md`.
-- Added the built refusal branch (`401`, `404`, `409`, `422`, `500`) including uniqueness conflicts, the eight Instance-held source-change conflicts (`route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`), `project.update_required`, and `project.code_update_separate`.
+- Added the built refusal branch (`403`, `404`, `409`, `422`, `500`) including uniqueness conflicts, the eight Instance-held source-change conflicts (`route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`), `project.update_required`, and `project.code_update_separate`.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `409` | `project.slug_conflict` | Another Project already uses the requested `slug`. |
 | `409` | `project.code_conflict` | Another Project already uses the requested `code`. |

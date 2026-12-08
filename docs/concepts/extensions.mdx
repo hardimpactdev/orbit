@@ -41,7 +41,7 @@ The switch only exposes or hides a feature; it never alters schemas or destroys 
 
 | Surface | Behavior while off |
 | --- | --- |
-| **HTTP API** | Every extension route stays registered so the API schema never depends on runtime switches. Calling any route of a disabled extension refuses with HTTP `409` (`extension.disabled`) and changes nothing. Bearer authentication still runs first (`401 unauthorized`). |
+| **HTTP API** | Every extension route stays registered so the API schema never depends on runtime switches. Calling any route of a disabled extension refuses with HTTP `409` (`extension.disabled`) and changes nothing. WireGuard peer identity and node access checks still run first (`403`). |
 | **MCP** | [`mcp:tools`](/api/mcp/tools) omits a disabled extension's tools from `tools/list`. Calling one directly through `tools/call` returns an MCP tool error (`isError: true`) carrying status `409` and `extension.disabled`. |
 
 **Disabling is not teardown:**

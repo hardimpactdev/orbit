@@ -14,10 +14,9 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/processes`, optional `target_type` (`instance` or `node`) + `target_id` (one owner) or optional `node` (fleet list filtered by node), plus `limit` (1 to 200, default 50) and `cursor`
   %%> - MCP: `tools/call process-list`
-  %% deviation: bearer token auth (401 unauthorized) and query/pagination validation (422 validation.failed) replace WireGuard peer and node-access checks (403); target_type/target_id are optional for fleet listing
-  Note over G: Check bearer token and query<br/>token · filters · limit · cursor
+  Note over G: Check WireGuard peer and access and query<br/>token · filters · limit · cursor
   %%> Guards:
-  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
+  %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`))
   %%> - validates `target_type` + `target_id` (paired; cannot combine with `node`), `limit`, and `cursor` (`422 validation.failed`)
   alt allowed
     G->>D: Read the records<br/>processes
@@ -30,9 +29,9 @@ sequenceDiagram
     %% deviation: adds cursor pagination (meta.next_cursor) and omits live cpu and memory_bytes counters
     G-->>C: 200 Processes<br/>data[] · meta.next_cursor
   else refused
-    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`: missing or invalid bearer token
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`): unknown WireGuard peer, forbidden browser origin, or missing node access
     %%> - `404 not_found`: the requested Instance or node does not exist
     %%> - `422 validation.failed`: `target_type`, `target_id`, `limit`, or `cursor` is missing or invalid
     %%> - `500 internal`: internal database error

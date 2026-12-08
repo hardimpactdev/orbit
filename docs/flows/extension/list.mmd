@@ -12,14 +12,13 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: extension:list<br/>GET /api/v1/extensions
   %%> Request:
-  %%> - `GET /api/v1/extensions` with a bearer token in `Authorization`
+  %%> - `GET /api/v1/extensions`
   %%> - MCP: `tools/call` `extension-list`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
-  Note over G: Authenticate request<br/>bearer token
+  Note over G: Authenticate request<br/>WireGuard peer
   %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
-  alt unauthorized
-    G--xC: 401 unauthorized
+  %%> - checks WireGuard peer identity and node access (`403`)
+  alt peer refused
+    G--xC: 403 peer.identity_unknown · node_access.required
   else authenticated
     G->>D: Read enabled slugs<br/>extension_switches
     %%> What it does:

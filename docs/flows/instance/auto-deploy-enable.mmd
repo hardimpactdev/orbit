@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:main:docs/cli/instance/auto-deploy.mmd
   %% command: instance:auto-deploy:enable
   %% kind: instance.auto_deploy.enable
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: HTTP/MCP replaces CLI
   %% deviation: Gateway's own per-minute tick replaces Swamp native schedule publication and vault token sync — enabling updates the Gateway record and resumes after the newest history row
   %% deviation: returns an optional warning in data when no merge_check is set
   %% not built yet: Activity entries (auto_deploy.<result>) and release alerts on auto-deploy failure, stalled commit, or pause
@@ -19,17 +19,17 @@ sequenceDiagram
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Enable auto-deploy<br/>POST /api/v1/instances/{instance}/auto-deploy/enable
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/auto-deploy/enable` with a bearer token (no body)
+  %%> - `POST /api/v1/instances/{instance}/auto-deploy/enable` (no body)
   %%> What it does:
   %%> - turns automatic deployment on for an active production Instance and resumes after its newest deployment history row, clearing any pause from a manual deploy or rollback
   %%> - rolled-away commits stay blocked; deploys nothing now and contacts no node
-  Note over G: Check auth, active production, and merge_check gate<br/>401 · 404 · 409
+  Note over G: Check auth, active production, and merge_check gate<br/>403 · 404 · 409
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and numeric Instance ID (`404 not_found`)
+  %%> - WireGuard peer identity and node access (`403`) and numeric Instance ID (`404 not_found`)
   %%> - active production Instance with a deployment branch (`409 deployment_config.unavailable`)
   %%> - if `merge_check` is set, the Project uses `github_app` on `github.com/` (`409 instance.auto_deploy_gate_unreadable`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409
+    G--xC: Error reply<br/>403 · 404 · 409
   else allowed
     G->>D: Record enabled and resumed_after<br/>newest deployment row ID
     D-->>G: Updated Instance

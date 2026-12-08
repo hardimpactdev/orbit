@@ -17,12 +17,11 @@ sequenceDiagram
   %% not built yet: task settings (task_check, task_workspace_routed) on project:update
   C->>G: Update a Project<br/>PATCH /api/v1/projects/{project}
   %%> Request:
-  %%> - `PATCH /api/v1/projects/{project}` with a bearer token and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`)
+  %%> - `PATCH /api/v1/projects/{project}` and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`)
   %%> - omitted fields stay unchanged; unknown fields and `null` values (other than `instructions: null`, which clears instructions) are refused (`422 validation.failed`)
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access check — bearer auth only
-  Note over G: Authenticate and load Project<br/>bearer token · lookup by slug
+  Note over G: Authenticate and load Project<br/>WireGuard peer · lookup by slug
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - WireGuard peer identity and node access (`403`)
   %%> - Project exists for `slug` (`404 not_found`)
   G->>D: Load Project by slug<br/>projects
   D-->>G: Project row or missing
@@ -52,9 +51,9 @@ sequenceDiagram
     %%> Result:
     %%> - the updated Project record in `data`
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`
     %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, or `project.root_in_use`
     %%> - `422 project.update_required`, `project.code_update_separate`, or `validation.failed`
   end

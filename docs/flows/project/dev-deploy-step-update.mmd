@@ -12,13 +12,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: project:dev-deploy-step:update<br/>PATCH /api/v1/projects/{project}/dev-deploy-steps/{step}
   %%> Request:
-  %%> - `PATCH /api/v1/projects/{project}/dev-deploy-steps/{step}` with a bearer token
+  %%> - `PATCH /api/v1/projects/{project}/dev-deploy-steps/{step}`
   %%> - body: at least one of `command`, `timeout_seconds`, `required`, `inputs` (`null` or `[]` clears), `before`, or `after`
   %%> - MCP: `tools/call project-dev-deploy-step-update`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Authenticate and validate fields<br/>token · at least one field · rules
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - rejects empty updates, unknown JSON fields, or invalid `command`, `timeout_seconds`, or `inputs` (`422 validation.failed`)
   %% deviation: reads and writes project_dev_deploy_steps with APP_KEY-encrypted commands and returns 404 development_deploy_step.not_found when step is absent — matches built handler
   G->>D: Load Project and current steps<br/>projects · project_dev_deploy_steps
@@ -39,7 +38,7 @@ sequenceDiagram
     %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 OK<br/>data
   else refused
-    G--xC: Error reply<br/>401 · 404 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `404 development_deploy_step.not_found`, `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `404 development_deploy_step.not_found`, `422 validation.failed`, or `500 internal`
   end

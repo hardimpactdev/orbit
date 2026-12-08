@@ -7,7 +7,7 @@ description: "Remove a named setup step from a Project."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Deletes the named setup step from the Project in the Gateway database and returns HTTP `200 OK` with the deleted step. Changes Project configuration only; makes no node contact and starts no Operation.
 
 ## Flow
@@ -15,7 +15,6 @@ description: "Remove a named setup step from a Project."
 <div className="flow-at" data-chart="instance/setup-step-destroy"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Removed the PHP/Rust proxy contrast and aligned missing-step errors (`404 setup_step.not_found`) with `orbit-gateway`.
 </Accordion>
 
@@ -23,7 +22,7 @@ description: "Remove a named setup step from a Project."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `404` | `setup_step.not_found` | No setup step with this name exists on the Project. |
 | `500` | `internal` | Internal database error. |

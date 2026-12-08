@@ -9,7 +9,7 @@ The command issues `GET` requests only against the source Gateway, matches Proje
 
 ## Before you start
 
-- **Run from an active node of the source fleet.** The command reads the source Gateway with `GET` requests authorized by fleet membership (it sends no bearer token header). Run it on an active node of the source Gateway's fleet that can reach the source URL and read its Projects and Project Documents.
+- **Run from an active node of the source fleet.** The command reads the source Gateway with `GET` requests authorized by fleet membership. Run it on an active node of the source Gateway's fleet that can reach the source URL and read its Projects and Project Documents.
 - **Initialize the target database first.** Start `orbit-gateway` at least once against the target SQLite file so the schema is up to date. The import command opens the database directly and does not alter its schema.
 - **Create matching Projects first.** Projects are matched by `slug`. Any source Project whose `slug` does not exist in the target database is reported as `not_in_gateway` without fetching its documents.
 - **Set the required environment variables:**
@@ -29,7 +29,7 @@ orbit-gateway import-project-instructions https://gateway.orbit
 
 For each Project returned by `GET /api/v1/projects` on the source Gateway that exists locally by `slug`, `orbit-gateway` reads its root `agent/` folder and `agent/AGENTS.md` with `GET` requests only (`/api/v1/projects/{id}/documents` and `/api/v1/projects/{id}/documents/{entry}/content`), checks the text, and writes it inside a single transaction when the local Project's `instructions` field is `null`.
 
-The command stops and exits non-zero if `APP_KEY` is missing or invalid, the database cannot be opened, or any HTTP read against the source Gateway fails (such as `403` from an unauthorized host).
+The command stops and exits non-zero if `APP_KEY` is missing or invalid, the database cannot be opened, or any HTTP read against the source Gateway fails (such as `403` from a host without fleet access).
 
 ## Output
 

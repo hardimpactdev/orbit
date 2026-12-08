@@ -8,7 +8,7 @@ description: "Show one Tool and the Processes that run it."
 Use `tool:show` to read one [Tool](/concepts/tools) by its numeric ID, with the Processes that run its program. It reads only the Gateway's records and contacts no node.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/tools/7
+curl https://gateway.example/api/v1/tools/7
 ```
 
 ## Response
@@ -26,14 +26,13 @@ curl -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/tools/7
 <Accordion title="Changes from Orbit">
 - Orbit showed the Tool with its `node_id`; this endpoint shows the node name in `node`.
 - Added `processes`, the Processes that run the Tool.
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Tool has this ID. |
 | `422` | `validation_failed` | `tool` is not a positive integer. |
 | `500` | `internal` | Internal database error. |

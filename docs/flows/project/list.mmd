@@ -13,12 +13,12 @@ sequenceDiagram
   %% deviation: filters by node name with cursor pagination (limit, cursor) instead of numeric node_id — nodes are keyed by name and lists are cursor-paginated
   C->>G: List Projects<br/>GET /api/v1/projects
   %%> Request:
-  %%> - `GET /api/v1/projects` with a bearer token
+  %%> - `GET /api/v1/projects`
   %%> - optional query parameters: `node`, `limit` (`1` to `200`, default `50`), and `cursor`
-  %% deviation: bearer token check (401 unauthorized) and query validation (422 validation.failed) replace WireGuard peer and node-access checks (403) — bearer auth only
-  Note over G: Authenticate and parse query<br/>bearer token · limit · cursor
+  %% deviation: adds query validation (422 validation.failed)
+  Note over G: Authenticate and parse query<br/>WireGuard peer · limit · cursor
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - validates `limit` (`1` to `200`) and decodes `cursor` (`422 validation.failed`)
   alt allowed
     %% not built yet: derived instance_count field on project:list rows
@@ -33,7 +33,7 @@ sequenceDiagram
     %%> Result:
     %%> - the page of Projects in `data` and cursor pagination metadata (`meta.next_cursor` is `null` on the last page)
   else refused
-    G--xC: Error reply<br/>401 · 422 · 500
+    G--xC: Error reply<br/>403 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `422 validation.failed`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `422 validation.failed`, or `500 internal`
   end

@@ -7,7 +7,7 @@ description: "List Schedules, without their commands."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the Gateway database and returns `200 OK` with no node contact and no Operation. Schedules are ordered by `name`, then `id`. Every list item leaves `command` out; use [`schedule:show`](/api/schedule/show) to read the command.
 - **Query parameters** (unknown parameters are refused with `422 validation_failed`):
   - `target_type`: optional; only `instance` is accepted (any other value answers `422 schedule.target_invalid`).
@@ -21,7 +21,6 @@ description: "List Schedules, without their commands."
 <div className="flow-at" data-chart="schedule/list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Schedules target Instances only (`target_type: "instance"`); unknown query parameters answer `422 validation_failed`, and invalid `target_type` answers `422 schedule.target_invalid`.
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
@@ -30,7 +29,7 @@ description: "List Schedules, without their commands."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `422` | `schedule.target_invalid` | `target_type` is not `instance`. |
 | `422` | `validation_failed` | `limit` or `cursor` is invalid, or an unknown query parameter was sent. |
 | `500` | `internal` | Internal database error. |

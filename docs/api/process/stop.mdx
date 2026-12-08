@@ -22,7 +22,7 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` (starts 
 <div className="flow-at" data-chart="process/stop"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane with `HTTP / MCP`.
 - Replaced Swamp, Ansible, ssh, and `cfgmgmt` steps with a whole-action `process.stop` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`) covering `systemd` on nodes, `docker` on nodes, and `systemd` in Instance containers.
 - Kept the Process record's `status` unchanged during admission instead of setting `provisioning`.
 - Kept Orbit's node-service endpoint guard and `process.removing` refusal in the chart as not built yet.
@@ -32,7 +32,7 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` (starts 
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `operation.target_busy` | Another Operation already holds this Process. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `process.stop` request. |

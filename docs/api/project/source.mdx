@@ -1,0 +1,41 @@
+---
+title: "project:source"
+sidebarTitle: "project:source"
+openapi: "/openapi.json POST /api/v1/projects/{project}/source"
+description: "Read a Project's source on an app-dev node and classify its runtime and framework facts."
+---
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Request**:
+  - `node` (required string): an online node with an active `app-dev` role (`422 validation.failed` if not found; `409 instance.host_unavailable` if it lacks an active `app-dev` role).
+  - `commit` (optional string or `null`): a 40- or 64-character lowercase hex commit SHA on the Project's default branch. When omitted, reads the branch head. Unknown fields are rejected with `422 validation.failed`.
+- **Execution (`project.detect`)**:
+  1. Verifies the Project exists (`404 not_found`) and has a repository (`409 project.repository_required` for `generic` Projects).
+  2. Starts a `project.detect` Operation (`input: {"project_id", "commit"}`) and returns HTTP `202 Accepted` (supports `Idempotency-Key`).
+  3. Checks the `app-dev` node is online, mints a read-only GitHub App source token if the Project uses `github_app`, and sends a sealed `project.source` order over NATS JetStream (`orbit.agent.<node>.orders`).
+  4. `orbit-agent` fetches the branch (or `commit`) through the typed Git client and reads only the metadata paths (`.env.example`, `composer.json`, `artisan`, `bin/console`, `package.json`).
+  5. The Gateway classifies the files and writes the non-secret facts into the Operation's `result`: `branch`, `head`, `php_version`, `laravel`, `source_profile_error`, `detected_type`, `type_matches`, and `template` (whether `.env.example` is a regular file). File contents are never stored or returned. Nothing is persisted to the Project record.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="project/source"></div>
+
+<Accordion title="Changes from Orbit">
+- Returns classified source facts in the `project.detect` Operation result without mutating the Project record.
+- `orbit-agent` reads revisions through the typed Git client (`orbit-git`) and sends only the requested metadata files back to the Gateway.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No Project has this slug. |
+| `409` | `project.repository_required` | The Project type holds no repository (such as `generic`). |
+| `409` | `instance.host_unavailable` | The chosen node does not have an active `app-dev` role. |
+| `409` | `operation.idempotency_conflict` | `Idempotency-Key` was reused with a different target or input. |
+| `422` | `validation.failed` | Missing or unknown `node`, invalid `commit` SHA, invalid `Idempotency-Key`, or unknown body field. |
+| `500` | `internal` | Internal Gateway error. |

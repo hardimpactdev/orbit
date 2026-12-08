@@ -7,7 +7,7 @@ description: "Add a step that runs before an Instance is removed."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Adds the teardown step to the Project in the Gateway database and returns `201 Created` with the created step. Makes no node contact and starts no Operation. [`instance:destroy`](/api/instance/destroy) runs the teardown steps in order, as `agent` in `/srv/workspace`, after Routes are withdrawn and before the container is deleted. A failed step stops the removal and leaves the Instance `failed`; run `instance:destroy` again to retry.
 - **Validation** (unknown JSON fields, including `inputs`, are refused with `422 validation.failed`):
   - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens (`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`), unique in the list.
@@ -20,7 +20,6 @@ description: "Add a step that runs before an Instance is removed."
 <div className="flow-at" data-chart="instance/teardown-step-create"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Every step list keeps one limit: 900 seconds a step and 3,600 seconds a list. The `rebalance` field is gone.
 - Aligned encrypted storage in `project_teardown_steps`, and validation errors (`422 validation.failed` for duplicate names, unknown target steps, and budget overflows) with `orbit-gateway`; removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
@@ -29,7 +28,7 @@ description: "Add a step that runs before an Instance is removed."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Project has this slug. |
 | `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid or unknown, the name is taken, `before` and `after` are both set, a referenced placement step is unknown, or the 32-step or 3,600-second limit is exceeded (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

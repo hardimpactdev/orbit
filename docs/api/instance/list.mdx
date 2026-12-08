@@ -7,7 +7,7 @@ description: "List Instances with optional filters and cursor pagination."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads Instance records from the Gateway database ordered by `id` ascending, including each development Instance's `conn` (`environment_id` and `url`, or `null`). Stored `.env` secret values are never returned. Makes no node contact and starts no Operation.
 - **Filtering**:
   - `project`: optional Project slug. Returns `404` if no Project has that slug.
@@ -19,7 +19,6 @@ description: "List Instances with optional filters and cursor pagination."
 <div className="flow-at" data-chart="instance/list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Replaced the `auto_deploy` query parameter with `project`, `node`, `limit`, and `cursor` pagination in `orbit-gateway`; the `auto_deploy` query filter and inline Route/removal projections are not built yet (production Instances still include their `auto_deploy` state in `data`).
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
@@ -28,7 +27,7 @@ description: "List Instances with optional filters and cursor pagination."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | The filtered `project` slug does not exist. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside `1` to `200` or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

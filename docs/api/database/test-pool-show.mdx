@@ -7,7 +7,7 @@ description: "Inspect a managed SQL database's parallel test database pool, free
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Response**: Returns the base test database (`<database>_test`), configured `test_processes` count, all provisioned pool database names (`<test_database>` and `<test_database>_test_1..N`), slot counts (`total_slots`, `free_slots`, `active_leases`, `expired_leases`), and all current leases ordered by `slot`.
 - **Redaction**: Database passwords are never returned.
 
@@ -16,14 +16,14 @@ description: "Inspect a managed SQL database's parallel test database pool, free
 <div className="flow-at" data-chart="database/test-pool-show"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit provisioned parallel test pools on `database:create` without a dedicated HTTP inspection endpoint; `database:test-pool:show` adds a synchronous SQLite read (`GET /api/v1/database-connections/{database_connection}/test-pool`) using bearer token authentication and plain `orbit-gateway` naming, returning slot counts and active or expired leases with no node contact and no passwords.
+- Orbit provisioned parallel test pools on `database:create` without a dedicated HTTP inspection endpoint; `database:test-pool:show` adds a synchronous SQLite read (`GET /api/v1/database-connections/{database_connection}/test-pool`) using plain `orbit-gateway` naming, returning slot counts and active or expired leases with no node contact and no passwords.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No database connection has this slug, or its server is missing. |
 | `409` | `database.connection_inactive` | The database connection is not `active`. |
 | `409` | `database.test_pool_missing` | The database connection has no provisioned test database pool. |

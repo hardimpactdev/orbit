@@ -7,7 +7,7 @@ description: "List the scoped users Orbit created for a database connection, wit
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Looks up the database connection by `slug` (`404 not_found` if unknown) and reads its recorded `database_users` rows ordered by `username`. Makes no node contact and starts no Operation.
 - **Response**: Returns `{"data": [...]}`. Each user includes `username`, `database_connection`, `privileges` (`read_only` or `read_write`), `read_only`, `replication`, and `created_at`.
 - **Redaction**: Stored user passwords are never returned.
@@ -17,14 +17,14 @@ description: "List the scoped users Orbit created for a database connection, wit
 <div className="flow-at" data-chart="database/user-list"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and Gateway access checks with bearer token authentication (`401 unauthorized`) and plain `orbit-gateway` naming, and removed the PHP-to-Rust family socket forwarding branch.
-- Omitted `id` and `created_by` (users are keyed by database and username, and requests authenticate with a bearer token rather than a calling node); added `database_connection` and `read_only` alongside `privileges`, `replication`, and `created_at`.
+- Uses plain `orbit-gateway` naming and removed the PHP-to-Rust family socket forwarding branch.
+- Omitted `id` and `created_by` (users are keyed by database and username); added `database_connection` and `read_only` alongside `privileges`, `replication`, and `created_at`.
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No database connection has this slug. |
 | `500` | `internal` | Internal database error. |

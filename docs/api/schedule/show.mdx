@@ -7,7 +7,7 @@ description: "Show one Schedule with its command."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the Gateway database and returns `200 OK` with no node contact and no Operation. Decrypts and returns `command`, which is a secret shown only to authenticated callers on this endpoint.
 - **Response fields**: `id` (UUID), `target_type` (`instance`), `target_id` (Instance ID), `project_schedule_id` (the [Project schedule](/api/project-schedule/list) it came from, or `null`), `name`, `calendar`, `command`, `timeout_seconds`, `desired_timer_state` (`enabled` or `disabled`), `status` (`provisioning`, `active`, `failed`, or `removing`), `failed_step`, `error_code`, `created_at`, `updated_at`.
 
@@ -16,7 +16,6 @@ description: "Show one Schedule with its command."
 <div className="flow-at" data-chart="schedule/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -24,6 +23,6 @@ description: "Show one Schedule with its command."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Schedule has this ID. |
 | `500` | `internal` | Internal database error. |

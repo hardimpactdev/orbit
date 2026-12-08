@@ -11,13 +11,13 @@ sequenceDiagram
   C->>GW: node:show<br/>GET /api/v1/nodes/{node}
   %%> Request:
   %%> - `GET /api/v1/nodes/{node}`
-  %% deviation: bearer token check (401 unauthorized) runs before node lookup, replacing WireGuard NodeAccessAuthorizer (node_access.required) — bearer auth only
-  Note over GW: Check bearer token
+  %% deviation: WireGuard peer identity check (403 peer refused) runs before node lookup, replacing WireGuard NodeAccessAuthorizer (node_access.required) — WireGuard peer identity only
+  Note over GW: Check WireGuard peer identity
   %%> Requirements:
-  %%> - requires a valid bearer token in `Authorization`
+  %%> - requires a valid WireGuard peer identity
   alt caller refused
     %% path: refused-caller
-    GW--xC: Unauthorized<br/>401 unauthorized
+    GW--xC: Forbidden<br/>403 peer.identity_unknown · node_access.required
     %%> Result:
     %%> - no node detail is disclosed and no Operation starts
   else caller allowed

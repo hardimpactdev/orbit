@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deploy-step-destroy.mmd
   %% command: instance:deploy-step:destroy
   %% kind: instance.deploy_step.destroy
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: enforces production cloning/active guard (409 deployment_config.unavailable) and returns 404 deploy_step.not_found without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,10 +12,10 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Remove a deploy step<br/>DELETE /api/v1/instances/{instance}/deploy-steps/{step}
   %%> Request:
-  %%> - `DELETE /api/v1/instances/{instance}/deploy-steps/{step}` with a bearer token (no body)
-  Note over G: Authenticate and check Instance<br/>bearer token · production with branch · step exists
+  %%> - `DELETE /api/v1/instances/{instance}/deploy-steps/{step}` (no body)
+  Note over G: Authenticate and check Instance<br/>WireGuard peer · production with branch · step exists
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`), numeric Instance ID (`404 not_found`), production Instance `creating` or `active` with branch (`409 deployment_config.unavailable`), step exists (`404 deploy_step.not_found`)
+  %%> - WireGuard peer identity and node access (`403`), numeric Instance ID (`404 not_found`), production Instance `creating` or `active` with branch (`409 deployment_config.unavailable`), step exists (`404 deploy_step.not_found`)
   alt allowed
     G->>D: Delete step and save list<br/>instance_deploy_steps
     %%> What it does:
@@ -26,5 +25,5 @@ sequenceDiagram
     D-->>G: Deleted
     G-->>C: 200 OK<br/>data (removed DeployStep)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 500
   end

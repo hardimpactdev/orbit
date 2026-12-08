@@ -16,12 +16,12 @@ sequenceDiagram
   %%> - MCP: `tools/call schedule-logs`
   Note over GW: Authenticate, validate, check node<br/>token · lines · active · online
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %%> - validates `lines` in `1..1000` and rejects unknown query parameters (`422 validation_failed`)
   %%> - looks up the Schedule and its Instance (`404 not_found`) requires status `active` (`409 schedule.state_invalid`), and requires an awake Instance in any lifecycle status (`409 schedule.target_inactive`)
   %%> - checks the Instance's node is online (`503 schedule.node_unreachable`)
   alt refused or node offline
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 503 · 500
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else node online

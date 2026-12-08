@@ -7,7 +7,7 @@ description: "List registered nodes ordered by name with cursor pagination."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads registered nodes and their role assignments from SQLite, ordered by `name`. Makes no node contact and starts no Operation.
 - **Liveness**: Each node reports `online: true` when its agent made a presence put within the last 15 seconds. `agent` carries `{"state", "since"}` where `state` is `online`, `offline`, or `not_seen` (the node never checked in). While offline, `since` is the last presence put this Gateway saw, or `null` when it saw none since it started. `last_seen` is that same last presence put (`null` if none since the Gateway started), and `version` is the agent version, `null` before the first check-in.
 - **Health**: `health` is one word: `offline` (no presence put within the last 15 seconds, or never checked in), `drifted` (a role or Tool does not match what the node should have), `unverified` (no node state from the last 75 seconds, or a Tool its report does not cover) or `healthy`. It comes from the state the node's agent reports, compared with its assigned roles; see [`node:converge`](/api/node/converge#how-orbit-decides-what-to-run).
@@ -19,7 +19,7 @@ description: "List registered nodes ordered by name with cursor pagination."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed CLI-specific syntax and exit codes.
-- Replaced shared WireGuard node authority checks (`node_access.required`) with bearer token authentication (`401 unauthorized`), and added the `422` (`validation.failed`) branch for `limit` and `cursor`.
+- Added the `422` (`validation.failed`) branch for `limit` and `cursor`.
 - Replaced Laravel API, Cluster, reboot/image hold, and Swamp notes with SQLite cursor pagination, 15-second presence liveness (`online`, `agent`, `last_seen`, `version`), and the `health` word computed from the node's reported state (`offline`, `drifted`, `unverified`, `healthy`).
 </Accordion>
 
@@ -27,6 +27,6 @@ description: "List registered nodes ordered by name with cursor pagination."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside 1 to 200, `cursor` is invalid, or the query string is malformed (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

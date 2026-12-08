@@ -12,18 +12,18 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: database:test-pool:lease<br/>POST /api/v1/database-connections/{database}/test-pool/lease
   %%> Request:
-  %%> - `POST /api/v1/database-connections/{database}/test-pool/lease` with a bearer token in `Authorization`
+  %%> - `POST /api/v1/database-connections/{database}/test-pool/lease`
   %%> Input (optional JSON object; unknown fields refused with `422`):
   %%> - `instance_id`: optional Instance ID borrowing the slot (defaults to the connection's owning Instance while it exists)
   %%> - `holder`: optional label (`1` to `128` printable characters; defaults to a generated UUID)
   %%> - `ttl_seconds`: optional lease duration (`10` to `3600` seconds, default `600`)
   Note over G: Authenticate, validate and check pool<br/>active SQL pool · optional Instance · server
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid optional body (`422 validation.failed`)
+  %%> - WireGuard peer identity and node access (`403`) and valid optional body (`422 validation.failed`)
   %%> - connection exists (`404 not_found`), engine is `pgsql` or `mysql` (`422 database.driver_unsupported`), status is `active` (`409 database.connection_inactive`), and test pool exists (`409 database.test_pool_missing`)
   %%> - a named `instance_id` and the database server exist (`404 not_found`)
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records no lease and makes no node contact
   else pool ready

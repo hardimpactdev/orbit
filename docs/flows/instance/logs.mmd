@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:main:docs/cli/instance/logs.mmd
   %% command: instance:logs
   %% kind: instance.logs
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: HTTP/MCP replaces CLI
   %% deviation: Bounded snapshot reads laravel.log over NATS JetStream instance.logs order and receipt, redacts secrets, and returns id, name, lines, and logs without a request ID
   %% deviation: Streaming HTTP response (application/x-ndjson) over NATS JetStream log.streams_apply and orbit.logs.{node}.{stream} replaces Reverb WebSocket channels and three viewer-lease endpoints — the open HTTP response is the lease, renewed by the Gateway every 15 s
   %% not built yet: signed orders
@@ -20,10 +20,10 @@ sequenceDiagram
   %%> - `lines` 1 to 1000 (default 100), `follow` true or false (default false)
   Note over GW: Check lines · container · node online
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`), valid `lines` and `follow` (`422 validation.failed`), Instance exists (`404 not_found`) with a container (`409 instance.lifecycle_conflict`)
+  %%> - WireGuard peer identity and node access (`403`), valid `lines` and `follow` (`422 validation.failed`), Instance exists (`404 not_found`) with a container (`409 instance.lifecycle_conflict`)
   %%> - node is online (`503 node.unavailable`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else bounded snapshot (follow=false)
     GW->>A: instance.logs order<br/>orbit.agent.{node}.orders · application · flavor · lines
     A->>N: Tail laravel.log (last 256 KiB, 8 KiB/line)

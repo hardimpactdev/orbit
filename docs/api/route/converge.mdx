@@ -7,7 +7,7 @@ description: "Run a web proxy converge for every Route served by a node."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `route.caddy_converge` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
   - `node`: required name of an online node with an active `app-dev`, `app-prod`, `websocket`, or `ingress` role. Unknown fields are rejected.
@@ -29,7 +29,7 @@ Every mutating Route endpoint ([`route:create`](/api/route/create), [`route:upda
 <Accordion title="Changes from Orbit">
 - Replaced Swamp, `cfgmgmt`, SSH, and the Gateway-only `orbit:caddy-build NODE` command with the `POST /api/v1/routes/converge` HTTP/MCP endpoint and a `route.caddy_converge` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Changes the node's Caddy through its admin socket (one `PATCH` when only a Route's target changed, otherwise one load of the whole configuration) instead of writing a Caddyfile and reloading Caddy.
-- Added bearer token authentication (`401 unauthorized`), admission refusal branches (`404`, `409`, `422`), and `operation:show` polling; leaves another Operation's `pending` Routes and all `failed` Routes out of the site set, names the Routes another running Operation holds in `keep`, and serves a production Route before its first release with a `503` answer.
+- Added admission refusal branches (`404`, `409`, `422`), and `operation:show` polling; leaves another Operation's `pending` Routes and all `failed` Routes out of the site set, names the Routes another running Operation holds in `keep`, and serves a production Route before its first release with a `503` answer.
 - Kept recording a captured Caddy publication version on the node record in the chart as not built yet.
 </Accordion>
 
@@ -37,7 +37,7 @@ Every mutating Route endpoint ([`route:create`](/api/route/create), [`route:upda
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `409` | `route.executor_unavailable` | The node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `route.caddy_converge` request. |

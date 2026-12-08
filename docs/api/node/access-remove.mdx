@@ -2,38 +2,34 @@
 title: "node:access:remove"
 sidebarTitle: "node:access:remove"
 openapi: "/openapi.json DELETE /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}"
-description: "Revoke one node's access to another node's services and withdraw its held Conn sessions there."
+description: "Revoke one node's access to another node through the Gateway and run removal hooks."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Purpose**: Revokes `consumer_node_id`'s access to services hosted on `serving_node_id`.
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway authority (see [Authentication](/api/overview#authentication)).
+- **Purpose**: Revokes `consumer_node_id`'s (a node name) access to act on `serving_node_id` (a node name) through the Gateway.
 - **Execution**:
-  1. Verifies both `serving_node_id` and `consumer_node_id` exist as registered nodes (`404 not_found`).
-  2. Deletes the `node_access` grant in the Gateway database in one transaction and records an Activity row.
-  3. Immediately withdraws any held Conn sessions that `consumer_node_id` holds on `serving_node_id`'s Instance Conn Servers so [`conn:environment:session`](/api/conn/environment-session) stops serving them at once, and schedules `conn.pairing_revoke` Operations to revoke them on those Conn Servers.
-  4. Returns HTTP `200 OK` with `consumer_node` (`id`, `name`), `serving_node` (`id`, `name`), `already_absent`, and `self_lockout` (`true` if the caller removed its own access to the Gateway node).
-- **Idempotency**: Removing a grant that is already absent returns HTTP `200 OK` with `already_absent: true` and deletes nothing.
+  1. Serializes concurrent grant and removal requests for the same `(consumer, serving)` edge.
+  2. In one transaction, verifies both `serving_node_id` and `consumer_node_id` exist as registered nodes (`404 not_found`), deletes the `node_access` grant if present, and runs every registered removal hook's `removed` step so nothing that depends on the grant outlives it.
+  3. After the commit, runs each hook's `revoke` step—also when `already_absent` is `true`, so repeating the removal finishes a revoke that failed earlier. If a revoke fails, returns HTTP `502` (`node_access.revoke_failed` with `details.consumer_node` and `details.serving_node`); the grant stays deleted.
+  4. Returns HTTP `200 OK` with `consumer_node` (`{"name"}`), `serving_node` (`{"name"}`), `already_absent`, and `self_lockout` (`true` when the caller removed its own grant to the Gateway node and lacks control-plane authority).
+- **Idempotency**: Removing a grant that is already absent deletes nothing, runs any pending hook revokes, and returns HTTP `200 OK` with `already_absent: true`.
 
 ## Flow
 
 <div className="flow-at" data-chart="node/access-remove"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced WireGuard peer identity and access checks (`403`) with bearer token authentication (`401 unauthorized`) and removed the PHP/Rust handler contrast.
-- Added the optional step that withdraws held Conn sessions on the serving node's Instances and queues `conn.pairing_revoke`, and aligned error codes (`401`, `404`, `422`, `500`) with the current API page.
+- Uses node names in the path (`serving_node_id`, `consumer_node_id`) and returns `{ "name" }` objects in `consumer_node` and `serving_node`.
+- Runs removal hooks inside the delete transaction and revokes after commit (returning `502 node_access.revoke_failed` on failure while keeping the grant deleted).
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or caller lacks Gateway authority. |
 | `404` | `not_found` | Either `serving_node_id` or `consumer_node_id` does not exist. |
-| `422` | `validation_failed` | A path parameter is not a positive integer. |
+| `502` | `node_access.revoke_failed` | The grant was deleted, but revoking dependent access failed; retry the removal to finish. |
 | `500` | `internal` | Internal database error. |

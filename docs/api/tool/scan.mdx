@@ -8,7 +8,7 @@ description: "List every package each Tool Manager has installed on a node, with
 Use `tool:scan` to see what is installed on a node before you install or [adopt](/api/tool/adopt) a Tool. The Gateway asks the node's agent directly and answers with what it reports. A scan registers nothing and starts no Operation, so its packages do not become Tools.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/tool-inventory?node=web-1"
+curl "https://gateway.example/api/v1/tool-inventory?node=web-1"
 ```
 
 ## Query parameters
@@ -40,14 +40,13 @@ The agent reads each manager's own state files: dpkg's status database, Composer
 <Accordion title="Changes from Orbit">
 - Orbit took `node_id`; this endpoint takes the node name in `node`.
 - The Gateway asks the agent directly on each call, so the answer is current and the node must be online.
-- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 </Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `422` | `validation_failed` | `node` is missing, or the query has another parameter. |
 | `502` | `tool.scan_failed` | The agent answered with an error, or did not answer in time. |

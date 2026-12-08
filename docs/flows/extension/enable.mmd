@@ -12,15 +12,14 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: extension:enable<br/>POST /api/v1/extensions/{extension}/enable
   %%> Request:
-  %%> - `POST /api/v1/extensions/{extension}/enable` with a bearer token in `Authorization`
+  %%> - `POST /api/v1/extensions/{extension}/enable`
   %%> - MCP: `tools/call` `extension-enable` with `{ "extension": "<slug>" }`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403); unknown slug returns 422 validation_failed directly — bearer auth only, no CLI pre-check
-  Note over G: Authenticate and validate slug<br/>bearer token · registry lookup
+  Note over G: Authenticate and validate slug<br/>WireGuard peer · registry lookup
   %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   %%> - verifies `{extension}` is registered (`422 validation_failed`)
-  alt unauthorized or unknown slug
-    G--xC: Error reply<br/>401 · 422
+  alt peer refused or unknown slug
+    G--xC: Error reply<br/>403 · 422
   else registered extension
     %% deviation: checks declared dependencies and runs enable hook inside one SQLite transaction before switching on, with no container instruction queue — built extension switch contract
     G->>D: Begin transaction and check dependencies<br/>extension_switches

@@ -14,10 +14,10 @@ sequenceDiagram
   %%> Request:
   %%> - `GET /api/v1/operations/{id}`
   %%> - MCP: `tools/call operation-show`
-  %% deviation: bearer token check (401 unauthorized) and UUID parsing (404 not_found) replace WireGuard peer and access check (403) — bearer auth only
+  %% deviation: adds UUID parsing (404 not_found)
   Note over G: Check token and parse UUID<br/>token · id
   %%> Validation:
-  %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
+  %%> - checks WireGuard peer identity and node access (`403`)
   %%> - parses `{id}` as a UUID; a malformed UUID returns `404` (`not_found`)
   alt allowed
     %% deviation: reads operation_progress phases reported over NATS instead of operation_steps rows — whole-action orders report phase progress
@@ -41,8 +41,8 @@ sequenceDiagram
       %%> - returns `404` (`not_found`) when no Operation matches the UUID
     end
   else refused
-    G--xC: Error reply<br/>401 · 404
+    G--xC: Error reply<br/>403 · 404
     %%> Errors:
-    %%> - `401` (`unauthorized`) on missing or invalid bearer token
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
     %%> - `404` (`not_found`) when `{id}` is not a valid UUID
   end

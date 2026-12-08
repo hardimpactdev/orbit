@@ -9,7 +9,7 @@ If you already run a GitHub App—on another Orbit Gateway or under another owne
 
 ## Before you start
 
-- A running Orbit Gateway reachable at `https://<gateway>` (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`.
+- A running Orbit Gateway reachable at `https://<gateway>` from an authorized WireGuard node (examples below use `https://gateway.orbit`).
 - No GitHub App currently stored on this Gateway (`GET /api/v1/github/app` returns `404 github.app_missing`; if one exists, remove it first with [`github:app:destroy`](/api/github/app-destroy)).
 - The existing App's numeric **App ID** and access to its current RSA private key (PKCS#1 or PKCS#8 PEM) and GitHub App settings page.
 - `jq` and `openssl` installed locally.
@@ -61,7 +61,6 @@ If you already run a GitHub App—on another Orbit Gateway or under another owne
         webhook_secret: ($webhook_secret | rtrimstr("\n"))
       }' \
     | curl -sS -X POST "https://gateway.orbit/api/v1/github/app/adopt" \
-        -H "Authorization: Bearer $ORBIT_TOKEN" \
         -H "Content-Type: application/json" \
         --data-binary @-
     ```
@@ -75,8 +74,7 @@ If you already run a GitHub App—on another Orbit Gateway or under another owne
     Call [`github:app:sync`](/api/github/app-sync) to read the App's installations from GitHub through this Gateway:
 
     ```bash
-    curl -sS -X POST "https://gateway.orbit/api/v1/github/app/sync" \
-      -H "Authorization: Bearer $ORBIT_TOKEN"
+    curl -sS -X POST "https://gateway.orbit/api/v1/github/app/sync"
     ```
 
     Check that `"installations_status"` is `"current"` and compare every entry in `data.installations` (`id`, `account`, `type`, `repositories`, `suspended`) against the installations recorded by the previous owner. Confirming this proves the adopted key signs valid App JWTs and sees the full installation list.
@@ -115,8 +113,7 @@ If you need to revert and leave the App with its previous owner:
 2. Delete this Gateway's copy with [`github:app:destroy`](/api/github/app-destroy):
 
 ```bash
-curl -sS -X DELETE "https://gateway.orbit/api/v1/github/app" \
-  -H "Authorization: Bearer $ORBIT_TOKEN"
+curl -sS -X DELETE "https://gateway.orbit/api/v1/github/app"
 ```
 
 `github:app:destroy` deletes only this Gateway's stored identity, encrypted key, webhook secret, and installation list. It does not delete the App on GitHub, revoke the key, or affect any other Gateway or owner.

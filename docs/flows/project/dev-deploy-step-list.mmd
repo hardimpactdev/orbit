@@ -12,13 +12,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: project:dev-deploy-step:list<br/>GET /api/v1/projects/{project}/dev-deploy-steps
   %%> Request:
-  %%> - `GET /api/v1/projects/{project}/dev-deploy-steps` with a bearer token
+  %%> - `GET /api/v1/projects/{project}/dev-deploy-steps`
   %%> - path parameter: `project` (slug)
   %%> - MCP: `tools/call project-dev-deploy-step-list`
-  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
-  Note over G: Authenticate<br/>bearer token
+  Note over G: Authenticate<br/>WireGuard peer
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - requires WireGuard peer identity and node access (`403`)
   %% deviation: reads encrypted commands from project_dev_deploy_steps instead of projects.dev_deploy_steps — encrypted SQLite table
   G->>D: Load Project and dev deploy steps<br/>projects · project_dev_deploy_steps
   %%> What it does:
@@ -31,7 +30,7 @@ sequenceDiagram
     %% deviation: returns data[] without meta wrapper — standard list API envelope for bounded step lists
     G-->>C: 200 OK<br/>data[]
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, or `500 internal`
   end

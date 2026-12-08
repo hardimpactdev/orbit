@@ -8,7 +8,7 @@ description: "List firewall rules by node with their drift, and for one node the
 List the firewall rules the Gateway records, one entry per node, each rule with its stored `drift`. For one node, add the ports Orbit keeps open (`managed=true`) or read the node's table now (`live=true`).
 
 ```bash
-curl -s -H "Authorization: Bearer $TOKEN" "$GATEWAY/api/v1/firewall-rules?node=beast&managed=true&live=true"
+curl -s "$GATEWAY/api/v1/firewall-rules?node=beast&managed=true&live=true"
 ```
 
 ## Behavior
@@ -34,7 +34,7 @@ curl -s -H "Authorization: Bearer $TOKEN" "$GATEWAY/api/v1/firewall-rules?node=b
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has the name in `node`. |
 | `422` | `validation_failed` | `managed` or `live` without `node`, or a flag that is not `true` or `false`. |
 | `500` | `internal` | Internal database error. |

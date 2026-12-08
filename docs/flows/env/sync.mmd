@@ -18,7 +18,7 @@ sequenceDiagram
     C->>GW: env:update or env:sync<br/>POST /api/v1/instances/{instance}/environment/sync
     %%> Request:
     %%> - started by `PUT /api/v1/instances/{instance}/environment/{key}` or `POST /api/v1/instances/{instance}/environment/sync`
-    %%> - requires bearer token (`401 unauthorized`), active Instance with a live release (`409 process.target_inactive`), and no busy lifecycle Operation (`409 instance.lifecycle_busy`)
+    %%> - requires WireGuard peer identity and node access (`403`), active Instance with a live release (`409 process.target_inactive`), and no busy lifecycle Operation (`409 instance.lifecycle_busy`)
     GW-->>C: 202 Accepted<br/>env.sync Operation ID · poll_after_seconds: 2
     GW->>B: Publish order<br/>instance.release_environment · orbit.agent.{node}.orders
     %%> What it does:
@@ -47,7 +47,6 @@ sequenceDiagram
     %%> Request:
     %%> - `PUT /api/v1/instances/{instance}/environment/{key}` syncs one key in place
     %%> - `POST /api/v1/instances/{instance}/environment/sync` with optional `{"force": true}` syncs all stored keys (`force: true` drops unlisted lines)
-    %% deviation: bearer token check replaces WireGuard node-access check — bearer auth only
     Note over GW: Validate & prepare stored keys<br/>instance.sync_environment · lock Instance
     %%> Requirements:
     %%> - Instance is active on an online node (`409 env.owner_unavailable`), settled (`409 instance.lifecycle_busy`), and for `env:sync` stores at least one key (`409 env.configuration_missing`)

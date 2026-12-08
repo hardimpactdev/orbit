@@ -2,7 +2,7 @@ sequenceDiagram
   %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/instance/container/create-default.mmd
   %% command: instance:create
   %% kind: instance.create
-  %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
+  %% deviation: HTTP/MCP replaces CLI
   %% deviation: single whole-action instance.create order over NATS JetStream (orders, progress, receipts) replaces Swamp, Ansible, and ssh steps
   %% deviation: covers both default (image + seed) and copied Instances (seed clone) in one chart; Route publication and withdrawal use route.caddy_converge
   %% deviation: accepts optional databases array (slug strings defaulting to prefix DB, or {slug, prefix}); the instance.create order attaches them before the setup steps and takes the seed without them
@@ -23,11 +23,11 @@ sequenceDiagram
   participant A as app-dev agent<br/>orbit-agent · Incus
   C->>G: Create an Instance<br/>POST /api/v1/instances
   %%> Request:
-  %%> - `POST /api/v1/instances` with a bearer token and optional `Idempotency-Key` header
+  %%> - `POST /api/v1/instances` and optional `Idempotency-Key` header
   %%> - body: `project`, `node`, `name` (a name matching the Project's `default_branch` resolves to `default`), optional `branch`, `root`, `domain`, `seed_archive` (default only), and `databases` (up to 16 active database slugs defaulting to prefix `DB`, or `{slug, prefix}` objects)
-  Note over G: Validate, reserve Instance and Route<br/>bearer token · guards · databases · .env
+  Note over G: Validate, reserve Instance and Route<br/>WireGuard peer · guards · databases · .env
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused, duplicate `databases` prefixes refused)
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused, duplicate `databases` prefixes refused)
   %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) with active `app-dev` role (`409 instance.host_unavailable`) and private IPv4 `host` (`422`), free Conn Server port (`409 conn.port_unavailable`); retrying an existing Instance with the same placement replays or retries it (a retry records its Route for `domain` again when it was destroyed; `409 route.domain_conflict` when another Route holds the domain), while differing placement returns `409 instance.placement_conflict` and a destroying Instance returns `409 instance.removal_conflict`
   %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`) with no running deploy
   %%> - every `development` Project process uses `systemd` (`409 process.target_unsupported`); `domain` requires a web-serving Project (`422`), and an unused Route domain (`409 route.domain_conflict`)
@@ -49,7 +49,7 @@ sequenceDiagram
     N->>A: Deliver order<br/>journal check first
     Note over A: Run container phases in Incus<br/>container · access · checkout · environment · attach · steps · processes · start · seed
     %%> What it does:
-    %%> - `container`: creates `instance-{id}` from the Instance image (for `default`) or copies the default's `seed-{commit}` snapshot (with its own NIC; before its first start, it removes the boot links of the seed's `orbit-*` services and `orbit-schedule-*` timers so none of the default's units start, removes the default's GitHub token file and Conn Server state, writes its own machine ID, and unshifts ID maps), then starts it and reserves the address it gets on its network interface (`ipv4.address` on `eth0`; a copy reserves its own, never its default's), so it keeps that address on every boot
+    %%> - `container`: creates `instance-{id}` from the Instance image (for `default`) or copies the default's `seed-{commit}` snapshot (with its own NIC; before its first start, it removes the boot links of the seed's `orbit-*` services and `orbit-schedule-*` timers so none of the default's units start, removes the default's Conn Server state, writes its own machine ID, and unshifts ID maps), then starts it and reserves the address it gets on its network interface (`ipv4.address` on `eth0`; a copy reserves its own, never its default's), so it keeps that address on every boot
     %%> - `access`: gives the container its own network ACL, allowing nothing, on its NIC and removes Orbit's `/etc/hosts` lines and trusted CAs, so a copy never reaches the servers its `default` attached
     %%> - `checkout`: fetches the branch into the node's mirror, pushes a bundle to `/srv/workspace` as `agent`, checks out the branch, and writes the checkout mark
     %%> - `environment`: merges rendered `.env` into the application folder (copies drop and guard default attachment keys and rewrite the default's domain) and excludes `.env` in Git
@@ -108,7 +108,7 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict` and `operation.target_busy`), `422 validation.failed` or `database.network_unavailable`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict` and `operation.target_busy`), `422 validation.failed` or `database.network_unavailable`, or `500 internal`
   end

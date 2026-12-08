@@ -16,12 +16,12 @@ sequenceDiagram
   %%> - MCP: `tools/call tool-converge`
   Note over GW: Validate and choose Tools<br/>tool.converge
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and the node exists (`404 not_found`)
+  %%> - WireGuard peer identity and node access (`403`) and the node exists (`404 not_found`)
   %%> - `tool_ids` is not empty and names Tools of this node (`422 validation_failed`)
   %%> - a named agent Tool has a pinned version (`422 tool.release_invalid`)
   %%> - no other Operation holds the node (`409 node.busy`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     opt no Tool chosen, node online

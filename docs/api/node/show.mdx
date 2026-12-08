@@ -7,7 +7,7 @@ description: "Show one node with its roles, agent version, and online status."
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the node record and its role assignments (ordered by `role`) from SQLite. Makes no node contact and starts no Operation.
 - **Liveness**: `online` is `true` when the node's agent made a presence put within the last 15 seconds. `agent` carries `{"state", "since"}` (`online`, `offline`, or `not_seen` when the node never checked in). While offline, `since` is the last presence put this Gateway saw, or `null` when it saw none since it started. `last_seen` is that same last presence put (`null` if none since the Gateway started). Before the first check-in, `version` and `seal_key` are `null`.
 - **Keys**: `nats_key` is the public half of the node's NATS nkey and `seal_key` the node's public seal key. Neither is a secret: the node's seed and secret seal key never leave the node.
@@ -20,7 +20,6 @@ description: "Show one node with its roles, agent version, and online status."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP`.
-- Moved bearer token authentication (`401 unauthorized`) before the node lookup, replacing shared WireGuard node authority (`node_access.required`).
 - Replaced Grafana, reboot/image hold, and non-agent node notes with 15-second presence liveness (`online`, `agent`: `online`, `offline`, `not_seen`), `health` (`offline`, `drifted`, `unverified`, `healthy`), and the item-by-item `drift` record from the node's state in the `orbit_node_state` bucket.
 </Accordion>
 
@@ -28,6 +27,6 @@ description: "Show one node with its roles, agent version, and online status."
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
 | `500` | `internal` | Internal database error. |

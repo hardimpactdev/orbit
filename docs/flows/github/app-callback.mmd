@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
   %% lane GH icon=server pill=target tone=purple
-  %% deviation: browser redirect caller only (no MCP tool, no bearer token) — opened by GitHub's redirect after manifest confirmation
+  %% deviation: browser redirect caller only (no MCP tool, no WireGuard peer check) — opened by GitHub's redirect after manifest confirmation
   participant C as Browser<br/>GitHub redirect
   %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
@@ -17,7 +17,7 @@ sequenceDiagram
   C->>G: Finish registration<br/>GET /api/v1/github/app/callback?state=…&code=…
   %%> Request:
   %%> - `GET /api/v1/github/app/callback?state=<state>&code=<code>`
-  %%> - no bearer token; no MCP tool; not recorded in Activity
+  %%> - no WireGuard peer check; no MCP tool; not recorded in Activity
   %% deviation: single-use SHA-256 state consumption and code format check (422 github.registration_invalid) replace WireGuard peer and access check (403)
   Note over G: Validate and consume state<br/>SHA-256 · single-use · 1 h
   %%> Checks:

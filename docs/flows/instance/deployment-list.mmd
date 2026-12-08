@@ -2,7 +2,6 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/deployment-list.mmd
   %% command: instance:deployment:list
   %% kind: instance.deployment.list
-  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: returns the Instance's 50 newest finished deployments and every running one, newest first, omitting phase events (returned by instance:deployment:show), without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -13,10 +12,10 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: List deployments<br/>GET /api/v1/instances/{instance}/deployments
   %%> Request:
-  %%> - `GET /api/v1/instances/{instance}/deployments` with a bearer token and numeric Instance ID
-  Note over G: Authenticate and look up Instance<br/>bearer token · numeric id
+  %%> - `GET /api/v1/instances/{instance}/deployments` and numeric Instance ID
+  Note over G: Authenticate and look up Instance<br/>WireGuard peer · numeric id
   %%> Guards:
-  %%> - requires a valid bearer token (`401 unauthorized`) and numeric Instance ID (`404 not_found`)
+  %%> - requires WireGuard peer identity and node access (`403`) and numeric Instance ID (`404 not_found`)
   alt allowed
     G->>D: Read deployment history<br/>deployments · newest first
     %%> What it does:
@@ -27,5 +26,5 @@ sequenceDiagram
     D-->>G: Deployment rows
     G-->>C: 200 Deployments<br/>data[]
   else refused
-    G--xC: Error reply<br/>401 · 404 · 500
+    G--xC: Error reply<br/>403 · 404 · 500
   end

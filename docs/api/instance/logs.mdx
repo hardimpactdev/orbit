@@ -8,8 +8,8 @@ description: "Read or follow an Instance's Laravel log, with its secrets redacte
 Reads the newest lines of an Instance's Laravel log (`storage/logs/laravel.log`, or the newest `laravel-*.log`) in its application folder. A development Instance's log is read in its container; a production Instance's log is read in its live release, where `storage` lies on the Instance's shared volume, so the log keeps its lines across releases. With `follow=true` the response stays open and streams every new line until you close it.
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/instances/12/logs?lines=50"
-curl -N -H "Authorization: Bearer $TOKEN" "https://gateway.example/api/v1/instances/12/logs?follow=true"
+curl "https://gateway.example/api/v1/instances/12/logs?lines=50"
+curl -N "https://gateway.example/api/v1/instances/12/logs?follow=true"
 ```
 
 ## Query parameters
@@ -41,7 +41,7 @@ The first frames carry the newest lines; `first_done: true` marks their end. `dr
 <div className="flow-at" data-chart="instance/logs"></div>
 
 <Accordion title="Changes from Orbit">
-- Replaced CLI and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`).
+- Replaced the CLI lane with `HTTP / MCP`.
 - Bounded snapshot reads (`follow=false`) go over NATS JetStream (`instance.logs` order and journaled receipt), redact stored `.env` values and shared secret patterns, and return `id`, `name`, `lines`, and `logs` without a request ID.
 - Replaced Reverb WebSocket channels and the three viewer-lease endpoints with one streaming HTTP response (`application/x-ndjson`) backed by NATS JetStream `log.streams_apply` orders and `orbit.logs.{node}.{stream}` frames; the open HTTP response is the lease, renewed by the Gateway every 15 s. Signed orders are being built.
 </Accordion>
@@ -50,7 +50,7 @@ The first frames carry the newest lines; `first_done: true` marks their end. `dr
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance matches this identifier. |
 | `409` | `instance.lifecycle_conflict` | The Instance has no container yet, such as a production Instance before its first release. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `lines` is outside 1 to 1000, or `follow` is not `true` or `false` (per-field messages in `error.details`). |

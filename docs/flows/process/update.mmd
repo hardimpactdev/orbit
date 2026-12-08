@@ -7,7 +7,6 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane A icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  %% deviation: Project process updates live on PUT /api/v1/projects/{project}/processes/{process} (project:process:update) instead of sharing process:update; HTTP / MCP caller and bearer token auth (401) replace CLI / MCP and WireGuard checks
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
@@ -22,13 +21,13 @@ sequenceDiagram
   %% not built yet: Route dependency check on Process update and live executor capability check (409 process.executor_unavailable)
   Note over GW: Merge, validate, and record spec<br/>process:create rules · same runtime
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`), non-empty strict JSON object without identity members (`target_type`, `target_id`, `name`) or `start` (`422 validation.failed`)
+  %%> - WireGuard peer identity and node access (`403`), non-empty strict JSON object without identity members (`target_type`, `target_id`, `name`) or `start` (`422 validation.failed`)
   %%> - Process exists (`404 not_found`), owning Instance (if any) is `active` and awake (`409 process.target_inactive`), a node Process's node runs Linux (`422 process.platform_unsupported`), `runtime` unchanged (`422 process.target_unsupported`), and no other Operation holds it (`409 operation.target_busy`)
   %%> - `systemd`: optional `tool` updates the linked Tool (`null` clears); `docker`: pinned `image` (`repository@sha256:<64 hex>`)
   %%> Result:
   %%> - records the merged spec encrypted at rest (retaining replaced environment values for log redaction) and starts a `process.update` Operation
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted

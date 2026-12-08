@@ -2,39 +2,41 @@ sequenceDiagram
   %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/github/token.mmd
   %% command: github:token
   %% kind: github.token
-  %% not built yet: GET /api/v1/github/token handler (endpoint is being built)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
-  participant C as HTTP / MCP<br/>API · MCP tools
+  %% lane GH icon=cloud pill=external tone=green
+  participant C as HTTP<br/>API client
   %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
-  %% deviation: mints a GitHub App installation token instead of a public-repo metadata: read token — used by development Instances and clients for repository access
-  C->>G: Issue installation token<br/>GET /api/v1/github/token
+  participant GH as GitHub API<br/>api.github.com
+  %% deviation: scoped to one Project's github.com repository with contents: read and pull_requests: read, backed by a 45-minute in-RAM cache
+  C->>G: Request Project read token<br/>GET /api/v1/github/token?project={slug}
   %%> Request:
-  %%> - `GET /api/v1/github/token` with a bearer token in `Authorization`
-  %%> - MCP: `tools/call github-token`
-  %% deviation: bearer token check (401 unauthorized) and per-caller 12/hour rate limit replace WireGuard peer verification (403) — bearer auth only
-  Note over G: Check token and rate limit<br/>Authorization · 12 / hour
-  %%> Validation:
-  %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - enforces the per-caller limit of 12 requests per hour (`429 github_token.rate_limited`)
+  %%> - `GET /api/v1/github/token?project={slug}`
+  Note over G: Check WireGuard peer, access & query<br/>403 · 422
+  %%> Checks:
+  %%> - requires WireGuard peer identity and Gateway access (`403`)
+  %%> - requires `project` query parameter; rejects unknown parameters (`422 validation.failed`)
+  G->>D: Look up Project & GitHub App<br/>projects · github_app
+  %%> Checks:
+  %%> - Project must exist (`404 not_found`) and have `source_access=github_app` on `github.com` (`422 github_token.repository_unavailable`)
+  %%> - enforces 12 requests/hour per Project (`429 github_token.rate_limited` with `Retry-After`)
+  %%> - loads stored App credentials (`503 github_token.unconfigured` if absent)
   alt allowed
-    G->>D: Read the records<br/>the GitHub App
+    G->>GH: Confirm installation & reuse or mint<br/>45-min in-RAM cache · contents:read · pull_requests:read
     %%> What it does:
-    %%> - loads the configured GitHub App credentials from SQLite (`503 github_token.unconfigured` if absent)
-    %%> - mints a short-lived GitHub App installation token (`503 github_token.unavailable` if GitHub fails)
+    %%> - confirms the App's active installation on the repository (`403 source.github_app_denied` if uninstalled or suspended)
+    %%> - reuses a cached in-RAM token (up to 45 min, with >=5 min expiry margin) or mints a new one (`503 github_token.unavailable` on failure)
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS action
-    %% deviation: returns data with token and expires_at and Cache-Control: no-store without meta wrapper — standard single-record API envelope
-    G-->>C: 200 Token<br/>token · expires_at
-    %%> Result:
-    %%> - returns `{ "data": { "token", "expires_at" } }` with `Cache-Control: no-store`
-    %%> - never writes the token to logs or Activity
+    %%> - no node contact, no Operation, no token written to disk, logs, or Activity
+    GH-->>G: Installation token
+    %% deviation: returns data with token, expires_at, repository, and permissions and Cache-Control: no-store
+    G-->>C: 200 Token (Cache-Control: no-store)<br/>token · expires_at · repository · permissions
   else refused
-    G--xC: Error reply<br/>401 · 429 · 500 · 503
+    G--xC: Error reply<br/>403 · 404 · 422 · 429 · 500 · 503
     %%> Result:
-    %%> - returns `unauthorized`, `github_token.rate_limited`, `internal`, `github_token.unconfigured`, or `github_token.unavailable`
+    %%> - returns `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`, `source.github_app_denied`, `not_found`, `validation.failed`, `github_token.repository_unavailable`, `github_token.rate_limited`, `internal`, `github_token.unconfigured`, or `github_token.unavailable`
   end
