@@ -287,9 +287,9 @@ pub(crate) async fn ensure_no_running_publication(node: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// The Route kinds that hold the Instance named by their input's `instance_id` while they run: a deploy, rollback or
-/// another Instance change waits for them or is refused, as each Route change rewrites the Instance's domain,
-/// `APP_URL`, `.env` and dev-server units, and converges its node's Caddy.
+/// The Route kinds that hold the Instances named by their input's `instance_id` and `previous_instance_id` while they
+/// run: a deploy, rollback or another Instance change waits for them or is refused, as each Route change rewrites the
+/// Instance's domain, `APP_URL`, `.env` and dev-server units, and converges its node's Caddy.
 pub(crate) const HOLDING_KINDS: [&str; 4] =
     [kind::CREATE, kind::UPDATE, kind::TARGET_SET, kind::DESTROY];
 

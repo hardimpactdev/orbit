@@ -39,7 +39,7 @@ description: "Point an existing Instance Route at another active Instance of the
 | `409` | `route.target_app_conflict` | The target Instance belongs to another Project. |
 | `409` | `route.target_inactive` | The target Instance is not `active`. |
 | `409` | `route.publication_held` | Another Route change already runs on the serving node. |
-| `409` | `operation.target_busy` | Another Operation (a deploy, rollback, `env:sync`, a Process change, or another lifecycle change) holds the new target Instance or the Route's current Instance. |
+| `409` | `operation.target_busy` | Another Operation (a deploy, rollback, `env:sync`, a Process change, or another lifecycle change) holds the new target Instance or the Route's current Instance. While the `route.target_set` Operation runs, it holds both Instances the same way. |
 | `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `route.target_set` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `instance_id` is missing or invalid, the body has unknown fields, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |

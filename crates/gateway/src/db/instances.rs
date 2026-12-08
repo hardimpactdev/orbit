@@ -638,15 +638,17 @@ pub async fn count_for_project(project_id: i64) -> Result<i64> {
         .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
-/// Whether an Operation of `kinds` still runs for the Instance: on it, or on a production Instance cloned from it (an
-/// `instance.clone` holds its candidate until it ends).
+/// Whether an Operation of `kinds` still runs for the Instance: on it, on a production Instance cloned from it (an
+/// `instance.clone` holds its candidate until it ends), or moving a Route away from it (`route.target_set` holds the
+/// previous Instance, whose domain, `APP_URL` and units it rewrites).
 pub async fn busy(id: i64, kinds: &[&str]) -> Result<bool> {
     let kinds = Value::from(kinds.to_vec()).to_string();
     sql(
         "SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
              AND kind IN (SELECT value FROM json_each(?2))
              AND (json_extract(params, '$.instance_id') = ?1
-                  OR json_extract(params, '$.candidate_instance_id') = ?1))",
+                  OR json_extract(params, '$.candidate_instance_id') = ?1
+                  OR json_extract(params, '$.previous_instance_id') = ?1))",
     )?
     .bind(id)
     .bind(kinds)
@@ -822,6 +824,25 @@ pub(crate) mod tests {
         );
         assert!(!busy(5, &["instance.create"]).await.unwrap());
         assert!(!busy(4, &["instance.destroy"]).await.unwrap());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn busy_holds_the_previous_instance_of_a_route_target_change() {
+        let op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "n1".into(),
+            kind: "route.target_set".into(),
+            input: serde_json::json!({"route_id": 1, "instance_id": 8, "previous_instance_id": 6}),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        db::insert_operation(&op).await.unwrap();
+        assert!(busy(8, &["route.target_set"]).await.unwrap());
+        assert!(busy(6, &["route.target_set"]).await.unwrap());
+        assert!(!busy(7, &["route.target_set"]).await.unwrap());
     }
 
     #[laravel::test(app = crate::app::testing)]
