@@ -174,7 +174,7 @@ impl Run {
                 }
                 let changed = write_file(owned, content.as_bytes(), None)?;
                 // Not marked: a drop-in orders the unit's next start and never restarts a running unit.
-                if changed {
+                if drop_in_reloads(changed, &owned.path, super::check::read_unit) {
                     manager()?;
                 }
                 Ok(changed)
@@ -528,6 +528,29 @@ impl crate::executor::tools::Checks for NoProcesses {
 }
 
 /// Whether `path` lies in a unit's drop-in folder (`/etc/systemd/system/<unit>.d/`).
+/// The unit a drop-in at `path` belongs to: `docker.service` for `/etc/systemd/system/docker.service.d/x.conf`.
+fn drop_in_unit(path: &str) -> Option<&str> {
+    Path::new(path)
+        .parent()?
+        .file_name()?
+        .to_str()?
+        .strip_suffix(".d")
+}
+
+/// Whether a drop-in step reloads systemd: when it wrote the drop-in, or when systemd holds an older copy of the unit
+/// (`NeedDaemonReload`) though the drop-in matches. Reloaded here, the unit's own `Service` step later finds it current
+/// and does not restart it for that.
+fn drop_in_reloads(
+    changed: bool,
+    path: &str,
+    read: impl FnOnce(&str) -> Option<super::check::Unit>,
+) -> bool {
+    changed
+        || drop_in_unit(path)
+            .and_then(read)
+            .is_some_and(|unit| unit.need_reload)
+}
+
 fn is_drop_in(path: &str) -> bool {
     path.strip_prefix("/etc/systemd/system/")
         .and_then(|rest| rest.split_once('/'))
@@ -730,6 +753,28 @@ mod tests {
         ));
         assert!(!is_drop_in("/etc/systemd/system/docker.service"));
         assert!(!is_drop_in("/etc/sysctl.d/60-orbit-nonlocal-bind.conf"));
+    }
+
+    /// A drop-in that already matches still reloads systemd when the unit reports `NeedDaemonReload`, so the unit's
+    /// `Service` step reads it current and never restarts Docker for it.
+    #[test]
+    fn a_matching_drop_in_reloads_a_unit_systemd_holds_stale() {
+        let path = "/etc/systemd/system/docker.service.d/orbit-database.conf";
+        assert_eq!(drop_in_unit(path), Some("docker.service"));
+        let unit = |need_reload: bool| super::super::check::Unit {
+            running: true,
+            need_reload,
+            started_us: 1,
+        };
+        let mut asked = None;
+        assert!(drop_in_reloads(false, path, |u| {
+            asked = Some(u.to_owned());
+            Some(unit(true))
+        }));
+        assert_eq!(asked.as_deref(), Some("docker.service"));
+        assert!(!drop_in_reloads(false, path, |_| Some(unit(false))));
+        assert!(!drop_in_reloads(false, path, |_| None));
+        assert!(drop_in_reloads(true, path, |_| Some(unit(false))));
     }
 
     #[test]
