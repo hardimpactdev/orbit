@@ -276,25 +276,14 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
 }
 
 /// `instance.setup` (Orbit's `instance:setup`): every setup step in list order, from the start, whatever a step's record
-/// says. It stops at the first failure; each step keeps its own timeout, cut to what is left of the run's budget.
-pub fn setup(m: &mut impl Machine, steps: &[Step], budget_seconds: u64) -> Result<Value, String> {
+/// says. It stops at the first failure and gives each step its own timeout.
+pub fn setup(m: &mut impl Machine, steps: &[Step]) -> Result<Value, String> {
     let started = Instant::now();
     let mut report = Vec::new();
     for step in steps {
-        let left = budget_seconds.saturating_sub(started.elapsed().as_secs());
-        if left == 0 {
-            return Err(format!(
-                "command.deadline_exceeded: the setup budget of {budget_seconds}s ran out before step {}",
-                step.name
-            ));
-        }
-        let bounded = Step {
-            timeout_seconds: step.timeout_seconds.min(left),
-            ..step.clone()
-        };
         progress::report(&format!("step:{}", step.name), "running", None, None);
         let t = Instant::now();
-        if let Err(e) = m.run_step(&bounded) {
+        if let Err(e) = m.run_step(step) {
             progress::report(
                 &format!("step:{}", step.name),
                 "failed",
@@ -946,12 +935,7 @@ mod tests {
     fn a_setup_runs_every_step_from_the_start_whatever_its_record() {
         let mut m = fresh();
         m.records.insert("composer".into(), "anything".into());
-        let out = setup(
-            &mut m,
-            &steps(),
-            orbit_proto::step_limits::MAX_TOTAL_SECONDS,
-        )
-        .unwrap();
+        let out = setup(&mut m, &steps()).unwrap();
         assert_eq!(m.calls, ["step:composer", "step:npm", "step:migrate"]);
         assert_eq!(out["steps"].as_array().unwrap().len(), 3);
         // The records are the deploy's: a setup leaves them as they were.
@@ -965,12 +949,7 @@ mod tests {
     fn a_setup_stops_at_the_first_failure() {
         let mut m = fresh();
         m.fail_at = Some("step:npm".into());
-        let err = setup(
-            &mut m,
-            &steps(),
-            orbit_proto::step_limits::MAX_TOTAL_SECONDS,
-        )
-        .unwrap_err();
+        let err = setup(&mut m, &steps()).unwrap_err();
         assert!(
             err.starts_with("instance.setup_step_failed: step npm failed"),
             "{err}"
@@ -979,11 +958,13 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_with_no_budget_left_runs_nothing() {
-        let mut m = fresh();
-        let err = setup(&mut m, &steps(), 0).unwrap_err();
-        assert!(err.starts_with("command.deadline_exceeded"), "{err}");
-        assert!(m.calls.is_empty());
+    fn setup_runs_a_list_whose_timeouts_exceed_the_retired_cap() {
+        let mut machine = fresh();
+        let mut steps = steps();
+        steps.iter_mut().for_each(|step| step.timeout_seconds = 900);
+        let result = setup(&mut machine, &steps).unwrap();
+        assert_eq!(result["steps"].as_array().unwrap().len(), steps.len());
+        assert_eq!(machine.calls, ["step:composer", "step:npm", "step:migrate"]);
     }
 
     #[test]

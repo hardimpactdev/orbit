@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::phases::{self, Machine, Relation, Step, Workspace};
 use super::render::{self, Names, Web};
-use super::transfer::{SeedArchive, import_seed_archive};
+use super::transfer::{SeedArchive, import_seed_archive, prepare_seed};
 use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
     checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
@@ -143,6 +143,12 @@ fn check_steps(steps: &[Step]) -> Result<(), String> {
                 step.name
             ));
         }
+    }
+    let timeouts = steps.iter().map(|step| step.timeout_seconds);
+    if steps.len() > orbit_proto::step_limits::MAX_STEPS
+        || timeouts.sum::<u64>() > orbit_proto::step_limits::MAX_TOTAL_SECONDS
+    {
+        return Err("params.steps: the step list exceeds its size or timeout limit".into());
     }
     Ok(())
 }
@@ -282,11 +288,7 @@ pub fn setup(ctx: &Context, params: &Value) -> Result<Value, String> {
         ));
     }
     m.start_container()?;
-    phases::setup(
-        &mut m,
-        &p.steps,
-        orbit_proto::step_limits::MAX_TOTAL_SECONDS,
-    )
+    phases::setup(&mut m, &p.steps)
 }
 
 /// Params of `instance.source_read`.
@@ -638,6 +640,18 @@ fn checkout_worktree(
     Ok(after.untracked)
 }
 
+/// The script arrives on stdin. The fixed wrapper exports Orbit's domain file and keeps script output private.
+fn step_argv(id: u64, name: &str, prefix: &str, seconds: u64) -> [String; 16] {
+    [
+        "/usr/sbin/runuser".into(), "-u".into(), "agent".into(), "--".into(),
+        "/usr/bin/env".into(), format!("ORBIT_INSTANCE_ID={id}"), format!("ORBIT_INSTANCE_NAME={name}"),
+        "/usr/bin/timeout".into(), "--kill-after=10".into(), seconds.to_string(),
+        "/bin/bash".into(), "-eu".into(), "-c".into(),
+        r#"exec >/dev/null 2>&1; set -a; if [ -r "$1" ]; then . "$1"; fi; set +a; exec /bin/bash -eu -s"#.into(),
+        "orbit-setup".into(), super::dev_env::path(prefix),
+    ]
+}
+
 impl Machine for Container<'_> {
     fn container_exists(&mut self) -> Result<bool, String> {
         incus::exists(&self.project, &self.name)
@@ -663,10 +677,12 @@ impl Machine for Container<'_> {
     fn start_container(&mut self) -> Result<(), String> {
         let unshift = self.source.as_ref().map(|s| container_name(s.instance_id));
         if unshift.is_some() || self.seed_archive.is_some() {
-            let stopped = incus::instance(&self.project, &self.name)?
-                .ok_or_else(|| format!("container {} not found", self.name))?
-                .status
-                != "Running";
+            let present = incus::instance(&self.project, &self.name)?
+                .ok_or_else(|| format!("container {} not found", self.name))?;
+            if let Some(archive) = &self.seed_archive {
+                prepare_seed(self.ctx, &self.project, &self.name, archive, &present)?;
+            }
+            let stopped = present.status != "Running";
             // A copy and an adopted seed are still another container's machine: before the first start each gets its
             // own machine id, starts none of the default's units at boot and keeps none of its credentials.
             if stopped {
@@ -785,6 +801,16 @@ impl Machine for Container<'_> {
 
     fn write_env(&mut self) -> Result<Value, String> {
         let env = self.environment.as_ref().ok_or("no environment to write")?;
+        if let Some(dev_env) = &self.dev_env {
+            super::dev_env::apply(
+                &self.ctx.roles.prefix,
+                &mut super::dev_env::Incus {
+                    project: &self.project,
+                    name: &self.name,
+                },
+                dev_env,
+            )?;
+        }
         write_env(
             &self.project,
             &self.name,
@@ -986,34 +1012,13 @@ impl Machine for Container<'_> {
     }
 
     fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, String> {
-        paths
-            .iter()
-            .map(|path| {
-                let spec = format!("HEAD:{path}");
-                Ok(as_agent(
-                    &self.project,
-                    &self.name,
-                    WORKSPACE,
-                    120,
-                    &[],
-                    &[
-                        "git",
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "-c",
-                        "core.fsmonitor=false",
-                        "rev-parse",
-                        "--verify",
-                        "--quiet",
-                        "--end-of-options",
-                        &spec,
-                    ],
-                )
-                .ok()
-                .map(|id| id.trim().to_owned())
-                .filter(|id| is_commit(id)))
-            })
-            .collect()
+        orbit_git::head_objects(
+            &orbit_git::NodeSystem::new(),
+            WORKSPACE,
+            paths,
+            &git_at(&self.project, &self.name)?,
+        )
+        .map_err(git_error)
     }
 
     fn step_record(&mut self, name: &str) -> Result<Option<String>, String> {
@@ -1067,33 +1072,30 @@ impl Machine for Container<'_> {
     }
 
     fn run_step(&mut self, step: &Step) -> Result<(), String> {
-        let id = self.id.to_string();
-        let env = [
-            ("ORBIT_INSTANCE_ID", id.as_str()),
-            ("ORBIT_INSTANCE_NAME", self.instance_name.as_str()),
-        ];
-        let secs = step.timeout_seconds.to_string();
-        // Standard output is dropped, as in Orbit; a failing step answers the tail of its standard error.
-        let argv = [
-            "timeout",
-            "--kill-after=10",
-            &secs,
-            "bash",
-            "-eu",
-            "-c",
-            "exec >/dev/null; eval \"$1\"",
-            "bash",
-            &step.command,
-        ];
-        as_agent(
-            &self.project,
-            &self.name,
-            &self.application,
-            step.timeout_seconds + 30,
-            &env,
-            &argv,
-        )
-        .map(drop)
+        let argv = step_argv(
+            self.id,
+            &self.instance_name,
+            &self.ctx.roles.prefix,
+            step.timeout_seconds,
+        );
+        let command = orbit_incus::LocalCommand {
+            argv: &argv,
+            uid: 0,
+            gid: 0,
+            cwd: &self.application,
+            stdin: Some(step.command.as_bytes()),
+            max_output: 4096,
+        };
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(step.timeout_seconds + 30);
+        let done = orbit_incus::Local::default()
+            .exec(&self.project, &self.name, &command, deadline)
+            .map_err(|error| error.code)?;
+        if done.code == 0 {
+            Ok(())
+        } else {
+            Err(format!("command exited with status {}", done.code))
+        }
     }
 
     fn install_processes(&mut self) -> Result<Value, String> {
@@ -1113,9 +1115,6 @@ impl Machine for Container<'_> {
             path: &path,
             php_bin: &php_bin,
         };
-        if let Some(env) = &self.dev_env {
-            super::dev_env::apply(&s.prefix, &mut super::dev_env::Incus { project, name }, env)?;
-        }
         let mut units = Vec::new();
         if let Some(web) = &self.web {
             let proxy = bridge_gateway(s)?;

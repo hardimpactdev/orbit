@@ -1,7 +1,7 @@
 //! Instance and setup step handler tests against an in-memory database. NATS is not running, so the create and
 //! destroy Operations fail at the node; the local run covers the agent paths.
 
-use laravel::Application;
+use laravel::{Application, testing::MakesHttpRequests};
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
@@ -802,9 +802,42 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
     let s = state(&app).await;
     online_dev(&s).await;
     project(&s, "shop", "laravel-app").await;
+    let upload = |bytes: Vec<u8>| {
+        s.app
+            .request(Method::POST, "/api/v1/seed-archives")
+            .header("content-type", "application/octet-stream")
+            .body(bytes)
+    };
+    let bad = upload(b"this is not an archive".to_vec()).await;
+    assert_eq!(
+        bad.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        bad.text()
+    );
+    assert!(s.bus.agent().unwrap().object_moves().is_empty());
+    let mut body = vec![0; 512];
+    body[257..262].copy_from_slice(b"ustar");
+    let response = upload(body.clone()).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        response.text()
+    );
+    let response: Value = serde_json::from_str(&response.text()).unwrap();
+    let archive = &response["data"];
+    assert_eq!(archive["bytes"], body.len());
+    {
+        use sha2::Digest as _;
+        assert_eq!(
+            archive["sha256"],
+            format!("{:x}", sha2::Sha256::digest(&body))
+        );
+    }
     let (st, body) = create(
         &s,
-        json!({"project": "shop", "node": "dev", "name": "default", "seed_archive": archive()}),
+        json!({"project": "shop", "node": "dev", "name": "default", "seed_archive": archive}),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
@@ -830,14 +863,15 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         .iter()
         .find(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
         .unwrap();
-    assert_eq!(made.params["seed_archive"], archive());
+    assert_eq!(&made.params["seed_archive"], archive);
     assert_eq!(made.params["seed"], true);
     // The archive went to the node's in-bucket before the create, and left both buckets once the create succeeded.
-    let name = archive()["name"].as_str().unwrap().to_owned();
+    let name = archive["name"].as_str().unwrap();
     let p = &s.subject_prefix;
     assert_eq!(
         s.bus.agent().unwrap().object_moves(),
         vec![
+            format!("{p}-seed-archives: {name} (512 bytes)"),
             format!("{p}-seed-archives -> {p}-in-dev: {name}"),
             format!("{p}-in-dev -> deleted: {name}"),
             format!("{p}-seed-archives -> deleted: {name}"),
@@ -946,8 +980,7 @@ async fn setup_runs_the_admitted_list_on_an_active_development_instance(app: App
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
-/// instance:setup keeps decrypted setup-step commands out of operations.params, 202 Accepted, and
-/// operation:show: only the Operation's task holds the admitted snapshot.
+/// instance:setup keeps decrypted setup-step commands out of the accepted and stored Operation.
 #[laravel::test(app = answering_agent)]
 async fn setup_keeps_step_commands_out_of_operation_params_and_show(app: Application) {
     let s = state(&app).await;
@@ -1001,6 +1034,78 @@ async fn setup_keeps_step_commands_out_of_operation_params_and_show(app: Applica
         .find(|r| r.kind == orbit_proto::action::INSTANCE_SETUP)
         .unwrap();
     assert_eq!(run.params["steps"][0]["command"], step.command);
+}
+
+fn failing_setup_agent() -> Application {
+    crate::app::testing_with(|state| {
+        with_agent(state, |kind, params| {
+            if kind == orbit_proto::action::INSTANCE_SETUP {
+                assert_eq!(params["steps"][0]["name"], "current");
+                assert_eq!(params["steps"][0]["command"], "exit 17");
+                return Err("instance.setup_step_failed: step current failed: command exited with status 17".into());
+            }
+            Ok(json!({}))
+        });
+    })
+}
+
+#[laravel::test(app = failing_setup_agent)]
+async fn setup_loads_the_current_encrypted_steps_after_wake_and_records_failure(app: Application) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let project = crate::db::projects::get_project("shop")
+        .await
+        .unwrap()
+        .unwrap();
+    let old = idb::SetupStep {
+        name: "old".into(),
+        command: "true".into(),
+        timeout_seconds: 900,
+        inputs: Vec::new(),
+    };
+    idb::save_setup_steps(project.id, std::slice::from_ref(&old))
+        .await
+        .unwrap();
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(orbit_proto::action::INSTANCE_WAKE);
+
+    let (st, accepted) = call(&s, Method::POST, &format!("{I}/{id}/setup"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{accepted}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while agent.pending_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("setup reached the held wake");
+    let current = idb::SetupStep {
+        name: "current".into(),
+        command: "exit 17".into(),
+        ..old
+    };
+    idb::save_setup_steps(project.id, &[current]).await.unwrap();
+    s.bus.release_held();
+
+    let id = accepted["data"]["id"].as_str().unwrap();
+    let op = crate::api::tests::finished(&s, id).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(
+        op["error"],
+        "instance.setup_step_failed: step current failed: command exited with status 17"
+    );
+    crate::api::tests::assert_operations_hold_none_of(&["exit 17"]).await;
+    let deleted_table: i64 =
+        db::sql("SELECT count(*) FROM sqlite_schema WHERE name = 'operation_secrets'")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(deleted_table, 0);
 }
 
 /// Gives the test Gateway an agent that answers each action with `answer`.

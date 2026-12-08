@@ -95,7 +95,7 @@ pub fn read(project: &str, name: &str) -> Result<Option<ExpandedInstance>, Strin
 }
 
 /// Runs the `incus` command under `timeout <secs>` and answers its standard output. Only for what `orbit-incus` has no
-/// primitive for: `export`, `import` and the resume of a frozen container. Errors name the program and its verb with
+/// primitive for: `export` and the resume of a frozen container. Errors name the program and its verb with
 /// the tail of its standard error; other arguments stay out of them.
 pub fn command(secs: u64, argv: &[&str]) -> Result<String, String> {
     let label = match argv {

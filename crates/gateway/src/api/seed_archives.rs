@@ -11,6 +11,7 @@ use futures::StreamExt as _;
 use laravel::{container::Inject, routing::Router};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt as _;
 use tokio_util::io::StreamReader;
 
 use super::{ApiError, ApiResult, data};
@@ -56,38 +57,44 @@ fn unavailable(e: &str) -> ApiError {
 async fn upload(state: Inject<AppState>, body: Body) -> ApiResult<Response> {
     let tally = Arc::new(Mutex::new(Tally::default()));
     let counted = Arc::clone(&tally);
-    let mut chunks = Box::pin(body.into_data_stream().map(move |chunk| {
+    let chunks = body.into_data_stream().map(move |chunk| {
         let chunk = chunk.map_err(std::io::Error::other)?;
         counted
             .lock()
             .expect("the tally lock is not poisoned")
             .take(&chunk)?;
         Ok::<_, std::io::Error>(chunk)
-    }));
-    // The first chunk before any NATS work: an empty body is refused at once.
-    let first = match chunks.next().await {
-        None => None,
-        Some(Err(e)) => return Err(refused(&e)),
-        Some(Ok(c)) if c.is_empty() => None,
-        Some(Ok(c)) => Some(c),
-    };
-    let Some(first) = first else {
+    });
+    let mut reader = StreamReader::new(Box::pin(chunks));
+    // Incus validates the whole archive at import. Reject unrecognized formats before occupying the store.
+    let mut prefix = [0; 262];
+    let mut size = 0;
+    while size < prefix.len() {
+        let read = reader
+            .read(&mut prefix[size..])
+            .await
+            .map_err(|e| refused(&e))?;
+        if read == 0 {
+            break;
+        }
+        size += read;
+    }
+    if size == 0 {
         return Err(ApiError::validation("body", "the seed archive is empty"));
-    };
-    let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(first) }).chain(chunks);
-    let mut reader = StreamReader::new(Box::pin(stream));
+    }
+    if !archive_header(&prefix[..size]) {
+        return Err(ApiError::validation(
+            "body",
+            "expected an Incus backup archive",
+        ));
+    }
+    let mut reader = (&prefix[..size]).chain(reader);
     let name = format!("seed-{}", uuid::Uuid::new_v4().simple());
-    let bucket = crate::objects::seed_archive_bucket(&state.subject_prefix);
-    let store = crate::objects::bucket(&state.nats, bucket)
-        .await
-        .map_err(|e| unavailable(&e))?;
-    if let Err(e) = store.put(name.as_str(), &mut reader).await {
-        let _ = store.delete(&name).await;
-        let text = e.to_string();
-        if text.contains("seed_archive.too_large") {
+    if let Err(error) = crate::objects::put_seed_archive(&state, &name, &mut reader).await {
+        if tally.lock().expect("the tally lock is not poisoned").bytes > SEED_ARCHIVE_LIMIT {
             return Err(too_large());
         }
-        return Err(unavailable(&text));
+        return Err(unavailable(&error));
     }
     let (sha256, bytes) = {
         let t = tally.lock().expect("the tally lock is not poisoned");
@@ -98,6 +105,22 @@ async fn upload(state: Inject<AppState>, body: Body) -> ApiResult<Response> {
         data(json!({"name": name, "sha256": sha256, "bytes": bytes})),
     )
         .into_response())
+}
+
+/// Tar and the compressed archive formats recognized by Incus's backup importer.
+fn archive_header(prefix: &[u8]) -> bool {
+    prefix.get(257..262) == Some(b"ustar")
+        || prefix.get(1..5) == Some(b"7zXZ")
+        || [
+            b"BZ".as_slice(),
+            b"\x1f\x8b",
+            b"\x5d\x00\x00",
+            b"\x28\xb5\x2f\xfd",
+            b"\x04\x22\x4d\x18",
+            b"hsqs",
+        ]
+        .iter()
+        .any(|magic| prefix.starts_with(magic))
 }
 
 fn too_large() -> ApiError {

@@ -197,6 +197,13 @@ fn database_names(params: &Value) -> usize {
 /// clean or destroy grows with the databases and logins it touches.
 pub fn order_timeout(kind: &str, params: &Value) -> Duration {
     match kind {
+        action::INSTANCE_CREATE
+            if params
+                .get("seed_archive")
+                .is_some_and(|archive| !archive.is_null()) =>
+        {
+            STEPS_ACTION_TIMEOUT + TRANSFER_ACTION_TIMEOUT
+        }
         action::PROCESS_CREATE
             if params.get("runtime").and_then(Value::as_str) == Some("docker") =>
         {

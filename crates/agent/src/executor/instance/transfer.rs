@@ -15,6 +15,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -175,7 +176,7 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         ));
     }
     let file = archive(ctx, &p.transfer)?;
-    let file_arg = file.to_string_lossy().into_owned();
+    let _ = fs::remove_file(&file);
     let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
     let result = (|| {
         let (sha256, bytes) =
@@ -193,20 +194,17 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
             &std::collections::BTreeSet::new(),
         )
         .and_then(|_| {
-            incus::command(
-                MOVE_SECONDS,
-                &[
-                    "incus",
-                    "import",
-                    "--project",
-                    &project,
-                    "--storage",
-                    &pool,
-                    &file_arg,
-                    &name,
-                ],
-            )
-            .map(drop)
+            let backup = File::open(&file).map_err(|error| error.to_string())?;
+            orbit_incus::NodeSystem::new(orbit_incus::DEFAULT_SOCKET, deadline())
+                .import_backup(
+                    &orbit_incus::BackupTarget {
+                        project: &project,
+                        name: &name,
+                        pool: &pool,
+                    },
+                    &backup,
+                )
+                .map_err(incus::incus_error)
         });
         // The container names the source node's bridge gateway and Mailpit port: it gets this node's before the first
         // start, so it boots with them. The imported Conn proxy listens on the source node's address; it moves too.
@@ -303,127 +301,98 @@ impl SeedArchive {
     }
 }
 
-/// The local devices a seed archive may carry: its root disk only. The project's profile gives the network and the
-/// runtime, so the container gets this node's.
-pub(super) fn foreign_devices(devices: &serde_json::Map<String, Value>) -> Vec<String> {
-    devices
-        .iter()
-        .filter(|(name, d)| !(name.as_str() == "root" && d["type"] == "disk" && d["path"] == "/"))
-        .map(|(name, _)| name.clone())
-        .collect()
-}
-
-/// Makes the stopped container `name` from a seed archive: receives it, checks its SHA-256 and size, imports it into
-/// the Instance pool, refuses one that carries a device other than its root disk, and gives it the project's profile,
-/// [`settings`] and a new ID map. The workspace mark of the old Instance goes, so the create checks out on its own.
-/// The Gateway drops the archive once the create succeeded.
+/// Receives the archive into a private file and checks its byte count and hash before passing it to Incus.
 pub(super) fn import_seed_archive(
     ctx: &Context,
     project: &str,
     name: &str,
-    archive: &SeedArchive,
+    seed: &SeedArchive,
 ) -> Result<&'static str, String> {
-    archive.check()?;
     let nats = ctx
         .nats
         .as_ref()
         .ok_or("NATS is not available on this agent")?;
-    let file = self::archive(ctx, &archive.name)?;
-    let file_arg = file.to_string_lossy().into_owned();
+    let file = archive(ctx, &format!("seed-{}", uuid::Uuid::new_v4()))?;
     let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
-    let received = nats.runtime.block_on(receive(
-        ctx,
-        &nats.client,
-        &archive.name,
-        &file,
-        archive.bytes,
-    ));
-    let imported = received.and_then(|(sha256, bytes)| {
-        if sha256 != archive.sha256 || bytes != archive.bytes {
-            return Err("instance.seed_archive_mismatch: the received archive is not the one that was uploaded".into());
-        }
-        incus::command(
-            MOVE_SECONDS,
-            &["incus", "import", "--project", project, "--storage", &pool, &file_arg, name],
+    let received = nats.runtime.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(MOVE_SECONDS),
+            receive(ctx, &nats.client, &seed.name, &file, seed.bytes),
         )
-        .map(drop)
+        .await
+        .map_err(|_| "instance.seed_archive_receive_timeout: download exceeded its deadline")?
+    });
+    let imported = received.and_then(|received| {
+        import_verified_seed(
+            &orbit_incus::NodeSystem::new(orbit_incus::DEFAULT_SOCKET, deadline()),
+            &orbit_incus::BackupTarget {
+                project,
+                name,
+                pool: &pool,
+            },
+            &file,
+            seed,
+            &received,
+        )
     });
     let _ = fs::remove_file(&file);
-    imported?;
-    if let Err(e) = shape_seed(ctx, project, name) {
-        let _ = orbit_incus::instance_ensure(&orbit_incus::InstanceRequest {
-            project: project.to_string(),
-            name: name.to_string(),
-            timeout_seconds: 120,
-            state: orbit_incus::InstanceState::Absent,
-            force: true,
-            ..orbit_incus::InstanceRequest::default()
-        });
-        return Err(e);
-    }
-    Ok("archive")
+    imported.map(|()| "archive")
 }
 
-fn shape_seed(ctx: &Context, project: &str, name: &str) -> Result<(), String> {
-    let url = format!("/1.0/instances/{name}?project={project}");
-    let read: Value = serde_json::from_str(&incus::command(60, &["incus", "query", &url])?)
-        .map_err(|e| format!("read the imported container: {e}"))?;
-    let foreign = read["devices"]
-        .as_object()
-        .map(foreign_devices)
-        .unwrap_or_default();
-    if !foreign.is_empty() {
-        return Err(format!(
-            "instance.seed_archive_shape: the archive carries the devices {}; only its root disk may come",
-            foreign.join(", ")
-        ));
+fn import_verified_seed(
+    incus: &orbit_incus::NodeSystem,
+    target: &orbit_incus::BackupTarget<'_>,
+    path: &Path,
+    seed: &SeedArchive,
+    received: &(String, u64),
+) -> Result<(), String> {
+    if received.0 != seed.sha256 || received.1 != seed.bytes {
+        return Err(
+            "instance.seed_archive_mismatch: the received archive is not the one uploaded".into(),
+        );
     }
-    incus::command(
-        60,
-        &[
-            "incus",
-            "profile",
-            "assign",
-            "--project",
-            project,
-            name,
-            "default",
-        ],
-    )?;
-    // A new ID map from this node's free ranges on the first start.
-    incus::command(
-        60,
-        &[
-            "incus",
-            "config",
-            "unset",
-            "--project",
-            project,
-            name,
-            "volatile.idmap.base",
-            "volatile.idmap.next",
-        ],
-    )?;
-    let mut set = vec![
-        "incus".to_owned(),
-        "config".into(),
-        "set".into(),
-        "--project".into(),
-        project.into(),
-        name.into(),
-    ];
-    set.extend(
-        settings()
-            .into_iter()
-            .map(|(key, value)| format!("{key}={value}")),
-    );
-    let argv: Vec<&str> = set.iter().map(String::as_str).collect();
-    incus::command(60, &argv)?;
+    let file = File::open(path).map_err(|e| format!("open the received seed archive: {e}"))?;
+    incus
+        .import_backup(target, &file)
+        .map_err(|e| format!("instance.seed_archive_import_failed: {}", e.code))
+}
+
+fn deadline() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(MOVE_SECONDS)
+}
+
+/// Rebind a restored default to its node. Keep the archived workspace and clear its old checkout marker.
+pub(super) fn prepare_seed(
+    ctx: &Context,
+    project: &str,
+    name: &str,
+    seed: &SeedArchive,
+    present: &incus::Present,
+) -> Result<(), String> {
+    if let Some(adopted) = present.config.get(orbit_incus::SEED_ARCHIVE_KEY) {
+        return if adopted == &seed.sha256 {
+            Ok(())
+        } else {
+            Err("instance.seed_archive_mismatch: the container belongs to another archive".into())
+        };
+    }
+    if present.status != "Stopped" {
+        return Err("instance.seed_archive_shape: the restored container is not stopped".into());
+    }
     incus::remove_file(
         project,
         name,
         &format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix),
-    )
+    )?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let local = orbit_incus::NodeSystem::new(orbit_incus::DEFAULT_SOCKET, until);
+    if let Err(error) = local.prepare_seed(project, name, &seed.sha256, settings(), until) {
+        if error.code == "instance.seed_archive_shape" {
+            let _ = incus::ensure(project, name, 120, orbit_incus::InstanceState::Absent);
+        }
+        return Err(incus::incus_error(error));
+    }
+    Ok(())
 }
 
 /// Reads object `transfer` from this node's in-bucket through the Gateway's object relay into `file`, at most `limit`
@@ -437,7 +406,12 @@ async fn receive(
 ) -> Result<(String, u64), String> {
     let mut object =
         orbit_proto::object::Reader::new(client.clone(), &ctx.subject_prefix, &ctx.node, transfer);
-    let mut out = File::create(file).map_err(|e| format!("create {}: {e}", file.display()))?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+        .map_err(|e| format!("create {}: {e}", file.display()))?;
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
     while let Some(chunk) = object
@@ -577,26 +551,6 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_archive_brings_only_its_root_disk() {
-        let devices = |v: Value| foreign_devices(v.as_object().unwrap());
-        assert!(
-            devices(json!({"root": {"type": "disk", "path": "/", "pool": "p", "size": "40GiB"}}))
-                .is_empty()
-        );
-        assert_eq!(
-            devices(
-                json!({"root": {"type": "disk", "path": "/"}, "eth0": {"type": "nic"},
-                "orbit-runtime": {"type": "disk", "path": "/opt/orbit-runtime"}})
-            ),
-            vec!["eth0".to_owned(), "orbit-runtime".to_owned()]
-        );
-        assert_eq!(
-            devices(json!({"root": {"type": "disk", "path": "/data"}})),
-            vec!["root".to_owned()]
-        );
-    }
-
-    #[test]
     fn a_seed_archive_is_checked_before_any_work() {
         let ok = SeedArchive {
             name: "seed-archive-0001".into(),
@@ -633,6 +587,84 @@ mod tests {
                 .unwrap_err()
                 .starts_with("params.seed_archive.bytes")
         );
+    }
+
+    #[test]
+    fn a_bad_seed_is_refused_by_typed_import_and_a_digest_mismatch_never_reaches_incus() {
+        use std::{
+            io::{BufRead as _, BufReader},
+            os::unix::net::UnixListener,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("incus.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let path = dir.path().join("archive");
+        let contents = b"invalid backup bytes";
+        fs::write(&path, contents).unwrap();
+        let seed = SeedArchive {
+            name: "test-archive".into(),
+            sha256: format!("{:x}", Sha256::digest(contents)),
+            bytes: contents.len() as u64,
+        };
+        let incus = orbit_incus::NodeSystem::new(
+            &socket,
+            std::time::Instant::now() + std::time::Duration::from_secs(3),
+        );
+        let target = orbit_incus::BackupTarget {
+            project: "orbit",
+            name: "instance-19",
+            pool: "local",
+        };
+        let error =
+            import_verified_seed(&incus, &target, &path, &seed, &("0".repeat(64), seed.bytes))
+                .unwrap_err();
+        assert!(
+            error.starts_with("instance.seed_archive_mismatch"),
+            "{error}"
+        );
+
+        let reply = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut client);
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push(line);
+            }
+            assert_eq!(headers[0], "POST /1.0/instances?project=orbit HTTP/1.0\r\n");
+            assert!(
+                headers.contains(&"X-Incus-pool: local\r\n".into()),
+                "{headers:?}"
+            );
+            assert!(
+                headers.contains(&"X-Incus-name: instance-19\r\n".into()),
+                "{headers:?}"
+            );
+            let mut body = vec![0; contents.len()];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(body, contents);
+            client.write_all(
+                b"HTTP/1.0 400 Bad Request\r\n\r\n{\"type\":\"error\",\"error_code\":400,\"error\":\"malformed\"}",
+            ).unwrap();
+        });
+        let error = import_verified_seed(
+            &incus,
+            &target,
+            &path,
+            &seed,
+            &(seed.sha256.clone(), seed.bytes),
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("instance.seed_archive_import_failed:"),
+            "{error}"
+        );
+        reply.join().unwrap();
     }
 
     #[test]

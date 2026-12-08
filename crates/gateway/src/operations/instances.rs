@@ -476,11 +476,7 @@ pub(crate) fn web(i: &Instance, p: &Project) -> Value {
 
 /// Copies an uploaded seed archive from the Gateway's bucket into `node`'s in-bucket, where only that node reads it
 /// (through the object relay). The upload stays until the create succeeded, so a retry copies it again.
-async fn seed_archive_on_node(
-    state: &AppState,
-    node: &str,
-    archive: Value,
-) -> Result<Value, String> {
+async fn seed_archive_on_node(state: &AppState, node: &str, archive: &Value) -> Result<(), String> {
     let name = archive["name"]
         .as_str()
         .ok_or("seed_archive: no name")?
@@ -488,7 +484,7 @@ async fn seed_archive_on_node(
     crate::objects::hand_over(state, crate::objects::Source::SeedArchives, node, &name)
         .await
         .map_err(|e| format!("instance.seed_archive_missing: {e}"))?;
-    Ok(archive)
+    Ok(())
 }
 
 async fn create_phases(
@@ -527,10 +523,9 @@ async fn create_phases(
                     .await?
                     .map(|t| t.token);
             let conn = conn_params(&i, &p).await?;
-            let seed_archive = match seed_archive {
-                Some(archive) => Some(seed_archive_on_node(state, &i.node, archive).await?),
-                None => None,
-            };
+            if let Some(archive) = &seed_archive {
+                seed_archive_on_node(state, &i.node, archive).await?;
+            }
             let attachments = plan_attachments(state, &i, databases).await?;
             let plan = jobs::plan_instance_processes(&process_target(&i, &p, true).await?).await?;
             let params = json!({
@@ -558,11 +553,6 @@ async fn create_phases(
                     return Err(e);
                 }
             };
-            // The node imported the seed archive: it leaves the node's in-bucket and the Gateway's bucket.
-            if let Some(name) = seed_archive.as_ref().and_then(|a| a["name"].as_str()) {
-                crate::objects::delete(state, crate::objects::Place::In(&i.node), name).await;
-                crate::objects::delete(state, crate::objects::Place::SeedArchives, name).await;
-            }
             let units = &made["started"];
             crate::db::transaction(async |_| jobs::apply_instance_plan(&plan, units).await)
                 .await
@@ -638,7 +628,7 @@ async fn create_phases(
     if route.is_some() {
         phases["route"] = json!({"state": "done", "seconds": secs(t)});
     }
-    Ok(json!({
+    let out = json!({
         "instance_id": i.id,
         "container": container_step["container"],
         "address": container_step["address"],
@@ -655,7 +645,13 @@ async fn create_phases(
         "route": route,
         "phases": phases,
         "seconds": secs(started),
-    }))
+    });
+    // Keep the upload available for retries until the container result and remaining create phases have succeeded.
+    if let Some(name) = seed_archive.as_ref().and_then(|a| a["name"].as_str()) {
+        crate::objects::delete(state, crate::objects::Place::In(&i.node), name).await;
+        crate::objects::delete(state, crate::objects::Place::SeedArchives, name).await;
+    }
+    Ok(out)
 }
 
 /// The databases `instance.create` attaches, read and checked before its order.

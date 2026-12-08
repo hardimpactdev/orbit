@@ -480,14 +480,7 @@ fn checkout(
     // A fresh workspace starts on an unborn placeholder branch: `orbit-git` makes the real branch at its commit and refuses
     // a `HEAD` that already names the wanted branch without one. The placeholder never holds a commit, so it leaves no ref.
     if fresh {
-        as_agent(
-            project,
-            name,
-            WORKSPACE,
-            60,
-            &[],
-            &["git", "init", "--quiet", "--initial-branch", UNBORN],
-        )?;
+        orbit_git::init_worktree(&system, WORKSPACE, UNBORN, &at).map_err(git_error)?;
     }
     let order = match fetched {
         Some(commit) => {

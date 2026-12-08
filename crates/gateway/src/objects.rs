@@ -63,6 +63,25 @@ pub async fn ensure_out_bucket(state: &AppState, node: &str) -> Result<(), Strin
         .map(drop)
 }
 
+/// Stores an upload in the Gateway's seed archive bucket.
+pub(crate) async fn put_seed_archive(
+    state: &AppState,
+    name: &str,
+    data: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<(), String> {
+    let source = seed_archive_bucket(&state.subject_prefix);
+    #[cfg(test)]
+    if let Some(agent) = state.bus.agent() {
+        let bytes = tokio::io::copy(data, &mut tokio::io::sink())
+            .await
+            .map_err(|error| error.to_string())?;
+        agent.object_moved(format!("{source}: {name} ({bytes} bytes)"));
+        return Ok(());
+    }
+    let store = bucket(&state.nats, source).await?;
+    put(&store, name, data).await
+}
+
 /// Stores `data` as object `name` in node `node`'s in-bucket, in chunks the relay answers one by one.
 pub async fn put_for_node(
     state: &AppState,
