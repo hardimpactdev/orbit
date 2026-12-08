@@ -71,7 +71,7 @@ pub use transfer::{transfer_export, transfer_import, transfer_publish_conn, tran
 /// The workspace inside the container.
 const WORKSPACE: &str = instances::WORKSPACE;
 /// `agent`, the workspace's owner, and the group the app account shares the files with.
-const AGENT_UID: u32 = 2750;
+pub(crate) const AGENT_UID: u32 = 2750;
 const APP_GID: u32 = 33;
 
 pub(super) const FLAVOR: Flavor = Flavor::Development;

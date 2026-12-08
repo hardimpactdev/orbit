@@ -3,15 +3,24 @@
 
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::path::Path;
 
 use tokio::net::UnixStream;
 
 /// The peer's cgroup membership, as `/proc/<pid>/cgroup` holds it relative to the agent's cgroup namespace. `None`
 /// when the peer is gone, or when its PID now names another process.
 pub fn cgroup(stream: &UnixStream) -> Option<String> {
+    inspect(stream, |_, proc| {
+        std::fs::read_to_string(proc.join("cgroup")).ok()
+    })
+}
+
+/// Read the peer's procfs data together with its socket UID, checking its identity after the reads.
+pub fn inspect<T>(stream: &UnixStream, read: impl FnOnce(u32, &Path) -> Option<T>) -> Option<T> {
     let pidfd = pidfd(stream).ok()?;
-    let pid = stream.peer_cred().ok()?.pid()?;
-    let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let cred = stream.peer_cred().ok()?;
+    let pid = cred.pid()?;
+    let data = read(cred.uid(), Path::new(&format!("/proc/{pid}")))?;
     // Check the numeric PID still denotes the peer after reading procfs. A reaped peer's fdinfo
     // reports -1, even if Linux has already reused its PID for a process in a different Instance.
     let fdinfo =
@@ -22,7 +31,7 @@ pub fn cgroup(stream: &UnixStream) -> Option<String> {
         .trim()
         .parse::<i32>()
         .ok()?;
-    (pid == peer).then_some(membership)
+    (pid == peer).then_some(data)
 }
 
 /// The top-level cgroup of a membership (`lxc.payload.<project>_<container>` for an Instance container's process).

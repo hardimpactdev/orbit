@@ -202,7 +202,7 @@ async fn the_installed_helpers_request_on_demand_across_freeze_and_wake() {
                     "a frozen guest cannot run a helper"
                 );
                 let calls = &calls;
-                serve_connection(stream, Some(42), |request| async move {
+                serve_connection(stream, 42, |request| async move {
                     assert_eq!(request.instance_id, 42);
                     let number = calls.fetch_add(1, Ordering::SeqCst) + 1;
                     match request.repository_path.as_deref() {

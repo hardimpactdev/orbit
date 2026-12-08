@@ -1,6 +1,17 @@
 //! Serves a node-local Unix socket for development Instance GitHub credentials.
 
-use std::{future::Future, io, sync::Arc, time::Duration};
+use std::{
+    fs::{self, File},
+    future::Future,
+    io,
+    os::{
+        fd::{AsRawFd as _, FromRawFd as _},
+        unix::fs::MetadataExt as _,
+    },
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{
@@ -36,9 +47,13 @@ pub async fn run(
     let cgroup = format!("lxc.payload.{}_instance-", instance::project(&ctx.roles));
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let permit = Arc::clone(&permits).acquire_owned().await?;
         let (stream, _) = listener.accept().await?;
-        let caller = peer_instance(&stream, &cgroup);
+        let Some(caller) = peer_instance(&stream, &cgroup) else {
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            continue;
+        };
         let ctx = Arc::clone(&ctx);
         let key = Arc::clone(&key);
         tokio::spawn(async move {
@@ -50,7 +65,7 @@ pub async fn run(
 
 pub(crate) async fn serve_connection<F: Future<Output = Credential>>(
     stream: UnixStream,
-    caller: Option<u64>,
+    caller: u64,
     relay: impl Fn(wire::Request) -> F,
 ) {
     let service = service_fn(|request| async {
@@ -65,9 +80,46 @@ pub(crate) async fn serve_connection<F: Future<Output = Credential>>(
     .await;
 }
 
-/// The development Instance the peer runs in, by the cgroup the kernel names for it.
+/// The development Instance the peer runs in as its designated agent user.
 fn peer_instance(stream: &UnixStream, cgroup: &str) -> Option<u64> {
-    instance_from_cgroup(&crate::peer::cgroup(stream)?, cgroup)
+    crate::peer::inspect(stream, |uid, proc| {
+        let membership = fs::read_to_string(proc.join("cgroup")).ok()?;
+        let id = instance_from_cgroup(&membership, cgroup)?;
+        let map = container_uid_map(proc)?;
+        agent_peer(uid, &map).then_some(id)
+    })
+}
+
+/// Incus creates the Instance's user namespace directly under the node's. A process in a
+/// nested namespace can choose its own UID mapping, so that namespace cannot identify agent.
+fn container_uid_map(proc: &Path) -> Option<String> {
+    let map = fs::read_to_string(proc.join("uid_map")).ok()?;
+    let namespace = File::open(proc.join("ns/user")).ok()?;
+    // SAFETY: namespace is a live nsfs descriptor and NS_GET_PARENT has no argument.
+    let parent = unsafe { libc::ioctl(namespace.as_raw_fd(), libc::NS_GET_PARENT) };
+    if parent < 0 {
+        return None;
+    }
+    // SAFETY: NS_GET_PARENT returned a fresh descriptor on success.
+    let parent = unsafe { File::from_raw_fd(parent) }.metadata().ok()?;
+    let node = fs::metadata("/proc/self/ns/user").ok()?;
+    (parent.dev() == node.dev() && parent.ino() == node.ino()).then_some(map)
+}
+
+fn agent_peer(uid: u32, map: &str) -> bool {
+    map.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(guest)), Some(Ok(host)), Some(Ok(count)), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        instance::AGENT_UID
+            .checked_sub(guest)
+            .filter(|offset| *offset < count)
+            .and_then(|offset| host.checked_add(offset))
+            == Some(uid)
+    })
 }
 
 fn instance_from_cgroup(membership: &str, cgroup: &str) -> Option<u64> {
@@ -123,7 +175,7 @@ async fn relay(ctx: &Context, key: &SealKey, request: wire::Request) -> Credenti
 }
 
 async fn respond<B, F: Future<Output = Credential>>(
-    caller: Option<u64>,
+    instance_id: u64,
     request: Request<B>,
     relay: impl FnOnce(wire::Request) -> F,
 ) -> Response<Full<Bytes>>
@@ -131,9 +183,6 @@ where
     B: hyper::body::Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let Some(instance_id) = caller else {
-        return response(StatusCode::FORBIDDEN, Bytes::new());
-    };
     let git = match (
         request.method(),
         request.uri().path_and_query().map(|uri| uri.as_str()),
@@ -186,6 +235,16 @@ mod tests {
     async fn an_unrelated_process_is_no_instance() {
         let (server, _peer) = UnixStream::pair().unwrap();
         assert_eq!(peer_instance(&server, "lxc.payload.test-instance-"), None);
+    }
+
+    #[test]
+    fn only_the_mapped_agent_uid_can_request_credentials() {
+        let map = "0 1065536 1000\n1000 2000000 2000\n";
+        assert!(agent_peer(2_001_750, map));
+        assert!(!agent_peer(1_065_569, map), "www-data");
+        assert!(!agent_peer(1_065_536, map), "container root");
+        assert!(!agent_peer(instance::AGENT_UID, map), "unmapped host UID");
+        assert!(!agent_peer(2_001_750, "0 2000000 2750\n"), "no mapping");
     }
 
     #[test]
