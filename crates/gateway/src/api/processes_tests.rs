@@ -1014,3 +1014,48 @@ async fn an_instance_process_update_waits_for_the_instance_deploy(app: Applicati
     assert_eq!(res["data"]["input"]["instance_id"], 5);
     wait(&s, res["data"]["id"].as_str().unwrap()).await;
 }
+
+/// Ported from Orbit's UpdateProcessAction (422 process.option_invalid): updating a preset Process
+/// is refused so `preset` and `preset_version` (and its `/__orbit/vite` Route) can never be stripped.
+#[laravel::test(app = crate::app::testing)]
+async fn process_update_refuses_preset_processes(app: Application) {
+    let s = with_node(&app).await;
+    with_instance().await;
+    let p = db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "n1".into(),
+            instance_id: Some(5),
+            project_process_id: None,
+            name: "vp-dev".into(),
+            runtime: "systemd".into(),
+            spec: json!({
+                "command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort", "--base=/__orbit/vite/"],
+                "preset": "vp-dev",
+                "preset_version": 1,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    db::processes::set_state(p.id, "active", Some("running"), Some("active"), Utc::now())
+        .await
+        .unwrap();
+
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/{}", p.id),
+        Some(json!({"restart_policy": "always"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(code(&res), "process.option_invalid");
+    let kept = db::processes::get_process(p.id).await.unwrap().unwrap();
+    assert_eq!(kept.spec.get("preset"), Some(&json!("vp-dev")));
+    assert_eq!(kept.spec.get("preset_version"), Some(&json!(1)));
+}

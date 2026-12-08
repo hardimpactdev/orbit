@@ -710,6 +710,15 @@ async fn update(
         if let Some(i) = p.instance_id {
             instance_free(i).await?;
         }
+        // Ported from Orbit's UpdateProcessAction::record (line 74-76): preset Processes keep
+        // their preset command and routing identity and cannot be modified through process:update.
+        if p.spec.get("preset").is_some_and(|v| !v.is_null()) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "process.option_invalid",
+                "Preset Processes cannot be updated.",
+            ));
+        }
         if let Some(r) = body.get("runtime")
             && r.as_str() != Some(p.runtime.as_str())
         {
