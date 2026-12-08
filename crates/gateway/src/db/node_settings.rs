@@ -64,6 +64,7 @@ pub async fn rename(old: &str, new: &str) -> Result<()> {
     )?
     .select()
     .await?;
+    realtime::deleted(Record::Node(old)).await?;
     sql("UPDATE nodes SET name = ?2 WHERE name = ?1")?
         .bind(old)
         .bind(new)

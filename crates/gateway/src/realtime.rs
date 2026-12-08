@@ -497,7 +497,7 @@ fn envelope_id(record_id: &str) -> Value {
         .map_or_else(|_| json!(record_id), |n| json!(n))
 }
 
-/// Decodes a trigger-captured snapshot into Orbit's fixed outbound `data` payload, with RFC 3339
+/// Decodes a captured snapshot into Orbit's fixed outbound `data` payload, with RFC 3339
 /// timestamps and computed node liveness/health. Returns `None` if the snapshot is absent or invalid.
 fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value> {
     if kind.ends_with(".deleted") {
@@ -949,6 +949,56 @@ mod tests {
         assert_eq!(node_events[1].1["data"], json!({"name": "dev"}));
     }
 
+    #[laravel::test(app = crate::app::testing)]
+    async fn node_rename_publishes_the_scrubbed_pair_only_after_commit(app: Application) {
+        let s = state(&app).await;
+        fleet(&s).await;
+        db::sql("UPDATE nodes SET wireguard_public_key = 'fixture-node-key' WHERE name = 'dev'")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
+        drain(&s, |_, _| std::future::ready(true)).await;
+
+        let rollback: db::Result<()> = db::transaction(async |_| {
+            db::node_settings::rename("dev", "rolled-back").await?;
+            assert_eq!(drain(&s, |_, _| std::future::ready(true)).await, 0);
+            Err(laravel::Error::msg("roll back the rename"))
+        })
+        .await;
+        assert!(rollback.is_err());
+        assert_eq!(drain(&s, |_, _| std::future::ready(true)).await, 0);
+        assert!(db::get_node("dev").await.unwrap().is_some());
+
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/nodes/dev",
+            Some(json!({"name": "renamed"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(db::get_node("renamed").await.unwrap().is_some());
+        assert!(db::get_node("dev").await.unwrap().is_none());
+
+        let client = Client::default();
+        drain(&s, client.publish()).await;
+        let events: Vec<_> = client
+            .all()
+            .into_iter()
+            .filter(|(subject, _)| subject.starts_with("orbit.events.node."))
+            .collect();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].0, "orbit.events.node.deleted");
+        assert_eq!(events[0].1["id"], "dev");
+        assert_eq!(events[0].1["data"], json!({"name": "dev"}));
+        assert_eq!(events[1].0, "orbit.events.node.updated");
+        assert_eq!(events[1].1["id"], "renamed");
+        assert_eq!(events[1].1["data"]["name"], "renamed");
+        assert!(!events[1].1.to_string().contains("fixture-node-key"));
+        assert!(events[1].1["data"].get("wireguard_public_key").is_none());
+    }
+
     /// The keys of each event type's `data`, as clients read them.
     fn shape(kind: &str) -> Vec<&'static str> {
         let mut keys = match kind {
@@ -1360,6 +1410,28 @@ mod tests {
             .unwrap();
         let event: Value = serde_json::from_slice(&first.payload).expect("not the forged message");
         assert_eq!(event["type"], "node.created");
+        let (status, _) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/nodes/dev",
+            Some(json!({"name": "renamed"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let publisher = tokio::spawn(run(live));
+        for (kind, name) in [("node.deleted", "dev"), ("node.updated", "renamed")] {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.subject.as_str(), format!("orbit.events.{kind}"));
+            let body: Value = serde_json::from_slice(&event.payload).unwrap();
+            assert_eq!(body["id"], name);
+            assert_eq!(body["data"]["name"], name);
+            assert!(body["data"].get("wireguard_public_key").is_none());
+        }
+        publisher.abort();
+        assert!(publisher.await.unwrap_err().is_cancelled());
         server.kill().await.unwrap();
     }
 }
