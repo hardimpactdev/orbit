@@ -580,3 +580,33 @@ async fn tool_calls_keep_the_http_activity_policy_and_request_id(app: Applicatio
         })
     );
 }
+
+#[test]
+fn gateway_release_deploy_mcp_result_exposes_operation_uuid_and_poll_interval() {
+    let op_id = "8e6c2b47-98b5-4a34-9f36-1d82f506253c";
+    let body = json!({
+        "data": {
+            "id": 7,
+            "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outcome": "queued",
+            "phases": {
+                "run": {
+                    "operation_id": op_id,
+                    "status": "queued"
+                }
+            }
+        },
+        "meta": {"request_id": "req-1"}
+    })
+    .to_string();
+    let result = super::api_result(StatusCode::ACCEPTED, body.as_bytes());
+    assert_eq!(result["isError"], false);
+    let parsed: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["operation"]["id"], op_id);
+    assert_eq!(parsed["operation"]["status"], "queued");
+    assert_eq!(parsed["poll"]["tool"], "operation-show");
+    assert_eq!(parsed["poll"]["after_seconds"], 2);
+    assert_eq!(parsed["release"]["id"], 7);
+    assert_eq!(parsed["meta"]["request_id"], "req-1");
+}

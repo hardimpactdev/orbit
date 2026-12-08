@@ -607,12 +607,26 @@ fn api_result(status: StatusCode, body: &[u8]) -> Value {
         return tool_result(text, false);
     };
     if status == StatusCode::ACCEPTED && json["data"].is_object() {
-        let operation = json["data"].take();
-        let after = &operation["poll_after_seconds"];
+        let data = json["data"].take();
+        let (operation, release, after) = if data.get("poll_after_seconds").is_none()
+            && data["phases"]["run"]["operation_id"].is_string()
+        {
+            let op = json!({
+                "id": data["phases"]["run"]["operation_id"],
+                "status": data["outcome"],
+            });
+            (op, Some(data), json!(2))
+        } else {
+            let after = data["poll_after_seconds"].clone();
+            (data, None, after)
+        };
         let mut started = json!({
             "operation": operation,
             "poll": {"tool": "operation-show", "after_seconds": after},
         });
+        if let Some(release) = release {
+            started["release"] = release;
+        }
         if let Some(meta) = json.get("meta") {
             started["meta"] = meta.clone();
         }
