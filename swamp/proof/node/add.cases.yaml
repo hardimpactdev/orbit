@@ -98,21 +98,19 @@ cases:
     exclusive: true
     covers: [main, succeeded]
     timeout: 300
-    summary: Removing and re-enrolling app-prod via POST /api/v1/nodes runs node.add over SSH and the node reports online via NATS heartbeat.
+    summary: Re-enrolling app-prod after offline removal runs node.add over SSH and the node reports online via NATS heartbeat.
     setup:
       - node_enroll: {nodes: [app-prod]}
+      - node_sh: {on: app-prod, cmd: "systemctl stop orbit-agent.service"}
       - api:
           method: DELETE
           path: nodes/app-prod
-          body: {force: true}
+          body: {force: true, offline: true}
           operation_seconds: 180
           expect:
             status: 202
             operation:
               - {path: status, equals: succeeded}
-      - node_sh:
-          on: app-prod
-          cmd: "for i in $(seq 1 30); do systemctl is-active --quiet orbit-agent.service || systemctl is-active --quiet orbit-agent-remove.service || exit 0; sleep 0.5; done; exit 1"
       - node_sh:
           on: app-prod
           cmd: "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'"
