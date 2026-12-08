@@ -199,9 +199,10 @@ class CapacityFaultTest(unittest.TestCase):
         from step_ops import production
         gib = 1024 ** 3
         for available in (4 * gib, 25 * gib, 60 * gib):
-            held = production.capacity_fault_bytes(available)
-            self.assertGreater(2 * held + gib, available - held)
-            self.assertLess(held, available)
+            live, node = production.capacity_fault_bytes(available)
+            self.assertGreater(2 * live + gib, available - live - node)
+            self.assertLessEqual(live, production.CAPACITY_FAULT_LIVE_MAX)
+            self.assertGreater(available - live - node, 0)
 
 if __name__ == '__main__':
     unittest.main()

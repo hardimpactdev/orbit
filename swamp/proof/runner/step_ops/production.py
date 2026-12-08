@@ -552,15 +552,24 @@ def prod_release_facts(run, args):
 
 
 CAPACITY_FAULT_FILE = '/dev/shm/proof-capacity-fault'
+GIB = 1024 ** 3
+# A release container's memory limit is 8 GiB; what live holds stays well under it.
+CAPACITY_FAULT_LIVE_MAX = 6 * GIB
 
 
 def capacity_fault_bytes(mem_available):
-    """Memory the live release must really hold so a deploy needs more than app-prod has left.
+    """What the live release and app-prod itself hold so a deploy needs more memory than the node has left.
 
-    A deploy needs twice what a release holds plus 1 GiB, out of what the node has left once live holds its share:
-    2h + 1 GiB > available - h when h > (available - 1 GiB) / 3. A third of what is available plus 2 GiB clears it.
+    A deploy needs twice what live holds plus 1 GiB (h). Live holds h; app-prod holds y beside it, so what is left is
+    available - h - y. With y = available - 3h + 1 GiB, that is 2h - 1 GiB, 2 GiB short of the need.
     """
-    return mem_available // 3 + 2 * 1024 ** 3
+    live = min(CAPACITY_FAULT_LIVE_MAX, mem_available // 4)
+    node = max(0, mem_available - 3 * live + GIB)
+    return live, node
+
+
+def _fill(path, size):
+    return ['dd', 'if=/dev/zero', f'of={path}', 'bs=1M', f'count={size // 1024 ** 2}', 'status=none']
 
 
 @registry.step(
@@ -572,15 +581,17 @@ def capacity_fault_bytes(mem_available):
     names_node=True,
 )
 def prod_capacity_fault(run, args):
-    """Make the live release really hold memory (a tmpfs file in its /dev/shm), or free it again.
+    """Make the live release and app-prod really hold memory (tmpfs files in /dev/shm), or free it again.
 
-    The Gateway's capacity check counts what release containers hold, not their configured limits, so the fault is
-    real resident memory, sized from app-prod's MemAvailable.
+    The Gateway's capacity check counts what release containers hold and what the node has available, not configured
+    limits, so the fault is real resident memory, sized from app-prod's MemAvailable.
     """
     node = str(args.get('on', 'app-prod'))
     inst_id = str(args['instance_id'])
     cname = f"instance-{inst_id}-{_short(args['live_commit'])}"
-    remove = shlex.join(['incus', 'exec', '--project', RELEASES_PROJECT, cname, '--', 'rm', '-f', CAPACITY_FAULT_FILE])
+    in_live = ['incus', 'exec', '--project', RELEASES_PROJECT, cname, '--']
+    remove = (shlex.join(in_live + ['rm', '-f', CAPACITY_FAULT_FILE]) + ' 2>/dev/null; '
+              + shlex.join(['rm', '-f', CAPACITY_FAULT_FILE]))
     if str(args.get('action', 'plant')) == 'restore':
         done = run.fleet.sh(node, remove, timeout=60)
         if done.returncode != 0:
@@ -588,16 +599,15 @@ def prod_capacity_fault(run, args):
         return []
     done = run.fleet.sh(node, "awk '/^MemAvailable:/ { print $2 * 1024 }' /proc/meminfo", timeout=30)
     try:
-        hold = capacity_fault_bytes(int(done.stdout.strip()))
+        live, held = capacity_fault_bytes(int(done.stdout.strip()))
     except ValueError:
         return [f'prod_capacity_fault {node}: cannot read MemAvailable: {done.stderr.strip()[-200:]}']
-    mib = hold // 1024 ** 2
-    fill = shlex.join(['incus', 'exec', '--project', RELEASES_PROJECT, cname, '--',
-                       'dd', 'if=/dev/zero', f'of={CAPACITY_FAULT_FILE}', 'bs=1M', f'count={mib}', 'status=none'])
-    run.background.append(fleet_module.Background(run.fleet, node, remove + ' 2>/dev/null || true'))
-    done = run.fleet.sh(node, fill, timeout=600)
-    if done.returncode != 0:
-        return [f'prod_capacity_fault plant {cname} ({mib} MiB): {done.stderr.strip()[-200:]}']
+    run.background.append(fleet_module.Background(run.fleet, node, remove))
+    for where, argv, size in (('live', in_live + _fill(CAPACITY_FAULT_FILE, live), live),
+                              (node, _fill(CAPACITY_FAULT_FILE, held), held)):
+        done = run.fleet.sh(node, shlex.join(argv), timeout=600)
+        if done.returncode != 0:
+            return [f'prod_capacity_fault plant {where} {size // 1024 ** 2} MiB (exit {done.returncode}): {done.stderr.strip()[-200:]}']
     return []
 
 
