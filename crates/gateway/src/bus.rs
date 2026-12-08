@@ -358,6 +358,7 @@ pub mod fake {
     use orbit_proto::seal::SealKey;
     use orbit_proto::{ActionResult, Order};
     use serde_json::Value;
+    use tokio::sync::Notify;
 
     /// One order as it travelled on the wire before the agent opened it.
     #[derive(Debug, Clone)]
@@ -393,6 +394,7 @@ pub mod fake {
         runs: Mutex<Vec<Run>>,
         resent: Mutex<Vec<String>>,
         pending: Mutex<Vec<(String, super::Receipt)>>,
+        receipt_held: Notify,
         /// Each object the Gateway moved between buckets, as `<from> -> <to>: <name>` ([`crate::objects`]).
         objects: Mutex<Vec<String>>,
     }
@@ -424,6 +426,7 @@ pub mod fake {
                 runs: Mutex::default(),
                 resent: Mutex::default(),
                 pending: Mutex::default(),
+                receipt_held: Notify::new(),
                 objects: Mutex::default(),
             })
         }
@@ -488,6 +491,16 @@ pub mod fake {
         /// Drains receipts held while [`hold`] was set.
         pub(super) fn drain_pending(&self) -> Vec<(String, super::Receipt)> {
             std::mem::take(&mut *self.pending.lock().unwrap())
+        }
+
+        /// Waits for the fake agent to hold a receipt before a test releases it.
+        pub async fn wait_for_held_receipt(&self) {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.receipt_held.notified(),
+            )
+            .await
+            .expect("the fake agent received and held the order");
         }
 
         /// Number of receipts currently waiting to be released.
@@ -596,6 +609,7 @@ pub mod fake {
                         result,
                     },
                 ));
+                self.receipt_held.notify_one();
                 None
             } else {
                 Some(result)

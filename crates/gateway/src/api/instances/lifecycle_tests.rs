@@ -93,12 +93,26 @@ async fn operations_of(kind: &str) -> Vec<db::OperationSummary> {
         .collect()
 }
 
-#[laravel::test(app = crate::app::testing)]
+fn transfer_admission_app() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new(|_, _| Err("transfer test".into()));
+        agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
+        state.bus = std::sync::Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = transfer_admission_app)]
 async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
     let s = state(&app).await;
     dev_node("a", "10.9.0.5", true).await;
     dev_node("b", "10.9.0.6", true).await;
     dev_node("off", "10.9.0.7", false).await;
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key("a", &agent.seal_key("a"))
+        .await
+        .unwrap();
     db::insert_node("db", "h", &["database".into()], Utc::now())
         .await
         .unwrap();
@@ -142,10 +156,13 @@ async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
     // The Conn Server moves with it: a free port on the destination, its source port kept for a rollback.
     assert_eq!(input["conn_from"], 3800);
     assert_eq!(input["conn_to"], 3801);
-    // One transfer at a time.
-    let (status, res) = post(&s, &uri, Some(json!({"node": "b"}))).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(code(&res), "instance.lifecycle_busy");
+    agent.wait_for_held_receipt().await;
+    // The first export receipt is held, so the Operation still owns the Instance.
+    let (status, busy) = post(&s, &uri, Some(json!({"node": "b"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+    assert_eq!(code(&busy), "instance.lifecycle_busy");
+    s.bus.release_held();
+    super::tests::settle(&s, &res["data"]).await;
 }
 
 #[laravel::test(app = crate::app::testing)]

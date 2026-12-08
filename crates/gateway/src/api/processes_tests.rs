@@ -229,16 +229,37 @@ async fn the_fleet_list_filters_by_node_and_show_returns_one(app: Application) {
     }
 }
 
-#[laravel::test(app = crate::app::testing)]
+fn busy_process_app() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Err("process test".into()));
+        agent.hold_kind(orbit_proto::action::PROCESS_CREATE);
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = busy_process_app)]
 async fn controls_refuse_a_busy_process_and_follow_the_outcome(app: Application) {
     let s = with_node(&app).await;
-    let (_, b) = call(&s, Method::POST, P, Some(body())).await;
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key("n1", &agent.seal_key("n1"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("n1", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let (status, b) = call(&s, Method::POST, P, Some(body())).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{b}");
     let id = b["data"]["input"]["process"].as_i64().unwrap();
+    agent.wait_for_held_receipt().await;
     // While process.create runs, the Process is busy.
     let (status, res) = call(&s, Method::POST, &format!("{P}/{id}/stop"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(code(&res), "operation.target_busy");
-    wait(&s, b["data"]["id"].as_str().unwrap()).await;
+    s.bus.release_held();
+    let done = wait(&s, b["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed");
 
     for verb in ["start", "stop", "restart"] {
         let (status, res) = call(&s, Method::POST, &format!("{P}/{id}/{verb}"), None).await;
