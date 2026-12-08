@@ -23,7 +23,7 @@ use crate::{Failure, DEFAULT_SOCKET};
 /// The Node's own Incus, behind its default socket or the one a test names.
 #[derive(Debug, Clone)]
 pub struct Local {
-    server: NodeSystem,
+    pub(crate) server: NodeSystem,
 }
 
 /// One command for [`Local::exec`]: its fixed argv, the numeric account and folder it runs with in the instance, what goes to

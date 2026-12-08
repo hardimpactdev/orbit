@@ -383,57 +383,21 @@ pub fn pull_file(
     name: &str,
     path: &str,
 ) -> Result<Option<(Vec<u8>, Owner)>, String> {
-    // `file.read` answers at most 32 KiB per range, each with the whole file's digest: the ranges join while it holds.
-    const RANGE: u64 = 32 * 1024;
-    let system = orbit_host::NodeSystem::new();
     let mut bytes = Vec::new();
-    let mut digest: Option<String> = None;
-    loop {
-        let read = orbit_host::file_read(
-            &system,
-            &json!({"at": {"instance": {"project": project, "name": name}}, "path": path,
-                "content": {"offset": bytes.len(), "length": RANGE}}),
+    let path = orbit_incus::FilePath::new(project, name, path).map_err(incus_error)?;
+    let owner = orbit_incus::Local::default()
+        .get_file(path, &mut bytes, after(30))
+        .map_err(incus_error)?;
+    Ok(owner.map(|owner| {
+        (
+            bytes,
+            Owner {
+                uid: owner.uid,
+                gid: owner.gid,
+                mode: format!("{:04o}", owner.mode),
+            },
         )
-        .map_err(host_error)?;
-        let read = serde_json::to_value(read).map_err(|e| e.to_string())?;
-        if read["state"] == "absent" {
-            return Ok(None);
-        }
-        if read["type"] != "file" {
-            return Err(format!("{path} is not a plain file"));
-        }
-        let sha = read["sha256"].as_str().unwrap_or_default().to_owned();
-        if digest.as_ref().is_some_and(|d| *d != sha) {
-            return Err(format!("{path} changed while it was read"));
-        }
-        digest = Some(sha);
-        let chunk = read["content"]["base64"]
-            .as_str()
-            .map(|b| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b))
-            .transpose()
-            .map_err(|e| format!("{path}: {e}"))?
-            .unwrap_or_default();
-        let done = chunk.len() < usize::try_from(RANGE).unwrap_or(usize::MAX);
-        bytes.extend(chunk);
-        if done
-            || read["size"]
-                .as_u64()
-                .is_some_and(|s| bytes.len() as u64 >= s)
-        {
-            let owner = Owner {
-                uid: read["uid"]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0),
-                gid: read["gid"]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0),
-                mode: read["mode"].as_str().unwrap_or("0644").to_owned(),
-            };
-            return Ok(Some((bytes, owner)));
-        }
-    }
+    }))
 }
 
 /// Converges the container with `orbit_incus::instance_ensure` (`state`, and any of `source`, `unshift`, `force`).

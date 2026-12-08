@@ -485,3 +485,89 @@ fn query_optional_treats_only_404_as_missing() {
         .expect_err("500 must fail");
     assert_eq!(err.code, API_FAILED);
 }
+
+#[test]
+fn a_large_file_streams_once_in_each_direction() {
+    use crate::{FileOwner, FilePath};
+
+    let temp = tempfile::tempdir().expect("a socket directory");
+    let socket = temp.path().join("files.sock");
+    let listener = UnixListener::bind(&socket).expect("an Incus socket");
+    let bytes = (0_u8..=255)
+        .cycle()
+        .take(128 * 1024 + 19)
+        .collect::<Vec<_>>();
+    let len = bytes.len();
+    let serve = thread::spawn(move || {
+        let mut uploaded = Vec::new();
+        for method in ["POST", "GET"] {
+            let (mut client, _) = listener.accept().expect("one request");
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("a read timeout");
+            let mut reader = BufReader::new(&mut client);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("the request line");
+            assert_eq!(line, format!("{method} /1.0/instances/demo/files?project=orbit-dev&path=%2Fsrv%2Fa%20b HTTP/1.0\r\n"));
+            let mut headers = Vec::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).expect("a header"), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push(line.clone());
+            }
+            if method == "POST" {
+                assert!(
+                    headers.contains(&format!("Content-Length: {len}\r\n")),
+                    "upload length"
+                );
+                for header in [
+                    "X-Incus-type: file",
+                    "X-Incus-uid: 1000",
+                    "X-Incus-gid: 1001",
+                    "X-Incus-mode: 0640",
+                ] {
+                    assert!(
+                        headers.contains(&format!("{header}\r\n")),
+                        "missing {header}"
+                    );
+                }
+                reader
+                    .take(len as u64)
+                    .read_to_end(&mut uploaded)
+                    .expect("file upload");
+                client
+                    .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .expect("upload response");
+            } else {
+                write!(client, "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 1000\r\nX-Incus-gid: 1001\r\nX-Incus-mode: 0640\r\nContent-Length: {}\r\n\r\n", uploaded.len()).expect("download headers");
+                client.write_all(&uploaded).expect("file download");
+            }
+        }
+        uploaded
+    });
+    let local = Local::at(socket.to_str().expect("UTF-8 socket"));
+    let path = FilePath::new("orbit-dev", "demo", "/srv/a b").expect("a guest file");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let owner = FileOwner {
+        uid: 1000,
+        gid: 1001,
+        mode: 0o640,
+    };
+    local
+        .put_file(path, owner, len as u64, bytes.as_slice(), deadline)
+        .expect("one upload");
+    let mut downloaded = Vec::new();
+    let read = local
+        .get_file(path, &mut downloaded, deadline)
+        .expect("one download");
+    assert_eq!(read, Some(owner), "the file owner");
+    assert_eq!(
+        serve.join().expect("the fake Incus"),
+        bytes,
+        "uploaded bytes"
+    );
+    assert_eq!(downloaded, bytes, "downloaded bytes");
+}

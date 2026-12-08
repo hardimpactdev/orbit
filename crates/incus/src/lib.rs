@@ -34,6 +34,7 @@ mod exec;
 mod exec_tests;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
+mod files;
 mod image;
 mod instance;
 mod local;
@@ -71,6 +72,7 @@ pub use config::config_ensure;
 pub use create::instance_create;
 pub use device::{device_bind_guarded, device_ensure};
 pub use exec::{plain_path, Executed, Inner, Session};
+pub use files::{FileOwner, FilePath};
 pub use image::{image_read, Image};
 pub use instance::instance_ensure;
 pub use local::{Local, LocalCommand};
