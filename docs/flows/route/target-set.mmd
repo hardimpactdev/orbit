@@ -51,18 +51,17 @@ sequenceDiagram
       alt every step succeeds
         N-->>A: Traffic cut over
         A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · ok
-        Note over GW: Save target, Instance domain, and APP_URL
         GW->>A: Write APP_URL<br/>instance.sync_environment (development) · instance.release_environment (production live release)
         A->>N: Write APP_URL to the new Instance's .env
-        %%> Result:
-        %%> - updates `routes.instance_id`, records the Route's `domain` and `APP_URL=https://{domain}` on the new Instance, writes `APP_URL` to its `.env` (`app_url_written`), and marks `route.target_set` as `succeeded` with `changed: true`
-        %%> - if writing `APP_URL` fails (`route.app_url_failed`), restores the previous Route target and the new Instance's previous `domain` and `APP_URL`, and re-converges Caddy via `&lt;op&gt;.route.caddy-converge.rollback`, then writes the restored `APP_URL` back to `.env`, or removes the line the forward write added when the Instance stored none
-        opt an active, awake development Instance
+        %%> What it does:
+        %%> - if writing `APP_URL` fails (`route.app_url_failed`), re-converges Caddy with the previous target via `&lt;op&gt;.route.caddy-converge.rollback`, then writes the restored `APP_URL` back to `.env`, or removes the line the forward write added when the Instance stored none
+        opt an active development Instance
           GW->>A: instance.dev_env order<br/>domain · dev_servers
-          A->>N: Rewrite /etc/orbit/instance.env<br/>cycle running vite or vp-dev
-          %%> - the container's `APP_URL` and `ORBIT_DEV_SERVER_ORIGIN` follow the new domain; no unit is rendered again
-          %%> - a sleeping Instance gets the file on its next wake
+          A->>N: Apply or save the domain<br/>instance.env
+          %%> - the node applies the domain to `instance.env` and cycles running dev servers on an awake Instance
+          %%> - the node saves the domain of a sleeping Instance for its next wake
         end
+        Note over GW: Commit target and Instance changes<br/>changed: true · succeeded
       else a step fails
         N--xA: Converge failed
         A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts

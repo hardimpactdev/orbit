@@ -35,9 +35,9 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
-    Note over GW: Record new domain and publication<br/>and Instance domain if own Route
+    Note over GW: Reserve the requested domain
     %%> What it does:
-    %%> - writes the new `domain` and `publication` in SQLite (and updates the Instance's `domain` when the Route is its own Route); previous values are kept in the Operation input so a failed render restores them; the previous domain stays reserved until the Operation ends
+    %%> - the Route keeps its current domain while the Operation reserves the requested name
     %% deviation: whole-action route.caddy_converge order on NATS JetStream (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) replace Swamp, Ansible, cfgmgmt, per-site CSR signing (operation:direct:certificate-sign), and separate old-site withdrawal (one load of the whole configuration drops the old domain)
       GW->>A: Order route.caddy_converge<br/>&lt;op&gt;.route.caddy-converge.forward on orbit.agent.{node}.orders
     %%> What it does:
@@ -53,27 +53,26 @@ sequenceDiagram
       N-->>A: Configuration applied
       A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · route · caddy
       opt a new domain on a Route that serves an Instance
-        Note over GW: Store APP_URL=https://{domain}
         GW->>A: Write APP_URL<br/>instance.sync_environment (development) · instance.release_environment (production live release)
         A->>N: Write APP_URL to the Instance's .env
         %%> What it does:
-        %%> - stores `APP_URL=https://{domain}` with the new domain, then writes it: the line on an active, awake development Instance, or the whole `.env` of a production Instance's live release
-        %%> - skipped when the Instance is asleep, not active, or has no live release (`app_url_written: false`); its next deploy or `env:sync` writes the stored value
-        %%> - a failed write restores the Route, the Instance's `domain` and the `APP_URL` it stored before (saved with the forward record), renders the old domain again, and fails the Operation (`route.app_url_failed`)
-        opt an active, awake development Instance
+        %%> - writes the `APP_URL=https://{domain}` line on an awake development Instance or renders the whole `.env` of a live production release
+        %%> - reports `app_url_written: false` when the Instance is asleep, inactive, or has no live release
+        %%> - a failed write restores the stored environment on the node, renders the old domain again, and fails the Operation (`route.app_url_failed`)
+        opt an active development Instance
           GW->>A: instance.dev_env order<br/>domain · dev_servers
-          A->>N: Rewrite /etc/orbit/instance.env<br/>cycle running vite or vp-dev
-          %%> - the container's `APP_URL` and `ORBIT_DEV_SERVER_ORIGIN` follow the new domain; no unit is rendered again
-          %%> - a sleeping Instance gets the file on its next wake
+          A->>N: Apply or save the domain<br/>instance.env
+          %%> - the node applies the domain to `instance.env` and cycles running dev servers on an awake Instance
+          %%> - the node saves the domain of a sleeping Instance for its next wake
         end
       end
-      Note over GW: Mark Operation succeeded<br/>Route keeps new values
+      Note over GW: Commit Route and Instance changes<br/>Operation succeeded
     else converge fails or times out
       N--xA: Caddy refused the configuration
       A--xGW: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
-      Note over GW: Restore previous Route and Instance values<br/>Operation failed
+      Note over GW: Keep previous Route and Instance values<br/>Operation failed
       %%> Result:
-      %%> - restores the Route's previous `domain` and `publication` (and Instance `domain`) in SQLite; a refused configuration leaves Caddy serving its previous one
+      %%> - keeps the previous recorded Route and Instance values. If Caddy refuses the new configuration, it keeps serving the previous one
     end
     loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
