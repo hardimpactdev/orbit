@@ -210,6 +210,41 @@ fn config_ensure_pairs(
         .map_err(incus::incus_error)
 }
 
+/// Ensures the preparation container exists, holds its release identity keys (`boot.autostart`, `target`, `role`,
+/// `operation`), and mounts the Instance's shared custom volume at `/srv/shared`. Runs config and device ensure on
+/// every wake so a retry after a partial create never runs preparation without its role config or shared volume.
+fn ensure_preparation_container(
+    socket: Option<&str>,
+    project: &str,
+    pool: &str,
+    id: u64,
+    op: &str,
+    create_missing: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let prep = prep_name(id);
+    let read = orbit_incus::instance_read(&with_socket(
+        json!({"project": project, "name": prep, "timeout_seconds": 30}),
+        socket,
+    ))
+    .map_err(incus::incus_error)?;
+    if matches!(read, orbit_incus::InstanceRead::Absent) {
+        create_missing()?;
+    }
+    let target = format!("instance-{id}");
+    config_ensure_pairs(
+        socket,
+        project,
+        &prep,
+        &[
+            ("boot.autostart", "false"),
+            (&format!("{KEY}target"), &target),
+            (&format!("{KEY}role"), "prepare"),
+            (&format!("{KEY}operation"), op),
+        ],
+    )?;
+    attach_shared(socket, project, &prep, pool, &volume_name(id))
+}
+
 /// Attaches the Instance's shared custom volume at `/srv/shared` through [`orbit_incus::device_ensure`].
 fn attach_shared(
     socket: Option<&str>,
@@ -1040,26 +1075,10 @@ impl Releases for Node<'_> {
     fn wake_preparation(&mut self) -> Result<(), String> {
         let prep = self.prep();
         let op = self.operation()?;
-        let target = format!("instance-{}", self.id);
-        if self.status(&prep)?.is_none() {
-            create_from_image(self.s(), FLAVOR, &prep, &json!({}))?;
-        }
-        self.config_set(
-            &prep,
-            &[
-                ("boot.autostart", "false"),
-                (&format!("{KEY}target"), &target),
-                (&format!("{KEY}role"), "prepare"),
-                (&format!("{KEY}operation"), op),
-            ],
-        )?;
-        attach_shared(
-            None,
-            &self.project,
-            &prep,
-            &instances::pool(self.s(), FLAVOR),
-            &volume_name(self.id),
-        )?;
+        let pool = instances::pool(self.s(), FLAVOR);
+        ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
+            create_from_image(self.s(), FLAVOR, &prep, &json!({})).map(drop)
+        })?;
         start_container(&self.project, &prep, None)
     }
 
@@ -2045,6 +2064,78 @@ mod tests {
         assert_eq!(
             fake.calls().iter().filter(|c| c.method == "PATCH").count(),
             1
+        );
+    }
+
+    #[test]
+    fn wake_preparation_recovers_missing_role_config_and_shared_device_on_existing_container() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        // Simulate a partial create where create_from_image succeeded before an agent restart or failed device attach.
+        fake.insert_instance(
+            "orbit-releases",
+            "prepare-instance-4",
+            json!({
+                "name": "prepare-instance-4",
+                "status": "Stopped",
+                "config": {"volatile.uuid": "keep"},
+                "devices": {},
+                "expanded_config": {},
+                "expanded_devices": {},
+            }),
+        );
+        ensure_preparation_container(
+            Some(&socket),
+            "orbit-releases",
+            "orbit-releases",
+            4,
+            "op-retry",
+            || panic!("container already exists; must not recreate"),
+        )
+        .expect("recover partial preparation create");
+        let doc = fake.doc("orbit-releases", "prepare-instance-4").unwrap();
+        assert_eq!(doc["config"]["boot.autostart"], "false");
+        assert_eq!(doc["config"]["user.orbit.release.target"], "instance-4");
+        assert_eq!(doc["config"]["user.orbit.release.role"], "prepare");
+        assert_eq!(doc["config"]["user.orbit.release.operation"], "op-retry");
+        assert_eq!(doc["config"]["volatile.uuid"], "keep");
+        assert_eq!(
+            doc["devices"]["shared"],
+            json!({"type": "disk", "pool": "orbit-releases", "source": "instance-4-shared", "path": "/srv/shared"})
+        );
+        // Repeating with the same operation makes no writes.
+        let writes_before = fake.calls().iter().filter(|c| c.method != "GET").count();
+        ensure_preparation_container(
+            Some(&socket),
+            "orbit-releases",
+            "orbit-releases",
+            4,
+            "op-retry",
+            || panic!("must not recreate"),
+        )
+        .expect("idempotent repeat");
+        assert_eq!(
+            fake.calls().iter().filter(|c| c.method != "GET").count(),
+            writes_before
+        );
+        // A new operation only patches config; shared device stays untouched.
+        ensure_preparation_container(
+            Some(&socket),
+            "orbit-releases",
+            "orbit-releases",
+            4,
+            "op-2",
+            || panic!("must not recreate"),
+        )
+        .expect("next op");
+        assert_eq!(
+            fake.calls().iter().filter(|c| c.method == "PUT").count(),
+            1,
+            "shared device already attached"
+        );
+        assert_eq!(
+            fake.doc("orbit-releases", "prepare-instance-4").unwrap()["config"]["user.orbit.release.operation"],
+            "op-2"
         );
     }
 
