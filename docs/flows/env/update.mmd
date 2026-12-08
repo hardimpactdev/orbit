@@ -18,7 +18,7 @@ sequenceDiagram
   %% not built yet: {{instance.domain}} and {{instance.environment}} placeholder expansion in stored env values
   Note over G: Check token, guards, and validation<br/>Authorization · key · value · state
   %%> Validation:
-  %%> - verifies bearer token (`401 unauthorized`), Instance lookup (`404 not_found`), body shape (`422 validation_failed`), and whole-configuration rules (`422 env.configuration_invalid`: key format, max 1024 keys, max 64 KiB single-line value, max 1 MiB file size)
+  %%> - verifies bearer token (`401 unauthorized`), Instance lookup (`404 not_found`), body shape (`422 validation.failed`), and whole-configuration rules (`422 env.configuration_invalid`: key format, max 1024 keys, max 64 KiB single-line value, max 1 MiB file size)
   %%> - refuses when another sync or lifecycle Operation holds the Instance (`409 instance.lifecycle_busy`), a dev Instance is stopped (`409 process.target_inactive`), or the serving node is offline (`409 node.offline`)
   alt allowed
     %% deviation: starts instance.sync_environment Operation immediately (202 Accepted) instead of returning 200 OK without node contact — env:update applies the updated key at once

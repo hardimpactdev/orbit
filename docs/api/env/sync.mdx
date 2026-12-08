@@ -69,5 +69,5 @@ Optional JSON body. Unknown fields are rejected with `422`.
 | `409` | `env.configuration_missing` | The development Instance stores no environment variables to write. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle, attachment, or environment sync Operation holds this Instance (or a production Instance is not `active`). |
 | `409` | `process.target_inactive` | The production Instance has no live release yet. |
-| `422` | `validation_failed` | Invalid JSON body, non-boolean `force`, or unknown fields. |
+| `422` | `validation.failed` | Invalid JSON body, non-boolean `force`, or unknown fields. |
 | `500` | `internal` | Internal database error. |

@@ -11,7 +11,7 @@ description: "Store one encrypted environment variable for an Instance and write
 - **Validation**:
   - `instance`: Numeric Instance ID.
   - `key`: environment variable name starting with an ASCII letter or `_` followed by ASCII letters, digits, or `_`, 1 to 255 characters.
-  - `value`: required single-line JSON string (no `\0`, `\n`, or `\r`), at most 65,536 bytes. Unknown fields are rejected with `422 validation_failed`. The whole configuration is capped at 1,024 keys and 1 MiB rendered file size; violations fail with `422` (`env.configuration_invalid`). Values are stored verbatim; placeholder expansion (`{{instance.domain}}`, `{{instance.environment}}`) is being built.
+  - `value`: required single-line JSON string (no `\0`, `\n`, or `\r`), at most 65,536 bytes. Unknown fields are rejected with `422 validation.failed`. The whole configuration is capped at 1,024 keys and 1 MiB rendered file size; violations fail with `422` (`env.configuration_invalid`). Values are stored verbatim; placeholder expansion (`{{instance.domain}}`, `{{instance.environment}}`) is being built.
 - **Execution (`env.sync` on production, `instance.sync_environment` on development)**:
   1. Verifies the Instance exists, is active with no other lifecycle or environment sync Operation holding it, and, for a development Instance, has an online serving node (`409 env.owner_unavailable`). A production Instance needs no live release: before its first release the value is only stored.
   2. Stores the key encrypted in the Gateway database, starts an Operation (`env.sync` on production Instances; `instance.sync_environment` on development Instances), and returns HTTP `202 Accepted`.
@@ -49,6 +49,6 @@ description: "Store one encrypted environment variable for an Instance and write
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `env.owner_unavailable` | The development Instance is not `active`, or its serving node is offline. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle, attachment, or environment sync Operation is running for this Instance (or a production Instance is not `active`). |
-| `422` | `validation_failed` | `value` is missing or not a string, or the body holds unknown fields. |
+| `422` | `validation.failed` | `value` is missing or not a string, or the body holds unknown fields. |
 | `422` | `env.configuration_invalid` | `{key}` or `value` breaks an environment variable rule (invalid key, newline/NUL, size, or file limit). |
 | `500` | `internal` | Internal database error. |
