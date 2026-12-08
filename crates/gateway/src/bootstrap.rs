@@ -90,6 +90,8 @@ pub struct Settings {
     pub prefix: String,
     /// The NATS URL agents connect to.
     pub agent_nats_url: String,
+    /// Gateway transport ports used before a node receives its first firewall order.
+    pub firewall_ports: orbit_proto::firewall::TransportPorts,
     pub subject_prefix: String,
     /// The folder of SSH keys a request may name.
     pub key_dir: PathBuf,
@@ -335,8 +337,10 @@ append_key() {
 /// NATS seed and the agent binary arrive on stdin when it asks for them.
 pub fn script(s: &Script) -> String {
     let p = &s.settings.prefix;
+    let firewall_ports =
+        serde_json::to_string(&s.settings.firewall_ports).expect("transport ports serialize");
     let mut env = format!(
-        "ORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service",
+        "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service",
         s.settings.agent_nats_url, s.target.name, s.settings.subject_prefix,
     );
     if let Some(proxy) = &s.target.instance_proxy {
@@ -524,6 +528,7 @@ mod tests {
         Settings {
             prefix: "orbit-omega".into(),
             agent_nats_url: "nats://10.232.2.11:4222".into(),
+            firewall_ports: crate::firewall::GatewayPorts::default().transport(),
             subject_prefix: "omega".into(),
             key_dir: "/etc/orbit/ssh".into(),
         }
@@ -607,6 +612,9 @@ mod tests {
         assert!(s.contains("EnvironmentFile=/etc/orbit-omega/agent.env"));
         assert!(s.contains(
             "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=omega\nORBIT_NATS_CREDENTIALS=/etc/orbit-omega/nats.nkey\nORBIT_NAME_PREFIX=orbit-omega\nORBIT_AGENT_UNIT=orbit-omega-agent.service'"
+        ));
+        assert!(s.contains(
+            r#"ORBIT_FIREWALL_PORTS='\''{"nats":4222,"agent_nats":4222,"wireguard":51820}'\''"#
         ));
         assert!(s.contains(
             r#"put "/var/lib/$p/agent/role-settings.json" 0600 '{"caddy_http_port":8080,"caddy_https_port":8443}'"#

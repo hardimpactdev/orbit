@@ -5,11 +5,12 @@
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    ActivityReply, DatabaseQuery, DatabaseSchema, DatabaseTables, Handler, InstanceActivity,
-    ProcessLogs, ProcessLogsReply, QueryRows, SchemaTables, TableNames, ToolScan, ToolScanReply,
+    ActivityReply, DatabaseQuery, DatabaseSchema, DatabaseTables, FirewallList, Handler,
+    InstanceActivity, ProcessLogs, ProcessLogsReply, QueryRows, SchemaTables, TableNames, ToolScan,
+    ToolScanReply,
 };
 
-use super::{Context, database, processes};
+use super::{Context, database, firewall, processes};
 
 /// Answers calls with the agent's [`Context`].
 pub struct Calls(pub Arc<Context>);
@@ -19,6 +20,10 @@ fn redacted<T>(result: Result<T, String>) -> Result<T, String> {
 }
 
 impl Handler for Calls {
+    fn firewall_list(&self, _: FirewallList) -> Result<orbit_proto::firewall::Report, String> {
+        redacted(firewall::list(&self.0))
+    }
+
     fn instance_activity(&self, call: InstanceActivity) -> Result<ActivityReply, String> {
         if call.instance_ids.len() > 1000 {
             return Err("validation.failed: instance_ids holds at most 1,000 ids".into());

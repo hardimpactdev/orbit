@@ -44,8 +44,25 @@ impl Config {
         };
         let opt_str = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let prefix = var("ORBIT_NAME_PREFIX", DEFAULT_NAME_PREFIX);
+        let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
+        let nats_port = nats_url
+            .parse::<async_nats::ServerAddr>()
+            .ok()
+            .and_then(|addr| std::num::NonZeroU16::new(addr.port()))
+            .context("ORBIT_NATS_URL must name a valid NATS server address")?;
+        let firewall_ports = match std::env::var("ORBIT_FIREWALL_PORTS") {
+            Ok(raw) => serde_json::from_str(&raw).ok(),
+            Err(std::env::VarError::NotPresent) => Some(orbit_proto::firewall::TransportPorts {
+                nats: None,
+                agent_nats: nats_port,
+                wireguard: None,
+            }),
+            Err(_) => None,
+        }
+        .context("ORBIT_FIREWALL_PORTS must contain the Gateway's transport ports")?;
         Ok(Self {
             roles: executor::roles::Settings {
+                firewall_ports,
                 http_port: orbit_proto::role_settings::DEFAULT_CADDY_HTTP_PORT,
                 https_port: orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT,
                 websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
@@ -64,7 +81,7 @@ impl Config {
                     .context("read the running agent binary")?,
                 prefix,
             },
-            nats_url: var("ORBIT_NATS_URL", "nats://127.0.0.1:4222"),
+            nats_url,
             nats_credentials: std::env::var_os("ORBIT_NATS_CREDENTIALS")
                 .context(
                     "ORBIT_NATS_CREDENTIALS is required: the file with the node's NATS nkey seed",
@@ -329,7 +346,7 @@ mod tests {
     use orbit_firewall::policy::HostPolicy;
     use orbit_firewall::rules::Verdict;
     use orbit_firewall::store::{Firewall, Live, LiveRule, Netfilter};
-    use serde_json::json;
+    use orbit_proto::firewall::RuleInput;
 
     use super::*;
 
@@ -389,13 +406,19 @@ mod tests {
             table: executor::firewall::table("orbit"),
             dir: state.join("firewall"),
             policy: HostPolicy::enforce(),
+            ports: None,
         };
-        saved
-            .ensure(
-                Verdict::Deny,
-                &json!({"id": 1, "port": "5432", "protocol": "tcp", "source": "any"}),
-            )
-            .unwrap();
+        let rule = orbit_firewall::rules::rule_input(
+            Verdict::Deny,
+            RuleInput {
+                id: 1,
+                port: "5432".into(),
+                protocol: "tcp".into(),
+                source: "any".into(),
+            },
+        )
+        .unwrap();
+        saved.ensure(rule).unwrap();
         kernel.tables.borrow_mut().clear();
         assert!(kernel.tables.borrow().is_empty());
 
@@ -410,6 +433,11 @@ mod tests {
             subject_prefix: DEFAULT_SUBJECT_PREFIX.into(),
             agent_unit: DEFAULT_AGENT_UNIT.into(),
             roles: executor::roles::Settings {
+                firewall_ports: orbit_proto::firewall::TransportPorts {
+                    nats: None,
+                    agent_nats: std::num::NonZeroU16::new(closed_port).unwrap(),
+                    wireguard: None,
+                },
                 http_port: 80,
                 https_port: 443,
                 websocket_port: 8790,
@@ -437,6 +465,7 @@ mod tests {
                     table: executor::firewall::table(&roles.prefix),
                     dir: std::path::Path::new(&roles.state).join("firewall"),
                     policy: HostPolicy::enforce(),
+                    ports: None,
                 };
                 assert_eq!(fw.restore().unwrap(), Some(true));
             },

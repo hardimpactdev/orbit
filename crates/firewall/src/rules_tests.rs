@@ -87,17 +87,28 @@ fn any_protocol_renders_both_and_any_source_matches_both_families() {
     assert!(crate::policy::render("orbit_firewall", &input, &forward).is_ok());
 }
 
+fn read_rule(action: Verdict, value: serde_json::Value) -> Result<FirewallRule, &'static str> {
+    rule_input(
+        action,
+        serde_json::from_value(value).map_err(|_| "firewall.input_invalid")?,
+    )
+}
+
+fn read_identity(value: serde_json::Value) -> Result<Identity, &'static str> {
+    identity_input(serde_json::from_value(value).map_err(|_| "firewall.input_invalid")?)
+}
+
 #[test]
 fn inputs_are_checked_field_by_field() {
     let ok = json!({"id": 1, "port": "8000:8100", "protocol": "any", "source": "2001:db8::/32"});
     assert_eq!(
-        rule_input(Allow, &ok),
+        read_rule(Allow, ok.clone()),
         Ok(rule(1, Allow, "8000:8100", Any, "2001:db8::/32"))
     );
     let with = |key: &str, value: serde_json::Value| {
         let mut params = ok.clone();
         params[key] = value;
-        rule_input(Deny, &params)
+        read_rule(Deny, params)
     };
     assert_eq!(with("id", json!(0)), Err("firewall.input_invalid"));
     assert_eq!(with("id", json!("1")), Err("firewall.input_invalid"));
@@ -141,7 +152,7 @@ fn inputs_are_checked_field_by_field() {
         assert!(with("source", json!(source)).is_ok(), "{source}");
     }
     assert_eq!(
-        identity_input(&json!({"port": "22", "protocol": "tcp", "source": "any"})),
+        read_identity(json!({"port": "22", "protocol": "tcp", "source": "any"})),
         Ok(Identity {
             port: "22".into(),
             protocol: Tcp,
@@ -149,7 +160,7 @@ fn inputs_are_checked_field_by_field() {
         })
     );
     assert_eq!(
-        identity_input(&json!({"id": 1, "port": "22", "protocol": "tcp", "source": "any"})),
+        read_identity(json!({"id": 1, "port": "22", "protocol": "tcp", "source": "any"})),
         Err("firewall.input_invalid")
     );
 }

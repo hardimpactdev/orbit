@@ -271,8 +271,18 @@ impl Call for DatabaseQuery {
     type Reply = QueryRows;
 }
 
+/// `firewall.list`: reads the node's saved rules and its live nftables table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallList {}
+
+impl Call for FirewallList {
+    const KIND: &'static str = kind::FIREWALL_LIST;
+    type Reply = crate::firewall::Report;
+}
+
 /// The call kinds.
 pub mod kind {
+    pub const FIREWALL_LIST: &str = "firewall.list";
     pub const INSTANCE_ACTIVITY: &str = "instance.activity";
     pub const PROCESS_LOGS: &str = "process.logs";
     pub const TOOL_SCAN: &str = "tool.scan";
@@ -282,6 +292,7 @@ pub mod kind {
 
     /// Every call kind.
     pub const ALL: &[&str] = &[
+        FIREWALL_LIST,
         INSTANCE_ACTIVITY,
         PROCESS_LOGS,
         TOOL_SCAN,
@@ -293,6 +304,10 @@ pub mod kind {
 
 /// What the agent does for each call. Each method blocks; [`serve`] runs it on a blocking thread.
 pub trait Handler: Send + Sync + 'static {
+    fn firewall_list(&self, _: FirewallList) -> Result<crate::firewall::Report, String> {
+        Err("rpc.unknown: no firewall.list handler".into())
+    }
+
     fn instance_activity(&self, call: InstanceActivity) -> Result<ActivityReply, String>;
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
     fn tool_scan(&self, call: ToolScan) -> Result<ToolScanReply, String>;
@@ -372,6 +387,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         }};
     }
     match order.kind.as_str() {
+        kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
         kind::INSTANCE_ACTIVITY => run!(InstanceActivity, instance_activity),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
         kind::TOOL_SCAN => run!(ToolScan, tool_scan),

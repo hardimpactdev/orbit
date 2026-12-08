@@ -63,7 +63,7 @@ impl Transport {
     }
 
     /// The protocols the rule renders as.
-    fn protocols(self) -> &'static [Protocol] {
+    pub(crate) fn protocols(self) -> &'static [Protocol] {
         match self {
             Self::Tcp => &[Protocol::Tcp],
             Self::Udp => &[Protocol::Udp],
@@ -122,23 +122,23 @@ impl FirewallRule {
     }
 }
 
-/// The input of `firewall.allow` and `firewall.deny`, as the Gateway sends it.
-#[derive(Debug, Clone, Deserialize)]
+/// The input of `firewall.allow` and `firewall.deny`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuleInput {
-    id: u64,
-    port: String,
-    protocol: String,
-    source: String,
+pub struct RuleInput {
+    pub id: u64,
+    pub port: String,
+    pub protocol: String,
+    pub source: String,
 }
 
-/// The input of `firewall.remove`, as the Gateway sends it.
-#[derive(Debug, Clone, Deserialize)]
+/// The input of `firewall.remove`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IdentityInput {
-    port: String,
-    protocol: String,
-    source: String,
+pub struct IdentityInput {
+    pub port: String,
+    pub protocol: String,
+    pub source: String,
 }
 
 /// Checks one rule's fields: `firewall.port_invalid`, `firewall.protocol_invalid`, `firewall.source_invalid`.
@@ -162,12 +162,7 @@ fn checked(port: String, protocol: &str, source: String) -> Result<Identity, &'s
 /// # Errors
 ///
 /// `firewall.input_invalid` for a missing or unknown field or an id of 0; else the field's own code.
-pub fn rule_input(
-    action: Verdict,
-    params: &serde_json::Value,
-) -> Result<FirewallRule, &'static str> {
-    let input: RuleInput =
-        serde_json::from_value(params.clone()).map_err(|_| "firewall.input_invalid")?;
+pub fn rule_input(action: Verdict, input: RuleInput) -> Result<FirewallRule, &'static str> {
     if input.id == 0 {
         return Err("firewall.input_invalid");
     }
@@ -186,9 +181,7 @@ pub fn rule_input(
 /// # Errors
 ///
 /// As [`rule_input`].
-pub fn identity_input(params: &serde_json::Value) -> Result<Identity, &'static str> {
-    let input: IdentityInput =
-        serde_json::from_value(params.clone()).map_err(|_| "firewall.input_invalid")?;
+pub fn identity_input(input: IdentityInput) -> Result<Identity, &'static str> {
     checked(input.port, &input.protocol, input.source)
 }
 
@@ -265,7 +258,7 @@ fn bounds(port: &str) -> (u32, u32) {
 }
 
 /// Whether two rules can match the same packet by protocol and port.
-fn overlap(a: &FirewallRule, b: &FirewallRule) -> bool {
+pub(crate) fn overlap(a: &FirewallRule, b: &FirewallRule) -> bool {
     if a.protocol != Transport::Any && b.protocol != Transport::Any && a.protocol != b.protocol {
         return false;
     }

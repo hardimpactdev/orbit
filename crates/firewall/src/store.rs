@@ -10,8 +10,8 @@
 
 use std::fs;
 use std::io::Write as _;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,10 +19,7 @@ use serde_json::{Value, json};
 use crate::Failure;
 use crate::nft::{Expr, Ruleset};
 use crate::policy;
-use crate::rules::{self, FirewallRule, Verdict};
-
-/// One action at a time per process: each reads the file and the table, then writes both.
-static LOCK: Mutex<()> = Mutex::new(());
+use crate::rules::{self, FirewallRule, Identity, Verdict};
 
 /// The rules file's name.
 pub const RULES_FILE: &str = "rules.json";
@@ -71,14 +68,41 @@ pub trait Netfilter {
     fn read(&self, table: &str) -> Result<Live, Failure>;
 }
 
+/// The Gateway's transport ports, also persisted with the operator rules for boot restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportPorts {
+    pub nats: Option<NonZeroU16>,
+    pub agent_nats: NonZeroU16,
+    pub wireguard: Option<NonZeroU16>,
+}
+
+/// A rule mutation and the transport settings from the same Gateway configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mutation<T> {
+    pub rule: T,
+    pub ports: TransportPorts,
+}
+
+/// The firewall state reported by the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub table: String,
+    pub present: bool,
+    pub in_sync: bool,
+    pub rules: Vec<FirewallRule>,
+    pub live: Vec<policy::LiveRule>,
+}
+
 /// The rules file's content.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ports: Option<TransportPorts>,
     rules: Vec<FirewallRule>,
 }
 
-/// The firewall of one node: its table, its rules folder, its host policy, and the kernel.
+/// The firewall of one node. The caller serializes access across policy selection and mutation.
 #[derive(Debug, Clone)]
 pub struct Firewall<N> {
     /// The kernel.
@@ -89,49 +113,60 @@ pub struct Firewall<N> {
     pub dir: PathBuf,
     /// The node's host policy (default-drop on pure Orbit nodes, coexistence on hosts with an external active `ufw`).
     pub policy: policy::HostPolicy,
+    /// Gateway transport settings supplied with this mutation.
+    pub ports: Option<TransportPorts>,
 }
 
 impl<N: Netfilter> Firewall<N> {
     /// `firewall.allow` and `firewall.deny`: adds or updates one rule, then makes the table match.
     ///
-    /// Answers `{"table", "changed", "rules"}`; `changed` is false when the table already held the rule.
+    /// Reports whether the table changed and whether the node floor already provides the requested allow.
     ///
     /// # Errors
     ///
-    /// The input's codes ([`rules::rule_input`]), admission's ([`rules::admit`]), and those of [`Firewall::converge`].
+    /// Admission codes from [`rules::admit`] and those of [`Firewall::converge`].
     /// `firewall.allow_unavailable` when an external firewall owns inbound access.
-    pub fn ensure(&self, action: Verdict, params: &Value) -> Result<Value, Failure> {
-        let rule = rules::rule_input(action, params)?;
-        if action == Verdict::Allow && self.policy.mode == policy::PolicyMode::Coexist {
+    pub fn ensure(&self, rule: FirewallRule) -> Result<Value, Failure> {
+        if rule.action == Verdict::Allow && self.policy.mode == policy::PolicyMode::Coexist {
             return Err(Failure::new(
                 "firewall.allow_unavailable",
                 "the external firewall controls inbound access on this node",
             ));
         }
-        let _guard = LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stored = self.load()?.unwrap_or_default();
-        let next = rules::admit(&stored.rules, rule)?;
+        let stored = load(&self.dir)?.unwrap_or_default();
+        let protected = rule.action == Verdict::Allow
+            && self
+                .policy
+                .opens_to_any(&rule.port, rule.protocol.protocols())
+            && !stored.rules.iter().any(|other| {
+                other.id == rule.id
+                    || other.identity() == rule.identity()
+                    || (other.action == Verdict::Deny && rules::overlap(other, &rule))
+            });
+        let next = if protected {
+            stored.rules
+        } else {
+            rules::admit(&stored.rules, rule)?
+        };
         let changed = self.converge(&next)?;
-        self.save(&next)?;
-        Ok(json!({"table": self.table, "changed": changed, "rules": next.len()}))
+        self.save(&next, self.ports.or(stored.ports))?;
+        let mut result = json!({"table": self.table, "changed": changed, "rules": next.len()});
+        if protected {
+            result["protected"] = true.into();
+        }
+        Ok(result)
     }
 
-    /// `firewall.remove`: removes the rule with this identity, then makes the table match. With no rule left the
-    /// table goes too.
+    /// `firewall.remove`: removes the rule with this identity, then makes the table match. In coexistence mode the
+    /// table is removed with the last rule.
     ///
     /// Answers `{"table", "removed", "changed", "rules"}`; `removed` is false when no rule had the identity.
     ///
     /// # Errors
     ///
-    /// The input's codes ([`rules::identity_input`]) and those of [`Firewall::converge`].
-    pub fn remove(&self, params: &Value) -> Result<Value, Failure> {
-        let identity = rules::identity_input(params)?;
-        let _guard = LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stored = self.load()?.unwrap_or_default();
+    /// Those of [`Firewall::converge`].
+    pub fn remove(&self, identity: Identity) -> Result<Value, Failure> {
+        let stored = load(&self.dir)?.unwrap_or_default();
         let before = stored.rules.len();
         let next: Vec<FirewallRule> = stored
             .rules
@@ -140,7 +175,7 @@ impl<N: Netfilter> Firewall<N> {
             .collect();
         let removed = next.len() != before;
         let changed = self.converge(&next)?;
-        self.save(&next)?;
+        self.save(&next, self.ports.or(stored.ports))?;
         Ok(
             json!({"table": self.table, "removed": removed, "changed": changed, "rules": next.len()}),
         )
@@ -154,11 +189,8 @@ impl<N: Netfilter> Firewall<N> {
     /// # Errors
     ///
     /// `firewall.store_failed` or `firewall.read_failed`.
-    pub fn list(&self) -> Result<Value, Failure> {
-        let _guard = LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stored = self.load()?.unwrap_or_default();
+    pub fn list(&self) -> Result<Report, Failure> {
+        let stored = load(&self.dir)?.unwrap_or_default();
         let ruleset = self.ruleset(&stored.rules)?;
         let live = self.netfilter.read(&self.table)?;
         let in_sync = match &ruleset {
@@ -170,13 +202,13 @@ impl<N: Netfilter> Firewall<N> {
             .iter()
             .filter_map(|r| policy::describe(&r.chain, &r.comment, &r.exprs))
             .collect();
-        Ok(json!({
-            "table": self.table,
-            "present": live.present,
-            "in_sync": in_sync,
-            "rules": rules::order(&stored.rules),
-            "live": described,
-        }))
+        Ok(Report {
+            table: self.table.clone(),
+            present: live.present,
+            in_sync,
+            rules: rules::order(&stored.rules),
+            live: described,
+        })
     }
 
     /// At agent start (before connecting to NATS): restores the node's table in the kernel.
@@ -189,10 +221,7 @@ impl<N: Netfilter> Firewall<N> {
     ///
     /// Those of [`Firewall::converge`].
     pub fn restore(&self) -> Result<Option<bool>, Failure> {
-        let _guard = LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match (self.policy.mode, self.load()?) {
+        match (self.policy.mode, load(&self.dir)?) {
             (policy::PolicyMode::Coexist, None) => Ok(None),
             (_, stored) => {
                 let rules = stored.map(|s| s.rules).unwrap_or_default();
@@ -208,10 +237,7 @@ impl<N: Netfilter> Firewall<N> {
     ///
     /// `firewall.store_failed` or those of [`Firewall::converge`].
     pub fn sync(&self) -> Result<bool, Failure> {
-        let _guard = LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stored = self.load()?.unwrap_or_default();
+        let stored = load(&self.dir)?.unwrap_or_default();
         self.converge(&stored.rules)
     }
 
@@ -269,27 +295,9 @@ impl<N: Netfilter> Firewall<N> {
         }
     }
 
-    /// The rules file; `None` when it does not exist.
-    fn load(&self) -> Result<Option<Stored>, Failure> {
-        let path = self.dir.join(RULES_FILE);
-        let text = match fs::read(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(Failure::new(
-                    "firewall.store_failed",
-                    format!("{}: {e}", path.display()),
-                ));
-            }
-        };
-        let stored: Stored = serde_json::from_slice(&text).map_err(|e| {
-            Failure::new("firewall.store_failed", format!("{}: {e}", path.display()))
-        })?;
-        Ok(Some(stored))
-    }
-
-    fn save(&self, rules: &[FirewallRule]) -> Result<(), Failure> {
+    fn save(&self, rules: &[FirewallRule], ports: Option<TransportPorts>) -> Result<(), Failure> {
         let stored = Stored {
+            ports,
             rules: rules.to_vec(),
         };
         let bytes = serde_json::to_vec_pretty(&stored).expect("rules serialise");
@@ -300,6 +308,31 @@ impl<N: Netfilter> Firewall<N> {
             )
         })
     }
+}
+
+/// Reads the last transport settings that were applied successfully.
+/// # Errors
+/// Returns an error when the rules file cannot be read or decoded.
+pub fn stored_ports(dir: &Path) -> Result<Option<TransportPorts>, Failure> {
+    Ok(load(dir)?.and_then(|stored| stored.ports))
+}
+
+/// The rules file; `None` when it does not exist.
+fn load(dir: &Path) -> Result<Option<Stored>, Failure> {
+    let path = dir.join(RULES_FILE);
+    let text = match fs::read(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(Failure::new(
+                "firewall.store_failed",
+                format!("{}: {e}", path.display()),
+            ));
+        }
+    };
+    let stored: Stored = serde_json::from_slice(&text)
+        .map_err(|e| Failure::new("firewall.store_failed", format!("{}: {e}", path.display())))?;
+    Ok(Some(stored))
 }
 
 /// Whether the live table is this ruleset: the same comment (the hash of its rules) and the same rules by chain and

@@ -144,7 +144,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::FIREWALL_ALLOW => firewall::allow(ctx, &req.params),
         action::FIREWALL_DENY => firewall::deny(ctx, &req.params),
         action::FIREWALL_REMOVE => firewall::remove(ctx, &req.params),
-        action::FIREWALL_LIST => firewall::list(ctx, &req.params),
         action::TOOL_INSTALL => tools::install_action(ctx, &req.params),
         action::TOOL_UPDATE => tools::update_action(ctx, &req.params),
         action::TOOL_REMOVE => tools::remove_action(ctx, &req.params),
@@ -197,6 +196,11 @@ pub(crate) mod tests {
             nats_credentials: std::path::PathBuf::from(&state).join("nats.nkey"),
             journal_dir: std::path::PathBuf::from(&state).join("journal"),
             roles: roles::Settings {
+                firewall_ports: orbit_proto::firewall::TransportPorts {
+                    nats: None,
+                    agent_nats: std::num::NonZeroU16::new(4253).unwrap(),
+                    wireguard: None,
+                },
                 prefix: "orbit".into(),
                 http_port: 80,
                 https_port: 443,
@@ -331,10 +335,13 @@ pub(crate) mod tests {
         ] {
             let mut params = rule.clone();
             params[key] = value;
+            let params = json!({"rule": params, "ports": {"nats": 4252, "agent_nats": 4253, "wireguard": 51821}});
             let res = dispatch(&ctx, &req_with(kind, params));
             assert_eq!(res.error.as_deref(), Some(code), "{kind} {key}");
         }
-        let res = dispatch(&ctx, &req_with("firewall.remove", rule));
+        let params =
+            json!({"rule": rule, "ports": {"nats": 4252, "agent_nats": 4253, "wireguard": 51821}});
+        let res = dispatch(&ctx, &req_with("firewall.remove", params));
         assert_eq!(
             res.error.as_deref(),
             Some("firewall.input_invalid"),

@@ -230,7 +230,7 @@ pub struct HostPolicy {
     pub ssh_ports: Vec<u16>,
     /// WireGuard interface name (such as `orbit`), if configured.
     pub wireguard_interface: Option<String>,
-    /// WireGuard UDP listen ports allowed in the lockout floor (default `51820`).
+    /// Configured WireGuard UDP listen ports allowed in the lockout floor.
     pub wireguard_ports: Vec<u16>,
     /// Instance bridge interface name (such as `orbitinst0`), if the node hosts Incus containers.
     pub incus_bridge: Option<String>,
@@ -247,18 +247,36 @@ impl HostPolicy {
         Self::default()
     }
 
-    /// Pure Orbit default-drop policy with SSH (`22`) and WireGuard UDP (`51820`) in the lockout floor.
+    /// Pure Orbit default-drop policy with SSH in the lockout floor.
     #[must_use]
     pub fn enforce() -> Self {
         Self {
             mode: PolicyMode::Enforce,
             ssh_ports: vec![22],
             wireguard_interface: None,
-            wireguard_ports: vec![51820],
+            wireguard_ports: Vec::new(),
             incus_bridge: None,
             bridge_input_ports: Vec::new(),
             role_ports: Vec::new(),
         }
+    }
+
+    /// Whether every requested transport is already open to any source on this node.
+    pub(crate) fn opens_to_any(&self, port: &str, protocols: &[Protocol]) -> bool {
+        let Ok(port) = port.parse::<u16>() else {
+            return false;
+        };
+        self.mode == PolicyMode::Enforce
+            && protocols.iter().all(|protocol| match protocol {
+                Protocol::Tcp if self.incus_bridge.is_none() && self.ssh_ports.contains(&port) => {
+                    true
+                }
+                Protocol::Udp if self.wireguard_ports.contains(&port) => true,
+                _ => self
+                    .role_ports
+                    .iter()
+                    .any(|service| service.protocol == *protocol && service.port == port),
+            })
     }
 
     /// Validates the host policy's interface names, ports, and labels.
@@ -867,7 +885,7 @@ pub fn render_with_policy(
 }
 
 /// One live rule, read back from its expressions: the shape the Gateway's live view compares.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveRule {
     /// `allow` or `deny`.
     pub action: String,

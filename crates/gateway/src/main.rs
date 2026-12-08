@@ -139,6 +139,7 @@ impl Config {
         Ok(Self {
             bootstrap: bootstrap::Settings {
                 agent_nats_url,
+                firewall_ports: firewall_ports.transport(),
                 subject_prefix: subject_prefix.clone(),
                 key_dir: var("ORBIT_SSH_KEY_DIR", &format!("/etc/{prefix}/ssh")).into(),
                 prefix,

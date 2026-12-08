@@ -6,14 +6,18 @@
 //! marks the rule `failed` with its `firewall_rule.*` code ([`crate::firewall::error`]).
 
 use chrono::Utc;
-use orbit_proto::action;
+use orbit_proto::{
+    action,
+    firewall::{IdentityInput, Mutation, Report, RuleInput},
+    rpc::FirewallList,
+};
 use serde_json::{Value, json};
 
-use super::{JobResult, db_err, node_liveness, require_online, send_action};
+use super::{JobResult, call, db_err, node_liveness, require_online, send_action};
 use crate::{
     AppState,
     db::firewall::{self as fdb, drift, status},
-    firewall::{self, Listed},
+    firewall,
     presence::Liveness,
 };
 
@@ -67,9 +71,21 @@ async fn ensure(state: AppState, node: String, id: i64) -> JobResult {
     } else {
         action::FIREWALL_ALLOW
     };
-    let params =
-        json!({"id": rule.id, "port": rule.port, "protocol": rule.protocol, "source": rule.source});
-    let out = send(&state, &rule, kind, params).await?;
+    let input = Mutation {
+        rule: RuleInput {
+            id: u64::try_from(rule.id).map_err(|e| format!("firewall_rule.input_invalid: {e}"))?,
+            port: rule.port.clone(),
+            protocol: rule.protocol.clone(),
+            source: rule.source.clone(),
+        },
+        ports: state.firewall_ports.transport(),
+    };
+    let out = send(&state, &rule, kind, json!(input)).await?;
+    if out["protected"] == true {
+        fdb::delete(rule.id).await.map_err(db_err)?;
+        refresh(&state, &node).await;
+        return Ok(json!({"rule_id": null, "outcome": "rule_exists", "protected": true}));
+    }
     fdb::set_status(rule.id, status::ACTIVE, None, Utc::now())
         .await
         .map_err(db_err)?;
@@ -87,8 +103,15 @@ async fn ensure(state: AppState, node: String, id: i64) -> JobResult {
 /// `firewall.remove`: the record goes once the agent removed the rule, or found it already gone.
 async fn remove(state: AppState, node: String, id: i64) -> JobResult {
     let rule = load(&node, id).await?;
-    let params = json!({"port": rule.port, "protocol": rule.protocol, "source": rule.source});
-    let out = send(&state, &rule, action::FIREWALL_REMOVE, params).await?;
+    let input = Mutation {
+        rule: IdentityInput {
+            port: rule.port.clone(),
+            protocol: rule.protocol.clone(),
+            source: rule.source.clone(),
+        },
+        ports: state.firewall_ports.transport(),
+    };
+    let out = send(&state, &rule, action::FIREWALL_REMOVE, json!(input)).await?;
     fdb::delete(rule.id).await.map_err(db_err)?;
     let removed = out["removed"].as_bool().unwrap_or(true);
     refresh(&state, &node).await;
@@ -103,7 +126,7 @@ async fn remove(state: AppState, node: String, id: i64) -> JobResult {
 /// What a read of the node's table found.
 pub enum Read {
     /// The table as `firewall.list` answered it.
-    Listed(Listed),
+    Listed(Report),
     /// The node could not be read: the code of why.
     Unverifiable(String),
 }
@@ -126,15 +149,10 @@ pub async fn read_and_record(
     node: &str,
 ) -> Result<(std::collections::HashMap<i64, &'static str>, Read), String> {
     let read = match node_liveness(state, node).await? {
-        Some(Liveness::Online) => {
-            match send_action(state, node, action::FIREWALL_LIST, json!({})).await {
-                Ok(out) => Listed::parse(&out).map_or_else(
-                    || Read::Unverifiable("firewall_rule.list_invalid".into()),
-                    Read::Listed,
-                ),
-                Err(e) => Read::Unverifiable(firewall::error(&e).0),
-            }
-        }
+        Some(Liveness::Online) => match call(state, node, &FirewallList {}).await {
+            Ok(report) => Read::Listed(report),
+            Err(e) => Read::Unverifiable(firewall::error(&e).0),
+        },
         None | Some(Liveness::Offline { .. } | Liveness::NotSeen) => {
             Read::Unverifiable("node.offline".into())
         }

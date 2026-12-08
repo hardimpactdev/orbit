@@ -11,6 +11,12 @@ pub mod kv;
 pub mod object;
 pub mod pki;
 pub mod role_settings;
+/// The typed payloads of firewall mutation orders and reads.
+pub mod firewall {
+    pub use orbit_firewall::rules::{IdentityInput, RuleInput};
+    pub use orbit_firewall::store::{Mutation, Report, TransportPorts};
+}
+
 pub mod rpc;
 pub mod seal;
 pub mod state;
@@ -417,17 +423,13 @@ pub mod action {
     /// Params `{"instance_id", "subjects"}`. Revokes the sessions under the subjects on the Instance's Conn Server through its HTTP API, which
     /// closes their sockets at once. Answers `{"revoked", "absent"}`.
     pub const CONN_SESSION_REVOKE: &str = "conn.session_revoke";
-    /// Params `{"id", "port", "protocol", "source"}`. Adds or updates one allow rule in the node's
-    /// firewall table and makes the table match. Answers `{"table", "changed", "rules"}`.
+    /// Adds an allow or confirms that the node's floor already provides it.
+    /// Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].
     pub const FIREWALL_ALLOW: &str = "firewall.allow";
-    /// Params `{"id", "port", "protocol", "source"}`. As [`FIREWALL_ALLOW`], for a deny rule.
+    /// Adds a deny. Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].
     pub const FIREWALL_DENY: &str = "firewall.deny";
-    /// Params `{"port", "protocol", "source"}`. Removes the rule with this identity. Answers
-    /// `{"table", "removed", "changed", "rules"}`.
+    /// Removes a rule. Uses [`crate::firewall::Mutation<crate::firewall::IdentityInput>`].
     pub const FIREWALL_REMOVE: &str = "firewall.remove";
-    /// No params. The node's rules in order and the table read back. Answers
-    /// `{"table", "present", "in_sync", "rules", "live"}`.
-    pub const FIREWALL_LIST: &str = "firewall.list";
     /// Params `{"manager", "package", "desired_version", "package_owned", "repository", "repository_packages"}`.
     /// Installs a Tool's package; refuses a present package Orbit does not own.
     pub const TOOL_INSTALL: &str = "tool.install";
@@ -516,7 +518,6 @@ pub mod action {
         FIREWALL_ALLOW,
         FIREWALL_DENY,
         FIREWALL_REMOVE,
-        FIREWALL_LIST,
         TOOL_INSTALL,
         TOOL_UPDATE,
         TOOL_REMOVE,

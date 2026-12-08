@@ -13,20 +13,23 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use orbit_firewall::kernel::NodeNetfilter;
 use orbit_firewall::policy::{HostPolicy, PolicyMode, Protocol, ServicePort};
-use orbit_firewall::rules::Verdict;
-use orbit_firewall::store::Firewall;
+use orbit_firewall::rules::{self, Verdict};
+use orbit_firewall::store::{self, Firewall};
+use orbit_proto::firewall::{IdentityInput, Mutation, Report, RuleInput, TransportPorts};
+use serde::Deserialize as _;
 use serde_json::Value;
 
 use super::{Context, role, roles};
 
-/// The NATS client port on a `gateway` node.
-pub const NATS_PORT: u16 = 4222;
-/// The WireGuard UDP listen port.
-pub const WIREGUARD_PORT: u16 = 51820;
+// Includes mode detection and reading the last transport settings in the same critical section as the action.
+static LOCK: Mutex<()> = Mutex::new(());
 
 /// The `inet` table the agent owns for this name prefix.
 pub fn table(prefix: &str) -> String {
@@ -88,6 +91,7 @@ pub fn host_policy_for(
     settings: &roles::Settings,
     mode: PolicyMode,
     ssh_ports: Vec<u16>,
+    ports: TransportPorts,
 ) -> HostPolicy {
     if mode == PolicyMode::Coexist {
         return HostPolicy::coexist();
@@ -108,11 +112,18 @@ pub fn host_policy_for(
     let mut role_ports = Vec::new();
     for installed in role::installed_roles(&effective.role_marks()) {
         match installed.as_str() {
-            "gateway" => role_ports.push(ServicePort {
-                label: "nats".into(),
-                protocol: Protocol::Tcp,
-                port: NATS_PORT,
-            }),
+            "gateway" => {
+                for (label, port) in [("nats", ports.nats), ("nats-agent", Some(ports.agent_nats))]
+                {
+                    if let Some(port) = port {
+                        role_ports.push(ServicePort {
+                            label: label.into(),
+                            protocol: Protocol::Tcp,
+                            port: port.get(),
+                        });
+                    }
+                }
+            }
             "ingress" | "app-dev" | "app-prod" | "websocket" => {
                 role_ports.push(ServicePort {
                     label: "http".into(),
@@ -132,7 +143,6 @@ pub fn host_policy_for(
             }
             // `database` ports are never opened to WAN; they are reached via Incus bridge -> Docker
             // (guarded by Incus NIC ACLs), WireGuard -> Docker DNAT, host-local, or explicit operator allow rules.
-            // `vpn` WireGuard UDP 51820 is in the lockout floor and private DNS :53 is reachable on the WG interface.
             _ => {}
         }
     }
@@ -140,14 +150,14 @@ pub fn host_policy_for(
         mode: PolicyMode::Enforce,
         ssh_ports: ssh.into_iter().collect(),
         wireguard_interface,
-        wireguard_ports: vec![WIREGUARD_PORT],
+        wireguard_ports: ports.wireguard.into_iter().map(NonZeroU16::get).collect(),
         incus_bridge,
         bridge_input_ports,
         role_ports,
     }
 }
 
-fn detected_mode(status: std::io::Result<bool>) -> Result<PolicyMode, String> {
+fn detected_mode(status: io::Result<bool>) -> Result<PolicyMode, String> {
     match status {
         Ok(true) => Ok(PolicyMode::Coexist),
         Ok(false) => Ok(PolicyMode::Enforce),
@@ -155,73 +165,165 @@ fn detected_mode(status: std::io::Result<bool>) -> Result<PolicyMode, String> {
     }
 }
 
-fn firewall_for(roles: &roles::Settings) -> Result<Firewall<NodeNetfilter>, String> {
-    let mode = detected_mode(orbit_firewall::ufw_shim::is_active())?;
-    let policy = host_policy_for(roles, mode, ssh_ports_from_disk(Path::new("/etc/ssh")));
-    Ok(Firewall {
-        netfilter: NodeNetfilter,
-        table: table(&roles.prefix),
-        dir: format!("{}/firewall", roles.state).into(),
-        policy,
-    })
+/// Before the first firewall order, use the node's installed transport configuration.
+fn initial_ports(settings: &roles::Settings, wg_config: &Path) -> Result<TransportPorts, String> {
+    let ports = settings.firewall_ports;
+    if ports.wireguard.is_some() {
+        return Ok(ports);
+    }
+    let wireguard = match fs::read_to_string(wg_config) {
+        Ok(config) => {
+            let config = zeroize::Zeroizing::new(config);
+            let listen = config
+                .lines()
+                .map(|line| line.split('#').next().unwrap_or("").trim())
+                .skip_while(|line| *line != "[Interface]")
+                .skip(1)
+                .take_while(|line| !line.starts_with('['))
+                .filter_map(|line| line.split_once('='))
+                .filter(|(key, _)| key.trim() == "ListenPort")
+                .map(|(_, value)| value.trim().parse::<NonZeroU16>());
+            listen
+                .last()
+                .transpose()
+                .map_err(|_| "firewall.input_invalid: invalid WireGuard ListenPort")?
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "firewall.store_failed: cannot read WireGuard listen port: {err}"
+            ));
+        }
+    };
+    Ok(TransportPorts { wireguard, ..ports })
 }
 
-fn firewall(ctx: &Context) -> Result<Firewall<NodeNetfilter>, String> {
-    firewall_for(&ctx.roles)
+fn with_firewall<T>(
+    roles: &roles::Settings,
+    ports: Option<TransportPorts>,
+    run: impl FnOnce(Firewall<NodeNetfilter>) -> Result<T, orbit_firewall::Failure>,
+) -> Result<T, String> {
+    let _guard = LOCK.lock().expect("firewall lock is poisoned");
+    let mode = detected_mode(orbit_firewall::ufw_shim::is_active())?;
+    let dir = PathBuf::from(&roles.state).join("firewall");
+    let policy = if mode == PolicyMode::Coexist {
+        HostPolicy::coexist()
+    } else {
+        let effective_ports = match ports {
+            Some(ports) => ports,
+            None => match store::stored_ports(&dir).map_err(|err| err.to_string())? {
+                Some(ports) => ports,
+                None => initial_ports(roles, &super::vpn::Host::system(&roles.prefix).config())?,
+            },
+        };
+        host_policy_for(
+            roles,
+            mode,
+            ssh_ports_from_disk(Path::new("/etc/ssh")),
+            effective_ports,
+        )
+    };
+    run(Firewall {
+        netfilter: NodeNetfilter,
+        table: table(&roles.prefix),
+        dir,
+        policy,
+        ports,
+    })
+    .map_err(|err| err.to_string())
+}
+
+fn ensure(ctx: &Context, action: Verdict, params: &Value) -> Result<Value, String> {
+    let input = Mutation::<RuleInput>::deserialize(params).map_err(|_| "firewall.input_invalid")?;
+    let rule = rules::rule_input(action, input.rule)?;
+    with_firewall(&ctx.roles, Some(input.ports), |fw| fw.ensure(rule))
 }
 
 /// `firewall.allow`.
 pub fn allow(ctx: &Context, params: &Value) -> Result<Value, String> {
-    firewall(ctx)?
-        .ensure(Verdict::Allow, params)
-        .map_err(|e| e.to_string())
+    ensure(ctx, Verdict::Allow, params)
 }
 
 /// `firewall.deny`.
 pub fn deny(ctx: &Context, params: &Value) -> Result<Value, String> {
-    firewall(ctx)?
-        .ensure(Verdict::Deny, params)
-        .map_err(|e| e.to_string())
+    ensure(ctx, Verdict::Deny, params)
 }
 
 /// `firewall.remove`.
 pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
-    firewall(ctx)?.remove(params).map_err(|e| e.to_string())
+    let input =
+        Mutation::<IdentityInput>::deserialize(params).map_err(|_| "firewall.input_invalid")?;
+    let identity = rules::identity_input(input.rule)?;
+    with_firewall(&ctx.roles, Some(input.ports), |fw| fw.remove(identity))
 }
 
 /// `firewall.list`.
-pub fn list(ctx: &Context, _params: &Value) -> Result<Value, String> {
-    firewall(ctx)?.list().map_err(|e| e.to_string())
+pub fn list(ctx: &Context) -> Result<Report, String> {
+    with_firewall(&ctx.roles, None, |fw| fw.list())
 }
 
-/// At agent start, BEFORE connecting to NATS: loads the node's firewall table and any saved operator rules into the
-/// kernel, since nftables forgets its tables at reboot.
+/// Loads the node's table and saved operator rules before connecting to NATS.
 pub fn restore(roles: &roles::Settings) {
-    match firewall_for(roles).and_then(|fw| fw.restore().map_err(|err| err.to_string())) {
+    match with_firewall(roles, None, |fw| fw.restore()) {
         Ok(None) => {}
         Ok(Some(changed)) => tracing::info!(changed, "firewall rules restored"),
         Err(err) => tracing::error!(%err, "firewall restore failed"),
     }
 }
 
-/// Re-converges the node's firewall table after role or role-settings changes on pure Orbit nodes.
-/// Skips silently on coexistence hosts (external UFW) or when invoked unprivileged (unit tests).
+/// Re-converges pure-node host policy after a role or settings change.
 pub fn sync(roles: &roles::Settings) -> Result<(), String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } != 0 {
         tracing::debug!("skipping firewall sync without root privileges");
         return Ok(());
     }
-    let fw = firewall_for(roles)?;
-    if fw.policy.mode == PolicyMode::Coexist {
-        return Ok(());
-    }
-    fw.sync().map(drop).map_err(|e| e.to_string())
+    with_firewall(roles, None, |fw| {
+        if fw.policy.mode == PolicyMode::Coexist {
+            return Ok(());
+        }
+        fw.sync().map(drop)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_ports() -> TransportPorts {
+        TransportPorts {
+            nats: NonZeroU16::new(4252),
+            agent_nats: NonZeroU16::new(4253).unwrap(),
+            wireguard: NonZeroU16::new(51821),
+        }
+    }
+
+    #[test]
+    fn ufw_status_error_has_no_policy_mode() {
+        assert_eq!(detected_mode(Ok(false)).unwrap(), PolicyMode::Enforce);
+        assert_eq!(detected_mode(Ok(true)).unwrap(), PolicyMode::Coexist);
+        assert_eq!(
+            detected_mode(Err(io::Error::other("ufw exited with exit status: 4"))).unwrap_err(),
+            "firewall.mode_unknown: ufw exited with exit status: 4"
+        );
+    }
+
+    #[test]
+    fn first_boot_uses_local_nats_and_wireguard_configuration() {
+        let mut settings = roles::tests::settings("orbit");
+        settings.firewall_ports.agent_nats = NonZeroU16::new(4253).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("orbit.conf");
+        assert_eq!(initial_ports(&settings, &config).unwrap().wireguard, None);
+        fs::write(
+            &config,
+            "[Interface]\nListenPort = 51821 # configured\n[Peer]\n",
+        )
+        .unwrap();
+        let ports = initial_ports(&settings, &config).unwrap();
+        assert_eq!(ports.agent_nats.get(), 4253);
+        assert_eq!(ports.wireguard.unwrap().get(), 51821);
+    }
 
     #[test]
     fn the_table_follows_the_name_prefix() {
@@ -256,7 +358,7 @@ Port invalid
             ..Default::default()
         });
 
-        let policy = host_policy_for(&settings, PolicyMode::Enforce, vec![22]);
+        let policy = host_policy_for(&settings, PolicyMode::Enforce, vec![22], test_ports());
         let ports: Vec<_> = policy
             .role_ports
             .iter()
@@ -286,11 +388,11 @@ Port invalid
             fs::write(format!("{marks}/{r}"), "digest").unwrap();
         }
 
-        let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22, 2222]);
+        let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22, 2222], test_ports());
         assert_eq!(policy.mode, PolicyMode::Enforce);
         assert_eq!(policy.ssh_ports, vec![22, 2222]);
         assert_eq!(policy.wireguard_interface.as_deref(), Some("orbit"));
-        assert_eq!(policy.wireguard_ports, vec![51820]);
+        assert_eq!(policy.wireguard_ports, vec![51821]);
         assert_eq!(policy.incus_bridge.as_deref(), Some("orbitinst0"));
         assert_eq!(policy.bridge_input_ports, vec![3128, 1125, 8443]);
         assert_eq!(
@@ -314,7 +416,12 @@ Port invalid
                 ServicePort {
                     label: "nats".into(),
                     protocol: Protocol::Tcp,
-                    port: 4222,
+                    port: 4252,
+                },
+                ServicePort {
+                    label: "nats-agent".into(),
+                    protocol: Protocol::Tcp,
+                    port: 4253,
                 },
             ]
         );
@@ -330,7 +437,7 @@ Port invalid
             "private DNS must stay on WireGuard interface, never WAN"
         );
 
-        let coexist = host_policy_for(&s, PolicyMode::Coexist, vec![22]);
+        let coexist = host_policy_for(&s, PolicyMode::Coexist, vec![22], test_ports());
         assert_eq!(coexist, HostPolicy::coexist());
     }
 }

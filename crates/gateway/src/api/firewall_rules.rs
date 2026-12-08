@@ -181,12 +181,6 @@ async fn not_busy(node: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// What a create admitted: a rule to apply, or an allow Orbit's own access already gives.
-enum Admitted {
-    Apply(db::Operation),
-    Repeat(db::Operation),
-}
-
 async fn create(
     state: Inject<AppState>,
     Path(node): Path<String>,
@@ -196,11 +190,10 @@ async fn create(
     let rule = input(&body)?;
     linux(&n)?;
     let kind = create_kind(rule.action);
-    let admitted = super::transaction(async || {
+    let op = super::transaction(async || {
         not_busy(&node).await?;
-        let protected = fdb::protected(&n, state.firewall_ports).await?;
         if rule.action == "deny"
-            && let Some(p) = firewall::guard(&protected, &rule.port)
+            && let Some(p) = firewall::guard(&fdb::protected(&n, state.firewall_ports).await?, &rule.port)
         {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -210,17 +203,6 @@ async fn create(
                     rule.port, p.port, p.name
                 ),
             ));
-        }
-        if rule.action == "allow" && firewall::repeats(&protected, &rule.port) {
-            // Orbit owns access to this port, so this succeeds without applying an operator rule.
-            let input = json!({"action": rule.action, "port": rule.port, "protocol": rule.protocol,
-                               "source": rule.source, "label": rule.label});
-            let mut op = operations::record(&node, kind, input).await?;
-            op.status = db::Status::Succeeded;
-            op.result = Some(json!({"rule_id": null, "outcome": "rule_exists", "protected": true}));
-            op.finished_at = Some(Utc::now());
-            db::finish_operation(&op).await?;
-            return Ok(Admitted::Repeat(op));
         }
         let mut reuse = None;
         for other in fdb::on_port(&node, &rule.port, &rule.source).await? {
@@ -268,20 +250,12 @@ async fn create(
         };
         let input = json!({"rule_id": id, "action": rule.action, "port": rule.port, "protocol": rule.protocol,
                            "source": rule.source, "label": rule.label});
-        Ok(Admitted::Apply(
-            operations::record(&node, kind, input).await?,
-        ))
+        operations::record(&node, kind, input).await.map_err(ApiError::from)
     })
     .await?;
-    let op = match admitted {
-        Admitted::Repeat(op) => op,
-        Admitted::Apply(op) => {
-            let id = op.input["rule_id"].as_i64().unwrap_or_default();
-            let (node, kind) = (node.clone(), kind.to_owned());
-            operations::run(&state, op.clone(), move |s| jobs::job(s, kind, node, id));
-            op
-        }
-    };
+    let id = op.input["rule_id"].as_i64().unwrap_or_default();
+    let kind = kind.to_owned();
+    operations::run(&state, op.clone(), move |s| jobs::job(s, kind, node, id));
     Ok(accepted(op))
 }
 

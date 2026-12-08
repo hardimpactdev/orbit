@@ -3,7 +3,7 @@
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_proto::action;
+use orbit_proto::{action, rpc};
 use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, finished, state};
@@ -75,7 +75,16 @@ async fn create_sends_the_rule_in_canonical_form_and_records_it(app: Application
 
 fn firewall_agent() -> Application {
     crate::app::testing_with(|state| {
-        let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+        state.firewall_ports = configured_ports();
+        let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+            action::FIREWALL_ALLOW
+                if params["rule"]["port"] == "443" && params["rule"]["protocol"] == "tcp" =>
+            {
+                Ok(json!({"protected": true}))
+            }
+            action::FIREWALL_ALLOW if params["rule"]["port"] == "5432" => {
+                Ok(json!({"changed": true, "table": "orbit_firewall", "rules": 1}))
+            }
             action::FIREWALL_ALLOW => Err(
                 "firewall.allow_unavailable: the external firewall controls inbound access".into(),
             ),
@@ -85,11 +94,13 @@ fn firewall_agent() -> Application {
             action::FIREWALL_REMOVE => {
                 Ok(json!({"removed": false, "table": "orbit_firewall", "rules": 0}))
             }
-            action::FIREWALL_LIST => Ok(json!({"present": true, "live": [
-                {"direction": "in", "action": "deny", "protocol": "tcp", "port": "9001", "source": "any", "comment": "orbit:rule-1"},
-                {"direction": "in", "action": "deny", "protocol": "tcp", "port": "9012", "source": "any", "comment": "orbit:rule-2"},
-                {"direction": "in", "action": "deny", "protocol": "udp", "port": "9004", "source": "any", "comment": "operator-rule"}
-            ]})),
+            rpc::kind::FIREWALL_LIST => Ok(
+                json!({"table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": [
+                    {"direction": "in", "destination": "any", "source_port": "any", "action": "deny", "protocol": "tcp", "port": "9001", "source": "any", "comment": "orbit:rule-1"},
+                    {"direction": "in", "destination": "any", "source_port": "any", "action": "deny", "protocol": "tcp", "port": "9012", "source": "any", "comment": "orbit:rule-2"},
+                    {"direction": "in", "destination": "any", "source_port": "any", "action": "deny", "protocol": "udp", "port": "9004", "source": "any", "comment": "operator-rule"}
+                ]}),
+            ),
             _ => panic!("unexpected action {kind}"),
         });
         state.bus = std::sync::Arc::new(
@@ -150,6 +161,17 @@ async fn live_drift_is_stored_and_survives_an_unverifiable_read(app: Application
     }
     let (status, res) = list(&state, "?node=n1&live=true").await;
     assert_eq!(status, StatusCode::OK, "{res}");
+    let runs = state.bus.agent().unwrap().runs();
+    let reads: Vec<_> = runs
+        .iter()
+        .filter(|run| run.kind == rpc::kind::FIREWALL_LIST)
+        .collect();
+    assert_eq!(
+        reads.len(),
+        4,
+        "one read after each mutation and one live list"
+    );
+    assert!(reads.iter().all(|run| run.order.starts_with("rpc-")));
     let live = &res["data"][0];
     assert_eq!(live["live"]["unmatched"][0]["drift"], "unmanaged_on_node");
     assert_eq!(live["live"]["unmatched"][0]["comment"], "operator-rule");
@@ -257,17 +279,19 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
 }
 
+fn configured_ports() -> crate::firewall::GatewayPorts {
+    crate::firewall::GatewayPorts::from_config(
+        "[::1]:8452",
+        "nats://[::1]:4252",
+        "tls://nats.example:4253",
+        Some("wss://nats.example"),
+        51821,
+    )
+    .unwrap()
+}
+
 fn configured_gateway() -> Application {
-    crate::app::testing_with(|state| {
-        state.firewall_ports = crate::firewall::GatewayPorts::from_config(
-            "[::1]:8452",
-            "nats://[::1]:4252",
-            "tls://nats.example:4253",
-            Some("wss://nats.example"),
-            51821,
-        )
-        .unwrap();
-    })
+    crate::app::testing_with(|state| state.firewall_ports = configured_ports())
 }
 
 #[laravel::test(app = configured_gateway)]
@@ -459,20 +483,64 @@ async fn protected_caddy_ports_follow_updated_and_cleared_node_settings(app: App
     }
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = firewall_agent)]
 async fn an_allow_inside_orbits_own_access_records_no_rule(app: Application) {
     let state = state(&app).await;
-    node("web", &["app-dev"]).await;
+    online_firewall_node(&state, "web").await;
+    let now = Utc::now();
+    for role in ["app-dev", "gateway", "database", "vpn"] {
+        db::set_role("web", role, "active", now).await.unwrap();
+    }
+    let _server = db::databases::upsert_server("pg", "pgsql", "web", "18", 5432, now)
+        .await
+        .unwrap();
+
     let (status, res) = create(
         &state,
         "web",
-        json!({"action": "allow", "port": "443", "source": "10.0.0.0/8"}),
+        json!({"action": "allow", "port": "443", "protocol": "tcp", "source": "10.0.0.0/8"}),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-    assert_eq!(res["data"]["status"], "succeeded");
-    assert_eq!(res["data"]["result"]["outcome"], "rule_exists");
+    let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(
+        done["result"],
+        json!({"rule_id": null, "outcome": "rule_exists", "protected": true})
+    );
     assert!(fdb::list(None).await.unwrap().is_empty());
+
+    for (port, protocol, outcome) in [
+        ("5432", "tcp", "succeeded"),
+        ("80", "udp", "failed"),
+        ("53", "udp", "failed"),
+        ("8452", "tcp", "failed"),
+        ("22", "tcp", "failed"),
+    ] {
+        let (status, res) = create(
+            &state,
+            "web",
+            json!({
+                "action": "allow", "port": port, "protocol": protocol, "source": "203.0.113.10"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], outcome, "{done}");
+    }
+    let runs = state.bus.agent().unwrap().runs();
+    let orders: Vec<_> = runs
+        .iter()
+        .filter(|run| run.kind == action::FIREWALL_ALLOW)
+        .collect();
+    assert_eq!(orders.len(), 6);
+    for order in orders {
+        assert_eq!(
+            order.params["ports"],
+            json!({"nats": 4252, "agent_nats": 4253, "wireguard": 51821})
+        );
+    }
 
     // A range past SSH is an ordinary allow: no skip and no refusal (proof case range-beyond-protected-port).
     let (status, res) = create(&state, "web", json!({"action": "allow", "port": "20:30"})).await;

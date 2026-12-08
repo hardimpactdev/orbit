@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-nats.workspace = true
+orbit-firewall = { path = "../firewall" }
 bytes = "1"
 tokio = { workspace = true, features = ["io-util", "sync"] }
 futures.workspace = true

@@ -25,6 +25,8 @@ pub use runner::{Run, run};
 /// [`orbit_proto::RoleSettings`] persisted under `<state>/role-settings.json`).
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Transport ports for the first firewall boot, before a Gateway mutation stores them.
+    pub firewall_ports: orbit_proto::firewall::TransportPorts,
     /// Starts every name a role creates: users, units, folders, containers (`ORBIT_NAME_PREFIX`).
     pub prefix: String,
     /// Caddy's HTTP and HTTPS ports (owned by Gateway `RoleSettings`, default 80 / 443).
@@ -576,6 +578,11 @@ pub(crate) mod tests {
 
     pub fn settings(prefix: &str) -> Settings {
         Settings {
+            firewall_ports: orbit_proto::firewall::TransportPorts {
+                nats: None,
+                agent_nats: std::num::NonZeroU16::new(4253).unwrap(),
+                wireguard: None,
+            },
             prefix: prefix.into(),
             http_port: 80,
             https_port: 443,
