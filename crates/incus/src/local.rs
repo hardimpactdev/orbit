@@ -80,6 +80,29 @@ impl Local {
         }
     }
 
+    /// `GET <path>`: `Ok(Some(metadata))` on a sync answer, `Ok(None)` only when Incus answers
+    /// HTTP 404 (not found), and `Err` on any other API, transport, or timeout failure.
+    ///
+    /// # Errors
+    ///
+    /// `incus.input_invalid` for a path outside `/1.0`, `incus.api_failed` for any non-404 error
+    /// answer, `incus.operation_timeout` past the deadline.
+    pub fn query_optional(&self, path: &str, deadline: Instant) -> Result<Option<Value>, Failure> {
+        if !(path == "/1.0" || path.starts_with("/1.0/") || path.starts_with("/1.0?"))
+            || path.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#')
+        {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "a query path outside /1.0",
+            ));
+        }
+        match self.server.until(deadline).request("GET", path, None)? {
+            Answer::Sync(metadata) => Ok(Some(metadata)),
+            Answer::Error(404, _) => Ok(None),
+            answer => Err(Failure::new(API_FAILED, format!("GET {path}: {answer:?}"))),
+        }
+    }
+
     /// Runs `command` inside the instance `name` of `project` and answers how it ended, within `deadline`.
     ///
     /// # Errors

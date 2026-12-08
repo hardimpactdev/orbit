@@ -681,6 +681,11 @@ pub fn converge(host: &Host) -> Result<bool, String> {
 /// `environment.NO_PROXY` / `environment.no_proxy` and `99-` guest drop-ins, and for running
 /// containers updates systemd's manager environment and restarts active `<prefix>-*.service` units
 /// when changed.
+///
+/// Any read error on an ACL or `/etc/hosts` (anything other than an explicit "missing" answer:
+/// HTTP 404 for an ACL, `state == "absent"` for `/etc/hosts`) leaves that container's `NO_PROXY`
+/// untouched and fails the converge after attempting the remaining containers, so a transient read
+/// failure never overwrites a container with a reduced `NO_PROXY` list.
 fn converge_existing_instances(host: &Host, gateway: &str) -> Result<bool, String> {
     let incus_err = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let local = orbit_incus::Local::default();
@@ -690,7 +695,53 @@ fn converge_existing_instances(host: &Host, gateway: &str) -> Result<bool, Strin
     let Some(items) = list.as_array() else {
         return Ok(false);
     };
+    converge_existing_instances_with(
+        items,
+        host,
+        gateway,
+        |acl| {
+            let acl_path = format!("/1.0/network-acls/{acl}?project=default");
+            local
+                .query_optional(
+                    &acl_path,
+                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                )
+                .map_err(incus_err)
+        },
+        |name| {
+            crate::executor::instance::incus::pull_file(&host.project, name, "/etc/hosts")
+                .map(|found| found.map(|(bytes, _)| bytes))
+        },
+        |name, no_proxy, running| {
+            egress::converge_container_proxy(
+                &host.egress.prefix,
+                &host.project,
+                name,
+                no_proxy,
+                running,
+            )
+        },
+        |name| egress::refresh_container_units(&host.egress.prefix, &host.project, name).map(drop),
+    )
+}
+
+fn converge_existing_instances_with<FAcl, FHosts, FApply, FRefresh>(
+    items: &[serde_json::Value],
+    host: &Host,
+    gateway: &str,
+    mut read_acl: FAcl,
+    mut read_hosts: FHosts,
+    mut apply_proxy: FApply,
+    mut refresh_units: FRefresh,
+) -> Result<bool, String>
+where
+    FAcl: FnMut(&str) -> Result<Option<serde_json::Value>, String>,
+    FHosts: FnMut(&str) -> Result<Option<Vec<u8>>, String>,
+    FApply: FnMut(&str, &str, bool) -> Result<bool, String>,
+    FRefresh: FnMut(&str) -> Result<(), String>,
+{
     let mut changed = false;
+    let mut failures = Vec::new();
     for item in items {
         let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
             continue;
@@ -703,22 +754,40 @@ fn converge_existing_instances(host: &Host, gateway: &str) -> Result<bool, Strin
         let running = item.get("status").and_then(serde_json::Value::as_str) == Some("Running");
         let mut hosts = Vec::new();
         let mut names = Vec::new();
+        let mut container_failed = false;
         for acl in instance_attachment_acls(item, &host.guard_acl) {
-            let acl_path = format!("/1.0/network-acls/{acl}?project=default");
-            if let Ok(doc) = local.query(
-                &acl_path,
-                std::time::Instant::now() + std::time::Duration::from_secs(10),
-            ) {
-                hosts.extend(acl_egress_hosts(&doc));
+            match read_acl(&acl) {
+                Ok(Some(doc)) => hosts.extend(acl_egress_hosts(&doc)),
+                Ok(None) => {}
+                Err(err) => {
+                    failures.push(format!("{}/{name}: read ACL {acl}: {err}", host.project));
+                    container_failed = true;
+                    break;
+                }
             }
         }
-        if let Ok(Some((bytes, _))) =
-            crate::executor::instance::incus::pull_file(&host.project, name, "/etc/hosts")
-            && let Ok(text) = String::from_utf8(bytes)
-        {
-            for (addr, host_name) in egress::managed_hosts_entries(&text, &host.egress.prefix) {
-                hosts.push(addr);
-                names.push(host_name);
+        if container_failed {
+            continue;
+        }
+        match read_hosts(name) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    for (addr, host_name) in
+                        egress::managed_hosts_entries(&text, &host.egress.prefix)
+                    {
+                        hosts.push(addr);
+                        names.push(host_name);
+                    }
+                }
+                Err(err) => {
+                    failures.push(format!("{}/{name}: decode /etc/hosts: {err}", host.project));
+                    continue;
+                }
+            },
+            Ok(None) => {}
+            Err(err) => {
+                failures.push(format!("{}/{name}: read /etc/hosts: {err}", host.project));
+                continue;
             }
         }
         let no_proxy = egress::compose_no_proxy(
@@ -726,19 +795,24 @@ fn converge_existing_instances(host: &Host, gateway: &str) -> Result<bool, Strin
             hosts.iter().map(String::as_str),
             names.iter().map(String::as_str),
         );
-        let updated = egress::converge_container_proxy(
-            &host.egress.prefix,
-            &host.project,
-            name,
-            &no_proxy,
-            running,
-        )?;
-        if updated {
-            changed = true;
-            if running {
-                egress::refresh_container_units(&host.egress.prefix, &host.project, name)?;
+        match apply_proxy(name, &no_proxy, running) {
+            Ok(true) => {
+                changed = true;
+                if running && let Err(err) = refresh_units(name) {
+                    failures.push(format!("{}/{name}: refresh units: {err}", host.project));
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                failures.push(format!("{}/{name}: {err}", host.project));
             }
         }
+    }
+    if !failures.is_empty() {
+        return Err(format!(
+            "converge container NO_PROXY failed: {}",
+            failures.join("; ")
+        ));
     }
     Ok(changed)
 }
@@ -2379,5 +2453,146 @@ esac
             ]
         });
         assert_eq!(acl_egress_hosts(&acl), vec!["10.253.2.1", "10.44.0.8"]);
+    }
+
+    #[test]
+    fn converge_existing_instances_leaves_container_untouched_on_acl_or_hosts_read_error() {
+        let s = settings("orbit-omega");
+        let host = install(&s, Flavor::Development)
+            .into_iter()
+            .find_map(|st| match st {
+                Step::InstanceHost(h) => Some(*h),
+                _ => None,
+            })
+            .expect("instance host step");
+        let items = vec![
+            json!({
+                "name": "inst-acl-err",
+                "type": "container",
+                "status": "Running",
+                "expanded_devices": {
+                    "eth0": {"security.acls": format!("{},acl-broken", host.guard_acl)}
+                }
+            }),
+            json!({
+                "name": "inst-hosts-err",
+                "type": "container",
+                "status": "Running",
+                "expanded_devices": {
+                    "eth0": {"security.acls": format!("{},acl-ok", host.guard_acl)}
+                }
+            }),
+            json!({
+                "name": "inst-bad-utf8",
+                "type": "container",
+                "status": "Running",
+                "expanded_devices": {
+                    "eth0": {"security.acls": host.guard_acl}
+                }
+            }),
+            json!({
+                "name": "inst-ok",
+                "type": "container",
+                "status": "Running",
+                "expanded_devices": {
+                    "eth0": {"security.acls": format!("{},acl-ok", host.guard_acl)}
+                }
+            }),
+        ];
+        let mut applied = Vec::new();
+        let mut refreshed = Vec::new();
+        let err = converge_existing_instances_with(
+            &items,
+            &host,
+            "10.253.2.1",
+            |acl| match acl {
+                "acl-broken" => Err("incus.api_failed: HTTP 500".into()),
+                "acl-ok" => Ok(Some(json!({
+                    "egress": [{"action": "allow", "destination": "10.44.0.8/32"}]
+                }))),
+                other => panic!("unexpected acl {other}"),
+            },
+            |name| match name {
+                "inst-acl-err" => panic!("must not read /etc/hosts after ACL read failure"),
+                "inst-hosts-err" => Err("incus.operation_timeout: read timed out".into()),
+                "inst-bad-utf8" => Ok(Some(vec![0xff, 0xfe])),
+                "inst-ok" => Ok(Some(
+                    b"127.0.0.1 localhost\n10.44.0.9 reverb.omega # orbit-omega\n".to_vec(),
+                )),
+                other => panic!("unexpected container {other}"),
+            },
+            |name, no_proxy, running| {
+                applied.push((name.to_owned(), no_proxy.to_owned(), running));
+                Ok(true)
+            },
+            |name| {
+                refreshed.push(name.to_owned());
+                Ok(())
+            },
+        )
+        .expect_err("read errors must fail the converge");
+
+        // Failed containers must never have NO_PROXY overwritten or units restarted.
+        assert_eq!(
+            applied,
+            vec![(
+                "inst-ok".into(),
+                "localhost,127.0.0.1,::1,10.253.2.1,10.44.0.8,10.44.0.9,reverb.omega".into(),
+                true,
+            )]
+        );
+        assert_eq!(refreshed, vec!["inst-ok"]);
+        assert!(err.contains("inst-acl-err"), "{err}");
+        assert!(err.contains("inst-hosts-err"), "{err}");
+        assert!(err.contains("inst-bad-utf8"), "{err}");
+    }
+
+    #[test]
+    fn converge_existing_instances_treats_only_missing_acl_and_hosts_as_empty() {
+        let s = settings("orbit-omega");
+        let host = install(&s, Flavor::Development)
+            .into_iter()
+            .find_map(|st| match st {
+                Step::InstanceHost(h) => Some(*h),
+                _ => None,
+            })
+            .expect("instance host step");
+        let items = vec![json!({
+            "name": "inst-missing",
+            "type": "container",
+            "status": "Stopped",
+            "expanded_devices": {
+                "eth0": {"security.acls": format!("{},acl-gone", host.guard_acl)}
+            }
+        })];
+        let mut applied = Vec::new();
+        let mut refreshed = Vec::new();
+        let changed = converge_existing_instances_with(
+            &items,
+            &host,
+            "10.253.2.1",
+            |_| Ok(None),
+            |_| Ok(None),
+            |name, no_proxy, running| {
+                applied.push((name.to_owned(), no_proxy.to_owned(), running));
+                Ok(true)
+            },
+            |name| {
+                refreshed.push(name.to_owned());
+                Ok(())
+            },
+        )
+        .expect("explicit missing ACL and /etc/hosts count as empty");
+
+        assert!(changed);
+        assert_eq!(
+            applied,
+            vec![(
+                "inst-missing".into(),
+                "localhost,127.0.0.1,::1,10.253.2.1".into(),
+                false,
+            )]
+        );
+        assert!(refreshed.is_empty());
     }
 }

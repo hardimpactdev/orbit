@@ -159,6 +159,30 @@ fn serve(
         );
         return;
     }
+    if method == "GET" && path == "/1.0/network-acls/missing?project=default" {
+        reply(
+            &mut stream,
+            404,
+            &json!({"type": "error", "error_code": 404, "error": "Network ACL not found"}),
+        );
+        return;
+    }
+    if method == "GET" && path == "/1.0/network-acls/broken?project=default" {
+        reply(
+            &mut stream,
+            500,
+            &json!({"type": "error", "error_code": 500, "error": "database locked"}),
+        );
+        return;
+    }
+    if method == "GET" && path == "/1.0/network-acls/present?project=default" {
+        reply(
+            &mut stream,
+            200,
+            &json!({"type": "sync", "metadata": {"egress": []}}),
+        );
+        return;
+    }
     if method == "GET" && path == operation {
         // As Incus does: a read of the operation leaves its websocket secrets out; only the exec's own answer holds them.
         reply(
@@ -403,4 +427,27 @@ fn query_reads_only_paths_under_the_api() {
         )
         .is_err());
     assert_eq!(fake.seen.lock().expect("seen").lines, Vec::<String>::new());
+}
+
+#[test]
+fn query_optional_treats_only_404_as_missing() {
+    let fake = Fake::new(Script::Echo);
+    let local = fake.local();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    assert_eq!(
+        local
+            .query_optional("/1.0/network-acls/present?project=default", deadline)
+            .expect("200"),
+        Some(json!({"egress": []}))
+    );
+    assert_eq!(
+        local
+            .query_optional("/1.0/network-acls/missing?project=default", deadline)
+            .expect("404 is None"),
+        None
+    );
+    let err = local
+        .query_optional("/1.0/network-acls/broken?project=default", deadline)
+        .expect_err("500 must fail");
+    assert_eq!(err.code, API_FAILED);
 }
