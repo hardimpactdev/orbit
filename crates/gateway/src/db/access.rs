@@ -132,6 +132,15 @@ pub async fn remove_grant(consumer: &str, serving: &str) -> Result<bool> {
     Ok(removed > 0)
 }
 
+/// Deletes every grant to or from a node claimed for removal.
+pub(crate) async fn remove_node_grants(node: &str) -> Result<()> {
+    sql("DELETE FROM node_access WHERE consumer = ?1 OR serving = ?1")?
+        .bind(node)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// The nodes `node` holds a grant to (`can_access`) and the nodes that hold one to it (`accessible_by`), by name.
 pub async fn grants_of(node: &str) -> Result<(Vec<String>, Vec<String>)> {
     let names = |rows: Vec<laravel::db::AnyRow>| -> Result<Vec<String>> {

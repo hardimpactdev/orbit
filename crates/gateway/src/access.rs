@@ -375,39 +375,55 @@ pub async fn record_serving(serving: &crate::Serving) -> laravel::Result<()> {
 /// A future a removal hook returns.
 pub type HookFuture<'a> = Pin<Box<dyn Future<Output = db::Result<()>> + Send + 'a>>;
 
-/// What else ends when a grant ends. `removed` runs inside the removal's transaction, right after the grant is deleted,
-/// so its writes commit or roll back with the deletion; an error rolls the removal back. After the commit, an explicit
-/// grant removal calls `revoke`. Node removal lets hooks finish work that depends on the node's records before deleting
-/// them, then calls `node_removed` after the node deletion commits.
-///
-/// Conn can use this seam to end the consumer’s held sessions on the serving node.
-pub trait AccessRemovalHook: Send + Sync {
-    /// In the transaction: record what ends.
+/// The access ending for an identity. A node change withdraws sessions on both sides.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Revocation<'a> {
+    Grant { serving: &'a str },
+    Identity,
+}
+
+/// The route budget allows time for the claims, database work and the bounded revocation hooks.
+pub(crate) const REVOKE_ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Withdraws credentials that can outlive a change to the node or an access grant.
+pub(crate) trait AccessRemovalHook: Send + Sync {
+    /// Record the end of a grant in the same transaction that deletes it.
     fn removed<'a>(&'a self, consumer: &'a str, serving: &'a str) -> HookFuture<'a>;
 
-    /// After an explicit grant removal commits, also when the grant was already absent.
+    /// Finish revocation while the caller still owns the access claim.
     fn revoke<'a>(
         &'a self,
         state: &'a AppState,
-        consumer: &'a str,
-        serving: &'a str,
+        node: &'a str,
+        change: Revocation<'a>,
     ) -> HookFuture<'a>;
-
-    /// After the grant removal commits, finish work that requires records the node deletion will erase.
-    fn revoke_before_node_delete<'a>(
-        &'a self,
-        _state: &'a AppState,
-        _consumer: &'a str,
-        _serving: &'a str,
-    ) -> HookFuture<'a> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    /// After a node record is deleted, end anything held by that identity.
-    fn node_removed<'a>(&'a self, _state: &'a AppState, _node: &'a str) -> HookFuture<'a> {
-        Box::pin(std::future::ready(Ok(())))
-    }
 }
 
-/// The hooks a removal runs, in order.
-pub type AccessRemovalHooks = Arc<Vec<Arc<dyn AccessRemovalHook>>>;
+pub(crate) type AccessRemovalHooks = Arc<Vec<Arc<dyn AccessRemovalHook>>>;
+
+/// Runs every hook outside the transaction while the caller holds the node access claim.
+pub(crate) async fn revoke_identity(
+    state: &AppState,
+    node: &str,
+    change: Revocation<'_>,
+) -> Result<(), crate::api::ApiError> {
+    let failures: Vec<_> = futures::future::join_all(
+        state
+            .access_hooks
+            .iter()
+            .map(|hook| hook.revoke(state, node, change)),
+    )
+    .await
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
+    if failures.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(%node, ?change, failed_hooks = failures.len(), "node identity revocation failed");
+    Err(crate::api::ApiError::new(
+        axum::http::StatusCode::BAD_GATEWAY,
+        "node_access.revoke_failed",
+        "Revoking the node's credentials failed. Repeat the request to finish revocation.",
+    ))
+}

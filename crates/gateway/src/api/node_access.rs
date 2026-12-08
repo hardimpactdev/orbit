@@ -2,9 +2,9 @@
 //! (`DELETE` on the same path). A grant lets the consumer act on the serving node through the Gateway; it changes no
 //! network reachability. Both record only and contact no node, except what a removal hook revokes after the commit.
 
-use axum::{Extension, extract::Path, http::StatusCode};
+use axum::{Extension, extract::Path};
 use chrono::Utc;
-use laravel::container::Inject;
+use laravel::{container::Inject, http::middleware::Timeout};
 use serde_json::json;
 
 use super::{ApiError, ApiResult, data, nodes::find_node};
@@ -12,11 +12,13 @@ use crate::{AppState, access, db::access as adb};
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.put("node:access:add", "/nodes/{node}/access/{consumer}", add);
-    route.delete(
-        "node:access:remove",
-        "/nodes/{node}/access/{consumer}",
-        remove,
-    );
+    route
+        .delete(
+            "node:access:remove",
+            "/nodes/{node}/access/{consumer}",
+            remove,
+        )
+        .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
 }
 
 /// Repeating a grant that exists succeeds with `already_exists`.
@@ -28,6 +30,14 @@ async fn add(
     let added = super::transaction(async || {
         find_node(&serving).await?;
         find_node(&consumer).await?;
+        for node in [&consumer, &serving] {
+            if crate::db::node_removal::claimed(node).await? {
+                return Err(ApiError::conflict(
+                    "node.removing",
+                    format!("Node {node} is being removed."),
+                ));
+            }
+        }
         Ok(adb::add_grant(&consumer, &serving, Utc::now()).await?)
     })
     .await?;
@@ -49,7 +59,7 @@ async fn remove(
     Extension(caller): Extension<access::Caller>,
     Path((serving, consumer)): Path<(String, String)>,
 ) -> ApiResult {
-    let _claim = state.locks.claim_node_access([&*consumer, &*serving]).await;
+    let _claim = state.locks.claim_revoking([&*consumer, &*serving]).await?;
     let hooks = &state.access_hooks;
     let (removed, self_lockout) = super::transaction(async || {
         find_node(&serving).await?;
@@ -66,17 +76,17 @@ async fn remove(
         Ok((true, self_lockout))
     })
     .await?;
-    for hook in hooks.iter() {
-        if hook.revoke(&state, &consumer, &serving).await.is_err() {
-            tracing::warn!(%consumer, %serving, "node access revoke failed");
-            return Err(ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "node_access.revoke_failed",
-                "The grant is removed, but revoking what it allowed failed; remove it again to finish.",
-            )
-            .with_details(json!({"consumer_node": {"name": consumer}, "serving_node": {"name": serving}})));
-        }
-    }
+    access::revoke_identity(
+        &state,
+        &consumer,
+        access::Revocation::Grant { serving: &serving },
+    )
+    .await
+    .map_err(|error| {
+        error.with_details(
+            json!({"consumer_node": {"name": consumer}, "serving_node": {"name": serving}}),
+        )
+    })?;
     Ok(data(json!({
         "consumer_node": {"name": consumer},
         "serving_node": {"name": serving},

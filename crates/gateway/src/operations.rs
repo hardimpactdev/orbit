@@ -1111,9 +1111,6 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
             }
         }
     };
-    let _access_claim = state.locks.claim_node_access([node.as_str()]).await;
-    // Keep the node and its removal claim if a revoke needs its records for a retry.
-    remove_node_access(&state, &node).await?;
     db::node_removal::delete(&node, offline)
         .await
         .map_err(db_err)?;
@@ -1124,36 +1121,6 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
         "agent": agent,
         "roles_removed": roles_removed,
     }))
-}
-
-async fn remove_node_access(state: &AppState, node: &str) -> Result<(), String> {
-    let edges = db::transaction(async |_| {
-        let edges = db::node_removal::access_edges(node).await?;
-        for (consumer, serving) in &edges {
-            db::access::remove_grant(consumer, serving).await?;
-            for hook in state.access_hooks.iter() {
-                hook.removed(consumer, serving).await?;
-            }
-        }
-        Ok(edges)
-    })
-    .await
-    .map_err(db_err)?;
-
-    let mut result = Ok(());
-    for (consumer, serving) in &edges {
-        for hook in state.access_hooks.iter() {
-            if let Err(error) = hook
-                .revoke_before_node_delete(state, consumer, serving)
-                .await
-            {
-                result = Err(format!(
-                    "node_access.revoke_failed: {consumer} on {serving}: {error}"
-                ));
-            }
-        }
-    }
-    result
 }
 
 async fn remove_online_node(

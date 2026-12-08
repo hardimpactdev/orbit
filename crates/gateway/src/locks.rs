@@ -50,6 +50,8 @@ pub enum ResourceKind {
     IdempotencyKey,
     /// A node's access edges through their transaction and any post-commit revoke.
     NodeAccess,
+    /// Orders realtime auth replies ahead of the connection scan that revokes them.
+    RealtimeAdmission,
     /// A websocket registry mutation and its KV publication.
     WebsocketRegistry,
     /// An app's attachment, rotation or removal.
@@ -111,19 +113,40 @@ pub(crate) fn in_transaction() -> bool {
 }
 
 impl Locks {
-    /// Keeps grant changes and their revokes on either side of a node removal or rename.
+    /// The access key shared by identity changes, grant changes and credential issuance.
+    pub(crate) fn node_access_key(node: &str) -> Key {
+        Key::new(ResourceKind::NodeAccess, node)
+    }
+
+    /// Keeps grant changes and their revokes on either side of an identity change.
     pub(crate) async fn claim_node_access<'a>(
         &self,
         nodes: impl IntoIterator<Item = &'a str>,
     ) -> Claim {
+        self.claim(nodes.into_iter().map(Self::node_access_key), None)
+            .await
+            .expect("an untimed node access claim waits until free")
+    }
+
+    /// Bounds admission time so an HTTP route retains its remaining budget for revocation.
+    pub(crate) async fn claim_revoking<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a str>,
+    ) -> crate::api::ApiResult<Claim> {
         self.claim(
-            nodes
-                .into_iter()
-                .map(|node| Key::new(ResourceKind::NodeAccess, node)),
-            None,
+            nodes.into_iter().map(Self::node_access_key),
+            Some(Duration::from_secs(10)),
         )
         .await
-        .expect("an untimed node access claim waits until free")
+        .map_err(|node| {
+            crate::api::ApiError::conflict(
+                "node.busy",
+                format!(
+                    "An access change is already running on node {}.",
+                    node.name()
+                ),
+            )
+        })
     }
 
     /// Holds every key in `keys`, or none: the first held key (in sorted order) is the error.

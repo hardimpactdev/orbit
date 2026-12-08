@@ -251,7 +251,7 @@ pub struct AppState {
     /// The serving host acts with control-plane authority.
     pub serving_node: Option<Arc<str>>,
     /// Services that stop when a node access grant ends.
-    pub access_hooks: access::AccessRemovalHooks,
+    pub(crate) access_hooks: access::AccessRemovalHooks,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// How long node.add waits for the node's first presence put.
     pub node_add_timeout: chrono::TimeDelta,

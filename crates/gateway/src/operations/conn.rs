@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use super::{JobResult, db_err, instances::instance_key, send_step};
 use crate::{
     AppState,
-    access::{AccessRemovalHook, HookFuture},
+    access::{AccessRemovalHook, HookFuture, Revocation},
     db::{self, conn as cdb, instances as idb},
 };
 
@@ -196,14 +196,23 @@ pub async fn pairing_revoke(state: AppState, consumer: String, serving: String) 
         .await
         .map_err(db_err)?;
     // A server that cannot be reached must not leave the consumer connected on other Instances.
-    let results = join_all(
+    let mut results = Vec::new();
+    let mut errors = Vec::new();
+    for result in join_all(
         instances
             .into_iter()
             .map(|id| revoke_instance(&state, id, &consumer)),
     )
     .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    {
+        match result {
+            Ok(result) => results.push(result),
+            Err(error) => errors.push(error),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
     Ok(json!({"consumer": consumer, "serving": serving, "instances": results}))
 }
 
@@ -265,41 +274,34 @@ pub async fn revoke_access(state: &AppState, consumer: &str, serving: &str) -> R
     {
         return Ok(());
     }
-    let (c, s) = (consumer.to_owned(), serving.to_owned());
     let wait = super::action_timeout(action::CONN_SESSION_REVOKE) + Duration::from_secs(30);
-    // The revoke's end is a release of the lock map; listen before it starts.
-    let mut ended = state.locks.releases(Some(wait));
-    let op = super::start(
-        state,
+    let mut op = super::record(
         serving,
         REVOKE,
         json!({"consumer": consumer, "serving": serving}),
-        move |st| pairing_revoke(st, c, s),
     )
     .await
     .map_err(db_err)?;
-    loop {
-        let now = db::get_operation(op.id).await.map_err(db_err)?;
-        match now.as_ref().map(|o| o.status) {
-            Some(db::Status::Succeeded) => return Ok(()),
-            Some(db::Status::Running) if ended.next().await => {}
-            Some(db::Status::Running) => {
-                return Err(format!(
-                    "operation {} did not finish within {}s",
-                    op.id,
-                    wait.as_secs()
-                ));
-            }
-            _ => {
-                return Err(now
-                    .and_then(|o| o.error)
-                    .unwrap_or_else(|| format!("operation {} failed", op.id)));
-            }
-        }
-    }
+    let steps = super::Steps {
+        operation: op.id,
+        sent: Default::default(),
+    };
+    let result = super::STEPS
+        .scope(steps, async {
+            tokio::time::timeout(
+                wait,
+                pairing_revoke(state.clone(), consumer.into(), serving.into()),
+            )
+            .await
+            .unwrap_or_else(|_| Err(format!("Conn revocation exceeded {}s", wait.as_secs())))
+        })
+        .await;
+    super::conclude(&mut op, result);
+    db::finish_operation(&op).await.map_err(db_err)?;
+    op.error.map_or(Ok(()), Err)
 }
 
-/// Ends Conn sessions when the access grant that authorized them is removed.
+/// Ends the Conn sessions affected by a grant removal or an identity change.
 pub(crate) struct AccessRemoval;
 
 impl AccessRemovalHook for AccessRemoval {
@@ -310,22 +312,35 @@ impl AccessRemovalHook for AccessRemoval {
     fn revoke<'a>(
         &'a self,
         state: &'a AppState,
-        consumer: &'a str,
-        serving: &'a str,
+        node: &'a str,
+        change: Revocation<'a>,
     ) -> HookFuture<'a> {
         Box::pin(async move {
-            revoke_access(state, consumer, serving)
-                .await
-                .map_err(laravel::Error::msg)
+            let edges = match change {
+                Revocation::Grant { serving } => vec![(node.to_owned(), serving.to_owned())],
+                Revocation::Identity => {
+                    db::transaction(async |_| {
+                        let edges = cdb::identity_session_edges(node).await?;
+                        for (consumer, serving) in &edges {
+                            cdb::mark_revoking(consumer, serving, Utc::now()).await?;
+                        }
+                        Ok(edges)
+                    })
+                    .await?
+                }
+            };
+            let results = join_all(
+                edges
+                    .iter()
+                    .map(|(consumer, serving)| revoke_access(state, consumer, serving)),
+            )
+            .await;
+            let errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(laravel::Error::msg(errors.join("; ")))
+            }
         })
-    }
-
-    fn revoke_before_node_delete<'a>(
-        &'a self,
-        state: &'a AppState,
-        consumer: &'a str,
-        serving: &'a str,
-    ) -> HookFuture<'a> {
-        self.revoke(state, consumer, serving)
     }
 }

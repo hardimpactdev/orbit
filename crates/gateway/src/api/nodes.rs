@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::container::Inject;
+use laravel::{container::Inject, http::middleware::Timeout};
 use orbit_proto::{ROLES, action, is_mutable_role, is_role, is_singleton_role, roles_conflict};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,9 +24,13 @@ use crate::{
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("node:list", "/nodes", list);
-    route.post("node:add", "/nodes", add);
+    route
+        .post("node:add", "/nodes", add)
+        .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
     route.get("node:show", "/nodes/{node}", show);
-    route.delete("node:remove", "/nodes/{node}", remove);
+    route
+        .delete("node:remove", "/nodes/{node}", remove)
+        .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
     route.get("node:role:list", "/nodes/{node}/roles", role_list);
     route.post("node:role:add", "/nodes/{node}/roles", role_add);
     route.delete(
@@ -467,28 +471,14 @@ async fn add(
     // node.add issues the node's NATS key and installs its seed over SSH. A node that never
     // checked in (no heartbeat, seal key, or version, no active role, no WireGuard key, Linux
     // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`).
+    let _access_claim = state.locks.claim_revoking([name.as_str()]).await?;
+    if let Some(existing) = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?
+        && existing.wireguard_ip.as_deref() != Some(&wireguard_ip)
+    {
+        access::revoke_identity(&state, &name, access::Revocation::Identity).await?;
+    }
     let op = super::transaction(async || {
-        ensure_no_running_node_operation(&name).await?;
-        let existing = db::get_node(&name).await?;
-        if let Some(ref node) = existing
-            && !node.can_reenroll()
-        {
-            return Err(ApiError::conflict(
-                "node.exists",
-                format!("node {name} already exists"),
-            ));
-        }
-        let existing_address = existing
-            .as_ref()
-            .and_then(|node| node.wireguard_ip.as_deref());
-        if state.serving_node.as_deref() == Some(&name) && existing_address != Some(&wireguard_ip) {
-            return Err(ApiError::conflict(
-                "node.serving_host",
-                "The serving host's address is configured by the Gateway.",
-            ));
-        }
-        check_address_available(&name, &wireguard_ip).await?;
-        check_requested_roles_singleton(&name, &target.roles).await?;
+        let existing = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?;
         if existing.is_some() {
             db::reenroll_node_with_settings(
                 &name,
@@ -523,6 +513,42 @@ async fn add(
         res
     });
     Ok(accepted(op))
+}
+
+async fn check_enrollment(
+    state: &AppState,
+    name: &str,
+    wireguard_ip: &str,
+    roles: &[String],
+) -> ApiResult<Option<db::Node>> {
+    ensure_no_running_node_operation(name).await?;
+    let existing = db::get_node(name).await?;
+    if let Some(ref node) = existing
+        && !node.can_reenroll()
+    {
+        return Err(ApiError::conflict(
+            "node.exists",
+            format!("node {name} already exists"),
+        ));
+    }
+    let existing_address = existing
+        .as_ref()
+        .and_then(|node| node.wireguard_ip.as_deref());
+    if state.serving_node.as_deref() == Some(name) && existing_address != Some(wireguard_ip) {
+        return Err(ApiError::conflict(
+            "node.serving_host",
+            "The serving host's address is configured by the Gateway.",
+        ));
+    }
+    check_address_available(name, wireguard_ip).await?;
+    check_requested_roles_singleton(name, roles).await?;
+    if db::node_removal::claimed(name).await? {
+        return Err(ApiError::conflict(
+            "node.removing",
+            format!("Node {name} is being removed."),
+        ));
+    }
+    Ok(existing)
 }
 
 pub(super) async fn check_address_available(node: &str, address: &str) -> ApiResult<()> {
@@ -569,6 +595,7 @@ async fn add_without_agent(
         ));
     }
     let ip = ip.to_string();
+    let _access_claim = state.locks.claim_revoking([body.name.as_str()]).await?;
     let node = super::transaction(async || {
         check_address_available(&body.name, &ip).await?;
         if !db::access::insert_operator_node(&body.name, &ip, platform, Utc::now()).await? {
@@ -706,7 +733,8 @@ async fn remove(
     let Removal { offline, force } = removal(&body)?;
     find_node(&node).await?;
     let claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
-    let op = super::transaction(async || {
+    let _access_claim = state.locks.claim_revoking([node.as_str()]).await?;
+    super::transaction(async || {
         ensure_no_running_node_operation(&node).await?;
         let n = find_node(&node).await?;
         if !n.roles.is_empty() && !force {
@@ -733,6 +761,14 @@ async fn remove(
                 )
             })?;
         }
+        if let Some(refused) = db::node_removal::claim(&node, offline, Utc::now()).await? {
+            return Err(ApiError::conflict(refused.code, refused.message));
+        }
+        db::access::remove_node_grants(&node).await?;
+        Ok(())
+    }).await?;
+    access::revoke_identity(&state, &node, access::Revocation::Identity).await?;
+    let op = super::transaction(async || {
         Ok(operations::record(
             &node,
             kind::NODE_REMOVE,

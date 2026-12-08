@@ -12,7 +12,7 @@
 
 use axum::{Extension, Json, body::Bytes, extract::Path, http::StatusCode, response::Response};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use laravel::container::Inject;
+use laravel::{container::Inject, http::middleware::Timeout};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -30,7 +30,9 @@ use crate::{
 };
 
 pub fn routes(route: &mut super::Api<'_>) {
-    route.patch("node:update", "/nodes/{node}", update);
+    route
+        .patch("node:update", "/nodes/{node}", update)
+        .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
     route.post(
         "node:role:relocate",
         "/nodes/{node}/roles/{role}/relocate",
@@ -216,7 +218,6 @@ async fn update(
     Path(node): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let current = find_node(&node).await?;
     let body = object(
         &body,
         &[
@@ -233,8 +234,20 @@ async fn update(
             "The request body must contain at least one of name, platform, wireguard_ip, wireguard_public_key, or settings.",
         ));
     }
+    let requested_name = string(&body, "name")?;
+    let _access_claim = if requested_name.is_some() || body.contains_key("wireguard_ip") {
+        Some(
+            state
+                .locks
+                .claim_revoking([node.as_str(), requested_name.unwrap_or(&node)])
+                .await?,
+        )
+    } else {
+        None
+    };
+    let current = find_node(&node).await?;
     // A value equal to the stored one is no change.
-    let name = string(&body, "name")?.filter(|n| *n != current.name);
+    let name = requested_name.filter(|n| *n != current.name);
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
     let key = string(&body, "wireguard_public_key")?
         .filter(|k| current.wireguard_public_key.as_deref() != Some(*k));
@@ -357,10 +370,18 @@ async fn update(
         }
         None => None,
     };
-    let _access_claim = match name {
-        Some(new) => Some(state.locks.claim_node_access([node.as_str(), new]).await),
-        None => None,
-    };
+    if name.is_some() || address.is_some() {
+        if db::node_removal::claimed(&current.name).await? {
+            return Err(ApiError::conflict(
+                "node.removing",
+                format!("Node {node} is being removed."),
+            ));
+        }
+        if let Some(address) = &address {
+            check_address_available(&current.name, address).await?;
+        }
+        access::revoke_identity(&state, &current.name, access::Revocation::Identity).await?;
+    }
     let unchanged = name.is_none()
         && platform.is_none()
         && key.is_none()

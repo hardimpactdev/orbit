@@ -214,8 +214,16 @@ fn retrying_node_removal_finishes_revoking_sessions_after_the_grant_is_gone() {
         operator("phone", PHONE).await;
         issue_token(&s, PHONE).await;
 
-        let failed = remove_phone(&s).await;
-        assert_eq!(failed["status"], "failed", "{failed}");
+        let (status, failed) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/nodes/phone",
+            Some(json!({"offline": true, "force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{failed}");
+        assert_eq!(failed["error"]["code"], "node_access.revoke_failed");
+        assert!(db::node_removal::claimed("phone").await.unwrap());
         assert!(db::get_node("phone").await.unwrap().is_some());
         assert!(!db::access::has_grant("phone", "sabre").await.unwrap());
         let pending = cdb::revoking(id, "phone").await.unwrap();
@@ -245,7 +253,7 @@ fn enrolling_a_node_with_a_removed_name_does_not_inherit_its_conn_token() {
 }
 
 #[test]
-fn revoking_access_after_rename_matches_the_held_conn_session() {
+fn renaming_a_node_revokes_its_held_conn_session() {
     with_agent(answer, async |s, agent| {
         let id = fleet(&agent).await;
         operator("phone", PHONE).await;
@@ -259,6 +267,8 @@ fn revoking_access_after_rename_matches_the_held_conn_session() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(cdb::open(id, "new-phone").await.unwrap().is_none());
+        assert_eq!(of(&agent.runs(), action::CONN_SESSION_REVOKE).len(), 1);
         let (status, body) = call(
             &s,
             Method::DELETE,

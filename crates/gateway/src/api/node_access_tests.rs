@@ -10,7 +10,7 @@ use laravel::Application;
 use serde_json::{Value, json};
 
 use super::tests::{SERVING_NODE, call, record_serving, state};
-use crate::access::{self, AccessRemovalHook, HookFuture, Scope};
+use crate::access::{self, AccessRemovalHook, HookFuture, Revocation, Scope};
 use crate::{AppState, db};
 
 const MAC: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 6);
@@ -555,6 +555,7 @@ async fn removing_your_own_grant_to_the_gateway_node_reports_self_lockout(app: A
 struct Seen {
     removed: Vec<(String, String)>,
     revoked: Vec<(String, String)>,
+    revoked_identities: Vec<String>,
     fail_removed: bool,
     fail_revoke: bool,
 }
@@ -583,10 +584,24 @@ impl AccessRemovalHook for Recording {
         &'a self,
         state: &'a AppState,
         consumer: &'a str,
-        serving: &'a str,
+        change: Revocation<'a>,
     ) -> HookFuture<'a> {
         Box::pin(async move {
             assert!(!crate::locks::in_transaction());
+            let Revocation::Grant { serving } = change else {
+                assert!(
+                    state
+                        .locks
+                        .held(&crate::locks::Locks::node_access_key(consumer))
+                );
+                SEEN.lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .revoked_identities
+                    .push(consumer.into());
+                return Ok(());
+            };
             for node in [consumer, serving] {
                 let key = crate::locks::Key::new(crate::locks::ResourceKind::NodeAccess, node);
                 assert!(state.locks.held(&key), "re-grants must wait for the revoke");
@@ -595,16 +610,31 @@ impl AccessRemovalHook for Recording {
             let mut seen = SEEN.lock().unwrap();
             let seen = seen.as_mut().unwrap();
             seen.revoked.push((consumer.into(), serving.into()));
-            if seen.fail_revoke {
-                return Err(laravel::Error::msg("server unreachable"));
-            }
             Ok(())
         })
     }
 }
 
+struct FailingRevoke;
+
+impl AccessRemovalHook for FailingRevoke {
+    fn removed<'a>(&'a self, _: &'a str, _: &'a str) -> HookFuture<'a> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn revoke<'a>(&'a self, _: &'a AppState, _: &'a str, _: Revocation<'a>) -> HookFuture<'a> {
+        Box::pin(async {
+            if SEEN.lock().unwrap().as_ref().unwrap().fail_revoke {
+                Err(laravel::Error::msg("server unreachable"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
 fn with_hook(s: &mut AppState) {
-    s.access_hooks = Arc::new(vec![Arc::new(Recording)]);
+    s.access_hooks = Arc::new(vec![Arc::new(FailingRevoke), Arc::new(Recording)]);
 }
 
 fn hooked() -> Application {
@@ -647,9 +677,70 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     let (status, body) = call(&s, Method::DELETE, uri, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["already_absent"], true);
+    // A failed hook must leave the old identity in place for PATCH, re-enrollment and removal.
+    for (method, uri, request) in [
+        (
+            Method::PATCH,
+            "/api/v1/nodes/nick",
+            json!({"name": "new-nick"}),
+        ),
+        (
+            Method::PATCH,
+            "/api/v1/nodes/nick",
+            json!({"wireguard_ip": "10.44.0.36"}),
+        ),
+        (
+            Method::POST,
+            "/api/v1/nodes",
+            json!({"name": "sabre", "host": "ssh.example.org", "wireguard_ip": "10.44.0.37", "ssh_host_fingerprint": super::tests::FP}),
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/nodes/nick",
+            json!({"offline": true, "force": true}),
+        ),
+    ] {
+        SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = true;
+        let (status, body) = call(&s, method, uri, Some(request)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"]["code"], "node_access.revoke_failed");
+        assert!(db::get_node("new-nick").await.unwrap().is_none());
+        assert_eq!(
+            db::get_node("nick")
+                .await
+                .unwrap()
+                .unwrap()
+                .wireguard_ip
+                .as_deref(),
+            Some("10.44.0.6")
+        );
+        assert_ne!(
+            db::get_node("sabre")
+                .await
+                .unwrap()
+                .unwrap()
+                .wireguard_ip
+                .as_deref(),
+            Some("10.44.0.37")
+        );
+    }
+    assert!(db::node_removal::claimed("nick").await.unwrap());
+    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = false;
+    let (status, body) = call(
+        &s,
+        Method::DELETE,
+        "/api/v1/nodes/nick",
+        Some(json!({"offline": true, "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let seen = SEEN.lock().unwrap().take().unwrap();
     assert_eq!(seen.removed, vec![pair.clone(), pair.clone()]);
     assert_eq!(seen.revoked, vec![pair.clone(), pair]);
+    assert_eq!(
+        seen.revoked_identities,
+        ["nick", "nick", "sabre", "nick", "nick"]
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]

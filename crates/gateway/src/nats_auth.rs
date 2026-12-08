@@ -11,6 +11,7 @@
 
 use std::net::IpAddr;
 
+use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use futures::StreamExt as _;
@@ -42,7 +43,6 @@ pub struct Keys {
     issuer: KeyPair,
     gateway: KeyPair,
     realtime_grant: [u8; 32],
-    realtime_admission: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Keys {
@@ -71,7 +71,6 @@ impl Keys {
             issuer: nkey("orbit-nats-account:issuer", KeyPairType::Account)?,
             gateway: nkey("orbit-nats-user:gateway", KeyPairType::User)?,
             realtime_grant: derive("orbit-nats-realtime:grant:v1"),
-            realtime_admission: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -476,9 +475,13 @@ where
 }
 
 async fn realtime_allowed(state: &AppState, node: &str, peer: IpAddr) -> db::Result<bool> {
-    if !access::caller(peer)
-        .await?
-        .is_some_and(|caller| caller.node == node)
+    if state
+        .locks
+        .held(&crate::locks::Locks::node_access_key(node))
+        || db::node_removal::claimed(node).await?
+        || !access::caller(peer)
+            .await?
+            .is_some_and(|caller| caller.node == node)
     {
         return Ok(false);
     }
@@ -535,58 +538,107 @@ async fn system_request<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&response.payload)?)
 }
 
+async fn claim_realtime_admission(state: &AppState) -> crate::locks::Claim {
+    state
+        .locks
+        .claim(
+            [crate::locks::Key::new(
+                crate::locks::ResourceKind::RealtimeAdmission,
+                "",
+            )],
+            None,
+        )
+        .await
+        .expect("an untimed realtime claim waits until free")
+}
+
 async fn disconnect_realtime(state: &AppState, node: &str) -> anyhow::Result<()> {
-    let _admission = state.nats_keys.realtime_admission.lock().await;
+    // Let in-flight auth replies reach the server before asking for its connections. New
+    // replies for this node are denied by the node access claim held by the caller.
+    drop(claim_realtime_admission(state).await);
     let server = state.nats.server_info().server_id;
     let server_subject = format!("{SERVER_REQUEST}.{server}");
     let username = realtime_user(node);
-    let query = ConnectionQuery {
-        acc: ACCOUNT,
-        auth: true,
-        user: &username,
-        limit: 128,
-    };
-
-    // Each batch removes its own IDs, so the remaining connections move to the first page.
-    loop {
-        let response =
-            system_request::<Connections>(&state.nats, format!("{server_subject}.CONNZ"), &query)
-                .await?;
-        let Some(data) = response.data else {
-            anyhow::bail!("NATS CONNZ failed");
-        };
-        let last_page = data.connections.len() < query.limit;
-        futures::future::try_join_all(data.connections.into_iter().map(|connection| {
-            let subject = format!("{server_subject}.KICK");
-            let client = &state.nats;
+    kick_connections(
+        |limit| {
+            let subject = format!("{server_subject}.CONNZ");
+            let username = &username;
             async move {
-                let response = system_request::<()>(
-                    client,
-                    subject,
-                    &Kick {
-                        cid: connection.cid,
-                    },
-                )
-                .await?;
+                let query = ConnectionQuery {
+                    acc: ACCOUNT,
+                    auth: true,
+                    user: username,
+                    limit,
+                };
+                let response = system_request::<Connections>(&state.nats, subject, &query).await?;
+                let data = response.data.context("NATS CONNZ failed")?;
+                Ok(data
+                    .connections
+                    .into_iter()
+                    .map(|connection| connection.cid)
+                    .collect())
+            }
+        },
+        |cid| {
+            let subject = format!("{server_subject}.KICK");
+            async move {
+                let response = system_request::<()>(&state.nats, subject, &Kick { cid }).await?;
+                // A client may close on its own between CONNZ and KICK.
                 if let Some(error) = response.error {
-                    // A client may close on its own between CONNZ and KICK.
                     anyhow::ensure!(
                         error.description == "no such client or leafnode id",
                         "NATS KICK failed ({})",
                         error.code
                     );
                 }
-                Ok::<_, anyhow::Error>(())
+                Ok(())
             }
-        }))
-        .await?;
-        if last_page {
-            return Ok(());
-        }
-    }
+        },
+    )
+    .await
 }
 
-/// Ends WebSocket sessions whose Gateway authority has been removed.
+async fn kick_connections<List, KickResult>(
+    connections: impl Fn(usize) -> List,
+    kick: impl Fn(u64) -> KickResult,
+) -> anyhow::Result<()>
+where
+    List: Future<Output = anyhow::Result<Vec<u64>>>,
+    KickResult: Future<Output = anyhow::Result<()>>,
+{
+    let mut failures = std::collections::BTreeMap::new();
+    loop {
+        // Fetch from the start each time. Connections may disappear between queries, including
+        // a failed request whose kick took effect. Expand past any failures still on the list.
+        let limit = 128 + failures.len();
+        let connections = connections(limit).await?;
+        let last_page = connections.len() < limit;
+        let pending = connections
+            .into_iter()
+            .filter(|cid| !failures.contains_key(cid));
+        let results = futures::future::join_all(pending.map(|cid| {
+            let kicked = kick(cid);
+            async move { (cid, kicked.await) }
+        }))
+        .await;
+        failures.extend(
+            results
+                .into_iter()
+                .filter_map(|(cid, result)| result.err().map(|err| (cid, err))),
+        );
+        if last_page {
+            break;
+        }
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "{} NATS KICK requests failed",
+        failures.len()
+    );
+    Ok(())
+}
+
+/// Ends the node's realtime connections when its identity or an access edge changes.
 pub(crate) struct AccessRemoval;
 
 impl access::AccessRemovalHook for AccessRemoval {
@@ -597,24 +649,17 @@ impl access::AccessRemovalHook for AccessRemoval {
     fn revoke<'a>(
         &'a self,
         state: &'a AppState,
-        consumer: &'a str,
-        serving: &'a str,
+        node: &'a str,
+        _change: access::Revocation<'a>,
     ) -> access::HookFuture<'a> {
         Box::pin(async move {
-            if access::gateway_node(state).await?.as_deref() == Some(serving)
-                && !access::has_gateway_authority(state, consumer).await?
-            {
-                self.node_removed(state, consumer).await?;
-            }
-            Ok(())
-        })
-    }
-
-    fn node_removed<'a>(&'a self, state: &'a AppState, node: &'a str) -> access::HookFuture<'a> {
-        Box::pin(async move {
-            disconnect_realtime(state, node)
-                .await
-                .map_err(|err| laravel::Error::msg(err.to_string()))
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                disconnect_realtime(state, node),
+            )
+            .await
+            .map_err(|_| laravel::Error::msg("NATS revocation timed out"))?
+            .map_err(|err| laravel::Error::msg(err.to_string()))
         })
     }
 }
@@ -646,7 +691,7 @@ pub(crate) async fn serve(
         // Both replies and revocation requests use state.nats. NATS applies an auth reply
         // before processing the CONNZ request that follows it on the same connection.
         let _admission = if req.websocket_client {
-            Some(state.nats_keys.realtime_admission.lock().await)
+            Some(claim_realtime_admission(&state).await)
         } else {
             None
         };
@@ -694,6 +739,42 @@ pub(crate) async fn serve(
 pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_failed_kick_does_not_cancel_other_connections() {
+        let connections =
+            std::sync::Mutex::new((1..=130).collect::<std::collections::BTreeSet<_>>());
+        let error = kick_connections(
+            |limit| {
+                std::future::ready(Ok(connections
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .take(limit)
+                    .copied()
+                    .collect()))
+            },
+            |cid| {
+                let connections = &connections;
+                async move {
+                    tokio::task::yield_now().await;
+                    assert!(
+                        connections.lock().unwrap().remove(&cid),
+                        "kick {cid} repeated"
+                    );
+                    anyhow::ensure!(cid != 1, "failed to receive the first kick reply");
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "1 NATS KICK requests failed");
+        assert!(
+            connections.into_inner().unwrap().is_empty(),
+            "some connections were skipped"
+        );
+    }
 
     const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 

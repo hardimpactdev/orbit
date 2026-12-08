@@ -264,15 +264,6 @@ async fn queue(kind: &'static str, data: EventData) -> db::Result<()> {
     laravel::db::after_commit(move || async move {
         // A tool run of the Gateway binary has no state and no clients.
         if let Ok(state) = laravel::container::resolve::<AppState>().await {
-            if event.kind == "node.deleted"
-                && let EventData::Core { record_id, .. } = &event.data
-            {
-                for hook in state.access_hooks.iter() {
-                    if let Err(err) = hook.node_removed(&state, record_id).await {
-                        tracing::warn!(%err, node = record_id, "revoke access for deleted node");
-                    }
-                }
-            }
             state.events.send(event);
         }
         Ok(())
@@ -1649,6 +1640,10 @@ mod tests {
                     .json(json!({"offline": true, "force": true}))
                     .await;
                 assert_eq!(response.status(), StatusCode::ACCEPTED);
+                let body: Value = serde_json::from_str(&response.text()).unwrap();
+                let id = body["data"]["id"].as_str().unwrap();
+                let operation = crate::api::tests::finished(&s, id).await;
+                assert_eq!(operation["status"], "succeeded", "{operation}");
             } else {
                 let response = app
                     .delete(format!("/api/v1/nodes/{SERVING_NODE}/access/laptop"))

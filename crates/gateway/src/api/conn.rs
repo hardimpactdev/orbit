@@ -9,9 +9,11 @@
 //! Ported from Orbit's `held_session.rs` (`families/conn_tasks/conn/public`). Left out: renewal, pairings, the admin
 //! session the old Gateway kept per server, and the managed-authority notices.
 
+use std::net::SocketAddr;
+
 use axum::{
     Extension,
-    extract::Path,
+    extract::{ConnectInfo, Path},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -38,16 +40,33 @@ pub fn routes(route: &mut super::Api<'_>) {
 
 async fn session(
     state: Inject<AppState>,
-    Extension(Caller { node: consumer, .. }): Extension<Caller>,
+    Extension(caller): Extension<Caller>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(environment): Path<String>,
 ) -> ApiResult<Response> {
+    let consumer = &caller.node;
+    let serving = cdb::by_environment(&environment)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("Conn environment {environment} not found")))?
+        .node;
+    let access_keys =
+        [consumer.as_str(), serving.as_str()].map(crate::locks::Locks::node_access_key);
+    let _claim = state.locks.try_claim(access_keys).map_err(|_| {
+        ApiError::conflict(
+            "conn.session_pending",
+            "Node access is changing. Read again.",
+        )
+    })?;
     let started = super::transaction(async || {
         let env = cdb::by_environment(&environment).await?.ok_or_else(|| {
             ApiError::not_found(format!("Conn environment {environment} not found"))
         })?;
         // A grant removed after middleware admission must not issue or return a token.
-        if db::node_removal::claimed(&consumer).await?
-            || !access::allows(&consumer, &env.node).await?
+        if env.node != serving
+            || access::wireguard_caller(peer.ip()).await?.as_ref() != Some(&caller)
+            || db::node_removal::claimed(consumer).await?
+            || db::node_removal::claimed(&env.node).await?
+            || !access::allows(consumer, &env.node).await?
         {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -77,7 +96,7 @@ async fn session(
                 format!("instance {} is transferring", i.id),
             ));
         }
-        if let Some(held) = cdb::open(i.id, &consumer).await? {
+        if let Some(held) = cdb::open(i.id, consumer).await? {
             if held.status == cdb::status::HELD {
                 return Ok(Answer::Held(env, held));
             }
@@ -87,7 +106,7 @@ async fn session(
             // A restart can leave an interrupted Operation recorded before it releases the row.
             cdb::mark_held_revoking(held.id, Utc::now()).await?;
         }
-        let held = cdb::insert_issuing(i.id, &consumer, &ops::subject(), Utc::now()).await?;
+        let held = cdb::insert_issuing(i.id, consumer, &ops::subject(), Utc::now()).await?;
         let input = json!({"held_id": held, "instance_id": i.id, "consumer": consumer});
         let op = operations::record(&i.node, ops::HOLD, input).await?;
         Ok(Answer::Started(op, held))

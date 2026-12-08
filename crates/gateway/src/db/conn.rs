@@ -340,6 +340,18 @@ pub(crate) async fn transfer_revocations(instance_id: i64) -> Result<Vec<Revocat
     .collect()
 }
 
+/// Every Conn access edge using a node as either consumer or serving host.
+pub(crate) async fn identity_session_edges(node: &str) -> Result<Vec<(String, String)>> {
+    sql("SELECT DISTINCT s.consumer, i.node FROM conn_held_sessions s JOIN instances i ON i.id = s.instance_id
+         WHERE s.consumer = ?1 OR i.node = ?1 ORDER BY 1, 2")?
+        .bind(node)
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+        .collect()
+}
+
 /// The Instances of `serving` on whose server `consumer` still has sessions to revoke.
 pub async fn revoking_instances(consumer: &str, serving: &str) -> Result<Vec<i64>> {
     sql("SELECT DISTINCT s.instance_id FROM conn_held_sessions s JOIN instances i ON i.id = s.instance_id

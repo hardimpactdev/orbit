@@ -406,6 +406,16 @@
                 }
               }
             }
+          },
+          "502": {
+            "description": "The existing node identity could not be revoked during re-enrollment (`node_access.revoke_failed`). Retry the request to finish.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -528,6 +538,16 @@
                 }
               }
             }
+          },
+          "502": {
+            "description": "The node identity could not be revoked (`node_access.revoke_failed`). Its grants are removed and the node stays claimed for removal. Retry the request to finish.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       },
@@ -565,7 +585,11 @@
                       "ipados"
                     ]
                   },
-                  "wireguard_public_key": {
+                  "wireguard_ip": {
+                  "type": "string",
+                  "description": "A unique host address within the Gateway's WireGuard CIDR. Updating the address requires Gateway access. Set the Gateway serving node's address through its configuration."
+                },
+                "wireguard_public_key": {
                     "type": "string",
                     "description": "Canonical base64 of 32 bytes. Only for an operator device (`macos` or `ipados`); unique across nodes."
                   },
@@ -623,6 +647,16 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "502": {
+            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). Retry the request to finish.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
