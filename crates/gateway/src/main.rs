@@ -44,8 +44,6 @@ pub struct Config {
     pub listen: String,
     /// Gateway and transport ports parsed from the configured addresses.
     pub firewall_ports: firewall::GatewayPorts,
-    /// Existing NATS client token, used only by the callout.
-    pub token: String,
     pub serving: Option<Serving>,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
@@ -112,8 +110,6 @@ impl Config {
     fn from_env() -> anyhow::Result<Self> {
         let var =
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
-        let token = std::env::var("ORBIT_TOKEN").context("ORBIT_TOKEN is required")?;
-        anyhow::ensure!(!token.is_empty(), "ORBIT_TOKEN must not be empty");
         let serving = Serving::from_vars(
             std::env::var("ORBIT_SERVING_NODE").ok(),
             std::env::var("ORBIT_SERVING_ADDRESS").ok(),
@@ -152,7 +148,6 @@ impl Config {
             db_path: var("ORBIT_DB", "orbit.db"),
             listen,
             firewall_ports,
-            token,
             serving,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
@@ -224,7 +219,6 @@ pub struct AppState {
     pub bus: Arc<bus::Bus>,
     /// The NATS subject prefix shared with every agent.
     pub subject_prefix: Arc<str>,
-    pub token: Arc<str>,
     /// The serving host acts with control-plane authority.
     pub serving_node: Option<Arc<str>>,
     /// Services that stop when a node access grant ends.
@@ -283,7 +277,6 @@ impl AppState {
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
             nats,
             subject_prefix: config.subject_prefix.as_str().into(),
-            token: config.token.as_str().into(),
             serving_node: config.serving.as_ref().map(|s| s.node.as_str().into()),
             access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),
@@ -322,7 +315,6 @@ impl AppState {
             )),
             nats,
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
-            token: "t".into(),
             serving_node: Some(api::tests::SERVING_NODE.into()),
             access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),

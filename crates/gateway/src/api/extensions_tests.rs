@@ -489,10 +489,7 @@ async fn probe_committed_settings_are_published_to_real_nats(app: Application) {
     assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
 
     let topic = "omega.events.probe.setting_changed";
-    let client = async_nats::ConnectOptions::with_token("api-token".into())
-        .connect(&server.url)
-        .await
-        .unwrap();
+    let client = server.realtime().await;
     let mut subscription = client.subscribe(topic).await.unwrap();
     client.flush().await.unwrap();
 

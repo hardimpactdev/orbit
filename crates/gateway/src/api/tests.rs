@@ -3475,7 +3475,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
         // NATS auth callout refuses the revoked key.
         let auth = state
             .nats_keys
-            .test_authorize_seed(&state.subject_prefix, &state.token, &issued_seed)
+            .test_authorize_seed(&state.subject_prefix, &issued_seed)
             .await;
         assert_eq!(auth["nats"]["error"], "nats.node_unknown", "{auth}");
         assert!(auth["nats"].get("jwt").is_none(), "{auth}");
@@ -3589,7 +3589,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
         );
         let auth = state
             .nats_keys
-            .test_authorize_seed(&state.subject_prefix, &state.token, &issued_seed)
+            .test_authorize_seed(&state.subject_prefix, &issued_seed)
             .await;
         assert!(auth["nats"].get("jwt").is_some(), "{auth}");
     }));

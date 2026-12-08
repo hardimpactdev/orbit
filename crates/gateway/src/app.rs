@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::Application;
-use laravel::config::{Env, database::ConnectionConfig};
+use laravel::config::{Env, database::ConnectionConfig, logging::LogLevel};
 use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::middleware::{
@@ -62,6 +62,13 @@ fn migrations() -> laravel::db::Migrations {
     migrations
 }
 
+fn without_nats_wire_trace(level: &LogLevel) -> LogLevel {
+    // Transport traces include auth callout payloads, which carry reusable grants.
+    format!("{},async_nats::connection=off", level.as_str())
+        .parse()
+        .expect("a valid log filter with the NATS transport target disabled")
+}
+
 /// The application without services: configuration, database, middleware and routes. `listen` is
 /// `ORBIT_LISTEN`, already checked by [`listen_address`].
 pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> ApplicationBuilder {
@@ -76,6 +83,10 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             config.server.port = port;
             if let Some(level) = level.and_then(|l| l.parse().ok()) {
                 config.logging.level = level;
+            }
+            config.logging.level = without_nats_wire_trace(&config.logging.level);
+            for channel in &mut config.logging.channels {
+                channel.level = channel.level.as_ref().map(without_nats_wire_trace);
             }
             config.database.add_connection(CONNECTION, database);
             config.database.default = CONNECTION.into();
@@ -385,6 +396,31 @@ pub fn testing_on_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_log_channels_exclude_nats_wire_traces() {
+        let app = configure(
+            "127.0.0.1:8080",
+            Env::from_iter([
+                ("LOG_LEVEL", "trace"),
+                ("LOG_CHANNEL", "stderr"),
+                ("LOG_STDERR_LEVEL", "trace"),
+            ]),
+            ConnectionConfig::new("sqlite::memory:"),
+        )
+        .create();
+        let logging = &app.config().logging;
+        assert!(
+            logging
+                .level
+                .as_str()
+                .ends_with("async_nats::connection=off")
+        );
+        assert_eq!(
+            logging.channels[0].level.as_ref().unwrap().as_str(),
+            "trace,async_nats::connection=off"
+        );
+    }
 
     #[test]
     fn the_gateway_needs_a_valid_app_key() {

@@ -623,6 +623,15 @@ pub mod fake {
 /// in the test and freed before the server binds it could be taken by another test meanwhile.
 #[cfg(test)]
 pub(crate) async fn nats_test_url(dir: &std::path::Path) -> String {
+    nats_test_ports(dir).await["nats"][0]
+        .as_str()
+        .expect("nats-server reports its bound NATS URL")
+        .to_owned()
+}
+
+/// The ports file also reports the WebSocket listener when the test enables it.
+#[cfg(test)]
+pub(crate) async fn nats_test_ports(dir: &std::path::Path) -> serde_json::Value {
     for _ in 0..100 {
         let ports = std::fs::read_dir(dir)
             .into_iter()
@@ -637,9 +646,9 @@ pub(crate) async fn nats_test_url(dir: &std::path::Path) -> String {
         if let Some(ports) = ports
             && let Ok(bytes) = std::fs::read(ports.path())
             && let Ok(ports) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(url) = ports["nats"][0].as_str()
+            && ports["nats"][0].is_string()
         {
-            return url.to_owned();
+            return ports;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

@@ -10665,6 +10665,68 @@
         }
       }
     },
+    "/api/v1/realtime/auth": {
+      "post": {
+        "operationId": "realtime-auth",
+        "summary": "Mint a realtime WebSocket grant",
+        "tags": [
+          "Realtime"
+        ],
+        "security": [],
+        "description": "Requires a WireGuard caller with Gateway access. Mints a 15-minute grant bound to the caller's address. Send it as the NATS WebSocket CONNECT token to subscribe to record events.",
+        "responses": {
+          "200": {
+            "description": "A realtime WebSocket grant.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "token",
+                        "expires_at"
+                      ],
+                      "properties": {
+                        "token": {
+                          "type": "string"
+                        },
+                        "expires_at": {
+                          "type": "integer",
+                          "description": "Grant expiry in Unix seconds."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller has no Gateway access or the browser origin is forbidden.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instances/{instance}/releases": {
       "get": {
         "operationId": "instance-release-list",

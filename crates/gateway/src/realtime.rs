@@ -2,8 +2,8 @@
 //! Process, Operation or Activity queues the record's fixed snapshot in the same transaction ([`created`], [`updated`],
 //! [`deleted`]); the snapshot reaches the [`Outbox`] only once that transaction commits (a rollback drops it), and
 //! [`run`] decodes each one in commit order, normalizes timestamps, redacts strings and sends it on
-//! `<prefix>.events.<type>`. A client subscribes once to `<prefix>.events.>`, authenticated by the API's bearer token
-//! through the NATS auth callout ([`crate::nats_auth`]).
+//! `<prefix>.events.<type>`. A client subscribes once to `<prefix>.events.>`, using a short-lived WebSocket grant
+//! verified by the NATS auth callout ([`crate::nats_auth`]).
 //!
 //! Each event is Orbit's envelope `{type, id, at, data}`. `data` is the fixed snapshot read in the transaction that made
 //! the change: no Operation `input` or `result`, no Process `spec`/`runtime_config`, no Instance `.env`, and no Activity
@@ -1330,12 +1330,14 @@ mod tests {
         );
     }
 
-    /// End to end through a real `nats-server` with the Gateway's auth callout: a client that connects with the API
-    /// token receives the events; one with another token is refused. Runs when `ORBIT_TEST_NATS_SERVER` names a
-    /// `nats-server` binary.
+    /// Exercises HTTP minting, the production callout and a real NATS WebSocket.
     #[laravel::test(app = crate::app::testing)]
-    async fn a_nats_client_with_the_api_token_receives_events(app: Application) {
+    async fn a_websocket_grant_only_receives_record_events_and_the_server_expires_it(
+        app: Application,
+    ) {
+        use async_nats::{ConnectOptions, Event, ServerError};
         use futures::StreamExt as _;
+        use laravel::testing::MakesHttpRequests;
 
         let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
             eprintln!("ORBIT_TEST_NATS_SERVER is not set; skipping the nats-server run");
@@ -1349,8 +1351,8 @@ mod tests {
         std::fs::write(
             &conf,
             format!(
-                "listen: \"127.0.0.1:-1\"\nports_file_dir: {}\n{}",
-                serde_json::Value::from(ports.to_string_lossy()),
+                "listen: \"127.0.0.1:-1\"\nwebsocket {{ listen: \"127.0.0.1:-1\", no_tls: true }}\nports_file_dir: {}\n{}",
+                Value::from(ports.to_string_lossy()),
                 s.nats_keys.server_config()
             ),
         )
@@ -1361,40 +1363,81 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let url = crate::bus::nats_test_url(&ports).await;
-        let mut gateway = None;
-        for _ in 0..50 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Ok(c) = async_nats::ConnectOptions::with_nkey(s.nats_keys.gateway_seed())
-                .connect(&url)
-                .await
-            {
-                gateway = Some(c);
-                break;
-            }
-        }
+        let addresses = crate::bus::nats_test_ports(&ports).await;
+        let url = addresses["nats"][0].as_str().unwrap();
+        let ws_url = addresses["websocket"][0].as_str().unwrap();
         let mut live = (*s).clone();
-        live.nats = gateway.expect("the Gateway connects to nats-server");
-        live.token = "api-token".into();
-        live.subject_prefix = "orbit".into();
-        tokio::spawn(crate::nats_auth::run(live.clone()));
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        live.nats = ConnectOptions::with_nkey(s.nats_keys.gateway_seed())
+            .connect(url)
+            .await
+            .expect("the Gateway connects to nats-server");
+        let requests = crate::nats_auth::subscribe(&live.nats).await.unwrap();
+        tokio::spawn(crate::nats_auth::serve(live.clone(), requests));
 
-        let refused = async_nats::ConnectOptions::with_token("wrong".into())
-            .connect(&url)
-            .await;
-        assert!(refused.is_err(), "a wrong token was admitted");
-        let client = async_nats::ConnectOptions::with_token("api-token".into())
-            .connect(&url)
+        let peer = crate::api::tests::SERVING_IP;
+        let response = s.app.post("/api/v1/realtime/auth").with_ip(peer).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body: Value = serde_json::from_str(&response.text()).unwrap();
+        let token = body["data"]["token"].as_str().unwrap();
+        let now = Utc::now().timestamp();
+        let (expired, _) = s.nats_keys.mint_realtime_grant(
+            crate::api::tests::SERVING_NODE,
+            peer.into(),
+            &s.subject_prefix,
+            now - 900,
+        );
+        let other_peer = "127.0.0.2".parse().unwrap();
+        let (bound_elsewhere, _) = s.nats_keys.mint_realtime_grant(
+            crate::api::tests::SERVING_NODE,
+            other_peer,
+            &s.subject_prefix,
+            now,
+        );
+        for options in [
+            ConnectOptions::new(),
+            ConnectOptions::with_token("api-token".into()),
+            ConnectOptions::with_token(expired),
+            ConnectOptions::with_token(bound_elsewhere),
+        ] {
+            assert!(
+                options.connect(ws_url).await.is_err(),
+                "unauthorized WebSocket admitted"
+            );
+        }
+        assert!(
+            ConnectOptions::with_token(token.into())
+                .connect(url)
+                .await
+                .is_err()
+        );
+
+        let (send, mut server_errors) = mpsc::unbounded_channel();
+        let client = ConnectOptions::with_token(token.into())
+            .event_callback(move |event| {
+                if let Event::ServerError(ServerError::Other(error)) = event {
+                    let _ = send.send(error);
+                }
+                std::future::ready(())
+            })
+            .connect(ws_url)
             .await
             .unwrap();
         let mut events = client.subscribe("orbit.events.>").await.unwrap();
-        // The client may not publish.
+        let _outside = client.subscribe("orbit.agent.>").await.unwrap();
         client
             .publish("orbit.events.node.updated", "forged".into())
             .await
             .unwrap();
         client.flush().await.unwrap();
+
+        let wait = Duration::from_secs(5);
+        for violation in ["Subscription", "Publish"] {
+            let error = tokio::time::timeout(wait, server_errors.recv())
+                .await
+                .expect("NATS reports the permission violation")
+                .unwrap();
+            assert!(error.contains(violation), "{error}");
+        }
 
         fleet(&s).await;
         let nats = live.nats.clone();
@@ -1404,12 +1447,17 @@ mod tests {
         })
         .await;
         live.nats.flush().await.unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), events.next())
-            .await
-            .unwrap()
-            .unwrap();
-        let event: Value = serde_json::from_slice(&first.payload).expect("not the forged message");
-        assert_eq!(event["type"], "node.created");
+        for kind in ["activity.created", "node.created"] {
+            let message = tokio::time::timeout(wait, events.next())
+                .await
+                .unwrap()
+                .unwrap();
+            let event: Value =
+                serde_json::from_slice(&message.payload).expect("a committed record event");
+            assert_eq!(event["type"], kind);
+            assert!(!event.to_string().contains(token));
+        }
+
         // Subscribe after draining the fixture events so only the rename reaches this receiver.
         let mut renamed = client.subscribe("orbit.events.node.*").await.unwrap();
         client.flush().await.unwrap();
@@ -1424,7 +1472,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let publisher = tokio::spawn(run(live));
         for (kind, name) in [("node.deleted", "dev"), ("node.updated", "renamed")] {
-            let event = tokio::time::timeout(Duration::from_secs(5), renamed.next())
+            let event = tokio::time::timeout(wait, renamed.next())
                 .await
                 .unwrap()
                 .unwrap();
@@ -1436,6 +1484,30 @@ mod tests {
         }
         publisher.abort();
         assert!(publisher.await.unwrap_err().is_cancelled());
+
+        // Backdate a grant so the server reaches the same expiry as the HTTP grant without a 15-minute test.
+        let (short, _) = s.nats_keys.mint_realtime_grant(
+            crate::api::tests::SERVING_NODE,
+            peer.into(),
+            &s.subject_prefix,
+            Utc::now().timestamp() - 897,
+        );
+        let (send, mut disconnected) = mpsc::unbounded_channel();
+        let _client = ConnectOptions::with_token(short)
+            .max_reconnects(0)
+            .event_callback(move |event| {
+                if matches!(event, Event::Disconnected) {
+                    let _ = send.send(());
+                }
+                std::future::ready(())
+            })
+            .connect(ws_url)
+            .await
+            .unwrap();
+        tokio::time::timeout(wait, disconnected.recv())
+            .await
+            .expect("NATS disconnects the client at grant expiry")
+            .unwrap();
         server.kill().await.unwrap();
     }
 }

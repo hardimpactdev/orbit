@@ -1,16 +1,15 @@
 //! NATS authentication (Orbit's ADR 0271 auth callout, with per-node nkeys instead of the
 //! WireGuard address). `nats-server` admits only the Gateway's own nkey user directly and hands
-//! every other connection to the Gateway's auth callout. The callout admits a connection only when
-//! it signs the server's nonce with the nkey node add issued to a node, and answers with a user JWT
-//! that may touch only that node's subjects for an hour. Anonymous clients, unknown keys and
-//! removed nodes are refused.
+//! every other connection to the Gateway's auth callout. A node signs the server's nonce with
+//! its nkey and receives a user JWT scoped to that node's subjects for an hour.
 //!
-//! An API client (Orbit HUD, a panel) connects with the API's bearer token as its NATS token, over plain NATS or
-//! WebSocket, and may only subscribe to record events (`<prefix>.events.>`, see [`crate::realtime`]); it publishes
-//! nothing.
+//! WebSocket clients present a peer-bound grant from `POST /api/v1/realtime/auth` and may only
+//! subscribe to record events until the grant expires.
 //!
 //! Ported from Orbit's `NatsCredentials.php` (nkeys, JWTs in `nsc`'s format) and
 //! `NodeBusAccess.php` (the callout's answer and a node's permissions).
+
+use std::net::IpAddr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -18,6 +17,7 @@ use futures::StreamExt as _;
 use hmac::{Hmac, Mac};
 use nkeys::{KeyPair, KeyPairType};
 use orbit_proto::{stream, subject};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -33,11 +33,14 @@ const AUTH_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
 /// callout again, so a removed node or a rotated key loses the bus within this time.
 pub const LIFETIME_SECS: i64 = 3600;
 
+const REALTIME_GRANT_SECS: i64 = 15 * 60;
+
 /// The Gateway's NATS keys, all derived from `ORBIT_NATS_SEED`: the callout issuer (an account
-/// key) and the Gateway's own user. `nats.conf` holds only their public keys.
+/// key), the Gateway's own user, and the realtime grant signing key.
 pub struct Keys {
     issuer: KeyPair,
     gateway: KeyPair,
+    realtime_grant: [u8; 32],
 }
 
 impl std::fmt::Debug for Keys {
@@ -57,15 +60,15 @@ impl Keys {
             .and_then(|b| STANDARD.decode(b).ok())
             .filter(|b| b.len() == 32)
             .ok_or_else(|| anyhow::anyhow!("ORBIT_NATS_SEED must be base64: and 32 bytes"))?;
-        let derive = |label: &str, kind: KeyPairType| {
-            let mut mac = Hmac::<Sha256>::new_from_slice(&raw).expect("HMAC takes any key length");
-            mac.update(label.as_bytes());
-            KeyPair::new_from_raw(kind, mac.finalize().into_bytes().into())
+        let derive = |label: &str| mac(&raw, label.as_bytes()).finalize().into_bytes().into();
+        let nkey = |label, kind| {
+            KeyPair::new_from_raw(kind, derive(label))
                 .map_err(|e| anyhow::anyhow!("derive a NATS key: {e}"))
         };
         Ok(Self {
-            issuer: derive("orbit-nats-account:issuer", KeyPairType::Account)?,
-            gateway: derive("orbit-nats-user:gateway", KeyPairType::User)?,
+            issuer: nkey("orbit-nats-account:issuer", KeyPairType::Account)?,
+            gateway: nkey("orbit-nats-user:gateway", KeyPairType::User)?,
+            realtime_grant: derive("orbit-nats-realtime:grant:v1"),
         })
     }
 
@@ -81,8 +84,72 @@ impl Keys {
             "# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed\n\
              # stays in the Gateway's environment (ORBIT_NATS_SEED).\n\
              accounts {{\n  {ACCOUNT} {{ jetstream: enabled, users: [ {{ nkey: {gateway}, allowed_connection_types: [ STANDARD ] }} ] }}\n}}\n\
-             # Every other connection asks the Gateway, which admits only the nkey node add issued to a node.\n\
+             # The Gateway admits node nkeys and short-lived realtime WebSocket grants.\n\
              authorization {{ auth_callout {{ issuer: {issuer}, account: {ACCOUNT}, auth_users: [ {gateway} ] }} }}\n"
+        )
+    }
+}
+
+fn mac(key: &[u8], message: &[u8]) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(message);
+    mac
+}
+
+#[derive(Serialize, Deserialize)]
+struct RealtimeGrant {
+    node: String,
+    peer: IpAddr,
+    prefix: String,
+    expires_at: i64,
+    id: uuid::Uuid,
+}
+
+impl Keys {
+    /// Mints an events grant for the caller's WireGuard peer and returns its Unix expiry in seconds.
+    pub(crate) fn mint_realtime_grant(
+        &self,
+        node: &str,
+        peer: IpAddr,
+        prefix: &str,
+        now: i64,
+    ) -> (String, i64) {
+        let expires_at = now + REALTIME_GRANT_SECS;
+        let grant = RealtimeGrant {
+            node: node.to_owned(),
+            peer: peer.to_canonical(),
+            prefix: prefix.to_owned(),
+            expires_at,
+            id: uuid::Uuid::new_v4(),
+        };
+        let body = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&grant).expect("realtime grant claims serialize"));
+        let signature = mac(&self.realtime_grant, body.as_bytes()).finalize();
+        (
+            format!("{body}.{}", URL_SAFE_NO_PAD.encode(signature.into_bytes())),
+            expires_at,
+        )
+    }
+
+    fn verify_realtime_grant(
+        &self,
+        token: &str,
+        peer: Option<IpAddr>,
+        prefix: &str,
+        now: i64,
+    ) -> Option<Admitted> {
+        let (body, signature) = token.split_once('.')?;
+        let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+        mac(&self.realtime_grant, body.as_bytes())
+            .verify_slice(&signature)
+            .ok()?;
+        let body = URL_SAFE_NO_PAD.decode(body).ok()?;
+        let grant: RealtimeGrant = serde_json::from_slice(&body).ok()?;
+        (peer == Some(grant.peer) && prefix == grant.prefix && now < grant.expires_at).then_some(
+            Admitted::Realtime {
+                node: grant.node,
+                expires_at: grant.expires_at,
+            },
         )
     }
 }
@@ -137,20 +204,14 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
 /// node's requests or flood the Gateway's inbox.
 const NODE_RESPONSES: (u32, i64) = (1, 60_000_000_000);
 
-/// What an API client may do: receive record events, nothing else.
-pub fn client_permissions(prefix: &str) -> (Vec<String>, Vec<String>) {
-    (Vec::new(), vec![subject::events_all(prefix)])
-}
-
 /// Who a connection proved to be.
 #[derive(Debug, PartialEq)]
 enum Admitted {
     Node(String, bool),
-    Client,
+    Realtime { node: String, expires_at: i64 },
 }
 
 /// The parts of an authorization request the callout reads.
-#[derive(Debug, PartialEq)]
 struct Request {
     /// The key the server made for this connection; the answer is about it.
     user_nkey: String,
@@ -163,7 +224,9 @@ struct Request {
     plain_client: bool,
     /// `Client` over WebSocket, which only an API client may use.
     websocket_client: bool,
-    /// The token an API client sends.
+    /// The remote peer address supplied by the NATS server.
+    peer: Option<IpAddr>,
+    /// The grant a WebSocket client sends.
     token: Option<String>,
 }
 
@@ -189,6 +252,9 @@ fn request(jwt: &[u8]) -> Option<Request> {
         nonce: text(&client["nonce"]),
         plain_client: client["kind"] == "Client" && client["type"] == "nats",
         websocket_client: client["kind"] == "Client" && client["type"] == "websocket",
+        peer: client["host"]
+            .as_str()
+            .and_then(crate::access::canonical_address),
         token: text(&opts["auth_token"]),
     })
 }
@@ -231,13 +297,19 @@ fn jwt(issuer: &KeyPair, mut claims: Value) -> String {
 impl Keys {
     /// A user JWT for the connection `user_nkey` in [`ACCOUNT`] with the permissions of who it proved to be.
     fn user_jwt(&self, user_nkey: &str, prefix: &str, who: &Admitted, now: i64) -> String {
-        let (name, (publish, subscribe), responses) = match who {
+        let (name, (publish, subscribe), responses, expires_at) = match who {
             Admitted::Node(node, websocket) => (
                 format!("node-{node}"),
                 node_permissions(prefix, node, *websocket),
                 Some(NODE_RESPONSES),
+                now + LIFETIME_SECS,
             ),
-            Admitted::Client => ("api-client".to_owned(), client_permissions(prefix), None),
+            Admitted::Realtime { node, expires_at } => (
+                format!("realtime-{node}"),
+                (Vec::new(), vec![subject::events_all(prefix)]),
+                None,
+                *expires_at,
+            ),
         };
         // An empty allow list allows everything, so a user that publishes nothing is denied every subject.
         let publish = if publish.is_empty() {
@@ -256,7 +328,7 @@ impl Keys {
         jwt(
             &self.issuer,
             json!({
-                "iat": now, "exp": now + LIFETIME_SECS, "name": name,
+                "iat": now, "exp": expires_at, "name": name,
                 "sub": user_nkey, "aud": ACCOUNT, "nats": nats,
             }),
         )
@@ -266,7 +338,7 @@ impl Keys {
     /// connecting with `seed` against the live SQLite database (`db::node_by_nats_key`), returning
     /// the decoded authorization response claims.
     #[cfg(test)]
-    pub(crate) async fn test_authorize_seed(&self, prefix: &str, token: &str, seed: &str) -> Value {
+    pub(crate) async fn test_authorize_seed(&self, prefix: &str, seed: &str) -> Value {
         let node = KeyPair::from_seed(seed).expect("valid node nkey seed");
         let server = KeyPair::new_server();
         let nonce = "test-nonce";
@@ -287,7 +359,6 @@ impl Keys {
         let response = authorize(
             self,
             prefix,
-            token,
             req.as_bytes(),
             chrono::Utc::now().timestamp(),
             async |key: String| {
@@ -323,24 +394,25 @@ impl Keys {
     }
 }
 
-/// Who a connection proves to be: an API client that sent the API's bearer token, or a node that claims a node's
-/// nkey and signed the server's nonce with it. `node_for` looks up the node the Gateway issued a public key to.
-async fn identify<F, Fut>(req: &Request, token: &str, node_for: F) -> Result<Admitted, &'static str>
+/// Proves the realtime grant for a WebSocket or the node's nkey for a standard NATS connection.
+async fn identify<F, Fut>(
+    req: &Request,
+    keys: &Keys,
+    prefix: &str,
+    now: i64,
+    node_for: F,
+) -> Result<Admitted, &'static str>
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Option<(String, bool)>>,
 {
-    if let Some(sent) = &req.token {
-        if !(req.plain_client || req.websocket_client) {
-            return Err("nats.connection_refused");
-        }
-        return if crate::api::constant_time_eq(sent.as_bytes(), token.as_bytes()) {
-            Ok(Admitted::Client)
-        } else {
-            Err("nats.token_invalid")
-        };
+    if req.websocket_client {
+        let token = req.token.as_deref().ok_or("nats.grant_required")?;
+        return keys
+            .verify_realtime_grant(token, req.peer, prefix, now)
+            .ok_or("nats.grant_invalid");
     }
-    if !req.plain_client {
+    if !req.plain_client || req.token.is_some() {
         return Err("nats.connection_refused");
     }
     let (Some(nkey), Some(sig), Some(nonce)) = (&req.nkey, &req.sig, &req.nonce) else {
@@ -360,7 +432,6 @@ where
 pub(crate) async fn authorize<F, Fut>(
     keys: &Keys,
     prefix: &str,
-    token: &str,
     payload: &[u8],
     now: i64,
     node_for: F,
@@ -370,7 +441,7 @@ where
     Fut: Future<Output = Option<(String, bool)>>,
 {
     let req = request(payload)?;
-    let answer = match identify(&req, token, node_for).await {
+    let answer = match identify(&req, keys, prefix, now, node_for).await {
         Ok(who) => {
             tracing::debug!(?who, "NATS connection admitted");
             Ok(keys.user_jwt(&req.user_nkey, prefix, &who, now))
@@ -383,9 +454,25 @@ where
     Some(keys.response(&req.user_nkey, &req.server, now, answer))
 }
 
+/// Registers the callout before accepting connections that need it.
+pub(crate) async fn subscribe(
+    client: &async_nats::Client,
+) -> anyhow::Result<async_nats::Subscriber> {
+    let requests = client.subscribe(AUTH_SUBJECT).await?;
+    client.flush().await?;
+    Ok(requests)
+}
+
 /// Answers `nats-server`'s authorization requests until the subscription ends.
 pub async fn run(state: AppState) -> anyhow::Result<()> {
-    let mut requests = state.nats.subscribe(AUTH_SUBJECT).await?;
+    let requests = subscribe(&state.nats).await?;
+    serve(state, requests).await
+}
+
+pub(crate) async fn serve(
+    state: AppState,
+    mut requests: async_nats::Subscriber,
+) -> anyhow::Result<()> {
     while let Some(msg) = requests.next().await {
         let Some(reply) = msg.reply else { continue };
         let now = chrono::Utc::now().timestamp();
@@ -408,7 +495,6 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
         if let Some(answer) = authorize(
             &state.nats_keys,
             &state.subject_prefix,
-            &state.token,
             &msg.payload,
             now,
             node_for,
@@ -437,6 +523,7 @@ pub(crate) mod tests {
     pub(crate) struct Live {
         _server: tokio::process::Child,
         pub url: String,
+        websocket_url: String,
         pub gateway: async_nats::Client,
         pub log: std::path::PathBuf,
         _dir: tempfile::TempDir,
@@ -465,7 +552,7 @@ pub(crate) mod tests {
             std::fs::write(
                 &conf,
                 format!(
-                    "listen: \"127.0.0.1:-1\"\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {} }}\n{}",
+                    "listen: \"127.0.0.1:-1\"\nwebsocket {{ listen: \"127.0.0.1:-1\", no_tls: true }}\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {} }}\n{}",
                     quoted(&ports),
                     quoted(&log),
                     quoted(&dir.path().join("js")),
@@ -479,7 +566,9 @@ pub(crate) mod tests {
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
-            let url = crate::bus::nats_test_url(&ports).await;
+            let addresses = crate::bus::nats_test_ports(&ports).await;
+            let url = addresses["nats"][0].as_str().unwrap().to_owned();
+            let websocket_url = addresses["websocket"][0].as_str().unwrap().to_owned();
             let mut gateway = None;
             for _ in 0..50 {
                 if let Ok(c) = async_nats::ConnectOptions::with_nkey(keys().gateway_seed())
@@ -503,15 +592,11 @@ pub(crate) mod tests {
                     let Some(reply) = msg.reply else { continue };
                     let known = known.clone();
                     let now = chrono::Utc::now().timestamp();
-                    if let Some(answer) = authorize(
-                        &keys(),
-                        "omega",
-                        "api-token",
-                        &msg.payload,
-                        now,
-                        async |k| known.get(&k).cloned(),
-                    )
-                    .await
+                    if let Some(answer) =
+                        authorize(&keys(), "omega", &msg.payload, now, async |k| {
+                            known.get(&k).cloned()
+                        })
+                        .await
                     {
                         let _ = answers.publish(reply, answer.into()).await;
                     }
@@ -521,10 +606,25 @@ pub(crate) mod tests {
             Some(Self {
                 _server: server,
                 url,
+                websocket_url,
                 gateway,
                 log,
                 _dir: dir,
             })
+        }
+
+        /// A realtime subscriber with the same permissions as the HUD and Conn.
+        pub(crate) async fn realtime(&self) -> async_nats::Client {
+            let (token, _) = keys().mint_realtime_grant(
+                "gateway-host",
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                "omega",
+                chrono::Utc::now().timestamp(),
+            );
+            async_nats::ConnectOptions::with_token(token)
+                .connect(&self.websocket_url)
+                .await
+                .unwrap()
         }
 
         /// A node's agent connection, as the agent makes it.
@@ -1201,14 +1301,9 @@ pub(crate) mod tests {
 
     async fn answer(payload: &[u8], node: &KeyPair) -> Value {
         let public = node.public_key();
-        let response = authorize(
-            &keys(),
-            "omega",
-            "api-token",
-            payload,
-            1000,
-            async |key: String| (key == public).then(|| ("a".to_owned(), false)),
-        )
+        let response = authorize(&keys(), "omega", payload, 1000, async |key: String| {
+            (key == public).then(|| ("a".to_owned(), false))
+        })
         .await
         .expect("a readable request is answered");
         verified(&keys().issuer, &response)
@@ -1317,7 +1412,7 @@ pub(crate) mod tests {
             ),
             (
                 json!({"protocol": 1, "auth_token": "wrong"}),
-                "nats.token_invalid",
+                "nats.connection_refused",
             ),
             (signed_by(&stranger, "n0nce"), "nats.node_unknown"),
             (forged, "nats.signature_invalid"),
@@ -1328,19 +1423,15 @@ pub(crate) mod tests {
             assert!(response["nats"].get("jwt").is_none());
         }
         // A WebSocket or leaf connection is never a node.
-        let mut ws = String::from_utf8(auth_request(signed_by(&node, "n0nce"), "n0nce")).unwrap();
-        let claims_part = ws.split('.').nth(1).unwrap().to_owned();
-        let mut c = claims(ws.as_bytes()).unwrap();
-        c["nats"]["client_info"]["type"] = json!("websocket");
-        ws = ws.replace(&claims_part, &base64url_json(&c));
-        let response = answer(ws.as_bytes(), &node).await;
-        assert_eq!(response["nats"]["error"], "nats.connection_refused");
+        let ws = realtime_request(signed_by(&node, "n0nce"), "10.0.0.2");
+        let response = answer(&ws, &node).await;
+        assert_eq!(response["nats"]["error"], "nats.grant_required");
     }
 
     #[tokio::test]
     async fn an_unreadable_request_gets_no_answer() {
         assert!(
-            authorize(&keys(), "omega", "api-token", b"not a jwt", 0, async |_| {
+            authorize(&keys(), "omega", b"not a jwt", 0, async |_| {
                 Some(("a".to_owned(), false))
             })
             .await
@@ -1356,25 +1447,80 @@ pub(crate) mod tests {
         assert_eq!(KeyPair::from_seed(&seed).unwrap().public_key(), public);
     }
 
+    fn realtime_request(opts: Value, host: &str) -> Vec<u8> {
+        let mut claims = claims(&auth_request(opts, "n0nce")).unwrap();
+        claims["nats"]["client_info"]["type"] = json!("websocket");
+        claims["nats"]["client_info"]["host"] = json!(host);
+        jwt(&KeyPair::new_server(), claims).into_bytes()
+    }
+
     #[tokio::test]
-    async fn an_api_client_with_the_token_may_only_receive_record_events() {
+    async fn a_realtime_grant_only_receives_record_events_until_its_original_expiry() {
+        let keys = keys();
+        let (token, expires_at) =
+            keys.mint_realtime_grant("laptop", "10.0.0.2".parse().unwrap(), "omega", 900);
+        let request = realtime_request(json!({"auth_token": token}), "::ffff:10.0.0.2");
+        let response = answer(&request, &KeyPair::new_user()).await;
+        let user = verified(&keys.issuer, response["nats"]["jwt"].as_str().unwrap());
+        assert_eq!(user["name"], "realtime-laptop");
+        assert_eq!(user["exp"], expires_at);
+        assert_eq!(user["nats"]["pub"], json!({"deny": [">"]}));
+        assert_eq!(user["nats"]["sub"]["allow"], json!(["omega.events.>"]));
+        assert!(user["nats"].get("resp").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_realtime_connection_requires_a_signed_unexpired_grant_for_its_peer_and_prefix() {
+        let keys = keys();
         let node = KeyPair::new_user();
-        for kind in ["nats", "websocket"] {
-            let mut request = String::from_utf8(auth_request(
-                json!({"protocol": 1, "auth_token": "api-token"}),
-                "n0nce",
-            ))
-            .unwrap();
-            let part = request.split('.').nth(1).unwrap().to_owned();
-            let mut c = claims(request.as_bytes()).unwrap();
-            c["nats"]["client_info"]["type"] = json!(kind);
-            request = request.replace(&part, &base64url_json(&c));
-            let response = answer(request.as_bytes(), &node).await;
-            let user = verified(&keys().issuer, response["nats"]["jwt"].as_str().unwrap());
-            assert_eq!(user["name"], "api-client");
-            assert_eq!(user["nats"]["pub"], json!({"deny": [">"]}));
-            assert_eq!(user["nats"]["sub"]["allow"], json!(["omega.events.>"]));
-            assert!(user["nats"].get("resp").is_none());
+        let peer = "10.0.0.2".parse().unwrap();
+        let (valid, _) = keys.mint_realtime_grant("laptop", peer, "omega", 900);
+        let (expired, _) = keys.mint_realtime_grant("laptop", peer, "omega", 100);
+        let (other_prefix, _) = keys.mint_realtime_grant("laptop", peer, "another", 900);
+        let (body, signature) = valid.split_once('.').unwrap();
+        let mut forged = URL_SAFE_NO_PAD.decode(signature).unwrap();
+        forged[0] ^= 1;
+        let forged = format!("{body}.{}", URL_SAFE_NO_PAD.encode(forged));
+        for (opts, peer, error) in [
+            (json!({}), "10.0.0.2", "nats.grant_required"),
+            (
+                json!({"auth_token": expired}),
+                "10.0.0.2",
+                "nats.grant_invalid",
+            ),
+            (
+                json!({"auth_token": forged}),
+                "10.0.0.2",
+                "nats.grant_invalid",
+            ),
+            (
+                json!({"auth_token": "api-token"}),
+                "10.0.0.2",
+                "nats.grant_invalid",
+            ),
+            (
+                json!({"auth_token": "Bearer api-token"}),
+                "10.0.0.2",
+                "nats.grant_invalid",
+            ),
+            (
+                json!({"auth_token": other_prefix}),
+                "10.0.0.2",
+                "nats.grant_invalid",
+            ),
+            (
+                json!({"auth_token": valid}),
+                "10.0.0.3",
+                "nats.grant_invalid",
+            ),
+            (json!({"auth_token": valid}), "", "nats.grant_invalid"),
+        ] {
+            let response = answer(&realtime_request(opts, peer), &node).await;
+            assert_eq!(response["nats"]["error"], error);
+            assert!(response["nats"].get("jwt").is_none());
         }
+        let plain = auth_request(json!({"auth_token": valid}), "n0nce");
+        let response = answer(&plain, &node).await;
+        assert_eq!(response["nats"]["error"], "nats.connection_refused");
     }
 }
