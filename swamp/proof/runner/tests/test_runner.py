@@ -82,7 +82,7 @@ class CasesValidationTest(unittest.TestCase):
             commands.add(loaded.command)
         for expected in (
             'mcp:tools', 'conn:environment:session', 'env:update', 'env:sync', 'github:token',
-            'node:access:add', 'node:access:remove', 'instance:setup', 'project:source', 'project:detect',
+            'node:access:add', 'node:access:remove', 'realtime:auth', 'instance:setup', 'project:source', 'project:detect',
             'firewall-rule:create', 'firewall-rule:destroy', 'firewall-rule:list',
             'schedule:create', 'schedule:list', 'schedule:show', 'schedule:enable',
             'schedule:disable', 'schedule:run', 'schedule:destroy', 'schedule:logs',
@@ -193,6 +193,26 @@ class CheckJsonAndRedactionTest(unittest.TestCase):
         self.assertEqual(cleaned['access_token'], '[REDACTED]')
         self.assertEqual(cleaned['headers']['Authorization'], '[REDACTED]')
         self.assertEqual(cleaned['data']['credentials']['nats_seed'], '[REDACTED]')
+
+
+    def test_environment_value_is_checked_and_scrubbed_from_evidence(self):
+        value = 'proof-secret-value'
+        fleet = FakeFleet(responses=[{
+            'status': 202, 'body': {'data': {'id': 'operation-id'}},
+            'operation': {'status': 'succeeded', 'result': {'message': f'echoed {value}'}},
+        }])
+        with tempfile.TemporaryDirectory() as evidence:
+            run = runner.Run(fleet, None, evidence, target='app-dev')
+            failures = steps.api(run, {
+                'method': 'PUT', 'path': 'instances/1/environment/APP_NAME',
+                'body': {'value': value},
+                'expect': {'status': 202, 'lacks_value': True,
+                           'operation': [{'path': 'status', 'equals': 'succeeded'}]},
+            })
+            saved = (Path(evidence) / 'api-1.json').read_text()
+        self.assertIn('exposes the supplied environment value', failures[0])
+        self.assertNotIn(value, saved)
+        self.assertIn('[REDACTED]', saved)
 
 
 class FleetTransportTest(unittest.TestCase):

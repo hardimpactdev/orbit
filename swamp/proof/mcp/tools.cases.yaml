@@ -193,3 +193,40 @@ cases:
               - {path: result, absent: true}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: tools-call-read-only-database-query
+    batch: service-fleet
+    covers: [tools-call, database, synchronous]
+    timeout: 600
+    summary: MCP returns read-only SQL results synchronously without recording an Operation.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-mcp-pg, node: app-dev}
+          operation_seconds: 300
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-mcp-db, server: proof-mcp-pg}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - mcp:
+          tool: database-query
+          arguments: {database: proof-mcp-db, sql: 'SELECT 1 AS ok', write: false}
+          is_error: false
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.rows, equals: [{ok: '1'}]}
+              - {path: data.row_count, equals: 1}
+              - {path: operation, absent: true}
+      - mcp:
+          tool: database-tables
+          arguments: {database: proof-mcp-db}
+          is_error: false
+          expect: {status: 200, request: none, json: [{path: data.tables, equals: []}]}
+    expect:
+      - unchanged: {since: act, what: [operations]}

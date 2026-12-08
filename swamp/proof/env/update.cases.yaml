@@ -58,6 +58,7 @@ cases:
           body: {value: "proof-secret-val-938471"}
           expect:
             status: 202
+            lacks_value: true
             json:
               - {path: data.kind, equals: instance.sync_environment}
               - {path: data.input.keys, equals: [PROOF_SLICE4_KEY]}

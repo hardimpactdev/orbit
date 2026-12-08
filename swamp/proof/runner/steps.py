@@ -14,7 +14,7 @@ import time
 import fleet as fleet_module
 import registry
 
-API_EXPECT = {'status', 'code', 'headers', 'json', 'operation', 'request', 'request_id'}
+API_EXPECT = {'status', 'code', 'headers', 'json', 'operation', 'request', 'request_id', 'lacks_value'}
 MCP_EXPECT = {'status', 'code', 'headers', 'json', 'operation', 'request', 'request_id'}
 API_OPERATION_SECONDS = 180
 CLEANUP_SECONDS = 30
@@ -43,14 +43,16 @@ class Failed(Exception):
     """An assertion failed and dependent steps cannot continue."""
 
 
-def redacted(value):
+def redacted(value, secret=None):
     if isinstance(value, dict):
         return {
-            key: '[REDACTED]' if str(key).lower() in SECRET_FIELDS else redacted(item)
+            key: '[REDACTED]' if str(key).lower() in SECRET_FIELDS else redacted(item, secret)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [redacted(item) for item in value]
+        return [redacted(item, secret) for item in value]
+    if secret and isinstance(value, str):
+        return value.replace(secret, '[REDACTED]')
     return value
 
 
@@ -252,11 +254,21 @@ def check_reply(run, label, args, answer, document):
 
 
 def record_evidence(run, kind, request, answer):
+    # Environment values can appear anywhere in a faulty response. Scrub that value even when
+    # a handler echoed it in a message or used a field name the normal redactor doesn't know.
+    secret = environment_value(request)
+    evidence = json.dumps({'request': redacted(request, secret), 'answer': redacted(answer, secret)}, indent=2)
     run.calls += 1
-    run.evidence_text(
-        f'{kind}-{run.calls}.json',
-        json.dumps({'request': redacted(request), 'answer': redacted(answer)}, indent=2),
-    )
+    run.evidence_text(f'{kind}-{run.calls}.json', evidence)
+
+
+def environment_value(request):
+    body = request.get('body')
+    if request.get('method') == 'PUT' and '/environment/' in request.get('path', '') and isinstance(body, dict):
+        value = body.get('value')
+        if isinstance(value, str):
+            return value
+    return None
 
 
 def _op_ids(run):
@@ -307,6 +319,12 @@ def api(run, args):
         raise Infra(str(error)) from error
     record_evidence(run, 'api', request, answer)
     failures = check_reply(run, label, args, answer, answer.get('body'))
+    if expect.get('lacks_value'):
+        value = environment_value(request)
+        if not value:
+            raise Infra(f'{label}: lacks_value needs a nonempty environment value')
+        if json.dumps(value)[1:-1] in json.dumps(answer):
+            failures.append(f'{label}: the reply or Operation exposes the supplied environment value')
     if before_ops is not None:
         new_ops = sorted(_op_ids(run) - before_ops)
         if new_ops:
