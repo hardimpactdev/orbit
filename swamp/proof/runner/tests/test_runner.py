@@ -195,6 +195,14 @@ class CheckJsonAndRedactionTest(unittest.TestCase):
         self.assertEqual(cleaned['data']['credentials']['nats_seed'], '[REDACTED]')
 
 
+    def test_failed_json_assertion_omits_credential_values(self):
+        failures = steps.check_json({'data': {'token': 'issued-proof-grant'}}, [
+            {'path': 'data.token', 'absent': True},
+            {'path': 'data.token', 'equals': 'expected-proof-grant'},
+        ])
+        self.assertEqual(len(failures), 2)
+        self.assertNotIn('proof-grant', ' '.join(failures))
+
     def test_environment_value_is_checked_and_scrubbed_from_evidence(self):
         value = 'proof-secret-value'
         fleet = FakeFleet(responses=[{

@@ -121,9 +121,14 @@ def check_json(document, assertions):
     for item in assertions or []:
         path = item.get('path', '')
         value = json_lookup(document, path)
+        secret_path = any(part.lower() in SECRET_FIELDS for part in path.split('.'))
+
+        def show(item):
+            return '[REDACTED]' if secret_path and item is not MISSING else redacted(item)
+
         if item.get('absent'):
             if value is not MISSING:
-                failures.append(f'{path}: expected absent, got {value!r}')
+                failures.append(f'{path}: expected absent, got {show(value)!r}')
             continue
         if item.get('present'):
             if value is MISSING:
@@ -131,11 +136,11 @@ def check_json(document, assertions):
             continue
         if item.get('is_null'):
             if value is not None:
-                failures.append(f'{path}: expected null, got {value!r}')
+                failures.append(f'{path}: expected null, got {show(value)!r}')
             continue
         if item.get('not_null'):
             if value is MISSING or value is None:
-                failures.append(f'{path}: expected non-null, got {value!r}')
+                failures.append(f'{path}: expected non-null, got {show(value)!r}')
             continue
         if 'type' in item:
             got = json_type(value)
@@ -146,38 +151,38 @@ def check_json(document, assertions):
                 failures.append(f'{path}: missing')
             continue
         if 'equals' in item and value != item['equals']:
-            failures.append(f'{path}: got {value!r}, expected {item["equals"]!r}')
+            failures.append(f'{path}: got {show(value)!r}, expected {show(item["equals"])!r}')
         if 'not_equals' in item and value == item['not_equals']:
-            failures.append(f'{path}: got forbidden value {value!r}')
+            failures.append(f'{path}: got forbidden value {show(value)!r}')
         if 'in' in item and value not in item['in']:
-            failures.append(f'{path}: got {value!r}, expected one of {item["in"]!r}')
+            failures.append(f'{path}: got {show(value)!r}, expected one of {show(item["in"])!r}')
         if 'not_in' in item and value in item['not_in']:
-            failures.append(f'{path}: got {value!r}, expected none of {item["not_in"]!r}')
+            failures.append(f'{path}: got {show(value)!r}, expected none of {show(item["not_in"])!r}')
         if 'contains' in item:
             needle = item['contains']
             if isinstance(value, str):
                 if str(needle) not in value:
-                    failures.append(f'{path}: {value!r} does not contain {needle!r}')
+                    failures.append(f'{path}: {show(value)!r} does not contain {show(needle)!r}')
             elif isinstance(value, list):
                 if needle not in value:
-                    failures.append(f'{path}: list does not contain {needle!r}')
+                    failures.append(f'{path}: list does not contain {show(needle)!r}')
             else:
                 failures.append(f'{path}: cannot check contains on {json_type(value)}')
         if 'not_contains' in item:
             needle = item['not_contains']
             if isinstance(value, str) and str(needle) in value:
-                failures.append(f'{path}: unexpectedly contains {needle!r}')
+                failures.append(f'{path}: unexpectedly contains {show(needle)!r}')
             elif isinstance(value, list) and needle in value:
-                failures.append(f'{path}: list unexpectedly contains {needle!r}')
+                failures.append(f'{path}: list unexpectedly contains {show(needle)!r}')
         if 'matches' in item:
             if not isinstance(value, str) or not re.search(item['matches'], value):
-                failures.append(f'{path}: {value!r} does not match /{item["matches"]}/')
+                failures.append(f'{path}: {show(value)!r} does not match /{show(item["matches"])}/')
         if 'gte' in item:
             if not isinstance(value, (int, float)) or isinstance(value, bool) or value < item['gte']:
-                failures.append(f'{path}: got {value!r}, expected >= {item["gte"]}')
+                failures.append(f'{path}: got {show(value)!r}, expected >= {show(item["gte"])}')
         if 'lte' in item:
             if not isinstance(value, (int, float)) or isinstance(value, bool) or value > item['lte']:
-                failures.append(f'{path}: got {value!r}, expected <= {item["lte"]}')
+                failures.append(f'{path}: got {show(value)!r}, expected <= {show(item["lte"])}')
         if 'len' in item:
             if not isinstance(value, (list, dict, str)) or len(value) != item['len']:
                 failures.append(f'{path}: length {len(value) if isinstance(value, (list, dict, str)) else "n/a"}, expected {item["len"]}')
