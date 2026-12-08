@@ -4,6 +4,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod action_error;
+pub use action_error::{ACTION_FAILED, ActionError};
+
 pub mod docker;
 pub mod firewall;
 pub mod github_credentials;
@@ -885,6 +888,10 @@ pub struct ActionResult {
     pub output: serde_json::Value,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<String>,
 }
 
 impl ActionResult {
@@ -894,15 +901,33 @@ impl ActionResult {
             ok: true,
             output,
             error: None,
+            error_code: None,
+            failed_step: None,
         }
     }
 
-    pub fn failure(id: Uuid, error: impl Into<String>) -> Self {
+    pub fn failure(id: Uuid, error: impl Into<ActionError>) -> Self {
+        let error = error.into();
         Self {
             id,
             ok: false,
             output: serde_json::Value::Null,
-            error: Some(error.into()),
+            error: Some(error.message().into()),
+            error_code: Some(error.code().into()),
+            failed_step: error.phase().map(str::to_owned),
+        }
+    }
+
+    /// Returns the output or the receipt's typed failure.
+    pub fn into_result(self) -> Result<serde_json::Value, ActionError> {
+        if self.ok {
+            Ok(self.output)
+        } else {
+            Err(ActionError::from_parts(
+                self.error.unwrap_or_else(|| "action failed".into()),
+                self.error_code,
+                self.failed_step,
+            ))
         }
     }
 }

@@ -31,6 +31,18 @@ pub const READERS_BUSY: &str = "instance.restore_readers_busy";
 /// The refusal of a discard whose target is not stopped.
 pub const DISCARD_FAILED: &str = "instance.power_discard_failed";
 
+/// The container needs recovery after an interrupted sleep.
+#[derive(Debug)]
+pub struct IncompleteSleep;
+
+impl std::fmt::Display for IncompleteSleep {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(SLEEP_INCOMPLETE)
+    }
+}
+
+impl std::error::Error for IncompleteSleep {}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::other(message)
 }
@@ -248,7 +260,7 @@ impl Power {
     fn sleep_with(&self, api: &dyn Api, id: &str, operation: &str) -> io::Result<Receipt> {
         let result = self.capture_sleep(api, id, operation);
         if result.is_err() && self.has_frozen_limits(api, id) {
-            return Err(invalid(SLEEP_INCOMPLETE));
+            return Err(io::Error::other(IncompleteSleep));
         }
         result
     }
