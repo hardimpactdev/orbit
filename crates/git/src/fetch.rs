@@ -57,7 +57,6 @@ impl FetchInput {
         let source = Source::Url {
             url: url.into(),
             credential,
-            private_credential: None,
         };
         let mut request = Self::new(repository, source, reference, reference, None)?;
         request.create = true;
@@ -119,9 +118,6 @@ enum Source {
         url: String,
         #[serde(default)]
         credential: Option<BlobRef>,
-        /// The credential is delivered in memory for this order, without using the cache.
-        #[serde(default, deserialize_with = "crate::given")]
-        private_credential: Option<BlobRef>,
     },
     /// A bundle file on this host: the bundle transfer between two repositories.
     Bundle { path: String },
@@ -187,24 +183,11 @@ pub struct Fetched {
 ///
 /// `git.input_invalid`, `git.credential_missing`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`
 /// or `git.fetch_failed`. No detail holds the credential, and a credentialed call keeps none of Git's own messages.
-pub fn fetch(system: &NodeSystem, input: &FetchInput) -> Result<Fetched, Failure> {
-    fetch_with_private(system, input, |_| None)
-}
-
-/// Runs a fetch with a reader for an order's private in-memory credential.
-///
-/// # Errors
-///
-/// The errors of [`fetch`], including `git.credential_missing` when private content is unavailable.
 #[expect(
     clippy::too_many_lines,
     reason = "Keep validation, execution, and settlement of this primitive together"
 )]
-pub fn fetch_with_private(
-    system: &NodeSystem,
-    input: &FetchInput,
-    private: impl Fn(&str) -> Option<zeroize::Zeroizing<Vec<u8>>>,
-) -> Result<Fetched, Failure> {
+pub fn fetch(system: &NodeSystem, input: &FetchInput) -> Result<Fetched, Failure> {
     let repository = path(&input.repository, "repository")?;
     crate::trustable(input.at.as_ref(), &repository)?;
     let reference = full_ref(&input.reference)?;
@@ -232,40 +215,15 @@ pub fn fetch_with_private(
     }
     // Every operand and the credential are checked before anything runs.
     let source = match &input.source {
-        Source::Url {
-            url,
-            credential,
-            private_credential,
-        } => {
+        Source::Url { url, credential } => {
             let url = https(url)?;
-            if credential.is_some() && private_credential.is_some() {
-                return Err(invalid("a fetch takes only one credential"));
-            }
-            if input.at.is_some() && (credential.is_some() || private_credential.is_some()) {
+            if input.at.is_some() && credential.is_some() {
                 return Err(invalid("a credential never goes into an instance"));
             }
-            let credential = if let Some(reference) = private_credential {
-                use sha2::Digest as _;
-                let digest = &reference.blob.sha256;
-                let bytes = private(digest)
-                    .filter(|bytes| {
-                        format!("{:x}", sha2::Sha256::digest(bytes.as_slice())) == *digest
-                    })
-                    .ok_or_else(|| {
-                        Failure::new(
-                            "git.credential_missing",
-                            "private credential is unavailable",
-                        )
-                    })?;
-                Some(askpass(&bytes, url)?)
-            } else {
-                credential
-                    .as_ref()
-                    .map(|credential| {
-                        askpass(&credential.bytes(system, "git.credential_missing")?, url)
-                    })
-                    .transpose()?
-            };
+            let credential = credential
+                .as_ref()
+                .map(|reference| askpass(&reference.bytes(system, "git.credential_missing")?, url))
+                .transpose()?;
             Checked::Url(url, credential)
         }
         Source::Bundle { path: bundle } => {
@@ -938,32 +896,6 @@ fn decode(value: &str) -> Option<String> {
 #[cfg(test)]
 mod unit {
     use super::*;
-
-    #[test]
-    fn private_fetch_credential_does_not_read_the_cache() {
-        let input = serde_json::json!({
-            "repository": "/repo",
-            "source": {"url": {
-                "url": "https://example.com/repo.git",
-                "private_credential": {"blob": {"sha256": "a".repeat(64)}},
-            }},
-            "ref": "refs/heads/main",
-            "into": "refs/remotes/origin/main",
-        });
-        let system = NodeSystem::new();
-        assert_eq!(
-            git_fixture!(fetch, &system, &input).unwrap_err().code,
-            "git.credential_missing"
-        );
-        let failure = fetch_with_private(
-            &system,
-            &crate::parse(&input).expect("valid fixture"),
-            |_| Some(zeroize::Zeroizing::new(b"wrong credential digest".to_vec())),
-        )
-        .unwrap_err();
-        assert_eq!(failure.code, "git.credential_missing");
-        assert!(!failure.detail.contains("wrong credential digest"));
-    }
 
     /// Git's own credential prompt, through the fixed askpass and the environment the fetch would set: the answers arrive
     /// only because Git asked, and no header or configuration carries them.

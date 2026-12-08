@@ -63,6 +63,7 @@ impl HistoryInput {
 /// One question about the graph. A commit is a full object id; a revision is a full object id or a full ref.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Query {
     /// Which of these commits the repository holds.
     Holds(Vec<String>),

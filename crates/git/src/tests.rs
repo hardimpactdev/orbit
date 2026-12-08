@@ -9,7 +9,6 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use super::*;
 
-mod ext9;
 mod row2;
 
 struct Scratch {

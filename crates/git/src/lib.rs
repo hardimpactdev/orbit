@@ -1,8 +1,7 @@
 //! Git primitives on one repository or work tree on this host.
 //!
 //! - [`fetch`]: one ref fetched into one repository, from an https URL or from a bundle file.
-//! - [`checkout`]: the branch of one work tree, checked out, renamed, reset or cleaned, or one detached revision or linked
-//!   work tree.
+//! - [`checkout`]: the branch of one work tree, checked out, renamed, reset or cleaned.
 //! - [`worktree_read`]: the state of one work tree, read only.
 //! - [`history_read`]: answers about one repository's commit graph, read only.
 //! - [`bundle_ensure`]: one bundle file of one ref, written from a repository on the node.
@@ -44,7 +43,7 @@ use serde::{Deserialize, Serialize};
 
 pub use bundle::{bundle_ensure, BundleInput};
 pub use checkout::{checkout, CheckedOut, CheckoutInput};
-pub use fetch::{askpass_env, fetch, fetch_with_private, remote_head, FetchInput, Fetched};
+pub use fetch::{askpass_env, fetch, remote_head, FetchInput, Fetched};
 pub use history::{history_read, Answer, History, HistoryInput, Query as HistoryQuery};
 pub use read::{worktree_read, ReadInput as WorktreeInput, Worktree};
 
@@ -55,8 +54,6 @@ const RUNUSER: &str = "/usr/sbin/runuser";
 const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
 const GETENT: &str = "/usr/bin/getent";
-const REALPATH: &str = "/usr/bin/realpath";
-const CAT: &str = "/usr/bin/cat";
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
 const KILL: &str = "--signal=KILL";
 /// A local call's bound; a remote call has its own.
@@ -76,6 +73,14 @@ pub struct Failure {
     pub detail: String,
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}: {}", self.code, self.detail)
+    }
+}
+
+impl std::error::Error for Failure {}
+
 impl Failure {
     pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
@@ -83,14 +88,6 @@ impl Failure {
             unresolved: false,
             detail: redact(&detail.into(), &[]),
         }
-    }
-
-    /// A temporary helper bind could not be changed under its verified guest identity.
-    pub fn from_guest_bind() -> Self {
-        Self::new(
-            "git.checkout_refused",
-            "could not change the guarded rename helper device",
-        )
     }
 
     fn unresolved(mut self) -> Self {
@@ -162,26 +159,16 @@ pub struct NodeSystem {
     blobs: std::collections::HashMap<String, Vec<u8>>,
     /// The instance Git runs in, when the order names `at`.
     guest: Option<Guest>,
-    guest_bind: Option<GuestBind>,
     /// The order's budget: every call is stopped at it, with its whole process group (`git.read_timeout`).
     deadline: Option<Instant>,
     /// Settings an order adds to every call it makes, such as `core.excludesFile=<path>`; empty unless an option asks.
     settings: Vec<String>,
-    /// The `at` user's home directory, as the guest's own user database names it, when an action works on that user's
-    /// global Git configuration: Git then runs with this `HOME` and reads its global file, never `/dev/null`.
-    home: Option<String>,
     /// The account Git and a file read run as, when the order names one. Empty means the executor's own account.
     pub(crate) identity: Option<(u32, u32)>,
     /// The most standard-output bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
     stdout_limit: Option<usize>,
     /// The most standard-error bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
     stderr_limit: Option<usize>,
-    /// The index file Git uses instead of the repository's own (`GIT_INDEX_FILE`), for a snapshot that must not touch it.
-    index_file: Option<String>,
-    /// The admitted directory. Git and a file read open beneath it, never by a path that can be swapped for another.
-    root: Option<PathBuf>,
-    /// That directory, opened once. Repository, source, discovery and body reads use this handle.
-    opened: Option<Arc<OwnedFd>>,
     #[cfg(test)]
     pub(crate) script: Option<tests::Script>,
     /// A test's clock: once the read reaches the named phase, every later reading of the clock is an hour ahead.
@@ -239,6 +226,11 @@ pub(crate) struct Guest {
     project: String,
     name: String,
     user: String,
+}
+
+#[derive(Deserialize)]
+struct GuestStatus {
+    status: String,
 }
 
 /// An Incus project name as Incus 7.0.2 admits it (`IsAPIName` and `projectValidateName`): at most 64 bytes that start
@@ -386,13 +378,6 @@ pub(crate) enum Entry {
     Other,
 }
 
-/// Bytes of one plain file, or the fact that the path is missing, a link, or not a file.
-#[derive(Debug)]
-pub(crate) enum PlainRead {
-    Bytes(Vec<u8>),
-    Unreadable,
-}
-
 impl Entry {
     fn of(kind: std::fs::FileType) -> Self {
         if kind.is_dir() {
@@ -413,9 +398,6 @@ pub(crate) struct Ran {
     pub(crate) stderr: String,
 }
 
-/// Conditionally update the temporary read-only device for a verified guest.
-pub type GuestBind = fn(&serde_json::Value, &serde_json::Value) -> Result<u32, Failure>;
-
 impl Default for NodeSystem {
     fn default() -> Self {
         Self::new()
@@ -429,28 +411,16 @@ impl NodeSystem {
         Self {
             blobs: std::collections::HashMap::new(),
             guest: None,
-            guest_bind: None,
             deadline: None,
             settings: Vec::new(),
-            home: None,
             identity: None,
             stdout_limit: None,
             stderr_limit: None,
-            index_file: None,
-            root: None,
-            opened: None,
             #[cfg(test)]
             script: None,
             #[cfg(test)]
             expire_at: None,
         }
-    }
-
-    /// Permit the fixed guarded-rename helper to mount its verified executable.
-    #[must_use]
-    pub fn with_guest_bind(mut self, bind: GuestBind) -> Self {
-        self.guest_bind = Some(bind);
-        self
     }
 
     /// The same system, stopped at `deadline`: every Git call, and any check that reads [`Self::within_budget`].
@@ -586,9 +556,9 @@ impl NodeSystem {
                     format!("incus query: {}", ran.stderr.trim()),
                 ));
             }
-            let state: serde_json::Value = serde_json::from_slice(&ran.stdout)
+            let state: GuestStatus = serde_json::from_slice(&ran.stdout)
                 .map_err(|_| Failure::new("git.instance_unreachable", "incus answered no state"))?;
-            if state.get("status").and_then(serde_json::Value::as_str) != Some("Running") {
+            if state.status != "Running" {
                 return Err(Failure::new(
                     "git.instance_unavailable",
                     format!("{} does not run", guest.name),
@@ -649,32 +619,6 @@ impl NodeSystem {
         }
     }
 
-    /// The admitted directory and the repository, opened from the handle kept at bind. `None` when this system has no
-    /// admitted directory. The paths are the handle's live names, so a renamed ancestor stays the directory that was opened.
-    fn admit(&self, at: &Path) -> Result<Option<(PathBuf, PathBuf, OwnedFd)>, Failure> {
-        let Some(root) = &self.root else {
-            return Ok(None);
-        };
-        if let Some(opened) = &self.opened {
-            let relative = at
-                .strip_prefix(root)
-                .map_err(|_| invalid("repository is outside the admitted directory"))?;
-            let repo = open_directory_at(opened, relative)?;
-            inheritable(&repo)?;
-            return Ok(Some((live_path(opened)?, live_path(&repo)?, repo)));
-        }
-        let root = std::fs::canonicalize(root)
-            .map_err(|_| Failure::new("git.run_failed", "the admitted directory is not there"))?;
-        let at = std::fs::canonicalize(at)
-            .map_err(|_| Failure::new("git.run_failed", "the repository is not there"))?;
-        if at != root && !at.starts_with(&root) {
-            return Err(invalid("repository is outside the admitted directory"));
-        }
-        let opened = open_directory(&at)?;
-        inheritable(&opened)?;
-        Ok(Some((root, at, opened)))
-    }
-
     /// Runs Git on one folder with the fixed settings, a cleared environment and a time limit. `secret` holds environment
     /// entries that carry a credential, never in the argument list that other users can read. Answers the exit
     /// code (`None` for a signal), standard output as bytes and standard error.
@@ -686,26 +630,9 @@ impl NodeSystem {
         secret: &[(String, String)],
         args: &[&str],
     ) -> Result<Ran, Failure> {
-        // When the scan named an admitted directory, Git runs in the directory handle opened beneath it. The handle stays
-        // open across the spawn, so `-C` names that handle and not a path that could be replaced.
-        let admitted = if self.guest.is_none() {
-            self.admit(at)?
-        } else {
-            None
-        };
-        let (directory, cwd, ceiling) = match admitted.as_ref() {
-            Some((root, canonical, opened)) => (
-                canonical.display().to_string(),
-                format!("/proc/self/fd/{}", opened.as_raw_fd()),
-                root.display().to_string(),
-            ),
-            // Discovery stops at the named folder, so a path that is no repository never resolves to one above it.
-            None => (
-                at.display().to_string(),
-                at.display().to_string(),
-                at.parent().unwrap_or(at).display().to_string(),
-            ),
-        };
+        let directory = at.display().to_string();
+        // Discovery stops here so a non-repository never resolves to one above it.
+        let ceiling = at.parent().unwrap_or(at).display().to_string();
         let bound = self.bound(seconds)?;
         let mut git: Vec<String> = vec![TIMEOUT.to_owned()];
         // Under a budget `timeout` kills, so a Git that ignores TERM still ends at the deadline.
@@ -731,32 +658,18 @@ impl NodeSystem {
             git.push(setting);
         }
         git.push("-C".to_owned());
-        git.push(cwd);
+        git.push(directory);
         git.extend(args.iter().map(|arg| (*arg).to_owned()));
-        // Without a home every call reads no global configuration; with one, Git reads that user's global file.
-        let env: Vec<(&str, &str)> = [
+        let env = [
             ("PATH", "/usr/bin:/bin"),
-            ("HOME", self.home.as_deref().unwrap_or("/nonexistent")),
+            ("HOME", "/nonexistent"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("LC_ALL", "C"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
-        ]
-        .into_iter()
-        .chain(
-            self.home
-                .is_none()
-                .then_some(("GIT_CONFIG_GLOBAL", "/dev/null")),
-        )
-        .chain([
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_ASKPASS", "/bin/false"),
             ("GIT_CEILING_DIRECTORIES", ceiling.as_str()),
-        ])
-        .chain(
-            self.index_file
-                .as_deref()
-                .map(|file| ("GIT_INDEX_FILE", file)),
-        )
-        .collect();
+        ];
         let Some(guest) = &self.guest else {
             // A credentialed fetch replaces `GIT_ASKPASS` and adds the answers it reads; nothing else enters the environment.
             let mut env: Vec<(String, String)> = env
@@ -916,121 +829,10 @@ impl NodeSystem {
         }
     }
 
-    /// The canonical path of an existing path, every link resolved, as Git's `real_pathdup` makes it. Inside an instance,
-    /// the guest's `realpath -e` answers it as the order's user, under the order's bound. Any failure fails with `code`.
-    pub(crate) fn canonical(&self, code: &'static str, path: &Path) -> Result<PathBuf, Failure> {
-        let Some(guest) = &self.guest else {
-            return std::fs::canonicalize(path)
-                .map_err(|error| Failure::new(code, error.to_string()));
-        };
-        let bound = self.bound(LOCAL_SECONDS)?;
-        let ran = self.in_instance(
-            guest,
-            Path::new("/"),
-            [
-                "LC_ALL=C",
-                TIMEOUT,
-                KILL,
-                &bound,
-                REALPATH,
-                "-e",
-                "-z",
-                "--",
-                &path.display().to_string(),
-            ]
-            .iter()
-            .map(|part| (*part).to_owned())
-            .collect(),
-        )?;
-        let ran = self.expired(ran)?;
-        match (ran.code, ran.stdout.split_last()) {
-            (Some(0), Some((0, real))) => String::from_utf8(real.to_vec())
-                .map(PathBuf::from)
-                .map_err(|_| Failure::new(code, "realpath answered no UTF-8 path")),
-            _ => Err(Failure::new(
-                code,
-                format!("realpath: {}", ran.stderr.trim()),
-            )),
-        }
-    }
-
-    /// The bytes of one plain file, never following a final link. A missing path, a link or anything but a plain file is
-    /// [`PlainRead::Unreadable`]. Any other failure fails with `code`.
-    pub(crate) fn read_file(&self, code: &'static str, path: &Path) -> Result<PlainRead, Failure> {
-        if self.probe(code, path)?.0 != Entry::File {
-            return Ok(PlainRead::Unreadable);
-        }
-        let Some(guest) = &self.guest else {
-            return std::fs::read(path)
-                .map(PlainRead::Bytes)
-                .map_err(|error| Failure::new(code, error.to_string()));
-        };
-        let bound = self.bound(LOCAL_SECONDS)?;
-        let ran = self.in_instance(
-            guest,
-            Path::new("/"),
-            [
-                "LC_ALL=C",
-                TIMEOUT,
-                KILL,
-                &bound,
-                CAT,
-                "--",
-                &path.display().to_string(),
-            ]
-            .iter()
-            .map(|part| (*part).to_owned())
-            .collect(),
-        )?;
-        let ran = self.expired(ran)?;
-        if ran.code != Some(0) {
-            return Err(Failure::new(code, format!("cat: {}", ran.stderr.trim())));
-        }
-        Ok(PlainRead::Bytes(ran.stdout))
-    }
-
-    /// Whether `path` is present beneath the opened admitted directory.
-    ///
-    /// `Ok(None)` when this system holds no handle. `Ok(Some(false))` is a confirmed absence. `Ok(Some(true))` means an
-    /// entry is there.
-    ///
-    /// # Errors
-    ///
-    /// `git.read_failed` when the path cannot be stated. An access or I/O error is that failure, not absence.
-    fn exists_opened(&self, path: &Path) -> Result<Option<bool>, Failure> {
-        let (Some(root), Some(opened)) = (self.root.as_ref(), self.opened.as_ref()) else {
-            return Ok(None);
-        };
-        let Ok(relative) = path.strip_prefix(root) else {
-            return Ok(None);
-        };
-        file_state(opened, relative).map(|state| Some(state.is_some()))
-    }
-
-    /// The live path of `at` opened from the admitted directory. `Ok(None)` when this system holds no handle.
-    ///
-    /// # Errors
-    ///
-    /// `git.input_invalid` when `at` is outside the directory, or `git.run_failed` when it cannot be opened.
-    fn admitted_path(&self, at: &Path) -> Result<Option<PathBuf>, Failure> {
-        let (Some(root), Some(opened)) = (self.root.as_ref(), self.opened.as_ref()) else {
-            return Ok(None);
-        };
-        let relative = at
-            .strip_prefix(root)
-            .map_err(|_| invalid("repository is outside the admitted directory"))?;
-        let fd = open_directory_at(opened, relative)?;
-        Ok(Some(live_path(&fd)?))
-    }
-
     /// Whether a path resolves, following links, to anything, as `Path::exists` answers it on the Node: a path below a regular
-    /// file, a dangling link or a link loop does not. Beneath an opened admitted directory the handle answers, not the path.
-    /// An access or I/O error from that handle fails the call. It is not reported as absence.
+    /// file, a dangling link or a link loop does not.
     pub(crate) fn exists(&self, code: &'static str, path: &Path) -> Result<bool, Failure> {
         if self.guest.is_none() {
-            if let Some(found) = self.exists_opened(path)? {
-                return Ok(found);
-            }
             return Ok(path.exists());
         }
         match self.probe(code, path) {
@@ -1135,59 +937,6 @@ impl NodeSystem {
             }
         }
         Ok(Some(held))
-    }
-
-    /// Names of the entries in `folder`, in directory order, without `.` or `..`. A missing path is empty. Anything that is
-    /// not a folder fails with `code`. Inside an instance the guest's `find` answers, so the names are the guest's.
-    pub(crate) fn names(&self, code: &'static str, folder: &Path) -> Result<Vec<Vec<u8>>, Failure> {
-        match self.probe(code, folder)? {
-            (Entry::Missing, _) => return Ok(Vec::new()),
-            (Entry::Folder, _) => {}
-            _ => {
-                return Err(Failure::new(
-                    code,
-                    format!("{} is not a folder", folder.display()),
-                ));
-            }
-        }
-        let Some(guest) = &self.guest else {
-            let mut names = Vec::new();
-            for entry in
-                std::fs::read_dir(folder).map_err(|error| Failure::new(code, error.to_string()))?
-            {
-                let entry = entry.map_err(|error| Failure::new(code, error.to_string()))?;
-                names.push(entry.file_name().as_encoded_bytes().to_vec());
-            }
-            return Ok(names);
-        };
-        let bound = self.bound(LOCAL_SECONDS)?;
-        let top = folder.display().to_string();
-        let ran = self.in_instance(
-            guest,
-            Path::new("/"),
-            [
-                "LC_ALL=C",
-                TIMEOUT,
-                KILL,
-                &bound,
-                FIND,
-                &top,
-                "-mindepth",
-                "1",
-                "-maxdepth",
-                "1",
-                "-printf",
-                "%f\\0",
-            ]
-            .iter()
-            .map(|part| (*part).to_owned())
-            .collect(),
-        )?;
-        let ran = self.expired(ran)?;
-        if ran.code != Some(0) {
-            return Err(Failure::new(code, format!("find: {}", ran.stderr.trim())));
-        }
-        Ok(entries(&ran.stdout).map(<[u8]>::to_vec).collect())
     }
 
     /// Runs one fixed argument list with a cleared environment plus `env` (an `incus` call keeps the executor's own), in a
@@ -1382,102 +1131,6 @@ fn drain(
     })
 }
 
-/// The path the kernel now gives `fd`. A renamed ancestor shows the directory's new name, not the path that was opened.
-fn live_path(fd: &OwnedFd) -> Result<PathBuf, Failure> {
-    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-        .map_err(|_| Failure::new("git.run_failed", "the directory could not be opened"))
-}
-
-/// Detail of an `openat` that found no directory. A scan may treat this as absence. Access and I/O errors use another code.
-pub(crate) const DIRECTORY_MISSING: &str = "the directory is not there";
-
-/// The `openat` that just failed. `EACCES` and `EIO` are `git.read_failed`, so a scan does not treat them as absence.
-/// `ENOENT` uses [`DIRECTORY_MISSING`].
-fn directory_open_failure() -> Failure {
-    match std::io::Error::last_os_error().raw_os_error() {
-        Some(libc::EACCES | libc::EIO) => {
-            Failure::new("git.read_failed", "the directory could not be read")
-        }
-        Some(libc::ENOENT) => Failure::new("git.run_failed", DIRECTORY_MISSING),
-        _ => Failure::new("git.run_failed", "the directory could not be opened"),
-    }
-}
-
-/// Opens `relative` from `root`, refusing a symbolic link on any component. An empty `relative` is `root` itself.
-fn open_directory_at(root: &OwnedFd, relative: &Path) -> Result<OwnedFd, Failure> {
-    let failed = || Failure::new("git.run_failed", "the directory could not be opened");
-    let mut current = root.try_clone().map_err(|_| failed())?;
-    for part in path_cstrings(relative)? {
-        // SAFETY: `openat` takes an open directory and one path component.
-        let next = unsafe {
-            libc::openat(
-                current.as_raw_fd(),
-                part.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next < 0 {
-            return Err(directory_open_failure());
-        }
-        // SAFETY: `next` is a new descriptor. Replacing `current` closes the previous one.
-        current = unsafe { OwnedFd::from_raw_fd(next) };
-    }
-    Ok(current)
-}
-
-/// `Ok(Some(true))` is a plain file. `Ok(Some(false))` is another entry that is there. `Ok(None)` is absent.
-fn file_state(root: &OwnedFd, relative: &Path) -> Result<Option<bool>, Failure> {
-    let failed = || Failure::new("git.read_failed", "the file could not be read");
-    let parts = path_cstrings(relative)?;
-    let Some((last, parents)) = parts.split_last() else {
-        return Ok(Some(false));
-    };
-    let mut current = root.try_clone().map_err(|_| failed())?;
-    for part in parents {
-        // SAFETY: `openat` takes an open directory and one path component.
-        let next = unsafe {
-            libc::openat(
-                current.as_raw_fd(),
-                part.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next < 0 {
-            return stated();
-        }
-        // SAFETY: `next` is a new descriptor. Replacing `current` closes the previous one.
-        current = unsafe { OwnedFd::from_raw_fd(next) };
-    }
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `fstatat` with `AT_SYMLINK_NOFOLLOW` stats the last component itself.
-    let rc = unsafe {
-        libc::fstatat(
-            current.as_raw_fd(),
-            last.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc < 0 {
-        return stated();
-    }
-    // SAFETY: `fstatat` succeeded, so `stat` is initialized.
-    let stat = unsafe { stat.assume_init() };
-    Ok(Some(stat.st_mode & libc::S_IFMT == libc::S_IFREG))
-}
-
-/// The errno of the `openat` or `fstatat` that just failed.
-fn stated() -> Result<Option<bool>, Failure> {
-    match std::io::Error::last_os_error().raw_os_error() {
-        Some(libc::ENOENT) => Ok(None),
-        Some(libc::ELOOP | libc::ENOTDIR) => Ok(Some(false)),
-        _ => Err(Failure::new(
-            "git.read_failed",
-            "the file could not be read",
-        )),
-    }
-}
-
 /// Opens `path` as a directory, refusing a symbolic link on any component.
 pub(crate) fn open_directory(path: &Path) -> Result<OwnedFd, Failure> {
     let failed = || Failure::new("git.run_failed", "the directory could not be opened");
@@ -1532,42 +1185,6 @@ fn clear_close_on_exec(fd: std::os::fd::RawFd) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
-}
-
-fn inheritable(fd: &OwnedFd) -> Result<(), Failure> {
-    let raw = fd.as_raw_fd();
-    // SAFETY: `fcntl` reads the descriptor flags of an open file.
-    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(Failure::new(
-            "git.run_failed",
-            "the directory could not be opened",
-        ));
-    }
-    // SAFETY: `fcntl` clears the close-on-exec flag so the child inherits the descriptor.
-    if unsafe { libc::fcntl(raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
-        return Err(Failure::new(
-            "git.run_failed",
-            "the directory could not be opened",
-        ));
-    }
-    Ok(())
-}
-
-fn path_cstrings(path: &Path) -> Result<Vec<CString>, Failure> {
-    let mut parts = Vec::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::Normal(name) => {
-                let name = CString::new(name.as_encoded_bytes())
-                    .map_err(|_| invalid("the path is not a normal file"))?;
-                parts.push(name);
-            }
-            std::path::Component::CurDir => {}
-            _ => return Err(invalid("the path is not a normal file")),
-        }
-    }
-    Ok(parts)
 }
 
 /// Clears the supplementary groups, then sets the group and the user. A process that already is that account, and cannot
@@ -1878,11 +1495,7 @@ pub(crate) fn identified(
         "--absolute-git-dir"
     };
     let top = PathBuf::from(system.text(code, at, &["rev-parse", flag])?.trim());
-    let named = if let Some(path) = system.admitted_path(at)? {
-        path
-    } else {
-        std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?
-    };
+    let named = std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?;
     let bare = !work_tree
         && system
             .text(code, at, &["rev-parse", "--is-bare-repository"])?
