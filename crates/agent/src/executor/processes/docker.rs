@@ -72,6 +72,10 @@ pub struct DockerInput {
     pub restart_policy: Option<String>,
     #[serde(default)]
     pub health_check: Option<HealthCheck>,
+    /// On `process.update`, the previous spec's health check, used to verify the restored
+    /// container when the replacement fails and rolls back.
+    #[serde(default)]
+    pub previous_health_check: Option<HealthCheck>,
     pub start: bool,
 }
 
@@ -104,6 +108,9 @@ impl DockerInput {
             return Err(invalid("environment"));
         }
         if let Some(check) = &self.health_check {
+            check.validate().map_err(|e| invalid(&e.to_string()))?;
+        }
+        if let Some(check) = &self.previous_health_check {
             check.validate().map_err(|e| invalid(&e.to_string()))?;
         }
         Ok((repository.to_owned(), digest.to_owned()))
@@ -464,6 +471,7 @@ pub fn update(
         engine,
         name: name.clone(),
         health_check: input.health_check.clone(),
+        previous_health_check: input.previous_health_check.clone(),
         docker_health: None,
     })];
     let verified = check::verify(&mut targets, wait, timing, || {
@@ -672,6 +680,7 @@ struct Container<'a> {
     engine: &'a dyn Engine,
     name: String,
     health_check: Option<HealthCheck>,
+    previous_health_check: Option<HealthCheck>,
     /// Docker's health status at the last read; `None` for a container without a `HEALTHCHECK`.
     docker_health: Option<String>,
 }
@@ -722,6 +731,10 @@ impl Checked for Container<'_> {
             .map(|_| check::DEFAULT_HEALTH_SECONDS);
         Duration::from_secs(own.into_iter().chain(docker).max().unwrap_or(0))
     }
+    fn after_revert(&mut self) {
+        self.health_check = self.previous_health_check.take();
+        self.docker_health = None;
+    }
 }
 
 #[cfg(test)]
@@ -765,6 +778,10 @@ mod tests {
         parked_spec: RefCell<Option<String>>,
         /// The container's output, oldest first.
         output: RefCell<Vec<Piece>>,
+        /// Health check commands that fail when run (`command[0]` matches).
+        failing_health: RefCell<Vec<String>>,
+        /// Health check commands run, with the container image active when each ran.
+        health_runs: RefCell<Vec<(String, Vec<String>)>>,
     }
 
     struct Fake(Rc<World>);
@@ -850,8 +867,26 @@ mod tests {
                 None => Ok((1, None)),
             }
         }
-        fn health(&self, _: &str, _: &[String]) -> Result<(), String> {
-            Ok(())
+        fn health(&self, _: &str, command: &[String]) -> Result<(), String> {
+            let image = self
+                .0
+                .container
+                .borrow()
+                .as_ref()
+                .map(|c| c.image.clone())
+                .unwrap_or_default();
+            self.0
+                .health_runs
+                .borrow_mut()
+                .push((image, command.to_vec()));
+            if command
+                .first()
+                .is_some_and(|c| self.0.failing_health.borrow().contains(c))
+            {
+                Err("exit 1".into())
+            } else {
+                Ok(())
+            }
         }
         fn control(&self, name: &str, control: Control) -> Result<(), String> {
             self.0.log.borrow_mut().push(format!("{control:?} {name}"));
@@ -1378,6 +1413,106 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out["outcome"], "applied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_checks_the_restored_container_with_the_previous_health_check() {
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        let old_hc = HealthCheck {
+            command: vec!["old-check".into()],
+            timeout_seconds: Some(3),
+        };
+        let new_hc = HealthCheck {
+            command: vec!["new-check".into()],
+            timeout_seconds: Some(3),
+        };
+
+        // 1. Old container had `old-check`; update changes image and sets `new-check` (which fails).
+        // Rollback must check the restored container with `old-check` and report upgrade_rolled_back.
+        let mut initial = input(OLD);
+        initial.health_check = Some(old_hc.clone());
+        create(&engine, &place, &initial).unwrap();
+
+        world.failing_health.borrow_mut().push("new-check".into());
+        let mut next = input(NEW);
+        next.health_check = Some(new_hc.clone());
+        next.previous_health_check = Some(old_hc.clone());
+        let err = update(&engine, &place, &next, &Counted::default(), Timing::DEFAULT).unwrap_err();
+        assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+        assert_eq!(world.container.borrow().as_ref().unwrap().image, OLD);
+        let runs = world.health_runs.borrow().clone();
+        assert!(
+            runs.iter()
+                .any(|(img, cmd)| img == NEW && cmd == &["new-check"]),
+            "new container must be checked with new health_check: {runs:?}"
+        );
+        assert!(
+            runs.iter()
+                .any(|(img, cmd)| img == OLD && cmd == &["old-check"]),
+            "restored container must be checked with previous health_check: {runs:?}"
+        );
+        assert!(
+            !runs
+                .iter()
+                .any(|(img, cmd)| img == OLD && cmd == &["new-check"]),
+            "restored container must not be checked with new health_check: {runs:?}"
+        );
+
+        // 2. Old container had no health_check; update adds a failing `new-check`.
+        // Rollback must run no custom health check on the restored container.
+        world.health_runs.borrow_mut().clear();
+        let mut add_hc = input(NEW);
+        add_hc.health_check = Some(new_hc);
+        add_hc.previous_health_check = None;
+        let err = update(
+            &engine,
+            &place,
+            &add_hc,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+        assert!(
+            !world.health_runs.borrow().iter().any(|(img, _)| img == OLD),
+            "restored container with no previous health_check must run none: {:?}",
+            world.health_runs.borrow()
+        );
+
+        // 3. Old container had `old-check`; update clears health_check and the new image crashes.
+        // Rollback must still verify the restored container with `old-check`.
+        world.health_runs.borrow_mut().clear();
+        world.broken.borrow_mut().push(NEW.into());
+        let mut drop_hc = input(NEW);
+        drop_hc.health_check = None;
+        drop_hc.previous_health_check = Some(old_hc);
+        let err = update(
+            &engine,
+            &place,
+            &drop_hc,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+        assert!(
+            world
+                .health_runs
+                .borrow()
+                .iter()
+                .any(|(img, cmd)| img == OLD && cmd == &["old-check"]),
+            "restored container must run previous health_check even when update cleared it: {:?}",
+            world.health_runs.borrow()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

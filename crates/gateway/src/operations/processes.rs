@@ -174,7 +174,7 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
     Ok(out)
 }
 
-/// The agent's `process.update` params of a docker Process: its stored spec, its desired state, never `instance_id` (docker
+/// The agent's `process.create` params of a docker Process: its stored spec, its desired state, never `instance_id` (docker
 /// Processes run on the node). They hold environment values: never log them.
 pub fn docker_params(p: &Process) -> Value {
     let mut params = crate::api::processes::docker::agent_spec(&p.spec);
@@ -182,6 +182,17 @@ pub fn docker_params(p: &Process) -> Value {
     params.insert("name".into(), json!(p.name));
     params.insert("start".into(), json!(p.desired_state == RUNNING));
     Value::Object(params)
+}
+
+/// The agent's `process.update` params of a docker Process: `candidate`'s spec plus `previous`'s
+/// `health_check` as `previous_health_check` so a rollback verifies the restored container with
+/// its own health check. They hold environment values: never log them.
+pub fn docker_update_params(previous: &Process, candidate: &Process) -> Value {
+    let mut params = docker_params(candidate);
+    if let Some(hc) = previous.spec.get("health_check").filter(|v| !v.is_null()) {
+        params["previous_health_check"] = hc.clone();
+    }
+    params
 }
 
 /// process.update: sends the candidate spec stored encrypted in `operation_secrets` to the agent
@@ -231,7 +242,7 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
         &state,
         &p.node,
         action::PROCESS_UPDATE,
-        docker_params(&candidate),
+        docker_update_params(&p, &candidate),
     )
     .await;
     let (status, apply) = docker_outcome(&res);
@@ -741,6 +752,52 @@ mod tests {
             docker_outcome(&Err("process.rollback_failed: gone".into())),
             ("failed", false)
         );
+    }
+
+    #[test]
+    fn docker_update_params_carries_previous_health_check_for_rollback() {
+        let make = |hc: Option<Value>| {
+            let mut spec = Map::new();
+            spec.insert(
+                "image".into(),
+                json!(
+                    "redis@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                ),
+            );
+            if let Some(hc) = hc {
+                spec.insert("health_check".into(), hc);
+            }
+            Process {
+                id: 7,
+                node: "n1".into(),
+                instance_id: None,
+                project_process_id: None,
+                project_copy: false,
+                name: "redis".into(),
+                runtime: "docker".into(),
+                spec,
+                desired_state: RUNNING.into(),
+                status: "active".into(),
+                runtime_status: Some("running".into()),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }
+        };
+        let old_hc = json!({"command": ["old-check"], "timeout_seconds": 10});
+        let new_hc = json!({"command": ["new-check"], "timeout_seconds": 15});
+        let params = docker_update_params(&make(Some(old_hc.clone())), &make(Some(new_hc.clone())));
+        assert_eq!(params["health_check"], new_hc);
+        assert_eq!(params["previous_health_check"], old_hc);
+
+        // When previous had no health_check, previous_health_check is omitted.
+        let params = docker_update_params(&make(None), &make(Some(new_hc.clone())));
+        assert_eq!(params["health_check"], new_hc);
+        assert!(params.get("previous_health_check").is_none());
+
+        // When candidate clears health_check, previous_health_check still travels for rollback.
+        let params = docker_update_params(&make(Some(old_hc.clone())), &make(None));
+        assert!(params.get("health_check").is_none());
+        assert_eq!(params["previous_health_check"], old_hc);
     }
     use crate::api::tests::state;
     use laravel::Application;

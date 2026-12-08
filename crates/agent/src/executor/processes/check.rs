@@ -39,6 +39,8 @@ pub trait Checked {
     /// Runs its health check once; `None` when it has none.
     fn health(&mut self) -> Option<Result<(), String>>;
     fn health_within(&self) -> Duration;
+    /// Called after `revert` brings back the previous version, before checking it again.
+    fn after_revert(&mut self) {}
 }
 
 /// How the step waits. Tests count time instead of sleeping.
@@ -163,6 +165,9 @@ pub fn verify(
         Err(Revert::Unavailable(why)) => return Err(Failure::RollbackUnavailable { reason, why }),
         Err(Revert::Failed(why)) => return Err(Failure::RollbackFailed { reason, why }),
         Ok(()) => {}
+    }
+    for target in targets.iter_mut() {
+        target.after_revert();
     }
     match check_all(targets, wait, timing) {
         Ok(()) => Err(Failure::RolledBack { reason }),

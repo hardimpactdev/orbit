@@ -141,7 +141,7 @@ A `health_check` is a command without a shell that exits `0` when the Process se
 
 #### How a Docker update replaces the container
 
-Updating a `docker` Process pulls the new pinned image, creates the replacement container beside the running one, parks the previous container, and moves the replacement onto `orbit-process-<id>-<name>`. Any change to the container's image, environment (including removing or clearing variables), mounts, ports, or `restart_policy` changes its `orbit.process.spec` label and replaces the container. When verification passes, the parked container is removed. When verification fails, the replacement is removed, the parked container returns with its previous image, settings, and writable layer, and the Gateway restores the Process's previous spec while keeping the Process `active` (`process.upgrade_rolled_back`). Named volumes and older pulled images remain on the node.
+Updating a `docker` Process pulls the new pinned image, creates the replacement container beside the running one, parks the previous container, and moves the replacement onto `orbit-process-<id>-<name>`. Any change to the container's image, environment (including removing or clearing variables), mounts, ports, or `restart_policy` changes its `orbit.process.spec` label and replaces the container. When verification passes, the parked container is removed. When verification fails, the replacement is removed, the parked container returns with its previous image, settings, and writable layer and is checked with its previous `health_check`, and the Gateway restores the Process's previous spec while keeping the Process `active` (`process.upgrade_rolled_back`). Named volumes and older pulled images remain on the node.
 
 ### Desired state and live status
 

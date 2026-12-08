@@ -99,6 +99,8 @@ node only (no `instance_id`).
   (default).
 - `health_check` runs in the container (`docker exec`). When the image (or container) defines a Docker `HEALTHCHECK`,
   the shared check also waits for its status to read `healthy`, within the `health_check`'s timeout or 30 s.
+- `previous_health_check` (optional on `process.update`) is the previous spec's `health_check`, used when verifying the
+  restored container after a rollback so a changed health check never breaks rollback verification.
 - On an app-dev node (the agent holds the `app-dev` role mark) `always` becomes `unless-stopped`, as Orbit maps it for
   on-demand Processes.
 

@@ -72,7 +72,7 @@ sequenceDiagram
       %% deviation: agent parks the current container beside the new one instead of docker rm -f before docker run -d, so failed health checks roll back to the previous container (process.upgrade_rolled_back)
       GW->>A: Publish process.update order<br/>&lt;op&gt;.process.update.0 on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - checks the node is online and sends `image`, `environment`, `mounts`, `ports`, `restart_policy`, `health_check`, and current `start` state
+      %%> - checks the node is online and sends `image`, `environment`, `mounts`, `ports`, `restart_policy`, `health_check`, `previous_health_check`, and current `start` state
       A->>N: Pull pinned image<br/>repository@sha256 digest
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600
@@ -85,7 +85,7 @@ sequenceDiagram
         A-->>GW: Publish receipt (ok)<br/>applied or unchanged
         Note over GW: Mark Process active<br/>succeeded
       else check failed and rolled back
-        A->>N: Switch back to previous container<br/>previous image, settings, writable layer
+        A->>N: Switch back to previous container<br/>previous image, settings, health_check
         A--xGW: Publish receipt (process.upgrade_rolled_back)<br/>orbit.agent.{node}.receipts
         Note over GW: Restore previous spec<br/>Process active · Operation failed
       else pull, swap, or rollback failed
