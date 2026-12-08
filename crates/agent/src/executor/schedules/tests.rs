@@ -26,13 +26,23 @@ impl Local {
         self.root.join(path.trim_start_matches('/'))
     }
 
+    /// Runs fake program `name` through [`Local::stub`].
     fn program(&self, name: &str, arguments: &[&str]) -> Option<std::process::Output> {
-        Command::new(self.root.join("bin").join(name))
+        self.stub(name)
             .args(arguments)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .ok()
+    }
+
+    /// `/bin/sh` reading stub `name`. The stub is read, never executed: another test thread that forks while a stub
+    /// is open for writing holds it open until its child execs, and executing the stub in that window fails with
+    /// ETXTBSY.
+    fn stub(&self, name: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.arg(self.root.join("bin").join(name));
+        command
     }
 }
 
@@ -129,14 +139,14 @@ impl Guest for Local {
     }
 
     fn journal(&mut self, unit: &str, lines: usize, max_bytes: usize) -> io::Result<Vec<u8>> {
-        let command = Command::new(self.root.join("bin/journalctl"));
+        let command = self.stub("journalctl");
         crate::executor::processes::journal::read_newest_with(command, unit, lines, max_bytes)
     }
 }
 
-fn executable(path: &Path, content: String) {
+/// Writes a fake program for [`Local::stub`]. It stays non-executable: the fixture reads it with `/bin/sh`.
+fn stub(path: &Path, content: String) {
     fs::write(path, content).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn current_user() -> (u32, u32, String, String) {
@@ -167,7 +177,7 @@ impl Fixture {
         // External systemd is stateful, but all filesystem, rendering, rollback, and inspection
         // logic is real.
         let state = root.to_str().unwrap();
-        executable(
+        stub(
             &root.join("bin/systemctl"),
             format!(
                 r#"#!/bin/sh
@@ -186,7 +196,7 @@ esac
 "#
             ),
         );
-        executable(
+        stub(
             &root.join("bin/systemd-analyze"),
             format!(
                 r#"#!/bin/sh
@@ -461,6 +471,19 @@ fn removal_waits_for_active_runs_but_cascade_does_not_and_refuses_foreign_artifa
     assert_eq!(fixture.state("is-active"), "active");
 }
 
+/// A fork in another test thread holds a just-written stub open for writing until its child execs. The stub still
+/// runs then; executing it would fail with ETXTBSY and read as a refused calendar.
+#[test]
+fn a_stub_open_for_writing_still_runs() {
+    let mut fixture = Fixture::new();
+    let _held = fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.root().join("bin/systemd-analyze"))
+        .unwrap();
+    assert!(fixture.t.guest.analyze(&["calendar", "daily"]));
+    assert!(!fixture.t.guest.analyze(&["calendar", "invalid"]));
+}
+
 #[test]
 fn removal_keeps_artifacts_when_disabling_fails_and_reports_reload_failure() {
     let mut fixture = Fixture::new();
@@ -609,7 +632,7 @@ fn ownership_read_errors_are_not_treated_as_absence_and_symlinks_are_refused() {
 fn logs_read_the_service_journal_newest_first_and_need_its_unit() {
     let mut fixture = Fixture::new();
     let args = fixture.root().join("journal-args");
-    executable(
+    stub(
         &fixture.root().join("bin/journalctl"),
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '2026-09-25T10:15:03+00:00 host job[1]: two' '                                      second stack frame' '2026-09-25T10:15:02+00:00 host job[1]: one'\n",
