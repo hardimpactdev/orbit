@@ -219,7 +219,13 @@ fn no_timer_loop_execs_into_a_container() {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut files,
     );
-    let execs = ["incus::exec", "exec_as(", "exec_in(", "exec_private(", "\"exec\""];
+    let execs = [
+        "incus::exec",
+        "exec_as(",
+        "exec_in(",
+        "exec_private(",
+        "\"exec\"",
+    ];
     let mut offenders = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();

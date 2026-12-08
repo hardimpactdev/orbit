@@ -2354,7 +2354,13 @@ exit 0
         assert_eq!(container_instance("instance-12"), Some(12));
         assert_eq!(container_instance("instance-7-abcdef012345"), Some(7));
         assert_eq!(container_instance("prepare-instance-7"), Some(7));
-        for other in ["instance-0", "instance-x", "omega-build", "prepare-7", "image-build"] {
+        for other in [
+            "instance-0",
+            "instance-x",
+            "omega-build",
+            "prepare-7",
+            "image-build",
+        ] {
             assert_eq!(container_instance(other), None, "{other}");
         }
     }
@@ -2382,8 +2388,14 @@ exit 0
             "the step touched a container its destroy holds"
         );
         drop(destroy);
-        assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), "instance-901377");
-        assert_eq!(seen.recv_timeout(Duration::from_secs(10)).unwrap(), "instance-901378");
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(10)).unwrap(),
+            "instance-901377"
+        );
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(10)).unwrap(),
+            "instance-901378"
+        );
         assert_eq!(step.join().unwrap(), Ok(false));
     }
 

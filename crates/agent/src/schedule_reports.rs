@@ -121,7 +121,10 @@ where
     {
         return response(StatusCode::NOT_FOUND, Bytes::new());
     }
-    let Ok(body) = Limited::new(request.into_body(), MAX_REPORT).collect().await else {
+    let Ok(body) = Limited::new(request.into_body(), MAX_REPORT)
+        .collect()
+        .await
+    else {
         return response(StatusCode::PAYLOAD_TOO_LARGE, Bytes::new());
     };
     let Ok(report) = String::from_utf8(body.to_bytes().to_vec()) else {
@@ -191,7 +194,9 @@ async fn send_queue(client: &async_nats::Client, subject: &str, settings: &Setti
         let id = ended.run.schedule_id.clone();
         match tokio::task::spawn_blocking(move || runs::acknowledge(&ended)).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, schedule = %id, "remove reported Schedule run"),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, schedule = %id, "remove reported Schedule run")
+            }
             Err(error) => tracing::warn!(%error, schedule = %id, "remove reported Schedule run"),
         }
     }

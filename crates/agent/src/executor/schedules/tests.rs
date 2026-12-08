@@ -873,7 +873,12 @@ fn install_puts_the_run_reporter_in_place_once() {
     fixture.install().unwrap();
     for file in reporter::files("orbit") {
         let path = fixture.t.guest.at(&file.path);
-        assert_eq!(fs::read_to_string(&path).unwrap(), file.content, "{}", file.path);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            file.content,
+            "{}",
+            file.path
+        );
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
             file.mode
@@ -902,7 +907,10 @@ fn removal_deletes_the_written_and_the_held_record() {
     let group = fixture.group();
     fixture.install().unwrap();
     let paths = fixture.paths();
-    for (folder, record) in [(&paths.runs, &paths.run), (&runs::held_folder("orbit"), &paths.held)] {
+    for (folder, record) in [
+        (&paths.runs, &paths.run),
+        (&runs::held_folder("orbit"), &paths.held),
+    ] {
         fs::create_dir_all(fixture.t.guest.at(folder)).unwrap();
         fs::write(fixture.t.guest.at(record), "1765000000 success exited 0\n").unwrap();
     }

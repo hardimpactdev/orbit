@@ -123,7 +123,10 @@ mod tests {
         let [script, service, path] = files("orbit");
         assert_eq!(script.path, "/etc/orbit/schedule-reports.sh");
         assert_eq!(
-            service.content.lines().find(|l| l.starts_with("ExecStart=")),
+            service
+                .content
+                .lines()
+                .find(|l| l.starts_with("ExecStart=")),
             Some(
                 "ExecStart=/bin/sh /etc/orbit/schedule-reports.sh /var/lib/orbit/schedule-runs \
                  /var/lib/orbit/schedule-runs-held /var/lib/orbit-schedule-reports/reports.sock orbit-schedule-"

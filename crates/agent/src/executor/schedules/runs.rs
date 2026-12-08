@@ -636,7 +636,10 @@ mod tests {
         backend.files.borrow_mut().insert(
             (prod.clone(), parked.into()),
             HashMap::from([
-                (format!("{runs}/{OTHER}"), "1765000100 exit-code exited 2".into()),
+                (
+                    format!("{runs}/{OTHER}"),
+                    "1765000100 exit-code exited 2".into(),
+                ),
                 (format!("{runs}/.{OTHER}"), "partial".into()),
                 (format!("{held}/{ID}"), "1765000050 success exited 0".into()),
             ]),
