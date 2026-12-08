@@ -329,7 +329,7 @@ def api(run, args):
         new_ops = sorted(_op_ids(run) - before_ops)
         if new_ops:
             failures.append(f'{label}: started Operation(s) {new_ops}, expected no request')
-    return failures
+    return redacted(failures, environment_value(request))
 
 
 @registry.step(

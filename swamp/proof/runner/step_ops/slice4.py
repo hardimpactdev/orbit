@@ -103,6 +103,12 @@ umask 077
 work=$(mktemp -d /var/tmp/orbit-proof-seed.XXXXXX)
 trap 'incus --project orbit-instances delete "$2" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 incus --project orbit-instances copy "$1" "$2" >&2
+devices=$(incus --project orbit-instances config device list "$2")
+for device in $devices; do
+  if [ "$device" != root ]; then
+    incus --project orbit-instances config device remove "$2" "$device" >&2
+  fi
+done
 incus --project orbit-instances export "$2" "$work/seed.tar.zst" --instance-only --compression zstd >&2
 curl --silent --show-error --noproxy '*' --header 'Content-Type: application/octet-stream' \
   --data-binary "@$work/seed.tar.zst" --write-out '\n%{http_code}' "$3"
