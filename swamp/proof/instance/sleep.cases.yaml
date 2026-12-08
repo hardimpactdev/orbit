@@ -56,7 +56,7 @@ cases:
     timeout: 900
     summary: Putting an active dev Instance to sleep via POST /api/v1/instances/{id}/sleep runs instance.sleep to completion.
     setup:
-      - project_fixture: {as: proj, type: laravel-package}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/pint.git", default_branch: main, root: "."}
       - instance_fixture: {as: inst, project: "${proj.slug}", name: default}
     act:
       - api:

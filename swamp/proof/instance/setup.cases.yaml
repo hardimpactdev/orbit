@@ -73,7 +73,7 @@ cases:
       - project_fixture:
           as: proj
           type: laravel-package
-          repository_url: "https://github.com/laravel/prompts.git"
+          repository_url: "https://github.com/laravel/pint.git"
           default_branch: main
           root: "."
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
