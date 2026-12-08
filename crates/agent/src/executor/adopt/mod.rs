@@ -122,30 +122,14 @@ fn parse_unit(show: &str) -> Result<Unit, String> {
 }
 
 fn account(user: &str) -> Result<(String, String), String> {
-    let c = std::ffi::CString::new(user).map_err(|e| e.to_string())?;
-    // SAFETY: getpwnam reads a NUL-terminated name and returns a pointer into static storage or null; the fields are
-    // copied out before any other call.
-    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-    if pw.is_null() {
-        return Err(format!("no user {user}"));
-    }
-    let (home, gid) = unsafe {
-        (
-            std::ffi::CStr::from_ptr((*pw).pw_dir)
-                .to_string_lossy()
-                .into_owned(),
-            (*pw).pw_gid,
-        )
-    };
-    // SAFETY: as above, for getgrgid.
-    let gr = unsafe { libc::getgrgid(gid) };
-    if gr.is_null() {
-        return Err(format!("no group {gid}"));
-    }
-    let group = unsafe { std::ffi::CStr::from_ptr((*gr).gr_name) }
-        .to_string_lossy()
-        .into_owned();
-    Ok((home, group))
+    let read = |e| format!("read user {user}: {e}");
+    let found = super::accounts::user(user)
+        .map_err(read)?
+        .ok_or_else(|| format!("no user {user}"))?;
+    let group = super::accounts::group_name(found.gid)
+        .map_err(|e| format!("read group {}: {e}", found.gid))?
+        .ok_or_else(|| format!("no group {}", found.gid))?;
+    Ok((found.home, group))
 }
 
 /// The node's own Caddy, as the adoption record will name it.

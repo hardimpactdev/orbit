@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 use sha2::{Digest, Sha256};
 
 use super::{Owned, Step, runner};
+use crate::executor::accounts;
 #[cfg(test)]
 use crate::executor::roles;
 
@@ -467,7 +468,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::Packages(names) => names
             .iter()
             .all(|entry| entry.split('|').any(|p| facts.packages.contains(p))),
-        Step::User { name, .. } => runner::uid(name).is_ok(),
+        Step::User { name, .. } => accounts::uid(name).is_ok(),
         Step::Dir(o) => Path::new(&o.path).is_dir() && owned_as(o),
         Step::File { owned, content, .. } => {
             fs::read(&owned.path).is_ok_and(|have| have == content.as_bytes()) && owned_as(owned)
@@ -490,7 +491,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         }),
         Step::RemoveUnit { unit } => !Path::new(&format!("/etc/systemd/system/{unit}")).exists(),
         Step::Remove { path } => fs::symlink_metadata(path).is_err(),
-        Step::RemoveUser { name } => runner::uid(name).is_err(),
+        Step::RemoveUser { name } => accounts::uid(name).is_err(),
         Step::Release {
             prefix,
             package,
@@ -579,7 +580,7 @@ fn owned_as(o: &Owned) -> bool {
     let Ok(meta) = fs::symlink_metadata(&o.path) else {
         return false;
     };
-    matches!((runner::uid(&o.owner), crate::executor::group_id(&o.group)), (Ok(uid), Ok(gid))
+    matches!((accounts::uid(&o.owner), crate::executor::group_id(&o.group)), (Ok(uid), Ok(gid))
         if meta.uid() == uid && meta.gid() == gid && meta.mode() & 0o7777 == o.mode)
 }
 
@@ -590,14 +591,12 @@ mod tests {
 
     /// The current user and group names, so owner checks pass without root.
     fn me() -> (String, String) {
-        // SAFETY: getpwuid/getgrgid return null or pointers to static records we copy at once.
-        unsafe {
-            let pw = libc::getpwuid(libc::getuid());
-            let gr = libc::getgrgid(libc::getgid());
-            let name =
-                |p: *const libc::c_char| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
-            (name((*pw).pw_name), name((*gr).gr_name))
-        }
+        // SAFETY: getuid and getgid cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        (
+            accounts::user_name(uid).unwrap().expect("my user"),
+            accounts::group_name(gid).unwrap().expect("my group"),
+        )
     }
 
     fn temp(name: &str) -> std::path::PathBuf {

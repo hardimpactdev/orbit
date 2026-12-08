@@ -140,22 +140,15 @@ fn executable(path: &Path, content: String) {
 }
 
 fn current_user() -> (u32, u32, String, String) {
-    // SAFETY: getuid and getgid cannot fail. getpwuid and getgrgid return pointers that are
-    // checked for null and read at once, before any other call can reuse their buffers.
-    unsafe {
-        let (uid, gid) = (libc::getuid(), libc::getgid());
-        let pw = libc::getpwuid(uid);
-        assert!(!pw.is_null());
-        let user = std::ffi::CStr::from_ptr((*pw).pw_name)
-            .to_string_lossy()
-            .into_owned();
-        let gr = libc::getgrgid(gid);
-        assert!(!gr.is_null());
-        let group = std::ffi::CStr::from_ptr((*gr).gr_name)
-            .to_string_lossy()
-            .into_owned();
-        (uid, gid, user, group)
-    }
+    // SAFETY: getuid and getgid cannot fail.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let user = crate::executor::accounts::user_name(uid)
+        .unwrap()
+        .expect("my user");
+    let group = crate::executor::accounts::group_name(gid)
+        .unwrap()
+        .expect("my group");
+    (uid, gid, user, group)
 }
 
 pub(super) struct Fixture {

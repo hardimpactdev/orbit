@@ -563,14 +563,7 @@ fn list_caddy_files(dir: &str) -> Result<Vec<String>, String> {
 }
 
 pub(super) fn group_id(name: &str) -> Result<u32, String> {
-    let c = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
-    // SAFETY: getgrnam reads a NUL-terminated name and returns a pointer into static storage
-    // or null; the gid is copied out before any other call.
-    let gr = unsafe { libc::getgrnam(c.as_ptr()) };
-    if gr.is_null() {
-        return Err(format!("no group {name}: is Caddy installed?"));
-    }
-    Ok(unsafe { (*gr).gr_gid })
+    super::group_id(name).map_err(|e| format!("{e}: is Caddy installed?"))
 }
 
 pub(super) fn make_dir(path: &str, gid: u32) -> Result<(), String> {

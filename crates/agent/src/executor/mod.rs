@@ -3,6 +3,7 @@
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
 
+mod accounts;
 mod adopt;
 pub mod agent_install;
 pub mod bus;
@@ -32,7 +33,7 @@ mod websocket;
 use chrono::{DateTime, Utc};
 use orbit_proto::{ActionRequest, ActionResult, action};
 
-pub(crate) use websocket::group_id;
+pub(crate) use accounts::gid as group_id;
 
 /// The agent's NATS connection and the runtime it runs on, for actions that read JetStream (a database import's
 /// dump) from their blocking thread.

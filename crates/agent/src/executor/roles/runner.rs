@@ -539,7 +539,7 @@ pub(super) fn manager() -> Result<(), String> {
 }
 
 fn exists_user(name: &str) -> bool {
-    uid(name).is_ok()
+    crate::executor::accounts::uid(name).is_ok()
 }
 
 fn user(name: &str, home: &str) -> Result<bool, String> {
@@ -558,17 +558,6 @@ fn user(name: &str, home: &str) -> Result<bool, String> {
         name,
     ])?;
     Ok(true)
-}
-
-pub(super) fn uid(name: &str) -> Result<u32, String> {
-    let c = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
-    // SAFETY: c is a valid NUL-terminated string; getpwnam returns null or a pointer to static data we read at once.
-    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-    if pw.is_null() {
-        return Err(format!("no user {name}"));
-    }
-    // SAFETY: pw is non-null and points to a valid passwd record.
-    Ok(unsafe { (*pw).pw_uid })
 }
 
 /// Writes `content` with its owner and mode when any of them differs. `check` runs first on a staged copy beside the

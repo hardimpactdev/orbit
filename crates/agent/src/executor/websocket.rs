@@ -102,16 +102,6 @@ fn notification_token(path: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{path} holds no REVERB_NOTIFICATION_TOKEN"))
 }
 
-pub fn group_id(name: &str) -> Result<u32, String> {
-    let c = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
-    // SAFETY: getgrnam reads a NUL-terminated name; the gid is copied out at once.
-    let gr = unsafe { libc::getgrnam(c.as_ptr()) };
-    if gr.is_null() {
-        return Err(format!("no group {name}"));
-    }
-    Ok(unsafe { (*gr).gr_gid })
-}
-
 /// How long an apply waits for another apply on the node: that one's Reverb check, with room, below the Gateway's
 /// action timeout.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -236,7 +226,7 @@ fn apply(
     let path = websocket::snapshot_path(s);
     // Root's, readable by the Caddy group, which serves it as Reverb's registry endpoint.
     let mode = FileMode {
-        owner: Some((0, group_id(&caddy::server(s).group)?)),
+        owner: Some((0, super::group_id(&caddy::server(s).group)?)),
         mode: 0o640,
     };
     let _lock = publish_registry(&path, snapshot, mode)?;
