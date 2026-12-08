@@ -42,6 +42,7 @@ printf '# Managed by Orbit.\nexport {{shell_environment}}\n' > /etc/profile.d/90
 systemctl mask systemd-networkd-wait-online.service
 apt-get clean
 find /var/lib/apt/lists -mindepth 1 -delete
-truncate --size 0 /etc/machine-id
+# D-Bus links its copy to /etc/machine-id; a copy that is a file of its own would keep the build's id. The booted container
+# cannot write /etc/machine-id itself: instance-image.sh empties it after the container stops.
 if [ -f /var/lib/dbus/machine-id ] && [ ! -L /var/lib/dbus/machine-id ]; then rm /var/lib/dbus/machine-id; fi
 rm -f /etc/ld.so.cache

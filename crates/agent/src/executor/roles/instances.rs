@@ -1942,6 +1942,7 @@ case "$*" in
 "image info orbit-instance-"*) [ -e "$d/published" ] && echo 'Fingerprint: f00d' ;;
 "image info orbit-instance "*) ;;
 "publish "*) touch "$d/published" ;;
+"file push "*) echo "pushed $(wc -c) bytes" >> "$d/log" ;;
 "exec "*getent*) exit 2 ;;
 "exec "*"apt-get update"*)
   n=$(cat "$d/tries" 2>/dev/null || echo 0); echo $((n + 1)) > "$d/tries"
@@ -1990,6 +1991,27 @@ exit 0
         assert!(
             log.contains("incus image alias create --project orbit-instances orbit-instance f00d")
         );
+    }
+
+    /// The booted build container holds its machine-id mounted read-only until systemd commits it, so the build
+    /// empties the file on the stopped container's disk before it publishes, and the prepare script never writes it.
+    #[test]
+    fn the_image_build_empties_the_machine_id_of_the_stopped_container() {
+        let (ok, _, err, log) = image_build(0);
+        assert!(ok, "{err}");
+        let push = "incus file push --project orbit-instances --uid 0 --gid 0 --mode 0444 - \
+                    orbit-instance-";
+        let at = log.find(push).unwrap_or_else(|| panic!("{log}"));
+        let line = log[at..].lines().next().unwrap();
+        assert!(line.ends_with("-build/etc/machine-id"), "{line}");
+        assert!(log[at..].lines().nth(1) == Some("pushed 0 bytes"), "{log}");
+        assert!(log.find("incus stop").unwrap() < at, "{log}");
+        assert!(at < log.find("incus publish").unwrap(), "{log}");
+        let prepare = prepare(&settings("orbit"), Flavor::Development);
+        let writes = prepare
+            .lines()
+            .filter(|l| !l.starts_with('#') && l.contains(" /etc/machine-id"));
+        assert_eq!(writes.count(), 0, "{prepare}");
     }
 
     #[test]

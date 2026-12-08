@@ -15,7 +15,7 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `scripts/runtime-build.sh` | app-dev, app-prod, websocket | `/opt/<prefix>-runtime` and `/opt/<prefix>-production-runtime` |
 | `scripts/registry-cert.sh` | websocket | the registry endpoint's self-signed certificate in `/etc/<prefix>/websocket-registry/`; the key's group follows the serving Caddy |
 | `scripts/incus-install.sh` | app-dev, app-prod | Incus 7.0.2 (`incus-base`, `incus-client`) from Orbit's pinned packages, once |
-| `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project; the build container reads the package index through `ORBIT_INSTANCE_PROXY` |
+| `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project; the build container reads the package index through `ORBIT_INSTANCE_PROXY`, and its `/etc/machine-id` is emptied once it has stopped |
 | `scripts/instance-host-check.sh` | app-dev, app-prod removal | refuses (`instance.host_busy`) before any part goes: a container in the project, or a user outside it of the role's pool |
 | `scripts/instance-host-remove.sh` | app-dev, app-prod | removes the project, then the bridge once unused |
 | `instances/frankenphp.Caddyfile` | `instance.start` | `/etc/<prefix>/frankenphp.Caddyfile` in each Instance container |

@@ -31,6 +31,13 @@ if [ -z "$(fingerprint "$alias")" ]; then
 	done
 	in_build sh -c "$prepare" >/dev/null || fail "the image prepare script failed"
 	incus stop --project "$project" "$build" >/dev/null
+	# The build container has booted, so it holds a machine-id, and every container of the image would share it. systemd
+	# mounts that id read-only over /etc/machine-id until systemd-machine-id-commit.service writes it to disk, and on a busy
+	# node the commit can time out, so the file is emptied on the stopped container's disk, never from inside. An empty
+	# file makes each container write its own at its first start; a missing file would make that start a systemd first
+	# boot, which resets the units to their presets.
+	incus file push --project "$project" --uid 0 --gid 0 --mode 0444 - "$build/etc/machine-id" </dev/null >/dev/null ||
+		fail "the image build container's machine-id could not be emptied"
 	incus publish --project "$project" "$build" --alias "$alias" >/dev/null
 	incus delete --force --project "$project" "$build" >/dev/null
 	changed=changed
