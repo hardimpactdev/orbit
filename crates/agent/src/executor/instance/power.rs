@@ -252,7 +252,35 @@ fn check_address(project: &str, name: &str, ip: &str) -> Result<(), String> {
 /// then waits until systemd inside the container is ready. `pin` names the address a boot reserves and must keep, as
 /// [`wake`]'s `address` does.
 pub fn ensure_awake(ctx: &Context, instance_id: u64, pin: Option<&str>) -> Result<(), String> {
-    let _ = wake_container(ctx, instance_id, WebProbe::NotConfigured, None, pin)?;
+    awake(ctx, instance_id, pin, Marker::Release)
+}
+
+/// What a wake does with the asleep marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marker {
+    /// Remove it: visitors reach the app.
+    Release,
+    /// Keep it: the Gateway renders the Instance's stale Process units, then wakes it again to release visitors.
+    Hold,
+}
+
+impl Marker {
+    pub(super) fn probe(self) -> WebProbe {
+        match self {
+            Self::Release => WebProbe::NotConfigured,
+            Self::Hold => WebProbe::Lifecycle,
+        }
+    }
+}
+
+/// [`ensure_awake`], with the asleep marker kept or removed as `marker` says.
+pub fn awake(
+    ctx: &Context,
+    instance_id: u64,
+    pin: Option<&str>,
+    marker: Marker,
+) -> Result<(), String> {
+    let _ = wake_container(ctx, instance_id, marker.probe(), None, pin)?;
     wait_systemd(&project(&ctx.roles), &container_name(instance_id))
 }
 
@@ -403,6 +431,8 @@ mod tests {
                 WebProbe::Lifecycle
             );
         }
+        assert_eq!(Marker::Release.probe(), WebProbe::NotConfigured);
+        assert_eq!(Marker::Hold.probe(), WebProbe::Lifecycle);
         assert_eq!(
             checked_id(0).unwrap_err(),
             "params.instance_id must be positive"
