@@ -214,13 +214,31 @@ fn put_file(
 
 /// Provision the user manager before Conn starts so agents can run in transient scopes.
 fn start_service(
-    changed: bool,
+    unit_changed: bool,
+    pinned_binary: &str,
     mut run: impl FnMut(u64, &[&str]) -> Result<String, String>,
 ) -> Result<(), String> {
     run(30, &["loginctl", "enable-linger", USER])?;
     run(30, &["systemctl", "daemon-reload"])?;
     run(30, &["systemctl", "enable", "--quiet", UNIT])?;
-    let verb = if changed { "restart" } else { "start" };
+    let restart = if unit_changed {
+        true
+    } else {
+        // A copy can already be running its seed's binary with the correct unit.
+        // Check the process itself so a retry also catches an earlier symlink swap.
+        let pid = run(
+            30,
+            &["systemctl", "show", "--property=MainPID", "--value", UNIT],
+        )?
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "conn.server_unavailable: systemd returned an invalid MainPID")?;
+        // If the process exited between the reads, restart also brings the unit up.
+        pid != 0
+            && run(15, &["readlink", "-n", &format!("/proc/{pid}/exe")]).as_deref()
+                != Ok(pinned_binary)
+    };
+    let verb = if restart { "restart" } else { "start" };
     run(65, &["systemctl", verb, UNIT])?;
     Ok(())
 }
@@ -236,9 +254,11 @@ pub fn start(
     conn: &Conn,
 ) -> Result<Value, String> {
     let client = Local::default();
-    install(ctx, &client, project, name)?;
+    let binary = install(ctx, &client, project, name)?;
     let changed = write_unit(&client, project, name, &unit(id, conn))?;
-    start_service(changed, |secs, argv| exec(project, name, secs, argv))?;
+    start_service(changed, &binary, |secs, argv| {
+        exec(project, name, secs, argv)
+    })?;
     publish(project, name, conn)?;
     let environment = environment_id(conn.address())?;
     if let Some(src) = source.filter(|s| *s != id) {
@@ -282,7 +302,7 @@ pub fn start(
 
 /// The pinned server in the container: unpacked once per version from the node's cached release, `current` pointing at
 /// it.
-fn install(ctx: &Context, client: &Local, project: &str, name: &str) -> Result<(), String> {
+fn install(ctx: &Context, client: &Local, project: &str, name: &str) -> Result<String, String> {
     const STAGE: &str = "/opt/conn-server/.stage";
     const ARCHIVE: &str = "/opt/conn-server/.stage/release.tar.gz";
     let version = pins::CONN_SERVER_VERSION;
@@ -357,7 +377,7 @@ fn install(ctx: &Context, client: &Local, project: &str, name: &str) -> Result<(
             "/opt/conn-server/current",
         ],
     )?;
-    Ok(())
+    Ok(binary)
 }
 
 /// Reads the environment document through the proxy after systemd has started the service.
@@ -781,19 +801,53 @@ mod tests {
     fn service_start_enables_lingering_for_the_conn_user_first() {
         for (changed, verb) in [(true, "restart"), (false, "start")] {
             let mut commands = Vec::new();
-            start_service(changed, |_, argv| {
+            start_service(changed, "/opt/conn-server/pin/conn-server", |_, argv| {
                 commands.push(argv.join(" "));
-                Ok(String::new())
+                Ok(if argv.starts_with(&["systemctl", "show"]) {
+                    "0\n".into()
+                } else {
+                    String::new()
+                })
+            })
+            .unwrap();
+            let mut expected = vec![
+                "loginctl enable-linger agent".to_owned(),
+                "systemctl daemon-reload".to_owned(),
+                "systemctl enable --quiet conn-server.service".to_owned(),
+            ];
+            if !changed {
+                expected
+                    .push("systemctl show --property=MainPID --value conn-server.service".into());
+            }
+            expected.push(format!("systemctl {verb} conn-server.service"));
+            assert_eq!(commands, expected);
+        }
+    }
+
+    #[test]
+    fn an_unchanged_unit_restarts_if_its_running_binary_differs_from_the_pin() {
+        let pinned = "/opt/conn-server/0.7.2/conn-server";
+        for (running, expected) in [
+            ("/opt/conn-server/0.7.1/conn-server", "restart"),
+            (pinned, "start"),
+        ] {
+            let mut verb = None;
+            start_service(false, pinned, |_, argv| {
+                Ok(match argv {
+                    ["systemctl", "show", "--property=MainPID", "--value", UNIT] => "123\n".into(),
+                    ["readlink", "-n", "/proc/123/exe"] => running.into(),
+                    ["systemctl", action @ ("start" | "restart"), UNIT] => {
+                        verb = Some((*action).to_owned());
+                        String::new()
+                    }
+                    _ => String::new(),
+                })
             })
             .unwrap();
             assert_eq!(
-                commands,
-                [
-                    "loginctl enable-linger agent".to_owned(),
-                    "systemctl daemon-reload".to_owned(),
-                    "systemctl enable --quiet conn-server.service".to_owned(),
-                    format!("systemctl {verb} conn-server.service"),
-                ]
+                verb.as_deref(),
+                Some(expected),
+                "running executable {running}"
             );
         }
     }
