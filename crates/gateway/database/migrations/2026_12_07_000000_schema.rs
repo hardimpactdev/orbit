@@ -438,19 +438,6 @@ const SCHEMA: &[&str] = &[
         updated_at TEXT NOT NULL,
         UNIQUE (node, port)
     )"#,
-    r#"CREATE TABLE conn_held_sessions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
-        consumer TEXT NOT NULL,
-        subject TEXT NOT NULL UNIQUE,
-        status TEXT NOT NULL,
-        session_id TEXT,
-        token TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )"#,
-    r#"CREATE UNIQUE INDEX conn_held_sessions_open ON conn_held_sessions (instance_id, consumer) WHERE status IN ('issuing', 'held')"#,
-    r#"CREATE INDEX conn_held_sessions_consumer ON conn_held_sessions (consumer)"#,
     r#"CREATE TABLE github_app (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         app_id INTEGER NOT NULL CHECK (app_id > 0),
@@ -656,7 +643,60 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             .await?;
     }
     ensure_node_access(tx).await?;
+    ensure_conn_held_sessions(tx).await?;
     ensure_audit_scrub(tx).await
+}
+
+/// Installs the consumer foreign key in the collapsed schema, including databases that already recorded it.
+async fn ensure_conn_held_sessions(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    let installed = tx
+        .query("SELECT 1 FROM pragma_foreign_key_list('conn_held_sessions') WHERE \"from\" = 'consumer'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if installed {
+        return Ok(());
+    }
+
+    let previous = tx
+        .query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'conn_held_sessions'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    tx.query(
+        "CREATE TABLE conn_held_sessions_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
+            consumer TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE ON UPDATE CASCADE,
+            subject TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL,
+            session_id TEXT,
+            token TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .statement()
+    .await?;
+    if previous {
+        for statement in [
+            "INSERT INTO conn_held_sessions_new
+             SELECT s.* FROM conn_held_sessions s JOIN nodes n ON n.name = s.consumer
+             WHERE n.created_at <= s.created_at",
+            "DROP TABLE conn_held_sessions",
+        ] {
+            tx.query(statement).statement().await?;
+        }
+    }
+    for statement in [
+        "ALTER TABLE conn_held_sessions_new RENAME TO conn_held_sessions",
+        "CREATE UNIQUE INDEX conn_held_sessions_open ON conn_held_sessions (instance_id, consumer)
+         WHERE status IN ('issuing', 'held')",
+        "CREATE INDEX conn_held_sessions_consumer ON conn_held_sessions (consumer)",
+    ] {
+        tx.query(statement).statement().await?;
+    }
+    Ok(())
 }
 
 /// Already-adopted databases also contain rows written before input rules were enforced.

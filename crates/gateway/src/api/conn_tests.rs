@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode, header};
@@ -21,6 +22,8 @@ use crate::operations::conn as ops;
 const SABRE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 10));
 const SHARK: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 11));
 const SESSION: &str = "/api/v1/conn/environments/env-1/session";
+const PHONE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 12));
+const DESKTOP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 13));
 
 /// The node's answers: a session issue seals `tok-<subject>` to the order's key; a revoke revokes every subject.
 fn answer(kind: &str, params: &Value) -> Result<Value, String> {
@@ -35,6 +38,12 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
             Ok(json!({"session_id": "34b47148-e42d-4eb9-ba80-136a207be51f", "sealed": sealed}))
         }
         action::CONN_SESSION_REVOKE => Ok(json!({"revoked": params["subjects"], "absent": []})),
+        action::INSTANCE_TRANSFER_EXPORT => {
+            Ok(json!({"transfer": "t", "sha256": "a".repeat(64), "bytes": 1024}))
+        }
+        action::INSTANCE_TRANSFER_IMPORT => {
+            Ok(json!({"container": "instance-1", "address": "10.253.1.20"}))
+        }
         _ => Ok(json!({})),
     }
 }
@@ -50,6 +59,14 @@ fn refusing(kind: &str, params: &Value) -> Result<Value, String> {
 fn one_conn_server_is_unavailable(kind: &str, params: &Value) -> Result<Value, String> {
     if kind == action::CONN_SESSION_REVOKE && params["subjects"][0] == "orbit-held-unavailable" {
         return Err("conn.environment_asleep: the instance is frozen".into());
+    }
+    answer(kind, params)
+}
+
+fn first_revoke_fails(kind: &str, params: &Value) -> Result<Value, String> {
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    if kind == action::CONN_SESSION_REVOKE && !FAILED.swap(true, Ordering::Relaxed) {
+        return Err("conn.revocation_failed: server temporarily unavailable".into());
     }
     answer(kind, params)
 }
@@ -123,6 +140,240 @@ fn of(runs: &[Run], kind: &str) -> Vec<Value> {
         .filter(|r| r.kind == kind)
         .map(|r| r.params.clone())
         .collect()
+}
+
+async fn operator(name: &str, ip: IpAddr) {
+    let now = Utc::now();
+    assert!(
+        db::access::insert_operator_node(name, &ip.to_string(), "macos", now)
+            .await
+            .unwrap()
+    );
+    assert!(db::access::add_grant(name, "sabre", now).await.unwrap());
+}
+
+async fn issue_token(s: &TestState, ip: IpAddr) -> String {
+    let (status, body, _) = get(s, ip).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = finished(s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let (status, body, _) = get(s, ip).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["access_token"].as_str().unwrap().to_owned()
+}
+
+async fn remove_phone(s: &TestState) -> Value {
+    let (status, body) = call(
+        s,
+        Method::DELETE,
+        "/api/v1/nodes/phone",
+        Some(json!({"offline": true, "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    finished(s, body["data"]["id"].as_str().unwrap()).await
+}
+
+#[test]
+fn removing_a_node_revokes_and_clears_its_conn_sessions() {
+    with_agent(answer, async |s, agent| {
+        let id = fleet(&agent).await;
+        operator("phone", PHONE).await;
+        let token = issue_token(&s, PHONE).await;
+        let held = cdb::open(id, "phone").await.unwrap().unwrap();
+
+        let done = remove_phone(&s).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        assert!(db::get_node("phone").await.unwrap().is_none());
+        assert!(cdb::get_held(held.id).await.unwrap().is_none());
+        assert_eq!(
+            of(&agent.runs(), action::CONN_SESSION_REVOKE),
+            [json!({"instance_id": id, "subjects": [token.strip_prefix("tok-").unwrap()]})]
+        );
+    });
+}
+
+#[test]
+fn retrying_node_removal_finishes_revoking_sessions_after_the_grant_is_gone() {
+    with_agent(first_revoke_fails, async |s, agent| {
+        let id = fleet(&agent).await;
+        operator("phone", PHONE).await;
+        issue_token(&s, PHONE).await;
+
+        let failed = remove_phone(&s).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert!(db::get_node("phone").await.unwrap().is_some());
+        assert!(!db::access::has_grant("phone", "sabre").await.unwrap());
+        let pending = cdb::revoking(id, "phone").await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].token.is_none());
+
+        let done = remove_phone(&s).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(of(&agent.runs(), action::CONN_SESSION_REVOKE).len(), 2);
+        assert!(db::get_node("phone").await.unwrap().is_none());
+    });
+}
+
+#[test]
+fn enrolling_a_node_with_a_removed_name_does_not_inherit_its_conn_token() {
+    with_agent(answer, async |s, agent| {
+        fleet(&agent).await;
+        operator("phone", PHONE).await;
+        let old_token = issue_token(&s, PHONE).await;
+        let done = remove_phone(&s).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        operator("phone", DESKTOP).await;
+        let new_token = issue_token(&s, DESKTOP).await;
+        assert_ne!(new_token, old_token);
+    });
+}
+
+#[test]
+fn revoking_access_after_rename_matches_the_held_conn_session() {
+    with_agent(answer, async |s, agent| {
+        let id = fleet(&agent).await;
+        operator("phone", PHONE).await;
+        let token = issue_token(&s, PHONE).await;
+
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/nodes/phone",
+            Some(json!({"name": "new-phone"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/nodes/sabre/access/new-phone",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            of(&agent.runs(), action::CONN_SESSION_REVOKE),
+            [json!({"instance_id": id, "subjects": [token.strip_prefix("tok-").unwrap()]})]
+        );
+    });
+}
+
+#[test]
+fn transferring_a_conn_server_revokes_only_consumers_without_destination_access() {
+    with_agent(answer, async |s, agent| {
+        let id = fleet(&agent).await;
+        operator("phone", PHONE).await;
+        operator("desktop", DESKTOP).await;
+        db::access::add_grant("desktop", "shark", Utc::now())
+            .await
+            .unwrap();
+        let revoked = issue_token(&s, PHONE).await;
+        let kept = issue_token(&s, DESKTOP).await;
+
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/transfer"),
+            Some(json!({"node": "shark"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let runs = agent.runs();
+        let [(revoke_index, revoke)] = runs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind == action::CONN_SESSION_REVOKE)
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected exactly one Conn revoke");
+        };
+        assert_eq!(revoke.node, "shark");
+        assert_eq!(
+            revoke.params,
+            json!({"instance_id": id, "subjects": [revoked.strip_prefix("tok-").unwrap()]})
+        );
+        let publish_index = runs
+            .iter()
+            .position(|r| r.kind == action::INSTANCE_TRANSFER_PUBLISH_CONN)
+            .expect("transfer publishes the Conn Server");
+        assert!(revoke_index < publish_index);
+        assert!(cdb::open(id, "phone").await.unwrap().is_none());
+        assert_eq!(get(&s, PHONE).await.0, StatusCode::FORBIDDEN);
+        let (status, body, _) = get(&s, DESKTOP).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["access_token"], kept);
+    });
+}
+
+#[test]
+fn upgrading_held_sessions_preserves_only_existing_node_identities() {
+    with_agent(answer, async |_, agent| {
+        let id = fleet(&agent).await;
+        operator("phone", PHONE).await;
+        operator("desktop", DESKTOP).await;
+        let now = Utc::now();
+
+        // Recreate the held-session table an already-migrated installation had before the consumer foreign key.
+        db::sql("DROP TABLE conn_held_sessions")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        db::sql(
+            "CREATE TABLE conn_held_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
+                consumer TEXT NOT NULL,
+                subject TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL,
+                session_id TEXT,
+                token TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        let valid = cdb::insert_issuing(id, "phone", "orbit-held-valid", now)
+            .await
+            .unwrap();
+        cdb::set_held(valid, "session", "fixture-token", now)
+            .await
+            .unwrap();
+        let orphan = cdb::insert_issuing(id, "lost", "orbit-held-orphan", now)
+            .await
+            .unwrap();
+        let stale = cdb::insert_issuing(
+            id,
+            "desktop",
+            "orbit-held-stale",
+            now - chrono::Duration::days(1),
+        )
+        .await
+        .unwrap();
+
+        crate::app::migrate().await.unwrap();
+        crate::app::migrate().await.unwrap();
+
+        let kept = cdb::open(id, "phone").await.unwrap().unwrap();
+        assert_eq!(kept.id, valid);
+        assert_eq!(kept.token.as_deref(), Some("fixture-token"));
+        assert!(cdb::get_held(orphan).await.unwrap().is_none());
+        assert!(cdb::get_held(stale).await.unwrap().is_none());
+        assert!(
+            cdb::insert_issuing(id, "lost", "orbit-held-refused", now)
+                .await
+                .is_err()
+        );
+    });
 }
 
 #[test]

@@ -8,11 +8,7 @@ use laravel::container::Inject;
 use serde_json::json;
 
 use super::{ApiError, ApiResult, data, nodes::find_node};
-use crate::{
-    AppState, access,
-    db::access as adb,
-    locks::{Claim, Key, ResourceKind},
-};
+use crate::{AppState, access, db::access as adb};
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.put("node:access:add", "/nodes/{node}/access/{consumer}", add);
@@ -28,7 +24,7 @@ async fn add(
     state: Inject<AppState>,
     Path((serving, consumer)): Path<(String, String)>,
 ) -> ApiResult {
-    let _claim = claim_edge(&state, &consumer, &serving).await;
+    let _claim = state.locks.claim_node_access([&*consumer, &*serving]).await;
     let added = super::transaction(async || {
         find_node(&serving).await?;
         find_node(&consumer).await?;
@@ -53,7 +49,7 @@ async fn remove(
     Extension(caller): Extension<access::Caller>,
     Path((serving, consumer)): Path<(String, String)>,
 ) -> ApiResult {
-    let _claim = claim_edge(&state, &consumer, &serving).await;
+    let _claim = state.locks.claim_node_access([&*consumer, &*serving]).await;
     let hooks = &state.access_hooks;
     let (removed, self_lockout) = super::transaction(async || {
         find_node(&serving).await?;
@@ -87,14 +83,4 @@ async fn remove(
         "already_absent": !removed,
         "self_lockout": self_lockout,
     })))
-}
-
-/// Keep a re-grant behind any in-flight revoke of the same edge.
-async fn claim_edge(state: &AppState, consumer: &str, serving: &str) -> Claim {
-    let key = Key::new(ResourceKind::NodeAccess, format!("{consumer}\0{serving}"));
-    state
-        .locks
-        .claim([key], None)
-        .await
-        .expect("an untimed access claim waits until free")
 }

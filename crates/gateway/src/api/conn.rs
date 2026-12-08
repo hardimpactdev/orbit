@@ -46,7 +46,9 @@ async fn session(
             ApiError::not_found(format!("Conn environment {environment} not found"))
         })?;
         // A grant removed after middleware admission must not issue or return a token.
-        if !access::allows(&consumer, &env.node).await? {
+        if db::node_removal::claimed(&consumer).await?
+            || !access::allows(&consumer, &env.node).await?
+        {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "node_access.required",
@@ -64,6 +66,15 @@ async fn session(
             return Err(ApiError::conflict(
                 "conn.environment_unavailable",
                 format!("instance {} is {}", i.id, i.status),
+            ));
+        }
+        if state.locks.held_by(
+            &operations::instances::instance_key(i.id),
+            &[operations::transfer::TRANSFER],
+        ) {
+            return Err(ApiError::conflict(
+                "conn.environment_unavailable",
+                format!("instance {} is transferring", i.id),
             ));
         }
         if let Some(held) = cdb::open(i.id, &consumer).await? {

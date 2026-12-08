@@ -191,7 +191,6 @@ pub async fn release(node: &str) -> Result<()> {
 }
 
 /// Whether `node` is claimed by a removal.
-#[cfg(test)]
 pub async fn claimed(node: &str) -> Result<bool> {
     Ok(
         sql("SELECT EXISTS (SELECT 1 FROM node_removals WHERE node = ?1)")?
@@ -201,6 +200,23 @@ pub async fn claimed(node: &str) -> Result<bool> {
             .unwrap_or(0)
             > 0,
     )
+}
+
+/// Access edges to end, including any Conn session whose earlier revocation still needs to finish.
+pub async fn access_edges(node: &str) -> Result<Vec<(String, String)>> {
+    sql(
+        "SELECT consumer, serving FROM node_access WHERE consumer = ?1 OR serving = ?1
+         UNION
+         SELECT s.consumer, i.node FROM conn_held_sessions s JOIN instances i ON i.id = s.instance_id
+         WHERE s.consumer = ?1 OR i.node = ?1
+         ORDER BY 1, 2",
+    )?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
 }
 
 /// Deletes `node` with its own configuration (roles, Tools, apt repositories, websocket state, its claim), and for an

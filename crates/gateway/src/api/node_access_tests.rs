@@ -587,11 +587,10 @@ impl AccessRemovalHook for Recording {
     ) -> HookFuture<'a> {
         Box::pin(async move {
             assert!(!crate::locks::in_transaction());
-            let key = crate::locks::Key::new(
-                crate::locks::ResourceKind::NodeAccess,
-                format!("{consumer}\0{serving}"),
-            );
-            assert!(state.locks.held(&key), "re-grants must wait for the revoke");
+            for node in [consumer, serving] {
+                let key = crate::locks::Key::new(crate::locks::ResourceKind::NodeAccess, node);
+                assert!(state.locks.held(&key), "re-grants must wait for the revoke");
+            }
             assert!(!db::access::has_grant(consumer, serving).await?);
             let mut seen = SEEN.lock().unwrap();
             let seen = seen.as_mut().unwrap();

@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use laravel::db::AnyRow;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Encrypted, Result, encrypt, sql, ts};
 
@@ -302,6 +302,42 @@ pub async fn mark_revoking(consumer: &str, serving: &str, now: DateTime<Utc>) ->
     .update()
     .await?;
     Ok(())
+}
+
+/// One tracked Conn Server session, with only the fields needed to revoke it.
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Revocation {
+    pub id: i64,
+    pub subject: String,
+}
+
+/// Open sessions to check against the receiving node's grants before a transfer publishes the server.
+pub(crate) async fn open_consumers(instance_id: i64) -> Result<Vec<(i64, String)>> {
+    sql("SELECT id, consumer FROM conn_held_sessions
+         WHERE instance_id = ?1 AND status IN ('issuing', 'held') ORDER BY id")?
+    .bind(instance_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
+/// The subjects a transferred Conn Server carries that must be revoked before it is published.
+pub(crate) async fn transfer_revocations(instance_id: i64) -> Result<Vec<Revocation>> {
+    sql("SELECT id, subject FROM conn_held_sessions
+         WHERE instance_id = ?1 AND status = 'revoking' ORDER BY id")?
+    .bind(instance_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(Revocation {
+            id: r.try_get(0)?,
+            subject: r.try_get(1)?,
+        })
+    })
+    .collect()
 }
 
 /// The Instances of `serving` on whose server `consumer` still has sessions to revoke.

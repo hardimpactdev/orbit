@@ -216,6 +216,44 @@ pub async fn access_removed(consumer: &str, serving: &str) -> db::Result<()> {
     cdb::mark_revoking(consumer, serving, Utc::now()).await
 }
 
+/// In the transfer's cutover transaction, withdraw sessions whose consumers cannot follow the Instance.
+pub(crate) async fn transfer_removed(
+    instance_id: i64,
+    destination: &str,
+) -> db::Result<Vec<cdb::Revocation>> {
+    let now = Utc::now();
+    for (id, consumer) in cdb::open_consumers(instance_id).await? {
+        if db::node_removal::claimed(&consumer).await?
+            || !crate::access::allows(&consumer, destination).await?
+        {
+            cdb::mark_held_revoking(id, now).await?;
+        }
+    }
+    cdb::transfer_revocations(instance_id).await
+}
+
+/// Revokes a transfer's recorded subjects on a server it holds through the Instance Operation lock.
+pub(crate) async fn revoke_transfer(
+    state: &AppState,
+    instance_id: i64,
+    node: &str,
+    step: &str,
+    revocations: &[cdb::Revocation],
+) -> Result<(), String> {
+    for (batch, rows) in revocations.chunks(256).enumerate() {
+        let subjects: Vec<_> = rows.iter().map(|r| &r.subject).collect();
+        send_step(
+            state,
+            node,
+            action::CONN_SESSION_REVOKE,
+            &format!("{step}-{batch}"),
+            json!({"instance_id": instance_id, "subjects": subjects}),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// After the access removal: revokes the sessions [`access_removed`] marked, as a `conn.pairing_revoke` Operation, and
 /// waits for it. Nothing to revoke starts no Operation. Answers the Operation's error when it failed; running it again
 /// revokes what is left.

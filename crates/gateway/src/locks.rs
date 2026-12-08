@@ -48,7 +48,7 @@ pub enum ResourceKind {
     Capacity,
     /// One caller's idempotency key while its request is admitted.
     IdempotencyKey,
-    /// A node access edge through its transaction and any post-commit revoke.
+    /// A node's access edges through their transaction and any post-commit revoke.
     NodeAccess,
     /// A websocket registry mutation and its KV publication.
     WebsocketRegistry,
@@ -111,6 +111,21 @@ pub(crate) fn in_transaction() -> bool {
 }
 
 impl Locks {
+    /// Keeps grant changes and their revokes on either side of a node removal or rename.
+    pub(crate) async fn claim_node_access<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a str>,
+    ) -> Claim {
+        self.claim(
+            nodes
+                .into_iter()
+                .map(|node| Key::new(ResourceKind::NodeAccess, node)),
+            None,
+        )
+        .await
+        .expect("an untimed node access claim waits until free")
+    }
+
     /// Holds every key in `keys`, or none: the first held key (in sorted order) is the error.
     pub fn try_claim(&self, keys: impl IntoIterator<Item = Key>) -> Result<Claim, Key> {
         let mut keys: Vec<Key> = keys.into_iter().collect();

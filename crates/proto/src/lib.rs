@@ -364,6 +364,8 @@ pub mod action {
     /// Params `{"instance_id", "transfer", "sha256", "bytes"}`. Receives object `transfer`, checks it, imports the
     /// container, starts it and deletes the object.
     pub const INSTANCE_TRANSFER_IMPORT: &str = "instance.transfer_import";
+    /// Publishes an imported Instance's Conn Server after the Gateway has revoked its withdrawn sessions.
+    pub const INSTANCE_TRANSFER_PUBLISH_CONN: &str = "instance.transfer_publish_conn";
     /// Params `{"instance_id", "transfer"}`. Wakes or starts the exported source container again through the power path
     /// and deletes the object.
     pub const INSTANCE_TRANSFER_RESTORE: &str = "instance.transfer_restore";
@@ -490,6 +492,7 @@ pub mod action {
         INSTANCE_LOGS,
         INSTANCE_TRANSFER_EXPORT,
         INSTANCE_TRANSFER_IMPORT,
+        INSTANCE_TRANSFER_PUBLISH_CONN,
         INSTANCE_TRANSFER_RESTORE,
         LOG_STREAMS_APPLY,
         PROCESS_START,

@@ -21,14 +21,18 @@
 
 use chrono::Utc;
 use orbit_proto::action;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{
-    JobResult, attach, db_err, instances, load_step, power, record_step, require_online, send_step,
+    JobResult, attach, conn, current_operation, db_err, instances, load_step, power, record_step,
+    require_online, send_step,
 };
 use crate::{
     AppState,
-    db::instances::{self as idb, Instance},
+    db::{
+        self, conn as cdb,
+        instances::{self as idb, Instance},
+    },
 };
 
 pub const TRANSFER: &str = "instance.transfer";
@@ -40,7 +44,7 @@ const STEP_IMPORT: &str = "forward.import";
 const STEP_ENVIRONMENT: &str = "forward.environment";
 const STEP_WAKE: &str = "forward.wake";
 const STEP_MOVE_INSTANCE: &str = "forward.move_instance";
-const STEP_MOVE_CONN: &str = "forward.move_conn";
+const STEP_CONN_REVOCATIONS: &str = "forward.conn_revocations";
 const STEP_CONVERGE_DEST: &str = "forward.converge.destination";
 const STEP_CONVERGE_SOURCE: &str = "forward.converge.source";
 const STEP_ROLLBACK_START: &str = "rollback.start";
@@ -260,37 +264,7 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
         .await?;
         record_step(STEP_WAKE, &json!({})).await?;
     }
-    if load_step(STEP_MOVE_INSTANCE).await?.is_none() {
-        let now = Utc::now();
-        crate::db::transaction(async |_| {
-            idb::move_to(
-                plan.instance_id,
-                &plan.destination,
-                &container,
-                &address,
-                now,
-            )
-            .await?;
-            idb::set_environment(plan.instance_id, &dest_env, now).await
-        })
-        .await
-        .map_err(db_err)?;
-        record_step(STEP_MOVE_INSTANCE, &json!({})).await?;
-    }
-    if let Some(port) = plan.conn_to
-        && load_step(STEP_MOVE_CONN).await?.is_none()
-    {
-        let host = host(&plan.destination).await?;
-        crate::db::conn::relocate(plan.instance_id, &plan.destination, &host, port, Utc::now())
-            .await
-            .map_err(|e| {
-                format!(
-                    "conn.port_unavailable: port {port} on {}: {e}",
-                    plan.destination
-                )
-            })?;
-        record_step(STEP_MOVE_CONN, &json!({})).await?;
-    }
+    let revocations = move_records(plan, &container, &address, &dest_env).await?;
     if load_step(STEP_CONVERGE_DEST).await?.is_none() {
         crate::api::routes::converge_step(state, &plan.destination, &[], None, "forward-dest")
             .await
@@ -302,6 +276,27 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             .await
             .map_err(|e| format!("route on {}: {e}", plan.source))?;
         record_step(STEP_CONVERGE_SOURCE, &json!({})).await?;
+    }
+    if let Some(port) = plan.conn_to {
+        conn::revoke_transfer(
+            state,
+            plan.instance_id,
+            &plan.destination,
+            "destination",
+            &revocations,
+        )
+        .await?;
+        send_step(
+            state,
+            &plan.destination,
+            action::INSTANCE_TRANSFER_PUBLISH_CONN,
+            "publish-conn",
+            json!({
+                "instance_id": id,
+                "conn": instances::conn_publication(&i, &plan.destination, port).await?,
+            }),
+        )
+        .await?;
     }
     // The Instance has moved: a failed cleanup no longer rolls it back.
     send_step(
@@ -318,6 +313,9 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             plan.destination, plan.source
         ))
     })?;
+    forget_revoked(&revocations)
+        .await
+        .map_err(StepError::Cleanup)?;
     Ok(json!({
         "instance_id": plan.instance_id,
         "source": plan.source,
@@ -326,6 +324,69 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
         "address": address,
         "bytes": exported["bytes"],
     }))
+}
+
+/// Moves the authority and records a stable batch of HTTP revocations before publication on the destination.
+async fn move_records(
+    plan: &Plan,
+    container: &str,
+    address: &str,
+    environment: &Map<String, Value>,
+) -> Result<Vec<cdb::Revocation>, String> {
+    let move_instance = load_step(STEP_MOVE_INSTANCE).await?.is_none();
+    let revocations = load_conn_revocations().await?;
+    if !move_instance && (plan.conn_to.is_none() || revocations.is_some()) {
+        return Ok(revocations.unwrap_or_default());
+    }
+    let conn_target = match plan.conn_to {
+        Some(port) => Some((host(&plan.destination).await?, port)),
+        None => None,
+    };
+    let now = Utc::now();
+    let mut unavailable_port = None;
+    let moved = db::transaction(async |_| {
+        if move_instance {
+            idb::move_to(plan.instance_id, &plan.destination, container, address, now).await?;
+            idb::set_environment(plan.instance_id, environment, now).await?;
+            if let Some(op) = current_operation() {
+                db::put_operation_step(op, STEP_MOVE_INSTANCE, &json!({}), now).await?;
+            }
+        }
+        let Some((host, port)) = conn_target else {
+            return Ok(Vec::new());
+        };
+        cdb::relocate(plan.instance_id, &plan.destination, &host, port, now)
+            .await
+            .inspect_err(|_| unavailable_port = Some(port))?;
+        let revocations = conn::transfer_removed(plan.instance_id, &plan.destination).await?;
+        if let Some(op) = current_operation() {
+            db::put_operation_step(op, STEP_CONN_REVOCATIONS, &json!(&revocations), now).await?;
+        }
+        Ok(revocations)
+    })
+    .await;
+    moved.map_err(|error| {
+        let database_error = db_err(error);
+        match unavailable_port {
+            Some(port) => format!("conn.port_unavailable: port {port} on {}", plan.destination),
+            None => database_error,
+        }
+    })
+}
+
+async fn load_conn_revocations() -> Result<Option<Vec<cdb::Revocation>>, String> {
+    load_step(STEP_CONN_REVOCATIONS)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("invalid recorded Conn revocations: {e}"))
+}
+
+async fn forget_revoked(revocations: &[cdb::Revocation]) -> Result<(), String> {
+    let ids: Vec<_> = revocations.iter().map(|r| r.id).collect();
+    db::transaction(async |_| cdb::delete_held(&ids).await)
+        .await
+        .map_err(db_err)
 }
 
 async fn roll_back(
@@ -405,6 +466,18 @@ async fn roll_back(
         )
         .await?;
         record_step(STEP_ROLLBACK_RESTORE, &json!({})).await?;
+    }
+    // The exported source still held these subjects, including any whose node was removed during the move.
+    if let Some(revocations) = load_conn_revocations().await? {
+        conn::revoke_transfer(
+            state,
+            plan.instance_id,
+            &plan.source,
+            "source",
+            &revocations,
+        )
+        .await?;
+        forget_revoked(&revocations).await?;
     }
     // Restore answers once the container has an address; the Instance is back once it serves again. The source
     // container runs again, also when the Instance slept before the transfer: the wake writes its instance.env before

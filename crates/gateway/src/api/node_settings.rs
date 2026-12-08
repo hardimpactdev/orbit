@@ -327,6 +327,10 @@ async fn update(
         }
         None => None,
     };
+    let _access_claim = match name {
+        Some(new) => Some(state.locks.claim_node_access([node.as_str(), new]).await),
+        None => None,
+    };
     let unchanged = name.is_none() && platform.is_none() && key.is_none() && settings.is_none();
     let settings_changed = settings.is_some();
     let renamed = name.unwrap_or(&current.name).to_owned();

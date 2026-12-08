@@ -15,6 +15,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -207,12 +208,19 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
                 .map_err(incus::incus_error)
         });
         // The container names the source node's bridge gateway and Mailpit port: it gets this node's before the first
-        // start, so it boots with them. The imported Conn proxy listens on the source node's address; it moves too.
-        // Then the container reserves the address this node's bridge gives it.
+        // start, so it boots with them. Keep Conn reachable from this agent for HTTP revokes before exposing it
+        // on WireGuard. Then the container reserves the address this node's bridge gives it.
         let started = imported
             .and_then(|()| super::rebind::rewrite(&ctx.roles, &project, &name, p.web.as_ref()))
             .and_then(|()| match &p.conn {
-                Some(conn) => super::conn::publish(&project, &name, conn),
+                Some(conn) => super::conn::publish(
+                    &project,
+                    &name,
+                    &super::conn::Conn {
+                        listen: Ipv4Addr::LOCALHOST,
+                        ..conn.clone()
+                    },
+                ),
                 None => Ok(()),
             })
             .and_then(|()| super::power::ensure_awake(ctx, p.instance_id, None))
@@ -244,6 +252,24 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     })();
     let _ = fs::remove_file(&file);
     result
+}
+
+#[derive(Debug, Deserialize)]
+struct PublishConnParams {
+    instance_id: u64,
+    conn: super::conn::Conn,
+}
+
+/// Moves the imported Conn proxy from loopback to its public address after the session revokes.
+pub fn transfer_publish_conn(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: PublishConnParams = parse(params)?;
+    p.conn.check()?;
+    super::conn::publish(
+        &project(&ctx.roles),
+        &container_name(p.instance_id),
+        &p.conn,
+    )?;
+    Ok(json!({}))
 }
 
 #[derive(Debug, Deserialize)]

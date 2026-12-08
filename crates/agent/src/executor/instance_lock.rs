@@ -40,6 +40,7 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
             | action::INSTANCE_DEV_ENV
             | action::INSTANCE_TRANSFER_EXPORT
             | action::INSTANCE_TRANSFER_IMPORT
+            | action::INSTANCE_TRANSFER_PUBLISH_CONN
             | action::INSTANCE_TRANSFER_RESTORE
             | action::SCHEDULE_CREATE
             | action::SCHEDULE_ENABLE
@@ -114,6 +115,7 @@ mod tests {
             action::INSTANCE_WAKE,
             action::INSTANCE_TRANSFER_EXPORT,
             action::INSTANCE_TRANSFER_IMPORT,
+            action::INSTANCE_TRANSFER_PUBLISH_CONN,
             action::INSTANCE_TRANSFER_RESTORE,
             action::SCHEDULE_CREATE,
             action::SCHEDULE_ENABLE,
