@@ -64,6 +64,7 @@ cases:
           body:
             name: app-dev
             host: "10.232.2.12"
+            wireguard_ip: "10.232.2.12"
             ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
           expect: {status: 409, code: node.exists, request: none}
     expect:

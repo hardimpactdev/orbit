@@ -19,7 +19,7 @@ cases:
       - api:
           method: GET
           path: tool-inventory
-          expect: {status: 422, code: validation_failed, request: none}
+          expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: GET
           path: tool-inventory
