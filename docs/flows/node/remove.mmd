@@ -45,7 +45,7 @@ sequenceDiagram
     %%> - while claimed, the node takes no new Instance, Database server, Route, firewall rule or Process, so the delete cannot fail
     opt not offline (the node answers)
       loop each role except gateway and vpn, failed ones included
-        Note over GW: Check node liveness & step record<br/>wait if unknown · skip done steps on resume
+        Note over GW: Check node liveness<br/>wait if unknown
         %%> What it does:
         %%> - skips any role whose `role.remove.<role>` step already finished before a Gateway restart
         %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling), and fails with `node.unreachable` when offline

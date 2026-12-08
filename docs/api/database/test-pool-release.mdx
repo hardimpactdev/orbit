@@ -11,7 +11,7 @@ description: "Reset a leased test database on the database server and return its
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). See [Safe retries](/concepts/operations#safe-retries).
 - **Execution**:
   1. Verifies the connection is active with a test pool, its hosting node is online with an active `database` role, and the lease belongs to this connection.
-  2. Starts a resumable `database.test_pool_release` Operation (`202 Accepted`) and sends a sealed `database.test_clean` order (order ID `<operation>.database.test-clean.0`, a budget of 15 minutes plus 5 minutes for each database and login it touches) to the server node on NATS JetStream (`orbit.agent.<node>.orders`).
+  2. Starts a `database.test_pool_release` Operation (`202 Accepted`) and sends a sealed `database.test_clean` order (order ID `<operation>.database.test-clean.0`, a budget of 15 minutes plus 5 minutes for each database and login it touches) to the server node on NATS JetStream (`orbit.agent.<node>.orders`).
   3. On the node, `orbit-agent` refuses the primary database and system databases, verifies plain ownership and no active sessions (`database.in_use`), and resets the leased worker database (recreating `public` and dropping extra owner-owned schemas on PostgreSQL, or dropping and recreating the worker database on MySQL).
   4. Once the journaled receipt (`orbit.agent.<node>.receipts`) confirms the reset, deletes the lease row in SQLite so the slot is available for the next [`database:test-pool:lease`](/api/database/test-pool-lease). On failure, the lease row stays reserved.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
@@ -21,7 +21,7 @@ description: "Reset a leased test database on the database server and return its
 <div className="flow-at" data-chart="database/test-pool-release"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit had no test-pool lease release endpoint; `database:test-pool:release` adds a resumable `database.test_pool_release` Operation backed by a sealed whole-action `database.test_clean` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`), deleting the lease row only after `orbit-agent` confirms the worker database is clean.
+- Orbit had no test-pool lease release endpoint; `database:test-pool:release` adds a `database.test_pool_release` Operation backed by a sealed whole-action `database.test_clean` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`), deleting the lease row only after `orbit-agent` confirms the worker database is clean.
 </Accordion>
 
 ## Error codes

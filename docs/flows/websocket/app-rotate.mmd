@@ -28,11 +28,11 @@ sequenceDiagram
     %%> - keeps the current secret and attached Instance environments; starts no Operation
   else admitted
     %% deviation: Operation input records instance_ids instead of app.instance_rollout — matches built Operation schema
-    Note over G: Issue new secret and advance revision<br/>one transaction · Instance keys · Operation secret
+    Note over G: Issue new secret and advance revision<br/>one transaction · Instance keys
     %%> What it does:
     %%> - generates a new 40-character secret and increments `credential_generation` (keeping `app_id` and `key`)
     %%> - writes the updated `REVERB_*` keys into the stored environment of every attached Instance and increments `websocket_registry.revision`
-    %%> - starts `websocket.app_rotate` with `name`, `app_id`, `revision`, `credential_generation`, `instance_ids`, and `nodes` in `input` (never secrets), keeping the previous secret encrypted with the Operation until it finishes
+    %%> - starts `websocket.app_rotate` with `name`, `app_id`, `revision`, `credential_generation`, `instance_ids`, and `nodes` in `input` (never secrets), keeping the previous secret only in the Operation's task, never in the database
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it

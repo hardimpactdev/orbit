@@ -19,7 +19,7 @@ description: "Remove a development or production Instance along with its contain
      - **Production Instance**: sends `flavor: "production"` and runs no teardown steps. On the `app-prod` node, `orbit-agent` force-deletes `prepare-instance-<id>` and every `instance-<id>-<sha12>` release container in `orbit-releases`, deletes the Instance's own network ACL, deletes the custom volume `instance-<id>-shared` with its data, removes the bare mirror, and deletes `/var/lib/orbit/production/<id>/`.
      - Publishes a journaled receipt on `orbit.agent.{node}.receipts`.
   5. On success, deletes the Instance record from the Gateway database (cascading its Processes, Schedules, Conn Server environment record, stored `.env`, and database/WebSocket attachments), and in the same transaction expires its test-pool leases and clears it as owner of its Instance-owned databases (the databases stay), and marks `instance.destroy` `succeeded`. On failure, marks the Instance `failed` so the destroy can be called again.
-  6. `instance.destroy` resumes across Gateway stops using deterministic `<operation>.<kind>.<step>` order IDs.
+  6. If the Gateway stops during `instance.destroy`, the Operation ends `failed` with `operation.interrupted` and the Instance is `failed`; run it again.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow

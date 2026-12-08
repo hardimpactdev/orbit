@@ -35,7 +35,7 @@ sequenceDiagram
     %%> Errors:
     %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`node_role.claim_busy`, `operation.target_busy`, `operation.idempotency_conflict`, `instance.host_busy`, `node.has_database_servers`, or `node.has_routes`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details` for unknown role, protected `vpn`, invalid body, `purge_data` without `force`, or invalid `Idempotency-Key`); no Operation starts
   else admitted
-    %% deviation: records previous status in input so Operation can resume; a refusal before any host change restores it, a later failure marks the role failed — resumable Operations
+    %% deviation: records previous status in input; a refusal before any host change restores it, a later failure or a Gateway restart marks the role failed
     Note over GW: Mark removing<br/>save previous status · node.role_remove
     %%> Result:
     %%> - holds the node lock, saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>, "previous": "<active|failed>"}`

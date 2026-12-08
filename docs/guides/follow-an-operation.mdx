@@ -93,10 +93,10 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     What you see if `orbit-gateway` experiences downtime while your Operation is `running`:
 
-    - **Resumed Operations.** Most Operations—nodes, roles, `node.converge`, Projects, Instances, attachments, Processes, Schedules, firewall rules, database lifecycle, websockets, Routes, `tool.*`, and Conn—resume automatically under the **same Operation ID** when the Gateway starts again. While the Gateway is unreachable, polling calls fail at the network layer; once it comes back up, keep polling the same UUID. There is no separate `resumed` status: `status` stays `"running"` with `poll_after_seconds` backing off from `2` to `15`, or returns `"succeeded"` / `"failed"` immediately if the agent already finished and its journaled receipt was read. While a node's liveness is `unknown` (during the 15-second settling window or heartbeat subscriber recovery), resumed jobs wait rather than judging the node offline. Completed orders on the node are answered from the agent's results journal without running twice, and `progress` keeps phases reported before and after.
-    - **Interrupted Operations.** `database.read`, `database.write`, and `database.import` never resume (caller SQL and dumps are never stored), and `process.update` is not wired to resume yet. After Gateway downtime, `operation:show` returns `status: "failed"`, `finished_at` set, `poll_after_seconds: null`, `result: null`, and `error` starting with `interrupted:`. Stop polling and start the request again.
+    - **Resumed Operations.** The five long jobs—`node.add`, `instance.create`, `instance.deploy`, `instance.transfer` and `node.converge`—resume automatically under the **same Operation ID** when the Gateway starts again. While the Gateway is unreachable, polling calls fail at the network layer; once it comes back up, keep polling the same UUID. There is no separate `resumed` status: `status` stays `"running"` with `poll_after_seconds` backing off from `2` to `15`, or returns `"succeeded"` / `"failed"` immediately if the agent already finished and its journaled receipt was read. While a node's liveness is `unknown` (during the 15-second settling window or heartbeat subscriber recovery), resumed jobs wait rather than judging the node offline. Completed orders on the node are answered from the agent's results journal without running twice, and `progress` keeps phases reported before and after.
+    - **Interrupted Operations.** Every other Operation is short and does not resume. After Gateway downtime, `operation:show` returns `status: "failed"`, `finished_at` set, `poll_after_seconds: null`, `result: null`, and `error` starting with `operation.interrupted`. The records it held are released, so stop polling and start the request again.
 
-    See [Operations](/concepts/operations#operation-kinds-and-resume-matrix) for the complete list of resumable and non-resumable kinds.
+    See [Operations](/concepts/operations#lifecycle-and-restarts) for what resumes and what each interrupted Operation leaves.
   </Step>
 
   <Step title="Read result on success" titleSize="h2">
@@ -195,7 +195,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     ```
 
     What to do next depends on `data.error` and `data.kind`:
-    - If `data.error` starts with `interrupted:`, the Operation was a non-resumable kind cut off by Gateway downtime; start the request again.
+    - If `data.error` starts with `operation.interrupted`, Gateway downtime cut off a short Operation; start the request again.
     - If `node.add` failed after applying some roles, every unapplied role on the node is marked `failed`; retry each one with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove).
     - For any other execution error, fix the underlying cause before calling the endpoint again.
 
@@ -258,7 +258,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     List rows are compact summaries (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, and `poll_after_seconds`) that leave out `input`, `result`, and `progress` so a page stays small. `poll_after_seconds` follows the same 2–15 second backoff while `running` (`null` once finished). Read one Operation with [`operation:show`](/api/operation/show) for its compact public `input`, `progress`, and `result`.
 
-    To find Operations that were interrupted by Gateway downtime (non-resumable kinds), list `status=failed` and check for `error` values beginning with `interrupted:`.
+    To find Operations that Gateway downtime interrupted, list `status=failed` and check for `error` values beginning with `operation.interrupted`.
 
     Narrow the list with optional query parameters:
 

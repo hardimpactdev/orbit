@@ -26,9 +26,9 @@ sequenceDiagram
     %%> Failure:
     %%> - keeps the lease row and starts no Operation
   else admitted
-    Note over G: Start resumable Operation<br/>database.test_pool_release
+    Note over G: Start Operation<br/>database.test_pool_release
     %%> What it does:
-    %%> - records a resumable `database.test_pool_release` Operation with `slug`, `lease_id`, `slot`, and `database` in `input`
+    %%> - records a `database.test_pool_release` Operation with `slug`, `lease_id`, `slot`, and `database` in `input`
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running Operation

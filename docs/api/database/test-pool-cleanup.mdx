@@ -13,7 +13,7 @@ description: "Reset expired (or forced) leased test databases on the server and 
   - `force`: optional boolean (default `false`). When `false`, cleans only expired leases (including leases expired when an Instance was destroyed). When `true`, cleans all currently leased slots.
 - **Execution**:
   1. Verifies the connection is active with a test pool and its hosting node is online with an active `database` role.
-  2. Snapshots the matching lease IDs and worker database names, starts a resumable `database.test_pool_cleanup` Operation (`202 Accepted`), and sends a sealed `database.test_clean` order (order ID `<operation>.database.test-clean.0`, a budget of 15 minutes plus 5 minutes for each database and login it touches) to the server node on NATS JetStream (`orbit.agent.<node>.orders`), skipping the node call when no leases match.
+  2. Snapshots the matching lease IDs and worker database names, starts a `database.test_pool_cleanup` Operation (`202 Accepted`), and sends a sealed `database.test_clean` order (order ID `<operation>.database.test-clean.0`, a budget of 15 minutes plus 5 minutes for each database and login it touches) to the server node on NATS JetStream (`orbit.agent.<node>.orders`), skipping the node call when no leases match.
   3. On the node, `orbit-agent` verifies ownership and confirms zero active sessions across every named worker database (`database.in_use`) before resetting them (recreating `public` and dropping extra owner-owned schemas on PostgreSQL, or dropping and recreating each database on MySQL).
   4. Once the journaled receipt (`orbit.agent.<node>.receipts`) confirms the reset, deletes the cleaned lease rows in SQLite so those slots can be leased again. On failure, the lease rows stay reserved.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
@@ -23,7 +23,7 @@ description: "Reset expired (or forced) leased test databases on the server and 
 <div className="flow-at" data-chart="database/test-pool-cleanup"></div>
 
 <Accordion title="Changes from Orbit">
-- Orbit had no test-pool cleanup endpoint; `database:test-pool:cleanup` adds a resumable `database.test_pool_cleanup` Operation backed by a sealed whole-action `database.test_clean` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`), reclaiming expired (or with `force: true`, all) lease rows only after `orbit-agent` confirms every target worker database is clean.
+- Orbit had no test-pool cleanup endpoint; `database:test-pool:cleanup` adds a `database.test_pool_cleanup` Operation backed by a sealed whole-action `database.test_clean` JetStream order (`orbit.agent.{node}.orders`) and journaled receipt (`orbit.agent.{node}.receipts`), reclaiming expired (or with `force: true`, all) lease rows only after `orbit-agent` confirms every target worker database is clean.
 </Accordion>
 
 ## Error codes

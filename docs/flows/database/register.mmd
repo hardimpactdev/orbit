@@ -7,7 +7,7 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane A icon=server pill=executes tone=amber
   %% lane PG icon=database pill=target tone=purple
-  %% deviation: dedicated POST /api/v1/database-connections/register endpoint and resumable database.register Operation (202 Accepted) replace synchronous registration on database:create (201 Created without server) — managed server registration now proves live ownership and tags the role before recording
+  %% deviation: dedicated POST /api/v1/database-connections/register endpoint and database.register Operation (202 Accepted) replace synchronous registration on database:create (201 Created without server) — managed server registration now proves live ownership and tags the role before recording
   %% deviation: HTTP / MCP caller lane and bearer token auth (401 unauthorized) with optional Idempotency-Key (password stripped from plain fingerprint and verified via encrypted verifier) replace CLI / MCP lane, CLI flag opt blocks, and WireGuard node-access checks — Orbit has no CLI or WireGuard auth
   %% deviation: sealed whole-action JetStream database.register order/receipt replaces direct record-only insertion — whole-action JetStream orders (ADR 0271)
   participant C as HTTP / MCP<br/>API · MCP tools
@@ -41,7 +41,7 @@ sequenceDiagram
   else managed SQL server admitted
     Note over G: Store encrypted secret and start Operation<br/>database.register · attempt tag
     %%> What it does:
-    %%> - generates a 32-hex `attempt` ownership tag, stores `password` encrypted in `operation_secrets` (never in Operation `input` or logs), and starts a resumable `database.register` Operation
+    %%> - generates a 32-hex `attempt` ownership tag, keeps `password` only in the Operation's task (never in the database, Operation `input` or logs), and starts a `database.register` Operation
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `database.register` Operation
@@ -49,7 +49,7 @@ sequenceDiagram
     %%> - poll `operation:show` until `status` is `succeeded` or `failed`
     G->>A: Order database.register<br/>&lt;op&gt;.database.register.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - reads the encrypted password from `operation_secrets` and publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, `root_password`, `database`, `username`, `password`, and `attempt`
+    %%> - publishes a sealed JetStream order on `orbit.agent.{node}.orders` (15 minutes plus 5 per database and login) with `driver`, private `address`, `port`, `root_password`, `database`, `username`, `password`, and `attempt`
     alt PostgreSQL (pgsql)
       A->>PG: Inspect role, memberships and database<br/>sqlx · pg_authid · pg_database
       %%> What it does:
@@ -80,14 +80,14 @@ sequenceDiagram
       %%> - `database`, `username`, detected `locale`, `login_checked: true`, and `registered: true`
       Note over G: Record active connection and scrub secret<br/>status: active · succeeded
       %%> Result:
-      %%> - inserts the `active` row in `database_connections` with encrypted password, detected `locale`, and `attempt` tag (failing with `database.slug_conflict` or `database.name_conflict` if raced), scrubs `operation_secrets`, and marks `database.register` as `succeeded`
+      %%> - inserts the `active` row in `database_connections` with encrypted password, detected `locale`, and `attempt` tag (failing with `database.slug_conflict` or `database.name_conflict` if raced) and marks `database.register` as `succeeded`
     else verification failed or timeout
       A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:
       %%> - database missing (`database.not_found`), role elevated (`database.role_elevated`), login missing or not owner (`database.ownership_unproven`), role tagged elsewhere (`database.name_conflict`), login check failed (`database.owner_login_failed`), role OID changed (`database.stale`), SQL failed (`database.query_failed`), or the 30 s order timed out
       Note over G: Record nothing, scrub secret and fail<br/>no database_connections row
       %%> Result:
-      %%> - leaves no row in `database_connections`, scrubs `operation_secrets`, and marks `database.register` as `failed`
+      %%> - leaves no row in `database_connections` and marks `database.register` as `failed`
     end
     loop poll after poll_after_seconds until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}

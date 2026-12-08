@@ -36,7 +36,7 @@ sequenceDiagram
   else admitted
     Note over G: Start Operation<br/>database_user.create · password omitted
     %%> What it does:
-    %%> - encrypts the password in the Operation secret and starts a resumable `database_user.create` Operation as `running` with `database`, `username`, `read_only`, and `replication` in `input` (never `password`)
+    %%> - keeps the password only in the Operation's task and starts a `database_user.create` Operation as `running` with `database`, `username`, `read_only`, and `replication` in `input` (never `password`)
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it

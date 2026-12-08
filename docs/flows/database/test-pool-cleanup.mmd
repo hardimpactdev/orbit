@@ -29,7 +29,7 @@ sequenceDiagram
   else admitted
     Note over G: Snapshot matching leases and start Operation<br/>database.test_pool_cleanup · lease_ids · databases
     %%> What it does:
-    %%> - collects matching lease IDs and worker database names and starts a resumable `database.test_pool_cleanup` Operation
+    %%> - collects matching lease IDs and worker database names and starts a `database.test_pool_cleanup` Operation
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running Operation

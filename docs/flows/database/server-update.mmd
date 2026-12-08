@@ -32,9 +32,9 @@ sequenceDiagram
     %%> Result:
     %%> - only Valkey (`redis`) servers have a passwordless default user to close; PostgreSQL and MySQL servers always require credentials, so no Operation starts
   else Valkey server close admitted
-    Note over G: Start resumable Operation<br/>database_server.close · running
+    Note over G: Start Operation<br/>database_server.close · running
     %%> What it does:
-    %%> - starts a resumable `database_server.close` Operation (`slug` in `input`, never the password)
+    %%> - starts a `database_server.close` Operation (`slug` in `input`, never the password)
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
