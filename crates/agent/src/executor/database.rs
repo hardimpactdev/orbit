@@ -331,7 +331,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
             let set_password = || {
                 let docker = database::Docker;
                 let reset = mysql::ensure_admin_password(
-                    &check,
+                    check,
                     || docker.remove(&server).map(drop),
                     || mysql::reset_root_password(&server, password),
                     || docker.run(&server, &binds, None).map(drop),

@@ -749,7 +749,9 @@ mod tests {
         let lines: Vec<&str> = sql.lines().collect();
         assert_eq!(lines.len(), 6);
         assert!(lines.iter().all(|line| line.ends_with(';')));
-        assert!(lines[3].contains(r"ALTER USER IF EXISTS 'root'@'%' IDENTIFIED WITH caching_sha2_password BY 'a''b\\c';"));
+        assert!(lines[3].contains(
+            r"ALTER USER IF EXISTS 'root'@'%' IDENTIFIED WITH caching_sha2_password BY 'a''b\\c';"
+        ));
         assert!(lines[4].contains(r"ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED WITH caching_sha2_password BY 'a''b\\c';"));
     }
 
