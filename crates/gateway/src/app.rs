@@ -227,6 +227,9 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
             let requests = crate::websocket_apps::start(&state)
                 .await
                 .map_err(|err| laravel::Error::msg(format!("websocket registry: {err:#}")))?;
+            crate::websocket_apps::sync(&state).await.map_err(|err| {
+                laravel::Error::msg(format!("publish websocket registry: {err:#}"))
+            })?;
             let websocket = (*state).clone();
             laravel::task::spawn(async move {
                 crate::websocket_apps::serve(websocket, requests).await;
@@ -311,9 +314,6 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 // Automatic deployment of production Instances, every minute at second 30.
                 operations::auto_deploy::run(deploys).await;
             });
-            crate::websocket_apps::sync(&state).await.map_err(|err| {
-                laravel::Error::msg(format!("publish websocket registry: {err:#}"))
-            })?;
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
         });

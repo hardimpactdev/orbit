@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use async_nats::{HeaderMap, Message, jetstream};
-use futures::StreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use orbit_proto::{seal, websocket_apps as wire};
 
 use crate::{
@@ -13,6 +13,9 @@ use crate::{
 };
 
 const PAGE_SIZE: usize = 128;
+// Only Gateway can open this copy. The relay can serve the current KV value even to a newly
+// assigned role holder that did not have a node-sealed copy when the app was published.
+const SNAPSHOT_APP: &str = "Orbit-Registry-App";
 
 /// Pending and failed installations still belong to the role. Removal cuts off new secrets.
 pub(crate) async fn authorized(node: &str) -> db::Result<bool> {
@@ -83,10 +86,15 @@ async fn put(
         .iter()
         .map(|(node, public)| Ok((node.clone(), seal::seal(public, &plaintext)?)))
         .collect::<Result<_>>()?;
+    let mut headers = headers(version);
+    headers.insert(
+        SNAPSHOT_APP,
+        laravel::crypt::encrypt(app).map_err(database_error)?,
+    );
     jetstream::new(state.nats.clone())
         .publish_with_headers(
             wire::subject(&state.subject_prefix, &app.app_id),
-            headers(version),
+            headers,
             serde_json::to_vec(&sealed)?.into(),
         )
         .await?
@@ -188,6 +196,41 @@ pub(crate) async fn serve(state: AppState, requests: async_nats::Subscriber) {
         .await;
 }
 
+/// Relay the latest-per-key KV snapshot using Gateway authority. Node JWTs can subscribe to
+/// live KV subjects, but cannot create or read a JetStream consumer.
+async fn snapshot_page(state: &AppState, after: Option<&str>) -> Result<wire::Page> {
+    let store = bucket(state).await?;
+    let stream = &store.stream;
+    let mut keys: Vec<String> = store.keys().await?.try_collect().await?;
+    keys.retain(|key| key != wire::REFRESH && after.is_none_or(|after| key.as_str() > after));
+    keys.sort_unstable();
+    let next = keys.get(PAGE_SIZE).map(|_| keys[PAGE_SIZE - 1].clone());
+    let apps = futures::stream::iter(keys.into_iter().take(PAGE_SIZE))
+        .map(|key| async move {
+            let message = stream
+                .get_last_raw_message_by_subject(&wire::subject(&state.subject_prefix, &key))
+                .await?;
+            let encrypted = message
+                .headers
+                .get(SNAPSHOT_APP)
+                .ok_or_else(|| anyhow::anyhow!("websocket KV snapshot is missing an app"))?;
+            let app: wire::App =
+                laravel::crypt::decrypt(encrypted.as_str()).map_err(database_error)?;
+            anyhow::ensure!(app.app_id == key, "websocket KV entry names another app");
+            Ok(app)
+        })
+        .buffered(16)
+        .try_collect()
+        .await?;
+    let v = apps::version().await.map_err(database_error)?;
+    Ok(wire::Page {
+        epoch: v.epoch,
+        revision: v.revision,
+        apps,
+        next,
+    })
+}
+
 async fn answer(state: &AppState, msg: Message) -> Result<()> {
     let Some(node) = wire::request_node(&state.subject_prefix, msg.subject.as_str()) else {
         return Ok(());
@@ -210,12 +253,44 @@ async fn answer(state: &AppState, msg: Message) -> Result<()> {
     // revision must include the final row, or the agent could discard the event as seen.
     let page = {
         let _held = lock(state).await;
-        apps::snapshot_page(request.after.as_deref(), PAGE_SIZE)
-            .await
-            .map_err(database_error)?
+        snapshot_page(state, request.after.as_deref()).await?
     };
     let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(&page)?);
     let payload = seal::seal(&public, &plaintext)?;
     state.nats.publish(reply.clone(), payload.into()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::Application;
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn websocket_snapshot_uses_the_latest_live_kv_entry(app: Application) {
+        let Some(nats) = crate::bus::test_nats::Nats::start().await else {
+            eprintln!("skipped: no nats-server (set NATS_SERVER or put it on the PATH)");
+            return;
+        };
+        let mut state = (*app.resolve::<AppState>().await).clone();
+        state.nats = nats.connect().await;
+        let _requests = start(&state).await.unwrap();
+        let version = apps::version().await.unwrap();
+        let mut app = wire::App {
+            app_id: "chat".into(),
+            key: "key".into(),
+            secret: "first".into(),
+            credential_generation: 1,
+        };
+        upsert(&state, &app, &version).await.unwrap();
+        app.secret = "second".into();
+        app.credential_generation = 2;
+        upsert(&state, &app, &version).await.unwrap();
+        // No SQLite app row exists. A newly assigned node can still get the current KV snapshot.
+        let page = snapshot_page(&state, None).await.unwrap();
+        assert_eq!(page.apps.len(), 1);
+        assert!(page.apps[0] == app);
+        delete(&state, &app.app_id, &version).await.unwrap();
+        assert!(snapshot_page(&state, None).await.unwrap().apps.is_empty());
+    }
 }

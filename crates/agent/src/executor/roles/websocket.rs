@@ -21,6 +21,10 @@ pub fn apps_dir(s: &Settings) -> String {
     format!("{}/reverb", s.lib())
 }
 
+fn boot_cleanup(s: &Settings) -> String {
+    format!("/etc/tmpfiles.d/{}-reverb.conf", s.prefix)
+}
+
 fn name(s: &Settings) -> String {
     format!("{}-websocket", s.prefix)
 }
@@ -49,6 +53,13 @@ pub fn install(s: &Settings) -> Vec<Step> {
             reload_when: vec![],
         },
         Step::Dir(Owned::root(apps_dir(s), 0o700)),
+        // Docker can start before the agent. Remove the previous boot's credentials
+        // during systemd-tmpfiles setup so Reverb starts with an empty provider.
+        Step::File {
+            owned: Owned::root(boot_cleanup(s), 0o644),
+            content: format!("r! {}/apps.json - - - - -\n", apps_dir(s)),
+            check: None,
+        },
         Step::DropIn {
             owned: Owned::root(dropin, 0o644),
             content: CADDY_DROPIN.into(),
@@ -71,6 +82,9 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::Caddy(caddy::Change::RemoveWebsocket(caddy::Target::of(s))),
         Step::RemoveReverb(name(s)),
+        Step::Remove {
+            path: boot_cleanup(s),
+        },
         Step::Remove { path: apps_dir(s) },
         Step::Remove {
             path: caddy::server(s).dropin(&name(s)),
@@ -197,6 +211,13 @@ mod tests {
         s.websocket_port = 8791;
         assert!(install(&s).iter().any(|step| matches!(step, Step::ReverbContainer(c)
             if c.name == "orbit-test-websocket" && c.directory == "/var/lib/orbit-test/reverb" && c.port == 8791)));
+        assert!(
+            install(&s)
+                .iter()
+                .any(|step| matches!(step, Step::File { owned, content, .. }
+            if owned.path == "/etc/tmpfiles.d/orbit-test-reverb.conf"
+                && content.starts_with("r! /var/lib/orbit-test/reverb/apps.json ")))
+        );
         assert!(uninstall(&s).contains(&Step::RemoveReverb("orbit-test-websocket".into())));
     }
 }

@@ -291,8 +291,8 @@ impl App {
     }
 }
 
-/// Read the version and page in one transaction so a client can detect a change between pages.
-pub async fn snapshot_page(
+#[cfg(test)]
+async fn snapshot_page(
     after: Option<&str>,
     limit: usize,
 ) -> Result<orbit_proto::websocket_apps::Page> {

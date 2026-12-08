@@ -205,6 +205,7 @@ async fn serve() -> anyhow::Result<()> {
     let seal = std::sync::Arc::new(credentials::seal_key(&credentials::seal_key_path(
         &config.roles.state,
     ))?);
+    observer::websocket_apps::withdraw(&config.roles).context("withdraw old Reverb credentials")?;
     let client = boot_connect(&config.roles, executor::firewall::restore, || {
         connect_nats(&config)
     })
@@ -234,7 +235,7 @@ async fn serve() -> anyhow::Result<()> {
     let enabled = !executor::role::websocket_removal_started(&config.roles)
         && std::path::Path::new(&executor::roles::websocket::apps_dir(&config.roles)).is_dir();
     let (websocket_enabled, enable) = tokio::sync::watch::channel(enabled);
-    tokio::spawn(observer::websocket_apps::run(
+    let websocket_apps = tokio::spawn(observer::websocket_apps::run(
         config.clone(),
         std::sync::Arc::clone(&seal),
         enable,
@@ -326,6 +327,8 @@ async fn serve() -> anyhow::Result<()> {
         std::sync::Arc::clone(&ctx),
         std::sync::Arc::clone(&seal),
     ));
+    let shutdown_roles = ctx.roles.clone();
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let executor = tokio::spawn(executor::bus::run(
         executor::bus::Bus {
             client: client.clone(),
@@ -339,15 +342,19 @@ async fn serve() -> anyhow::Result<()> {
         ctx,
     ));
 
-    tokio::select! {
-        res = executor => res??,
-        res = calls => res??,
-        res = wake => res??,
-        res = github => res??,
-        res = reports => res??,
-        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
-    }
-    Ok(())
+    let result = tokio::select! {
+        res = executor => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = calls => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = wake => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = github => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = reports => res.map_err(anyhow::Error::from).and_then(|res| res),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = terminate.recv() => Ok(()),
+    };
+    websocket_apps.abort();
+    let _ = websocket_apps.await;
+    observer::websocket_apps::withdraw(&shutdown_roles).context("withdraw Reverb credentials")?;
+    result
 }
 
 #[cfg(test)]
