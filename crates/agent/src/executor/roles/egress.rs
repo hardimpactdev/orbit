@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::{Owned, Settings, Step, instances, runner, script};
+use super::{Owned, Settings, Step, check, instances, runner, script};
 
 const MASK_SCRIPT: &str = include_str!("../../../../../node/scripts/squid-mask.sh");
 
@@ -558,6 +558,93 @@ pub fn ufw_rule(bridge: &str, gateway: &str, port: u16) -> (&'static str, Vec<St
     )
 }
 
+/// File changes written during one [`converge`] call before reconciling the egress units.
+#[derive(Debug, Default, Clone, Copy)]
+struct FileChanges {
+    ruleset: bool,
+    table_unit: bool,
+    squid: bool,
+    proxy_unit: bool,
+}
+
+/// Callbacks for [`converge_units`], so unit tests exercise `NeedDaemonReload`, stale unit/config
+/// detection, and idempotence without touching systemd or nftables.
+struct UnitActions<R, D, E, T, N, S> {
+    read_unit: R,
+    daemon_reload: D,
+    unit_ensure: E,
+    table_present: T,
+    reload_table: N,
+    restart_unit: S,
+}
+
+/// Reconciles the egress table and proxy systemd units and live nftables table after writing
+/// files, mirroring `runner.rs` and `check.rs`:
+/// - reads both unit states BEFORE any `daemon-reload` (which clears `NeedDaemonReload`);
+/// - runs `daemon-reload` once if either unit file changed or either unit reports `need_reload`;
+/// - ensures the table unit is running (never restarting it, as stopping deletes the table) and
+///   re-applies the ruleset in place if the live kernel table is missing or the ruleset changed;
+/// - ensures the proxy unit is running, restarting an already-running proxy whenever its config or
+///   unit file changed in this call OR `check::stale` flags it (either `need_reload` or a unit or
+///   config file newer than `started_us`).
+fn converge_units<R, D, E, T, N, S>(
+    table_unit: &str,
+    proxy_unit: &str,
+    proxy_unit_path: &str,
+    config_path: &str,
+    files: FileChanges,
+    clock: &check::Clock,
+    ops: &mut UnitActions<R, D, E, T, N, S>,
+) -> Result<bool, String>
+where
+    R: FnMut(&str) -> Option<check::Unit>,
+    D: FnMut() -> Result<(), String>,
+    E: FnMut(&str) -> Result<bool, String>,
+    T: FnMut() -> bool,
+    N: FnMut() -> Result<(), String>,
+    S: FnMut(&str) -> Result<(), String>,
+{
+    let mut changed = files.ruleset || files.table_unit || files.squid || files.proxy_unit;
+
+    let table_before = (ops.read_unit)(table_unit);
+    let proxy_before = (ops.read_unit)(proxy_unit);
+    if files.table_unit
+        || files.proxy_unit
+        || table_before.as_ref().is_some_and(|u| u.need_reload)
+        || proxy_before.as_ref().is_some_and(|u| u.need_reload)
+    {
+        (ops.daemon_reload)()?;
+        changed = true;
+    }
+
+    // Never restart the table unit: stopping it deletes the table. Start it when stopped, and
+    // verify the live kernel table with `nft list table` (as Orbit's instance-host.yml does): if
+    // the table was deleted or flushed while the oneshot unit stayed active, or the ruleset file
+    // changed while the unit was already started, re-apply the ruleset atomically in place.
+    let table_started = (ops.unit_ensure)(table_unit)?;
+    changed |= table_started;
+    let table_live = (ops.table_present)();
+    if should_reload_table(files.ruleset, table_started, table_live) {
+        (ops.reload_table)()?;
+        changed = true;
+    }
+
+    let proxy_started = (ops.unit_ensure)(proxy_unit)?;
+    changed |= proxy_started;
+    if !proxy_started {
+        let proxy_restart = [proxy_unit_path.to_owned(), config_path.to_owned()];
+        let proxy_stale = proxy_before
+            .as_ref()
+            .is_some_and(|u| check::stale(u, &proxy_restart, clock));
+        if files.proxy_unit || files.squid || proxy_stale {
+            (ops.restart_unit)(proxy_unit)?;
+            changed = true;
+        }
+    }
+
+    Ok(changed)
+}
+
 /// Converges the nftables table, Squid configuration, both systemd units, and the bridge UFW
 /// rule, then verifies that Squid is listening on `<gateway>:<port>` and both units are active.
 pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result<bool, String> {
@@ -585,7 +672,6 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
         ruleset.as_bytes(),
         Some(&["nft".into(), "--check".into(), "--file".into(), "{}".into()]),
     )?;
-    changed |= ruleset_changed;
 
     let table_unit_path = format!("/etc/systemd/system/{}", cfg.table_unit);
     let table_unit_changed = runner::write_file(
@@ -593,28 +679,6 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
         render_table_unit(cfg).as_bytes(),
         None,
     )?;
-    changed |= table_unit_changed;
-
-    if table_unit_changed {
-        runner::manager()?;
-    }
-
-    // Never restart the table unit: stopping it deletes the table. Start it when stopped, and
-    // verify the live kernel table with `nft list table` (as Orbit's instance-host.yml does): if
-    // the table was deleted or flushed while the oneshot unit stayed active, or the ruleset file
-    // changed while the unit was already started, re-apply the ruleset atomically in place.
-    let table_started = orbit_host::unit_ensure(
-        &system,
-        &json!({"unit": cfg.table_unit, "enabled": true, "state": "running", "budget_ms": 60_000}),
-    )
-    .map_err(host_err)?
-        > 0;
-    changed |= table_started;
-    let table_live = table_present(&cfg.table);
-    if should_reload_table(ruleset_changed, table_started, table_live) {
-        runner::command(&[nft_bin(), "--file", &cfg.ruleset_path])?;
-        changed = true;
-    }
 
     let squid = render_squid(cfg, gateway, cidr);
     let squid_changed = runner::write_file(
@@ -630,7 +694,6 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
             "{}".into(),
         ]),
     )?;
-    changed |= squid_changed;
 
     let proxy_unit_path = format!("/etc/systemd/system/{}", cfg.unit);
     let proxy_unit_changed = runner::write_file(
@@ -638,23 +701,38 @@ pub fn converge(cfg: &Config, bridge: &str, gateway: &str, cidr: &str) -> Result
         render_proxy_unit(cfg).as_bytes(),
         None,
     )?;
-    changed |= proxy_unit_changed;
 
-    if proxy_unit_changed {
-        runner::manager()?;
-    }
-
-    let proxy_started = orbit_host::unit_ensure(
-        &system,
-        &json!({"unit": cfg.unit, "enabled": true, "state": "running", "budget_ms": 60_000}),
-    )
-    .map_err(host_err)?
-        > 0;
-    changed |= proxy_started;
-    if !proxy_started && (proxy_unit_changed || squid_changed) {
-        runner::command(&["systemctl", "restart", &cfg.unit])?;
-        changed = true;
-    }
+    let files = FileChanges {
+        ruleset: ruleset_changed,
+        table_unit: table_unit_changed,
+        squid: squid_changed,
+        proxy_unit: proxy_unit_changed,
+    };
+    let clock = check::Clock::now();
+    let mut ops = UnitActions {
+        read_unit: check::read_unit,
+        daemon_reload: runner::manager,
+        unit_ensure: |unit: &str| {
+            orbit_host::unit_ensure(
+                &system,
+                &json!({"unit": unit, "enabled": true, "state": "running", "budget_ms": 60_000}),
+            )
+            .map(|n| n > 0)
+            .map_err(host_err)
+        },
+        table_present: || table_present(&cfg.table),
+        reload_table: || runner::command(&[nft_bin(), "--file", &cfg.ruleset_path]).map(drop),
+        restart_unit: |unit: &str| runner::command(&["systemctl", "restart", unit]).map(drop),
+    };
+    changed |= converge_units(
+        &cfg.table_unit,
+        &cfg.unit,
+        &proxy_unit_path,
+        &cfg.config_path,
+        files,
+        &clock,
+        &mut ops,
+    )?;
 
     if instances::admit(bridge, vec![ufw_rule(bridge, gateway, cfg.port)], "ufw")? {
         changed = true;
@@ -995,5 +1073,117 @@ mod tests {
         assert!(files[1].1.contains(
             "export NO_PROXY=localhost,127.0.0.1,::1,10.253.2.1,reverb.omega no_proxy=localhost,127.0.0.1,::1,10.253.2.1,reverb.omega"
         ));
+    }
+
+    #[test]
+    fn converge_repairs_stale_egress_units_when_files_already_match_and_is_idempotent() {
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!("orbit-egress-stale-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy_unit_path = dir.join("orbit-instance-egress.service");
+        let config_path = dir.join("orbit-instance-egress.conf");
+        std::fs::write(&proxy_unit_path, b"[Unit]\n").unwrap();
+        std::fs::write(&config_path, b"http_port 10.253.0.1:3128\n").unwrap();
+
+        let clock = check::Clock::now();
+        // A start time safely after the files on disk (fresh) and safely before (stale).
+        let fresh_start = u64::try_from(clock.monotonic_us + 60_000_000).unwrap();
+        let stale_start = u64::try_from((clock.monotonic_us - 60_000_000).max(1)).unwrap();
+
+        let table = "orbit-instance-egress-table.service";
+        let proxy = "orbit-instance-egress.service";
+        let run = |units: &mut BTreeMap<String, check::Unit>| -> (bool, Vec<String>) {
+            let units_cell = std::cell::RefCell::new(units);
+            let log = std::cell::RefCell::new(Vec::new());
+            let mut ops = UnitActions {
+                read_unit: |u: &str| units_cell.borrow().get(u).cloned(),
+                daemon_reload: || {
+                    log.borrow_mut().push("daemon-reload".into());
+                    for state in units_cell.borrow_mut().values_mut() {
+                        state.need_reload = false;
+                    }
+                    Ok(())
+                },
+                unit_ensure: |_: &str| Ok(false),
+                table_present: || true,
+                reload_table: || {
+                    log.borrow_mut().push("nft-reload".into());
+                    Ok(())
+                },
+                restart_unit: |u: &str| {
+                    log.borrow_mut().push(format!("restart:{u}"));
+                    if let Some(state) = units_cell.borrow_mut().get_mut(u) {
+                        state.started_us = fresh_start;
+                    }
+                    Ok(())
+                },
+            };
+            let changed = converge_units(
+                table,
+                proxy,
+                proxy_unit_path.to_str().unwrap(),
+                config_path.to_str().unwrap(),
+                FileChanges::default(),
+                &clock,
+                &mut ops,
+            )
+            .unwrap();
+            (changed, log.into_inner())
+        };
+
+        // Case 1: files already match, proxy is older than its Squid config -> restarts proxy,
+        // and a second converge does nothing.
+        let mut units = BTreeMap::from([
+            (
+                table.to_owned(),
+                check::Unit {
+                    running: true,
+                    need_reload: false,
+                    started_us: fresh_start,
+                },
+            ),
+            (
+                proxy.to_owned(),
+                check::Unit {
+                    running: true,
+                    need_reload: false,
+                    started_us: stale_start,
+                },
+            ),
+        ]);
+        let (changed, log) = run(&mut units);
+        assert!(changed);
+        assert_eq!(log, vec![format!("restart:{proxy}")]);
+        let (changed, log) = run(&mut units);
+        assert!(!changed);
+        assert!(log.is_empty(), "{log:?}");
+
+        // Case 2: files already match, both units have NeedDaemonReload=yes -> daemon-reload runs
+        // once, table unit is never restarted, proxy unit restarts even though daemon-reload
+        // already cleared NeedDaemonReload, and a second converge does nothing.
+        units.get_mut(table).unwrap().need_reload = true;
+        units.get_mut(proxy).unwrap().need_reload = true;
+        let (changed, log) = run(&mut units);
+        assert!(changed);
+        assert_eq!(
+            log,
+            vec!["daemon-reload".to_owned(), format!("restart:{proxy}")]
+        );
+        let (changed, log) = run(&mut units);
+        assert!(!changed);
+        assert!(log.is_empty(), "{log:?}");
+
+        // Case 3: only table unit has NeedDaemonReload=yes -> daemon-reload runs once, neither
+        // unit restarts, and a second converge does nothing.
+        units.get_mut(table).unwrap().need_reload = true;
+        let (changed, log) = run(&mut units);
+        assert!(changed);
+        assert_eq!(log, vec!["daemon-reload".to_owned()]);
+        let (changed, log) = run(&mut units);
+        assert!(!changed);
+        assert!(log.is_empty(), "{log:?}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
