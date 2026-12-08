@@ -11,3 +11,7 @@
 - `swamp/extensions/models/upstream_extensions.json` — pinned `@swamp/cfgmgmt` extension.
 
 See `swamp/proof/README.md` for commands to validate plans, run unit tests, and execute proofs on fan-out clones.
+
+## Validate proof workflows
+
+Use the release listed in `.swamp.yaml`. From `swamp/`, check the CLI with `swamp --version`, then run `swamp workflow validate`. The proof workflows use `autoContinue: false` to leave interrupted runs for manual recovery after a server restart. Releases without automatic continuation reject that field.
