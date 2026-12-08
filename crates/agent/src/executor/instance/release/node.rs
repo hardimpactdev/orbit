@@ -2570,10 +2570,8 @@ mod tests {
             route("priv.orbit", "private"),
             route("pub.example.com", "public"),
         ];
-        let system = FakeProbeSystem::new(vec![
-            (Some(0), b"200".to_vec()),
-            (Some(0), b"200".to_vec()),
-        ]);
+        let system =
+            FakeProbeSystem::new(vec![(Some(0), b"200".to_vec()), (Some(0), b"200".to_vec())]);
         probe_public(
             &system,
             &routes,
