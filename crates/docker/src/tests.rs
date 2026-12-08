@@ -620,6 +620,11 @@ fn answer(
             }
             (204, None)
         }
+        ("POST", "unpause") if state.containers[&name].status == "paused" => {
+            state.containers.get_mut(&name).expect("found").status = "running".to_owned();
+            (204, None)
+        }
+        ("POST", "unpause") => (409, Some(json!({"message": "not paused"}))),
         ("POST", "rename") => rename_container(state, &name, query),
         ("DELETE", "") => {
             if state.containers[&name].status == "running" && !query.contains("force=true") {
@@ -3050,4 +3055,92 @@ fn container_meta_reads_volume_mounts_and_labels_and_container_rename_moves_in_p
         .code,
         "docker.input_invalid"
     );
+}
+
+#[test]
+fn an_update_replaces_a_crash_looping_container_and_the_replacement_runs() {
+    let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
+    fake.with("web-1", "abc123", "restarting");
+    fake.change("web-1", |container| {
+        container.image = OTHER_DIGEST.to_owned();
+        container.config_image = OTHER_DIGEST.to_owned();
+    });
+    let update = container_update(&create_order(&fake, "running")).expect("update");
+    assert_eq!(update.changes, 1);
+    {
+        let state = fake.state.lock().expect("state");
+        assert_eq!(state.containers["web-1"].image, DIGEST);
+        assert_eq!(state.containers["web-1"].status, "running");
+        assert!(state
+            .requests
+            .iter()
+            .any(|request| request == "POST /containers/abc123/stop"));
+        let parked = state
+            .containers
+            .values()
+            .find(|c| c.id == "abc123")
+            .expect("parked");
+        assert_eq!(parked.status, "exited", "Docker no longer restarts it");
+    }
+    // A restore starts the crash-looping container again; it reads back as it ran before.
+    update.held.expect("held").restore().expect("restore");
+    let state = fake.state.lock().expect("state");
+    assert_eq!(state.containers.len(), 1);
+    assert_eq!(state.containers["web-1"].id, "abc123");
+}
+
+#[test]
+fn a_paused_or_dead_container_with_another_spec_is_replaced() {
+    for status in ["paused", "dead"] {
+        let fake = Fake::new();
+        hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
+        fake.with("web-1", "abc123", status);
+        fake.change("web-1", |container| {
+            container.image = OTHER_DIGEST.to_owned();
+        });
+        assert_eq!(
+            ensure_code(&create_order(&fake, "running")),
+            Ok(1),
+            "{status}"
+        );
+        let state = fake.state.lock().expect("state");
+        assert_eq!(state.containers.len(), 1, "{status}");
+        assert_eq!(state.containers["web-1"].image, DIGEST, "{status}");
+        assert_eq!(state.containers["web-1"].status, "running", "{status}");
+    }
+}
+
+#[test]
+fn a_crash_looping_or_paused_container_moves_to_the_ordered_state() {
+    let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
+    for (from, to, verb) in [
+        ("restarting", "running", "restart"),
+        ("restarting", "stopped", "stop"),
+        ("paused", "running", "unpause"),
+        ("paused", "stopped", "stop"),
+    ] {
+        fake.change("web-1", |container| container.status = from.to_owned());
+        assert_eq!(
+            ensure_code(&create_order(&fake, to)),
+            Ok(1),
+            "{from} to {to}"
+        );
+        let state = fake.state.lock().expect("state");
+        let container = &state.containers["web-1"];
+        assert_eq!(
+            container.status,
+            if to == "running" { "running" } else { "exited" },
+            "{from} to {to}"
+        );
+        assert!(
+            state
+                .requests
+                .iter()
+                .any(|request| *request == format!("POST /containers/{}/{verb}", container.id)),
+            "{from} to {to}"
+        );
+    }
 }

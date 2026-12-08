@@ -143,8 +143,9 @@ const NONBLOCK: i32 = 0o4_000;
 /// # Errors
 ///
 /// `docker.input_invalid` for an input outside the admitted shape, including an env file that is not mode `0600`;
-/// `docker.mount_invalid` for a mount this host cannot use; `docker.container_auto_remove` and
-/// `docker.container_state_unsupported` before a replace or a state change; `docker.api_failed` when Docker refuses a
+/// `docker.mount_invalid` for a mount this host cannot use; `docker.container_auto_remove` before a replace or a state
+/// change, and `docker.container_state_unsupported` for a container Docker is removing or a `dead` one that only a
+/// replacement can change; `docker.api_failed` when Docker refuses a
 /// request; `docker.timeout` past the budget; `docker.readback_mismatch` when the container does not read back as ordered.
 pub(crate) fn ensure(input: &Value) -> Result<u32, Failure> {
     let update = update(input)?;
@@ -195,13 +196,9 @@ impl Held {
     pub fn restore(self) -> Result<(), Failure> {
         let docker = system(self.socket.as_deref(), self.timeout_seconds);
         restore_backup(&docker, &self.name, &self.backup);
-        let want = match self.backup.previous {
-            PreviousRun::Running => "running",
-            PreviousRun::Idle => "",
-        };
         match read_spec(&docker, &self.name)? {
             Some(found)
-                if found.id == self.backup.id && (want.is_empty() || found.status == want) =>
+                if found.id == self.backup.id && self.backup.previous.matches(&found.status) =>
             {
                 Ok(())
             }
@@ -527,7 +524,8 @@ fn replace(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<Backup,
         WhenStopped::Kept
     };
     refuse_auto_remove(want.name, when_stopped)?;
-    if !matches!(found.status.as_str(), "running" | "exited" | "created") {
+    // A container in any settled state is replaced; only one Docker is removing already has no future.
+    if found.status == "removing" {
         return Err(unsupported(want.name, &found.status));
     }
     // The current container keeps its name until Docker has accepted the replacement, and its writable layer until
@@ -619,15 +617,38 @@ fn rename(docker: &NodeSystem, id: &str, name: &str) -> Result<(), Failure> {
     )
 }
 
-/// How the current container was running before a swap. A failure starts it again when it was running.
-#[derive(Debug, Clone, Copy)]
+/// How the current container was running before a swap. A failure starts it again when it was running or
+/// restarting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviousRun {
     Running,
+    /// Docker's restart policy was starting it again after it exited: a crash loop.
+    Restarting,
     Idle,
 }
 
+impl PreviousRun {
+    fn of(status: &str) -> Self {
+        match status {
+            "running" => Self::Running,
+            "restarting" => Self::Restarting,
+            _ => Self::Idle,
+        }
+    }
+
+    /// Whether `status` is how the container ran before. A crash-looping container that starts again may run or be
+    /// between runs.
+    fn matches(self, status: &str) -> bool {
+        match self {
+            Self::Running => status == "running",
+            Self::Restarting => matches!(status, "running" | "restarting"),
+            Self::Idle => true,
+        }
+    }
+}
+
 fn restore_run(docker: &NodeSystem, id: &str, previous: PreviousRun) {
-    if matches!(previous, PreviousRun::Running) {
+    if previous != PreviousRun::Idle {
         let _ = post(docker, &format!("/containers/{id}/start"));
     }
 }
@@ -642,12 +663,10 @@ fn move_into_place(
     new_id: &str,
 ) -> Result<PreviousRun, Failure> {
     let backup = stand_in(&old.id, StandIn::Previous)?;
-    let previous = if old.status == "running" {
-        PreviousRun::Running
-    } else {
-        PreviousRun::Idle
-    };
-    if matches!(previous, PreviousRun::Running) {
+    let previous = PreviousRun::of(&old.status);
+    // A running, crash-looping or paused container stops before it is parked, so it frees its ports and Docker's
+    // restart policy does not start it again under the backup name. A paused one comes back stopped.
+    if matches!(old.status.as_str(), "running" | "restarting" | "paused") {
         if let Err(error) = post(docker, &format!("/containers/{}/stop", old.id)) {
             let _ = discard(docker, new_id);
             return Err(error);
@@ -684,7 +703,12 @@ fn move_state(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<(), 
     refuse_auto_remove(want.name, when_stopped)?;
     let url = match (want.state, found.status.as_str()) {
         (Converge::Running, "exited" | "created") => format!("/containers/{}/start", found.id),
-        (Converge::Stopped, "running") => format!("/containers/{}/stop", found.id),
+        // A crash-looping container is stopped and started again: Docker answers a plain start 304.
+        (Converge::Running, "restarting") => format!("/containers/{}/restart", found.id),
+        (Converge::Running, "paused") => format!("/containers/{}/unpause", found.id),
+        (Converge::Stopped, "running" | "restarting" | "paused") => {
+            format!("/containers/{}/stop", found.id)
+        }
         (_, status) => return Err(unsupported(want.name, status)),
     };
     post(docker, &url)
