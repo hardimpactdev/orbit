@@ -6,7 +6,7 @@
 //! that omits `description` clears it, as Incus does when `networkPatch` delegates to `networkPut`. `DELETE` removes
 //! the document. A write whose `If-Match` is not the current `ETag` answers 412 and changes nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
@@ -41,9 +41,18 @@ struct Doc {
 }
 
 #[derive(Debug)]
+struct FileExchange {
+    request: String,
+    headers: Vec<String>,
+    body: Vec<u8>,
+    reply: Vec<u8>,
+}
+
+#[derive(Debug)]
 struct State {
     docs: BTreeMap<String, Doc>,
     calls: Vec<Call>,
+    files: Option<VecDeque<FileExchange>>,
     /// A body the `GET` after the next successful write of that target answers once.
     staged_read: BTreeMap<String, Value>,
 }
@@ -76,6 +85,7 @@ impl Fake {
         let state = Arc::new(Mutex::new(State {
             docs: BTreeMap::new(),
             calls: Vec::new(),
+            files: None,
             staged_read: BTreeMap::new(),
         }));
         let shared = Arc::clone(&state);
@@ -162,7 +172,42 @@ impl Fake {
             .map(|doc| doc.body.clone())
     }
 
-    /// Every request, in order.
+    /// Expects a file request and queues its raw HTTP reply.
+    ///
+    /// `request` is the HTTP request line. Each entry in `headers` must appear in the request.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn file_exchange(&self, request: &str, headers: &[&str], body: &[u8], reply: &[u8]) {
+        self.state
+            .lock()
+            .expect("state")
+            .files
+            .get_or_insert_with(VecDeque::new)
+            .push_back(FileExchange {
+                request: request.into(),
+                headers: headers.iter().map(|header| (*header).into()).collect(),
+                body: body.into(),
+                reply: reply.into(),
+            });
+    }
+
+    /// Asserts that every expected file request arrived.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an expected file request is still queued.
+    pub fn assert_file_exchanges_finished(&self) {
+        let state = self.state.lock().expect("state");
+        assert!(
+            state.files.as_ref().is_none_or(VecDeque::is_empty),
+            "pending file requests: {:?}",
+            state.files
+        );
+    }
+
+    /// Every JSON request, in order.
     ///
     /// # Panics
     ///
@@ -192,11 +237,7 @@ fn serve(mut stream: UnixStream, state: &Mutex<State>) {
                 let read = stream.read(&mut buffer).expect("a body");
                 raw.extend_from_slice(&buffer[..read]);
             }
-            break (
-                head,
-                String::from_utf8(raw[split + 4..split + 4 + length].to_vec())
-                    .expect("a UTF-8 body"),
-            );
+            break (head, raw[split + 4..split + 4 + length].to_vec());
         }
     };
     let line = head.lines().next().expect("a request line");
@@ -205,16 +246,43 @@ fn serve(mut stream: UnixStream, state: &Mutex<State>) {
         parts.next().expect("a method").to_owned(),
         parts.next().expect("a target").to_owned(),
     );
+    let mut state = state.lock().expect("state");
+    let file_requests = state
+        .files
+        .as_mut()
+        .filter(|_| target.starts_with("/1.0/instances/") && target.contains("/files?"));
+    if let Some(file_requests) = file_requests {
+        let exchange = file_requests.pop_front().expect("expected file request");
+        drop(state);
+        assert_eq!(line, exchange.request, "unexpected file request");
+        assert!(
+            exchange
+                .headers
+                .iter()
+                .all(|header| head.lines().any(|line| line == header)),
+            "{head}"
+        );
+        if method == "DELETE" {
+            let force = head.lines().find(|line| line.starts_with("X-Incus-force:"));
+            let expected = exchange
+                .headers
+                .iter()
+                .find(|line| line.starts_with("X-Incus-force:"));
+            assert_eq!(force, expected.map(String::as_str), "{head}");
+        }
+        assert_eq!(body, exchange.body, "wrong file request body for {line}");
+        let _ = stream.write_all(&exchange.reply);
+        return;
+    }
     let body: Value = if body.is_empty() {
         Value::Null
     } else {
-        serde_json::from_str(&body).expect("a JSON body")
+        serde_json::from_slice(&body).expect("a JSON body")
     };
     let if_match = head
         .lines()
         .find_map(|line| line.strip_prefix("If-Match: "))
         .map(str::to_owned);
-    let mut state = state.lock().expect("state");
     let (status, metadata, etag) = answer(&mut state, &method, &target, &body, if_match.as_deref());
     state.calls.push(Call {
         method,

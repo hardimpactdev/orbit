@@ -9,6 +9,7 @@ use crate::api::{DeadlineStream, NodeSystem, API_FAILED, TIMEOUT};
 use crate::exec::{encoded, names, plain_path};
 use crate::{Failure, Local};
 
+const MAX_SYMLINK_TARGET: u64 = 4096;
 const MAX_HEADERS: u64 = 16 * 1024;
 const MAX_DIRECTORY_BODY: u64 = 4 * 1024 * 1024;
 
@@ -36,6 +37,13 @@ impl<'a> FilePath<'a> {
             instance,
             path,
         })
+    }
+
+    /// The containing directory, or `None` if the entry is directly under the guest root.
+    #[must_use]
+    pub fn parent(self) -> Option<Self> {
+        let (path, _) = self.path.rsplit_once('/')?;
+        (!path.is_empty()).then_some(Self { path, ..self })
     }
 
     fn url(self) -> String {
@@ -127,11 +135,7 @@ impl Local {
             if kind != FileKind::File {
                 return Err(io::Error::other("expected an instance regular file"));
             }
-            let length = response
-                .header("Content-Length")
-                .map(str::parse::<u64>)
-                .transpose()
-                .map_err(io::Error::other)?;
+            let length = response.content_length()?;
             let mut body = response.body;
             match length {
                 Some(length) => {
@@ -147,9 +151,84 @@ impl Local {
         })
     }
 
+    /// Reads the absolute symlink target reported by Incus. An absent path returns `None`.
+    ///
+    /// Incus resolves relative targets against the directory containing the link.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a different entry type, invalid target, failed read or expired deadline.
+    pub fn read_symlink(
+        &self,
+        path: FilePath<'_>,
+        deadline: Instant,
+    ) -> Result<Option<String>, Failure> {
+        let server = self.server.until(deadline);
+        let url = path.url();
+        transfer("GET", &url, || {
+            let response = request(&server, "GET", &url, "", 0, io::empty())?;
+            if response.status == 404 {
+                return Ok(None);
+            }
+            response.success()?;
+            if response.info()?.kind != FileKind::Symlink {
+                return Err(io::Error::other("expected an instance symlink"));
+            }
+
+            let length = response.content_length()?;
+            if length.is_some_and(|length| length > MAX_SYMLINK_TARGET) {
+                return Err(io::Error::other("invalid instance symlink target"));
+            }
+            let mut target = String::new();
+            let read = response
+                .body
+                .take(length.unwrap_or(MAX_SYMLINK_TARGET + 1))
+                .read_to_string(&mut target)?;
+            let read = u64::try_from(read).map_err(io::Error::other)?;
+            if length.is_some_and(|length| length != read) {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if target.is_empty() || target.contains('\0') || read > MAX_SYMLINK_TARGET {
+                return Err(io::Error::other("invalid instance symlink target"));
+            }
+            Ok(Some(target))
+        })
+    }
+
+    /// Creates a symlink to `target` in an existing directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target, an existing entry other than the same symlink,
+    /// or a failed request.
+    pub fn make_symlink(
+        &self,
+        path: FilePath<'_>,
+        target: &str,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let length = u64::try_from(target.len())
+            .ok()
+            .filter(|length| (1..=MAX_SYMLINK_TARGET).contains(length) && !target.contains('\0'))
+            .ok_or_else(|| Failure::new("incus.input_invalid", "instance symlink target"))?;
+        let server = self.server.until(deadline);
+        let url = path.url();
+        transfer("POST", &url, || {
+            request(
+                &server,
+                "POST",
+                &url,
+                "X-Incus-type: symlink\r\nX-Incus-write: overwrite\r\n",
+                length,
+                target.as_bytes(),
+            )?
+            .success()
+        })
+    }
+
     /// Streams `length` bytes from `source` into a guest file in one request.
     ///
-    /// Incus creates or overwrites the file. Callers that need an atomic replacement should upload to a staging path.
+    /// Incus applies ownership and permissions when it creates the file. An overwrite preserves the existing metadata.
     ///
     /// # Errors
     ///
@@ -237,10 +316,30 @@ impl Local {
     ///
     /// Returns an error if Incus refuses the request or the deadline expires.
     pub fn delete_file(&self, path: FilePath<'_>, deadline: Instant) -> Result<bool, Failure> {
+        self.delete(path, "", deadline)
+    }
+
+    /// Deletes a guest directory and its contents, returning whether it existed.
+    ///
+    /// Call this only for an entry identified as a directory. Use [`Self::delete_file`] for a symlink.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Incus refuses the request or the deadline expires.
+    pub fn delete_tree(&self, path: FilePath<'_>, deadline: Instant) -> Result<bool, Failure> {
+        self.delete(path, "X-Incus-force: true\r\n", deadline)
+    }
+
+    fn delete(
+        &self,
+        path: FilePath<'_>,
+        headers: &str,
+        deadline: Instant,
+    ) -> Result<bool, Failure> {
         let server = self.server.until(deadline);
         let url = path.url();
         transfer("DELETE", &url, || {
-            let response = request(&server, "DELETE", &url, "", 0, io::empty())?;
+            let response = request(&server, "DELETE", &url, headers, 0, io::empty())?;
             if response.status == 404 {
                 return Ok(false);
             }
@@ -276,6 +375,13 @@ impl Response {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    fn content_length(&self) -> io::Result<Option<u64>> {
+        self.header("Content-Length")
+            .map(str::parse)
+            .transpose()
+            .map_err(io::Error::other)
     }
 
     fn success(&self) -> io::Result<()> {

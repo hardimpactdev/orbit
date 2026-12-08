@@ -585,3 +585,113 @@ fn a_large_file_streams_once_in_each_direction() {
     );
     assert_eq!(downloaded, bytes, "downloaded bytes");
 }
+
+#[test]
+fn symlink_requests_send_a_target_and_read_the_target_reported_by_incus() {
+    use crate::{fake::Fake, FileKind, FilePath};
+
+    let fake = Fake::new();
+    let local = Local::at(&fake.socket());
+    let path = FilePath::new("orbit-dev", "demo", "/etc/mask").expect("a validated path");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let response = concat!(
+        "HTTP/1.0 200 OK\r\nX-Incus-type: symlink\r\n",
+        "X-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0777\r\n",
+        "Content-Length: 9\r\n\r\n/dev/null"
+    );
+    fake.file_exchange(
+        "GET /1.0/instances/demo/files?project=orbit-dev&path=%2Fetc%2Fmask HTTP/1.0",
+        &[],
+        b"",
+        b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+    );
+    fake.file_exchange(
+        "POST /1.0/instances/demo/files?project=orbit-dev&path=%2Fetc%2Fmask HTTP/1.0",
+        &["X-Incus-type: symlink", "Content-Length: 9"],
+        b"/dev/null",
+        b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+    );
+    fake.file_exchange(
+        "HEAD /1.0/instances/demo/files?project=orbit-dev&path=%2Fetc%2Fmask HTTP/1.0",
+        &[],
+        b"",
+        response
+            .split_once("/dev/null")
+            .expect("headers and body")
+            .0
+            .as_bytes(),
+    );
+    fake.file_exchange(
+        "GET /1.0/instances/demo/files?project=orbit-dev&path=%2Fetc%2Fmask HTTP/1.0",
+        &[],
+        b"",
+        response.as_bytes(),
+    );
+    assert_eq!(
+        local.read_symlink(path, deadline).expect("missing link"),
+        None
+    );
+    local
+        .make_symlink(path, "/dev/null", deadline)
+        .expect("create link");
+    let info = local
+        .stat_file(path, deadline)
+        .expect("stat link")
+        .expect("link exists");
+    assert_eq!(info.kind, FileKind::Symlink);
+    assert_eq!(
+        local
+            .read_symlink(path, deadline)
+            .expect("read link")
+            .as_deref(),
+        Some("/dev/null")
+    );
+    fake.assert_file_exchanges_finished();
+}
+
+#[test]
+fn a_link_read_refuses_a_regular_file_or_a_short_reply() {
+    use crate::{fake::Fake, FilePath};
+
+    let fake = Fake::new();
+    let local = Local::at(&fake.socket());
+    let path = FilePath::new("default", "demo", "/mask").expect("a validated path");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for kind in ["file", "symlink"] {
+        let response = format!(
+            "HTTP/1.0 200 OK\r\nX-Incus-type: {kind}\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0777\r\nContent-Length: 9\r\n\r\n/dev"
+        );
+        fake.file_exchange(
+            "GET /1.0/instances/demo/files?project=default&path=%2Fmask HTTP/1.0",
+            &[],
+            b"",
+            response.as_bytes(),
+        );
+        assert!(local.read_symlink(path, deadline).is_err(), "{kind}");
+    }
+    fake.assert_file_exchanges_finished();
+}
+
+#[test]
+fn recursive_deletion_asks_incus_to_remove_the_whole_tree() {
+    use crate::{fake::Fake, FilePath};
+
+    let fake = Fake::new();
+    let local = Local::at(&fake.socket());
+    let path = FilePath::new("default", "demo", "/var/state").expect("a validated path");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for status in ["200 OK", "404 Not Found"] {
+        let reply = format!("HTTP/1.0 {status}\r\nContent-Length: 0\r\n\r\n");
+        fake.file_exchange(
+            "DELETE /1.0/instances/demo/files?project=default&path=%2Fvar%2Fstate HTTP/1.0",
+            &["X-Incus-force: true"],
+            b"",
+            reply.as_bytes(),
+        );
+    }
+    assert!(local.delete_tree(path, deadline).expect("remove tree"));
+    assert!(!local
+        .delete_tree(path, deadline)
+        .expect("tree already absent"));
+    fake.assert_file_exchanges_finished();
+}
