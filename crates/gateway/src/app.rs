@@ -152,26 +152,11 @@ pub fn serve(config: Config) -> ApplicationBuilder {
         .booted(async |app| {
             check_key()?;
             migrate().await?;
-            let backfilled = crate::db::node_settings::backfill_role_settings().await?;
-            if backfilled > 0 {
-                tracing::info!(
-                    nodes = backfilled,
-                    "backfilled node role settings from node.add"
-                );
-            }
             let rotated = crate::db::secrets::reencrypt().await?;
             if rotated > 0 {
                 tracing::info!(
                     values = rotated,
                     "encrypted secrets again with the current APP_KEY"
-                );
-            }
-            let confined = crate::operations::process_environment::confine_stored().await?;
-            if confined != Default::default() {
-                tracing::warn!(
-                    processes = confined.processes,
-                    project_processes = confined.project_processes,
-                    "cleared stored environment files outside the Instance workspace"
                 );
             }
             let state = app.resolve::<AppState>().await?;
@@ -410,6 +395,136 @@ mod tests {
         // SQLite header bytes 18 and 19 are 2 in WAL mode.
         let header = std::fs::read(&path).unwrap();
         assert_eq!(&header[18..20], &[2, 2]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The schema as SQLite reports it: each column with its type, `NOT NULL`, default and key, each foreign key, and
+    /// each index and trigger with its SQL.
+    async fn schema() -> String {
+        crate::db::sql(
+            "SELECT group_concat(line, char(10)) FROM (
+                SELECT m.name || '.' || p.name || ' ' || p.type || ' ' || p.\"notnull\" || ' '
+                    || ifnull(p.dflt_value, '-') || ' ' || p.pk AS line
+                FROM sqlite_master m, pragma_table_xinfo(m.name) p
+                WHERE m.type = 'table' AND m.name <> 'migrations'
+                UNION ALL
+                SELECT m.name || ' fk ' || f.\"from\" || ' -> ' || f.\"table\" || '.' || ifnull(f.\"to\", '-') || ' '
+                    || f.on_update || ' ' || f.on_delete
+                FROM sqlite_master m, pragma_foreign_key_list(m.name) f
+                WHERE m.type = 'table'
+                UNION ALL
+                SELECT type || ' ' || name || ' ' || ifnull(sql, '-') FROM sqlite_master
+                WHERE type IN ('index', 'trigger')
+                ORDER BY 1
+            )",
+        )
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    /// The earlier migration chain's names, as the schema migration lists them.
+    fn earlier() -> Vec<&'static str> {
+        let source = include_str!("../database/migrations/2026_12_07_000000_schema.rs");
+        let list = source
+            .split("const EARLIER: &[&str] = &[")
+            .nth(1)
+            .and_then(|rest| rest.split("];").next())
+            .unwrap();
+        list.split('"').skip(1).step_by(2).collect()
+    }
+
+    /// As the earlier chain left a database: its extra column and its migration records in place of the schema's.
+    async fn as_the_earlier_chain_left_it(names: &[&str]) {
+        for statement in [
+            "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0",
+            "DELETE FROM migrations",
+        ] {
+            crate::db::sql(statement)
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+        }
+        for name in names {
+            crate::db::sql("INSERT INTO migrations (migration, batch) VALUES (?1, 1)")
+                .unwrap()
+                .bind(*name)
+                .statement()
+                .await
+                .unwrap();
+        }
+    }
+
+    fn scratch(name: &str) -> (std::path::PathBuf, Application) {
+        let dir = std::env::temp_dir().join(format!("orbit-gateway-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = configure(
+            "127.0.0.1:8080",
+            Env::from_iter([(
+                "APP_KEY",
+                laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
+            )]),
+            sqlite(dir.join("gateway.db").to_str().unwrap()),
+        )
+        .create();
+        (dir, app)
+    }
+
+    /// A database every earlier migration ran on is taken as the schema: it keeps its rows, loses the column nothing
+    /// reads, and records only the schema migration.
+    #[test]
+    fn a_database_the_earlier_chain_built_is_adopted() {
+        let (dir, app) = scratch("adopt");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            let fresh = schema().await;
+            let names = earlier();
+            assert_eq!(names.len(), 40);
+            as_the_earlier_chain_left_it(&names).await;
+            crate::db::sql(
+                "INSERT INTO nodes (name, host, created_at) VALUES ('n1', '10.0.0.1', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            assert_ne!(schema().await, fresh);
+
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+            let ran: String = crate::db::sql("SELECT group_concat(migration) FROM migrations")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ran, "2026_12_07_000000_schema");
+            let nodes: i64 = crate::db::sql("SELECT COUNT(*) FROM nodes")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(nodes, 1);
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A database only part of the earlier chain ran on lacks part of the schema: the Gateway refuses to start on it.
+    #[test]
+    fn a_database_the_earlier_chain_left_unfinished_is_refused() {
+        let (dir, app) = scratch("unfinished");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            let names = earlier();
+            as_the_earlier_chain_left_it(&names[..names.len() - 1]).await;
+            let err = migrate().await.unwrap_err().to_string();
+            assert!(err.contains("ran 39 of the 40 earlier migrations"), "{err}");
+        }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

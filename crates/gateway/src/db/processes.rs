@@ -229,50 +229,6 @@ pub async fn set_planned(p: &Process, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
-/// Removes, in the caller's transaction, the development-server environment an earlier plan stored in each Instance
-/// Process spec ([`crate::presets::remove_stored_projection`]), and forgets the projection each changed Process's unit
-/// was rendered with, so its next wake, start or restart renders it with the Instance's current domain. Answers how
-/// many Processes changed.
-pub async fn remove_stored_projections_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
-) -> Result<usize> {
-    let rows = tx
-        .query(
-            "SELECT p.id, p.spec, d.spec FROM processes p
-             LEFT JOIN project_processes d ON d.id = p.project_process_id
-             WHERE p.instance_id IS NOT NULL",
-        )
-        .select()
-        .await?;
-    let object = |encrypted: &str| -> Result<Map<String, Value>> {
-        match serde_json::from_str(&laravel::crypt::decrypt_string(encrypted)?) {
-            Ok(Value::Object(map)) => Ok(map),
-            _ => Err(laravel::Error::msg("a stored spec holds no JSON object")),
-        }
-    };
-    let mut changed = 0;
-    for row in rows {
-        let id: i64 = row.try_get(0)?;
-        let mut spec = object(&row.try_get::<String>(1)?)?;
-        let definition = row
-            .try_get::<Option<String>>(2)?
-            .as_deref()
-            .map(object)
-            .transpose()?;
-        if !crate::presets::remove_stored_projection(&mut spec, definition.as_ref()) {
-            continue;
-        }
-        let encrypted = laravel::crypt::encrypt_string(&Value::Object(spec).to_string())?;
-        tx.query("UPDATE processes SET spec = ?2, rendered_projection = NULL WHERE id = ?1")
-            .bind(id)
-            .bind(encrypted)
-            .update()
-            .await?;
-        changed += 1;
-    }
-    Ok(changed)
-}
-
 /// Records the development-server projection Process `id`'s unit was rendered with (`None`: none).
 pub async fn set_rendered_projection(id: i64, projection: Option<&str>) -> Result<()> {
     sql("UPDATE processes SET rendered_projection = ?2 WHERE id = ?1")?

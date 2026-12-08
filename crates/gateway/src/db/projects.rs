@@ -262,16 +262,6 @@ pub async fn list_project_processes(
     .collect()
 }
 
-/// Every Project process of every Project, in id order.
-pub async fn all_project_processes() -> Result<Vec<ProjectProcess>> {
-    sql("SELECT id, project_id, name, environments, spec FROM project_processes ORDER BY id")?
-        .select()
-        .await?
-        .iter()
-        .map(process_row)
-        .collect()
-}
-
 /// Inserts the project process, or replaces the one with the same id.
 pub async fn save_project_process(d: &ProjectProcess, now: DateTime<Utc>) -> Result<()> {
     sql("INSERT INTO project_processes (id, project_id, name, environments, spec, created_at, updated_at)

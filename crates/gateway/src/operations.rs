@@ -306,7 +306,6 @@ pub(crate) fn step_order_id(kind: &str, step: &str) -> String {
     order_id(kind, Some(step))
 }
 
-pub mod process_environment;
 pub mod processes;
 
 /// Records a running Operation and spawns `job` for it.

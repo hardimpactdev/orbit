@@ -176,24 +176,6 @@ impl Column {
     }
 }
 
-/// The encrypt-secrets migration, which a test runs by hand on plain rows.
-#[cfg(test)]
-#[expect(
-    clippy::duplicate_mod,
-    reason = "migrations! embeds the file too; the test runs it by hand on plain rows"
-)]
-#[path = "../../database/migrations/2026_12_07_000001_encrypt_secrets.rs"]
-mod encrypt_migration;
-
-/// The migration that encrypts setup step commands, which a test runs by hand on plain rows.
-#[cfg(test)]
-#[expect(
-    clippy::duplicate_mod,
-    reason = "migrations! embeds the file too; the test runs it by hand on plain rows"
-)]
-#[path = "../../database/migrations/2026_12_07_061500_encrypt_setup_step_commands.rs"]
-mod setup_step_migration;
-
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -204,8 +186,6 @@ mod tests {
 
     use super::*;
     use crate::db::{self, databases as ddb, instances as idb, processes as pdb, projects};
-
-    use super::{encrypt_migration, setup_step_migration};
 
     /// Each secret column with a distinct plain value, written through the Gateway's own code.
     const PLAIN: [&str; 6] = [
@@ -373,33 +353,6 @@ mod tests {
         assert_eq!(read_back().await, PLAIN);
     }
 
-    #[laravel::test(app = crate::app::testing)]
-    async fn the_migration_encrypts_plain_rows() {
-        write_secrets().await;
-        // Put the rows back to plain text, as the baseline stored them.
-        let plain = read_back().await;
-        for (i, column) in TEXT.iter().chain(&JSON).enumerate() {
-            let text = if i < TEXT.len() {
-                plain[i].clone()
-            } else {
-                json!({"command": ["x"], "environment": {"API_KEY": plain[i]}}).to_string()
-            };
-            sql(column.update)
-                .unwrap()
-                .bind(1_i64)
-                .bind(text)
-                .update()
-                .await
-                .unwrap();
-        }
-        assert!(stored().await.iter().any(|v| v.contains(PLAIN[0])));
-        laravel::db::transaction(async |tx| encrypt_migration::migrate(tx).await)
-            .await
-            .unwrap();
-        assert_no_plaintext(&stored().await);
-        assert_eq!(read_back().await, PLAIN);
-    }
-
     fn github_identity() -> db::github::Identity {
         db::github::Identity {
             app_id: 7,
@@ -554,42 +507,6 @@ mod tests {
             );
         }));
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The setup steps' plain commands, as earlier Gateways stored them, are encrypted by their migration.
-    #[laravel::test(app = crate::app::testing)]
-    async fn the_migration_encrypts_plain_setup_step_commands() {
-        let p = crate::db::instances::tests::project("shop").await;
-        let steps = vec![crate::db::instances::SetupStep {
-            name: "seed".into(),
-            command: "php artisan db:seed --token=plain-step-secret".into(),
-            timeout_seconds: 10,
-            inputs: Vec::new(),
-        }];
-        crate::db::instances::save_setup_steps(p, &steps)
-            .await
-            .unwrap();
-        sql("UPDATE project_setup_steps SET command = ?1")
-            .unwrap()
-            .bind(steps[0].command.clone())
-            .update()
-            .await
-            .unwrap();
-        let raw = || async {
-            sql("SELECT command FROM project_setup_steps")
-                .unwrap()
-                .select()
-                .await
-                .unwrap()[0]
-                .try_get::<String>(0)
-                .unwrap()
-        };
-        assert!(raw().await.contains("plain-step-secret"));
-        laravel::db::transaction(async |tx| setup_step_migration::migrate(tx).await)
-            .await
-            .unwrap();
-        assert!(!raw().await.contains("plain-step-secret"));
-        assert_eq!(crate::db::instances::setup_steps(p).await.unwrap(), steps);
     }
 
     /// The Schedule and step tables' secrets move to a new key too.

@@ -253,9 +253,9 @@ Update past `ed9bcf9` with these in mind:
    and Incus/ZFS settings. Sabre and Shark were enrolled at `758fe8b` with `http_port: 8480` and `https_port: 8443` in `node.add`
    and `/etc/orbit-omega/agent.env` (no `role-settings.json`). Upgrade in this order so neither node reverts to `:80`/`:443`:
    1. **Upgrade the standing Gateway first** to a commit at or after `a886d4e` (`V=$(~/omega-standing/bin/stage) && ~/omega-standing/bin/update "$V"`).
-      Migration `2026_12_08_000000_backfill_node_role_settings` (and startup backfill for any unbackfilled node) populates Sabre
-      and Shark's `nodes.settings` from their stored `node.add` inputs (`{"caddy_http_port":8480,"caddy_https_port":8443}`),
-      keeping firewall protection on `8480`/`8443` and delivering `8480`/`8443` on `node:converge`.
+      Migration `2026_12_08_000000_backfill_node_role_settings` populated Sabre and Shark's `nodes.settings` from their
+      stored `node.add` inputs (`{"caddy_http_port":8480,"caddy_https_port":8443}`). The standing database ran it; item 7
+      removed it with the rest of the earlier chain.
    2. **Stage and restart the new `orbit-agent` on Sabre and Shark.** On first startup with `role-settings.json` absent, the
       agent seeds `/var/lib/orbit-omega/agent/role-settings.json` once from the `ORBIT_*` variables in
       `/etc/orbit-omega/agent.env` (omitting values equal to Orbit defaults), preserving `8480`/`8443` immediately across the
@@ -269,3 +269,14 @@ Update past `ed9bcf9` with these in mind:
    (see "Update"): stage the Gateway, then update each agent with `node:converge` right after. An agent ignores an order
    field it does not know, so an older agent still runs the converge that updates it; fields that shape a unit, a path or
    network access stay strict, and such an order fails on an older agent until its update.
+7. **One schema migration (Wave 1C).** The 40 earlier migrations are now one, `2026_12_07_000000_schema`, which builds
+   the whole schema. The one-time fix-ups that ran at startup are gone: the `nodes.settings` backfill from `node.add`,
+   the clearing of stored `environment_file` values outside the workspace, and the removal of stored dev-server
+   projections. On a database every earlier migration ran on, as the standing one has, the schema migration takes the
+   database as it is: it drops `nodes.settings_backfilled`, the one column nothing reads, deletes the 40 earlier records
+   from `migrations`, and records itself. Rows stay as they are. No manual step is needed: `update` backs the database up
+   first and restores it when the new Gateway does not come up healthy. A database that ran only some earlier
+   migrations is refused with `the database ran N of the 40 earlier migrations`. Start the Gateway once at `52fe21a` to
+   finish them, then update. Tested on a read-only copy of the standing `gateway.db` (3 nodes, 32 Operations, 59
+   Activities): after adoption, its schema is the same as a fresh database's, and `integrity_check` and
+   `foreign_key_check` pass.

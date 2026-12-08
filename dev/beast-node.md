@@ -49,7 +49,7 @@ Run on Beast as `nckrtl` (only the `/opt/orbit-omega-agent` stage uses `sudo`):
      || printf 'ORBIT_SSH_KEY_DIR=%s/omega-standing/etc/ssh\n' "$HOME" >> "$HOME/omega-standing/etc/gateway.env"
    ```
 
-2. **Stage and update the standing Gateway** to `main` (includes migrations `2026_12_07_980000_node_role_settings` and `2026_12_08_000000_backfill_node_role_settings`, which backfill Sabre and Shark's `8480`/`8443` Caddy ports from their stored `node.add` inputs before Beast is enrolled, plus the `settings` API):
+2. **Stage and update the standing Gateway** to `main` (the standing database already holds Sabre and Shark's `8480`/`8443` Caddy ports in `nodes.settings`, and the `settings` API sets them):
 
    ```sh
    V=$(~/omega-standing/bin/stage)
