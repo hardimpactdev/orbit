@@ -99,8 +99,15 @@ impl<N: Netfilter> Firewall<N> {
     /// # Errors
     ///
     /// The input's codes ([`rules::rule_input`]), admission's ([`rules::admit`]), and those of [`Firewall::converge`].
+    /// `firewall.allow_unavailable` when an external firewall owns inbound access.
     pub fn ensure(&self, action: Verdict, params: &Value) -> Result<Value, Failure> {
         let rule = rules::rule_input(action, params)?;
+        if action == Verdict::Allow && self.policy.mode == policy::PolicyMode::Coexist {
+            return Err(Failure::new(
+                "firewall.allow_unavailable",
+                "the external firewall controls inbound access on this node",
+            ));
+        }
         let _guard = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

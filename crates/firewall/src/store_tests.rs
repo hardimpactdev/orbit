@@ -97,9 +97,34 @@ fn comments(kernel: &Kernel, chain: &str) -> Vec<String> {
 }
 
 #[test]
-fn allow_then_deny_loads_the_table_in_orbits_order_and_a_repeat_changes_nothing() {
+fn a_shared_host_refuses_allows_without_changing_the_table_or_file() {
     let kernel = Kernel::default();
     let fw = firewall(&kernel);
+    fw.ensure(Verdict::Deny, &smtp(1)).unwrap();
+    let before = fs::read(fw.dir.join(RULES_FILE)).unwrap();
+
+    let error = fw
+        .ensure(
+            Verdict::Allow,
+            &json!({"id": 2, "port": "2525", "protocol": "tcp", "source": "any"}),
+        )
+        .unwrap_err();
+
+    assert_eq!(error.code, "firewall.allow_unavailable");
+    assert_eq!(fs::read(fw.dir.join(RULES_FILE)).unwrap(), before);
+    assert_eq!(kernel.replaces.get(), 1);
+    let removed = fw
+        .remove(&json!({"port": "25", "protocol": "tcp", "source": "any"}))
+        .unwrap();
+    assert_eq!(removed["removed"], true);
+    assert!(kernel.tables.borrow().is_empty());
+    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn allow_and_deny_load_in_orbits_order_on_a_default_drop_node() {
+    let kernel = Kernel::default();
+    let fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
     let out = fw.ensure(Verdict::Deny, &smtp(1)).unwrap();
     assert_eq!(
         out,
@@ -112,20 +137,35 @@ fn allow_then_deny_loads_the_table_in_orbits_order_and_a_repeat_changes_nothing(
         )
         .unwrap();
     assert_eq!(out["changed"], true);
+    let err = fw.ensure(Verdict::Allow, &smtp(3)).unwrap_err();
+    assert_eq!(err.code, "firewall.rule_conflict");
     // The narrower allow sits above the broader deny, though it came later.
-    assert_eq!(
-        comments(&kernel, "input"),
-        [
-            "floor:loopback",
-            "floor:established",
-            "orbit:rule-2",
-            "orbit:rule-1"
-        ]
-    );
-    assert_eq!(
-        comments(&kernel, "forward"),
-        ["floor:established", "orbit:rule-2", "orbit:rule-1"]
-    );
+    let tables = kernel.tables.borrow();
+    for chain in &tables[0].chains {
+        assert!(chain.base.is_some_and(|(_, _, default_drop)| default_drop));
+        let rules: Vec<_> = tables[0]
+            .rules
+            .iter()
+            .filter(|rule| rule.chain == chain.name && rule.comment.starts_with("orbit:rule-"))
+            .map(|rule| (rule.comment.as_str(), rule.exprs.last()))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                (
+                    "orbit:rule-2",
+                    Some(&Expr::Verdict(crate::nft::Verdict::Accept))
+                ),
+                (
+                    "orbit:rule-1",
+                    Some(&Expr::Verdict(crate::nft::Verdict::Drop))
+                ),
+            ],
+            "{}",
+            chain.name
+        );
+    }
+    drop(tables);
     assert_eq!(kernel.replaces.get(), 2);
     let out = fw.ensure(Verdict::Deny, &smtp(1)).unwrap();
     assert_eq!(out["changed"], false, "a repeat loads nothing");
@@ -151,8 +191,6 @@ fn a_refused_rule_changes_neither_the_table_nor_the_file() {
     let fw = firewall(&kernel);
     fw.ensure(Verdict::Deny, &smtp(1)).unwrap();
     let before = fs::read(fw.dir.join(RULES_FILE)).unwrap();
-    let err = fw.ensure(Verdict::Allow, &smtp(2)).unwrap_err();
-    assert_eq!(err.code, "firewall.rule_conflict");
     kernel.refuse.set(true);
     let err = fw
         .ensure(
@@ -172,7 +210,7 @@ fn remove_takes_one_rule_and_the_last_takes_the_table() {
     let fw = firewall(&kernel);
     fw.ensure(Verdict::Deny, &smtp(1)).unwrap();
     fw.ensure(
-        Verdict::Allow,
+        Verdict::Deny,
         &json!({"id": 2, "port": "443", "protocol": "any", "source": "10.0.0.0/8"}),
     )
     .unwrap();
@@ -213,11 +251,11 @@ fn restore_loads_the_file_and_touches_nothing_without_one() {
 #[test]
 fn list_shows_the_rules_in_order_and_whether_the_table_matches() {
     let kernel = Kernel::default();
-    let fw = firewall(&kernel);
+    let fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
     let out = fw.list().unwrap();
     assert_eq!(
         out,
-        json!({"table": "orbit_firewall", "present": false, "in_sync": true, "rules": [], "live": []})
+        json!({"table": "orbit_firewall", "present": false, "in_sync": false, "rules": [], "live": []})
     );
     fw.ensure(Verdict::Deny, &smtp(1)).unwrap();
     fw.ensure(
