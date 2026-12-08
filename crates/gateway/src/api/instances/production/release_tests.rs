@@ -511,3 +511,210 @@ async fn a_clone_records_the_production_schedules(app: Application) {
     assert_eq!(recorded[0].name, "report");
     assert_eq!(recorded[0].status, sdb::status::ACTIVE);
 }
+
+/// `restart_on_deploy` is accepted on Project processes (including production), kept through
+/// planning, accepted on `process:create` and `process:update`, omitted from agent `process.create`
+/// params, and honored by production `env:sync` (skipping `restart_on_deploy: false`).
+#[laravel::test(app = release_agent)]
+async fn restart_on_deploy_opt_out_reaches_production_env_sync(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes(&agent).await;
+    let id = production(true).await;
+    let project_id = idb::get(id).await.unwrap().unwrap().project_id;
+    let project = db::projects::list_projects(None, None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == project_id)
+        .unwrap();
+
+    // 1. Project process create & update accept restart_on_deploy for production.
+    let (st, created_def) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/projects/{}/processes", project.slug),
+        Some(json!({
+            "name": "worker",
+            "environments": ["production"],
+            "spec": {
+                "runtime": "systemd",
+                "command": ["/usr/bin/php", "artisan", "queue:work"],
+                "restart_on_deploy": false,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_def}");
+    assert_eq!(created_def["data"]["spec"]["restart_on_deploy"], false);
+    let def_id = created_def["data"]["id"].as_str().unwrap();
+
+    let (st, updated_def) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/projects/{}/processes/{def_id}", project.slug),
+        Some(json!({
+            "name": "worker",
+            "environments": ["production"],
+            "spec": { "restart_on_deploy": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated_def}");
+    assert_eq!(updated_def["data"]["spec"]["restart_on_deploy"], true);
+
+    let (st, updated_def) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/projects/{}/processes/{def_id}", project.slug),
+        Some(json!({
+            "name": "worker",
+            "environments": ["production"],
+            "spec": { "restart_on_deploy": false }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated_def}");
+
+    // Planning preserves restart_on_deploy=false on the planned Process spec.
+    let defs = db::projects::list_project_processes(project_id, None, 100)
+        .await
+        .unwrap();
+    let planned = crate::operations::processes::plan(
+        &defs,
+        crate::operations::processes::InstanceRole::Production,
+        "/srv/workspace",
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(planned.len(), 1);
+    assert_eq!(
+        planned[0].spec.get("restart_on_deploy"),
+        Some(&json!(false))
+    );
+
+    // 2. process:create accepts restart_on_deploy=false, stores it, and omits it from agent params.
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/processes",
+        Some(json!({
+            "target_type": "instance",
+            "target_id": id,
+            "name": "sticky",
+            "runtime": "systemd",
+            "command": ["/bin/sleep", "60"],
+            "restart_on_deploy": false,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let sticky_id = res["data"]["input"]["process"].as_i64().unwrap();
+    let sticky = pdb::get_process(sticky_id).await.unwrap().unwrap();
+    assert_eq!(sticky.spec.get("restart_on_deploy"), Some(&json!(false)));
+
+    let create_run = agent
+        .runs()
+        .into_iter()
+        .rfind(|r| r.kind == action::PROCESS_CREATE)
+        .unwrap();
+    assert!(
+        create_run.params.get("restart_on_deploy").is_none(),
+        "agent CreateInput rejects unknown fields: {:?}",
+        create_run.params
+    );
+
+    // Second running process without opt-out (defaults to restarting on deploy/sync).
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/processes",
+        Some(json!({
+            "target_type": "instance",
+            "target_id": id,
+            "name": "restarts",
+            "runtime": "systemd",
+            "command": ["/bin/sleep", "60"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let restarts_id = res["data"]["input"]["process"].as_i64().unwrap();
+
+    // Non-boolean restart_on_deploy is refused with 422.
+    let (st, bad) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/processes/{sticky_id}"),
+        Some(json!({"restart_on_deploy": "no"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+
+    // 3. env:sync restarts only the Process without restart_on_deploy=false.
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/environment/sync"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let sync_run = agent
+        .runs()
+        .into_iter()
+        .rfind(|r| r.kind == action::INSTANCE_RELEASE_ENVIRONMENT)
+        .unwrap();
+    assert_eq!(
+        sync_run.params["restart"],
+        json!([{"process_id": restarts_id, "name": "restarts"}]),
+        "env:sync must skip restart_on_deploy=false: {:?}",
+        sync_run.params
+    );
+
+    // 4. process:update can toggle restart_on_deploy back to true, then env:sync includes both.
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/processes/{sticky_id}"),
+        Some(json!({"restart_on_deploy": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let sticky = pdb::get_process(sticky_id).await.unwrap().unwrap();
+    assert_eq!(sticky.spec.get("restart_on_deploy"), Some(&json!(true)));
+
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/environment/sync"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let sync_run = agent
+        .runs()
+        .into_iter()
+        .rfind(|r| r.kind == action::INSTANCE_RELEASE_ENVIRONMENT)
+        .unwrap();
+    assert_eq!(
+        sync_run.params["restart"],
+        json!([
+            {"process_id": sticky_id, "name": "sticky"},
+            {"process_id": restarts_id, "name": "restarts"}
+        ]),
+        "after toggling restart_on_deploy=true, env:sync restarts both: {:?}",
+        sync_run.params
+    );
+}

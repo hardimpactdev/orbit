@@ -27,11 +27,12 @@ A Process uses either `systemd` or `docker`:
 
 | Runtime | Required | Optional | Default working directory |
 | --- | --- | --- | --- |
-| `systemd` | `name`, `command` (1–64 arguments, max 4,096 bytes each; absolute path on a node, or absolute path / bare program name in an Instance) | `working_directory`, `environment`, `restart_policy`, `required_mount_paths`, `user` (node only), `tool` (node only), `start` | Instance application directory, or selected node account home (`~`) |
-| `docker` | `name`, `image` (pinned as `repository@sha256:<64 lowercase hex>`) | `environment`, `ports`, `volumes`, `restart_policy`, `health_check`, `start` | The image's own `WORKDIR` and command |
+| `systemd` | `name`, `command` (1–64 arguments, max 4,096 bytes each; absolute path on a node, or absolute path / bare program name in an Instance) | `working_directory`, `environment`, `restart_policy`, `restart_on_deploy`, `required_mount_paths`, `user` (node only), `tool` (node only), `start` | Instance application directory, or selected node account home (`~`) |
+| `docker` | `name`, `image` (pinned as `repository@sha256:<64 lowercase hex>`) | `environment`, `ports`, `volumes`, `restart_policy`, `restart_on_deploy`, `health_check`, `start` | The image's own `WORKDIR` and command |
 
 - **Names and ownership:** Systemd units are named `orbit-process-<id>-<name>.service` and carry `X-Orbit-Process-ID=<id>`. Docker containers are named `orbit-process-<id>-<name>` and carry `orbit.managed=true`, `orbit.container.kind=process`, `orbit.process.id=<id>`, and `orbit.process.spec=<sha256>` labels. `orbit-agent` verifies these ownership markers before replacing, controlling, or removing any unit or container. A container with the same name that Orbit did not create is never replaced (`process.name_collision`).
 - **`restart_policy`:** `systemd` accepts `never`, `on-failure`, `always` (default), or `unless-stopped`. `docker` accepts `never` (Docker `no`), `always`, or `unless-stopped` (default). On an `app-dev` node, a Docker Process's `always` becomes `unless-stopped`, so a Process you stopped stays down after a reboot.
+- **`restart_on_deploy`:** Boolean (default `true`). Set to `false` on a Process or Project process to skip cycling it during production [`env:sync`](/api/env/sync).
 - **`required_mount_paths`:** Up to 64 unique canonical absolute paths on a `systemd` Process, rendered as `RequiresMountsFor=` in the unit file.
 - **`ports` and `volumes` (`docker`):** Up to 100 TCP port mappings in `[host_ip:]host_port:container_port[/tcp]` form (defaulting `host_ip` to `127.0.0.1` so ports are never exposed on all interfaces by accident) and up to 100 `{source, target, read_only}` volumes (an absolute `source` is a bind mount; a name is a named Docker volume).
 - **`start`:** Defaults to `true` on create. Pass `start: false` to install a Process stopped.

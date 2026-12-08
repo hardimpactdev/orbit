@@ -33,6 +33,7 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation.fai
 | `volumes` | no | `docker` only: up to 100 `{source, target, read_only}` mounts (absolute `source` for a bind mount, or a volume name; absolute `target`). |
 | `health_check` | no | `docker` only: `{command: string[] (1 to 64 args; first argument must be an absolute path or bare program name), timeout_seconds?: 1 to 120}`. |
 | `restart_policy` | no | `never`, `on-failure` (`systemd` only), `always` (default for `systemd`), or `unless-stopped`. |
+| `restart_on_deploy` | no | Boolean (default `true`). Set to `false` to opt out of cycling the Process during production [`env:sync`](/api/env/sync). |
 | `required_mount_paths` | no | `systemd` only: up to 64 unique canonical absolute paths the unit waits for (`RequiresMountsFor`). |
 | `user` | no | `systemd` on a node only: existing non-root account the unit runs as (defaults to the agent's account). Refused for an Instance (runs as `www-data`) and for `docker`. |
 | `start` | no | `true` (default) starts and enables the Process. `false` installs it stopped and disabled. |

@@ -65,6 +65,18 @@ fn pending() -> Value {
 }
 
 /// The Process spec members the agent's `process.create` takes.
+const AGENT_SPEC_KEYS: &[&str] = &[
+    "command",
+    "working_directory",
+    "environment",
+    "restart_policy",
+    "required_mount_paths",
+    "user",
+    "environment_file",
+];
+
+/// The Process spec members the Gateway keeps on a systemd Process (from `process:create`,
+/// `process:update`, and Project process planning).
 pub const SPEC_KEYS: &[&str] = &[
     "command",
     "working_directory",
@@ -73,6 +85,7 @@ pub const SPEC_KEYS: &[&str] = &[
     "required_mount_paths",
     "user",
     "environment_file",
+    "restart_on_deploy",
 ];
 
 pub const RUNNING: &str = "running";
@@ -105,7 +118,7 @@ pub fn create_params(p: &Process, start: bool) -> Value {
     params.insert("process_id".into(), json!(p.id));
     params.insert("name".into(), json!(p.name));
     params.insert("start".into(), json!(start));
-    for key in SPEC_KEYS {
+    for key in AGENT_SPEC_KEYS {
         if let Some(v) = p.spec.get(*key).filter(|v| !v.is_null()) {
             params.insert((*key).into(), v.clone());
         }
@@ -840,7 +853,8 @@ mod tests {
         assert_eq!(
             Value::Object(planned[0].spec.clone()),
             json!({"command": ["php", "artisan", "queue:work"], "environment": {"A": "x"},
-                   "environment_file": "/srv/workspace/.env", "working_directory": "/srv/workspace"})
+                   "environment_file": "/srv/workspace/.env", "restart_on_deploy": true,
+                   "working_directory": "/srv/workspace"})
         );
         assert_eq!(
             planned[1].spec["working_directory"],

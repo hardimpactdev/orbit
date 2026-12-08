@@ -605,7 +605,6 @@ fn validate_spec(
     }
 
     for key in [
-        "restart_on_deploy",
         "environment_file",
         "required_mount_paths",
         "preset",
@@ -858,7 +857,7 @@ mod tests {
         assert!(
             check(
                 &["production"],
-                json!({"runtime": "systemd", "command": ["/usr/bin/php", "artisan", "queue:work"]})
+                json!({"runtime": "systemd", "command": ["/usr/bin/php", "artisan", "queue:work"], "restart_on_deploy": false})
             )
             .is_empty()
         );
@@ -919,7 +918,7 @@ mod tests {
             ),
             (
                 &["production"],
-                json!({"runtime": "systemd", "command": ["/x"], "restart_on_deploy": true}),
+                json!({"runtime": "systemd", "command": ["/x"], "restart_on_deploy": "yes"}),
             ),
             (
                 &["production"],

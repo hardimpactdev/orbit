@@ -56,6 +56,7 @@ const BODY_KEYS: &[&str] = &[
     "ports",
     "volumes",
     "restart_policy",
+    "restart_on_deploy",
     "required_mount_paths",
     "user",
     "start",
@@ -369,6 +370,12 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
             "restart_policy",
             "must be never, on-failure, always or unless-stopped",
         );
+    }
+    if body
+        .get("restart_on_deploy")
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+    {
+        e.add("restart_on_deploy", "must be true or false");
     }
     if let Some(v) = body.get("required_mount_paths") {
         check_mount_paths(&mut e, "required_mount_paths", v);

@@ -3164,6 +3164,14 @@
                     "default": "always",
                     "description": "systemd `restart_policy` (`unless-stopped` behaves like `always`)."
                   },
+                  "restart_on_deploy": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "default": true,
+                    "description": "Whether production `env:sync` cycles this Process when running (`false` opts out)."
+                  },
                   "tool": {
                     "oneOf": [
                       {
@@ -3663,6 +3671,13 @@
                       "null"
                     ],
                     "description": "systemd: never, on-failure, always or unless-stopped. docker: no, always or unless-stopped."
+                  },
+                  "restart_on_deploy": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Whether production `env:sync` cycles this Process when running (`false` opts out; `null` restores the default `true`)."
                   },
                   "required_mount_paths": {
                     "type": "array",
@@ -13897,7 +13912,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether restart_on_deploy is enabled (supported only by development-only `systemd` processes)."
+            "description": "Whether production `env:sync` cycles this Process when running (defaults to `true`; `false` opts out)."
           },
           "environment_file": {
             "type": [

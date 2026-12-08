@@ -16,6 +16,7 @@ pub const SPEC_KEYS: &[&str] = &[
     "ports",
     "volumes",
     "restart_policy",
+    "restart_on_deploy",
     "health_check",
 ];
 
@@ -155,6 +156,12 @@ pub fn check(e: &mut Errors, spec: &Map<String, Value>) {
             "restart_policy",
             "must be never, always or unless-stopped for docker",
         );
+    }
+    if spec
+        .get("restart_on_deploy")
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+    {
+        e.add("restart_on_deploy", "must be true or false");
     }
     if let Some(h) = spec.get("health_check").filter(|v| !v.is_null()) {
         let valid = serde_json::from_value::<orbit_proto::HealthCheck>(h.clone())
