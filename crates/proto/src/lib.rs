@@ -194,6 +194,18 @@ pub mod release_limits {
     }
 }
 
+/// The limits of every step list: a Project's setup, teardown and dev deploy steps and a production Instance's deploy
+/// steps. The Gateway refuses a list past them; the agent refuses an order past them and holds one run of a list to the
+/// total.
+pub mod step_limits {
+    /// The longest one step runs, in seconds.
+    pub const MAX_TIMEOUT_SECONDS: u64 = 900;
+    /// The longest a whole list runs, in seconds: the sum of its steps' timeouts.
+    pub const MAX_TOTAL_SECONDS: u64 = 3600;
+    /// The most steps a list holds.
+    pub const MAX_STEPS: usize = 32;
+}
+
 /// Action kinds the Gateway sends to an agent.
 /// The limits every wait of a database action stays within on the agent. The Gateway budgets each
 /// database action above the sum of the waits on its longest path.

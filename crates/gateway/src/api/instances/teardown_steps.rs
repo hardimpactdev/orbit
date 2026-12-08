@@ -1,9 +1,8 @@
 //! A Project's teardown steps: named bash commands that `instance.destroy` runs in a dev Instance, in order, as `agent`
-//! in the workspace, before the container goes. The list follows Orbit's `LifecycleStep` and
-//! `ProjectLifecycleStepStore` for the teardown phase: the setup step rules (unique token names, 1 to 540 seconds and
-//! 240 by default, at most 32 steps, a total of at most 540 seconds unless the write does not raise an older, larger
-//! total, `before`, `after` and `rebalance`), without `inputs`. A command is 1 to 16 KiB without NUL, a secret: it is
-//! stored encrypted and shown in full only to callers with the token, as in Orbit.
+//! in the workspace, before the container goes. The list keeps the setup step rules (unique token names, 1 to 900
+//! seconds and 240 by default, at most 32 steps whose timeouts total at most 3,600 seconds, `before` and `after`),
+//! without `inputs`. A command is 1 to 16 KiB without NUL, a secret: it is stored encrypted and shown in full only to
+//! callers with the token.
 
 use axum::{
     Json,
@@ -14,9 +13,7 @@ use axum::{
 use laravel::routing::Router;
 use serde::Deserialize;
 
-use super::setup_steps::{
-    DEFAULT_TIMEOUT, Rebalance, check_list, check_timeout, place, rebalance, valid_name,
-};
+use super::setup_steps::{DEFAULT_TIMEOUT, ListStep, check_list, check_timeout, place, valid_name};
 use crate::{
     api::{ApiError, ApiResult, data, projects::find_project},
     db::steps::{self as sdb, TeardownStep},
@@ -52,8 +49,6 @@ struct CreateBody {
     timeout_seconds: Option<i64>,
     before: Option<String>,
     after: Option<String>,
-    #[serde(default)]
-    rebalance: Vec<Rebalance>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,8 +58,6 @@ struct UpdateBody {
     timeout_seconds: Option<i64>,
     before: Option<String>,
     after: Option<String>,
-    #[serde(default)]
-    rebalance: Vec<Rebalance>,
 }
 
 fn not_found(name: &str) -> ApiError {
@@ -101,8 +94,7 @@ async fn create(
             command: b.command,
             timeout_seconds: timeout,
         };
-        let previous = sdb::teardown_steps(p.id).await?;
-        let mut steps = previous.clone();
+        let mut steps = sdb::teardown_steps(p.id).await?;
         place(
             &mut steps,
             step.clone(),
@@ -110,8 +102,7 @@ async fn create(
             b.after.as_deref(),
             LABEL,
         )?;
-        rebalance(&mut steps, &b.name, &b.rebalance)?;
-        check_list(&steps, &previous, LABEL)?;
+        check_list(steps.iter().map(ListStep::timeout), LABEL)?;
         sdb::save_teardown_steps(p.id, &steps).await?;
         Ok((StatusCode::CREATED, data(step)).into_response())
     })
@@ -129,7 +120,6 @@ async fn update(
             && b.timeout_seconds.is_none()
             && b.before.is_none()
             && b.after.is_none()
-            && b.rebalance.is_empty()
         {
             return Err(ApiError::validation("body", "provide at least one change"));
         }
@@ -139,8 +129,7 @@ async fn update(
         if let Some(t) = b.timeout_seconds {
             check_timeout(t)?;
         }
-        let previous = sdb::teardown_steps(p.id).await?;
-        let mut steps = previous.clone();
+        let mut steps = sdb::teardown_steps(p.id).await?;
         let at = steps
             .iter()
             .position(|s| s.name == name)
@@ -163,8 +152,7 @@ async fn update(
                 LABEL,
             )?;
         }
-        rebalance(&mut steps, &name, &b.rebalance)?;
-        check_list(&steps, &previous, LABEL)?;
+        check_list(steps.iter().map(ListStep::timeout), LABEL)?;
         sdb::save_teardown_steps(p.id, &steps).await?;
         Ok(data(step))
     })

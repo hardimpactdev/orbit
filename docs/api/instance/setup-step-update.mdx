@@ -11,10 +11,9 @@ description: "Update a named setup step on a Project."
 - **Execution**: Updates the named setup step on the Project in the Gateway database and returns HTTP `200 OK` with the updated step. Changes Project configuration only; makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`.
 - **Request body** (send at least one change, else `422` `validation.failed`):
   - `command`: replacement shell command (1 to 4096 characters, no NUL bytes).
-  - `timeout_seconds`: integer from `1` to `540`.
+  - `timeout_seconds`: integer from `1` to `900`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds, the limit every step list keeps.
   - `inputs`: optional list of at most 32 distinct paths relative to the workspace root, such as `composer.lock` or `package-lock.json`. Replaces the step's whole `inputs` list. A create that resumes after a stop and start skips a step whose command and inputs match its last passed run.
   - `before` / `after`: move the step before or after another existing step (mutually exclusive).
-  - `rebalance`: list of up to 32 `{ "name": "...", "timeout_seconds": ... }` objects to adjust other existing steps' timeouts atomically so the total stays within 540 seconds (or does not raise an existing larger total).
 
 ## Flow
 
@@ -22,7 +21,8 @@ description: "Update a named setup step on a Project."
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Added the `inputs` field and aligned `rebalance` (`[{name, timeout_seconds}]`) and error codes (`404 setup_step.not_found`, `422 validation.failed`) with `orbit-gateway`.
+- Added the `inputs` field and aligned error codes (`404 setup_step.not_found`, `422 validation.failed`) with `orbit-gateway`.
+- Every step list keeps one limit: 900 seconds a step and 3,600 seconds a list. The `rebalance` field is gone.
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -33,5 +33,5 @@ description: "Update a named setup step on a Project."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
 | `404` | `setup_step.not_found` | No setup step with this name exists on the Project. |
-| `422` | `validation.failed` | `"The request data is invalid."` — no change was sent, a field is invalid or unknown, `before` and `after` are both set, a referenced `before`/`after`/`rebalance` step is unknown, or the 540-second budget is exceeded (per-field messages in `error.details`). |
+| `422` | `validation.failed` | `"The request data is invalid."` — no change was sent, a field is invalid or unknown, `before` and `after` are both set, a referenced `before`/`after` step is unknown, or the 3,600-second budget is exceeded (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

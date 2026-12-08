@@ -2334,9 +2334,9 @@
                   "timeout_seconds": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 540,
+                    "maximum": 900,
                     "default": 240,
-                    "description": "Step timeout in seconds (1 to 540, default 240)."
+                    "description": "Step timeout in seconds (1 to 900, default 240)."
                   },
                   "inputs": {
                     "type": "array",
@@ -2354,14 +2354,6 @@
                   "after": {
                     "type": "string",
                     "description": "Place this step after the named existing step (mutually exclusive with `before`)."
-                  },
-                  "rebalance": {
-                    "type": "array",
-                    "maxItems": 32,
-                    "items": {
-                      "$ref": "#/components/schemas/SetupStepRebalance"
-                    },
-                    "description": "Other existing steps whose timeouts are adjusted in the same write."
                   }
                 }
               }
@@ -2431,7 +2423,7 @@
                   "timeout_seconds": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 540
+                    "maximum": 900
                   },
                   "inputs": {
                     "type": "array",
@@ -2449,14 +2441,6 @@
                   "after": {
                     "type": "string",
                     "description": "Move this step after the named existing step (mutually exclusive with `before`)."
-                  },
-                  "rebalance": {
-                    "type": "array",
-                    "maxItems": 32,
-                    "items": {
-                      "$ref": "#/components/schemas/SetupStepRebalance"
-                    },
-                    "description": "Other existing steps whose timeouts are adjusted in the same write."
                   }
                 }
               }
@@ -9944,9 +9928,9 @@
                   "timeout_seconds": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 540,
+                    "maximum": 900,
                     "default": 240,
-                    "description": "Step timeout in seconds (1 to 540, default 240)."
+                    "description": "Step timeout in seconds (1 to 900, default 240)."
                   },
                   "before": {
                     "type": "string",
@@ -9955,14 +9939,6 @@
                   "after": {
                     "type": "string",
                     "description": "Place this step after the named existing step (mutually exclusive with `before`)."
-                  },
-                  "rebalance": {
-                    "type": "array",
-                    "maxItems": 32,
-                    "items": {
-                      "$ref": "#/components/schemas/TeardownStepRebalance"
-                    },
-                    "description": "Other existing teardown steps whose timeouts are adjusted in the same write."
                   }
                 }
               }
@@ -10007,7 +9983,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Updates one or more fields, moves, or rebalances a named teardown step on a Project.",
+        "description": "Updates one or more fields of, or moves, a named teardown step on a Project.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -10033,8 +10009,8 @@
                   "timeout_seconds": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 540,
-                    "description": "New timeout in seconds (1 to 540)."
+                    "maximum": 900,
+                    "description": "New timeout in seconds (1 to 900)."
                   },
                   "before": {
                     "type": "string",
@@ -10043,14 +10019,6 @@
                   "after": {
                     "type": "string",
                     "description": "Move this step after another existing step (mutually exclusive with `before`)."
-                  },
-                  "rebalance": {
-                    "type": "array",
-                    "maxItems": 32,
-                    "items": {
-                      "$ref": "#/components/schemas/TeardownStepRebalance"
-                    },
-                    "description": "Other existing teardown steps whose timeouts are adjusted in the same write."
                   }
                 }
               }
@@ -12355,7 +12323,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.setup` Operation: every setup step of the Instance's Project, in list order from the start, in the running container, stopping at the first failure (`instance.setup_step_failed`). The run's budget is 540 seconds. A list that changed after admission fails with `instance.step_not_admitted`.",
+        "description": "Starts an `instance.setup` Operation: every setup step of the Instance's Project, in list order from the start, in the running container, stopping at the first failure (`instance.setup_step_failed`). The run's budget is 3,600 seconds, the most a step list's timeouts total. A list that changed after admission fails with `instance.step_not_admitted`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -14386,7 +14354,7 @@
           "timeout_seconds": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 540,
+            "maximum": 900,
             "description": "Maximum execution time in seconds."
           },
           "inputs": {
@@ -15762,26 +15730,6 @@
         ],
         "description": "Allow-listed debug action kind accepted by `POST /api/v1/nodes/{node}/actions`."
       },
-      "SetupStepRebalance": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "name",
-          "timeout_seconds"
-        ],
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "Existing setup step name to rebalance."
-          },
-          "timeout_seconds": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 540,
-            "description": "New timeout in seconds for the referenced step."
-          }
-        }
-      },
       "NodeCredentials": {
         "type": "object",
         "required": [
@@ -16570,29 +16518,9 @@
           "timeout_seconds": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 540,
-            "description": "Step timeout in seconds (1 to 540).",
+            "maximum": 900,
+            "description": "Step timeout in seconds (1 to 900).",
             "example": 240
-          }
-        }
-      },
-      "TeardownStepRebalance": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "name",
-          "timeout_seconds"
-        ],
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "Another existing teardown step name to rebalance."
-          },
-          "timeout_seconds": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 540,
-            "description": "New timeout in seconds (1 to 540) for the referenced step."
           }
         }
       },

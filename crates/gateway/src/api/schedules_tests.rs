@@ -365,15 +365,15 @@ async fn teardown_steps_follow_the_setup_step_rules(app: Application) {
         StatusCode::UNPROCESSABLE_ENTITY,
         "teardown steps take no inputs"
     );
-    // 240 + 400 > 540 refuses unless a rebalance makes room.
+    // A teardown step runs up to 900 s; past the old 540 s total is fine, and `rebalance` is no field.
     let (status, _) = post(
         &s,
         url,
-        Some(json!({"name": "notify", "command": "x", "timeout_seconds": 400})),
+        Some(json!({"name": "notify", "command": "x", "timeout_seconds": 901})),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let (status, res) = post(
+    let (status, _) = post(
         &s,
         url,
         Some(
@@ -382,10 +382,18 @@ async fn teardown_steps_follow_the_setup_step_rules(app: Application) {
         ),
     )
     .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, res) = post(
+        &s,
+        url,
+        Some(json!({"name": "notify", "command": "x", "timeout_seconds": 900, "before": "drop"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{res}");
     let (_, listed) = call(&s, Method::GET, url, None).await;
     assert_eq!(listed["data"][0]["name"], "notify");
-    assert_eq!(listed["data"][1]["timeout_seconds"], 100);
+    assert_eq!(listed["data"][0]["timeout_seconds"], 900);
+    assert_eq!(listed["data"][1]["timeout_seconds"], 240);
     let (status, res) = call(&s, Method::PATCH, &format!("{url}/drop"), Some(json!({}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(code(&res), "validation.failed");

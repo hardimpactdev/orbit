@@ -37,11 +37,13 @@ pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the Gateway waits for `role.add` and `role.remove`, which download and install software.
 pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// How long the Gateway waits for a whole Instance action: a container copy or image start, a checkout, the setup steps
-/// (at most 540 s together, as Orbit bounds them), the Processes and the seed.
+/// How long the Gateway waits for a whole Instance action that runs no step list: a rollback, a transfer's restore, the
+/// Process definitions.
 pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// How long the Gateway waits for `instance.deploy`: its dev deploy steps alone may take an hour together.
-pub const DEPLOY_ACTION_TIMEOUT: Duration = Duration::from_secs(90 * 60);
+/// How long the Gateway waits for an Instance action that runs a step list (`instance.create`, `instance.setup`,
+/// `instance.deploy`, `instance.destroy`): its steps alone may take an hour together
+/// ([`orbit_proto::step_limits::MAX_TOTAL_SECONDS`]), besides the container, checkout, Processes and seed.
+pub const STEPS_ACTION_TIMEOUT: Duration = Duration::from_secs(90 * 60);
 /// How long the Gateway waits for `instance.transfer_export` and `instance.transfer_import`: the agent gives the Incus
 /// export or import and the object store copy up to an hour each.
 pub const TRANSFER_ACTION_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
@@ -109,11 +111,11 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::TOOL_UPDATE
         | action::TOOL_REMOVE
         | action::TOOL_APT_REPOSITORY_ADD => ROLE_ACTION_TIMEOUT,
-        action::INSTANCE_DEPLOY => DEPLOY_ACTION_TIMEOUT,
-        action::INSTANCE_CREATE
+        action::INSTANCE_DEPLOY
+        | action::INSTANCE_CREATE
         | action::INSTANCE_SETUP
-        | action::PROJECT_SOURCE
-        | action::INSTANCE_DESTROY
+        | action::INSTANCE_DESTROY => STEPS_ACTION_TIMEOUT,
+        action::PROJECT_SOURCE
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
         | action::INSTANCE_ROLLBACK
         | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
@@ -1569,10 +1571,19 @@ mod tests {
         }
         assert_eq!(action_timeout(action::PING), ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_REMOVE), ACTION_TIMEOUT);
-        assert_eq!(
-            action_timeout(action::INSTANCE_DEPLOY),
-            DEPLOY_ACTION_TIMEOUT
-        );
+        // An action that runs a step list waits out an hour of steps and more.
+        for kind in [
+            action::INSTANCE_DEPLOY,
+            action::INSTANCE_CREATE,
+            action::INSTANCE_SETUP,
+            action::INSTANCE_DESTROY,
+        ] {
+            assert_eq!(action_timeout(kind), STEPS_ACTION_TIMEOUT, "{kind}");
+            assert!(
+                action_timeout(kind).as_secs() > orbit_proto::step_limits::MAX_TOTAL_SECONDS,
+                "{kind}"
+            );
+        }
         assert_eq!(
             action_timeout(action::SCHEDULE_CREATE),
             PROCESS_ACTION_TIMEOUT

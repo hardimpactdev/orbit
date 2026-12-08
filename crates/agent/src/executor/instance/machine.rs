@@ -123,8 +123,8 @@ fn check_steps(steps: &[Step]) -> Result<(), String> {
         if !name_ok {
             return Err("params.steps: a step name is not a token".into());
         }
-        // A setup step runs at most 540 s, a dev deploy step 900 s; the Gateway holds each list to its own limit.
-        if !(1..=900).contains(&step.timeout_seconds) {
+        // Every step list keeps one rule: a step runs at most 900 s.
+        if !(1..=orbit_proto::step_limits::MAX_TIMEOUT_SECONDS).contains(&step.timeout_seconds) {
             return Err(format!("step {}: timeout out of range", step.name));
         }
         if step.inputs.len() > 32 || step.inputs.iter().any(|p| !valid_input(p)) {
@@ -261,7 +261,11 @@ pub fn setup(ctx: &Context, params: &Value) -> Result<Value, String> {
         ));
     }
     m.start_container()?;
-    phases::setup(&mut m, &p.steps, phases::SETUP_BUDGET_SECONDS)
+    phases::setup(
+        &mut m,
+        &p.steps,
+        orbit_proto::step_limits::MAX_TOTAL_SECONDS,
+    )
 }
 
 /// Params of `instance.source_read`.

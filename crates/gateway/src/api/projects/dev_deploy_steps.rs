@@ -19,14 +19,12 @@ use super::find_project;
 use crate::{
     api::{
         ApiError, ApiResult, data,
-        instances::setup_steps::{MAX_STEPS, place, valid_name},
+        instances::setup_steps::{ListStep, check_timeout, place, valid_name},
     },
     db::steps::{self as sdb, DevDeployStep},
 };
 
 pub const DEFAULT_TIMEOUT: i64 = 300;
-pub const MAX_TIMEOUT: i64 = 900;
-pub const MAX_TOTAL_TIMEOUT: i64 = 3600;
 pub const MAX_INPUTS: usize = 16;
 /// The longest command, in bytes.
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
@@ -44,16 +42,6 @@ fn check_command(c: &str) -> Result<(), ApiError> {
         return Err(ApiError::validation(
             "command",
             format!("must be 1 to {MAX_COMMAND_BYTES} bytes without NUL"),
-        ));
-    }
-    Ok(())
-}
-
-fn check_timeout(t: i64) -> Result<(), ApiError> {
-    if !(1..=MAX_TIMEOUT).contains(&t) {
-        return Err(ApiError::validation(
-            "timeout_seconds",
-            format!("must be between 1 and {MAX_TIMEOUT}"),
         ));
     }
     Ok(())
@@ -90,22 +78,9 @@ fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// At most 32 steps whose timeouts total at most 3,600 seconds.
+/// The step list rule every list keeps ([`crate::api::instances::setup_steps::check_list`]).
 fn check_list(steps: &[DevDeployStep]) -> Result<(), ApiError> {
-    if steps.len() > MAX_STEPS {
-        return Err(ApiError::validation(
-            "steps",
-            format!("the {LABEL} list has too many steps"),
-        ));
-    }
-    let total: i64 = steps.iter().map(|s| s.timeout_seconds).sum();
-    if total > MAX_TOTAL_TIMEOUT {
-        return Err(ApiError::validation(
-            "timeout_seconds",
-            format!("the {LABEL} timeouts total {total}s, more than {MAX_TOTAL_TIMEOUT}s"),
-        ));
-    }
-    Ok(())
+    crate::api::instances::setup_steps::check_list(steps.iter().map(ListStep::timeout), LABEL)
 }
 
 /// A member that may be `null`: absent is `None`, `null` is `Some(None)`.

@@ -12,10 +12,9 @@ description: "Add a named setup step to a Project."
 - **Validation**:
   - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens, unique within the Project.
   - `command`: required shell command, 1 to 4096 characters, with no NUL bytes. Commands find PHP, Composer, Node.js (`npm`, `npx`) and Vite+ (`vp`) on the path, and apt works through the node's egress proxy, so `sudo apt-get install …` needs no proxy settings.
-  - `timeout_seconds`: optional integer from `1` to `540` (default `240`). A Project allows at most 32 setup steps, and all step timeouts combined cannot exceed 540 seconds (unless an older list was already over 540 seconds and this write does not raise the total).
+  - `timeout_seconds`: optional integer from `1` to `900` (default `240`). A list holds at most 32 steps whose timeouts total at most 3,600 seconds, the limit every step list keeps.
   - `inputs`: optional list of at most 32 distinct paths relative to the workspace root (each at most 1024 bytes, no leading `/`, no `.` or `..` segments, no control characters), such as `composer.lock` or `package-lock.json`. A create that resumes after a stop and start skips a step whose command and inputs match its last passed run.
   - `before` / `after`: optional name of an existing step to place this step before or after (mutually exclusive). When both are omitted, the step is appended to the end.
-  - `rebalance`: optional list of up to 32 `{ "name": "...", "timeout_seconds": ... }` objects to adjust other existing steps' timeouts in the same write so the total stays within 540 seconds. Each rebalanced step must be another step in the list, named once.
 
 ## Flow
 
@@ -23,7 +22,8 @@ description: "Add a named setup step to a Project."
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Added the `inputs` field and aligned `rebalance` (`[{name, timeout_seconds}]`), status code (`200 OK`), and validation errors (`422 validation.failed` for duplicate names, unknown target steps, and budget overflows) with `orbit-gateway`.
+- Added the `inputs` field and aligned the status code (`200 OK`) and validation errors (`422 validation.failed` for duplicate names, unknown target steps, and budget overflows) with `orbit-gateway`.
+- Every step list keeps one limit: 900 seconds a step and 3,600 seconds a list. The `rebalance` field is gone.
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -33,5 +33,5 @@ description: "Add a named setup step to a Project."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
-| `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid or unknown, `name` is already taken on this Project, `before` and `after` are both set, a referenced `before`/`after`/`rebalance` step is unknown, or the 32-step or 540-second budget is exceeded (per-field messages in `error.details`). |
+| `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid or unknown, `name` is already taken on this Project, `before` and `after` are both set, a referenced `before`/`after` step is unknown, or the 32-step or 3,600-second budget is exceeded (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

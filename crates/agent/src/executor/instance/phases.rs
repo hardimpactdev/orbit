@@ -257,9 +257,6 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
     }))
 }
 
-/// The whole budget of one setup run, as Orbit's `instance:setup` (540 s).
-pub const SETUP_BUDGET_SECONDS: u64 = 540;
-
 /// `instance.setup` (Orbit's `instance:setup`): every setup step in list order, from the start, whatever a step's record
 /// says. It stops at the first failure; each step keeps its own timeout, cut to what is left of the run's budget.
 pub fn setup(m: &mut impl Machine, steps: &[Step], budget_seconds: u64) -> Result<Value, String> {
@@ -786,7 +783,12 @@ mod tests {
     fn a_setup_runs_every_step_from_the_start_whatever_its_record() {
         let mut m = fresh();
         m.records.insert("composer".into(), "anything".into());
-        let out = setup(&mut m, &steps(), SETUP_BUDGET_SECONDS).unwrap();
+        let out = setup(
+            &mut m,
+            &steps(),
+            orbit_proto::step_limits::MAX_TOTAL_SECONDS,
+        )
+        .unwrap();
         assert_eq!(m.calls, ["step:composer", "step:npm", "step:migrate"]);
         assert_eq!(out["steps"].as_array().unwrap().len(), 3);
         // The records are the deploy's: a setup leaves them as they were.
@@ -800,7 +802,12 @@ mod tests {
     fn a_setup_stops_at_the_first_failure() {
         let mut m = fresh();
         m.fail_at = Some("step:npm".into());
-        let err = setup(&mut m, &steps(), SETUP_BUDGET_SECONDS).unwrap_err();
+        let err = setup(
+            &mut m,
+            &steps(),
+            orbit_proto::step_limits::MAX_TOTAL_SECONDS,
+        )
+        .unwrap_err();
         assert!(
             err.starts_with("instance.setup_step_failed: step npm failed"),
             "{err}"

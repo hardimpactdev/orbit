@@ -1,8 +1,8 @@
-//! A Project's setup steps: named bash commands that `instance.run_steps` runs in each new Instance, in order, as
-//! `agent` in the application folder. Rules follow Orbit's `LifecycleStep` and `ProjectLifecycleStepStore`: names are
-//! unique tokens, a step runs for 1 to 540 seconds (240 by default), a list holds at most 32 steps, and its total may
-//! reach 540 seconds, or stay where it was when it was over that already. Commands may hold secrets and show in full
-//! only to callers with the token, as in Orbit. A step's `inputs` name workspace paths (Orbit's deploy step `inputs`): a
+//! A Project's setup steps: named bash commands that `instance.create` runs in each new Instance, in order, as `agent`
+//! in the application folder. Names are unique tokens, and every step list keeps one rule ([`check_timeout`],
+//! [`check_list`]): a step runs for 1 to 900 seconds (240 by default for a setup step), a list holds at most 32 steps
+//! whose timeouts total at most 3,600 seconds. Commands may hold secrets and show in full only to callers with the
+//! token. A step's `inputs` name workspace paths (Orbit's deploy step `inputs`): a
 //! deploy runs the step again only when one of their Git object IDs or its command changed. A step without inputs runs on
 //! every new commit.
 
@@ -19,10 +19,14 @@ use crate::{
     api::{ApiError, ApiResult, data, projects::find_project},
     db::instances::{self as idb, SetupStep},
 };
+use orbit_proto::step_limits;
 
 pub const DEFAULT_TIMEOUT: i64 = 240;
-pub const MAX_TIMEOUT: i64 = 540;
-pub const MAX_STEPS: usize = 32;
+/// The longest one step of any list runs, in seconds.
+pub const MAX_TIMEOUT: i64 = step_limits::MAX_TIMEOUT_SECONDS as i64;
+/// The longest any whole list runs, in seconds.
+pub const MAX_TOTAL_TIMEOUT: i64 = step_limits::MAX_TOTAL_SECONDS as i64;
+pub const MAX_STEPS: usize = step_limits::MAX_STEPS;
 pub const MAX_COMMAND: usize = 4096;
 pub const MAX_INPUTS: usize = 32;
 const LABEL: &str = "setup step";
@@ -38,7 +42,6 @@ pub fn routes(route: &mut Router) {
 pub(crate) trait ListStep: Clone {
     fn name(&self) -> &str;
     fn timeout(&self) -> i64;
-    fn set_timeout(&mut self, seconds: i64);
 }
 
 impl ListStep for SetupStep {
@@ -47,9 +50,6 @@ impl ListStep for SetupStep {
     }
     fn timeout(&self) -> i64 {
         self.timeout_seconds
-    }
-    fn set_timeout(&mut self, seconds: i64) {
-        self.timeout_seconds = seconds;
     }
 }
 
@@ -60,9 +60,6 @@ impl ListStep for crate::db::steps::TeardownStep {
     fn timeout(&self) -> i64 {
         self.timeout_seconds
     }
-    fn set_timeout(&mut self, seconds: i64) {
-        self.timeout_seconds = seconds;
-    }
 }
 
 impl ListStep for crate::db::steps::DevDeployStep {
@@ -71,9 +68,6 @@ impl ListStep for crate::db::steps::DevDeployStep {
     }
     fn timeout(&self) -> i64 {
         self.timeout_seconds
-    }
-    fn set_timeout(&mut self, seconds: i64) {
-        self.timeout_seconds = seconds;
     }
 }
 
@@ -123,6 +117,7 @@ fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// One step's timeout: 1 to 900 seconds, for every step list.
 pub(crate) fn check_timeout(t: i64) -> Result<(), ApiError> {
     if !(1..=MAX_TIMEOUT).contains(&t) {
         return Err(ApiError::validation(
@@ -135,13 +130,6 @@ pub(crate) fn check_timeout(t: i64) -> Result<(), ApiError> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Rebalance {
-    name: String,
-    timeout_seconds: i64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CreateBody {
     name: String,
     command: String,
@@ -150,8 +138,6 @@ struct CreateBody {
     inputs: Vec<String>,
     before: Option<String>,
     after: Option<String>,
-    #[serde(default)]
-    rebalance: Vec<Rebalance>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,8 +148,6 @@ struct UpdateBody {
     inputs: Option<Vec<String>>,
     before: Option<String>,
     after: Option<String>,
-    #[serde(default)]
-    rebalance: Vec<Rebalance>,
 }
 
 fn index_of<T: ListStep>(steps: &[T], name: &str, what: &str) -> Result<usize, ApiError> {
@@ -202,53 +186,23 @@ pub(crate) fn place<T: ListStep>(
     Ok(())
 }
 
-/// Sets other steps' timeouts in the same write, so a full list can make room.
-pub(crate) fn rebalance<T: ListStep>(
-    steps: &mut [T],
-    target: &str,
-    changes: &[Rebalance],
-) -> Result<(), ApiError> {
-    if changes.len() > MAX_STEPS {
-        return Err(ApiError::validation(
-            "rebalance",
-            format!("at most {MAX_STEPS} entries"),
-        ));
-    }
-    for (i, c) in changes.iter().enumerate() {
-        if c.name == target || changes[..i].iter().any(|o| o.name == c.name) {
-            return Err(ApiError::validation(
-                "rebalance",
-                "each rebalanced step must be another step in the list, named once",
-            ));
-        }
-        check_timeout(c.timeout_seconds)?;
-        let at = index_of(steps, &c.name, "rebalance")?;
-        steps[at].set_timeout(c.timeout_seconds);
-    }
-    Ok(())
-}
-
-fn total<T: ListStep>(steps: &[T]) -> i64 {
-    steps.iter().map(ListStep::timeout).sum()
-}
-
-/// At most 32 steps, and a total within 540 s unless the write does not raise an older, larger total.
-pub(crate) fn check_list<T: ListStep>(
-    steps: &[T],
-    previous: &[T],
+/// A whole step list, for every list: at most 32 steps whose timeouts total at most 3,600 seconds. `label` names the
+/// list's steps, as `setup step`.
+pub(crate) fn check_list(
+    timeouts: impl ExactSizeIterator<Item = i64>,
     label: &str,
 ) -> Result<(), ApiError> {
-    if steps.len() > MAX_STEPS {
+    if timeouts.len() > MAX_STEPS {
         return Err(ApiError::validation(
             "steps",
-            format!("the {label} list has too many steps"),
+            format!("the {label} list holds at most {MAX_STEPS} steps"),
         ));
     }
-    let t = total(steps);
-    if t > MAX_TIMEOUT && t > total(previous) {
+    let total: i64 = timeouts.sum();
+    if total > MAX_TOTAL_TIMEOUT {
         return Err(ApiError::validation(
             "timeout_seconds",
-            format!("the {label} timeouts total {t}s, more than {MAX_TIMEOUT}s"),
+            format!("the {label} timeouts total {total}s, more than {MAX_TOTAL_TIMEOUT}s"),
         ));
     }
     Ok(())
@@ -290,8 +244,7 @@ async fn create(
             timeout_seconds: timeout,
             inputs: b.inputs,
         };
-        let previous = idb::setup_steps(p.id).await?;
-        let mut steps = previous.clone();
+        let mut steps = idb::setup_steps(p.id).await?;
         place(
             &mut steps,
             step.clone(),
@@ -299,8 +252,7 @@ async fn create(
             b.after.as_deref(),
             LABEL,
         )?;
-        rebalance(&mut steps, &b.name, &b.rebalance)?;
-        check_list(&steps, &previous, LABEL)?;
+        check_list(steps.iter().map(ListStep::timeout), LABEL)?;
         idb::save_setup_steps(p.id, &steps).await?;
         Ok(data(step))
     })
@@ -319,7 +271,6 @@ async fn update(
             && b.inputs.is_none()
             && b.before.is_none()
             && b.after.is_none()
-            && b.rebalance.is_empty()
         {
             return Err(ApiError::validation("body", "provide at least one change"));
         }
@@ -332,8 +283,7 @@ async fn update(
         if let Some(i) = &b.inputs {
             check_inputs(i)?;
         }
-        let previous = idb::setup_steps(p.id).await?;
-        let mut steps = previous.clone();
+        let mut steps = idb::setup_steps(p.id).await?;
         let at = steps
             .iter()
             .position(|s| s.name == name)
@@ -359,8 +309,7 @@ async fn update(
                 LABEL,
             )?;
         }
-        rebalance(&mut steps, &name, &b.rebalance)?;
-        check_list(&steps, &previous, LABEL)?;
+        check_list(steps.iter().map(ListStep::timeout), LABEL)?;
         idb::save_setup_steps(p.id, &steps).await?;
         Ok(data(step))
     })
@@ -418,35 +367,17 @@ mod tests {
         assert!(place(&mut steps, step("f", 1), Some("zz"), None, LABEL).is_err());
     }
 
+    /// Every step list keeps one rule: 900 s a step, 3,600 s and 32 steps a list; no 540 s cap.
     #[test]
-    fn totals_may_not_grow_past_the_limit() {
-        let previous = vec![step("a", 300)];
-        let mut steps = previous.clone();
-        steps.push(step("b", 300));
-        assert!(check_list(&steps, &previous, LABEL).is_err());
-        rebalance(
-            &mut steps,
-            "b",
-            &[Rebalance {
-                name: "a".into(),
-                timeout_seconds: 200,
-            }],
-        )
-        .unwrap();
-        assert!(check_list(&steps, &previous, LABEL).is_ok());
-        // A list already over the limit may shrink.
-        let over = vec![step("a", 540), step("b", 100)];
-        assert!(check_list(&[step("a", 540), step("b", 50)], &over, LABEL).is_ok());
-        assert!(
-            rebalance(
-                &mut steps,
-                "b",
-                &[Rebalance {
-                    name: "b".into(),
-                    timeout_seconds: 1
-                }]
-            )
-            .is_err()
-        );
+    fn a_step_runs_at_most_900_seconds_and_a_list_at_most_an_hour() {
+        assert!(check_timeout(900).is_ok());
+        assert!(check_timeout(541).is_ok());
+        assert!(check_timeout(901).is_err() && check_timeout(0).is_err());
+        let hour = [900, 900, 900, 900];
+        assert!(check_list(hour.into_iter(), LABEL).is_ok());
+        let err = check_list([900, 900, 900, 900, 1].into_iter(), LABEL).unwrap_err();
+        assert!(format!("{err:?}").contains("3601s"), "{err:?}");
+        assert!(check_list(std::iter::repeat_n(1, 32), LABEL).is_ok());
+        assert!(check_list(std::iter::repeat_n(1, 33), LABEL).is_err());
     }
 }

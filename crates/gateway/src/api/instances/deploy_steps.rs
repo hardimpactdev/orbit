@@ -16,7 +16,10 @@ use serde::Deserialize;
 
 use super::{find, status};
 use crate::{
-    api::{ApiError, ApiResult, data, instances::setup_steps::valid_name},
+    api::{
+        ApiError, ApiResult, data,
+        instances::setup_steps::{check_timeout, valid_name},
+    },
     db::{
         instances::Instance,
         steps::{self as sdb, DeployStep, phase},
@@ -24,9 +27,6 @@ use crate::{
 };
 
 pub const DEFAULT_TIMEOUT: i64 = 300;
-pub const MAX_TIMEOUT: i64 = 900;
-pub const MAX_TOTAL_TIMEOUT: i64 = 3600;
-pub const MAX_STEPS: usize = 32;
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
 pub fn routes(route: &mut Router) {
@@ -63,16 +63,6 @@ fn check_command(c: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn check_timeout(t: i64) -> Result<(), ApiError> {
-    if !(1..=MAX_TIMEOUT).contains(&t) {
-        return Err(ApiError::validation(
-            "timeout_seconds",
-            format!("must be between 1 and {MAX_TIMEOUT}"),
-        ));
-    }
-    Ok(())
-}
-
 fn check_phase(p: &str) -> Result<(), ApiError> {
     if p != phase::BEFORE && p != phase::AFTER {
         return Err(ApiError::validation(
@@ -83,22 +73,9 @@ fn check_phase(p: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// At most 32 steps whose timeouts total at most 3,600 seconds.
+/// The step list rule every list keeps ([`super::setup_steps::check_list`]).
 fn check_list(steps: &[DeployStep]) -> Result<(), ApiError> {
-    if steps.len() > MAX_STEPS {
-        return Err(ApiError::validation(
-            "steps",
-            format!("an Instance holds at most {MAX_STEPS} deploy steps"),
-        ));
-    }
-    let total: i64 = steps.iter().map(|s| s.timeout_seconds).sum();
-    if total > MAX_TOTAL_TIMEOUT {
-        return Err(ApiError::validation(
-            "timeout_seconds",
-            format!("the deploy step timeouts total {total}s, more than {MAX_TOTAL_TIMEOUT}s"),
-        ));
-    }
-    Ok(())
+    super::setup_steps::check_list(steps.iter().map(|s| s.timeout_seconds), "deploy step")
 }
 
 /// Puts `step` before or after a step of its own phase, or at the end of its phase. The list stays in run order:

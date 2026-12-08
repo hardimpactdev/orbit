@@ -44,7 +44,7 @@ sequenceDiagram
     %%> - a copy records a Process `stopped` when its default's copy of the same Project process is `stopped`; every other Process is `running`
     G->>N: Publish instance.create order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (`<op>.instance.create.0`, 30 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via Incus proxy device `conn`)
+    %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (`<op>.instance.create.0`, 90 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via Incus proxy device `conn`)
     N->>A: Deliver order<br/>journal check first
     Note over A: Run container phases in Incus<br/>container · access · checkout · environment · steps · processes · start · seed
     %%> What it does:

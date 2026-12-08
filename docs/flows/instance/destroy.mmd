@@ -53,7 +53,7 @@ sequenceDiagram
     end
     G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the node is online and publishes a sealed `instance.destroy` order (`<op>.instance.destroy.0`) on NATS JetStream (30 min timeout)
+    %%> - confirms the node is online and publishes a sealed `instance.destroy` order (`<op>.instance.destroy.0`) on NATS JetStream (90 min timeout)
     %%> - sends teardown steps for a development Instance, or `flavor: "production"` for a production Instance
     N->>A: Deliver order<br/>journal check first
     alt development Instance

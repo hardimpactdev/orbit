@@ -52,7 +52,7 @@ sequenceDiagram
     G->>D: Record candidate branch and commit<br/>starting_commit
     G->>N: Create storage volume and upstream file<br/>instance.create (flavor: production) · orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes `instance.create` (`<op>.instance.create.0`) with `flavor: "production"` on NATS JetStream (30 min timeout)
+    %%> - publishes `instance.create` (`<op>.instance.create.0`) with `flavor: "production"` on NATS JetStream (90 min timeout)
     N->>A: Deliver order<br/>journal check first
     Note over A: Prepare release storage<br/>custom volume · upstream.caddy (503)
     %%> What it does:

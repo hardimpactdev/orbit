@@ -808,7 +808,10 @@ fn check_teardown(steps: &[TeardownStep]) -> Result<(), String> {
                 .name
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-        if !name_ok || !(1..=540).contains(&step.timeout_seconds) || step.command.is_empty() {
+        if !name_ok
+            || !(1..=orbit_proto::step_limits::MAX_TIMEOUT_SECONDS).contains(&step.timeout_seconds)
+            || step.command.is_empty()
+        {
             return Err("params.teardown_steps: a step is not valid".into());
         }
     }

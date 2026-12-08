@@ -57,8 +57,8 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 | 10 minutes | `database_user.create` |
 | 15 minutes | `database_server.create` |
 | 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |
-| 30 minutes | `node.setup`, `role.add`, `role.remove`, `node.converge`, `tool.*`, `instance.create`, `instance.setup`, `project.source`, `instance.destroy`, `instance.rollback`, `instance.transfer_restore`, `process.install_instance_definitions` |
-| 90 minutes | `instance.deploy` |
+| 30 minutes | `node.setup`, `role.add`, `role.remove`, `node.converge`, `tool.*`, `project.source`, `instance.rollback`, `instance.transfer_restore`, `process.install_instance_definitions` |
+| 90 minutes | `instance.create`, `instance.setup`, `instance.deploy`, `instance.destroy` (each runs a step list: up to 900 seconds a step and 3,600 seconds a list) |
 | 2 hours | `instance.transfer_export`, `instance.transfer_import` |
 
 - **Long steps.** While a step runs, `orbit-agent` sends progress acknowledgements every 5 seconds (well inside JetStream's 30-second ack wait) so JetStream does not redeliver active work.

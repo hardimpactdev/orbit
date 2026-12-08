@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:teardown-step:create
   %% kind: instance.teardown_step.create
   %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
-  %% deviation: aligns rebalance ([{name, timeout_seconds}]), encrypted storage in project_teardown_steps, 201 Created, and 422 validation.failed without PHP/Rust proxy contrast
+  %% deviation: one step-list limit (900 s a step, 3,600 s a list, no rebalance), encrypted storage in project_teardown_steps, 201 Created, and 422 validation.failed without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -14,19 +14,19 @@ sequenceDiagram
   C->>G: instance:teardown-step:create<br/>POST /api/v1/projects/{project}/teardown-steps
   %%> Request:
   %%> - `POST /api/v1/projects/{project}/teardown-steps` with a bearer token
-  %%> - body: `name`, `command`, optional `timeout_seconds` (`1` to `540`, default `240`), `before` or `after`, and `rebalance` (`[{name, timeout_seconds}]`)
+  %%> - body: `name`, `command`, optional `timeout_seconds` (`1` to `900`, default `240`), and `before` or `after`
   %%> - MCP: `tools/call instance-teardown-step-create`
   Note over G: Authenticate and validate fields<br/>token · name · command · timeout
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - rejects unknown JSON fields (including `inputs`) and validates `name`, `command` (1 to 16 KiB, no NUL), and `timeout_seconds` (`1` to `540`) (`422 validation.failed`)
+  %%> - rejects unknown JSON fields (including `inputs`) and validates `name`, `command` (1 to 16 KiB, no NUL), and `timeout_seconds` (`1` to `900`) (`422 validation.failed`)
   G->>D: Load Project and current steps<br/>projects · project_teardown_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found`) and reads the ordered teardown step list in one transaction
   D-->>G: Project and step list
-  Note over G: Place step, rebalance, check budget<br/>max 32 steps · max 540 s total
+  Note over G: Place step, check budget<br/>max 32 steps · max 3,600 s total
   %%> Checks:
-  %%> - enforces unique `name`, mutually exclusive `before`/`after` naming an existing step (otherwise appended last), valid `rebalance` targets, at most 32 steps, and total timeout within 540 s (or not raising an existing larger total) (`422 validation.failed`)
+  %%> - enforces unique `name`, mutually exclusive `before`/`after` naming an existing step (otherwise appended last), at most 32 steps, and total timeout within 3,600 s (`422 validation.failed`)
   alt valid
     G->>D: Save ordered teardown steps<br/>project_teardown_steps (command encrypted)
     %%> What it does:

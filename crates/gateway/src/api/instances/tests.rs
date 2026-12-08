@@ -505,26 +505,54 @@ async fn setup_steps_are_ordered_named_and_bounded(app: Application) {
     let (status, _) = call(&s, Method::POST, url,
         Some(json!({"name": "composer", "command": "composer install", "timeout_seconds": 200, "before": "migrate"}))).await;
     assert_eq!(status, StatusCode::OK);
-    // 240 + 200 + 200 > 540 refuses, unless a rebalance makes room.
-    let (status, _) = call(
-        &s,
-        Method::POST,
-        url,
-        Some(json!({"name": "seed", "command": "x", "timeout_seconds": 200})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // A step runs up to 900 s and a list up to 3,600 s, as every step list: past the old 540 s total is fine.
     let (status, body) = call(
         &s,
         Method::POST,
         url,
-        Some(
-            json!({"name": "seed", "command": "x", "timeout_seconds": 100,
-        "rebalance": [{"name": "migrate", "timeout_seconds": 100}]}),
-        ),
+        Some(json!({"name": "seed", "command": "x", "timeout_seconds": 900})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/seed"),
+        Some(json!({"timeout_seconds": 901})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // 240 + 200 + 900 + 3 × 600 + 661 > 3,600 refuses; `rebalance` is no field.
+    for n in ["a", "b", "c"] {
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            url,
+            Some(json!({"name": format!("long-{n}"), "command": "x", "timeout_seconds": 600})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        url,
+        Some(json!({"name": "past", "command": "x", "timeout_seconds": 661})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/seed"),
+        Some(json!({"timeout_seconds": 100, "rebalance": [{"name": "migrate", "timeout_seconds": 100}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    for n in ["a", "b", "c"] {
+        let (status, _) = call(&s, Method::DELETE, &format!("{url}/long-{n}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
     let (_, listed) = call(&s, Method::GET, url, None).await;
     let names: Vec<&str> = listed["data"]
         .as_array()
