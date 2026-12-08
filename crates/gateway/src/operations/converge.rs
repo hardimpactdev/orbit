@@ -7,10 +7,10 @@
 //! one node first: the rest follow only when that node runs the new agent and passed its checks.
 //! Each request has the role action timeout as its deadline, so the gather ends within it.
 //!
-//! The plans come from node reports the Gateway keeps only in memory, so the job stores them with its Operation before
-//! it sends anything ([`db::put_operation_plan`]), and takes two order ids per node up front, in node order. After a
-//! Gateway restart the job ([`resume`]) sends the stored work under the same ids: the agent answers an order it already
-//! ran from its journal. A resumed job that stored no plan yet plans from the nodes' next reports.
+//! The plans come from the nodes' live state, so the job records them as its `plan` step before it sends anything
+//! (they hold no secret), and takes its order ids per node up front, in node order. After a Gateway restart the job
+//! ([`resume`]) sends the recorded work under the same ids: the agent answers an order it already ran from its journal.
+//! A resumed job that recorded no plan yet plans from the nodes' next reports.
 //!
 //! A node with the `websocket` role that is not yet `active` (for example `failed`) or owes the current app registry
 //! revision ([`crate::db::websockets::node_confirms_current`]) also takes it (`websocket.registry_apply`), whether or
@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Job, JobResult, current_operation, db_err, kind, online, send_order, step_order_id, tools,
+    Job, JobResult, db_err, kind, load_step, online, record_step, send_order, step_order_id, tools,
 };
 use crate::{
     AppState,
@@ -202,27 +202,25 @@ struct Prepared {
     observed_at: Option<DateTime<Utc>>,
 }
 
-/// A node's plan as its Operation stores it.
+/// A node's plan as the Operation's `plan` step records it.
 #[derive(Serialize, Deserialize)]
 struct Stored {
     work: Plan,
     observed_at: Option<DateTime<Utc>>,
 }
 
-/// Each target's work: the plan the Operation stored, or a new one, stored before anything is sent. A node without a
-/// stored plan failed to plan and got nothing, so it plans again.
+/// The step that keeps the converge's plan: each node's work, before anything is sent.
+const STEP_PLAN: &str = "plan";
+
+/// Each target's work: the plan the Operation recorded ([`STEP_PLAN`]), or a new one, recorded before anything is sent.
+/// A node without a recorded plan failed to plan and got nothing, so it plans again.
 async fn plans(
     state: &AppState,
     targets: &[Target],
     full: bool,
     resumed: bool,
 ) -> Result<Vec<Result<Prepared, String>>, String> {
-    let operation = current_operation();
-    let stored = match operation {
-        Some(id) => db::operation_plan(id).await.map_err(db_err)?,
-        None => None,
-    };
-    if let Some(stored) = stored {
+    if let Some(stored) = load_step(STEP_PLAN).await? {
         // After a Gateway restart it holds no node report. A node whose stored work sends no roles gets no fresh state
         // from `node.converge`; its rebinds wait for its next report ([`Rebind::known`]).
         let mut out = Vec::new();
@@ -244,23 +242,19 @@ async fn plans(
         wait_for_reports(state, targets).await;
     }
     let prepared = join_all(targets.iter().map(|t| prepare(state, t, full))).await;
-    if let Some(id) = operation {
-        let nodes: Map<String, Value> = targets
-            .iter()
-            .zip(&prepared)
-            .filter_map(|(t, p)| {
-                let p = p.as_ref().ok()?;
-                let stored = Stored {
-                    work: p.work.clone(),
-                    observed_at: p.observed_at,
-                };
-                Some((t.node.clone(), serde_json::to_value(stored).ok()?))
-            })
-            .collect();
-        db::put_operation_plan(id, &json!({"nodes": nodes}))
-            .await
-            .map_err(db_err)?;
-    }
+    let nodes: Map<String, Value> = targets
+        .iter()
+        .zip(&prepared)
+        .filter_map(|(t, p)| {
+            let p = p.as_ref().ok()?;
+            let stored = Stored {
+                work: p.work.clone(),
+                observed_at: p.observed_at,
+            };
+            Some((t.node.clone(), serde_json::to_value(stored).ok()?))
+        })
+        .collect();
+    record_step(STEP_PLAN, &json!({"nodes": nodes})).await?;
     Ok(prepared)
 }
 
@@ -546,7 +540,7 @@ impl Rebind {
 }
 
 /// The job of a running `node.converge`, rebuilt after a Gateway restart: its nodes and roles from the records, its plans
-/// from the Operation ([`plans`]). It holds the nodes again until it ends; none when one is held.
+/// from the Operation's `plan` step ([`plans`]). It holds the nodes again until it ends; none when one is held.
 pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
     if op.kind != kind::NODE_CONVERGE {
         return None;
