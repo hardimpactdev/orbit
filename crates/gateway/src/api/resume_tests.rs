@@ -661,7 +661,7 @@ async fn agent_heartbeat(agent: &Agent) {
 
 /// Adds node `n` with `roles` on a Gateway whose agent holds the receipts of `held` and heartbeats when
 /// `heartbeat_first` is set; stops that Gateway once `stopped` holds for the Operation, then starts it again on the same
-/// file, where the agent heartbeats and answers every order.
+/// file. If the agent already joined, restart after the check-in deadline with no fresh presence entry.
 fn node_add_across_a_restart(
     roles: &[&str],
     held: Option<&'static str>,
@@ -722,6 +722,16 @@ fn node_add_across_a_restart(
         )
         .await;
         assert_eq!(res["data"]["status"], "running");
+        if heartbeat_first {
+            let expired = Utc::now() - state.node_add_timeout - TimeDelta::seconds(1);
+            db::sql("UPDATE operations SET created_at = ?2 WHERE id = ?1")
+                .unwrap()
+                .bind(&id)
+                .bind(db::ts(expired))
+                .statement()
+                .await
+                .unwrap();
+        }
         id
     }));
     // The first Gateway's runtime is gone, and its job with it.
@@ -730,11 +740,18 @@ fn node_add_across_a_restart(
     let second = app();
     let (done, roles, stored_key) = laravel::testing::__run(second.scope(async || {
         let state = state(&second).await;
+        if heartbeat_first {
+            state.presence.forget("n");
+        }
         crate::operations::resume(&state).await.unwrap();
-        agent_heartbeat(&agent).await;
+        if !heartbeat_first {
+            agent_heartbeat(&agent).await;
+        }
         let done = finished(&state, &id).await;
-        let stored = db::get_node("n").await.unwrap().unwrap().nats_key;
-        (done, roles_of_n().await, stored)
+        let node = db::get_node("n").await.unwrap().unwrap();
+        assert_eq!(node.seal_key, Some(agent.seal_key("n")));
+        assert_eq!(node.version.as_deref(), Some("0.1.0"));
+        (done, roles_of_n().await, node.nats_key)
     }));
     std::fs::remove_dir_all(&dir).unwrap();
     let mut orders: Vec<_> = agent.runs().iter().map(|r| r.order.clone()).collect();

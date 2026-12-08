@@ -511,9 +511,9 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                 )
                 .ok()?;
             let started = op.created_at;
-            let deadline = started + state.node_add_timeout;
+            let check_in_deadline = started + state.node_add_timeout;
             Box::pin(async move {
-                let res = node_add(s, target, started, deadline).await;
+                let res = node_add(s, target, started, check_in_deadline).await;
                 drop(claim);
                 res
             })
@@ -615,30 +615,31 @@ async fn load_node(name: &str) -> Result<Option<db::Node>, String> {
 /// runs again after a Gateway restart skips them. So it never logs in over SSH again once the bootstrap finished (after
 /// `node.setup` with `harden_ssh` root may no longer log in), never replaces the NATS key the agent runs with, and
 /// waits for the role install in flight under the order id it had. When it fails, every role it did not install is
-/// marked `failed`, as Orbit marks the roles of a failed enrollment: a failed role takes `role add` again or `role
-/// remove`, a pending one neither. When it fails before check-in (e.g. heartbeat timeout), it also revokes the node's
-/// NATS key and clears any racing pre-join check-in fields so the bootstrapped agent cannot check in later.
+/// marked `failed`. A failure before check-in also revokes the node's NATS key. The recorded seal key or a finished
+/// setup proves check-in across restarts, so the first heartbeat deadline does not apply after either is recorded.
 pub async fn node_add(
     state: AppState,
     target: Target,
     started: DateTime<Utc>,
-    deadline: DateTime<Utc>,
+    check_in_deadline: DateTime<Utc>,
 ) -> JobResult {
     let name = target.name.clone();
     let roles = target.roles.clone();
     let mut joined = false;
-    let res = add_node(&state, target, started, deadline, &mut joined).await;
+    let res = add_node(&state, target, started, check_in_deadline, &mut joined).await;
     if res.is_err() {
-        crate::db::transaction(async |_| {
+        let revoked = crate::db::transaction(async |_| {
             db::fail_pending_roles(&name, &roles).await?;
-            if !joined {
-                db::revoke_unjoined_node(&name).await?;
+            // Presence intake can commit a check-in as the wait expires. Check under the same transaction as
+            // revocation so only one of the two writes can win.
+            if joined || db::node_seal_key(&name).await?.flatten().is_some() {
+                return Ok(false);
             }
-            Ok(())
+            db::revoke_unjoined_node(&name).await
         })
         .await
         .map_err(db_err)?;
-        if !joined {
+        if revoked {
             state.presence.forget(&name);
             state.node_states.forget(&name);
         }
@@ -654,58 +655,42 @@ async fn add_node(
     state: &AppState,
     target: Target,
     started: DateTime<Utc>,
-    deadline: DateTime<Utc>,
+    check_in_deadline: DateTime<Utc>,
     joined: &mut bool,
 ) -> JobResult {
     let name = target.name.clone();
     let operation = current_operation().ok_or("node.add runs inside an Operation")?;
+    let saved_setup = db::operation_step(operation, SETUP_STEP)
+        .await
+        .map_err(db_err)?;
+    *joined = saved_setup.is_some();
+    let mut node = load_node(&name)
+        .await?
+        .ok_or_else(|| format!("node {name} was removed"))?;
+    *joined |= node.seal_key.is_some();
+    let dispatch = if *joined {
+        RoleDispatch::Resume
+    } else {
+        RoleDispatch::RequireOnline
+    };
     let bootstrap = match db::operation_step(operation, BOOTSTRAP_STEP)
         .await
         .map_err(db_err)?
     {
         Some(done) => done,
+        None if *joined => return Err("node.add: check-in recorded without SSH bootstrap".into()),
         None => bootstrap_node(state, &target, operation).await?,
     };
-    let keyed_at = bootstrap.result["keyed_at"]
-        .as_str()
-        .and_then(|t| t.parse::<DateTime<Utc>>().ok())
-        .ok_or("node.add: the recorded bootstrap has no key time")?;
-    // The agent counts as joined at its first presence put after it got this node.add's key: that put records the
-    // seal key every order needs. The job wakes on each change of the presence view.
-    let mut changes = state.presence.changes();
-    let until = tokio::time::Instant::now() + (deadline - Utc::now()).to_std().unwrap_or_default();
-    let node = loop {
-        changes.mark_unchanged();
-        match load_node(&name).await? {
-            None => return Err(format!("node {name} was removed")),
-            Some(n)
-                if n.seal_key.is_some()
-                    && state.presence.is_online(&name)
-                    && state
-                        .presence
-                        .last_seen(&name)
-                        .is_some_and(|t| t >= keyed_at) =>
-            {
-                break n;
-            }
-            Some(_) => {}
-        }
-        if tokio::time::timeout_at(until, changes.changed())
-            .await
-            .is_err()
-        {
-            return Err(format!(
-                "no heartbeat from node {name} within {}s",
-                state.node_add_timeout.num_seconds()
-            ));
-        }
-    };
-    *joined = true;
+    if !*joined {
+        let keyed_at = bootstrap.result["keyed_at"]
+            .as_str()
+            .and_then(|t| t.parse::<DateTime<Utc>>().ok())
+            .ok_or("node.add: the recorded bootstrap has no key time")?;
+        node = wait_for_first_heartbeat(state, &name, keyed_at, check_in_deadline).await?;
+        *joined = true;
+    }
     let heartbeat = Utc::now();
-    let setup = match db::operation_step(operation, SETUP_STEP)
-        .await
-        .map_err(db_err)?
-    {
+    let setup = match saved_setup {
         Some(done) => done.result,
         None => {
             let params = node_setup_params(
@@ -731,7 +716,7 @@ async fn add_node(
             .iter()
             .any(|r| r.role == **role && r.status == "active")
     }) {
-        apply_role(state, &name, role).await?;
+        apply_role(state, &name, role, dispatch).await?;
     }
     let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
     Ok(json!({
@@ -741,6 +726,41 @@ async fn add_node(
         "roles_added": target.roles,
         "timings_ms": {"bootstrap": ms(bootstrap.done_at), "first_heartbeat": ms(heartbeat)},
     }))
+}
+
+/// Waits for the presence put that admits the node under the key this bootstrap issued.
+async fn wait_for_first_heartbeat(
+    state: &AppState,
+    node: &str,
+    keyed_at: DateTime<Utc>,
+    deadline: DateTime<Utc>,
+) -> Result<db::Node, String> {
+    let mut changes = state.presence.changes();
+    let until = tokio::time::Instant::now() + (deadline - Utc::now()).to_std().unwrap_or_default();
+    loop {
+        changes.mark_unchanged();
+        let record = load_node(node)
+            .await?
+            .ok_or_else(|| format!("node {node} was removed"))?;
+        if record.seal_key.is_some()
+            && state.presence.is_online(node)
+            && state
+                .presence
+                .last_seen(node)
+                .is_some_and(|at| at >= keyed_at)
+        {
+            return Ok(record);
+        }
+        if tokio::time::timeout_at(until, changes.changed())
+            .await
+            .is_err()
+        {
+            return Err(format!(
+                "no heartbeat from node {node} within {}s",
+                state.node_add_timeout.num_seconds()
+            ));
+        }
+    }
 }
 
 /// The SSH step: issues the node's NATS key (the seed lives only in this call and the node's file) and runs the
@@ -781,7 +801,14 @@ pub(crate) fn node_setup_params(login_user: &str, login_key: &str, harden_ssh: b
 
 /// node.role_add: the agent acknowledges `role.add`; the role becomes active, or failed.
 pub async fn role_add(state: AppState, node: String, role: String) -> JobResult {
-    apply_role(&state, &node, &role).await
+    apply_role(&state, &node, &role, RoleDispatch::RequireOnline).await
+}
+
+#[derive(Clone, Copy)]
+enum RoleDispatch {
+    RequireOnline,
+    /// JetStream can deliver a resumed enrollment order even if the live presence view is empty.
+    Resume,
 }
 
 /// Sends `role.add` (always with the node's full [`orbit_proto::RoleSettings`], `{}` when empty, and the node's PKI
@@ -789,11 +816,13 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
 /// for `websocket`, also configures the Instance listener;
 /// for a role that makes the Instance bridge, also binds the node's services to it ([`rebind_bridge`])),
 /// then records the role `active` on success or `failed` if any step fails.
-async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
+async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDispatch) -> JobResult {
     let outcome = async {
-        require_online(state, node)
-            .await
-            .map_err(|e| format!("role {role}: {e}"))?;
+        if matches!(dispatch, RoleDispatch::RequireOnline) {
+            require_online(state, node)
+                .await
+                .map_err(|e| format!("role {role}: {e}"))?;
+        }
         let Some(record) = load_node(node).await? else {
             return Err(format!("role {role}: node was removed"));
         };
