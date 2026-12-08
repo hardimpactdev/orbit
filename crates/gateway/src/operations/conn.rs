@@ -319,4 +319,13 @@ impl AccessRemovalHook for AccessRemoval {
                 .map_err(laravel::Error::msg)
         })
     }
+
+    fn revoke_before_node_delete<'a>(
+        &'a self,
+        state: &'a AppState,
+        consumer: &'a str,
+        serving: &'a str,
+    ) -> HookFuture<'a> {
+        self.revoke(state, consumer, serving)
+    }
 }

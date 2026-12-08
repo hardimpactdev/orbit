@@ -182,7 +182,20 @@ fn removing_a_node_revokes_and_clears_its_conn_sessions() {
         let token = issue_token(&s, PHONE).await;
         let held = cdb::open(id, "phone").await.unwrap().unwrap();
 
-        let done = remove_phone(&s).await;
+        agent.hold_kind(action::CONN_SESSION_REVOKE);
+        let removal = laravel::task::spawn({
+            let s = s.clone();
+            async move { remove_phone(&s).await }
+        });
+        agent.wait_for_held_receipt().await;
+        assert!(db::get_node("phone").await.unwrap().is_some());
+        let pending = cdb::get_held(held.id).await.unwrap().unwrap();
+        assert_eq!(pending.status, cdb::status::REVOKING);
+        assert!(pending.token.is_none());
+        agent.hold(false);
+        s.bus.release_held();
+
+        let done = removal.await.unwrap();
         assert_eq!(done["status"], "succeeded", "{done}");
 
         assert!(db::get_node("phone").await.unwrap().is_none());

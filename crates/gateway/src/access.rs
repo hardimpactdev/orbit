@@ -361,22 +361,32 @@ pub async fn record_serving(serving: &crate::Serving) -> laravel::Result<()> {
 pub type HookFuture<'a> = Pin<Box<dyn Future<Output = db::Result<()>> + Send + 'a>>;
 
 /// What else ends when a grant ends. `removed` runs inside the removal's transaction, right after the grant is deleted,
-/// so its writes commit or roll back with the deletion; an error rolls the removal back. Work that reaches another
-/// machine belongs after the commit, in `revoke`, which may fail without undoing the removal; running the removal again
-/// calls `revoke` again.
+/// so its writes commit or roll back with the deletion; an error rolls the removal back. After the commit, an explicit
+/// grant removal calls `revoke`. Node removal lets hooks finish work that depends on the node's records before deleting
+/// them, then calls `node_removed` after the node deletion commits.
 ///
 /// Conn can use this seam to end the consumer’s held sessions on the serving node.
 pub trait AccessRemovalHook: Send + Sync {
     /// In the transaction: record what ends.
     fn removed<'a>(&'a self, consumer: &'a str, serving: &'a str) -> HookFuture<'a>;
 
-    /// After the commit, also when the grant was already absent: tell the machines that hold what ended.
+    /// After an explicit grant removal commits, also when the grant was already absent.
     fn revoke<'a>(
         &'a self,
         state: &'a AppState,
         consumer: &'a str,
         serving: &'a str,
     ) -> HookFuture<'a>;
+
+    /// After the grant removal commits, finish work that requires records the node deletion will erase.
+    fn revoke_before_node_delete<'a>(
+        &'a self,
+        _state: &'a AppState,
+        _consumer: &'a str,
+        _serving: &'a str,
+    ) -> HookFuture<'a> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 
     /// After a node record is deleted, end anything held by that identity.
     fn node_removed<'a>(&'a self, _state: &'a AppState, _node: &'a str) -> HookFuture<'a> {

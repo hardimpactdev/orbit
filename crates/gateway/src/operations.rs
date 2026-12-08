@@ -1112,7 +1112,7 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
         }
     };
     let _access_claim = state.locks.claim_node_access([node.as_str()]).await;
-    // Keep the node and its removal claim if a revoke fails, so a retry still has the subjects to revoke.
+    // Keep the node and its removal claim if a revoke needs its records for a retry.
     remove_node_access(&state, &node).await?;
     db::node_removal::delete(&node, offline)
         .await
@@ -1143,7 +1143,10 @@ async fn remove_node_access(state: &AppState, node: &str) -> Result<(), String> 
     let mut result = Ok(());
     for (consumer, serving) in &edges {
         for hook in state.access_hooks.iter() {
-            if let Err(error) = hook.revoke(state, consumer, serving).await {
+            if let Err(error) = hook
+                .revoke_before_node_delete(state, consumer, serving)
+                .await
+            {
                 result = Err(format!(
                     "node_access.revoke_failed: {consumer} on {serving}: {error}"
                 ));
