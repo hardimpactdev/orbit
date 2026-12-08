@@ -332,6 +332,113 @@ fn a_wake_or_start_renders_units_left_stale_by_a_domain_change_while_asleep() {
     }));
 }
 
+/// A dev-server preset that enters or leaves `running` re-routes `/__orbit/vite`: a start of a preset that failed at
+/// create publishes the dev server, a stop withdraws it, and the next start publishes it again.
+#[test]
+fn start_and_stop_of_a_dev_server_preset_reroute_the_dev_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, _| {
+        Ok(match kind {
+            action::PROCESS_CREATE | action::PROCESS_START => json!({"state": "active"}),
+            action::PROCESS_STOP => json!({"state": "inactive"}),
+            _ => json!({}),
+        })
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, _) = dev_instance_with_route(&agent).await;
+        let now = Utc::now();
+        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
+            .await
+            .unwrap();
+        // The preset failed at create, so the Route was published without the dev server.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes/converge",
+            Some(json!({"node": "prod"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        let vp = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "prod".into(),
+                instance_id: Some(i),
+                project_process_id: None,
+                name: "vp-dev".into(),
+                runtime: "systemd".into(),
+                spec:
+                    json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
+                                         "--base=/__orbit/vite/"],
+                             "preset": "vp-dev", "preset_version": 1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: "running".into(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        db::processes::set_state(vp.id, "failed", None, None, now)
+            .await
+            .unwrap();
+
+        let last_vite = || {
+            let converge = agent
+                .runs()
+                .into_iter()
+                .rfind(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+                .expect("a converge");
+            converge.params["sites"][0].get("vite_upstream").cloned()
+        };
+        let converges = || {
+            agent
+                .runs()
+                .iter()
+                .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+                .count()
+        };
+        assert_eq!(last_vite(), None);
+        for (verb, vite) in [
+            ("start", Some(json!("http://10.253.0.30:5173"))),
+            ("stop", None),
+            ("start", Some(json!("http://10.253.0.30:5173"))),
+        ] {
+            let before = converges();
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/processes/{}/{verb}", vp.id),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{verb}: {done}");
+            assert_eq!(converges(), before + 1, "{verb} converges the node");
+            assert_eq!(last_vite(), vite, "{verb}");
+        }
+        // A restart of a running dev server changes nothing Caddy serves.
+        let before = converges();
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/processes/{}/restart", vp.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(converges(), before);
+    }));
+}
+
 /// A failed APP_URL write puts the Route, the Instance's domain and its APP_URL back, and serves the old name again.
 #[test]
 fn a_failed_app_url_write_puts_the_route_back() {

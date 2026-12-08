@@ -284,7 +284,9 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
         }
         Err(_) => set_state(p.id, "failed", None, None).await?,
     }
-    res.map_err(|e| format!("process {}: {e}", p.name))
+    let out = res.map_err(|e| format!("process {}: {e}", p.name))?;
+    converge_dev_route(state, p).await?;
+    Ok(out)
 }
 
 /// process.start, process.stop and process.restart: the agent changes the unit; the Process
@@ -325,7 +327,26 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
         RUNNING
     };
     set_state(id, "active", Some(desired), out["state"].as_str()).await?;
+    converge_dev_route(&state, &p).await?;
     Ok(out)
+}
+
+/// When `p`'s Instance now runs another dev server than Caddy serves on its Routes (a dev-server preset entered or
+/// left `running`), converges the node's Routes under the Route publication hold so `/__orbit/vite` follows (Orbit
+/// publishes the dev route on the preset's start).
+async fn converge_dev_route(state: &AppState, p: &Process) -> Result<(), String> {
+    let Some(instance_id) = p.instance_id else {
+        return Ok(());
+    };
+    if !crate::api::routes::dev_server_stale(instance_id)
+        .await
+        .map_err(db_err)?
+    {
+        return Ok(());
+    }
+    require_online(state, &p.node).await?;
+    crate::api::routes::converge_held_step(state, &p.node, "route-dev-server").await?;
+    Ok(())
 }
 
 /// The agent's `process.create` params of a docker Process: its stored spec, its desired state, never `instance_id` (docker

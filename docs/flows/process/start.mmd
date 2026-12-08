@@ -46,10 +46,6 @@ sequenceDiagram
       %%> What it does:
       %%> - renders the unit with the Instance's current development-server environment and starts it
     end
-    opt Vite dev Process (not built yet)
-      %% not built yet: Vite dev Process preset dev route publication
-      A->>N: Publish the dev route<br/>not built yet
-    end
     alt systemd on node
       A->>N: Enable and start unit<br/>systemctl enable --now
       %%> Verifies the `X-Orbit-Process-ID` marker (`process.not_found` if missing, `process.name_collision` if unmarked), then enables and starts the unit.
@@ -73,6 +69,11 @@ sequenceDiagram
       %%> Result:
       %%> - sets Process `status` to `active`, `desired_state` to `running`, and `runtime_status` to the reported state
       %%> - marks `process.start` as `succeeded`
+      opt dev server differs from what Caddy serves
+        %% deviation: the Gateway converges the node's Routes (route.caddy_converge under the per-node Route publication hold) instead of the agent publishing the dev route
+        GW->>A: Converge the node's Routes<br/>&lt;op&gt;.route-dev-server · route.caddy_converge
+        %%> When a dev-server preset entered `running`, `/__orbit/vite` is published or withdrawn; another running Route publication on the node fails the Operation with `route.publication_held`.
+      end
     else node offline, start fails, or timeout
       N--xA: Step failed
       %%> When:

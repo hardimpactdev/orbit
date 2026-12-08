@@ -39,10 +39,6 @@ sequenceDiagram
     %%> What it does:
     %%> - checks the node is online and publishes a sealed `process.restart` order on NATS JetStream (with `instance_id` for an Instance Process, or `runtime: "docker"` for a Docker Process)
     %%> - agent checks its results journal first so a resent order never runs twice
-    opt Vite dev Process (not built yet)
-      %% not built yet: Vite dev Process preset dev route publication
-      A->>N: Publish the dev route<br/>not built yet
-    end
     alt systemd on node
       A->>N: Enable and cycle unit<br/>systemctl enable · process.restart
       %%> Verifies the `X-Orbit-Process-ID` marker (`process.not_found` if missing, `process.name_collision` if unmarked), enables the unit, and runs `process.restart` on it.
@@ -66,6 +62,11 @@ sequenceDiagram
       %%> Result:
       %%> - sets Process `status` to `active`, `desired_state` to `running`, and `runtime_status` to the reported state
       %%> - marks `process.restart` as `succeeded`
+      opt dev server differs from what Caddy serves
+        %% deviation: the Gateway converges the node's Routes (route.caddy_converge under the per-node Route publication hold) instead of the agent publishing the dev route
+        GW->>A: Converge the node's Routes<br/>&lt;op&gt;.route-dev-server · route.caddy_converge
+        %%> When a dev-server preset entered `running`, `/__orbit/vite` is published or withdrawn; another running Route publication on the node fails the Operation with `route.publication_held`.
+      end
     else node offline, cycle fails, or timeout
       N--xA: Step failed
       %%> When:
