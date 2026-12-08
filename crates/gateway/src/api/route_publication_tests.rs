@@ -1922,6 +1922,48 @@ fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and
             "{done}"
         );
         drop(held);
+
+        // (b) The retry deploys the same Processes, yet Caddy never got the dev server: it converges.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{inst}/deploy"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let converges: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+            .collect();
+        assert_eq!(converges.len(), 2, "the retry must converge Caddy");
+        assert_eq!(
+            converges[1].params["sites"][0]["vite_upstream"],
+            "http://10.253.0.30:5173"
+        );
+
+        // A deploy that changes nothing Caddy serves does not converge.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{inst}/deploy"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            agent
+                .runs()
+                .iter()
+                .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+                .count(),
+            2
+        );
         let deploy_runs_before = agent
             .runs()
             .iter()
@@ -1979,11 +2021,11 @@ fn deploy_default_dev_server_converge_respects_route_hold_checkpoints_resume_and
             .collect();
         assert_eq!(
             converges.len(),
-            2,
-            "resumed deploy must emit a second ROUTE_CADDY_CONVERGE"
+            3,
+            "resumed deploy must emit another ROUTE_CADDY_CONVERGE"
         );
         assert_eq!(
-            converges[1].params["sites"][0]["vite_upstream"],
+            converges[2].params["sites"][0]["vite_upstream"],
             "http://10.253.0.30:5173"
         );
     }));

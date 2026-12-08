@@ -1434,10 +1434,8 @@ pub fn site(
     });
     if let (None, Some(id)) = (&r.upstream, r.instance_id) {
         site["wake"] = json!({"instance_id": id, "activation_origin": activation_origin});
-        if let Some(t) = target
-            && let (Some(address), Some(port)) = (&t.address, t.vite_port)
-        {
-            site["vite_upstream"] = json!(format!("http://{address}:{port}"));
+        if let Some(vite) = target.and_then(wanted_vite) {
+            site["vite_upstream"] = json!(vite);
         }
     }
     Ok(Some(site))
@@ -1530,7 +1528,7 @@ async fn converge_with(
                 node,
                 action::ROUTE_CADDY_CONVERGE,
                 step,
-                json!({"sites": sites}),
+                json!({"sites": &sites}),
             )
             .await?
         }
@@ -1539,7 +1537,7 @@ async fn converge_with(
                 state,
                 node,
                 action::ROUTE_CADDY_CONVERGE,
-                json!({"sites": sites}),
+                json!({"sites": &sites}),
             )
             .await?
         }
@@ -1549,12 +1547,43 @@ async fn converge_with(
         .copied()
         .chain(retarget.map(|(id, _)| id))
         .collect();
-    match unserved(&out, &required) {
-        Some(id) => Err(format!(
+    if let Some(id) = unserved(&out, &required) {
+        return Err(format!(
             "route.target_not_ready: route {id}'s production Instance has no upstream.caddy on node {node}"
-        )),
-        None => Ok(out),
+        ));
     }
+    let skipped = |id: i64| unserved(&out, &[id]).is_some();
+    for site in &sites {
+        let Some(id) = site["id"].as_i64().filter(|id| !skipped(*id)) else {
+            continue;
+        };
+        rdb::set_published_vite(id, site["vite_upstream"].as_str())
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(out)
+}
+
+/// The dev-server upstream Caddy should serve for the app Routes of `target`, while it runs a dev server.
+fn wanted_vite(target: &rdb::InstanceTarget) -> Option<String> {
+    let (address, port) = (target.address.as_ref()?, target.vite_port?);
+    Some(format!("http://{address}:{port}"))
+}
+
+/// Whether Caddy serves an active app Route of Instance `instance_id` with another dev-server upstream than the
+/// Instance now runs: an Operation that changed its dev server must then converge the node. Comparing with what Caddy
+/// last published, not with the Instance's state before the change, keeps a converge that failed earlier from being
+/// lost on retry.
+pub(crate) async fn dev_server_stale(instance_id: i64) -> laravel::Result<bool> {
+    let published = rdb::published_vites(instance_id).await?;
+    if published.is_empty() {
+        return Ok(false);
+    }
+    let wanted = rdb::instance_target(instance_id)
+        .await?
+        .as_ref()
+        .and_then(wanted_vite);
+    Ok(published.iter().any(|p| *p != wanted))
 }
 
 /// The first of `required` the node skipped.

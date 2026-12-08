@@ -889,9 +889,6 @@ async fn deploy_default(
                 crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
                     .await?
                     .map(|t| t.token);
-            let had_dev_server = crate::db::processes::dev_server_port(id)
-                .await
-                .map_err(db_err)?;
             let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
             let params = json!({
                 "instance_id": i.id,
@@ -934,12 +931,7 @@ async fn deploy_default(
                 idb::set_seed(id, &seed, &commit, now).await?;
                 let removed =
                     jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"])).await?;
-                let has_dev_server = crate::db::processes::dev_server_port(id).await?;
-                let needs_converge = had_dev_server != has_dev_server
-                    && rdb::for_instance(id)
-                        .await?
-                        .iter()
-                        .any(|r| r.status == "active");
+                let needs_converge = crate::api::routes::dev_server_stale(id).await?;
                 let saved = json!({
                     "needs_converge": needs_converge,
                     "result": {
