@@ -344,7 +344,11 @@ fn create<P: Programs, F: Files>(
         Desired::Stopped
     };
     let activated = unit::stage(node, spec.id, &files.unit, &files.content).and_then(|staged| {
-        unit::activate(node, &files.unit, Change::after(&staged), desired).map(|a| (staged, a))
+        if staged.in_desired_state(desired) {
+            Ok((staged, unit::Activated { backup_left: false }))
+        } else {
+            unit::activate(node, &files.unit, Change::after(&staged), desired).map(|a| (staged, a))
+        }
     });
     let (staged, activated) = match activated {
         Ok(done) => done,
@@ -357,7 +361,14 @@ fn create<P: Programs, F: Files>(
     };
     let keep = files.environment.as_ref().map(|(path, _)| path.as_str());
     let environment_left = prune_environment(node, environment_dir, spec.id, keep).is_err();
-    let state = unit::status(node, spec.id, &files.unit)?;
+    let state = if staged.in_desired_state(desired) {
+        staged
+            .state
+            .clone()
+            .unwrap_or_else(|| "unknown".to_owned())
+    } else {
+        unit::status(node, spec.id, &files.unit)?
+    };
     Ok(json!({
         "unit": files.unit,
         "changed": staged.staged,
@@ -810,6 +821,8 @@ mod tests {
         calls: Vec<String>,
         /// Accounts `getent passwd` does not know.
         missing: Vec<String>,
+        /// `systemctl is-active` output; defaults to `"active"`.
+        active: Option<String>,
         /// `systemctl restart` fails, as for a command that does not start.
         restart_fails: bool,
         /// `systemd-analyze verify` refuses the candidate.
@@ -831,11 +844,14 @@ mod tests {
                     stdout: String::new(),
                     stderr: "bad unit".into(),
                 },
-                ("systemctl", ["is-active", _]) => Output {
-                    exit_code: 0,
-                    stdout: "active\n".into(),
-                    stderr: String::new(),
-                },
+                ("systemctl", ["is-active", _]) => {
+                    let state = self.active.as_deref().unwrap_or("active");
+                    Output {
+                        exit_code: if state == "active" { 0 } else { 3 },
+                        stdout: format!("{state}\n"),
+                        stderr: String::new(),
+                    }
+                }
                 ("getent", ["passwd", "--", user]) if self.missing.iter().any(|m| m == user) => {
                     Output {
                         exit_code: 2,
@@ -928,7 +944,7 @@ mod tests {
                 .contains(&"systemctl enable orbit-process-3-web.service".to_string())
         );
 
-        // A repeat changes nothing but the state, and the destroy takes both files.
+        // A repeat changes nothing and skips activation when already active; destroy takes both files.
         let out = create_with(&mut s, params).unwrap();
         assert_eq!(out["changed"], false);
         let target = Target {
@@ -1108,6 +1124,74 @@ mod tests {
         let err = create_with(&mut s, params).unwrap_err();
         assert!(matches!(err, ProcessError::Invalid { .. }), "{err}");
         assert!(!s.node.units.join("orbit-process-4-queue.service").exists());
+    }
+
+    #[test]
+    fn repeat_create_on_unchanged_unit_skips_restart_when_already_in_desired_state() {
+        let mut s = sandbox();
+        let params = json!({
+            "process_id": 6, "name": "worker", "command": ["/usr/bin/sleep", "infinity"],
+            "start": true
+        });
+        create_with(&mut s, params.clone()).unwrap();
+
+        // Unchanged unit already active with start=true: must not reload, enable, or restart.
+        s.node.programs.calls.clear();
+        s.node.programs.active = Some("active".into());
+        let out = create_with(&mut s, params.clone()).unwrap();
+        assert_eq!(out["changed"], false);
+        assert_eq!(out["state"], "active");
+        assert!(
+            !s.node.programs.calls.iter().any(|c| c.contains("restart")
+                || c.contains("enable")
+                || c.contains("daemon-reload")),
+            "unchanged active unit must not cycle: {:?}",
+            s.node.programs.calls
+        );
+
+        // Unchanged unit that is inactive with start=true: must reload, enable, and restart.
+        s.node.programs.calls.clear();
+        s.node.programs.active = Some("inactive".into());
+        create_with(&mut s, params.clone()).unwrap();
+        assert!(
+            s.node
+                .programs
+                .calls
+                .contains(&"systemctl restart orbit-process-6-worker.service".to_string()),
+            "inactive unit with start=true must restart: {:?}",
+            s.node.programs.calls
+        );
+
+        // Unchanged unit already inactive with start=false: must not reload or disable.
+        let mut stopped = params.clone();
+        stopped["start"] = json!(false);
+        s.node.programs.calls.clear();
+        s.node.programs.active = Some("inactive".into());
+        let out = create_with(&mut s, stopped.clone()).unwrap();
+        assert_eq!(out["changed"], false);
+        assert_eq!(out["state"], "inactive");
+        assert!(
+            !s.node
+                .programs
+                .calls
+                .iter()
+                .any(|c| c.contains("disable") || c.contains("daemon-reload")),
+            "unchanged inactive unit with start=false must skip activation: {:?}",
+            s.node.programs.calls
+        );
+
+        // Unchanged unit that is active with start=false: must reload and disable --now.
+        s.node.programs.calls.clear();
+        s.node.programs.active = Some("active".into());
+        create_with(&mut s, stopped).unwrap();
+        assert!(
+            s.node
+                .programs
+                .calls
+                .contains(&"systemctl disable --now orbit-process-6-worker.service".to_string()),
+            "active unit with start=false must stop: {:?}",
+            s.node.programs.calls
+        );
     }
 
     #[test]

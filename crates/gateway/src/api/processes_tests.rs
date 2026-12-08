@@ -767,6 +767,115 @@ async fn systemd_process_update_sets_and_clears_health_check(app: Application) {
 }
 
 #[laravel::test(app = with_online_agent)]
+async fn metadata_only_process_update_records_without_contacting_agent(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    let id = recorded(
+        "systemd",
+        json!({"command": ["/usr/bin/sleep", "infinity"]}),
+    )
+    .await;
+    db::processes::set_state(id, "active", Some("running"), Some("active"), Utc::now())
+        .await
+        .unwrap();
+    let tool = db::tools::insert(
+        &db::tools::NewTool {
+            node: "n1",
+            manager: "apt",
+            package: "php8.4-cli",
+            desired_version: None,
+            version_constraint: None,
+            apt_repository_id: None,
+            release: None,
+            status: "active",
+            installed_version: Some("8.4.1"),
+            owned: true,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let uri = format!("{P}/{id}");
+    let agent = s.bus.agent().unwrap();
+
+    // Gateway-only metadata changes on an active systemd Process contact no node.
+    for patch in [
+        json!({"restart_on_deploy": false}),
+        json!({"health_check": {"command": ["/bin/true"], "timeout_seconds": 10}}),
+        json!({"tool": tool.id}),
+        json!({"tool": null}),
+        json!({"health_check": null}),
+    ] {
+        let (status, res) = call(&s, Method::PATCH, &uri, Some(patch.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{patch}: {res}");
+        let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{patch}: {done}");
+        assert!(
+            agent.runs().is_empty(),
+            "metadata-only PATCH {patch} must not contact the node: {:?}",
+            agent.runs()
+        );
+    }
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    assert_eq!(p.spec.get("restart_on_deploy"), Some(&json!(false)));
+    assert_eq!(p.status, "active");
+    assert_eq!(p.runtime_status.as_deref(), Some("active"));
+    assert_eq!(db::tools::process_tool(id).await.unwrap(), None);
+
+    // Gateway-only metadata change on an active Docker Process contacts no node either.
+    let docker_id = recorded_named(
+        "cache",
+        "docker",
+        json!({"image": format!("redis@sha256:{}", "a".repeat(64))}),
+    )
+    .await;
+    db::processes::set_state(
+        docker_id,
+        "active",
+        Some("running"),
+        Some("running"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("{P}/{docker_id}"),
+        Some(json!({"restart_on_deploy": false, "health_check": {"command": ["redis-cli", "ping"]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(
+        agent.runs().is_empty(),
+        "docker metadata-only PATCH must not contact the node: {:?}",
+        agent.runs()
+    );
+    let dp = db::processes::get_process(docker_id).await.unwrap().unwrap();
+    assert_eq!(dp.spec.get("restart_on_deploy"), Some(&json!(false)));
+    assert_eq!(
+        dp.spec.get("health_check"),
+        Some(&json!({"command": ["redis-cli", "ping"]}))
+    );
+
+    // Changing a runtime field (command) still dispatches process.create to the node.
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &uri,
+        Some(json!({"command": ["/usr/bin/sleep", "30"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(agent.runs().len(), 1, "{:?}", agent.runs());
+    assert_eq!(agent.runs()[0].kind, orbit_proto::action::PROCESS_CREATE);
+}
+
+#[laravel::test(app = with_online_agent)]
 async fn update_takes_the_tool_a_systemd_process_runs(app: Application) {
     let s = with_node(&app).await;
     let id = recorded(

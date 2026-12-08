@@ -602,6 +602,20 @@ pub struct Staged {
     pub staged: bool,
     /// Whether the Process had a unit, which a publication replaces.
     pub previous: bool,
+    /// The unit's state when nothing was staged; `None` when a candidate waits for [`activate`].
+    pub state: Option<String>,
+}
+
+impl Staged {
+    /// Whether the unit on disk is unchanged and already in `desired` state (Orbit's
+    /// `RemoteProcessRuntimeManager::convergeAndActivateSystemd`), so [`activate`] can be skipped.
+    pub fn in_desired_state(&self, desired: Desired) -> bool {
+        !self.staged
+            && match desired {
+                Desired::Running => self.state.as_deref() == Some("active"),
+                Desired::Stopped => self.state.as_deref() == Some("inactive"),
+            }
+    }
 }
 
 fn candidate_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
@@ -635,9 +649,11 @@ pub fn stage<P: Programs, F: Files>(
 ) -> Result<Staged, ProcessError> {
     let current = node.owned_unit(process_id, unit, "inspect-unit", converge_failed)?;
     if current.as_deref() == Some(content) {
+        let state = node.status(process_id, unit)?;
         return Ok(Staged {
             staged: false,
             previous: true,
+            state: Some(state),
         });
     }
     let io_fail = |step: &str, error: io::Error| converge_failed(step.into(), Output::io(&error));
@@ -662,6 +678,7 @@ pub fn stage<P: Programs, F: Files>(
     Ok(Staged {
         staged: true,
         previous: current.is_some(),
+        state: None,
     })
 }
 

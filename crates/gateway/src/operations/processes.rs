@@ -227,10 +227,54 @@ pub fn docker_update_params(previous: &Process, candidate: &Process) -> Value {
     params
 }
 
+/// Whether changing `previous` to `candidate` alters any field the node agent applies to the unit
+/// or container. Gateway-only fields (`restart_on_deploy`, `health_check`, `tool`, and similar)
+/// need no node contact when the Process is already `active`.
+fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
+    if previous.runtime == "docker" {
+        let normalize = |spec: &Map<String, Value>| {
+            let mut m = crate::api::processes::docker::agent_spec(spec);
+            // `health_check` is evaluated only when the container itself is replaced; changing it
+            // alone leaves the container spec (`orbit.process.spec`) unchanged.
+            m.remove("health_check");
+            if m.get("environment")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+            {
+                m.remove("environment");
+            }
+            m
+        };
+        normalize(&previous.spec) != normalize(&candidate.spec)
+    } else {
+        let normalize = |p: &Process| {
+            let mut v = create_params(p, p.desired_state == RUNNING);
+            if let Some(m) = v.as_object_mut() {
+                if m.get("environment")
+                    .and_then(Value::as_object)
+                    .is_some_and(Map::is_empty)
+                {
+                    m.remove("environment");
+                }
+                if m.get("required_mount_paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    m.remove("required_mount_paths");
+                }
+            }
+            v
+        };
+        normalize(previous) != normalize(candidate)
+    }
+}
+
 /// process.update: sends the candidate spec stored encrypted in `operation_secrets` to the agent
 /// and writes it (and any Tool change) to the Process record only when the agent reports success.
 /// A systemd Process's unit converges through `process.create`; a docker Process's container is
-/// replaced through `process.update`. When the agent switched back to the previous container
+/// replaced through `process.update`. When an `active` Process changes only Gateway-side metadata
+/// (`restart_on_deploy`, `health_check`, `tool`, and similar), the Gateway records the update
+/// without contacting the node. When the agent switched back to the previous container
 /// (`process.upgrade_rolled_back`), the Process stays `active` with its previous spec; on any
 /// other agent failure it becomes `failed` while keeping its previous spec.
 pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
@@ -255,6 +299,10 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
             apply_update(id, &spec, tool, out["state"].as_str()).await?;
             return Ok(out);
         }
+        if p.status == "active" && !agent_spec_changed(&p, &candidate) {
+            apply_update(id, &spec, tool, p.runtime_status.as_deref()).await?;
+            return Ok(json!({"changed": false, "state": p.runtime_status}));
+        }
         require_online(&state, &p.node).await?;
         let res = send_action(
             &state,
@@ -268,6 +316,10 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
             Err(_) => set_state(id, "failed", None, None).await?,
         }
         return res.map_err(|e| format!("process {}: {e}", p.name));
+    }
+    if p.status == "active" && !agent_spec_changed(&p, &candidate) {
+        apply_update(id, &spec, tool, p.runtime_status.as_deref()).await?;
+        return Ok(json!({"changed": false, "state": p.runtime_status}));
     }
     require_online(&state, &p.node).await?;
     let res = send_action(

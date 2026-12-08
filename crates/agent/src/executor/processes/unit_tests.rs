@@ -106,13 +106,18 @@ fn staging_leaves_an_unchanged_unit_and_writes_a_verified_candidate() {
     let mut sandbox = sandbox();
     let path = sandbox.node.units.join(UNIT);
     fs::write(&path, unit("old")).unwrap();
+    sandbox.node.programs.active = "active".into();
+    let unchanged = stage(&mut sandbox.node, 7, UNIT, &unit("old")).unwrap();
     assert_eq!(
-        stage(&mut sandbox.node, 7, UNIT, &unit("old")).unwrap(),
+        unchanged,
         Staged {
             staged: false,
             previous: true,
+            state: Some("active".into()),
         }
     );
+    assert!(unchanged.in_desired_state(Desired::Running));
+    assert!(!unchanged.in_desired_state(Desired::Stopped));
 
     let staged = stage(&mut sandbox.node, 7, UNIT, &unit("new")).unwrap();
     assert_eq!((staged.staged, staged.previous), (true, true));
