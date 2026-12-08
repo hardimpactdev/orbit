@@ -196,3 +196,160 @@ pub(super) fn forget_original(database: &Path, operation: Uuid) -> Result<()> {
         result => Ok(result?),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app, db,
+        gateway_release::records::{self, Admission, Trigger},
+        operations,
+    };
+
+    const FIRST: &str = "1111111111111111111111111111111111111111";
+    const SECOND: &str = "2222222222222222222222222222222222222222";
+
+    #[tokio::test]
+    async fn vacuum_copies_committed_wal_data_and_keeps_keys_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let target = dir.path().join("backup");
+        let app = app::tool(path.to_str().unwrap(), None);
+
+        app.scope(async || {
+            db::sql("CREATE TABLE sample (n INTEGER)")?
+                .statement()
+                .await?;
+            db::sql("INSERT INTO sample VALUES (42)")?
+                .statement()
+                .await?;
+            assert!(path.with_extension("db-wal").is_file());
+            snapshot_with_keys(&target, ["test app key", "test seed"])
+                .await
+                .unwrap();
+            db::sql("INSERT INTO sample VALUES (7)")?
+                .statement()
+                .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+
+        for (name, value) in [("app.key", "test app key\n"), ("nats.seed", "test seed\n")] {
+            assert_eq!(fs::read_to_string(target.join(name)).unwrap(), value);
+            assert_eq!(
+                fs::metadata(target.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let mut backup = SqliteConnection::connect_with(&options(&target.join(DATABASE)))
+            .await
+            .unwrap();
+        let data: Vec<i64> = sqlx::query_scalar("SELECT n FROM sample")
+            .fetch_all(&mut backup)
+            .await
+            .unwrap();
+        assert_eq!(data, [42]);
+    }
+
+    #[tokio::test]
+    async fn explicit_restore_preserves_the_live_release_operation_and_can_restore_the_exact_original()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let target = dir.path().join("backup");
+        let app = app::tool(path.to_str().unwrap(), None);
+        let operation = app
+            .scope(async || {
+                app::migrate().await?;
+                db::sql("CREATE TABLE sample (n INTEGER)")?
+                    .statement()
+                    .await?;
+                db::sql("INSERT INTO sample VALUES (1)")?
+                    .statement()
+                    .await?;
+                operations::record("gateway", "node.add", serde_json::json!({})).await?;
+                let (old_op, _) = records::admit(
+                    "gateway",
+                    Admission {
+                        commit: SECOND,
+                        trigger: Trigger::Deploy,
+                        previous: FIRST,
+                        restore_from: None,
+                    },
+                )
+                .await?;
+                snapshot_with_keys(&target, ["test app key", "test seed"])
+                    .await
+                    .unwrap();
+                records::finish(
+                    old_op.id,
+                    &super::super::ResultRecord::verified(target.clone()),
+                    chrono::Utc::now(),
+                )
+                .await?;
+                db::sql("UPDATE operations SET status = 'succeeded' WHERE id = ?1")?
+                    .bind(old_op.id.to_string())
+                    .update()
+                    .await?;
+                db::sql("UPDATE sample SET n = 2")?.statement().await?;
+                let (op, _) = records::admit(
+                    "gateway",
+                    Admission {
+                        commit: FIRST,
+                        trigger: Trigger::Rollback,
+                        previous: SECOND,
+                        restore_from: Some(target.clone()),
+                    },
+                )
+                .await?;
+                // Match systemd stopping the Gateway: wait for SQLite's worker to close the file.
+                laravel::db::default_connection()?.close().await;
+                Ok::<_, laravel::Error>(op.id)
+            })
+            .await
+            .unwrap();
+        drop(app);
+
+        restore(&path, &target, operation).await.unwrap();
+        let mut db = SqliteConnection::connect_with(&options(&path))
+            .await
+            .unwrap();
+        let sample: i64 = sqlx::query_scalar("SELECT n FROM sample")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(sample, 1);
+        let (id, status, outcome): (String, String, String) = sqlx::query_as(
+            "SELECT operation_id, status, outcome FROM gateway_releases JOIN operations ON operation_id = operations.id WHERE outcome = 'queued'"
+        ).fetch_one(&mut db).await.unwrap();
+        assert_eq!(id, operation.to_string());
+        assert_eq!(status, "running");
+        assert_eq!(outcome, "queued");
+        let stale: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE kind = 'node.add'")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(stale, "failed");
+        db.close().await.unwrap();
+
+        undo_restore(&path, operation).await.unwrap();
+        let mut db = SqliteConnection::connect_with(&options(&path))
+            .await
+            .unwrap();
+        let sample: i64 = sqlx::query_scalar("SELECT n FROM sample")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(sample, 2);
+    }
+}

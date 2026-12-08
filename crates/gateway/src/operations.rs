@@ -1824,6 +1824,45 @@ mod resume_tests {
         assert_ne!(order_id("ping", None), order_id("ping", None));
     }
 
+    #[laravel::test(app = crate::app::testing)]
+    async fn gateway_release_failure_settles_the_record_and_operation_together(
+        _app: laravel::Application,
+    ) {
+        use crate::gateway_release::{KIND, Outcome, records};
+        let commit = "b".repeat(40);
+        let previous = "a".repeat(40);
+        let (mut op, _) = records::admit(
+            "gateway",
+            records::Admission {
+                commit: &commit,
+                previous: &previous,
+                trigger: records::Trigger::Deploy,
+                restore_from: None,
+            },
+        )
+        .await
+        .unwrap();
+        finish_gateway_release(
+            &mut op,
+            Ok(json!({
+                "outcome": "switched_back",
+                "error_code": "gateway.release_switched_back",
+                "message": "The previous Gateway is serving again.",
+                "snapshot": "/test/backup",
+            })),
+        )
+        .await
+        .unwrap();
+
+        let record = records::by_operation(op.id).await.unwrap().unwrap();
+        let operation = db::get_operation(op.id).await.unwrap().unwrap();
+        assert_eq!(operation.kind, KIND);
+        assert_eq!(record.outcome, Outcome::SwitchedBack);
+        assert_eq!(operation.status, Status::Failed);
+        assert_eq!(operation.result.unwrap()["outcome"], "switched_back");
+        assert_eq!(Some(record.updated_at), operation.finished_at);
+    }
+
     #[tokio::test]
     async fn only_the_long_jobs_resume() {
         let state = AppState::offline().await;
@@ -1836,6 +1875,10 @@ mod resume_tests {
         };
         let durable = [
             (kind::NODE_ADD, node_add.clone()),
+            (
+                crate::gateway_release::KIND,
+                json!({"commit": "0000000000000000000000000000000000000000"}),
+            ),
             (instances::CREATE, json!({"instance_id": 4})),
             (instances::DEPLOY, json!({"instance_id": 4, "commit": null})),
             (transfer::TRANSFER, transfer_from("a", "b")),

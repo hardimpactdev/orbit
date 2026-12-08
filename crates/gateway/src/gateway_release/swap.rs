@@ -366,3 +366,161 @@ pub(crate) fn main(path: &Path) -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(root: &Path) -> Plan {
+        let operation = Uuid::new_v4();
+        std::fs::create_dir_all(journal(root, operation)).unwrap();
+        Plan {
+            operation,
+            root: root.into(),
+            previous: "a".repeat(40),
+            target: "b".repeat(40),
+            snapshot: root.join("snapshot"),
+            restore_from: None,
+            database: root.join("gateway.db"),
+            health_url: "http://127.0.0.1:8080/health".into(),
+        }
+    }
+
+    #[test]
+    fn transient_swap_uses_the_previous_binary_and_the_persisted_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan(root.path());
+        plan.validate().unwrap();
+        let command = plan.command(false);
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "systemd-run");
+        let args: Vec<_> = command.get_args().collect();
+        assert!(args.contains(&std::ffi::OsStr::new("--wait")));
+        assert!(args.contains(&std::ffi::OsStr::new("--property=Type=exec")));
+        assert!(args.contains(&std::ffi::OsStr::new(&format!(
+            "--unit=orbit-gateway-release-{}",
+            plan.operation
+        ))));
+        assert_eq!(
+            args[args.len() - 3],
+            install::binary(root.path(), &plan.previous)
+        );
+        assert_eq!(args[args.len() - 2], ARG);
+        assert_eq!(args[args.len() - 1], plan_path(root.path(), plan.operation));
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        events: Vec<String>,
+        unhealthy: Vec<String>,
+    }
+
+    impl Host for Fake {
+        fn flip(&mut self, commit: &str) -> Result<()> {
+            self.events.push(format!("flip:{commit}"));
+            Ok(())
+        }
+
+        async fn stop(&mut self) -> Result<()> {
+            self.events.push("stop".into());
+            Ok(())
+        }
+
+        async fn restore(&mut self, _source: &Path) -> Result<()> {
+            self.events.push("restore".into());
+            Ok(())
+        }
+
+        async fn undo_restore(&mut self) -> Result<()> {
+            self.events.push("undo".into());
+            Ok(())
+        }
+
+        async fn restart_and_probe(&mut self, commit: &str) -> Result<()> {
+            self.events.push(format!("probe:{commit}"));
+            ensure!(
+                !self.unhealthy.iter().any(|bad| bad == commit),
+                "unhealthy Gateway"
+            );
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_deploy_switches_back_without_touching_the_database() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan(root.path());
+        let mut host = Fake {
+            unhealthy: vec![plan.target.clone()],
+            ..Fake::default()
+        };
+        let outcome = switch(&plan, &mut host, false).await;
+        assert_eq!(outcome.outcome, Outcome::SwitchedBack);
+        assert_eq!(
+            host.events,
+            [
+                format!("flip:{}", plan.target),
+                format!("probe:{}", plan.target),
+                format!("flip:{}", plan.previous),
+                format!("probe:{}", plan.previous),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_explicit_restore_reinstates_the_original_database_before_restarting() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = plan(root.path());
+        plan.restore_from = Some(root.path().join("previous-backup"));
+        let mut host = Fake {
+            unhealthy: vec![plan.target.clone()],
+            ..Fake::default()
+        };
+        let result = switch(&plan, &mut host, false).await;
+        assert_eq!(result.outcome, Outcome::SwitchedBack);
+        assert_eq!(
+            host.events,
+            [
+                "stop".into(),
+                "restore".into(),
+                format!("flip:{}", plan.target),
+                format!("probe:{}", plan.target),
+                "stop".into(),
+                "undo".into(),
+                format!("flip:{}", plan.previous),
+                format!("probe:{}", plan.previous),
+            ]
+        );
+
+        host.events.clear();
+        host.unhealthy = vec![plan.previous.clone()];
+        let result = switch(&plan, &mut host, true).await;
+        assert_eq!(result.outcome, Outcome::Failed);
+        assert_eq!(
+            host.events,
+            [
+                "stop".into(),
+                "undo".into(),
+                format!("flip:{}", plan.previous),
+                format!("probe:{}", plan.previous),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_gateway_consumes_the_result_of_the_helper_it_did_not_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan(root.path());
+        let lock = plan.lock().unwrap();
+        let wait = tokio::spawn({
+            let plan = plan.clone();
+            async move { continue_swap(&plan, async |_| panic!("a second unit must not start")).await }
+        });
+        let result = switch(&plan, &mut Fake::default(), false).await;
+        install::write_json(&plan.result_path(), &result).unwrap();
+        drop(lock);
+        let resumed = wait.await.unwrap().unwrap();
+        assert_eq!(resumed.outcome, Outcome::Verified);
+        assert_eq!(resumed.snapshot, Some(plan.snapshot));
+    }
+}

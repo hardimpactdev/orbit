@@ -185,3 +185,57 @@ pub(super) fn write_secret(path: &Path, value: &str) -> Result<()> {
     file.persist(path)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn artifact(root: &Path, commit: &str, data: &[u8]) {
+        let path = root.join("artifacts").join(commit);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("orbit-gateway"), data).unwrap();
+        fs::write(path.join("sha256"), format!("{SHA256_ABC}\n")).unwrap();
+    }
+
+    #[test]
+    fn only_a_matching_sha256_installs_an_immutable_version() {
+        let root = tempfile::tempdir().unwrap();
+        let commit = "a".repeat(40);
+        artifact(root.path(), &commit, b"wrong");
+        assert!(
+            stage(root.path(), &commit)
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256")
+        );
+        assert!(!binary(root.path(), &commit).exists());
+
+        artifact(root.path(), &commit, b"abc");
+        stage(root.path(), &commit).unwrap();
+        assert_eq!(digest(&binary(root.path(), &commit)).unwrap(), SHA256_ABC);
+        let source = root.path().join("artifacts").join(&commit);
+        fs::write(source.join("sha256"), "3".repeat(64)).unwrap();
+        assert!(stage(root.path(), &commit).is_err());
+        assert_eq!(digest(&binary(root.path(), &commit)).unwrap(), SHA256_ABC);
+    }
+
+    #[test]
+    fn retention_protects_the_current_and_previous_releases_and_counts_only_kept_versions() {
+        let root = tempfile::tempdir().unwrap();
+        let [a, b, c, d] = ['a', 'b', 'c', 'd'].map(|c| c.to_string().repeat(40));
+        for commit in [&a, &b, &c, &d] {
+            artifact(root.path(), commit, b"abc");
+            stage(root.path(), commit).unwrap();
+        }
+        flip(root.path(), &a).unwrap();
+        let missing = "e".repeat(40);
+        prune(root.path(), [&a, &b], &[missing, d.clone(), c.clone()], 3).unwrap();
+        assert_eq!(current(root.path()).unwrap().commit, a);
+        assert!(binary(root.path(), &b).exists());
+        assert!(binary(root.path(), &d).exists());
+        assert!(!binary(root.path(), &c).exists());
+        assert!(root.path().join("artifacts").is_dir());
+    }
+}

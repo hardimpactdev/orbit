@@ -292,3 +292,74 @@ fn already_current() -> ApiError {
         "The release is already current.",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::api::tests::{GatewayRequests, SERVING_NODE, record_serving};
+
+    const PATH: &str = "/api/v1/gateway/releases";
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const PREVIOUS: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn release_routes_use_the_record_contract_and_refuse_a_second_release(
+        app: laravel::Application,
+    ) {
+        record_serving().await;
+        app.post(PATH)
+            .json(json!({"commit": "short"}))
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
+            .assert_json_path("error.code", "gateway.release_commit_invalid");
+        app.get(format!("{PATH}/invalid"))
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
+            .assert_json_path("error.code", "gateway.release_id_invalid");
+        app.get(format!("{PATH}/1"))
+            .await
+            .assert_not_found()
+            .assert_json_path("error.code", "gateway.release_not_found");
+
+        let (op, record) = records::admit(
+            SERVING_NODE,
+            records::Admission {
+                commit: SHA,
+                trigger: Trigger::Deploy,
+                previous: PREVIOUS,
+                restore_from: None,
+            },
+        )
+        .await
+        .unwrap();
+        app.post(PATH)
+            .json(json!({"commit": SHA}))
+            .await
+            .assert_status(StatusCode::CONFLICT)
+            .assert_json_path("error.code", "gateway.release_in_progress");
+        app.post(format!("{PATH}/{}/rollback", release_id(PREVIOUS)))
+            .json(json!({}))
+            .await
+            .assert_status(StatusCode::CONFLICT)
+            .assert_json_path("error.code", "gateway.release_in_progress");
+
+        for selector in [record.id.to_string(), "0123456".into()] {
+            let response = app.get(format!("{PATH}/{selector}")).await;
+            response
+                .assert_ok()
+                .assert_json_path("data.outcome", "queued")
+                .assert_json_path("data.sha", SHA)
+                .assert_json_path("data.phases.run.operation_id", op.id.to_string());
+            let body: serde_json::Value = serde_json::from_str(&response.text()).unwrap();
+            let request_id = body["meta"]["request_id"].as_str().unwrap();
+            assert!(Uuid::parse_str(request_id).is_ok());
+            response.assert_header("x-orbit-request-id", request_id);
+        }
+        app.get(PATH)
+            .await
+            .assert_ok()
+            .assert_json_path("data.0.sha", SHA);
+    }
+}
