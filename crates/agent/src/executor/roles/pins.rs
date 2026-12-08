@@ -75,7 +75,7 @@ pub const CONN_SERVER: Artifact = Artifact {
     sha256: "4e6861f8d0da90e5795b207f5c3cc9daef6881752cf9d97e50b02cf2d68118ab",
 };
 
-pub const REVERB_IMAGE: &str = "ghcr.io/hardimpactdev/orbit-reverb@sha256:c671ff38ee1f19e174190fbedf59511c846ac03e981f1ac313779ade3d50e216";
+pub const REVERB_IMAGE: &str = "ghcr.io/hardimpactdev/orbit-reverb@sha256:74a33f0b4f0a48a54dfbaaabb83887f6646963a25b98dda42de10a0503f7e05b";
 
 /// Incus 7.0.2 (LTS 7.0), the daemon and the client: Orbit's `incus-base` and `incus-client` pins in `core.yaml`, the
 /// packages its Instance fleet Nodes install (the metapackage `incus` only adds the VM tools a container host does not need).
