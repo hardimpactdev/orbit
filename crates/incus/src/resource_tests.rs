@@ -317,6 +317,28 @@ fn finished(code: u64) -> Reply {
     )
 }
 
+#[test]
+fn snapshot_rename_posts_the_new_name_and_waits_for_incus() {
+    let fake = Fake::new(vec![queued(), finished(200)]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    Local::at(&fake.socket())
+        .snapshot_rename("orbit-dev", "app", "next%abc", "seed-abc", deadline)
+        .unwrap();
+
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(
+        seen[0].path,
+        "/1.0/instances/app/snapshots/next%2525abc?project=orbit-dev"
+    );
+    assert_eq!(seen[0].body, json!({"name": "seed-abc"}));
+    assert_eq!(seen[1].method, "GET");
+    assert!(seen[1]
+        .path
+        .starts_with("/1.0/operations/op1/wait?timeout="));
+}
+
 fn instance(devices: Value) -> Value {
     let mut instance = json!({"name": "c1", "status": "Stopped", "architecture": "x86_64", "config": {"limits.cpu": "1"},
         "ephemeral": false, "profiles": ["default"], "stateful": false, "description": "", "expanded_devices": {"root": {}}});

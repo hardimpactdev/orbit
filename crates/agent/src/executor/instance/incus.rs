@@ -94,9 +94,8 @@ pub fn read(project: &str, name: &str) -> Result<Option<ExpandedInstance>, Strin
     }))
 }
 
-/// Runs the `incus` command under `timeout <secs>` and answers its standard output. Only for what `orbit-incus` has no
-/// primitive for: `export` and the resume of a frozen container. Errors name the program and its verb with
-/// the tail of its standard error; other arguments stay out of them.
+/// Runs `incus list` for Schedule run collection under `timeout <secs>` and answers its standard output.
+/// Errors include the program, its verb and the tail of standard error.
 pub fn command(secs: u64, argv: &[&str]) -> Result<String, String> {
     let label = match argv {
         [program, verb, ..] if !verb.starts_with('-') => format!("{program} {verb}"),

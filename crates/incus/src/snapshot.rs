@@ -1,10 +1,36 @@
-//! `incus.snapshot.ensure`: one snapshot of one instance, or its absence.
+//! Instance snapshot creation, deletion and rename.
+
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::exec::{encoded, names};
 use crate::read::encode;
-use crate::{connect, not_converged, resource, Failure, State, NAME};
+use crate::{connect, not_converged, resource, resources, Failure, Local, State, NAME};
+
+impl Local {
+    /// Renames an existing instance snapshot and waits for Incus to finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid names or if Incus refuses or cannot finish the rename.
+    pub fn snapshot_rename(
+        &self,
+        project: &str,
+        instance: &str,
+        from: &str,
+        to: &str,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        names(project, instance)?;
+        resources(&[from, to])?;
+        let path = named_path(&encoded(project), instance, from);
+        self.server
+            .until(deadline)
+            .change("POST", &path, Some(&json!({"name": to})), None)
+    }
+}
 
 /// Snapshot request parameters for the Incus client.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

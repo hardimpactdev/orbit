@@ -69,6 +69,15 @@ fn archive(ctx: &Context, transfer: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{transfer}.tar.zst")))
 }
 
+fn create_archive(path: &Path) -> Result<File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))
+}
+
 /// Brings the source container to Stopped for its export and drops the address its NIC reserves. A container that is
 /// not stopped wakes through the power path first: a Frozen one is restored and unfrozen under the power lock, its swap
 /// limits closed and its asleep marker removed, so nothing of its sleep goes into the export. Then it stops. The reserved
@@ -113,22 +122,10 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
     power_discard(ctx, p.instance_id)?;
     let file = archive(ctx, &p.transfer)?;
     let _ = fs::remove_file(&file);
-    let file_arg = file.to_string_lossy().into_owned();
     let result = (|| {
-        incus::command(
-            MOVE_SECONDS,
-            &[
-                "incus",
-                "export",
-                "--project",
-                &project,
-                "--instance-only",
-                "--compression",
-                "zstd",
-                &name,
-                &file_arg,
-            ],
-        )?;
+        orbit_incus::Local::default()
+            .export_instance_zstd(&project, &name, &mut create_archive(&file)?, deadline())
+            .map_err(incus::incus_error)?;
         let (sha256, bytes) = digest(&file)?;
         if bytes > BYTE_LIMIT {
             return Err(format!(
@@ -418,12 +415,7 @@ async fn receive(
 ) -> Result<(String, u64), String> {
     let mut object =
         orbit_proto::object::Reader::new(client.clone(), &ctx.subject_prefix, &ctx.node, transfer);
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)
-        .map_err(|e| format!("create {}: {e}", file.display()))?;
+    let mut out = create_archive(file)?;
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
     while let Some(chunk) = object

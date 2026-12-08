@@ -1257,21 +1257,10 @@ impl Machine for Container<'_> {
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-        // A rename needs no free ID range.
-        incus::command(
-            300,
-            &[
-                "incus",
-                "snapshot",
-                "rename",
-                "--project",
-                &self.project,
-                &self.name,
-                from,
-                to,
-            ],
-        )
-        .map(drop)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        orbit_incus::Local::default()
+            .snapshot_rename(&self.project, &self.name, from, to, deadline)
+            .map_err(incus::incus_error)
     }
 
     fn snapshot_delete(&mut self, name: &str) -> Result<(), String> {
