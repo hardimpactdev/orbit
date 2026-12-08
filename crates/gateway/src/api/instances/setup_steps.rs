@@ -11,7 +11,6 @@ use axum::{
     extract::{Path, rejection::JsonRejection},
     http::StatusCode,
 };
-use laravel::routing::Router;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -31,11 +30,27 @@ pub const MAX_COMMAND: usize = 4096;
 pub const MAX_INPUTS: usize = 32;
 const LABEL: &str = "setup step";
 
-pub fn routes(route: &mut Router) {
-    route.get("/projects/{project}/setup-steps", list);
-    route.post("/projects/{project}/setup-steps", create);
-    route.patch("/projects/{project}/setup-steps/{step}", update);
-    route.delete("/projects/{project}/setup-steps/{step}", destroy);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.get(
+        "instance:setup-step:list",
+        "/projects/{project}/setup-steps",
+        list,
+    );
+    route.post(
+        "instance:setup-step:create",
+        "/projects/{project}/setup-steps",
+        create,
+    );
+    route.patch(
+        "instance:setup-step:update",
+        "/projects/{project}/setup-steps/{step}",
+        update,
+    );
+    route.delete(
+        "instance:setup-step:destroy",
+        "/projects/{project}/setup-steps/{step}",
+        destroy,
+    );
 }
 
 /// A step of an ordered, named list: setup, teardown and dev deploy steps.

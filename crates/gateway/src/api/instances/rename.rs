@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
@@ -19,8 +19,8 @@ use crate::{
     operations,
 };
 
-pub fn routes(route: &mut Router) {
-    route.post("/instances/{instance}/rename", rename);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.post("instance:rename", "/instances/{instance}/rename", rename);
 }
 
 struct Rename {

@@ -387,7 +387,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    app::serve(config).run()
+    match app::serve(config) {
+        Ok(app) => app.run(),
+        Err(err) => {
+            eprintln!("orbit-gateway: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn import_project_instructions() -> anyhow::Result<()> {

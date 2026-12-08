@@ -7,12 +7,12 @@ use std::time::Duration;
 use laravel::Application;
 use laravel::config::{Env, database::ConnectionConfig, logging::LogLevel};
 use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
-use laravel::foundation::ApplicationBuilder;
+use laravel::foundation::{ApplicationBuilder, StartupError};
 use laravel::http::middleware::{
     ConvertEmptyStringsToNull, HandleCors, SpoofMethods, TrimStrings, TrustHosts,
 };
 
-use crate::{AppState, Config, api, operations, presence};
+use crate::{AppState, Config, api, mcp, operations, presence};
 
 #[path = "../database/migrations/2026_12_07_000000_schema.rs"]
 mod schema_migration;
@@ -122,6 +122,24 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
         })
 }
 
+/// Installs the application router for MCP dispatch after the HTTP routes are built.
+fn with_mcp(builder: ApplicationBuilder) -> Result<Application, StartupError> {
+    let dispatch = mcp::Dispatch::default();
+    let app = builder
+        .with_services({
+            let dispatch = dispatch.clone();
+            move |services| {
+                services.singleton(move |_| {
+                    let dispatch = dispatch.clone();
+                    async move { Ok(dispatch) }
+                });
+            }
+        })
+        .try_create()?;
+    dispatch.install(&app);
+    Ok(app)
+}
+
 /// The Gateway needs `APP_KEY` to read and write every stored secret, so it does not start without
 /// a valid one.
 pub(crate) fn check_key() -> laravel::Result<()> {
@@ -157,7 +175,7 @@ pub fn tool(db_path: &str) -> Application {
 
 /// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
 /// the presence and node state view.
-pub fn serve(config: Config) -> ApplicationBuilder {
+pub fn serve(config: Config) -> Result<Application, StartupError> {
     let env = Env::from_iter(
         PASSED_THROUGH
             .into_iter()
@@ -167,7 +185,7 @@ pub fn serve(config: Config) -> ApplicationBuilder {
     let database = sqlite(&config.db_path);
     let serving = config.serving.clone();
     let config = Arc::new(config);
-    configure(&listen, env, database)
+    let builder = configure(&listen, env, database)
         .with_services(move |services| {
             services.singleton(move |_| {
                 let config = Arc::clone(&config);
@@ -285,7 +303,8 @@ pub fn serve(config: Config) -> ApplicationBuilder {
             })?;
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
-        })
+        });
+    with_mcp(builder)
 }
 
 fn with_access_hooks(mut state: AppState) -> AppState {
@@ -303,6 +322,21 @@ pub fn testing() -> Application {
 /// [`testing`] after `change` adjusts the Gateway's settings.
 #[cfg(test)]
 pub fn testing_with(change: fn(&mut AppState)) -> Application {
+    testing_builder(change).create()
+}
+
+#[cfg(test)]
+pub fn testing_mcp() -> Application {
+    testing_mcp_with(|_| {})
+}
+
+#[cfg(test)]
+pub fn testing_mcp_with(change: fn(&mut AppState)) -> Application {
+    with_mcp(testing_builder(change)).expect("build the MCP test Gateway")
+}
+
+#[cfg(test)]
+fn testing_builder(change: fn(&mut AppState)) -> ApplicationBuilder {
     use laravel::crypt::{Cipher, Encrypter};
 
     let env = Env::from_iter([
@@ -323,7 +357,6 @@ pub fn testing_with(change: fn(&mut AppState)) -> Application {
             Ok(state)
         });
     })
-    .create()
 }
 
 /// A test Gateway on the SQLite file `path`, whose orders `agent` takes: two of them in turn on one file are a Gateway

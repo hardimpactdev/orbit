@@ -6,10 +6,7 @@
 //! off. The Gateway is the only gate: node agents run what the Gateway sends them and never read a switch.
 
 use axum::{extract::Path, http::StatusCode};
-use laravel::{
-    http::{Middleware, Next, Request, Response},
-    routing::Router,
-};
+use laravel::http::{Middleware, Next, Request, Response};
 use orbit_extension::{Extension, SwitchError};
 use serde_json::{Value, json};
 
@@ -19,14 +16,23 @@ use crate::{
     extensions::registry,
 };
 
-pub fn routes(route: &mut Router) {
-    route.get("/extensions", list_route);
-    route.post("/extensions/{extension}/enable", enable_route);
-    route.post("/extensions/{extension}/disable", disable_route);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("extension:list", "/extensions", list_route);
+    route.post(
+        "extension:enable",
+        "/extensions/{extension}/enable",
+        enable_route,
+    );
+    route.post(
+        "extension:disable",
+        "/extensions/{extension}/disable",
+        disable_route,
+    );
     for extension in registry().iter() {
-        route
-            .middleware(RequireEnabledExtension(extension.slug()))
-            .group(|route| extension.routes(route));
+        let slug = extension.slug();
+        route.extension(slug, RequireEnabledExtension(slug), |route| {
+            extension.routes(route)
+        });
     }
 }
 

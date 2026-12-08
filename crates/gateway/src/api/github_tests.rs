@@ -610,6 +610,7 @@ async fn mcp(s: &TestState, method: &str, params: Value) -> Value {
     let res = s
         .app
         .request(Method::POST, "/mcp")
+        .header("host", "gw.example:8443")
         .json(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .await;
     serde_json::from_str(&res.text()).unwrap()
@@ -629,7 +630,7 @@ async fn tool(s: &TestState, name: &str, arguments: Value) -> (Value, bool) {
     )
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = crate::app::testing_mcp)]
 async fn mcp_serves_the_family_but_never_takes_a_key(app: Application) {
     let s = state(&app).await;
     let names: Vec<String> = mcp(&s, "tools/list", json!({})).await["result"]["tools"]
@@ -651,18 +652,29 @@ async fn mcp_serves_the_family_but_never_takes_a_key(app: Application) {
     let (body, error) = tool(&s, "github-app-show", json!({})).await;
     assert!(error);
     assert_eq!(body["error"]["code"], "github.app_missing");
-    // Without the HTTP Host, a first registration needs gateway_url.
+    // The first registration uses the request's host like the HTTP route.
     let (body, error) = tool(&s, "github-app-install", json!({})).await;
-    assert!(error);
-    assert_eq!(body["status"], 422);
+    assert!(!error, "{body}");
+    assert!(
+        body["data"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://gw.example:8443/api/v1/github/app/register?state=")
+    );
     let (body, error) = tool(
         &s,
         "github-app-install",
-        json!({"gateway_url": "https://gw.example"}),
+        json!({"gateway_url": "https://other.example"}),
     )
     .await;
     assert!(!error, "{body}");
     assert_eq!(body["data"]["step"], "register");
+    assert!(
+        body["data"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://other.example/api/v1/github/app/register?state=")
+    );
 
     store_app(None).await;
     let _http = client::fake().with("api.github.com/app/installations?*", installations_page());

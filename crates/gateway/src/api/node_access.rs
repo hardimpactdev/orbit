@@ -4,7 +4,7 @@
 
 use axum::{Extension, extract::Path, http::StatusCode};
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde_json::json;
 
 use super::{ApiError, ApiResult, data, nodes::find_node};
@@ -14,9 +14,13 @@ use crate::{
     locks::{Claim, Key, ResourceKind},
 };
 
-pub fn routes(route: &mut Router) {
-    route.put("/nodes/{node}/access/{consumer}", add);
-    route.delete("/nodes/{node}/access/{consumer}", remove);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.put("node:access:add", "/nodes/{node}/access/{consumer}", add);
+    route.delete(
+        "node:access:remove",
+        "/nodes/{node}/access/{consumer}",
+        remove,
+    );
 }
 
 /// Repeating a grant that exists succeeds with `already_exists`.

@@ -21,7 +21,7 @@ use axum::{
     response::Response,
 };
 use chrono::{DateTime, Utc};
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_extension::{RouteCreate, RoutePublication, RouteTarget};
 use orbit_proto::action;
 use serde::{Deserialize, Serialize};
@@ -53,14 +53,14 @@ pub mod kind {
 /// Roles that install Caddy, so a node with one of them can serve Routes.
 const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "websocket", "ingress"];
 
-pub fn routes(route: &mut Router) {
-    route.get("/routes", list);
-    route.post("/routes", create);
-    route.post("/routes/converge", converge_node);
-    route.get("/routes/{route}", show);
-    route.patch("/routes/{route}", update);
-    route.delete("/routes/{route}", destroy);
-    route.put("/routes/{route}/target", target_set);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("route:list", "/routes", list);
+    route.post("route:create", "/routes", create);
+    route.post("route:converge", "/routes/converge", converge_node);
+    route.get("route:show", "/routes/{route}", show);
+    route.patch("route:update", "/routes/{route}", update);
+    route.delete("route:destroy", "/routes/{route}", destroy);
+    route.put("route:target:set", "/routes/{route}/target", target_set);
 }
 
 fn view(r: Route) -> Value {

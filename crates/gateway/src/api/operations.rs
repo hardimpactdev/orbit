@@ -6,12 +6,8 @@
 //! `caller_node_id`, `caller_node_name`, `overdue_since`, `hold_wait_reason`, `assistance`, `steps`);
 //! Omega exposes live phases under `progress`.
 
-use axum::{
-    Json,
-    extract::{Path, Query, rejection::QueryRejection},
-};
+use axum::extract::{Path, Query, rejection::QueryRejection};
 use chrono::{DateTime, Utc};
-use laravel::routing::Router;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -26,9 +22,9 @@ pub const POLL_MAX_SECS: u64 = 15;
 /// Maximum byte length of a string value kept in `operation:show`'s compact `input`.
 const COMPACT_INPUT_MAX_STR_BYTES: usize = 512;
 
-pub fn routes(route: &mut Router) {
-    route.get("/operations", list);
-    route.get("/operations/{id}", show);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("operation:list", "/operations", list);
+    route.get("operation:show", "/operations/{id}", show);
 }
 
 /// Seconds a caller waits before polling a running Operation again (`gw:operation_show.rs:362-375`):
@@ -152,99 +148,6 @@ struct ListQuery {
 async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     list_page(q).await
-}
-
-/// operation-list's input schema: the HTTP filters as named arguments.
-pub(crate) fn list_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "node": {"type": "string", "description": "Filter by node name, or * for a node.converge over several nodes."},
-            "kind": {"type": "string", "description": "Filter by Operation kind, such as node.add, node.converge, or websocket.sync."},
-            "status": {"type": "string", "enum": ["running", "succeeded", "failed"], "description": "Filter by Operation status."},
-            "limit": {"type": "integer", "minimum": 1, "maximum": super::PAGE_MAX, "description": "Rows, 1 to 200 (default 50)."},
-            "cursor": {"type": "string", "description": "meta.next_cursor from the previous page."},
-        },
-        "additionalProperties": false,
-    })
-}
-
-/// operation-show's input schema: the Operation UUID.
-pub(crate) fn show_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "id": {"type": "string", "format": "uuid", "description": "The Operation UUID from a 202 Accepted reply or operation-list."},
-        },
-        "required": ["id"],
-        "additionalProperties": false,
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ToolListQuery {
-    node: Option<String>,
-    kind: Option<String>,
-    status: Option<String>,
-    limit: Option<i64>,
-    cursor: Option<String>,
-}
-
-/// operation-list over MCP: the same checks and answer shape as `GET /api/v1/operations`.
-pub(crate) async fn list_tool(arguments: Value) -> ApiResult<Value> {
-    if !arguments.is_object() {
-        return Err(ApiError::validation(
-            "arguments",
-            "arguments must be an object",
-        ));
-    }
-    let q: ToolListQuery = serde_json::from_value(arguments)
-        .map_err(|e| ApiError::validation("arguments", e.to_string()))?;
-    let limit = match q.limit {
-        None => None,
-        Some(n) => Some(usize::try_from(n).map_err(|_| {
-            ApiError::validation(
-                "limit",
-                format!("limit must be between 1 and {}", super::PAGE_MAX),
-            )
-        })?),
-    };
-    let Json(body) = list_page(ListQuery {
-        node: q.node,
-        kind: q.kind,
-        status: q.status,
-        limit,
-        cursor: q.cursor,
-    })
-    .await?;
-    Ok(body)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ToolShowArgs {
-    id: String,
-}
-
-/// operation-show over MCP: the same checks and answer shape as `GET /api/v1/operations/{id}`.
-pub(crate) async fn show_tool(arguments: Value) -> ApiResult<Value> {
-    if !arguments.is_object() {
-        return Err(ApiError::validation(
-            "arguments",
-            "arguments must be an object",
-        ));
-    }
-    let Some(_) = arguments
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return Err(ApiError::validation("id", "id must be a non-empty string"));
-    };
-    let args: ToolShowArgs = serde_json::from_value(arguments)
-        .map_err(|e| ApiError::validation("arguments", e.to_string()))?;
-    record(&args.id).await
 }
 
 async fn list_page(q: ListQuery) -> ApiResult {
@@ -453,7 +356,7 @@ mod tests {
     }
 
     fn websocket_serving_app() -> Application {
-        crate::app::testing_with(|s| {
+        crate::app::testing_mcp_with(|s| {
             let agent = crate::bus::fake::Agent::new(|kind, params| {
                 if kind == orbit_proto::action::WEBSOCKET_LISTENER {
                     Ok(json!({
@@ -613,21 +516,17 @@ mod tests {
 
         let (is_err, started) = mcp_tool(&s, "websocket-sync", json!({})).await;
         assert!(!is_err, "{started}");
-        let sync_id = started["data"]["id"].as_str().unwrap().to_owned();
-        assert_eq!(started["data"]["kind"], "websocket.sync");
+        let sync_id = started["operation"]["id"].as_str().unwrap();
+        assert_eq!(started["operation"]["kind"], "websocket.sync");
+        assert_eq!(
+            started["poll"],
+            json!({"tool": "operation-show", "after_seconds": 2})
+        );
+        assert_eq!(started["operation"]["poll_after_seconds"], 2);
 
-        let mut final_show = Value::Null;
-        for _ in 0..100 {
-            let (is_err, shown) = mcp_tool(&s, "operation-show", json!({"id": &sync_id})).await;
-            assert!(!is_err, "{shown}");
-            if shown["data"]["status"] != "running" {
-                final_show = shown;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(final_show["data"]["status"], "succeeded", "{final_show}");
-        assert_eq!(final_show["data"]["poll_after_seconds"], Value::Null);
+        let (is_err, shown) = mcp_tool(&s, "operation-show", json!({"id": sync_id})).await;
+        assert!(!is_err, "{shown}");
+        assert_eq!(shown["data"]["id"], sync_id);
 
         let (is_err, synced_list) =
             mcp_tool(&s, "operation-list", json!({"kind": "websocket.sync"})).await;

@@ -12,7 +12,6 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use laravel::routing::Router;
 use serde::{Deserialize, Deserializer};
 
 use super::find_project;
@@ -30,11 +29,27 @@ pub const MAX_INPUTS: usize = 16;
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const LABEL: &str = "development deploy step";
 
-pub fn routes(route: &mut Router) {
-    route.get("/projects/{project}/dev-deploy-steps", list);
-    route.post("/projects/{project}/dev-deploy-steps", create);
-    route.patch("/projects/{project}/dev-deploy-steps/{step}", update);
-    route.delete("/projects/{project}/dev-deploy-steps/{step}", destroy);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.get(
+        "project:dev-deploy-step:list",
+        "/projects/{project}/dev-deploy-steps",
+        list,
+    );
+    route.post(
+        "project:dev-deploy-step:create",
+        "/projects/{project}/dev-deploy-steps",
+        create,
+    );
+    route.patch(
+        "project:dev-deploy-step:update",
+        "/projects/{project}/dev-deploy-steps/{step}",
+        update,
+    );
+    route.delete(
+        "project:dev-deploy-step:destroy",
+        "/projects/{project}/dev-deploy-steps/{step}",
+        destroy,
+    );
 }
 
 fn check_command(c: &str) -> Result<(), ApiError> {

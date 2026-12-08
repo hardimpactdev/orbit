@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde_json::json;
 
 use super::{ApiError, ApiResult, accepted, data};
@@ -27,8 +27,12 @@ use crate::{
     operations::{self, conn as ops},
 };
 
-pub fn routes(route: &mut Router) {
-    route.get("/conn/environments/{environment}/session", session);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get(
+        "conn:environment:session",
+        "/conn/environments/{environment}/session",
+        session,
+    );
 }
 
 async fn session(

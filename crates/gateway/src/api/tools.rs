@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::{
     action,
     state::{PROTECTED, ROLE_OWNED},
@@ -36,20 +36,36 @@ use crate::{
     operations::{self, tools as jobs},
 };
 
-pub fn routes(route: &mut Router) {
-    route.get("/tools", list);
-    route.post("/tools", install);
-    route.post("/tools/adopt", adopt);
-    route.get("/tools/{tool}", show);
-    route.post("/tools/{tool}/update", update);
-    route.delete("/tools/{tool}", remove);
-    route.post("/nodes/{node}/tools/converge", converge);
-    route.get("/tool-inventory", scan);
-    route.get("/tool-managers", manager_list);
-    route.get("/apt-repositories", repository_list);
-    route.post("/apt-repositories", repository_add);
-    route.get("/apt-repositories/{repository}", repository_show);
-    route.delete("/apt-repositories/{repository}", repository_remove);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("tool:list", "/tools", list);
+    route.post("tool:install", "/tools", install);
+    route.post("tool:adopt", "/tools/adopt", adopt);
+    route.get("tool:show", "/tools/{tool}", show);
+    route.post("tool:update", "/tools/{tool}/update", update);
+    route.delete("tool:remove", "/tools/{tool}", remove);
+    route.post("tool:converge", "/nodes/{node}/tools/converge", converge);
+    route.get("tool:scan", "/tool-inventory", scan);
+    route.get("tool:manager:list", "/tool-managers", manager_list);
+    route.get(
+        "tool:apt-repository-list",
+        "/apt-repositories",
+        repository_list,
+    );
+    route.post(
+        "tool:apt-repository-add",
+        "/apt-repositories",
+        repository_add,
+    );
+    route.get(
+        "tool:apt-repository-show",
+        "/apt-repositories/{repository}",
+        repository_show,
+    );
+    route.delete(
+        "tool:apt-repository-remove",
+        "/apt-repositories/{repository}",
+        repository_remove,
+    );
 }
 
 // ---- views ----

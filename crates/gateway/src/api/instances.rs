@@ -28,7 +28,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -49,13 +49,17 @@ use crate::{
 
 use super::projects::rules::{self, Errors, ProjectType};
 
-pub fn routes(route: &mut Router) {
-    route.get("/instances", list);
-    route.post("/instances", create);
-    route.get("/instances/{instance}", show);
-    route.delete("/instances/{instance}", destroy);
-    route.post("/instances/{instance}/deploy", deploy);
-    route.post("/instances/{instance}/setup", setup::start);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("instance:list", "/instances", list);
+    route.post("instance:create", "/instances", create);
+    route.get("instance:show", "/instances/{instance}", show);
+    route.delete("instance:destroy", "/instances/{instance}", destroy);
+    route.post("instance:deploy", "/instances/{instance}/deploy", deploy);
+    route.post(
+        "instance:setup",
+        "/instances/{instance}/setup",
+        setup::start,
+    );
     production::routes(route);
     deploy_steps::routes(route);
     deployments::routes(route);

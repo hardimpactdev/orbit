@@ -12,7 +12,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -30,11 +30,19 @@ use crate::{
     operations::{self, production as ops},
 };
 
-pub fn routes(route: &mut Router) {
-    route.post("/instances/{instance}/clone", clone);
-    route.post("/instances/{instance}/rollback", rollback);
-    route.get("/instances/{instance}/releases", releases);
-    route.patch("/instances/{instance}", update);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.post("instance:clone", "/instances/{instance}/clone", clone);
+    route.post(
+        "instance:rollback",
+        "/instances/{instance}/rollback",
+        rollback,
+    );
+    route.get(
+        "instance:release:list",
+        "/instances/{instance}/releases",
+        releases,
+    );
+    route.patch("instance:update", "/instances/{instance}", update);
 }
 
 /// The Instance's effective shared paths: its own list, or the Project type's default.

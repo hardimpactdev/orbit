@@ -5,10 +5,9 @@ use futures::future::BoxFuture;
 use laravel::{
     container::Inject,
     db::{AnyConnection, Migrations},
-    routing::Router,
 };
 use orbit_extension::{
-    Caller, Extension, Host, HostResult, Refusal, Registry, Tool,
+    Api, Caller, Extension, Host, HostResult, Refusal, Registry,
     live::{self, Audience, LiveEvent, RecordId},
 };
 use serde::Serialize;
@@ -35,33 +34,17 @@ impl Extension for Probe {
         "A test extension that exercises the switch and Gateway hooks."
     }
 
-    fn routes(&self, route: &mut Router) {
-        route.get("/probe", async || Json(json!({"data": {"pong": true}})));
+    fn routes(&self, route: &mut Api<'_>) {
+        route.get("probe:ping", "/probe", async || {
+            Json(json!({"data": {"pong": true}}))
+        });
         route.get(
+            "probe:caller",
             "/probe/caller",
             async |host: Inject<dyn Host>, RequestExtension(caller): RequestExtension<Caller>| {
                 describe_caller(&*host, caller).await.map(Json)
             },
         );
-    }
-
-    fn tools(&self) -> Vec<Tool> {
-        vec![
-            Tool::new(
-                "probe-ping",
-                "Answers with pong.",
-                json!({"type": "object", "properties": {}}),
-                async |_, _, _| Ok(json!({"data": {"pong": true}})),
-            )
-            .read_only(),
-            Tool::new(
-                "probe-caller",
-                "Shows the calling node.",
-                json!({"type": "object", "properties": {}}),
-                async |host, caller, _| describe_caller(host.as_ref(), caller).await,
-            )
-            .read_only(),
-        ]
     }
 
     fn migrations(&self) -> Migrations {

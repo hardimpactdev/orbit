@@ -15,7 +15,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -23,8 +23,8 @@ use super::{ApiError, data, projects::find_project};
 use crate::AppState;
 use crate::github::{self, Access, GitHubError};
 
-pub fn routes(route: &mut Router) {
-    route.get("/github/token", token);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("github:token", "/github/token", token);
 }
 
 /// Cached grants count toward the same hourly limit as new grants.

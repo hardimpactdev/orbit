@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::{ROLES, action, is_mutable_role, is_role, is_singleton_role, roles_conflict};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,16 +22,20 @@ use crate::{
     ssh::{self, Endpoint},
 };
 
-pub fn routes(route: &mut Router) {
-    route.get("/nodes", list);
-    route.post("/nodes", add);
-    route.get("/nodes/{node}", show);
-    route.delete("/nodes/{node}", remove);
-    route.get("/nodes/{node}/roles", role_list);
-    route.post("/nodes/{node}/roles", role_add);
-    route.delete("/nodes/{node}/roles/{role}", role_remove);
-    route.post("/nodes/{node}/actions", run_action);
-    route.post("/nodes/{node}/credentials", credentials);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("node:list", "/nodes", list);
+    route.post("node:add", "/nodes", add);
+    route.get("node:show", "/nodes/{node}", show);
+    route.delete("node:remove", "/nodes/{node}", remove);
+    route.get("node:role:list", "/nodes/{node}/roles", role_list);
+    route.post("node:role:add", "/nodes/{node}/roles", role_add);
+    route.delete(
+        "node:role:remove",
+        "/nodes/{node}/roles/{role}",
+        role_remove,
+    );
+    route.post("node:action", "/nodes/{node}/actions", run_action);
+    route.post("node:credentials", "/nodes/{node}/credentials", credentials);
 }
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item

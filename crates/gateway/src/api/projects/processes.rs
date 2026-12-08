@@ -14,7 +14,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::routing::Router;
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, SeqAccess, Visitor},
@@ -61,12 +60,32 @@ const COLLECTIONS: &[&str] = &[
     "required_mount_paths",
 ];
 
-pub fn routes(route: &mut Router) {
-    route.get("/projects/{project}/processes", list);
-    route.post("/projects/{project}/processes", create);
-    route.get("/projects/{project}/processes/{process}", show);
-    route.put("/projects/{project}/processes/{process}", update);
-    route.delete("/projects/{project}/processes/{process}", destroy);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.get(
+        "project:process:list",
+        "/projects/{project}/processes",
+        list,
+    );
+    route.post(
+        "project:process:create",
+        "/projects/{project}/processes",
+        create,
+    );
+    route.get(
+        "project:process:show",
+        "/projects/{project}/processes/{process}",
+        show,
+    );
+    route.put(
+        "project:process:update",
+        "/projects/{project}/processes/{process}",
+        update,
+    );
+    route.delete(
+        "project:process:destroy",
+        "/projects/{project}/processes/{process}",
+        destroy,
+    );
 }
 
 /// The project process as the API shows it; `with_command: false` leaves the command out (lists).

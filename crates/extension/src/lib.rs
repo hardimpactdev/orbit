@@ -17,7 +17,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use laravel::{db::Migrations, routing::Router};
+use laravel::db::Migrations;
+
+mod api;
+pub use api::{Api, Operation};
 use serde_json::{Map, Value, json};
 
 pub use host::{
@@ -208,7 +211,7 @@ pub trait Extension: Send + Sync + 'static {
 
     /// Registers the extension's API routes, relative to `/api/v1`. They always register; the Gateway refuses them
     /// with 409 `extension.disabled` while the switch is off.
-    fn routes(&self, _route: &mut Router) {}
+    fn routes(&self, _route: &mut Api<'_>) {}
 
     /// The extension's MCP tools. They always register; the Gateway hides them while the switch is off.
     fn tools(&self) -> Vec<Tool> {

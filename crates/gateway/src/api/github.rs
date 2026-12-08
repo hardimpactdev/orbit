@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,20 +35,24 @@ const CURRENT_FOR: TimeDelta = TimeDelta::minutes(5);
 /// The page the manifest names as the App's homepage.
 const HOMEPAGE: &str = "https://orbit.nckrtl.com";
 
-/// The routes behind the bearer token.
-pub fn routes(route: &mut Router) {
-    route.post("/github/app/install", install);
-    route.post("/github/app/adopt", adopt);
-    route.get("/github/app", show);
-    route.post("/github/app/sync", sync);
-    route.delete("/github/app", destroy);
+/// The routes behind WireGuard caller admission.
+pub fn routes(route: &mut super::Api<'_>) {
+    route.post("github:app:install", "/github/app/install", install);
+    route.post("github:app:adopt", "/github/app/adopt", adopt);
+    route.http_only("github:app:adopt");
+    route.get("github:app:show", "/github/app", show);
+    route.post("github:app:sync", "/github/app/sync", sync);
+    route.delete("github:app:destroy", "/github/app", destroy);
 }
 
-/// The routes a browser or GitHub opens, without the bearer token.
-pub fn public_routes(route: &mut Router) {
-    route.get("/github/app/register", register);
-    route.get("/github/app/callback", callback);
-    route.post("/github/webhook", webhook);
+/// The routes whose browser state or webhook signature identifies the caller.
+pub fn public_routes(route: &mut super::Api<'_>) {
+    route.get("github:app:register", "/github/app/register", register);
+    route.get("github:app:callback", "/github/app/callback", callback);
+    route.post("github:webhook", "/github/webhook", webhook);
+    route.http_only("github:app:register");
+    route.http_only("github:app:callback");
+    route.http_only("github:webhook");
 }
 
 fn github_error(err: GitHubError) -> ApiError {

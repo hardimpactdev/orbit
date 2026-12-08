@@ -9,7 +9,7 @@ use axum::{
     extract::{Path, rejection::JsonRejection},
     response::Response,
 };
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,8 +27,8 @@ use crate::{
 /// The Operation kind.
 pub const DETECT: &str = "project.detect";
 
-pub fn routes(route: &mut Router) {
-    route.post("/projects/{project}/source", start);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.post("project:source", "/projects/{project}/source", start);
 }
 
 #[derive(Deserialize)]

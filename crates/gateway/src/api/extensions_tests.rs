@@ -192,7 +192,7 @@ async fn an_extensions_routes_require_a_known_peer(app: Application) {
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = crate::app::testing_mcp)]
 async fn a_disabled_extensions_tools_leave_the_list_and_refuse(app: Application) {
     let s = state(&app).await;
     let names = tool_names(&s).await;
@@ -202,6 +202,18 @@ async fn a_disabled_extensions_tools_leave_the_list_and_refuse(app: Application)
     assert!(is_error);
     assert_eq!(body["status"], 409);
     assert_eq!(code(&body), "extension.disabled");
+    let rows = crate::db::activities::list(
+        &crate::db::activities::Filter {
+            command: Some("probe:ping"),
+            ..Default::default()
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].properties["path"], "/api/v1/probe");
+    assert_eq!(rows[0].error_code.as_deref(), Some("extension.disabled"));
 
     let (_, is_error) = tool(&s, "extension-enable", json!({"extension": "probe"})).await;
     assert!(!is_error);
@@ -211,7 +223,7 @@ async fn a_disabled_extensions_tools_leave_the_list_and_refuse(app: Application)
     assert_eq!(body["data"], json!({"pong": true}));
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = crate::app::testing_mcp)]
 async fn the_extension_tools_return_the_apis_answers(app: Application) {
     let s = state(&app).await;
     let (_, api) = call(&s, Method::GET, E, None).await;
@@ -432,7 +444,7 @@ async fn probe_destroy_hook_runs_while_disabled_and_rolls_back_its_own_writes(ap
     );
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = crate::app::testing_mcp)]
 async fn probe_http_and_mcp_get_the_same_authenticated_caller(app: Application) {
     let s = state(&app).await;
     assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);

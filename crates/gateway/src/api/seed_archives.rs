@@ -12,7 +12,6 @@ use futures::StreamExt as _;
 use laravel::{
     container::Inject,
     http::middleware::{LimitBody, Timeout},
-    routing::Router,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -23,12 +22,13 @@ use super::{ApiError, ApiResult, data};
 use crate::AppState;
 use crate::api::instances::SEED_ARCHIVE_LIMIT;
 
-pub fn routes(route: &mut Router) {
+pub fn routes(route: &mut super::Api<'_>) {
     // The stream applies the archive size limit without buffering the request.
     route
-        .post("/seed-archives", upload)
+        .post("seed:archive:create", "/seed-archives", upload)
         .middleware(LimitBody::none())
         .middleware(Timeout::after(Duration::from_secs(3600)));
+    route.http_only("seed:archive:create");
 }
 
 /// What the upload counted while it streamed.

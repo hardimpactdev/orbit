@@ -11,7 +11,6 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use laravel::routing::Router;
 use serde::Deserialize;
 
 use super::{find, status};
@@ -29,11 +28,27 @@ use crate::{
 pub const DEFAULT_TIMEOUT: i64 = 300;
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 
-pub fn routes(route: &mut Router) {
-    route.get("/instances/{instance}/deploy-steps", list);
-    route.post("/instances/{instance}/deploy-steps", create);
-    route.patch("/instances/{instance}/deploy-steps/{step}", update);
-    route.delete("/instances/{instance}/deploy-steps/{step}", destroy);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.get(
+        "instance:deploy-step:list",
+        "/instances/{instance}/deploy-steps",
+        list,
+    );
+    route.post(
+        "instance:deploy-step:create",
+        "/instances/{instance}/deploy-steps",
+        create,
+    );
+    route.patch(
+        "instance:deploy-step:update",
+        "/instances/{instance}/deploy-steps/{step}",
+        update,
+    );
+    route.delete(
+        "instance:deploy-step:destroy",
+        "/instances/{instance}/deploy-steps/{step}",
+        destroy,
+    );
 }
 
 /// A production Instance that is cloning or active, with a branch: Orbit's "source-resolved or active".

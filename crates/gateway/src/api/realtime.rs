@@ -7,16 +7,16 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use laravel::{container::Inject, http::Request, routing::Router};
+use laravel::{container::Inject, http::Request};
 use serde_json::json;
 
 use super::{ApiError, ApiResult, data};
 use crate::AppState;
 use crate::access::Caller;
 
-pub fn routes(route: &mut Router) {
-    route.get("/realtime", show);
-    route.post("/realtime/auth", authenticate);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("realtime:show", "/realtime", show);
+    route.post("realtime:auth", "/realtime/auth", authenticate);
 }
 
 async fn show(state: Inject<AppState>) -> ApiResult {

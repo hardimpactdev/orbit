@@ -22,7 +22,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::routing::Router;
 use orbit_extension::Extension;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
@@ -38,12 +37,12 @@ use crate::operations::instances as ops;
 use processes::StrictValue;
 use rules::{Errors, ProjectType};
 
-pub fn routes(route: &mut Router) {
-    route.get("/projects", list);
-    route.post("/projects", create);
-    route.get("/projects/{project}", show);
-    route.patch("/projects/{project}", update);
-    route.delete("/projects/{project}", destroy);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("project:list", "/projects", list);
+    route.post("project:create", "/projects", create);
+    route.get("project:show", "/projects/{project}", show);
+    route.patch("project:update", "/projects/{project}", update);
+    route.delete("project:destroy", "/projects/{project}", destroy);
     processes::routes(route);
     schedules::routes(route);
     dev_deploy_steps::routes(route);

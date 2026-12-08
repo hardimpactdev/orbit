@@ -1,14 +1,14 @@
 //! Gateway routes.
 
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde_json::json;
 
 use super::{ApiResult, data};
 use crate::{AppState, db};
 
-pub fn routes(route: &mut Router) {
-    route.get("/gateway/status", status);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("gateway:status", "/gateway/status", status);
 }
 
 async fn status(state: Inject<AppState>) -> ApiResult {

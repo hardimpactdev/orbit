@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -34,17 +34,24 @@ use crate::{
     },
 };
 
-pub fn routes(route: &mut Router) {
+pub fn routes(route: &mut crate::api::Api<'_>) {
     route.put(
+        "instance:database:add",
         "/instances/{instance}/database-connections/{database}",
         database_add,
     );
     route.delete(
+        "instance:database:remove",
         "/instances/{instance}/database-connections/{database}",
         database_remove,
     );
-    route.put("/instances/{instance}/websocket-apps/{app}", websocket_add);
+    route.put(
+        "instance:websocket:add",
+        "/instances/{instance}/websocket-apps/{app}",
+        websocket_add,
+    );
     route.delete(
+        "instance:websocket:remove",
         "/instances/{instance}/websocket-apps/{app}",
         websocket_remove,
     );

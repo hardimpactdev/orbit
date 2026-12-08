@@ -18,7 +18,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -36,10 +36,18 @@ use crate::{
     },
 };
 
-pub fn routes(route: &mut Router) {
-    route.get("/firewall-rules", list);
-    route.post("/nodes/{node}/firewall-rules", create);
-    route.delete("/nodes/{node}/firewall-rules/{firewall_rule}", destroy);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("firewall-rule:list", "/firewall-rules", list);
+    route.post(
+        "firewall-rule:create",
+        "/nodes/{node}/firewall-rules",
+        create,
+    );
+    route.delete(
+        "firewall-rule:destroy",
+        "/nodes/{node}/firewall-rules/{firewall_rule}",
+        destroy,
+    );
 }
 
 /// A create, checked and in canonical form.

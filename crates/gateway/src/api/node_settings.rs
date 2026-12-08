@@ -12,7 +12,7 @@
 
 use axum::{Json, body::Bytes, extract::Path, http::StatusCode, response::Response};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -28,9 +28,13 @@ use crate::{
     operations::{self, relocate},
 };
 
-pub fn routes(route: &mut Router) {
-    route.patch("/nodes/{node}", update);
-    route.post("/nodes/{node}/roles/{role}/relocate", relocate);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.patch("node:update", "/nodes/{node}", update);
+    route.post(
+        "node:role:relocate",
+        "/nodes/{node}/roles/{role}/relocate",
+        relocate,
+    );
 }
 
 /// The platforms a node runs: Linux for a managed node, macOS or iPadOS for an operator device.

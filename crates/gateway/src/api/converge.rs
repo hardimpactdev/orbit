@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use axum::{body::Bytes, extract::Path, http::StatusCode, response::Response};
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::is_singleton_role;
 use serde::Deserialize;
 use serde_json::json;
@@ -28,9 +28,9 @@ use crate::{
 /// The `node` an Operation over several nodes records; no node can have this name.
 pub const MANY: &str = "*";
 
-pub fn routes(route: &mut Router) {
-    route.post("/nodes/{node}/converge", node_converge);
-    route.post("/nodes/converge", many_converge);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.post("node:converge", "/nodes/{node}/converge", node_converge);
+    route.post("node:converge:many", "/nodes/converge", many_converge);
 }
 
 #[derive(Deserialize, Default)]

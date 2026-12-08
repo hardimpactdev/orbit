@@ -8,7 +8,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse as _, Response},
 };
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::json;
@@ -25,8 +25,8 @@ use crate::{
 const MAX_LINES: u32 = 1000;
 const DEFAULT_LINES: u32 = 100;
 
-pub fn routes(route: &mut Router) {
-    route.get("/instances/{instance}/logs", logs);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.get("instance:logs", "/instances/{instance}/logs", logs);
 }
 
 #[derive(Deserialize)]

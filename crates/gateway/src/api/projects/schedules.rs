@@ -13,7 +13,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use laravel::routing::Router;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -29,12 +28,32 @@ use crate::{
 
 const ENVIRONMENTS: [&str; 2] = ["production", "development"];
 
-pub fn routes(route: &mut Router) {
-    route.get("/projects/{project}/schedules", list);
-    route.post("/projects/{project}/schedules", create);
-    route.get("/projects/{project}/schedules/{schedule}", show);
-    route.put("/projects/{project}/schedules/{schedule}", update);
-    route.delete("/projects/{project}/schedules/{schedule}", destroy);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.get(
+        "project:schedule:list",
+        "/projects/{project}/schedules",
+        list,
+    );
+    route.post(
+        "project:schedule:create",
+        "/projects/{project}/schedules",
+        create,
+    );
+    route.get(
+        "project:schedule:show",
+        "/projects/{project}/schedules/{schedule}",
+        show,
+    );
+    route.put(
+        "project:schedule:update",
+        "/projects/{project}/schedules/{schedule}",
+        update,
+    );
+    route.delete(
+        "project:schedule:destroy",
+        "/projects/{project}/schedules/{schedule}",
+        destroy,
+    );
 }
 
 #[derive(Debug, Deserialize)]

@@ -3,7 +3,7 @@
 //! Gateway reads them itself; the automatic deployment tick uses the same reads.
 
 use axum::extract::{Path, Query, rejection::QueryRejection};
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -15,10 +15,22 @@ use crate::{
     source::{self, SourceError},
 };
 
-pub fn routes(route: &mut Router) {
-    route.get("/instances/{instance}/deployment-source/head", head);
-    route.get("/instances/{instance}/deployment-source/commits", commits);
-    route.get("/instances/{instance}/deployment-source/checks", checks);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.get(
+        "instance:deployment-source:head",
+        "/instances/{instance}/deployment-source/head",
+        head,
+    );
+    route.get(
+        "instance:deployment-source:commits",
+        "/instances/{instance}/deployment-source/commits",
+        commits,
+    );
+    route.get(
+        "instance:deployment-source:checks",
+        "/instances/{instance}/deployment-source/checks",
+        checks,
+    );
 }
 
 fn source_error(e: SourceError) -> ApiError {

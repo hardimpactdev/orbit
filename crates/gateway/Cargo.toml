@@ -40,6 +40,8 @@ time = "0.3"
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 # Streams a seed archive's upload into the transfer object store.
 tokio-util = { version = "0.7", features = ["io"] }
+# Runs MCP tool calls through the same HTTP router.
+tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
 uuid.workspace = true
 

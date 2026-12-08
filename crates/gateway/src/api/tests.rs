@@ -16,6 +16,20 @@ use crate::{AppState, bootstrap::testing::FakeBootstrap, db};
 pub(crate) const SERVING_NODE: &str = "gateway-host";
 pub(crate) const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
 
+/// OpenAPI and the router can use different names for the same path parameter.
+pub(crate) fn path_shape(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if segment.starts_with('{') && segment.ends_with('}') {
+                "{}"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub(crate) async fn seed_serving() -> laravel::Result<()> {
     // Fixture data has no corresponding live record event.
     db::sql(

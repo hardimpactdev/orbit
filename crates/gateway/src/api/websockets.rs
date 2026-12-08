@@ -7,7 +7,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,14 +40,18 @@ pub use wdb::GATEWAY_APP;
 const IDENTIFIER_LENGTH: usize = 20;
 const SECRET_LENGTH: usize = 40;
 
-pub fn routes(route: &mut Router) {
-    route.get("/websocket-apps", list);
-    route.post("/websocket-apps", create);
-    route.get("/websocket-apps/{app}", show);
-    route.delete("/websocket-apps/{app}", destroy);
-    route.post("/websocket-apps/{app}/rotate", rotate);
-    route.get("/websocket-registry", registry);
-    route.post("/websocket-sync", sync);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("websocket:app:list", "/websocket-apps", list);
+    route.post("websocket:app:create", "/websocket-apps", create);
+    route.get("websocket:app:show", "/websocket-apps/{app}", show);
+    route.delete("websocket:app:destroy", "/websocket-apps/{app}", destroy);
+    route.post(
+        "websocket:app:rotate",
+        "/websocket-apps/{app}/rotate",
+        rotate,
+    );
+    route.get("websocket:registry:show", "/websocket-registry", registry);
+    route.post("websocket:sync", "/websocket-sync", sync);
 }
 
 /// The registry version and the configured Instance listeners.
@@ -387,11 +391,6 @@ async fn start_sync(state: &AppState) -> ApiResult<Operation> {
         })
         .await?,
     )
-}
-
-/// Re-publishes the registry and prompts live websocket nodes to fetch a fresh snapshot.
-pub(crate) async fn sync_tool(state: AppState) -> ApiResult<Value> {
-    Ok(super::operations::view(start_sync(&state).await?))
 }
 
 #[derive(Deserialize)]

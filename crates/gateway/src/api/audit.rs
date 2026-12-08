@@ -16,8 +16,6 @@ use crate::db::{self, activities::NewActivity};
 
 use super::ApiError;
 
-include!(concat!(env!("OUT_DIR"), "/commands.rs"));
-
 /// The header that carries a request's id, both ways.
 pub const REQUEST_ID_HEADER: &str = "x-orbit-request-id";
 
@@ -44,34 +42,6 @@ const TARGET_PARAMS: &[(&str, &str)] = &[
     ("operation", "operation"),
     ("id", "operation"),
 ];
-
-/// `/api/v1/nodes/{node}` -> `/api/v1/nodes/{}`, as the command table keys paths.
-fn normalize(uri: &str) -> String {
-    uri.split('/')
-        .map(|s| {
-            if s.starts_with('{') && s.ends_with('}') {
-                "{}"
-            } else {
-                s
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// The command a route runs, such as `route:create`.
-pub fn command(method: &Method, uri: &str) -> Option<&'static str> {
-    let method = if method == Method::HEAD {
-        "GET"
-    } else {
-        method.as_str()
-    };
-    let path = normalize(uri);
-    COMMANDS
-        .iter()
-        .find(|(m, p, _)| *m == method && *p == path)
-        .map(|(_, _, command)| *command)
-}
 
 /// The caller's request id when it is a UUID, else a new one.
 pub(crate) fn request_id(sent: Option<&str>) -> String {
@@ -215,9 +185,9 @@ pub(crate) fn properties(
 /// Write handlers and extension tools may include raw payloads in errors. Keep their stable error codes.
 pub(crate) fn error_message(command: &str, method: &str, message: Option<&str>) -> Option<String> {
     if matches!(method, "GET" | "HEAD")
-        && COMMANDS
+        && super::catalogue()
             .iter()
-            .any(|(m, _, c)| *m == "GET" && *c == command)
+            .any(|op| op.method == Method::GET && op.name == command)
     {
         message.map(orbit_redact::redact_text)
     } else {
@@ -376,7 +346,10 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     let mut http = request.into_http();
     let method = http.method().clone();
     let path = http.uri().path().to_owned();
-    let command = route.as_ref().and_then(|(uri, _)| command(&method, uri));
+    let command = route
+        .as_ref()
+        .and_then(|(uri, _)| super::operation(&method, uri))
+        .map(|op| op.name);
     let mut input = Value::Null;
     let mut query = Value::Null;
     let mut body_error = None;
@@ -453,13 +426,16 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{self, tests::path_shape};
+    use laravel::Application;
 
-    #[test]
-    fn activity_allowlists_only_name_known_commands() {
+    #[laravel::test(app = crate::app::testing)]
+    async fn activity_allowlists_only_name_known_commands(_app: Application) {
+        let operations = api::catalogue();
         let unknown: Vec<_> = INPUT_FIELDS
             .iter()
             .chain(QUERY_FIELDS)
-            .filter(|(name, _)| !COMMANDS.iter().any(|(_, _, command)| command == name))
+            .filter(|(name, _)| !operations.iter().any(|op| op.name == *name))
             .map(|(name, _)| name)
             .collect();
         assert!(unknown.is_empty(), "unknown Activity commands: {unknown:?}");
@@ -472,8 +448,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn activity_allowlists_only_name_documented_request_fields() {
+    #[laravel::test(app = crate::app::testing)]
+    async fn activity_allowlists_only_name_documented_request_fields(_app: Application) {
         let spec: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../docs/openapi.json"
@@ -485,7 +461,12 @@ mod tests {
                 let Ok(method) = method.to_ascii_uppercase().parse::<Method>() else {
                     continue;
                 };
-                let Some(command) = command(&method, path) else {
+                let path = path_shape(path);
+                let Some(command) = api::catalogue()
+                    .iter()
+                    .find(|op| op.method == method && path_shape(&op.path) == path)
+                    .map(|op| op.name)
+                else {
                     continue;
                 };
                 let body = openapi_ref(&spec, &operation["requestBody"]);
@@ -516,21 +497,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn commands_come_from_the_docs_page_titles() {
+    #[laravel::test(app = crate::app::testing)]
+    async fn activity_uses_the_registered_get_command_for_head(_app: Application) {
         assert_eq!(
-            command(&Method::GET, "/api/v1/activities"),
-            Some("activity:list")
-        );
-        assert_eq!(
-            command(&Method::POST, "/api/v1/projects/{project}/setup-steps"),
-            Some("instance:setup-step:create")
-        );
-        assert_eq!(
-            command(&Method::HEAD, "/api/v1/nodes/{name}"),
+            api::operation(&Method::HEAD, "/api/v1/nodes/{node}").map(|op| op.name),
             Some("node:show")
         );
-        assert_eq!(command(&Method::GET, "/api/v1/nope"), None);
+        assert!(api::operation(&Method::GET, "/api/v1/nope").is_none());
     }
 
     #[test]

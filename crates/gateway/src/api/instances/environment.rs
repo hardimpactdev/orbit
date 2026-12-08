@@ -18,7 +18,7 @@
 use axum::{
     Json, extract::Path, extract::rejection::JsonRejection, http::StatusCode, response::Response,
 };
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -31,9 +31,13 @@ use crate::{
     operations::{self, environment, production},
 };
 
-pub fn routes(route: &mut Router) {
-    route.post("/instances/{instance}/environment/sync", sync);
-    route.put("/instances/{instance}/environment/{key}", update);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.post("env:sync", "/instances/{instance}/environment/sync", sync);
+    route.put(
+        "env:update",
+        "/instances/{instance}/environment/{key}",
+        update,
+    );
 }
 
 fn invalid(e: &environment::Invalid) -> ApiError {

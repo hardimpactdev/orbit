@@ -22,7 +22,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -108,39 +108,91 @@ const PG_DATABASE_MAX_LENGTH: usize = 63;
 const MYSQL_DATABASE_MAX_LENGTH: usize = 64;
 const USER_MAX_LENGTH: usize = 32;
 
-pub fn routes(route: &mut Router) {
-    route.get("/database-servers", server_list);
-    route.post("/database-servers", server_create);
-    route.get("/database-servers/{server}", server_show);
-    route.patch("/database-servers/{server}", server_update);
-    route.delete("/database-servers/{server}", server_destroy);
-    route.get("/database-connections", list);
-    route.post("/database-connections", create);
-    route.post("/database-connections/register", register);
-    route.get("/database-connections/{database}", show);
-    route.patch("/database-connections/{database}", update);
-    route.delete("/database-connections/{database}", destroy);
-    route.get("/database-connections/{database}/test-pool", pool::show);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("database:server:list", "/database-servers", server_list);
+    route.post("database:server:create", "/database-servers", server_create);
+    route.get(
+        "database:server:show",
+        "/database-servers/{server}",
+        server_show,
+    );
+    route.patch(
+        "database:server:update",
+        "/database-servers/{server}",
+        server_update,
+    );
+    route.delete(
+        "database:server:destroy",
+        "/database-servers/{server}",
+        server_destroy,
+    );
+    route.get("database:list", "/database-connections", list);
+    route.post("database:create", "/database-connections", create);
     route.post(
+        "database:register",
+        "/database-connections/register",
+        register,
+    );
+    route.get("database:show", "/database-connections/{database}", show);
+    route.patch(
+        "database:update",
+        "/database-connections/{database}",
+        update,
+    );
+    route.delete(
+        "database:destroy",
+        "/database-connections/{database}",
+        destroy,
+    );
+    route.get(
+        "database:test-pool:show",
+        "/database-connections/{database}/test-pool",
+        pool::show,
+    );
+    route.post(
+        "database:test-pool:lease",
         "/database-connections/{database}/test-pool/lease",
         pool::lease,
     );
     route.delete(
+        "database:test-pool:release",
         "/database-connections/{database}/test-pool/leases/{lease}",
         pool::release,
     );
     route.post(
+        "database:test-pool:cleanup",
         "/database-connections/{database}/test-pool/cleanup",
         pool::cleanup,
     );
-    route.get("/database-connections/{database}/users", user_list);
-    route.post("/database-connections/{database}/users", user_create);
-    route.get("/database-connections/{database}/tables", sql::tables);
-    route.post("/database-connections/{database}/query", sql::query);
+    route.get(
+        "database:user:list",
+        "/database-connections/{database}/users",
+        user_list,
+    );
+    route.post(
+        "database:user:create",
+        "/database-connections/{database}/users",
+        user_create,
+    );
+    route.get(
+        "database:tables",
+        "/database-connections/{database}/tables",
+        sql::tables,
+    );
+    route.post(
+        "database:query",
+        "/database-connections/{database}/query",
+        sql::query,
+    );
     route
-        .post("/database-connections/{database}/import", import::import)
+        .post(
+            "database:import",
+            "/database-connections/{database}/import",
+            import::import,
+        )
         .middleware(import::LimitBody::none())
         .middleware(import::upload_timeout());
+    route.http_only("database:import");
 }
 
 // ---- names ----

@@ -1,6 +1,5 @@
-//! Generates the command table: each API operation's command name (`route:create`), which Activity
-//! records. The name is the title of the operation's page in `docs/api`; an operation that has no
-//! page yet takes its openapi `operationId` with `:` for `-`.
+//! Generates the documented names for the route coverage test. A name comes from the operation's
+//! page title in `docs/api` or from its OpenAPI `operationId` with `:` for `-`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

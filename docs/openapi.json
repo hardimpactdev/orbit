@@ -12,6 +12,18 @@
     }
   ],
   "paths": {
+    "/health": {
+      "get": {
+        "operationId": "gateway-health",
+        "summary": "Check that the Gateway is serving HTTP",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The Gateway is serving HTTP."
+          }
+        }
+      }
+    },
     "/api/v1/gateway/status": {
       "get": {
         "operationId": "gateway-status",

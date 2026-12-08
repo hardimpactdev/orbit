@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use axum::{extract::Path, response::Response};
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde_json::json;
 
 use super::settled;
@@ -15,9 +15,9 @@ use crate::{
     operations::{self, instances as ops, power},
 };
 
-pub fn routes(route: &mut Router) {
-    route.post("/instances/{instance}/sleep", sleep);
-    route.post("/instances/{instance}/wake", wake);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.post("instance:sleep", "/instances/{instance}/sleep", sleep);
+    route.post("instance:wake", "/instances/{instance}/wake", wake);
 }
 
 /// Records and runs `instance.sleep` or `instance.wake` for Instance `id`; the idle check starts its sleeps here too.

@@ -38,10 +38,12 @@ mod route_publication_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::sync::OnceLock;
+
 use axum::{
     Json,
     extract::rejection::{JsonRejection, QueryRejection},
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use laravel::{
@@ -53,18 +55,48 @@ use serde_json::json;
 
 use crate::AppState;
 
+pub(crate) use orbit_extension::{Api, Operation};
+
+const PREFIX: &str = "/api/v1";
+static CATALOGUE: OnceLock<Vec<Operation>> = OnceLock::new();
+
+/// The operations registered on the Gateway's HTTP router.
+pub(crate) fn catalogue() -> &'static [Operation] {
+    CATALOGUE.get().expect("the Gateway has registered its API")
+}
+
+/// Finds the operation for a matched route. Laravel also serves HEAD on GET routes.
+pub(crate) fn operation(method: &Method, uri: &str) -> Option<&'static Operation> {
+    let method = if *method == Method::HEAD {
+        &Method::GET
+    } else {
+        method
+    };
+    catalogue()
+        .iter()
+        .find(|op| op.method == *method && op.path == uri)
+}
+
 /// Registers `/health`, the peer-authenticated API and MCP, and the GitHub App callbacks.
 pub fn routes(route: &mut Router) {
-    route.get("/health", async || Json(json!({"status": "ok"})));
+    let mut operations = Vec::new();
+    let mut api = Api::new(route, &mut operations, "");
+    api.get("gateway:health", "/health", async || {
+        Json(json!({"status": "ok"}))
+    });
+    api.http_only("gateway:health");
     // The GitHub callbacks verify their own state or webhook signature.
-    route.prefix("/api/v1").group(github::public_routes);
+    route.prefix(PREFIX).group(|route| {
+        github::public_routes(&mut Api::new(route, &mut operations, PREFIX));
+    });
     route
-        .prefix("/api/v1")
+        .prefix(PREFIX)
         .middleware(identify_caller)
         .middleware(audit::record_activity)
         .middleware(admit_caller)
         .middleware(idempotency::handle)
         .group(|route| {
+            let route = &mut Api::new(route, &mut operations, PREFIX);
             activity::routes(route);
             realtime::routes(route);
             gateway::routes(route);
@@ -91,12 +123,22 @@ pub fn routes(route: &mut Router) {
     route
         .middleware(identify_caller)
         .middleware(admit_caller)
-        .group(crate::mcp::routes);
+        .group(|route| {
+            let mut api = Api::new(route, &mut operations, "");
+            api.post("mcp:tools", "/mcp", crate::mcp::handle);
+            api.http_only("mcp:tools");
+        });
+    // Each application registers the same routes. That includes all extensions, independent of their switches.
+    let _ = CATALOGUE.set(operations);
 }
 
 /// Resolves only the socket peer. Forwarded client headers are outside the identity boundary.
 #[middleware]
 async fn identify_caller(mut request: Request, next: Next) -> laravel::http::Response {
+    // Only the in-process MCP dispatcher can supply an authenticated Caller.
+    if request.extension::<crate::access::Caller>().is_some() {
+        return next.run(request).await;
+    }
     let peer = request
         .extension::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip());

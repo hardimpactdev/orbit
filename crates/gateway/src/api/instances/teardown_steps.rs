@@ -10,7 +10,6 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use laravel::routing::Router;
 use serde::Deserialize;
 
 use super::setup_steps::{DEFAULT_TIMEOUT, ListStep, check_list, check_timeout, place, valid_name};
@@ -23,11 +22,27 @@ use crate::{
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const LABEL: &str = "teardown step";
 
-pub fn routes(route: &mut Router) {
-    route.get("/projects/{project}/teardown-steps", list);
-    route.post("/projects/{project}/teardown-steps", create);
-    route.patch("/projects/{project}/teardown-steps/{step}", update);
-    route.delete("/projects/{project}/teardown-steps/{step}", destroy);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.get(
+        "instance:teardown-step:list",
+        "/projects/{project}/teardown-steps",
+        list,
+    );
+    route.post(
+        "instance:teardown-step:create",
+        "/projects/{project}/teardown-steps",
+        create,
+    );
+    route.patch(
+        "instance:teardown-step:update",
+        "/projects/{project}/teardown-steps/{step}",
+        update,
+    );
+    route.delete(
+        "instance:teardown-step:destroy",
+        "/projects/{project}/teardown-steps/{step}",
+        destroy,
+    );
 }
 
 /// 1 to 16 KiB without NUL.

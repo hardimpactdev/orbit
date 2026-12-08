@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -70,16 +70,16 @@ const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes"];
 const MAX_LOG_LINES: u32 = 1000;
 const DEFAULT_LOG_LINES: u32 = 100;
 
-pub fn routes(route: &mut Router) {
-    route.get("/processes", list);
-    route.post("/processes", create);
-    route.patch("/processes/{process}", update);
-    route.delete("/processes/{process}", destroy);
-    route.post("/processes/{process}/start", start);
-    route.post("/processes/{process}/stop", stop);
-    route.post("/processes/{process}/restart", restart);
-    route.get("/processes/{process}", show);
-    route.get("/processes/{process}/logs", logs);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("process:list", "/processes", list);
+    route.post("process:create", "/processes", create);
+    route.patch("process:update", "/processes/{process}", update);
+    route.delete("process:destroy", "/processes/{process}", destroy);
+    route.post("process:start", "/processes/{process}/start", start);
+    route.post("process:stop", "/processes/{process}/stop", stop);
+    route.post("process:restart", "/processes/{process}/restart", restart);
+    route.get("process:show", "/processes/{process}", show);
+    route.get("process:logs", "/processes/{process}/logs", logs);
 }
 
 /// The Process as the API shows it, with environment values redacted.

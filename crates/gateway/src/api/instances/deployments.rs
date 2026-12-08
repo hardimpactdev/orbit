@@ -2,7 +2,6 @@
 //! deploy and rollback, newest first. It reads no node.
 
 use axum::extract::Path;
-use laravel::routing::Router;
 use serde_json::{Value, json};
 
 use super::find;
@@ -11,9 +10,17 @@ use crate::{
     db::deployments::{self as ddb, Deployment},
 };
 
-pub fn routes(route: &mut Router) {
-    route.get("/instances/{instance}/deployments", list);
-    route.get("/deployments/{deployment}", show);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.get(
+        "instance:deployment:list",
+        "/instances/{instance}/deployments",
+        list,
+    );
+    route.get(
+        "instance:deployment:show",
+        "/deployments/{deployment}",
+        show,
+    );
 }
 
 fn view(d: &Deployment) -> Value {

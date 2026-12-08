@@ -13,7 +13,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,15 +36,19 @@ pub const DEFAULT_LOG_LINES: u32 = 100;
 pub const MAX_LOG_LINES: u32 = 1000;
 const INSTANCE: &str = "instance";
 
-pub fn routes(route: &mut Router) {
-    route.get("/schedules", list);
-    route.post("/schedules", create);
-    route.get("/schedules/{schedule}", show);
-    route.delete("/schedules/{schedule}", destroy);
-    route.post("/schedules/{schedule}/activate", activate);
-    route.post("/schedules/{schedule}/disable", disable);
-    route.post("/schedules/{schedule}/run", run);
-    route.get("/schedules/{schedule}/logs", logs);
+pub fn routes(route: &mut super::Api<'_>) {
+    route.get("schedule:list", "/schedules", list);
+    route.post("schedule:create", "/schedules", create);
+    route.get("schedule:show", "/schedules/{schedule}", show);
+    route.delete("schedule:destroy", "/schedules/{schedule}", destroy);
+    route.post(
+        "schedule:activate",
+        "/schedules/{schedule}/activate",
+        activate,
+    );
+    route.post("schedule:disable", "/schedules/{schedule}/disable", disable);
+    route.post("schedule:run", "/schedules/{schedule}/run", run);
+    route.get("schedule:logs", "/schedules/{schedule}/logs", logs);
 }
 
 fn invalid(code: &'static str, message: &str) -> ApiError {

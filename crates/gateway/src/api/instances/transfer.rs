@@ -6,7 +6,7 @@ use axum::{
     extract::{Path, rejection::JsonRejection},
     response::Response,
 };
-use laravel::{container::Inject, routing::Router};
+use laravel::container::Inject;
 use serde::Deserialize;
 
 use super::settled;
@@ -18,8 +18,8 @@ use crate::{
     operations::{self, transfer},
 };
 
-pub fn routes(route: &mut Router) {
-    route.post("/instances/{instance}/transfer", start);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.post("instance:transfer", "/instances/{instance}/transfer", start);
 }
 
 #[derive(Deserialize)]

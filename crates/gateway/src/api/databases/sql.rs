@@ -214,7 +214,7 @@ pub(super) async fn query(
 pub(super) mod tests {
     use axum::http::{Method, StatusCode};
     use chrono::Utc;
-    use laravel::Application;
+    use laravel::{Application, testing::MakesHttpRequests};
 
     use super::*;
     use crate::{
@@ -265,7 +265,7 @@ pub(super) mod tests {
     /// The test Gateway's fake agent: tables `orders`, a schema of `orders`, query rows with a Sanctum token, and a
     /// refused read for SQL that names `refused`.
     fn reading_agent() -> Application {
-        crate::app::testing_with(|s| {
+        crate::app::testing_mcp_with(|s| {
             let agent = crate::bus::fake::Agent::new(|kind, params| {
                 match kind {
                 rpc::kind::DATABASE_TABLES => Ok(json!({"tables": ["orders"]})),
@@ -295,6 +295,64 @@ pub(super) mod tests {
         let key = s.bus.agent().unwrap().seal_key("db");
         db::record_seal_key("db", &key).await.unwrap();
         id
+    }
+
+    #[laravel::test(app = reading_agent)]
+    async fn database_tables_and_read_queries_over_mcp_return_synchronous_http_results(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        reachable_database(&s).await;
+        let (status, http) = call(
+            &s,
+            Method::GET,
+            "/api/v1/database-connections/shop/tables",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(http["data"], json!({"tables": ["orders"]}));
+
+        let response = app
+            .post("/mcp")
+            .json(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "database-tables", "arguments": {"database": "shop"}},
+            }))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply: Value = serde_json::from_str(&response.text()).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let body: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body, http);
+
+        let query = json!({"sql": "SELECT token FROM tokens", "write": false});
+        let (status, http) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop/query",
+            Some(query.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let response = app
+            .post("/mcp")
+            .json(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "database-query",
+                    "arguments": {"database": "shop", "sql": query["sql"], "write": query["write"]}
+                },
+            }))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply: Value = serde_json::from_str(&response.text()).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let body: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body, http);
+        assert_eq!(crate::api::tests::operation_count().await, 0);
     }
 
     #[laravel::test(app = reading_agent)]

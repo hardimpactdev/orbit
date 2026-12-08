@@ -1,341 +1,491 @@
-//! `POST /mcp`: stateless JSON-RPC over HTTP with WireGuard identity and Gateway access.
+//! `POST /mcp` (`mcp:tools`): every API operation as an MCP tool over streamable HTTP.
 //!
-//! - `initialize` answers the client's protocol version when the Gateway speaks it, else the newest one.
-//! - `tools/list` lists the core tools and the tools of every extension that is on. A disabled extension's tools leave
-//!   the list.
-//! - `tools/call` runs a tool. A disabled extension's tool is refused with 409 `extension.disabled` as an error result;
-//!   an unknown tool is JSON-RPC error -32602. A result carries the API's JSON; an error result carries
-//!   `{"status", "error": {...}}`, the API's error envelope with its HTTP status.
-//! - A notification (no `id`) answers 202 with no body.
-//!
-//! Every tool always registers, whatever the switches say; only the list and the call check them.
+//! - Stateless JSON-RPC 2.0 over HTTP: no session header, no `GET` event stream, no search endpoint. A notification
+//!   (no `id`) answers `202` with no body.
+//! - `initialize` echoes a protocol version the Gateway speaks, else answers its newest, with the instructions below.
+//! - `tools/list` lists [`api::catalogue`], the same table the HTTP API registers: one tool per operation, named
+//!   `<family>-<verb>` (`node:list` is `node-list`). `GET` tools are read-only, `DELETE` tools destructive. Then come
+//!   the tools of every extension that is on ([`orbit_extension::Extension::tools`]); a disabled extension's tools
+//!   leave the list, and a call to one is refused with 409 `extension.disabled` as an error result. An operation
+//!   registered HTTP only ([`api::Api::http_only`], such as `github:app:adopt`, which takes an App key) has no tool. Every extension's
+//!   tools exist whatever the switches say; only the list and the call check them.
+//! - `tools/call` runs the operation as an inner request through the Gateway's own router, with the authenticated WireGuard caller
+//!   and socket address, so the caller check, validation and redaction apply as they do over HTTP. Path
+//!   parameters come from the arguments of the same name; the other arguments are the query of a `GET` and the JSON
+//!   body of every other method (a `DELETE` sends one only when arguments remain).
+//! - A status of 400 or more is an error result whose text is `{"status", "error": {...}}`. A `202` started an
+//!   Operation: the text is `{"operation": {...}, "poll": {"tool": "operation-show", "after_seconds": 2}}`.
+//! - Errors: parse error -32700 (HTTP 400), invalid request -32600 (HTTP 400), unknown tool -32602 (HTTP 400),
+//!   unknown method -32601 (HTTP 404).
 
+use std::sync::{Arc, OnceLock};
 use std::{net::SocketAddr, time::Instant};
 
-use axum::{
-    Extension, Json,
-    body::Bytes,
-    extract::ConnectInfo,
-    http::{HeaderMap, Method, StatusCode},
-    response::{IntoResponse, Response},
-};
-use chrono::Utc;
-use futures::future::BoxFuture;
-use laravel::{container::Inject, routing::Router};
-use orbit_extension::{Host, ToolCall};
-use serde_json::{Value, json};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{Method, StatusCode, header, request::Parts};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use orbit_extension::{Host, Tool};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tower::ServiceExt;
 
-use crate::{
-    AppState,
-    access::Caller,
-    api::{ApiError, ApiResult, audit, extensions as ext},
-    db,
-    extensions::registry,
-};
+use crate::access::Caller;
+use crate::api::{self, ApiError, Operation, audit, extensions as ext};
+use crate::{db, extensions::registry};
 
-const INSTRUCTIONS: &str = "You act as the node at your connection’s WireGuard address. An HTTP 403 peer.identity_unknown means the address belongs to no node. A 403 node_access.required means the caller lacks Gateway access.";
-
+/// The protocol versions the Gateway speaks, newest first.
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
-pub fn routes(route: &mut Router) {
-    route.post("/mcp", handle);
+/// The largest JSON-RPC request the endpoint reads.
+const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+
+/// What the server tells a client about its tools when it connects.
+pub const INSTRUCTIONS: &str = "Operate an Orbit fleet through the Gateway. Every tool is one Gateway API operation and returns the API's JSON, usually `{\"data\": ...}` or `{\"data\": [...], \"meta\": {\"next_cursor\": ...}}`.
+
+- You act as the node at your connection’s WireGuard address. An HTTP 403 `peer.identity_unknown` means the address belongs to no active node. A 403 `node_access.required` means the caller lacks access to the serving node.
+- Tool names follow `<family>-<verb>`, for example `node-list`, `instance-show`, `process-restart`. Path parameters such as `node` or `instance` are arguments of the same name. List or show a record before changing it.
+- A failed call returns the API error envelope `{\"status\", \"error\": {\"code\", \"message\"}}`. Use `error.code` to decide what to do next; `validation.failed` lists invalid arguments in `error.details`.
+- Each tool that starts an operation returns at once with `{\"operation\": {...}, \"poll\": {\"tool\": \"operation-show\", \"after_seconds\": 2}}`. Follow it with `operation-show` and the Operation's `id`. Wait `poll.after_seconds`, then the `poll_after_seconds` of each reply (null once the Operation has ended), between reads until `status` is `succeeded`, `failed`, or `cancelled`, then read `result` and `error`. After a lost context, `operation-list` with `status` `running` finds unfinished operations.
+- Destructive tools are annotated as such. Confirm with the user before removing Nodes, Instances, databases, or Routes.";
+
+/// The Gateway's own router, which runs each tool call as an inner request. It is the application's router, so it is
+/// set once the application is built ([`Dispatch::install`]).
+#[derive(Clone, Debug, Default)]
+pub struct Dispatch(Arc<OnceLock<Router>>);
+
+impl Dispatch {
+    /// Gives the endpoint the application's router.
+    pub fn install(&self, app: &laravel::Application) {
+        let _ = self.0.set(app.clone().into_router());
+    }
 }
 
-type CoreCall = fn(Value) -> BoxFuture<'static, ApiResult<Value>>;
-type StateCall = fn(AppState, Value) -> BoxFuture<'static, ApiResult<Value>>;
-
-enum Call {
-    /// Answers the `data` of the API's body.
-    Core(CoreCall),
-    /// Answers the API's whole body, such as a page with its `meta`.
-    CoreBody(CoreCall),
-    /// Answers the `data` of the API's body; the call starts work, so it takes the Gateway's state.
-    CoreState(StateCall),
-    Extension(ToolCall),
+/// The MCP tool name of an operation: `node:role:add` is `node-role-add`.
+pub fn tool_name(operation: &Operation) -> String {
+    operation.name.replace(':', "-")
 }
 
-/// One tool in the catalogue, with the extension it belongs to (`None` for core).
-struct Entry {
-    name: &'static str,
-    description: &'static str,
-    input_schema: Value,
-    read_only: bool,
-    extension: Option<&'static str>,
-    call: Call,
+/// The path parameters of an operation, in order: `{node}` and `{role}` of `/nodes/{node}/roles/{role}`.
+fn path_parameters(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/')
+        .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
 }
 
-fn slug_schema() -> Value {
+/// One tool as `tools/list` shows it.
+pub fn tool(operation: &Operation) -> Value {
+    let parameters: Vec<&str> = path_parameters(&operation.path).collect();
+    let properties: Map<String, Value> = parameters
+        .iter()
+        .map(|name| {
+            (
+                (*name).to_owned(),
+                json!({"type": ["string", "integer"], "description": format!("The `{{{name}}}` of the path.")}),
+            )
+        })
+        .collect();
+    let rest = if operation.method == Method::GET {
+        "Other arguments are sent as the query string."
+    } else {
+        "Other arguments are sent as the JSON body."
+    };
     json!({
-        "type": "object",
-        "properties": {"extension": {"type": "string", "description": "The extension's slug."}},
-        "required": ["extension"],
+        "name": tool_name(operation),
+        "title": operation.name,
+        "description": format!("`{}` {} {}. {rest}", operation.name, operation.method, operation.path),
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": parameters,
+            "additionalProperties": true,
+        },
+        "annotations": {
+            "readOnlyHint": operation.method == Method::GET,
+            "destructiveHint": operation.method == Method::DELETE,
+            "idempotentHint": matches!(operation.method, Method::GET | Method::PUT | Method::DELETE),
+            "openWorldHint": false,
+        },
     })
 }
 
-fn slug_argument(arguments: &Value) -> ApiResult<String> {
-    arguments["extension"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| ApiError::validation("extension", "extension must be a string"))
+#[derive(Deserialize)]
+struct RpcRequest {
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
 }
 
-/// The core tools and every extension's tools, in registration order.
-fn catalogue() -> Vec<Entry> {
-    let mut entries = vec![
-        Entry {
-            name: "extension-list",
-            description: "List every extension with its description, dependencies and switch.",
-            input_schema: json!({"type": "object", "properties": {}}),
-            read_only: true,
-            extension: None,
-            call: Call::Core(|_| Box::pin(ext::list())),
-        },
-        Entry {
-            name: "extension-enable",
-            description: "Turn one extension on. Refuses with extension.dependency_disabled while an extension it depends on is off.",
-            input_schema: slug_schema(),
-            read_only: false,
-            extension: None,
-            call: Call::Core(|arguments| {
-                Box::pin(async move { ext::enable(&slug_argument(&arguments)?).await })
-            }),
-        },
-        Entry {
-            name: "extension-disable",
-            description: "Turn one extension off; its data stays. Refuses with extension.required while an enabled extension depends on it.",
-            input_schema: slug_schema(),
-            read_only: false,
-            extension: None,
-            call: Call::Core(|arguments| {
-                Box::pin(async move { ext::disable(&slug_argument(&arguments)?).await })
-            }),
-        },
-        Entry {
-            name: "activity-list",
-            description: "List Activity records (one per API call) newest first: changes and failures, or reads too with include_reads. Filters: since, target_type with target_id, caller_node, command, status, request_id; limit (1-200, default 25) and cursor from meta.next_cursor.",
-            input_schema: crate::api::activity::list_schema(),
-            read_only: true,
-            extension: None,
-            call: Call::CoreBody(|arguments| Box::pin(crate::api::activity::list_tool(arguments))),
-        },
-        Entry {
-            name: "activity-show",
-            description: "Show one Activity record in full, with its request id, caller address and redacted properties.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {"activity": {"type": "integer", "minimum": 1, "description": "The Activity id from activity-list."}},
-                "required": ["activity"],
-            }),
-            read_only: true,
-            extension: None,
-            call: Call::Core(|arguments| Box::pin(crate::api::activity::show_tool(arguments))),
-        },
-        Entry {
-            name: "operation-list",
-            description: "List Operations newest first with optional filters (node, kind, status) and cursor pagination (limit 1-200, default 50, cursor from meta.next_cursor). Rows omit input, result and progress; call operation-show with an id for the full record.",
-            input_schema: crate::api::operations::list_schema(),
-            read_only: true,
-            extension: None,
-            call: Call::CoreBody(|arguments| {
-                Box::pin(crate::api::operations::list_tool(arguments))
-            }),
-        },
-        Entry {
-            name: "operation-show",
-            description: "Show one Operation by UUID with its redacted compact public input, status, progress phases, result, error and poll_after_seconds backoff.",
-            input_schema: crate::api::operations::show_schema(),
-            read_only: true,
-            extension: None,
-            call: Call::Core(|arguments| Box::pin(crate::api::operations::show_tool(arguments))),
-        },
-        Entry {
-            name: "websocket-sync",
-            description: "Republish the WebSocket registry and prompt connected nodes to fetch it. Starts a websocket.sync Operation and keeps the current revision. Refuses with websocket.runtime_unavailable when no websocket node is online.",
-            input_schema: json!({"type": "object", "properties": {}}),
-            read_only: false,
-            extension: None,
-            call: Call::CoreState(|state, _| Box::pin(crate::api::websockets::sync_tool(state))),
-        },
-    ];
-    entries.extend(github_tools());
-    for extension in registry().iter() {
-        entries.extend(extension.tools().into_iter().map(|tool| Entry {
-            name: tool.name,
-            description: tool.description,
-            input_schema: tool.input_schema,
-            read_only: tool.read_only,
-            extension: Some(extension.slug()),
-            call: Call::Extension(tool.call),
-        }));
-    }
-    entries
+#[derive(Deserialize)]
+struct ToolParams {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
 }
 
-/// The GitHub App family. `github:app:adopt` is HTTP only, so an App key never lands in an MCP transcript; `register`,
-/// `callback` and the webhook are a browser's and GitHub's.
-fn github_tools() -> Vec<Entry> {
-    use crate::api::github as gh;
-    vec![
-        Entry {
-            name: "github-app-show",
-            description: "Show the Gateway's GitHub App: name, slug, App ID, owner, settings page, whether a webhook secret is set, and the installations from the last sync (installations_status unknown, current or stale). Never shows the key or a token.",
-            input_schema: json!({"type": "object", "properties": {}}),
-            read_only: true,
-            extension: None,
-            call: Call::Core(|_| Box::pin(gh::show_data())),
-        },
-        Entry {
-            name: "github-app-install",
-            description: "Without an App, start a registration and answer the URL the operator opens in a browser to create the App on GitHub (step register; gateway_url is the address the browser reaches the Gateway at, webhook_url the public https address GitHub delivers webhooks to). With an App, answer its install page on GitHub (step install).",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "The App name for a first registration; default orbit."},
-                    "owner": {"type": "string", "description": "The GitHub organization that owns a first registration; default the operator's account."},
-                    "gateway_url": {"type": "string", "description": "The Gateway address the operator's browser reaches, such as https://gateway.omega:8443. Required for a first registration."},
-                    "webhook_url": {"type": "string", "description": "The public https URL GitHub sends the App's webhooks to (…/api/v1/github/webhook)."},
-                },
-                "additionalProperties": false,
-            }),
-            read_only: false,
-            extension: None,
-            call: Call::Core(|arguments| {
-                Box::pin(async move {
-                    let body = serde_json::from_value(arguments)
-                        .map_err(|e| ApiError::validation("arguments", e.to_string()))?;
-                    gh::install_data(body, None).await
-                })
-            }),
-        },
-        Entry {
-            name: "github-app-sync",
-            description: "Read the App's installations from GitHub now, store them and show the App. When GitHub fails the last list stays (github.unavailable).",
-            input_schema: json!({"type": "object", "properties": {}}),
-            read_only: false,
-            extension: None,
-            call: Call::Core(|_| {
-                Box::pin(async move {
-                    let state = laravel::container::resolve::<crate::AppState>().await?;
-                    gh::sync_data(&state.github_api).await
-                })
-            }),
-        },
-        Entry {
-            name: "github-app-destroy",
-            description: "Forget the GitHub App on this Gateway: its identity, key, webhook secret and installations. The App stays on GitHub; the answer's settings_url is where its owner deletes it.",
-            input_schema: json!({"type": "object", "properties": {}}),
-            read_only: false,
-            extension: None,
-            call: Call::Core(|_| Box::pin(gh::destroy_data())),
-        },
-    ]
+/// Handles MCP after the Gateway authenticates and admits the WireGuard caller.
+pub(crate) async fn handle(request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let request_id = audit::request_id(
+        parts
+            .headers
+            .get(audit::REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let mut response = handle_rpc(&parts, body, &request_id).await;
+    audit::set_request_id(response.headers_mut(), &request_id);
+    response
 }
 
-fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Response {
+async fn handle_rpc(parts: &Parts, body: Body, request_id: &str) -> Response {
+    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
+        return rpc_error(
+            StatusCode::BAD_REQUEST,
+            None,
+            -32700,
+            "The request body could not be read.",
+        );
+    };
+    let message: Value = match serde_json::from_slice(&body) {
+        Ok(message) => message,
+        Err(_) => return rpc_error(StatusCode::BAD_REQUEST, None, -32700, "Invalid JSON."),
+    };
+    let Ok(message) = serde_json::from_value::<RpcRequest>(message) else {
+        return rpc_error(
+            StatusCode::BAD_REQUEST,
+            None,
+            -32600,
+            "Send one JSON-RPC request object.",
+        );
+    };
+    let Some(id) = message.id else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let result = match message.method.as_str() {
+        "initialize" => initialize(&message.params),
+        "ping" => json!({}),
+        "tools/list" => match list().await {
+            Ok(tools) => json!({ "tools": tools }),
+            Err(err) => {
+                return rpc_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some(&id),
+                    -32603,
+                    &err.text(),
+                );
+            }
+        },
+        "tools/call" => {
+            let Ok(params) = serde_json::from_value::<ToolParams>(message.params) else {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    Some(&id),
+                    -32602,
+                    "A tool name is required.",
+                );
+            };
+            let audit = ToolAudit {
+                request_id,
+                caller: parts.extensions.get::<Caller>(),
+                peer: parts.extensions.get::<ConnectInfo<SocketAddr>>(),
+                started: Instant::now(),
+                created_at: Utc::now(),
+            };
+            if let Some(operation) = route_tool(&params.name) {
+                call(operation, &params.arguments, parts, &audit).await
+            } else if let Some((slug, tool)) = extension_tool(&params.name) {
+                call_extension(slug, &tool, params.arguments, &audit).await
+            } else {
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    Some(&id),
+                    -32602,
+                    &format!(
+                        "Tool [{}] not found. List the tools again or reconnect the MCP server.",
+                        params.name
+                    ),
+                );
+            }
+        }
+        method => {
+            return rpc_error(
+                StatusCode::NOT_FOUND,
+                Some(&id),
+                -32601,
+                &format!("The method [{method}] was not found."),
+            );
+        }
+    };
     (
-        status,
-        Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})),
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"jsonrpc": "2.0", "id": id, "result": result})),
     )
         .into_response()
 }
 
-fn rpc_result(id: &Value, result: Value) -> Response {
-    Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+fn route_tool(name: &str) -> Option<&'static Operation> {
+    api::catalogue()
+        .iter()
+        .find(|op| op.tool && tool_name(op) == name)
 }
 
-fn tool_result(text: String, is_error: bool) -> Value {
-    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
-}
-
-fn error_result(error: &ApiError) -> Value {
-    let mut body = error.body();
-    body["status"] = json!(error.status().as_u16());
-    tool_result(body.to_string(), true)
-}
-
-fn with_request_id(mut response: Response, request_id: &str) -> Response {
-    audit::set_request_id(response.headers_mut(), request_id);
-    response
-}
-
-/// The HTTP method and route that describe a core tool's work in Activity.
-fn tool_route(name: &str) -> Option<(Method, &'static str)> {
-    Some(match name {
-        "extension-list" => (Method::GET, "/api/v1/extensions"),
-        "extension-enable" => (Method::POST, "/api/v1/extensions/{extension}/enable"),
-        "extension-disable" => (Method::POST, "/api/v1/extensions/{extension}/disable"),
-        "activity-list" => (Method::GET, "/api/v1/activities"),
-        "activity-show" => (Method::GET, "/api/v1/activities/{activity}"),
-        "operation-list" => (Method::GET, "/api/v1/operations"),
-        "operation-show" => (Method::GET, "/api/v1/operations/{id}"),
-        "websocket-sync" => (Method::POST, "/api/v1/websocket-sync"),
-        "github-app-show" => (Method::GET, "/api/v1/github/app"),
-        "github-app-destroy" => (Method::DELETE, "/api/v1/github/app"),
-        "github-app-install" => (Method::POST, "/api/v1/github/app/install"),
-        "github-app-sync" => (Method::POST, "/api/v1/github/app/sync"),
-        _ => return None,
+fn extension_tool(name: &str) -> Option<(&'static str, Tool)> {
+    registry().iter().find_map(|extension| {
+        extension
+            .tools()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| (extension.slug(), tool))
     })
 }
 
+/// Every API operation's tool, then the tools of every extension that is on.
+async fn list() -> Result<Vec<Value>, ApiError> {
+    let enabled = db::extensions::enabled().await?;
+    let mut tools: Vec<Value> = api::catalogue()
+        .iter()
+        .filter(|op| {
+            op.tool
+                && op
+                    .extension
+                    .is_none_or(|slug| enabled.iter().any(|on| on == slug))
+        })
+        .map(tool)
+        .collect();
+    for extension in registry().iter() {
+        if !enabled.iter().any(|on| on == extension.slug()) {
+            continue;
+        }
+        tools.extend(extension.tools().into_iter().map(|t| {
+            json!({
+                "name": t.name,
+                "title": t.name,
+                "description": t.description,
+                "inputSchema": t.input_schema,
+                "annotations": {
+                    "readOnlyHint": t.read_only,
+                    "destructiveHint": false,
+                    "idempotentHint": t.read_only,
+                    "openWorldHint": false,
+                },
+            })
+        }));
+    }
+    Ok(tools)
+}
+
+/// Runs an extension's explicitly declared tool when it has no HTTP route.
+async fn call_extension(
+    slug: &str,
+    tool: &Tool,
+    mut arguments: Value,
+    audit: &ToolAudit<'_>,
+) -> Value {
+    if arguments.is_null() {
+        arguments = json!({});
+    }
+    let outcome = async {
+        if !db::extensions::is_enabled(slug).await? {
+            return Err(ext::disabled(slug));
+        }
+        let caller = audit.caller.ok_or_else(internal)?;
+        let host = laravel::container::resolve::<dyn Host>().await?;
+        (tool.call)(host.into(), caller.into(), arguments.clone())
+            .await
+            .map_err(ApiError::from)
+    }
+    .await;
+    let (status, body) = match &outcome {
+        Ok(body) => (StatusCode::OK, body.clone()),
+        Err(err) => (err.status(), err.body()),
+    };
+    let method = if tool.read_only {
+        Method::GET
+    } else {
+        Method::POST
+    };
+    audit
+        .record(
+            tool.name,
+            &method,
+            &format!("/mcp/{}", tool.name),
+            &arguments,
+            (status, &body),
+            None,
+        )
+        .await;
+    match outcome {
+        Ok(body) => tool_result(body.to_string(), false),
+        Err(err) => error_result(&err),
+    }
+}
+
+fn initialize(params: &Value) -> Value {
+    let requested = params["protocolVersion"].as_str().unwrap_or_default();
+    let version = SUPPORTED_VERSIONS
+        .iter()
+        .find(|v| **v == requested)
+        .unwrap_or(&SUPPORTED_VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {"listChanged": false}},
+        "serverInfo": {"name": "Orbit Gateway", "version": env!("CARGO_PKG_VERSION")},
+        "instructions": INSTRUCTIONS,
+    })
+}
+
+fn rpc_error(status: StatusCode, id: Option<&Value>, code: i64, message: &str) -> Response {
+    let mut body = json!({"jsonrpc": "2.0", "error": {"code": code, "message": message}});
+    if let Some(id) = id {
+        body["id"] = id.clone();
+    }
+    (status, Json(body)).into_response()
+}
+
+/// Runs the tool as a typed HTTP request, so authorization and Activity use the same path as HTTP.
+async fn call(
+    operation: &Operation,
+    arguments: &Value,
+    parts: &Parts,
+    audit: &ToolAudit<'_>,
+) -> Value {
+    let response: Result<Response, ApiError> = async {
+        let mut request = inner_request(operation, arguments)?;
+        let caller = audit.caller.ok_or_else(internal)?;
+        request.extensions_mut().insert(caller.clone());
+        request
+            .extensions_mut()
+            .insert(orbit_extension::Caller::from(caller));
+        if let Some(peer) = audit.peer {
+            request.extensions_mut().insert(*peer);
+        }
+        for name in [
+            header::HOST.as_str(),
+            "x-forwarded-proto",
+            "idempotency-key",
+        ] {
+            if let Some(value) = parts.headers.get(name) {
+                request.headers_mut().insert(name, value.clone());
+            }
+        }
+        audit::set_request_id(request.headers_mut(), audit.request_id);
+        let dispatch = laravel::container::resolve::<Dispatch>().await?;
+        let router = dispatch.0.get().ok_or_else(internal)?;
+        Ok(match router.clone().oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        })
+    }
+    .await;
+    match response {
+        Ok(response) => {
+            let status = response.status();
+            match axum::body::to_bytes(response.into_body(), usize::MAX).await {
+                Ok(body) => api_result(status, &body),
+                Err(_) => error_result(&internal()),
+            }
+        }
+        Err(err) => {
+            audit.record_route_refusal(operation, arguments, &err).await;
+            error_result(&err)
+        }
+    }
+}
+
+fn internal() -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "Internal error.",
+    )
+}
+
+fn error_result(err: &ApiError) -> Value {
+    let mut body = err.body();
+    body["status"] = json!(err.status().as_u16());
+    tool_result(body.to_string(), true)
+}
+
 struct ToolAudit<'a> {
-    entry: &'a Entry,
-    arguments: &'a Value,
     request_id: &'a str,
-    caller_node: Option<String>,
-    caller_ip: Option<String>,
+    caller: Option<&'a Caller>,
+    peer: Option<&'a ConnectInfo<SocketAddr>>,
     started: Instant,
-    created_at: chrono::DateTime<Utc>,
+    created_at: DateTime<Utc>,
 }
 
 impl ToolAudit<'_> {
-    async fn record(self, status: StatusCode, body: &Value) {
-        let name = self.entry.name;
-        let activity_id = self.arguments["activity"].as_i64().map(|id| id.to_string());
-        let operation_id = self.arguments["id"]
+    async fn record_route_refusal(
+        &self,
+        operation: &Operation,
+        arguments: &Value,
+        error: &ApiError,
+    ) {
+        let operation_id = arguments["id"]
             .as_str()
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok());
-        let slug = self.arguments["extension"].as_str().filter(|slug| {
-            !slug.is_empty()
-                && slug
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        });
-        let (method, command, path) = match tool_route(name) {
-            Some((method, template)) => {
-                let Some(command) = audit::command(&method, template) else {
-                    tracing::error!(tool = name, "no command for MCP tool's HTTP route");
-                    return;
-                };
-                let path = template
-                    .replace("{activity}", activity_id.as_deref().unwrap_or("{activity}"))
-                    .replace("{id}", operation_id.unwrap_or("{id}"))
-                    .replace("{extension}", slug.unwrap_or("{extension}"));
-                (method, command, path)
+            .filter(|id| operation.name == "operation:show" && uuid::Uuid::parse_str(id).is_ok());
+        let mut path = operation.path.clone();
+        // A refusal before routing has no validated path parameters. Keep only the identifiers
+        // the Activity contract allows from a refused MCP call.
+        for param in path_parameters(&operation.path) {
+            let value = match param {
+                "id" => operation_id.map(str::to_owned),
+                "activity" => arguments[param].as_i64().map(|id| id.to_string()),
+                "extension" => arguments[param]
+                    .as_str()
+                    .filter(|slug| {
+                        !slug.is_empty()
+                            && slug
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    })
+                    .map(str::to_owned),
+                _ => None,
+            };
+            if let Some(value) = value {
+                path = path.replace(&format!("{{{param}}}"), &value);
             }
-            None => {
-                let method = if self.entry.read_only {
-                    Method::GET
-                } else {
-                    Method::POST
-                };
-                (method, name, format!("/mcp/{name}"))
-            }
-        };
-        let (query, input) = if method == Method::GET {
-            (self.arguments, &Value::Null)
+        }
+        self.record(
+            operation.name,
+            &operation.method,
+            &path,
+            arguments,
+            (error.status(), &error.body()),
+            operation_id.map(|id| ("operation", id)),
+        )
+        .await;
+    }
+
+    async fn record(
+        &self,
+        command: &str,
+        method: &Method,
+        path: &str,
+        arguments: &Value,
+        (status, body): (StatusCode, &Value),
+        target: Option<(&str, &str)>,
+    ) {
+        let arguments = if arguments.to_string().len() <= audit::LARGEST_RECORDED_BODY as usize {
+            arguments
         } else {
-            (&Value::Null, self.arguments)
+            &Value::Null
+        };
+        let (query, input) = if *method == Method::GET {
+            (arguments, &Value::Null)
+        } else {
+            (&Value::Null, arguments)
         };
         audit::Call {
             request_id: self.request_id,
             command,
-            method: &method,
-            path: &path,
-            caller_node: self.caller_node,
-            caller_ip: self.caller_ip,
-            target: operation_id
-                .filter(|_| name == "operation-show")
-                .map(|id| ("operation", id)),
+            method,
+            path,
+            caller_node: self.caller.map(|caller| caller.node.clone()),
+            caller_ip: self.peer.map(|peer| peer.0.ip().to_canonical().to_string()),
+            target,
             parent_node: None,
             query,
             input,
@@ -347,196 +497,177 @@ impl ToolAudit<'_> {
     }
 }
 
-/// Records a recognized tool call refused before it reached the MCP handler.
+/// Records recognized tool calls that the outer WireGuard admission refuses.
 pub(crate) async fn record_refusal(request: laravel::http::Request, error: ApiError) -> Response {
-    let started = Instant::now();
-    let created_at = Utc::now();
-    let (caller_node, caller_ip) = audit::caller(&request);
-    let request_id = audit::request_id(request.header(audit::REQUEST_ID_HEADER));
-    let bytes = axum::body::to_bytes(
-        request.into_http().into_body(),
-        audit::LARGEST_RECORDED_BODY as usize,
-    )
-    .await;
-    if let Ok(bytes) = bytes
-        && let Ok(request) = serde_json::from_slice::<Value>(&bytes)
-        && request["method"] == "tools/call"
-        && let Some(name) = request["params"]["name"].as_str()
-        && let Some(entry) = catalogue().into_iter().find(|e| e.name == name)
-    {
-        ToolAudit {
-            entry: &entry,
-            arguments: &request["params"]["arguments"],
-            request_id: &request_id,
-            caller_node,
-            caller_ip,
-            started,
-            created_at,
-        }
-        .record(error.status(), &error.body())
-        .await;
-    }
-    with_request_id(error.into_response(), &request_id)
-}
-
-async fn handle(
-    state: Inject<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Extension(caller): Extension<Caller>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+    let (parts, body) = request.into_http().into_parts();
     let request_id = audit::request_id(
-        headers
+        parts
+            .headers
             .get(audit::REQUEST_ID_HEADER)
             .and_then(|v| v.to_str().ok()),
     );
-    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
-        return with_request_id(
-            rpc_error(
-                StatusCode::BAD_REQUEST,
-                &Value::Null,
-                -32700,
-                "Parse error: Invalid JSON was received by the server.",
-            ),
-            &request_id,
-        );
+    let audit = ToolAudit {
+        request_id: &request_id,
+        caller: parts.extensions.get::<Caller>(),
+        peer: parts.extensions.get::<ConnectInfo<SocketAddr>>(),
+        started: Instant::now(),
+        created_at: Utc::now(),
     };
-    let Some(id) = request.get("id").filter(|id| !id.is_null()) else {
-        return with_request_id(StatusCode::ACCEPTED.into_response(), &request_id);
-    };
-    let params = &request["params"];
-    let response = match request["method"].as_str().unwrap_or_default() {
-        "initialize" => {
-            let requested = params["protocolVersion"].as_str().unwrap_or_default();
-            let version = SUPPORTED_VERSIONS
-                .iter()
-                .find(|v| **v == requested)
-                .unwrap_or(&SUPPORTED_VERSIONS[0]);
-            rpc_result(
-                id,
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "Orbit Gateway", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": INSTRUCTIONS,
-                }),
-            )
+    if let Ok(bytes) = axum::body::to_bytes(body, audit::LARGEST_RECORDED_BODY as usize).await
+        && let Ok(request) = serde_json::from_slice::<RpcRequest>(&bytes)
+        && request.method == "tools/call"
+        && let Ok(params) = serde_json::from_value::<ToolParams>(request.params)
+    {
+        if let Some(operation) = route_tool(&params.name) {
+            audit
+                .record_route_refusal(operation, &params.arguments, &error)
+                .await;
+        } else if let Some((_, tool)) = extension_tool(&params.name) {
+            let method = if tool.read_only {
+                Method::GET
+            } else {
+                Method::POST
+            };
+            audit
+                .record(
+                    tool.name,
+                    &method,
+                    &format!("/mcp/{}", tool.name),
+                    &params.arguments,
+                    (error.status(), &error.body()),
+                    None,
+                )
+                .await;
         }
-        "tools/list" => match list().await {
-            Ok(tools) => rpc_result(id, json!({ "tools": tools })),
-            Err(err) => rpc_error(StatusCode::INTERNAL_SERVER_ERROR, id, -32603, &err.text()),
-        },
-        "tools/call" => call(&state, id, params, &request_id, &caller, peer.ip()).await,
-        _ => rpc_error(StatusCode::NOT_FOUND, id, -32601, "Method not found."),
-    };
-    with_request_id(response, &request_id)
-}
-
-/// The tools of core and of every extension that is on.
-async fn list() -> ApiResult<Vec<Value>> {
-    let enabled = db::extensions::enabled().await?;
-    Ok(catalogue()
-        .into_iter()
-        .filter(|e| {
-            e.extension
-                .is_none_or(|slug| enabled.iter().any(|on| on == slug))
-        })
-        .map(|e| {
-            json!({
-                "name": e.name,
-                "description": e.description,
-                "inputSchema": e.input_schema,
-                "annotations": {"readOnlyHint": e.read_only},
-            })
-        })
-        .collect())
-}
-
-async fn extension_call(call: &ToolCall, caller: &Caller, arguments: Value) -> ApiResult<Value> {
-    let host = laravel::container::resolve::<dyn Host>().await?;
-    call(host.into(), caller.into(), arguments)
-        .await
-        .map_err(ApiError::from)
-}
-
-async fn call(
-    state: &AppState,
-    id: &Value,
-    params: &Value,
-    request_id: &str,
-    caller: &Caller,
-    peer: std::net::IpAddr,
-) -> Response {
-    let started = Instant::now();
-    let created_at = Utc::now();
-    let name = params["name"].as_str().unwrap_or_default();
-    let Some(entry) = catalogue().into_iter().find(|e| e.name == name) else {
-        return rpc_error(
-            StatusCode::BAD_REQUEST,
-            id,
-            -32602,
-            &format!(
-                "Tool [{name}] not found. The Gateway's tool list may have changed since this client listed it: list the tools again, or reconnect the MCP server."
-            ),
-        );
-    };
-    let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-    let starts_operation = matches!(entry.call, Call::CoreState(_));
-    let outcome = if let Some(slug) = entry.extension {
-        match db::extensions::is_enabled(slug).await {
-            Ok(true) => match &entry.call {
-                Call::Extension(call) => extension_call(call, caller, arguments.clone()).await,
-                _ => unreachable!("extension entries always use Call::Extension"),
-            },
-            Ok(false) => Err(ext::disabled(slug)),
-            Err(err) => Err(ApiError::from(err)),
-        }
-    } else {
-        match entry.call {
-            Call::Core(call) => call(arguments.clone())
-                .await
-                .map(|data| json!({ "data": data })),
-            Call::CoreBody(call) => call(arguments.clone()).await,
-            Call::CoreState(call) => call(state.clone(), arguments.clone())
-                .await
-                .map(|data| json!({ "data": data })),
-            Call::Extension(_) => unreachable!("extension entries have an extension slug"),
-        }
-    };
-    let status = match &outcome {
-        Ok(_) if starts_operation => StatusCode::ACCEPTED,
-        Ok(_) => StatusCode::OK,
-        Err(err) => err.status(),
-    };
-    let error_body;
-    let body = match &outcome {
-        Ok(body) => body,
-        Err(err) => {
-            error_body = err.body();
-            &error_body
-        }
-    };
-    ToolAudit {
-        entry: &entry,
-        arguments: if arguments.to_string().len() <= audit::LARGEST_RECORDED_BODY as usize {
-            &arguments
-        } else {
-            &Value::Null
-        },
-        request_id,
-        caller_node: Some(caller.node.clone()),
-        caller_ip: Some(peer.to_canonical().to_string()),
-        started,
-        created_at,
     }
-    .record(status, body)
-    .await;
-    rpc_result(
-        id,
-        match outcome {
-            Ok(body) => tool_result(body.to_string(), false),
-            Err(err) => error_result(&err),
-        },
-    )
+    let mut response = error.into_response();
+    audit::set_request_id(response.headers_mut(), &request_id);
+    response
 }
+
+/// The API request for a tool call: path parameters from their arguments, the rest as the query of a `GET` or the JSON
+/// body of any other method.
+fn inner_request(operation: &Operation, arguments: &Value) -> Result<Request, ApiError> {
+    let mut rest = match arguments {
+        Value::Object(map) => map.clone(),
+        Value::Null => Map::new(),
+        _ => {
+            return Err(ApiError::validation(
+                "arguments",
+                "arguments must be an object",
+            ));
+        }
+    };
+    let mut path = operation.path.clone();
+    for name in path_parameters(&operation.path) {
+        let value = match rest.remove(name) {
+            Some(Value::String(s)) if !s.is_empty() => s,
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+            _ => {
+                return Err(ApiError::validation(
+                    name,
+                    "required and must be a non-empty string or integer",
+                ));
+            }
+        };
+        path = path.replace(&format!("{{{name}}}"), &encode(&value));
+    }
+    let mut body = None;
+    if operation.method == Method::GET {
+        let mut pairs = Vec::new();
+        for (key, value) in &rest {
+            let text = match value {
+                Value::Null => continue,
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Array(_) | Value::Object(_) => {
+                    return Err(ApiError::validation(
+                        key,
+                        "must be a string, a number or a boolean",
+                    ));
+                }
+            };
+            pairs.push(format!("{}={}", encode(key), encode(&text)));
+        }
+        if !pairs.is_empty() {
+            path = format!("{path}?{}", pairs.join("&"));
+        }
+    } else if operation.method != Method::DELETE || !rest.is_empty() {
+        body = Some(Value::Object(rest).to_string());
+    }
+    let builder = axum::http::Request::builder()
+        .method(operation.method.clone())
+        .uri(path)
+        .header(header::ACCEPT, "application/json")
+        .header("x-orbit-client", "mcp");
+    match body {
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(Body::from(body)),
+        None => builder.body(Body::empty()),
+    }
+    .map_err(|_| ApiError::validation("arguments", "the arguments do not make a valid request"))
+}
+
+/// Percent-encodes everything but unreserved characters (RFC 3986), for a path segment or a query part.
+fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(b));
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn tool_result(text: String, is_error: bool) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+/// The API's answer as a tool result: a status of 400 or more as an error with the envelope, a started Operation with
+/// its poll hint, else the API JSON.
+fn api_result(status: StatusCode, body: &Bytes) -> Value {
+    let json = serde_json::from_slice::<Value>(body).ok();
+    if status.as_u16() >= 400 {
+        let text = match json {
+            Some(Value::Object(envelope)) => {
+                let mut with_status = Map::new();
+                with_status.insert("status".into(), json!(status.as_u16()));
+                with_status.extend(envelope);
+                Value::Object(with_status).to_string()
+            }
+            _ => format!("HTTP {}", status.as_u16()),
+        };
+        return tool_result(text, true);
+    }
+    let Some(mut json) = json else {
+        let text = String::from_utf8_lossy(body);
+        let text = if text.trim().is_empty() {
+            format!("Done (HTTP {}).", status.as_u16())
+        } else {
+            text.into_owned()
+        };
+        return tool_result(text, false);
+    };
+    if status == StatusCode::ACCEPTED && json["data"].is_object() {
+        let operation = json["data"].take();
+        let after = &operation["poll_after_seconds"];
+        let mut started = json!({
+            "operation": operation,
+            "poll": {"tool": "operation-show", "after_seconds": after},
+        });
+        if let Some(meta) = json.get("meta") {
+            started["meta"] = meta.clone();
+        }
+        return tool_result(started.to_string(), false);
+    }
+    tool_result(json.to_string(), false)
+}
+#[cfg(test)]
+#[path = "mcp_tests.rs"]
+mod tests;

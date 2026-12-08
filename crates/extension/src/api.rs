@@ -1,0 +1,155 @@
+//! Named HTTP registration shared by Gateway and its extensions.
+
+use std::fmt;
+
+use axum::http::Method;
+use laravel::{
+    http::IntoMiddleware,
+    routing::{Handler, Route, Router},
+};
+
+/// One API operation: its name (`node:list`), method and full path. The MCP tools are these, one each.
+#[derive(Debug)]
+pub struct Operation {
+    /// The operation name from the API contract.
+    pub name: &'static str,
+    /// The registered HTTP method.
+    pub method: Method,
+    /// The full route template, including its prefix.
+    pub path: String,
+    /// Whether the operation is an MCP tool. An operation that takes a secret no transcript may hold is HTTP only.
+    pub tool: bool,
+    /// The extension switch that governs this route, when it belongs to an extension.
+    pub extension: Option<&'static str>,
+}
+
+/// Registers an API route under its operation name. Each family's `routes` takes this instead of the bare router, so
+/// no route exists without a name and the MCP tools come from the same table as the HTTP API.
+pub struct Api<'a> {
+    prefix: &'a str,
+    extension: Option<&'static str>,
+    route: &'a mut Router,
+    operations: &'a mut Vec<Operation>,
+}
+
+impl fmt::Debug for Api<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Api")
+            .field("prefix", &self.prefix)
+            .field("extension", &self.extension)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Api<'a> {
+    /// Registers routes under the prefix already applied to the HTTP router.
+    pub fn new(route: &'a mut Router, operations: &'a mut Vec<Operation>, prefix: &'a str) -> Self {
+        Self {
+            route,
+            operations,
+            prefix,
+            extension: None,
+        }
+    }
+
+    /// Registers routes governed by an extension's switch and its HTTP admission middleware.
+    pub fn extension(
+        &mut self,
+        slug: &'static str,
+        middleware: impl IntoMiddleware,
+        register: impl FnOnce(&mut Api<'_>),
+    ) {
+        self.route.middleware(middleware).group(|route| {
+            register(&mut Api {
+                route,
+                operations: self.operations,
+                prefix: self.prefix,
+                extension: Some(slug),
+            });
+        });
+    }
+
+    /// Registers a named GET operation.
+    #[track_caller]
+    pub fn get<H: Handler<T>, T: 'static>(
+        &mut self,
+        name: &'static str,
+        uri: &str,
+        handler: H,
+    ) -> &mut Route {
+        self.record(name, Method::GET, uri);
+        self.route.get(uri, handler)
+    }
+
+    /// Registers a named POST operation.
+    #[track_caller]
+    pub fn post<H: Handler<T>, T: 'static>(
+        &mut self,
+        name: &'static str,
+        uri: &str,
+        handler: H,
+    ) -> &mut Route {
+        self.record(name, Method::POST, uri);
+        self.route.post(uri, handler)
+    }
+
+    /// Registers a named PUT operation.
+    #[track_caller]
+    pub fn put<H: Handler<T>, T: 'static>(
+        &mut self,
+        name: &'static str,
+        uri: &str,
+        handler: H,
+    ) -> &mut Route {
+        self.record(name, Method::PUT, uri);
+        self.route.put(uri, handler)
+    }
+
+    /// Registers a named PATCH operation.
+    #[track_caller]
+    pub fn patch<H: Handler<T>, T: 'static>(
+        &mut self,
+        name: &'static str,
+        uri: &str,
+        handler: H,
+    ) -> &mut Route {
+        self.record(name, Method::PATCH, uri);
+        self.route.patch(uri, handler)
+    }
+
+    /// Registers a named DELETE operation.
+    #[track_caller]
+    pub fn delete<H: Handler<T>, T: 'static>(
+        &mut self,
+        name: &'static str,
+        uri: &str,
+        handler: H,
+    ) -> &mut Route {
+        self.record(name, Method::DELETE, uri);
+        self.route.delete(uri, handler)
+    }
+
+    /// Keeps the operation `name` off MCP: it stays an HTTP route, with no tool.
+    ///
+    /// # Panics
+    ///
+    /// When no operation of that name is registered yet.
+    pub fn http_only(&mut self, name: &str) {
+        let operation = self
+            .operations
+            .iter_mut()
+            .find(|op| op.name == name)
+            .unwrap_or_else(|| panic!("no operation {name} to keep off MCP"));
+        operation.tool = false;
+    }
+
+    fn record(&mut self, name: &'static str, method: Method, uri: &str) {
+        self.operations.push(Operation {
+            name,
+            method,
+            path: format!("{}{uri}", self.prefix),
+            tool: true,
+            extension: self.extension,
+        });
+    }
+}

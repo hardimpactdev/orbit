@@ -8,7 +8,6 @@ use axum::{
     extract::{Path, rejection::JsonRejection},
 };
 use chrono::Utc;
-use laravel::routing::Router;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,10 +17,22 @@ use crate::{
     db::{deployments as ddb, instances::Instance},
 };
 
-pub fn routes(route: &mut Router) {
-    route.post("/instances/{instance}/auto-deploy/enable", enable);
-    route.post("/instances/{instance}/auto-deploy/disable", disable);
-    route.put("/instances/{instance}/auto-deploy/policy", policy);
+pub fn routes(route: &mut crate::api::Api<'_>) {
+    route.post(
+        "instance:auto-deploy:enable",
+        "/instances/{instance}/auto-deploy/enable",
+        enable,
+    );
+    route.post(
+        "instance:auto-deploy:disable",
+        "/instances/{instance}/auto-deploy/disable",
+        disable,
+    );
+    route.put(
+        "instance:auto-deploy:policy:update",
+        "/instances/{instance}/auto-deploy/policy",
+        policy,
+    );
 }
 
 /// `auto_deploy` as `instance:show` shows it. The pause and blocks are read from the history at the tick and at
