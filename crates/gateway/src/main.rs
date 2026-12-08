@@ -39,6 +39,8 @@ pub struct Config {
     pub subject_prefix: String,
     pub db_path: String,
     pub listen: String,
+    /// Gateway and transport ports parsed from the configured addresses.
+    pub firewall_ports: firewall::GatewayPorts,
     pub token: String,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
@@ -86,9 +88,27 @@ impl Config {
         let subject_prefix = var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX);
         let prefix = var("ORBIT_NAME_PREFIX", orbit_proto::DEFAULT_NAME_PREFIX);
         let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
+        let agent_nats_url = var("ORBIT_AGENT_NATS_URL", &nats_url);
+        let realtime_url = std::env::var("ORBIT_REALTIME_URL")
+            .ok()
+            .filter(|url| !url.is_empty());
+        let wireguard_port = match std::env::var("ORBIT_WIREGUARD_PORT") {
+            Ok(port) => port
+                .parse()
+                .context("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535")?,
+            Err(std::env::VarError::NotPresent) => firewall::DEFAULT_WIREGUARD_PORT,
+            Err(_) => anyhow::bail!("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535"),
+        };
+        let firewall_ports = firewall::GatewayPorts::from_config(
+            &listen,
+            &nats_url,
+            &agent_nats_url,
+            realtime_url.as_deref(),
+            wireguard_port,
+        )?;
         Ok(Self {
             bootstrap: bootstrap::Settings {
-                agent_nats_url: var("ORBIT_AGENT_NATS_URL", &nats_url),
+                agent_nats_url,
                 subject_prefix: subject_prefix.clone(),
                 key_dir: var("ORBIT_SSH_KEY_DIR", &format!("/etc/{prefix}/ssh")).into(),
                 prefix,
@@ -97,6 +117,7 @@ impl Config {
             subject_prefix,
             db_path: var("ORBIT_DB", "orbit.db"),
             listen,
+            firewall_ports,
             token,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
@@ -104,16 +125,13 @@ impl Config {
             domain_suffix: var("ORBIT_DOMAIN_SUFFIX", "orbit"),
             conn_ports: conn_ports(&var("ORBIT_CONN_PORTS", "3800-3999"))?,
             nats_seed: nats_seed()?,
-            realtime_url: std::env::var("ORBIT_REALTIME_URL")
-                .ok()
-                .filter(|u| !u.is_empty()),
+            realtime_url,
             hibernation: operations::idle::Settings::from_env(|name| std::env::var(name).ok())?,
             github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
         })
     }
 
     fn validate(&self) -> anyhow::Result<()> {
-        app::listen_address(&self.listen)?;
         anyhow::ensure!(
             orbit_proto::is_subject_token(&self.subject_prefix),
             "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
@@ -204,6 +222,8 @@ pub struct AppState {
     pub github_api: Arc<str>,
     /// Committed record events on their way to clients.
     pub events: realtime::Outbox,
+    /// Configured ports used by the deny guard and managed list.
+    pub firewall_ports: firewall::GatewayPorts,
 }
 
 impl AppState {
@@ -239,6 +259,7 @@ impl AppState {
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
             events: realtime::Outbox::default(),
+            firewall_ports: config.firewall_ports,
         })
     }
 }
@@ -279,6 +300,7 @@ impl AppState {
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
             events: realtime::Outbox::default(),
+            firewall_ports: firewall::GatewayPorts::default(),
         }
     }
 }

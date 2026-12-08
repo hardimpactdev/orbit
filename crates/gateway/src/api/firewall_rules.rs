@@ -198,7 +198,7 @@ async fn create(
     let kind = create_kind(rule.action);
     let admitted = super::transaction(async || {
         not_busy(&node).await?;
-        let protected = fdb::protected(&n).await?;
+        let protected = fdb::protected(&n, state.firewall_ports).await?;
         if rule.action == "deny"
             && let Some(p) = firewall::guard(&protected, &rule.port)
         {
@@ -212,7 +212,7 @@ async fn create(
             ));
         }
         if rule.action == "allow" && firewall::repeats(&protected, &rule.port) {
-            // Orbit's own access already admits it: no rule and no order.
+            // Orbit owns access to this port, so this succeeds without applying an operator rule.
             let input = json!({"action": rule.action, "port": rule.port, "protocol": rule.protocol,
                                "source": rule.source, "label": rule.label});
             let mut op = operations::record(&node, kind, input).await?;
@@ -367,7 +367,7 @@ async fn list(
         let rules = firewall::ordered(fdb::list(Some(&n.name)).await?);
         entry["rules"] = json!(rules);
         if managed {
-            entry["managed"] = json!(fdb::protected(&n).await?);
+            entry["managed"] = json!(fdb::protected(&n, state.firewall_ports).await?);
         }
         out.push(entry);
     }

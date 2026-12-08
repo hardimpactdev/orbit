@@ -113,7 +113,7 @@ pub fn host_policy_for(
                 protocol: Protocol::Tcp,
                 port: NATS_PORT,
             }),
-            "app-dev" | "app-prod" | "websocket" => {
+            "ingress" | "app-dev" | "app-prod" | "websocket" => {
                 role_ports.push(ServicePort {
                     label: "http".into(),
                     protocol: Protocol::Tcp,
@@ -241,6 +241,35 @@ Port 0
 Port invalid
 ";
         assert_eq!(parse_sshd_ports(cfg), vec![2222, 2200]);
+    }
+
+    #[test]
+    fn ingress_opens_its_configured_caddy_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = roles::tests::settings("orbit");
+        settings.state = dir.path().to_string_lossy().into_owned();
+        fs::create_dir_all(settings.role_marks()).unwrap();
+        fs::write(format!("{}/ingress", settings.role_marks()), "digest").unwrap();
+        let settings = settings.with_role_settings(&orbit_proto::RoleSettings {
+            caddy_http_port: Some(8081),
+            caddy_https_port: Some(8444),
+            ..Default::default()
+        });
+
+        let policy = host_policy_for(&settings, PolicyMode::Enforce, vec![22]);
+        let ports: Vec<_> = policy
+            .role_ports
+            .iter()
+            .map(|p| (p.protocol, p.port))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                (Protocol::Tcp, 8081),
+                (Protocol::Tcp, 8444),
+                (Protocol::Udp, 8444)
+            ]
+        );
     }
 
     #[test]

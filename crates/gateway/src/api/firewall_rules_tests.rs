@@ -1,9 +1,9 @@
-//! Firewall-rule handler tests. NATS is not running, so every job that reaches the agent fails as for an offline node;
-//! the agent paths are proven end to end (see `docs/api/firewall-rule`).
+//! Firewall-rule handler tests using offline nodes and simulated agent receipts.
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
+use orbit_proto::action;
 use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, finished, state};
@@ -71,6 +71,114 @@ async fn create_sends_the_rule_in_canonical_form_and_records_it(app: Application
     assert_eq!(rule.error_code.as_deref(), Some("node.offline"));
     assert_eq!(rule.drift, "unverifiable");
     assert_eq!(rule.label.as_deref(), Some("office"));
+}
+
+fn firewall_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+            action::FIREWALL_ALLOW => Err(
+                "firewall.allow_unavailable: the external firewall controls inbound access".into(),
+            ),
+            action::FIREWALL_DENY => {
+                Ok(json!({"changed": true, "table": "orbit_firewall", "rules": 1}))
+            }
+            action::FIREWALL_REMOVE => {
+                Ok(json!({"removed": false, "table": "orbit_firewall", "rules": 0}))
+            }
+            action::FIREWALL_LIST => Ok(json!({"present": true, "live": [
+                {"direction": "in", "action": "deny", "protocol": "tcp", "port": "9001", "source": "any", "comment": "orbit:rule-1"},
+                {"direction": "in", "action": "deny", "protocol": "tcp", "port": "9012", "source": "any", "comment": "orbit:rule-2"},
+                {"direction": "in", "action": "deny", "protocol": "udp", "port": "9004", "source": "any", "comment": "operator-rule"}
+            ]})),
+            _ => panic!("unexpected action {kind}"),
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+async fn online_firewall_node(state: &TestState, name: &str) {
+    node(name, &[]).await;
+    let seal = state.bus.agent().unwrap().seal_key(name);
+    db::record_seal_key(name, &seal).await.unwrap();
+    crate::presence::test_seen(name, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = firewall_agent)]
+async fn a_shared_host_allow_refusal_is_stored_on_the_operation_and_rule(app: Application) {
+    let state = state(&app).await;
+    online_firewall_node(&state, "shared").await;
+    let (status, res) = create(&state, "shared", json!({"action": "allow", "port": "9001"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let result = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "failed");
+    let error = result["error"].as_str().unwrap();
+    let (code, _) = error.split_once(": ").unwrap();
+    assert_eq!(code, "firewall_rule.allow_unavailable");
+
+    let (_, res) = list(&state, "?node=shared").await;
+    let rule = &res["data"][0]["rules"][0];
+    assert_eq!(rule["status"], "failed");
+    assert_eq!(rule["error_code"], code);
+    assert_eq!(rule["drift"], "unverifiable");
+}
+
+#[laravel::test(app = firewall_agent)]
+async fn live_drift_is_stored_and_survives_an_unverifiable_read(app: Application) {
+    let state = state(&app).await;
+    online_firewall_node(&state, "n1").await;
+    for (port, drift) in [
+        ("9001", "in_sync"),
+        ("9002", "changed_on_node"),
+        ("9003", "missing_on_node"),
+    ] {
+        let (status, res) = create(
+            &state,
+            "n1",
+            json!({
+                "action": "deny", "port": port, "protocol": "tcp",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["drift"], drift, "{done}");
+    }
+    let (status, res) = list(&state, "?node=n1&live=true").await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let live = &res["data"][0];
+    assert_eq!(live["live"]["unmatched"][0]["drift"], "unmanaged_on_node");
+    assert_eq!(live["live"]["unmatched"][0]["comment"], "operator-rule");
+    let stored = &live["rules"];
+
+    let (status, removed) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n1/firewall-rules/3",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{removed}");
+    let done = finished(&state, removed["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["outcome"], "rule_absent");
+    let (status, after) = list(&state, "?node=n1").await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    let remaining = &after["data"][0]["rules"];
+    assert_eq!(remaining.as_array().unwrap().len(), 2);
+    for (i, rule) in remaining.as_array().unwrap().iter().enumerate() {
+        assert_eq!(rule["drift"], stored[i]["drift"]);
+        assert!(rule["drift_at"].is_string());
+    }
+    state.presence.forget("n1");
+    let (_, offline) = list(&state, "?node=n1&live=true").await;
+    assert_eq!(offline["data"][0]["live"]["status"], "unverifiable");
+    assert_eq!(offline["data"][0]["live"]["possibly_outdated"], true);
+    assert_eq!(&offline["data"][0]["rules"], remaining);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -146,6 +254,135 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
     // NATS is the gateway node's port only.
     let (status, res) = create(&state, "n1", json!({"action": "deny", "port": "4222"})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+}
+
+fn configured_gateway() -> Application {
+    crate::app::testing_with(|state| {
+        state.firewall_ports = crate::firewall::GatewayPorts::from_config(
+            "[::1]:8452",
+            "nats://[::1]:4252",
+            "tls://nats.example:4253",
+            Some("wss://nats.example"),
+            51821,
+        )
+        .unwrap();
+    })
+}
+
+#[laravel::test(app = configured_gateway)]
+async fn configured_service_ports_are_managed_and_block_denies(app: Application) {
+    let state = state(&app).await;
+    node("gw", &["gateway"]).await;
+    node("ingress", &["ingress"]).await;
+    node("vpn", &["vpn"]).await;
+    node("reverb", &["websocket"]).await;
+    node("dev", &["app-dev"]).await;
+    for (name, settings) in [
+        (
+            "ingress",
+            json!({"caddy_http_port": 8081, "caddy_https_port": 8444}),
+        ),
+        (
+            "dev",
+            json!({"mailpit_smtp_port": 1125, "mailpit_ui_port": 8125}),
+        ),
+    ] {
+        let (status, res) = call(
+            &state,
+            Method::PATCH,
+            &format!("/api/v1/nodes/{name}"),
+            Some(json!({"settings": settings})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+    }
+    type ManagedPort = (&'static str, &'static str, &'static str);
+    let expected: &[(&str, &[ManagedPort])] = &[
+        (
+            "gw",
+            &[
+                ("gateway-api", "8452", "tcp"),
+                ("nats", "4252", "tcp"),
+                ("nats-agent", "4253", "tcp"),
+                ("nats-ws", "443", "tcp"),
+            ],
+        ),
+        (
+            "ingress",
+            &[
+                ("http", "80", "tcp"),
+                ("https", "443", "tcp"),
+                ("http", "8081", "tcp"),
+                ("https", "8444", "tcp"),
+            ],
+        ),
+        (
+            "vpn",
+            &[
+                ("wireguard-hub", "51821", "udp"),
+                ("private-dns", "53", "any"),
+            ],
+        ),
+        ("reverb", &[("reverb", "8443", "tcp")]),
+        (
+            "dev",
+            &[
+                ("mailpit-smtp", "1125", "tcp"),
+                ("mailpit-ui", "8125", "tcp"),
+            ],
+        ),
+    ];
+    for (node, ports) in expected {
+        let (status, res) = list(&state, &format!("?node={node}&managed=true")).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        let entries = res["data"][0]["managed"].as_array().unwrap();
+        for (name, port, protocol) in *ports {
+            assert!(
+                entries.iter().any(|entry| {
+                    entry["name"] == *name
+                        && entry["port"] == *port
+                        && entry["protocol"] == *protocol
+                }),
+                "{node}: missing {name} {port} in {entries:?}"
+            );
+            let (status, res) = create(
+                &state,
+                node,
+                json!({
+                    "action": "deny", "port": port, "protocol": "udp", "source": "192.0.2.1",
+                }),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{node}:{port} {res}"
+            );
+            assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+        }
+    }
+    for (node, port) in [("gw", "4251:4254"), ("gw", "8451:8453"), ("dev", "51821")] {
+        let (status, res) = create(&state, node, json!({"action": "deny", "port": port})).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{node}:{port} {res}"
+        );
+        assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+    }
+    assert!(fdb::list(None).await.unwrap().is_empty());
+    assert_eq!(crate::api::tests::operation_count().await, 0);
+
+    for (node, port) in [
+        ("gw", "4222"),
+        ("gw", "8080"),
+        ("dev", "4252"),
+        ("dev", "1025"),
+    ] {
+        let (status, res) = create(&state, node, json!({"action": "deny", "port": port})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{node}:{port} {res}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -443,7 +680,7 @@ async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Applicat
         .iter()
         .map(|m| m["name"].as_str().unwrap())
         .collect();
-    assert_eq!(managed, ["ssh", "wireguard", "nats"]);
+    assert_eq!(managed, ["ssh", "wireguard", "nats", "gateway-api"]);
     assert_eq!(res["data"][0]["agent"]["state"], "not_seen");
     assert_eq!(res["data"][0]["live"]["possibly_outdated"], true);
     assert_eq!(res["data"][0]["live"]["error_code"], "node.offline");

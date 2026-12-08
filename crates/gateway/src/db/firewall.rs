@@ -221,7 +221,7 @@ pub async fn change_running(node: &str) -> Result<bool> {
     .is_some())
 }
 
-/// The input of the node's newest `node.add` Operation, where node add recorded its SSH, HTTP and HTTPS ports.
+/// The input of the node's newest `node.add` Operation, where node add recorded its SSH port.
 pub async fn node_add_input(node: &str) -> Result<serde_json::Value> {
     let params = sql(
         "SELECT params FROM operations WHERE node = ?1 AND kind = 'node.add' ORDER BY created_at DESC LIMIT 1",
@@ -235,12 +235,16 @@ pub async fn node_add_input(node: &str) -> Result<serde_json::Value> {
 }
 
 /// What the Gateway protects on `node`: the ports Orbit keeps open there.
-pub async fn protected(node: &crate::db::Node) -> Result<Vec<crate::firewall::Protected>> {
+pub async fn protected(
+    node: &crate::db::Node,
+    gateway: crate::firewall::GatewayPorts,
+) -> Result<Vec<crate::firewall::Protected>> {
     let roles: Vec<String> = node.roles.iter().map(|r| r.role.clone()).collect();
     let ports =
         crate::firewall::NodePorts::for_node(&node_add_input(&node.name).await?, &node.settings);
     Ok(crate::firewall::protected(
         &roles,
+        gateway,
         ports,
         &database_ports(&node.name).await?,
     ))
