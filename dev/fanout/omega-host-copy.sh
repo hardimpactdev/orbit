@@ -20,7 +20,7 @@
 #   5. (The fence of T3 and the GitHub token timer is in the base already: omega-base.sh seed pushed it.)
 #   6. Beast's bridge address rebound to the host's in the container; in the inner fleet to the container's own fleet address
 #      10.232.2.1, which a DNAT unit forwards to the host's proxy; the inner `base` snapshots retaken; a reboot (never an nftables
-#      restart: it flushes Incus's NAT); egress checked.
+#      restart: it flushes Incus's NAT); egress checked; one full node.converge of the inner nodes (fanout-fleet converge).
 #   7. (No Club key: Omega has none.)
 #   8. Readiness (a healthy inner Gateway), then omega-base.sh snapshot on the host.
 # Dropped from the weekend: the Club key, the t3 fence at copy time, the Doctor wait, --refresh on the host (Beast builds).
@@ -195,6 +195,10 @@ rebind_inner() {
   on_fanout "gateway_github_check $NAME" \
     || die "the inner gateway in $HOST's $NAME cannot reach api.github.com through its proxy after the rebind"
   say "the inner gateway reaches https://api.github.com through $INNER_PROXY:3128 (to $bridge_ip:3128)"
+  # The rebind edits files, not what the inner nodes' Incus holds (the Instance profile's proxy, the Instance image). One
+  # full node.converge renders those for this host, as omega-base.sh refresh does on Beast; the snapshot step then retakes
+  # the inner base, so every clone of this copy starts converged.
+  on_fanout "tooling_push $NAME && fleet_converge $NAME"
 }
 
 if [ "$REBIND_ONLY" = 1 ]; then

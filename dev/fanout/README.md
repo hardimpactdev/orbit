@@ -42,7 +42,7 @@ Install on a host: `rsync -a dev/fanout/ <host>:omega-fanout/` (omega-host-copy.
 | `fanout-fleet.py join\|agents\|converge\|check` | (new) | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined (node:add only for a node the inner Gateway does not know or one that stays offline, the Gateway's agent on each node, node:role:add for every role not active); `agents` puts the Gateway's agent on each node and waits for it online; `converge` runs one full node.converge of both nodes and fails when it fails; `check` prints one line per node |
 | `omega-runtime-refresh` | (was only in 4401) | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/omega-runtime` and `/srv/omega-agent`, switch `current`, restart NATS and the Gateway |
 | `inner-setup.sh [limits]` | (was only in 4401) | In a base (`/root/inner-setup.sh`): create the inner guests that are missing, as fresh 26.04 servers (dev/dev-instance.md, "Inner fleet"); `limits` sets the existing guests' CPU, memory and swap to its table |
-| `omega-host-copy.sh <shark\|sabre>` | `migration-host-copy.sh` | From the Mac: copy or refresh the base on Shark or Sabre with `zfs send` to the LAN address, incremental |
+| `omega-host-copy.sh <shark\|sabre>` | `migration-host-copy.sh` | From the Mac: copy or refresh the base on Shark or Sabre with `zfs send` to the LAN address, incremental; rebind the bridge address, then one full converge of the inner nodes so their Incus profile and image follow the host |
 | `omega-host-copy.sh --runtime <host>:<clone> <host>:<clone>` | (new mode, same LAN rules) | Relay a built runtime to a clone on a host that never builds (Sabre) |
 | `omega-clone.sh create\|refresh\|runtime\|reset\|check\|destroy\|list\|capacity` | `migration-clone.sh` | Clones of the newest base snapshot, on the host |
 | `fanout-build.sh <host> --clone <name>\|--sync <dir> -- <cargo args>` | `mig-build.sh` | cargo under the host's 2 cargo slots and the guard; `--sync` builds a local checkout in `~/omega-builds/<task>` on the host |
@@ -70,6 +70,7 @@ served Orbit's PHP fleet and proof jobs.
   dev/fanout/tests/gateway-proxy.test.sh` checks the inner Gateway egress proxy lookup, `<prefix>-egress-proxy.conf`
   drop-in rendering/idempotency and `api.github.com` check; `bash
   dev/fanout/tests/disk-guard.test.sh` checks the disk/tmpfs guard, stale-target pruner and `dev/cargo.sh` tmpfs check;
+  `bash dev/fanout/tests/host-copy.test.sh` checks that a host copy converges the inner nodes after its rebind;
   `bash dev/fanout/tests/fleet.test.sh` checks `fanout-fleet.py`'s `node:remove` request bodies, Operation polling and
   guard refusal handling.
 - **Builds:** at most 2 cargo slots per host, shared with the weekend tooling. Sabre never builds: build on Beast or Shark, then
