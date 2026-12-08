@@ -64,7 +64,7 @@ const BODY_KEYS: &[&str] = &[
     "health_check",
 ];
 
-const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes", "health_check"];
+const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes"];
 
 /// The most lines one process:logs read returns, and the default.
 const MAX_LOG_LINES: u32 = 1000;
@@ -392,6 +392,9 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
             "user",
             "must be an existing non-root account: a lowercase letter or _, then up to 31 lowercase letters, digits, _ or -",
         );
+    }
+    if let Some(h) = body.get("health_check").filter(|v| !v.is_null()) {
+        check_health_check(&mut e, "health_check", h);
     }
     let start = parse_start(&mut e, &body);
     e.finish()?;
@@ -756,6 +759,19 @@ async fn update(
     let op_id = op.id;
     operations::run(&state, op.clone(), move |s| jobs::update(s, op_id, id));
     Ok(accepted(op))
+}
+
+/// Validates a `health_check` member against the shared [`orbit_proto::HealthCheck`] rule.
+pub(crate) fn check_health_check(e: &mut Errors, field: &str, h: &Value) {
+    let valid = serde_json::from_value::<orbit_proto::HealthCheck>(h.clone())
+        .ok()
+        .is_some_and(|hc| hc.validate().is_ok());
+    if !valid {
+        e.add(
+            field,
+            "is {command: 1 to 64 arguments, timeout_seconds?: 1 to 120}",
+        );
+    }
 }
 
 /// Environment rules shared by create and update: at most 100 valid names with one-line values.

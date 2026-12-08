@@ -945,29 +945,31 @@ async fn a_process_names_the_tool_it_runs_on_its_node(app: Application) {
 
 #[laravel::test(app = crate::app::testing)]
 async fn a_tool_write_sends_each_process_health_check(app: Application) {
-    let _state = state(&app).await;
+    let s = state(&app).await;
     node("n1").await;
     let jq = owned("n1", "jq", None).await;
-    let spec = json!({"command": ["/usr/bin/jq"], "health_check": {"command": ["/usr/bin/true"], "timeout_seconds": 5}});
-    let p = db::processes::insert_process(
-        &db::processes::NewProcess {
-            node: "n1".into(),
-            instance_id: None,
-            project_process_id: None,
-            name: "checked".into(),
-            runtime: "systemd".into(),
-            spec: spec.as_object().unwrap().clone(),
-            desired_state: "running".into(),
-        },
-        Utc::now(),
+    let hc = json!({"command": ["/usr/bin/true"], "timeout_seconds": 5});
+    let (status, res) = call(
+        &s,
+        Method::POST,
+        "/api/v1/processes",
+        Some(json!({
+            "target_type": "node",
+            "target_id": "n1",
+            "name": "checked",
+            "runtime": "systemd",
+            "command": ["/usr/bin/jq"],
+            "tool": jq.id,
+            "health_check": hc,
+        })),
     )
-    .await
-    .unwrap();
-    tdb::set_process_tool(p.id, Some(jq.id)).await.unwrap();
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let pid = res["data"]["input"]["process"].as_i64().unwrap();
     let input = crate::operations::tools::input(&jq, false).await.unwrap();
     assert_eq!(
         input["processes"],
-        json!([{"process_id": p.id, "name": "checked",
+        json!([{"process_id": pid, "name": "checked",
             "health_check": {"command": ["/usr/bin/true"], "timeout_seconds": 5}}])
     );
 }

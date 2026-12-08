@@ -86,6 +86,7 @@ pub const SPEC_KEYS: &[&str] = &[
     "user",
     "environment_file",
     "restart_on_deploy",
+    "health_check",
 ];
 
 pub const RUNNING: &str = "running";
@@ -876,7 +877,11 @@ mod tests {
         let defs = [definition(
             "worker",
             &["production"],
-            json!({"runtime": "systemd", "command": ["/usr/local/bin/worker"]}),
+            json!({
+                "runtime": "systemd",
+                "command": ["/usr/local/bin/worker"],
+                "health_check": {"command": ["pgrep", "-f", "worker"], "timeout_seconds": 10},
+            }),
         )];
         let planned = plan(
             &defs,
@@ -889,9 +894,27 @@ mod tests {
         assert_eq!(
             Value::Object(planned[0].spec.clone()),
             json!({"command": ["/usr/local/bin/worker"],
+                   "health_check": {"command": ["pgrep", "-f", "worker"], "timeout_seconds": 10},
                    "working_directory": "/srv/workspace/app",
                    "environment_file": "/srv/workspace/app/.env"})
         );
+        // Agent process.create params omit health_check (CreateInput uses deny_unknown_fields).
+        let p = Process {
+            id: 9,
+            node: "prod".into(),
+            instance_id: Some(4),
+            project_process_id: Some("id-worker".into()),
+            project_copy: true,
+            name: "worker".into(),
+            runtime: "systemd".into(),
+            spec: planned[0].spec.clone(),
+            desired_state: RUNNING.into(),
+            status: "active".into(),
+            runtime_status: Some("active".into()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        assert!(create_params(&p, true).get("health_check").is_none());
     }
 
     #[test]

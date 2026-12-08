@@ -164,15 +164,7 @@ pub fn check(e: &mut Errors, spec: &Map<String, Value>) {
         e.add("restart_on_deploy", "must be true or false");
     }
     if let Some(h) = spec.get("health_check").filter(|v| !v.is_null()) {
-        let valid = serde_json::from_value::<orbit_proto::HealthCheck>(h.clone())
-            .ok()
-            .is_some_and(|hc| hc.validate().is_ok());
-        if !valid {
-            e.add(
-                "health_check",
-                "is {command: 1 to 64 arguments, timeout_seconds?: 1 to 120}",
-            );
-        }
+        super::check_health_check(e, "health_check", h);
     }
 }
 

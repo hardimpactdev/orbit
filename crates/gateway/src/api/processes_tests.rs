@@ -698,11 +698,72 @@ async fn create_records_a_docker_process_with_orbits_fields(app: Application) {
     b["target_id"] = json!(5);
     let (status, res) = call(&s, Method::POST, P, Some(b)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-    // A health check belongs to docker only.
+    // Systemd Processes accept health_check validated by the shared orbit_proto rule.
     let mut b = body();
-    b["health_check"] = json!({"command": ["/bin/true"]});
-    let (status, _) = call(&s, Method::POST, P, Some(b)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    b["name"] = json!("checked-systemd");
+    b["health_check"] = json!({"command": ["/bin/true"], "timeout_seconds": 15});
+    let (status, res) = call(&s, Method::POST, P, Some(b)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let checked_id = res["data"]["input"]["process"].as_i64().unwrap();
+    let checked = db::processes::get_process(checked_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        checked.spec.get("health_check"),
+        Some(&json!({"command": ["/bin/true"], "timeout_seconds": 15}))
+    );
+    assert!(
+        crate::operations::processes::create_params(&checked, true)
+            .get("health_check")
+            .is_none(),
+        "agent CreateInput rejects unknown fields"
+    );
+
+    // Invalid health_check on systemd is refused by the shared orbit_proto rule.
+    for bad in [
+        json!({"command": []}),
+        json!({"command": ["bin/check"]}),
+        json!({"command": ["/bin/true"], "timeout_seconds": 0}),
+        json!({"command": ["/bin/true"], "timeout_seconds": 121}),
+        json!({"command": ["/bin/true"], "extra": true}),
+    ] {
+        let mut b = body();
+        b["name"] = json!("bad-hc");
+        b["health_check"] = bad.clone();
+        let (status, res) = call(&s, Method::POST, P, Some(b)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {res}");
+        assert!(res["error"]["details"]["health_check"].is_array(), "{res}");
+    }
+}
+
+#[laravel::test(app = with_online_agent)]
+async fn systemd_process_update_sets_and_clears_health_check(app: Application) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    let id = recorded(
+        "systemd",
+        json!({"command": ["/usr/bin/sleep", "infinity"]}),
+    )
+    .await;
+    let uri = format!("{P}/{id}");
+
+    // Set health_check via PATCH.
+    let hc = json!({"command": ["pgrep", "-f", "sleep"], "timeout_seconds": 20});
+    let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"health_check": hc}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    assert_eq!(p.spec.get("health_check"), Some(&hc));
+
+    // Clear health_check with null via PATCH.
+    let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"health_check": null}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    assert!(p.spec.get("health_check").is_none());
 }
 
 #[laravel::test(app = with_online_agent)]

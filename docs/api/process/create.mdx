@@ -31,7 +31,7 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation.fai
 | `environment` | no | Up to 100 variables (valid identifier names; values at most 4096 characters without line breaks or NUL bytes). Orbit stores them encrypted at rest, seals them to the node's X25519 key in the NATS order, writes them to a root-only file (mode `0600`) on the node or in the container, never puts them in the unit file, and redacts them in every answer and in logs. |
 | `ports` | no | `docker` only: up to 100 `[host_ip:]host_port:container_port[/tcp]` TCP mappings (`host_ip` defaults to `127.0.0.1`; UDP is refused). |
 | `volumes` | no | `docker` only: up to 100 `{source, target, read_only}` mounts (absolute `source` for a bind mount, or a volume name; absolute `target`). |
-| `health_check` | no | `docker` only: `{command: string[] (1 to 64 args; first argument must be an absolute path or bare program name), timeout_seconds?: 1 to 120}`. |
+| `health_check` | no | `{command: string[] (1 to 64 args; first argument must be an absolute path or bare program name), timeout_seconds?: 1 to 120}`. Runs inside the container on `docker` updates, and on the node or inside the Instance container when a `systemd` Process's linked [Tool](/concepts/tools) updates. |
 | `restart_policy` | no | `never`, `on-failure` (`systemd` only), `always` (default for `systemd`), or `unless-stopped`. |
 | `restart_on_deploy` | no | Boolean (default `true`). Set to `false` to opt out of cycling the Process during production [`env:sync`](/api/env/sync). |
 | `required_mount_paths` | no | `systemd` only: up to 64 unique canonical absolute paths the unit waits for (`RequiresMountsFor`). |
@@ -39,7 +39,7 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation.fai
 | `start` | no | `true` (default) starts and enables the Process. `false` installs it stopped and disabled. |
 | `tool` | no | The [Tool](/concepts/tools) this Process runs: its numeric ID, or its package name when the node has one Tool with that package. The Tool must be on the Process's node and cannot be the agent Tool. A write that changes the Tool cycles and checks this Process, and [`tool:remove`](/api/tool/remove) refuses the Tool while the Process names it. Only a systemd Process takes a Tool: a docker Process upgrades through its image. |
 
-`image`, `ports`, `volumes`, and `health_check` belong to Docker Processes and are refused for `systemd`. `command`, `working_directory`, `user`, and `required_mount_paths` belong to `systemd` Processes and are refused for `docker`.
+`image`, `ports`, and `volumes` belong to Docker Processes and are refused for `systemd`. `command`, `working_directory`, `user`, and `required_mount_paths` belong to `systemd` Processes and are refused for `docker`.
 
 ## Processes in an Instance container
 

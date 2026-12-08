@@ -45,6 +45,7 @@ const SPEC_KEYS: &[&str] = &[
     "restart_policy",
     "keep_alive",
     "restart_on_deploy",
+    "health_check",
     "environment_file",
     "required_mount_paths",
     "preset",
@@ -587,6 +588,9 @@ fn validate_spec(
             e.add(format!("spec.{key}"), "must be true, false or null");
         }
     }
+    if let Some(h) = spec.get("health_check").filter(|v| !v.is_null()) {
+        crate::api::processes::check_health_check(e, "spec.health_check", h);
+    }
     if let Some(v) = spec.get("required_mount_paths") {
         check_mount_paths(e, "spec.required_mount_paths", v);
     }
@@ -857,7 +861,12 @@ mod tests {
         assert!(
             check(
                 &["production"],
-                json!({"runtime": "systemd", "command": ["/usr/bin/php", "artisan", "queue:work"], "restart_on_deploy": false})
+                json!({
+                    "runtime": "systemd",
+                    "command": ["/usr/bin/php", "artisan", "queue:work"],
+                    "restart_on_deploy": false,
+                    "health_check": {"command": ["/usr/bin/curl", "-fsS", "http://127.0.0.1:8080/up"], "timeout_seconds": 15}
+                })
             )
             .is_empty()
         );
@@ -919,6 +928,18 @@ mod tests {
             (
                 &["production"],
                 json!({"runtime": "systemd", "command": ["/x"], "restart_on_deploy": "yes"}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/x"], "health_check": {"command": []}}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/x"], "health_check": {"command": ["bin/check"]}}),
+            ),
+            (
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/x"], "health_check": {"command": ["/bin/true"], "timeout_seconds": 121}}),
             ),
             (
                 &["production"],

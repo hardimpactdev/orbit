@@ -18,7 +18,7 @@ sequenceDiagram
   %%> - MCP: `tools/call process-create`
   %%> Optional:
   %%> - `start` defaults to `true` (`false` installs stopped and disabled)
-  %%> - `systemd`: `command`, `working_directory`, `environment`, `restart_policy`, `restart_on_deploy`, `required_mount_paths`, `user` (node only; an Instance runs as `www-data`), `tool`
+  %%> - `systemd`: `command`, `working_directory`, `environment`, `restart_policy`, `restart_on_deploy`, `required_mount_paths`, `health_check`, `user` (node only; an Instance runs as `www-data`), `tool`
   %%> - `docker` (node only): pinned `image` (`repository@sha256:<64 hex>`), `environment`, `ports` (TCP), `volumes`, `restart_policy`, `restart_on_deploy`, `health_check`
   %% deviation: start defaults to true instead of Orbit's false; supports linking a systemd Process to a Tool; Docker requires pinned repository@sha256 digest and runs the image's own command
   %% not built yet: Docker port guard for Instance dev band 5173-5199 (instance.dev_band_reserved) and production release directory validation
