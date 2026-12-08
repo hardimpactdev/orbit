@@ -293,7 +293,9 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
 /// becomes `active` and its desired state follows on success.
 ///
 /// A start or restart of a development Instance's Process whose unit was rendered for another projection (its domain
-/// changed while the Instance slept or the Process had failed) renders the unit again and starts it.
+/// changed while the Instance slept or the Process had failed) renders the unit again and starts it. The agent changes
+/// nothing on an unchanged unit that already runs, so a restart whose render left the unit unchanged then sends
+/// `process.restart` as well.
 pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult {
     let p = load(id).await?;
     let at = placement(&p).await?;
@@ -316,7 +318,12 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
                 )
                 .await?;
                 mark_rendered(&p, Some(&dev)).await?;
-                out
+                // The agent leaves an unchanged unit that already runs as it is, so a restart must still restart it.
+                if kind == action::PROCESS_RESTART && out["changed"].as_bool() != Some(true) {
+                    send_action(&state, &p.node, kind, placed(target(&p), at)).await?
+                } else {
+                    out
+                }
             }
             _ => send_action(&state, &p.node, kind, placed(target(&p), at)).await?,
         }

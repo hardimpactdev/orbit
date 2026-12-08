@@ -18,7 +18,7 @@ fn answer(_: &str, _: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-async fn route(domain: &str, instance_id: Option<i64>, status: &str) -> i64 {
+pub(super) async fn route(domain: &str, instance_id: Option<i64>, status: &str) -> i64 {
     let id = rdb::insert(
         &rdb::NewRoute {
             domain: domain.into(),
@@ -101,7 +101,7 @@ fn failing_env_write(kind: &str, _: &Value) -> Result<Value, String> {
 }
 
 /// An active, awake development Instance on node `prod` whose own Route serves `shop.orbit`.
-async fn dev_instance_with_route(agent: &Agent) -> (i64, i64) {
+pub(super) async fn dev_instance_with_route(agent: &Agent) -> (i64, i64) {
     let now = Utc::now();
     db::insert_node("prod", "10.0.0.7", &[], now).await.unwrap();
     db::set_role("prod", "app-dev", "active", now)
