@@ -29,6 +29,9 @@ pub struct Spec {
     pub restart_policy: String,
     /// A file systemd reads values from when it exists, such as the application's `.env`.
     pub environment_file: Option<String>,
+    /// Environment variables systemd unsets for the unit (`UnsetEnvironment=...`), such as
+    /// `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY` on dev-server presets.
+    pub unset_environment: Vec<String>,
     pub placement: Placement,
 }
 
@@ -117,6 +120,12 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
     {
         return bad("the environment file is an absolute path");
     }
+    if spec.unset_environment.len() > 64
+        || !spec.unset_environment.iter().all(|k| environment_key(k))
+        || has_duplicates(&spec.unset_environment)
+    {
+        return bad("unset environment names are unique identifiers");
+    }
     if let Placement::Container { home, path } = &spec.placement
         && (!valid_mount(home) || path.contains(['\0', '\r', '\n', '"', '%', '$']))
     {
@@ -187,6 +196,13 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
     }
     if let Some((path, _)) = &environment {
         let _ = writeln!(content, "EnvironmentFile={}", directive_path(path));
+    }
+    if !spec.unset_environment.is_empty() {
+        let _ = writeln!(
+            content,
+            "UnsetEnvironment={}",
+            spec.unset_environment.join(" ")
+        );
     }
     let command = spec
         .command
@@ -276,6 +292,7 @@ mod tests {
             required_mount_paths: vec!["/srv/work directory".into()],
             restart_policy: "unless-stopped".into(),
             environment_file: None,
+            unset_environment: Vec::new(),
             placement: Placement::Node,
         }
     }
@@ -366,6 +383,36 @@ mod tests {
         assert!(!files.content.contains("a\"b"));
     }
 
+    /// Orbit's dev-server preset unit: omits the application's `.env` EnvironmentFile and emits
+    /// `UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY` (SystemdProcessRenderer.php:64,117).
+    #[test]
+    fn renders_dev_server_preset_unit_with_unset_environment_and_no_dotenv() {
+        let mut s = spec();
+        s.user = "www-data".into();
+        s.working_directory = Some("/srv/workspace".into());
+        s.required_mount_paths.clear();
+        s.restart_policy = "always".into();
+        s.command = vec!["/opt/rt/current/bin/vp".into(), "dev".into()];
+        s.environment_file = None;
+        s.unset_environment = vec![
+            "VITE_DEV_SERVER_CERT".into(),
+            "VITE_DEV_SERVER_KEY".into(),
+        ];
+        s.placement = Placement::Container {
+            home: "/var/www".into(),
+            path: "/opt/rt/current/bin:/usr/bin:/bin".into(),
+        };
+        let files = render(&s, "orbit", "/etc/orbit/processes").unwrap();
+        assert!(!files.content.contains("EnvironmentFile=-"));
+        assert!(
+            files
+                .content
+                .contains("UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY\n"),
+            "{}",
+            files.content
+        );
+    }
+
     /// A changed environment is a new file, and so a new unit; the same values are the same file.
     #[test]
     fn a_changed_environment_names_a_new_file() {
@@ -400,6 +447,9 @@ mod tests {
             Box::new(|s| s.working_directory = Some("relative".into())),
             Box::new(|s| s.name = "Bad".into()),
             Box::new(|s| s.environment_file = Some("../.env".into())),
+            Box::new(|s| s.unset_environment = vec!["1BAD".into()]),
+            Box::new(|s| s.unset_environment = vec!["A\nUser=root".into()]),
+            Box::new(|s| s.unset_environment = vec!["A".into(), "A".into()]),
             Box::new(|s| {
                 s.placement = Placement::Container {
                     home: "/var/www".into(),

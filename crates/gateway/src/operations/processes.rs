@@ -112,6 +112,7 @@ async fn set_state(
 
 /// The agent's `process.create` params. They hold environment values: never log them.
 pub fn create_params(p: &Process, start: bool) -> Value {
+    let is_preset = presets::preset_of(&p.spec).is_some();
     let mut params = Map::new();
     if let Some(i) = p.instance_id {
         params.insert("instance_id".into(), json!(i));
@@ -120,9 +121,26 @@ pub fn create_params(p: &Process, start: bool) -> Value {
     params.insert("name".into(), json!(p.name));
     params.insert("start".into(), json!(start));
     for key in AGENT_SPEC_KEYS {
+        if is_preset && *key == "environment_file" {
+            continue;
+        }
         if let Some(v) = p.spec.get(*key).filter(|v| !v.is_null()) {
             params.insert((*key).into(), v.clone());
         }
+    }
+    if is_preset {
+        if let Some(Value::Object(env)) = params.get_mut("environment") {
+            for key in presets::UNSET_ENVIRONMENT {
+                env.remove(key);
+            }
+            if env.is_empty() {
+                params.remove("environment");
+            }
+        }
+        params.insert(
+            "unset_environment".into(),
+            json!(presets::UNSET_ENVIRONMENT),
+        );
     }
     Value::Object(params)
 }
@@ -430,16 +448,20 @@ pub struct InstanceTarget {
     pub route_domains: Vec<String>,
 }
 
-/// Places an Instance Process's spec in its container, as Orbit's `ContainerProcesses::placed`
-/// and `ProcessTargetResolver` do: without a working directory it runs in `application`, and
-/// without an environment file it reads the application's `.env` (APP_URL, DB_*, REVERB_* and
-/// the rest), when that file exists. A production Instance's `application` is the same path in
-/// each release container.
+/// Places an Instance Process's spec in its container, as Orbit's `ContainerProcesses::placed`,
+/// `ProcessTargetResolver`, and `SystemdProcessRenderer.php:64` do: without a working directory it
+/// runs in `application`, and non-preset Processes without an environment file read the
+/// application's `.env` (APP_URL, DB_*, REVERB_* and the rest). Dev-server presets omit
+/// `environment_file` so systemd never loads the app's `.env` into Vite.
 pub fn place_in_container(spec: &mut Map<String, Value>, application: &str) {
     spec.entry("working_directory")
         .or_insert_with(|| json!(application));
-    spec.entry("environment_file")
-        .or_insert_with(|| json!(format!("{application}/.env")));
+    if presets::preset_of(spec).is_some() {
+        spec.remove("environment_file");
+    } else {
+        spec.entry("environment_file")
+            .or_insert_with(|| json!(format!("{application}/.env")));
+    }
 }
 
 /// One Process to install from a Project process.
@@ -1018,6 +1040,7 @@ mod tests {
             "vite",
             &["development"],
             json!({"runtime": "systemd", "preset": "vite", "preset_version": 1,
+                   "environment": {"VITE_DEV_SERVER_CERT": "/bad/cert", "VITE_DEV_SERVER_KEY": "/bad/key"},
                    "command": ["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]}),
         );
         let vp = definition(
@@ -1028,8 +1051,8 @@ mod tests {
                    "command": ["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}",
                                "--strictPort", "--base=/__orbit/vite/"]}),
         );
-        let planned = plan(
-            &[vite.clone(), vp.clone()],
+        let planned_vite = plan(
+            &[vite.clone()],
             InstanceRole::Copy,
             "/srv/workspace",
             Some("shop.orbit"),
@@ -1037,7 +1060,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            Value::Object(planned[0].spec.clone()),
+            Value::Object(planned_vite[0].spec.clone()),
             json!({"command": ["/srv/workspace/node_modules/.bin/vite", "--host=0.0.0.0",
                                "--port=5173", "--strictPort"],
                    "preset": "vite",
@@ -1049,11 +1072,18 @@ mod tests {
                        "ORBIT_DEV_SERVER_PATH": "/__orbit/vite",
                        "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS": "shop.orbit"
                    },
-                   "environment_file": "/srv/workspace/.env",
                    "working_directory": "/srv/workspace"})
         );
+        let planned_vp = plan(
+            &[vp.clone()],
+            InstanceRole::Copy,
+            "/srv/workspace",
+            Some("shop.orbit"),
+            &["shop.orbit".into()],
+        )
+        .unwrap();
         assert_eq!(
-            Value::Object(planned[1].spec.clone()),
+            Value::Object(planned_vp[0].spec.clone()),
             json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
                                "--base=/__orbit/vite/"],
                    "preset": "vp-dev",
@@ -1067,8 +1097,29 @@ mod tests {
                        "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS": "shop.orbit"
                    },
                    "restart_policy": "on-failure",
-                   "environment_file": "/srv/workspace/apps/.env",
                    "working_directory": "/srv/workspace"})
+        );
+        // Agent params for a preset omit environment_file and unset VITE_DEV_SERVER_CERT/KEY.
+        let fake_proc = Process {
+            id: 7,
+            node: "n1".into(),
+            instance_id: Some(3),
+            project_process_id: Some("id-vp-dev".into()),
+            project_copy: true,
+            name: "vp-dev".into(),
+            runtime: "systemd".into(),
+            spec: planned_vp[0].spec.clone(),
+            desired_state: RUNNING.into(),
+            status: "active".into(),
+            runtime_status: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let agent_params = create_params(&fake_proc, true);
+        assert!(agent_params.get("environment_file").is_none());
+        assert_eq!(
+            agent_params["unset_environment"],
+            json!(["VITE_DEV_SERVER_CERT", "VITE_DEV_SERVER_KEY"])
         );
         // Default Instance excludes vite and keeps vp-dev.
         let default_planned = plan(

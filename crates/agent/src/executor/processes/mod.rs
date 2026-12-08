@@ -184,6 +184,9 @@ pub struct CreateInput {
     /// A file systemd reads values from when it exists, such as the application's `.env`.
     #[serde(default)]
     pub environment_file: Option<String>,
+    /// Environment variables systemd unsets for the unit (`UnsetEnvironment=...`).
+    #[serde(default)]
+    pub unset_environment: Vec<String>,
     #[serde(default)]
     pub required_mount_paths: Vec<String>,
     #[serde(default)]
@@ -286,6 +289,7 @@ fn place(ctx: &Context, input: CreateInput, flavor: Flavor) -> Result<Placed, St
                 .restart_policy
                 .unwrap_or_else(|| DEFAULT_RESTART_POLICY.into()),
             environment_file: input.environment_file,
+            unset_environment: input.unset_environment,
             placement,
         },
     })

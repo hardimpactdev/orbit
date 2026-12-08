@@ -34,6 +34,24 @@ pub const ORBIT_DEV_SERVER_PATH: &str = "ORBIT_DEV_SERVER_PATH";
 pub const ORBIT_DEV_SERVER_PORT: &str = "ORBIT_DEV_SERVER_PORT";
 pub const VITE_ALLOWED_HOSTS: &str = "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS";
 
+/// Variables systemd must unset for dev-server preset units so Vite never loads host TLS cert
+/// paths from inherited environment (Orbit's `SystemdProcessRenderer.php:117`).
+pub const UNSET_ENVIRONMENT: [&str; 2] = ["VITE_DEV_SERVER_CERT", "VITE_DEV_SERVER_KEY"];
+
+/// Reserved environment keys stripped from user-provided managed environment before projection
+/// (Orbit's `SystemdProcessRenderer::isReservedEnvironmentName`, lines 172-185).
+pub const RESERVED_ENVIRONMENT_KEYS: [&str; 9] = [
+    "PATH",
+    "NODE_USE_SYSTEM_CA",
+    "VITE_DEV_SERVER_CERT",
+    "VITE_DEV_SERVER_KEY",
+    ORBIT_DEV_SERVER_ORIGIN,
+    ORBIT_DEV_SERVER_HOST,
+    ORBIT_DEV_SERVER_PATH,
+    ORBIT_DEV_SERVER_PORT,
+    VITE_ALLOWED_HOSTS,
+];
+
 /// The placeholder a vp-dev definition names its port with; the container port replaces it.
 const PORT_PLACEHOLDER: &str = "${ORBIT_DEV_SERVER_PORT}";
 
@@ -112,6 +130,11 @@ pub fn project_environment(
     allowed_hosts: &[String],
     env: &mut Map<String, Value>,
 ) {
+    // Strip Orbit-reserved keys first so user-supplied values (such as VITE_DEV_SERVER_CERT/KEY,
+    // PATH, NODE_USE_SYSTEM_CA, or stale ORBIT_DEV_SERVER_*) never leak into the unit.
+    for key in RESERVED_ENVIRONMENT_KEYS {
+        env.remove(key);
+    }
     let Some(domain) = route_domain.filter(|d| !d.is_empty()) else {
         if preset == Some(VP_DEV) {
             env.insert(
