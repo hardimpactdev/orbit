@@ -568,6 +568,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         settings: "s".into(),
         reserved: std::collections::BTreeMap::new(),
         role_settings: None,
+        bridge_address: None,
     };
     // Observed node has not yet applied the new role settings -> converge plans app-dev.
     let p = crate::converge::plan(&desired, Some(&observed), false);
@@ -677,6 +678,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             settings: "s1".into(),
             reserved: std::collections::BTreeMap::new(),
             role_settings: Some(initial.digest()),
+            bridge_address: None,
         };
         state.node_states.record(old_state.clone(), Utc::now());
 
@@ -789,6 +791,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             settings: "s2".into(),
             reserved: std::collections::BTreeMap::new(),
             role_settings: Some(both.digest()),
+            bridge_address: None,
         };
         state
             .node_states

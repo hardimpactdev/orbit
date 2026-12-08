@@ -1115,7 +1115,7 @@ async fn a_job_waits_while_the_heartbeat_subscriber_is_stale_and_succeeds_after_
     assert_eq!(role.status, "active");
 }
 
-/// Node `n` reports its roles in sync and the apt packages `installed`, now.
+/// Node `n` reports its roles in sync, its Instance bridge, and the apt packages `installed`, now.
 fn report(state: &TestState, installed: &[&str]) {
     use orbit_proto::state::{NodeState, RoleState};
     let in_sync = RoleState {
@@ -1140,6 +1140,8 @@ fn report(state: &TestState, installed: &[&str]) {
             .into(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+            // The bridge its websocket record and database server bind ([`fleet`]).
+            bridge_address: Some("10.253.0.1".into()),
             reserved: Default::default(),
         },
         Utc::now(),

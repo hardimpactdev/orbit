@@ -15,6 +15,10 @@
 //! A node with the `websocket` role that is not yet `active` (for example `failed`) or owes the current app registry
 //! revision ([`crate::db::websockets::node_confirms_current`]) also takes it (`websocket.registry_apply`), whether or
 //! not its other items match, and `websocket` is recorded `active` only after `websocket.registry_apply` succeeds.
+//!
+//! A node whose fresh report names another Instance bridge address than its `websocket` record or an active database
+//! server holds (the bridge came or went after they started) takes the registry or `database_server.create` again, so
+//! they bind the bridge as it is now ([`Rebind`]).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -340,9 +344,10 @@ async fn apply(
     } else {
         WebsocketActivation::Immediate
     };
+    let mut rebind = Rebind::of(state, target).await?;
     if work.is_empty() {
         record_roles(target, &work.unchanged, None, ws_activation).await?;
-        if !websocket {
+        if !websocket && rebind.is_empty() {
             out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
             return Ok(out);
         }
@@ -352,7 +357,7 @@ async fn apply(
         Some(false) => return Err("node is offline".into()),
         Some(true) => {}
     }
-    if !work.is_empty() || websocket {
+    if !work.is_empty() || websocket || !rebind.is_empty() {
         out["status"] = json!("converged");
     }
     let mut role_outcomes = None;
@@ -401,13 +406,15 @@ async fn apply(
             return Err(format!("role {role}: {error}"));
         }
         role_outcomes = Some(res["roles"].clone());
+        // The roles may have made or removed the bridge: compare with the state the agent answered.
+        rebind = Rebind::of(state, target).await?;
     }
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().filter_map(|t| t["id"].as_i64()).collect();
         let tools = tools::tools_by_id(&target.node, &ids).await?;
         out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
     }
-    if websocket {
+    if websocket || rebind.websocket {
         out["registry"] = crate::api::websockets::apply_on_order(
             state.clone(),
             target.node.clone(),
@@ -417,8 +424,50 @@ async fn apply(
         .map_err(|e| format!("websocket registry: {e}"))?;
         record_websocket_active(target, &work.unchanged, role_outcomes.as_ref()).await?;
     }
+    if !rebind.servers.is_empty() {
+        let mut rebound = Vec::new();
+        for server in &rebind.servers {
+            rebound.push(crate::api::databases::rebind_server(state, server).await?);
+        }
+        out["database_servers"] = json!(rebound);
+    }
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// What still binds another Instance bridge address than the node reports now (its fresh state's `bridge_address`):
+/// the bridge came or went after Reverb's listener or a database server started. Nothing without a fresh report.
+#[derive(Default)]
+struct Rebind {
+    /// Reverb's listener: the node's `websocket` record holds another bridge address.
+    websocket: bool,
+    /// Active database servers that record another bridge address.
+    servers: Vec<db::databases::Server>,
+}
+
+impl Rebind {
+    async fn of(state: &AppState, target: &Target) -> Result<Self, String> {
+        let Some(observed) = state.node_states.fresh(&target.node, Utc::now()) else {
+            return Ok(Self::default());
+        };
+        let bridge = observed.bridge_address.as_deref();
+        let websocket = target.roles.iter().any(|(role, _)| role == "websocket")
+            && crate::db::websockets::node_record(&target.node)
+                .await
+                .map_err(db_err)?
+                .is_some_and(|r| r.bridge_address.as_deref() != bridge);
+        let servers = db::databases::list_servers_on_node(&target.node)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .filter(|s| s.status == "active" && s.bridge_address.as_deref() != bridge)
+            .collect();
+        Ok(Self { websocket, servers })
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.websocket && self.servers.is_empty()
+    }
 }
 
 /// The job of a running `node.converge`, rebuilt after a Gateway restart: its nodes and roles from the records, its plans

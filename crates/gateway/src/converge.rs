@@ -358,6 +358,7 @@ mod tests {
             tools: BTreeMap::from([("apt".into(), BTreeMap::from([("jq".into(), "1.7".into())]))]),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+            bridge_address: None,
             reserved: BTreeMap::new(),
         }
     }

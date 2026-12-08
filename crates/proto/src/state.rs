@@ -34,6 +34,10 @@ pub struct NodeState {
     /// Canonical SHA-256 digest of the Gateway [`crate::RoleSettings`] active on this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_settings: Option<String>,
+    /// The IPv4 address of the node's Instance bridge (no prefix length), when the node has one. The Gateway compares
+    /// it with the bridge address the websocket listener and each database server last bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_address: Option<String>,
 }
 
 /// The refusal of a Tool write to a package a node role installs.
@@ -106,6 +110,7 @@ mod tests {
             settings: "s".into(),
             reserved: BTreeMap::new(),
             role_settings: None,
+            bridge_address: None,
         }
     }
 

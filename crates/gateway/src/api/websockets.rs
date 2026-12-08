@@ -967,6 +967,7 @@ mod tests {
                 tools: BTreeMap::new(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                bridge_address: None,
                 reserved: BTreeMap::new(),
             },
             Utc::now(),
@@ -1015,6 +1016,166 @@ mod tests {
             "active"
         );
         assert_eq!(wdb::confirmed(2).await.unwrap()[0].node, "dev");
+    }
+
+    /// Whether the fake node of [`bridging`] has its Instance bridge: `role.add app-dev` makes it, `role.remove` drops it.
+    static BRIDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// An agent whose Reverb binds the Instance bridge once `app-dev` made it, as the real agent reads it.
+    fn bridging() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| {
+                use std::sync::atomic::Ordering;
+                match kind {
+                    action::ROLE_ADD if params["role"] == "app-dev" => {
+                        BRIDGE.store(true, Ordering::SeqCst);
+                        Ok(json!({}))
+                    }
+                    action::ROLE_REMOVE if params["role"] == "app-dev" => {
+                        BRIDGE.store(false, Ordering::SeqCst);
+                        Ok(json!({}))
+                    }
+                    action::DATABASE_SERVER_CREATE => {
+                        let bridge = BRIDGE.load(Ordering::SeqCst).then_some("10.253.0.1");
+                        Ok(json!({"addresses": [params["address"]], "bridge_address": bridge}))
+                    }
+                    action::WEBSOCKET_REGISTRY_APPLY => {
+                        let bridge = BRIDGE.load(Ordering::SeqCst).then_some("10.253.0.1");
+                        Ok(json!({
+                            "epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
+                            "listener": {"bridge_address": bridge, "certificate": "PEM"},
+                        }))
+                    }
+                    _ => registry_answer(kind, params),
+                }
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    /// The Reverb address an Instance on `node` gets when it attaches a websocket app now.
+    async fn reverb_address_for(node: &str) -> Value {
+        let records = wdb::confirmed(wdb::version().await.unwrap().revision)
+            .await
+            .unwrap();
+        let listener = crate::operations::attach::listener_for(node, &records);
+        crate::operations::attach::access(node, &[], &serde_json::Map::new(), listener, "omega")
+            ["hosts"][0]["address"]
+            .clone()
+    }
+
+    /// A node that took `websocket` before `app-dev` binds Reverb to the bridge `app-dev` makes: the role add applies the
+    /// registry again, so an Instance on the node then reaches Reverb over the bridge. Removing `app-dev` binds it off
+    /// the bridge again, and a converge that finds the reported bridge differs from the record applies it too.
+    #[laravel::test(app = bridging)]
+    async fn adding_app_dev_to_a_websocket_node_binds_reverb_to_the_bridge(app: Application) {
+        use orbit_proto::state::{NodeState, RoleState};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::Ordering;
+
+        BRIDGE.store(false, Ordering::SeqCst);
+        let s = state(&app).await;
+        wdb::create("chat", "chatid", "chatkey", "sec", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        websocket_node(&s, "dev", "10.0.0.8", true).await;
+        let server =
+            crate::db::databases::upsert_server("pg", "pgsql", "dev", "18", 5432, Utc::now())
+                .await
+                .unwrap()
+                .unwrap();
+        crate::db::databases::root_password(server, "pw")
+            .await
+            .unwrap();
+        crate::db::databases::set_server_active(server, "10.0.0.8", None, Utc::now())
+            .await
+            .unwrap();
+        let server_bridge = || async {
+            crate::db::databases::get_server("pg")
+                .await
+                .unwrap()
+                .unwrap()
+                .bridge_address
+        };
+        let done = run(&s, Method::POST, "/api/v1/websocket-sync", None).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(reverb_address_for("dev").await, "10.0.0.8");
+
+        let done = run(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/dev/roles",
+            Some(json!({"role": "app-dev"})),
+        )
+        .await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            wdb::node_record("dev")
+                .await
+                .unwrap()
+                .unwrap()
+                .bridge_address
+                .as_deref(),
+            Some("10.253.0.1")
+        );
+        assert_eq!(reverb_address_for("dev").await, "10.253.0.1");
+        assert_eq!(server_bridge().await.as_deref(), Some("10.253.0.1"));
+
+        let done = run(
+            &s,
+            Method::DELETE,
+            "/api/v1/nodes/dev/roles/app-dev",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            wdb::node_record("dev")
+                .await
+                .unwrap()
+                .unwrap()
+                .bridge_address,
+            None
+        );
+        assert_eq!(reverb_address_for("dev").await, "10.0.0.8");
+        assert_eq!(server_bridge().await, None);
+
+        // The bridge appeared without a role change here: the node's report names it, the record does not.
+        BRIDGE.store(true, Ordering::SeqCst);
+        let in_sync = RoleState {
+            planned: "p".into(),
+            applied: Some("p".into()),
+            drift: vec![],
+        };
+        let report = |bridge: Option<&str>| NodeState {
+            node: "dev".into(),
+            observed_at: Utc::now(),
+            roles: BTreeMap::from([("websocket".into(), in_sync.clone())]),
+            tools: BTreeMap::new(),
+            settings: "s".into(),
+            role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+            bridge_address: bridge.map(Into::into),
+            reserved: BTreeMap::new(),
+        };
+        let before = applied(&s, "dev").len();
+        s.node_states.record(report(None), Utc::now());
+        let converge = "/api/v1/nodes/dev/converge";
+        let done = run(&s, Method::POST, converge, Some(json!({}))).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            applied(&s, "dev").len(),
+            before,
+            "the record matches the report"
+        );
+        s.node_states.record(report(Some("10.253.0.1")), Utc::now());
+        let done = run(&s, Method::POST, converge, Some(json!({}))).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(applied(&s, "dev").len(), before + 1, "{done}");
+        assert_eq!(reverb_address_for("dev").await, "10.253.0.1");
+        assert_eq!(server_bridge().await.as_deref(), Some("10.253.0.1"));
     }
 
     fn failing_registry_apply() -> Application {
@@ -1105,6 +1266,7 @@ mod tests {
                 tools: BTreeMap::new(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                bridge_address: None,
                 reserved: BTreeMap::new(),
             },
             Utc::now(),

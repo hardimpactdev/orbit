@@ -849,7 +849,8 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
 }
 
 /// Sends `role.add` (always with the node's full [`orbit_proto::RoleSettings`], `{}` when empty;
-/// for `websocket`, also applies the current app registry so Reverb serves existing apps at once),
+/// for `websocket`, also applies the current app registry so Reverb serves existing apps at once;
+/// for a role that makes the Instance bridge, also binds the node's services to it ([`rebind_bridge`])),
 /// then records the role `active` on success or `failed` if any step fails.
 async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
     let outcome = async {
@@ -875,6 +876,15 @@ async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
                 None => out = json!({"role": out, "registry": registry}),
             }
         }
+        if BRIDGE_ROLES.contains(&role) {
+            let rebound = rebind_bridge(state, node).await?;
+            match out.as_object_mut() {
+                Some(map) => {
+                    map.insert("bridge".into(), rebound);
+                }
+                None => out = json!({"role": out, "bridge": rebound}),
+            }
+        }
         Ok(out)
     }
     .await;
@@ -883,6 +893,43 @@ async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
         .await
         .map_err(db_err)?;
     outcome
+}
+
+/// The roles whose install makes the node's Instance bridge.
+const BRIDGE_ROLES: [&str; 2] = ["app-dev", "app-prod"];
+
+/// Binds the node's bridge-reachable services to its Instance bridge as it is now, after a role that makes the
+/// bridge was added or removed: Reverb's listener for Instances (the app registry again, when the node's `websocket`
+/// role is active) and each active database server (`database_server.create` again). Each records the bridge address
+/// it binds, so an Instance on the node reaches it over the bridge. The agent reads the bridge itself; nothing that
+/// already binds it changes.
+pub(crate) async fn rebind_bridge(state: &AppState, node: &str) -> Result<Value, String> {
+    let mut out = serde_json::Map::new();
+    let websocket = db::get_role(node, "websocket")
+        .await
+        .map_err(db_err)?
+        .is_some_and(|r| r.status == "active");
+    if websocket {
+        let order = step_order_id(action::WEBSOCKET_REGISTRY_APPLY, "role-bridge");
+        let registry =
+            crate::api::websockets::apply_on_order(state.clone(), node.to_owned(), order)
+                .await
+                .map_err(|e| format!("websocket registry on {node}: {e}"))?;
+        out.insert("registry".into(), registry);
+    }
+    let mut servers = Vec::new();
+    for server in db::databases::list_servers_on_node(node)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .filter(|s| s.status == "active")
+    {
+        servers.push(crate::api::databases::rebind_server(state, &server).await?);
+    }
+    if !servers.is_empty() {
+        out.insert("database_servers".into(), Value::Array(servers));
+    }
+    Ok(Value::Object(out))
 }
 
 /// The `role.remove` params: with `purge`, the agent also deletes the data the role keeps.
@@ -919,7 +966,8 @@ fn role_remove_unchanged_refusal(error: &str) -> bool {
 /// any host change (`instance.host_busy`, `host.lock_busy`, expired/unopened orders, invalid
 /// params) restore the role's `previous` status. Any other failure marks the role `failed` and
 /// deletes its routing record (`websocket_nodes` for `websocket`), matching Orbit's
-/// `NodeRoleRemovalProjection`.
+/// `NodeRoleRemovalProjection`. Removing a role that makes the Instance bridge then binds the node's services to the
+/// bridge as it is now ([`rebind_bridge`]).
 pub async fn role_remove(
     state: AppState,
     node: String,
@@ -962,7 +1010,18 @@ pub async fn role_remove(
             .await
             .map_err(db_err)?,
     }
-    res
+    let mut out = res?;
+    // The bridge may be gone: the node's services stop binding an address that no longer exists.
+    if BRIDGE_ROLES.contains(&role.as_str()) {
+        let rebound = rebind_bridge(&state, &node).await?;
+        match out.as_object_mut() {
+            Some(map) => {
+                map.insert("bridge".into(), rebound);
+            }
+            None => out = json!({"role": out, "bridge": rebound}),
+        }
+    }
+    Ok(out)
 }
 
 /// The `node.remove` step a resumed `node.remove` skips once the agent has answered.

@@ -259,6 +259,7 @@ mod tests {
                 tools: BTreeMap::new(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                bridge_address: None,
                 reserved: BTreeMap::new(),
             },
             Utc::now(),

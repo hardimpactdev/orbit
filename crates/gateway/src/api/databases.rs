@@ -711,12 +711,7 @@ async fn server_create_job(
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {slug} has no admin password"))?;
-    let mut params = json!({"driver": server.driver, "slug": server.slug, "tag": server.tag, "port": server.port,
-        "address": address, "password": password.as_str()});
-    if server.driver == "redis" {
-        params["default_open"] = json!(server.default_open);
-        params["users"] = json!(valkey_users_param(server.id, None, None).await?);
-    }
+    let params = server_create_params(&server, &address, password.as_str()).await?;
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_CREATE, params).await;
     let now = Utc::now();
     match &res {
@@ -728,6 +723,44 @@ async fn server_create_job(
     }
     .map_err(db_err)?;
     res
+}
+
+/// The `database_server.create` params of `server`, published on `address`.
+async fn server_create_params(
+    server: &ddb::Server,
+    address: &str,
+    password: &str,
+) -> Result<Value, String> {
+    let mut params = json!({"driver": server.driver, "slug": server.slug, "tag": server.tag, "port": server.port,
+        "address": address, "password": password});
+    if server.driver == "redis" {
+        params["default_open"] = json!(server.default_open);
+        params["users"] = json!(valkey_users_param(server.id, None, None).await?);
+    }
+    Ok(params)
+}
+
+/// Runs `database_server.create` again on an active server, so it publishes on the node's Instance bridge as it is
+/// now: the bridge came or went after the server started. The agent recreates the container on its kept volume only
+/// when its binds changed. Records the addresses it binds; a failure leaves the server's record as it was.
+pub(crate) async fn rebind_server(state: &AppState, server: &ddb::Server) -> JobResult {
+    let address = server
+        .address
+        .as_deref()
+        .ok_or_else(|| format!("database server {} records no address", server.slug))?;
+    let password = ddb::admin_password(server.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database server {} has no admin password", server.slug))?;
+    let params = server_create_params(server, address, password.as_str()).await?;
+    let out = operations::send_action(state, &server.node, action::DATABASE_SERVER_CREATE, params)
+        .await
+        .map_err(|e| format!("database server {}: {e}", server.slug))?;
+    let bound = out["addresses"][0].as_str().unwrap_or(address);
+    ddb::set_server_active(server.id, bound, out["bridge_address"].as_str(), Utc::now())
+        .await
+        .map_err(db_err)?;
+    Ok(json!({"slug": server.slug, "bridge_address": out["bridge_address"]}))
 }
 
 /// A database of this family, for its job.

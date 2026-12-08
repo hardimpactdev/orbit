@@ -90,6 +90,19 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             .map(|(package, code)| (package, code.to_owned()))
             .collect(),
         role_settings: Some(s.role_settings_digest()),
+        bridge_address: bridge_address(s),
+    }
+}
+
+/// The Instance bridge's address, when the node has the bridge. A failed read reports none and is logged; the next
+/// report reads it again.
+fn bridge_address(s: &Settings) -> Option<String> {
+    match roles::access::bridge_gateway(s) {
+        Ok(address) => address.map(|a| a.to_string()),
+        Err(error) => {
+            tracing::warn!(%error, "read the Instance bridge address");
+            None
+        }
     }
 }
 
