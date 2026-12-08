@@ -57,7 +57,7 @@ sequenceDiagram
     Note over A: Recover abandoned journal, then build<br/>prepare-instance-{id} · checkout · .env · before_activation steps · digest
     %%> What it does:
     %%> - if a previous Operation's `.release/operation.json` was left unfinished, runs `release_unused` to clean it up first (`recover`)
-    %%> - `build`: creates or starts `prepare-instance-{id}` with `/srv/shared`, fetches mirror and checks first-parent chain (`deployment.commit_not_on_branch`), checks out `commit` keeping `/vendor/` and `/node_modules/`, links shared paths and `public/storage`, writes `.env`, installs FrankenPHP, production Process units, and Schedule timers disabled, runs the Instance's `before_activation` deploy steps (honoring `required: false` best-effort steps), and computes the SHA-256 content digest and build size
+    %%> - `build`: creates or starts `prepare-instance-{id}` with `/srv/shared` (each wake re-checks its role configuration and the shared volume, repairing a partly created preparation container), fetches mirror and checks first-parent chain (`deployment.commit_not_on_branch`), checks out `commit` keeping `/vendor/` and `/node_modules/`, links shared paths and `public/storage`, writes `.env`, installs FrankenPHP, production Process units, and Schedule timers disabled, runs the Instance's `before_activation` deploy steps (honoring `required: false` best-effort steps), and computes the SHA-256 content digest and build size
     Note over A: Seal, clone candidate, stop preparation<br/>built-{op} · instance-{id}-{sha12} · digest check
     %%> What it does:
     %%> - `clone`: sets `user.orbit.release.*` keys, snapshots `built-{op}`, clones `instance-{id}-{sha12}` (`boot.autostart=false`), starts it with its own machine ID, deletes `built-{op}`, and confirms its content digest matches the build (`deployment.selection_invalid`)
@@ -93,7 +93,7 @@ sequenceDiagram
     else any phase fails before verification
       Note over A: Switch back and release unused<br/>restore previous live · discard candidate and seal · stop preparation
       %%> What it does:
-      %%> - `release_unused`: switches back to the previous live if switch started, drains and deletes the failed candidate and `built-{op}`, and stops preparation
+      %%> - `release_unused`: switches back to the previous live if switch started; the candidate keeps serving until Caddy points back, and only then is drained and deleted with `built-{op}`, so no request fails; then stops preparation
       A--xN: Publish failure receipt<br/>deployment error code
     end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress

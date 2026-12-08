@@ -67,7 +67,7 @@ sequenceDiagram
     else any phase fails before verification
       Note over A: Switch back and stop old again<br/>live keeps serving · old stays retained
       %%> What it does:
-      %%> - `release_unused`: restores the previous live if switch started, then drains and stops the woken `old` container so it remains retained
+      %%> - `release_unused`: restores the previous live if switch started; the woken `old` container keeps serving until Caddy points back, and only then is drained and stopped, so it remains retained and no request fails
       A--xN: Publish failure receipt<br/>error code
     end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
