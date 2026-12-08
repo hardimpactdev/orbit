@@ -1050,9 +1050,11 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
             })
             .map(|r| format!("{}:{}", r.node, r.kind))
             .collect();
+        // The wake holds the asleep marker while stale units render, then a second wake releases visitors.
         assert!(
             ran.ends_with(&[
                 format!("a:{}", action::INSTANCE_TRANSFER_RESTORE),
+                format!("a:{}", action::INSTANCE_WAKE),
                 format!("a:{}", action::INSTANCE_WAKE),
             ]),
             "{name}: {ran:?}"

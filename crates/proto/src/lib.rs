@@ -361,8 +361,10 @@ pub mod action {
     /// a visit to the Gateway's activation endpoint), then an Incus freeze with memory pushed to swap; a container whose
     /// memory does not fit in swap is stopped instead. Refuses while Caddy's loaded Route lacks the wake handler.
     pub const INSTANCE_SLEEP: &str = "instance.sleep";
-    /// Params `{"instance_id", "web"?, "ready_seconds"?}`. Wakes a sleeping Instance: prefetches its swapped memory,
-    /// unfreezes it (or boots a container that sleep stopped), waits for its web port, then removes the asleep marker.
+    /// Params `{"instance_id", "web"?, "ready_seconds"?, "address"?, "hold_marker"?}`. Wakes a sleeping Instance:
+    /// prefetches its swapped memory, unfreezes it (or boots a container that sleep stopped), waits for its web port,
+    /// then removes the asleep marker. With `hold_marker` it waits for systemd and keeps the marker, so the Gateway can
+    /// render stale Process units before a second wake of the running container releases visitors.
     pub const INSTANCE_WAKE: &str = "instance.wake";
     /// Params `{"instance_id", "github_token"}`. Puts a new token of the GitHub App in a running development Instance,
     /// where its workspace's Git and `gh` read it, as Orbit's refresher timer does.

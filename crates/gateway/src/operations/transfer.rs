@@ -344,7 +344,9 @@ async fn roll_back(
                     crate::db::conn::relocate(plan.instance_id, &plan.source, host, port, now)
                         .await?;
                 }
-                Ok(())
+                // The forward move may have rendered the units on the destination and recorded them current: what
+                // the source's units were rendered with is unknown again, so the rollback's wake renders each.
+                crate::db::processes::forget_rendered_projections(plan.instance_id).await
             })
             .await
             .map_err(db_err)?;
@@ -383,23 +385,15 @@ async fn roll_back(
         .await?;
         record_step(STEP_ROLLBACK_RESTORE, &json!({})).await?;
     }
-    // Restore answers once the container has an address; the Instance is back once it serves again.
+    // Restore answers once the container has an address; the Instance is back once it serves again. The source
+    // container runs again, also when the Instance slept before the transfer: its stale units render before the wake
+    // releases visitors, then the Instance records what it is now.
     if load_step(STEP_ROLLBACK_WAKE).await?.is_none() {
         let i = load(plan.instance_id).await?;
-        send_step(
-            state,
-            &plan.source,
-            action::INSTANCE_WAKE,
-            "rollback-wake",
-            power::wake_params(&i, power::READY_SECONDS * 4, i.address.as_deref()).await?,
-        )
-        .await?;
+        let params = power::wake_params(&i, power::READY_SECONDS * 4, i.address.as_deref()).await?;
+        power::wake_rendered(state, &i, params, Some("rollback-wake"), "rollback-dev-env").await?;
         record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
     }
-    // The source container runs again, also when the Instance slept before the transfer: render its stale units, then
-    // record what it is now.
-    let restored = load(plan.instance_id).await?;
-    super::processes::render_stale_units(state, &restored, "rollback-dev-env").await?;
     idb::set_power(plan.instance_id, idb::power::AWAKE, Utc::now())
         .await
         .map_err(db_err)

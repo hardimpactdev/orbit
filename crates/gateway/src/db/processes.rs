@@ -283,6 +283,16 @@ pub async fn set_rendered_projection(id: i64, projection: Option<&str>) -> Resul
     Ok(())
 }
 
+/// Forgets the projection each of Instance `instance_id`'s Process units was rendered with, so the next render renders
+/// every unit again. Runs in the caller's transaction.
+pub async fn forget_rendered_projections(instance_id: i64) -> Result<()> {
+    sql("UPDATE processes SET rendered_projection = NULL WHERE instance_id = ?1")?
+        .bind(instance_id)
+        .update()
+        .await?;
+    Ok(())
+}
+
 /// The development-server projection Process `id`'s unit was last rendered with, if any.
 pub async fn rendered_projection(id: i64) -> Result<Option<String>> {
     Ok(

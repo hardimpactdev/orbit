@@ -277,6 +277,8 @@ fn a_failed_render_leaves_the_instance_asleep() {
             idb::get(i).await.unwrap().unwrap().power,
             idb::power::ASLEEP
         );
+        // The wake held the asleep marker and nothing released it: Caddy still sends a visit to the wake handler.
+        assert_eq!(wakes(&agent), [json!(true)]);
 
         let asleep = idb::get(i).await.unwrap().unwrap();
         crate::operations::power::ensure_awake(&s, &asleep, Some("deploy-wake"))
@@ -394,5 +396,113 @@ fn a_stored_projection_is_removed_and_the_unit_renders_with_the_current_domain()
         assert_eq!(env["DEV_SERVER_ORIGIN"], "https://shop.orbit/__orbit/vite");
         assert_eq!(env["VITE_APP_URL"], "https://shop.orbit");
         assert_eq!(env["APP_NAME"], "shop");
+    }));
+}
+
+/// Each `instance.wake` the agent ran, as its `hold_marker` param.
+fn wakes(agent: &Agent) -> Vec<Value> {
+    agent
+        .runs()
+        .iter()
+        .filter(|r| r.kind == action::INSTANCE_WAKE)
+        .map(|r| r.params["hold_marker"].clone())
+        .collect()
+}
+
+/// A wake keeps the asleep marker until the stale units rendered: the first wake holds it, the render follows, and a
+/// second wake of the running container checks the web and releases visitors.
+#[test]
+fn a_wake_holds_the_marker_until_the_units_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(render_answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, _) = dev_instance_with_route(&agent).await;
+        active_process(i, "queue", json!(["/usr/bin/php", "artisan", "queue:work"])).await;
+        idb::set_power(i, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let from = agent.runs().len();
+
+        run_ok(&s, Method::POST, &format!("/api/v1/instances/{i}/wake")).await;
+        let order: Vec<(String, Value)> = agent.runs()[from..]
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_WAKE || r.kind == action::PROCESS_CREATE)
+            .map(|r| (r.kind.clone(), r.params["hold_marker"].clone()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (action::INSTANCE_WAKE.to_owned(), json!(true)),
+                (action::PROCESS_CREATE.to_owned(), Value::Null),
+                (action::INSTANCE_WAKE.to_owned(), Value::Null),
+            ]
+        );
+        assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
+    }));
+}
+
+/// Fails the next `route.caddy_converge` once armed, so a transfer rolls back after its forward render.
+static FAIL_NEXT_CONVERGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn late_failure_answer(kind: &str, params: &Value) -> Result<Value, String> {
+    if kind == action::ROUTE_CADDY_CONVERGE
+        && FAIL_NEXT_CONVERGE.swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err("route.caddy_converge_failed: the node refused".into());
+    }
+    wake_answer(kind, params)
+}
+
+/// A transfer that rolls back after its forward render recorded the units current for the destination renders them
+/// again on the source: what the source's units were rendered with is no longer known.
+#[test]
+fn a_transfer_rolled_back_after_its_render_renders_on_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(late_failure_answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, _) = dev_instance_with_route(&agent).await;
+        let now = Utc::now();
+        idb::set_container(i, "c1", "10.253.0.30", "main", "abc1234", now)
+            .await
+            .unwrap();
+        db::insert_node("b", "10.0.0.8", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::set_role("b", "app-dev", "active", now).await.unwrap();
+        db::record_seal_key("b", &agent.seal_key("b"))
+            .await
+            .unwrap();
+        db::record_heartbeat("b", "0.1.0", now).await.unwrap();
+        let queue =
+            active_process(i, "queue", json!(["/usr/bin/php", "artisan", "queue:work"])).await;
+        db::processes::set_rendered_projection(queue, None)
+            .await
+            .unwrap();
+        let from = agent.runs().len();
+
+        FAIL_NEXT_CONVERGE.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(run_transfer(&s, i, "late-0001").await, db::Status::Failed);
+        assert_eq!(
+            renders(&agent, from),
+            [
+                format!("b:{queue}:shop.orbit"),
+                format!("prod:{queue}:shop.orbit")
+            ],
+            "the destination renders, then the rollback renders on the source"
+        );
+        let back = idb::get(i).await.unwrap().unwrap();
+        assert_eq!(
+            (back.node.as_str(), back.power.as_str()),
+            ("prod", idb::power::AWAKE)
+        );
     }));
 }

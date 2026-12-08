@@ -13,7 +13,7 @@ You do not call this endpoint yourself. It needs no bearer token: the Gateway ac
 
 1. The Gateway checks that the caller's address is the address of the Instance's node and that the Instance is `active`.
 2. It starts an `instance.wake` Operation, as [`instance:wake`](/api/instance/wake) does, in the same transaction that checks no other Operation holds the Instance. While a transfer, sleep, deploy, Process or Schedule change, or another wake holds it, the visit waits up to 30 seconds and checks again. If that Operation leaves the Instance `awake`, the visit goes through without a new wake. If the Instance is still held after 30 seconds, the Gateway answers `The Instance is busy with other work. Try again shortly.`
-3. The wake sends the node an `instance.wake` order and waits up to 30 seconds until the web answers. The node runs it after any other change of the same Instance.
+3. The wake sends the node an `instance.wake` order, renders Process units rendered for another domain, then sends a second `instance.wake` order that waits up to 30 seconds until the web answers and removes the asleep marker. The node runs it after any other change of the same Instance.
 4. It answers `204 No Content`, and the Instance's `power` becomes `awake`. Caddy proxies the visit.
 5. Any failure answers `503` with a short plain-text reason, which Caddy shows the visitor, such as `The wake failed (instance.web_unready). Reload the page to try again.`
 

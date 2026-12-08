@@ -105,6 +105,23 @@ struct WakeParams {
     /// NIC first and refuses (`instance.address_changed`) when the container comes up with another.
     #[serde(default)]
     address: Option<String>,
+    /// Keep the asleep marker: the Gateway renders the Instance's stale Process units next, then wakes it again to
+    /// check the web and release visitors. Such a wake waits for systemd instead of the web port.
+    #[serde(default)]
+    hold_marker: bool,
+}
+
+impl WakeParams {
+    /// How the wake checks the container: a held wake leaves readiness and the asleep marker to the wake after it.
+    fn probe(&self) -> WebProbe {
+        if self.hold_marker {
+            WebProbe::Lifecycle
+        } else if self.web {
+            WebProbe::Required
+        } else {
+            WebProbe::NotConfigured
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -212,7 +229,8 @@ pub fn wake_headless(ctx: &Context, instance_id: u64) -> Result<(), String> {
 }
 
 /// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, ...}`. A failed
-/// wake keeps the marker, so Caddy keeps visitors away from an app that does not answer.
+/// wake keeps the marker, so Caddy keeps visitors away from an app that does not answer; so does a `hold_marker` wake,
+/// until the Gateway wakes the running container again.
 pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: WakeParams = parse(params)?;
     let _ = checked_id(p.instance_id)?;
@@ -221,13 +239,12 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     {
         return Err(format!("params.ready_seconds is 1 to {MAX_READY_SECONDS}"));
     }
-    let probe = if p.web {
-        WebProbe::Required
-    } else {
-        WebProbe::NotConfigured
-    };
     let ready = p.ready_seconds.map(Duration::from_secs);
-    let (how, receipt) = wake_container(ctx, p.instance_id, probe, ready, p.address.as_deref())?;
+    let (how, receipt) =
+        wake_container(ctx, p.instance_id, p.probe(), ready, p.address.as_deref())?;
+    if p.hold_marker {
+        wait_systemd(&project(&ctx.roles), &container_name(p.instance_id))?;
+    }
     let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
     answer["wake"] = json!(how);
     Ok(answer)
@@ -339,6 +356,19 @@ mod tests {
         let p: WakeParams = parse(&json!({"instance_id": 3, "address": "10.253.0.30"})).unwrap();
         assert_eq!(p.address.as_deref(), Some("10.253.0.30"));
         assert!(parse::<WakeParams>(&json!({"instance_id": 3, "extra": 1})).is_err());
+        let probe = |v: Value| parse::<WakeParams>(&v).unwrap().probe();
+        assert_eq!(probe(json!({"instance_id": 3})), WebProbe::Required);
+        assert_eq!(
+            probe(json!({"instance_id": 3, "web": false})),
+            WebProbe::NotConfigured
+        );
+        // A held wake keeps the asleep marker whether or not the Instance serves web.
+        for web in [true, false] {
+            assert_eq!(
+                probe(json!({"instance_id": 3, "web": web, "hold_marker": true})),
+                WebProbe::Lifecycle
+            );
+        }
         assert_eq!(
             checked_id(0).unwrap_err(),
             "params.instance_id must be positive"
