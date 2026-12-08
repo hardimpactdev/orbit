@@ -77,7 +77,7 @@ use serde_json::Value;
 pub use acl::acl_ensure;
 pub use acl::{Input as AclRequest, Rule as AclRule};
 pub use api::NodeSystem;
-pub use backup::{BackupTarget, SEED_ARCHIVE_KEY};
+pub use backup::BackupTarget;
 pub use config::config_ensure;
 pub use config::Input as ConfigRequest;
 pub use create::instance_create;

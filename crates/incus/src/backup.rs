@@ -1,13 +1,13 @@
 //! Import an Incus backup and configure a stopped container as a development seed.
 
-use std::{collections::BTreeMap, fs::File, time::Instant};
+use std::{collections::BTreeMap, fs::File};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{api::API_FAILED, exec::encoded, resources, Failure, NodeSystem};
+use crate::{api::API_FAILED, exec::encoded, resources, Failure, FilePath, Local, NodeSystem};
 
 /// The instance property that binds a prepared container to its backup.
-pub const SEED_ARCHIVE_KEY: &str = "user.orbit.seed-archive";
+const SEED_ARCHIVE_KEY: &str = "user.orbit.seed-archive";
 
 /// The target of an Incus container backup import.
 #[derive(Debug)]
@@ -40,7 +40,7 @@ impl NodeSystem {
         self.upload_backup(&path, &headers, size, file)
     }
 
-    /// Applies this node's settings and default profile before a restored container starts.
+    /// Clears the old checkout mark and applies this node's settings before a restored container starts.
     ///
     /// A matching archive ID makes the update safe to repeat after an interrupted create.
     ///
@@ -54,16 +54,16 @@ impl NodeSystem {
         name: &str,
         archive_id: &str,
         mut settings: BTreeMap<String, String>,
-        deadline: Instant,
+        checkout_mark: &str,
     ) -> Result<(), Failure> {
         resources(&[project, name])?;
-        let server = self.until(deadline);
+        let checkout_mark = FilePath::new(project, name, checkout_mark)?;
         let path = format!(
             "/1.0/instances/{}?project={}",
             encoded(name),
             encoded(project)
         );
-        let (metadata, etag) = server.get(&path)?.ok_or_else(|| {
+        let (metadata, etag) = self.get(&path)?.ok_or_else(|| {
             Failure::new(
                 "incus.instance_missing",
                 "the restored container is missing",
@@ -93,8 +93,16 @@ impl NodeSystem {
                 "a seed archive must restore a stopped container with only its root disk",
             ));
         }
-        // Incus needs the current disk ownership map to apply the new isolated map at first boot.
+        let local = Local {
+            server: self.clone(),
+        };
+        local.delete_file(checkout_mark, self.deadline())?;
+        // The import already allocates the destination ID map. Incus also needs the disk's
+        // recorded ownership map for the first boot and refuses deletion of its volatile keys.
         for key in [
+            "volatile.idmap.base",
+            "volatile.idmap.current",
+            "volatile.idmap.next",
             "volatile.last_state.idmap",
             "volatile.uuid",
             "volatile.uuid.generation",
@@ -112,7 +120,7 @@ impl NodeSystem {
         };
         let body = serde_json::to_value(update)
             .map_err(|_| Failure::new(API_FAILED, "cannot encode seed configuration"))?;
-        server.change("PUT", &path, Some(&body), etag.as_deref())
+        self.change("PUT", &path, Some(&body), etag.as_deref())
     }
 }
 
@@ -137,10 +145,11 @@ struct SeedUpdate {
 mod tests {
     use super::*;
 
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use serde_json::json;
 
+    const CHECKOUT_MARK: &str = "/var/lib/orbit/workspace-checkout";
     const INSTANCE: &str = "/1.0/instances/instance-19?project=orbit";
 
     #[test]
@@ -151,7 +160,8 @@ mod tests {
             "profiles": ["old"], "ephemeral": true,
             "config": {
                 "boot.autostart": "true", "raw.lxc": "stale", "volatile.last_state.idmap": "old disk map",
-                "volatile.idmap.base": "old base", "volatile.idmap.next": "old next"
+                "volatile.idmap.base": "destination base", "volatile.idmap.next": "destination map",
+                "volatile.idmap.current": "current map"
             },
             "devices": {"root": {"type": "disk", "path": "/", "pool": "local"}}
         });
@@ -160,17 +170,31 @@ mod tests {
         let incus = NodeSystem::new(fake.socket(), deadline);
         let settings = BTreeMap::from([("security.idmap.isolated".into(), "true".into())]);
         incus
-            .prepare_seed("orbit", "instance-19", "abc", settings.clone(), deadline)
+            .prepare_seed(
+                "orbit",
+                "instance-19",
+                "abc",
+                settings.clone(),
+                CHECKOUT_MARK,
+            )
             .unwrap();
         incus
-            .prepare_seed("orbit", "instance-19", "abc", settings.clone(), deadline)
+            .prepare_seed(
+                "orbit",
+                "instance-19",
+                "abc",
+                settings.clone(),
+                CHECKOUT_MARK,
+            )
             .unwrap();
         let wrong = incus
-            .prepare_seed("orbit", "instance-19", "xyz", settings, deadline)
+            .prepare_seed("orbit", "instance-19", "xyz", settings, CHECKOUT_MARK)
             .unwrap_err();
         assert_eq!(wrong.code, "instance.seed_archive_mismatch");
 
         let calls = fake.calls();
+        assert_eq!(calls[1].method, "DELETE");
+        assert!(calls[1].target.contains("workspace-checkout"));
         let updates: Vec<_> = calls.iter().filter(|call| call.method == "PUT").collect();
         assert_eq!(updates.len(), 1);
         assert!(updates[0].if_match.is_some());
@@ -182,7 +206,10 @@ mod tests {
             json!({
                 "user.orbit.seed-archive": "abc",
                 "security.idmap.isolated": "true",
-                "volatile.last_state.idmap": "old disk map"
+                "volatile.last_state.idmap": "old disk map",
+                "volatile.idmap.base": "destination base",
+                "volatile.idmap.current": "current map",
+                "volatile.idmap.next": "destination map"
             })
         );
     }
@@ -203,7 +230,13 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let incus = NodeSystem::new(fake.socket(), deadline);
         let error = incus
-            .prepare_seed("orbit", "instance-19", "abc", BTreeMap::new(), deadline)
+            .prepare_seed(
+                "orbit",
+                "instance-19",
+                "abc",
+                BTreeMap::new(),
+                CHECKOUT_MARK,
+            )
             .unwrap_err();
         assert_eq!(error.code, "instance.seed_archive_shape");
         assert_eq!(fake.calls().len(), 1);

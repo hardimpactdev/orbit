@@ -367,26 +367,12 @@ pub(super) fn prepare_seed(
     project: &str,
     name: &str,
     seed: &SeedArchive,
-    present: &incus::Present,
 ) -> Result<(), String> {
-    if let Some(adopted) = present.config.get(orbit_incus::SEED_ARCHIVE_KEY) {
-        return if adopted == &seed.sha256 {
-            Ok(())
-        } else {
-            Err("instance.seed_archive_mismatch: the container belongs to another archive".into())
-        };
-    }
-    if present.status != "Stopped" {
-        return Err("instance.seed_archive_shape: the restored container is not stopped".into());
-    }
-    incus::remove_file(
-        project,
-        name,
-        &format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix),
-    )?;
+    let checkout_mark = format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let local = orbit_incus::NodeSystem::new(orbit_incus::DEFAULT_SOCKET, until);
-    if let Err(error) = local.prepare_seed(project, name, &seed.sha256, settings(), until) {
+    if let Err(error) = local.prepare_seed(project, name, &seed.sha256, settings(), &checkout_mark)
+    {
         if error.code == "instance.seed_archive_shape" {
             let _ = incus::ensure(project, name, 120, orbit_incus::InstanceState::Absent);
         }

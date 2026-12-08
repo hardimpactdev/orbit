@@ -680,7 +680,7 @@ impl Machine for Container<'_> {
             let present = incus::instance(&self.project, &self.name)?
                 .ok_or_else(|| format!("container {} not found", self.name))?;
             if let Some(archive) = &self.seed_archive {
-                prepare_seed(self.ctx, &self.project, &self.name, archive, &present)?;
+                prepare_seed(self.ctx, &self.project, &self.name, archive)?;
             }
             let stopped = present.status != "Running";
             // A copy and an adopted seed are still another container's machine: before the first start each gets its
