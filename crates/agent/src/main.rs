@@ -3,6 +3,7 @@
 mod credentials;
 mod executor;
 mod observer;
+mod proxy_cli;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -98,8 +99,15 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         )
         .init();
 
-    // The agent Tool's swap and node.remove finish run this binary in their own transient units.
+    // Standalone egress proxy mode (`orbit-agent proxy --listen <bridge-gw>:3128 ...`),
+    // run in its own `<prefix>-proxy.service` unit for process isolation across agent upgrades.
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|mode| mode == "proxy") {
+        let config = proxy_cli::parse(&args[2..])?;
+        tokio::runtime::Runtime::new()?.block_on(orbit_proxy::serve(config))?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    // The agent Tool's swap and node.remove finish run this binary in their own transient units.
     if let [_, mode, plan] = args.as_slice() {
         if mode == executor::agent_install::SWAP_ARG {
             return Ok(executor::agent_install::swap::main(std::path::Path::new(

@@ -40,17 +40,14 @@ pub struct BridgeFact {
     pub dnsmasq_disabled: bool,
 }
 
-/// What the drift check reads once for all roles: installed packages, unit states, live egress
-/// nftables tables, and Instance bridges.
+/// What the drift check reads once for all roles: installed packages, unit states, and Instance
+/// bridges.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Facts {
     /// Packages dpkg lists as installed.
     pub packages: BTreeSet<String>,
     /// The units every `Service` and `InstanceHost` egress step names, by `Id`.
     pub units: BTreeMap<String, Unit>,
-    /// Live egress nftables tables by name: whether the `inet` table and its chains exist, and
-    /// the ruleset digest it carries.
-    pub nft_tables: BTreeMap<String, super::egress::LiveTable>,
     /// Instance bridges read from Incus, by bridge name.
     pub bridges: BTreeMap<String, BridgeFact>,
     /// Project default profile configs read from Incus, by project name.
@@ -112,12 +109,10 @@ impl Clock {
 
 impl Facts {
     /// Reads the units every `Service` and `InstanceHost` step in `plans` names with one
-    /// `systemctl show` call, plus each `InstanceHost`'s live egress nftables table and bridge
-    /// configuration. `packages` comes from the caller, which reads dpkg's status once for the
-    /// Tool versions too.
+    /// `systemctl show` call, plus each `InstanceHost`'s bridge configuration. `packages` comes
+    /// from the caller, which reads dpkg's status once for the Tool versions too.
     pub fn read(packages: BTreeSet<String>, plans: &[&[Step]]) -> Self {
         let mut units: BTreeSet<&str> = BTreeSet::new();
-        let mut tables: BTreeSet<&str> = BTreeSet::new();
         let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
         let mut projects: BTreeSet<&str> = BTreeSet::new();
         let mut address_problems: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
@@ -132,9 +127,7 @@ impl Facts {
                     database_prefixes.insert(prefix.as_str(), active.as_str());
                 }
                 Step::InstanceHost(host) => {
-                    units.insert(host.egress.table_unit.as_str());
                     units.insert(host.egress.unit.as_str());
-                    tables.insert(host.egress.table.as_str());
                     bridge_names.insert(host.bridge.as_str());
                     projects.insert(host.project.as_str());
                     address_problems.insert(
@@ -145,10 +138,6 @@ impl Facts {
                 _ => {}
             }
         }
-        let nft_tables = tables
-            .into_iter()
-            .map(|table| (table.to_owned(), super::egress::live_table(table)))
-            .collect();
         let bridges = bridge_names
             .into_iter()
             .filter_map(|name| read_bridge(name).map(|fact| (name.to_owned(), fact)))
@@ -180,7 +169,6 @@ impl Facts {
             packages,
             units: read_units(&units.into_iter().collect::<Vec<_>>()),
             database_servers,
-            nft_tables,
             bridges,
             profiles,
             address_problems,
@@ -305,8 +293,7 @@ fn parse_show(text: &str) -> BTreeMap<String, Unit> {
 }
 
 /// The paths whose status change time tells the observer to read the node again: every file,
-/// folder and link a plan writes (including the Instance host's egress ruleset, Squid config,
-/// and unit files).
+/// folder and link a plan writes (including the Instance host's egress proxy unit file).
 pub fn watched_paths(steps: &[Step]) -> Vec<String> {
     steps
         .iter()
@@ -324,12 +311,7 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
             ) => vec![owned.path.clone()],
             Step::Link { path, .. } => vec![path.clone()],
             Step::ReverbRelease(r) => vec![r.install.clone()],
-            Step::InstanceHost(host) => vec![
-                host.egress.ruleset_path.clone(),
-                host.egress.config_path.clone(),
-                unit_file(&host.egress.table_unit),
-                unit_file(&host.egress.unit),
-            ],
+            Step::InstanceHost(host) => vec![unit_file(&host.egress.unit)],
             _ => Vec::new(),
         })
         .collect()
@@ -393,21 +375,8 @@ fn instance_host_drift(
         _ => drifted.push(format!("bridge {}", host.bridge)),
     }
 
-    let live = facts.nft_tables.get(&host.egress.table);
-    if !live.is_some_and(|t| t.present) {
-        drifted.push(format!("egress table inet {}", host.egress.table));
-    }
-
-    if !facts
-        .units
-        .get(&host.egress.table_unit)
-        .is_some_and(|u| u.running && !u.need_reload)
-    {
-        drifted.push(format!("service {}", host.egress.table_unit));
-    }
-
     let proxy_unit_path = format!("{unit_dir}/{}", host.egress.unit);
-    let proxy_restart = vec![proxy_unit_path.clone(), host.egress.config_path.clone()];
+    let proxy_restart = vec![proxy_unit_path.clone()];
     if !facts
         .units
         .get(&host.egress.unit)
@@ -421,38 +390,15 @@ fn instance_host_drift(
         fs::read(path).is_ok_and(|have| have == expected.as_bytes()) && owned_as(&owned)
     };
 
-    let table_unit_path = format!("{unit_dir}/{}", host.egress.table_unit);
-    if !check_file(
-        &table_unit_path,
-        &super::egress::render_table_unit(&host.egress),
-    ) {
-        drifted.push(format!("file {table_unit_path}"));
-    }
-    if !check_file(
-        &proxy_unit_path,
-        &super::egress::render_proxy_unit(&host.egress),
-    ) {
-        drifted.push(format!("file {proxy_unit_path}"));
-    }
-
     if let Some(address) = address
         && let Some(gateway) = address.split('/').next()
         && let Ok(cidr) = super::instances::network_cidr(address)
     {
-        let want_nft = super::egress::render_ruleset(&host.egress, &host.bridge, gateway);
-        if !check_file(&host.egress.ruleset_path, &want_nft) {
-            drifted.push(format!("file {}", host.egress.ruleset_path));
-        }
-        // The live table must hold the rules the file holds: a converge that wrote the file and
-        // stopped before applying it leaves a live table with another digest.
-        if let Some(want) = super::egress::table_comment(&want_nft)
-            && live.is_some_and(|t| t.present && !t.matches(want))
-        {
-            drifted.push(format!("egress ruleset inet {}", host.egress.table));
-        }
-        let want_squid = super::egress::render_squid(&host.egress, gateway, &cidr);
-        if !check_file(&host.egress.config_path, &want_squid) {
-            drifted.push(format!("file {}", host.egress.config_path));
+        if !check_file(
+            &proxy_unit_path,
+            &super::egress::render_proxy_unit(&host.egress, gateway, &cidr),
+        ) {
+            drifted.push(format!("file {proxy_unit_path}"));
         }
         let want_no_proxy = super::egress::no_proxy(gateway);
         let profile_ok = facts.profiles.get(&host.project).is_some_and(|cfg| {
@@ -906,11 +852,11 @@ mod tests {
     }
 
     #[test]
-    fn instance_host_drift_detects_missing_egress_table_stopped_squid_edited_config_and_dnsmasq() {
+    fn instance_host_drift_detects_stopped_proxy_edited_unit_dnsmasq_and_stale_profile() {
         let dir = temp("egress-drift");
         let (user, group) = me();
         let s = roles::tests::settings("orbit-omega");
-        let Some(Step::InstanceHost(mut host)) =
+        let Some(Step::InstanceHost(host)) =
             roles::instances::install(&s, roles::runtime::Flavor::Development)
                 .into_iter()
                 .find(|st| matches!(st, Step::InstanceHost(_)))
@@ -919,42 +865,20 @@ mod tests {
         };
         let unit_dir = dir.join("systemd");
         fs::create_dir_all(&unit_dir).unwrap();
-        host.egress.ruleset_path = dir.join("egress.nft").display().to_string();
-        host.egress.config_path = dir.join("squid.conf").display().to_string();
-        let table_unit_file = unit_dir.join(&host.egress.table_unit);
         let proxy_unit_file = unit_dir.join(&host.egress.unit);
         let write_0644 = |path: &Path, content: &str| {
             fs::write(path, content).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
         };
         write_0644(
-            &table_unit_file,
-            &roles::egress::render_table_unit(&host.egress),
-        );
-        write_0644(
             &proxy_unit_file,
-            &roles::egress::render_proxy_unit(&host.egress),
-        );
-        let ruleset = roles::egress::render_ruleset(&host.egress, &host.bridge, "10.253.2.1");
-        write_0644(Path::new(&host.egress.ruleset_path), &ruleset);
-        let applied = roles::egress::LiveTable {
-            present: true,
-            comment: roles::egress::table_comment(&ruleset).map(str::to_owned),
-        };
-        write_0644(
-            Path::new(&host.egress.config_path),
-            &roles::egress::render_squid(&host.egress, "10.253.2.1", "10.253.2.0/24"),
+            &roles::egress::render_proxy_unit(&host.egress, "10.253.2.1", "10.253.2.0/24"),
         );
 
         let clock = Clock::now();
         let later = u64::try_from(clock.monotonic_us + 60_000_000).unwrap();
         let healthy = Facts {
-            units: [
-                (host.egress.table_unit.clone(), running(later)),
-                (host.egress.unit.clone(), running(later)),
-            ]
-            .into(),
-            nft_tables: [(host.egress.table.clone(), applied)].into(),
+            units: [(host.egress.unit.clone(), running(later))].into(),
             bridges: [(
                 host.bridge.clone(),
                 BridgeFact {
@@ -1006,41 +930,15 @@ mod tests {
             )]
         );
 
-        // 1. Deleted egress nft table shows as drift even while both units stay active.
-        let mut missing_table = healthy.clone();
-        missing_table.nft_tables.insert(
-            host.egress.table.clone(),
-            roles::egress::LiveTable::default(),
-        );
+        // 1. Stopped proxy unit shows as drift.
+        let mut stopped_proxy = healthy.clone();
+        stopped_proxy.units.remove(&host.egress.unit);
         assert_eq!(
-            instance_host_drift(&host, &missing_table, &unit_dir_str, &user, &group),
-            vec![format!("egress table inet {}", host.egress.table)]
-        );
-
-        // 1b. A live table holding older rules than the file (a converge wrote the file and
-        // stopped before applying it) shows as drift, though the file and both units are in place.
-        let mut old_rules = healthy.clone();
-        old_rules.nft_tables.insert(
-            host.egress.table.clone(),
-            roles::egress::LiveTable {
-                present: true,
-                comment: Some(roles::egress::ruleset_comment("older rules")),
-            },
-        );
-        assert_eq!(
-            instance_host_drift(&host, &old_rules, &unit_dir_str, &user, &group),
-            vec![format!("egress ruleset inet {}", host.egress.table)]
-        );
-
-        // 2. Stopped Squid shows as drift.
-        let mut stopped_squid = healthy.clone();
-        stopped_squid.units.remove(&host.egress.unit);
-        assert_eq!(
-            instance_host_drift(&host, &stopped_squid, &unit_dir_str, &user, &group),
+            instance_host_drift(&host, &stopped_proxy, &unit_dir_str, &user, &group),
             vec![format!("service {}", host.egress.unit)]
         );
 
-        // 3. Bridge without raw.dnsmasq=port=0 shows as drift.
+        // 2. Bridge without raw.dnsmasq=port=0 shows as drift.
         let mut open_dns = healthy.clone();
         open_dns
             .bridges
@@ -1052,7 +950,7 @@ mod tests {
             vec![format!("bridge {} dnsmasq", host.bridge)]
         );
 
-        // 4. Stale default profile NO_PROXY (missing private TLDs) shows as drift.
+        // 3. Stale default profile NO_PROXY (missing private TLDs) shows as drift.
         let mut stale_profile = healthy.clone();
         stale_profile
             .profiles
@@ -1067,19 +965,16 @@ mod tests {
             vec![format!("profile {}/default", host.project)]
         );
 
-        // 5. Edited Squid config shows as drift.
-        write_0644(Path::new(&host.egress.config_path), "# tampered\n");
+        // 4. Edited proxy unit file shows as drift.
+        write_0644(&proxy_unit_file, "# tampered\n");
         assert_eq!(
             instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),
-            vec![format!("file {}", host.egress.config_path)]
+            vec![format!("file {}", proxy_unit_file.display())]
         );
 
-        // Watched paths include all four egress files.
+        // Watched paths include the proxy unit file.
         let paths = watched_paths(&[Step::InstanceHost(host.clone())]);
-        assert!(paths.contains(&host.egress.ruleset_path));
-        assert!(paths.contains(&host.egress.config_path));
-        assert!(paths.contains(&unit_file(&host.egress.table_unit)));
-        assert!(paths.contains(&unit_file(&host.egress.unit)));
+        assert_eq!(paths, vec![unit_file(&host.egress.unit)]);
 
         fs::remove_dir_all(&dir).unwrap();
     }

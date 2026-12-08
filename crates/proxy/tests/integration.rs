@@ -1,0 +1,567 @@
+//! Live loopback integration tests for `orbit-proxy`:
+//! - public plain HTTP and `CONNECT` tunneling pass;
+//! - private IPv4 (literal, DNS-resolved, mixed rebinding), IPv6 (literal and AAAA-only),
+//!   private TLDs (before DNS), and non-bridge source IPs are rejected;
+//! - parent-proxy chaining (`upstream_proxy`) forwards both plain HTTP and `CONNECT` without
+//!   local DNS resolution;
+//! - per-IP [`DomainPolicy`] allowlists enforce and live-update through `PolicyMap`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Empty, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use orbit_proxy::{
+    Config, Dialer, DomainPolicy, Ipv4Cidr, PolicyMap, UpstreamProxy, serve_listener,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+
+/// Deterministic test [`Dialer`]: returns scripted DNS records and redirects validated global IPv4
+/// dials to local loopback test servers, while recording every resolve/connect call so tests can
+/// prove blocked targets never trigger DNS or outbound TCP dials.
+struct TestDialer {
+    dns: HashMap<String, Vec<SocketAddr>>,
+    routes: HashMap<SocketAddr, SocketAddr>,
+    resolve_calls: Mutex<Vec<String>>,
+    connect_calls: AtomicUsize,
+}
+
+impl TestDialer {
+    fn new(dns: HashMap<String, Vec<SocketAddr>>, routes: HashMap<SocketAddr, SocketAddr>) -> Self {
+        Self {
+            dns,
+            routes,
+            resolve_calls: Mutex::new(Vec::new()),
+            connect_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn resolved_hosts(&self) -> Vec<String> {
+        self.resolve_calls.lock().expect("lock").clone()
+    }
+
+    fn connect_count(&self) -> usize {
+        self.connect_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Dialer for TestDialer {
+    fn resolve(
+        &self,
+        host: String,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + '_>> {
+        self.resolve_calls.lock().expect("lock").push(host.clone());
+        let entry = self.dns.get(&host).cloned();
+        Box::pin(async move {
+            match entry {
+                Some(addrs) => Ok(addrs
+                    .into_iter()
+                    .map(|mut a| {
+                        a.set_port(port);
+                        a
+                    })
+                    .collect()),
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no mock DNS record for {host}"),
+                )),
+            }
+        })
+    }
+
+    fn connect(
+        &self,
+        addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + '_>> {
+        self.connect_calls.fetch_add(1, Ordering::SeqCst);
+        let mapped = self.routes.get(&addr).copied().unwrap_or(addr);
+        Box::pin(TcpStream::connect(mapped))
+    }
+}
+
+/// Dialer that fails if a child proxy configured with `upstream_proxy` ever attempts local DNS or
+/// direct outbound dialing.
+struct ForbidDirectDialer;
+
+impl Dialer for ForbidDirectDialer {
+    fn resolve(
+        &self,
+        host: String,
+        _port: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + '_>> {
+        Box::pin(async move {
+            Err(io::Error::other(format!(
+                "child proxy must not perform local DNS for {host}"
+            )))
+        })
+    }
+
+    fn connect(
+        &self,
+        addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + '_>> {
+        Box::pin(async move {
+            Err(io::Error::other(format!(
+                "child proxy must not dial {addr} directly"
+            )))
+        })
+    }
+}
+
+struct RunningProxy {
+    addr: SocketAddr,
+    policies: PolicyMap,
+    shutdown: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for RunningProxy {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn start_proxy(
+    client_cidr: Ipv4Cidr,
+    upstream_proxy: Option<UpstreamProxy>,
+    dialer: Arc<dyn Dialer>,
+) -> RunningProxy {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("local addr");
+    let mut cfg = Config::new(addr, client_cidr);
+    cfg.upstream_proxy = upstream_proxy;
+    cfg.connect_timeout = Duration::from_secs(5);
+    let policies = Arc::clone(&cfg.policies);
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, cfg, dialer, async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    RunningProxy {
+        addr,
+        policies,
+        shutdown: Some(tx),
+    }
+}
+
+/// Starts a local HTTP origin server returning `"<METHOD> <PATH> host=<HOST> body=<BODY>"`.
+async fn start_http_origin() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let method = req.method().clone();
+                    let uri = req.uri().to_string();
+                    let host = req
+                        .headers()
+                        .get(http::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let has_proxy_conn = req.headers().contains_key("proxy-connection");
+                    let body = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .expect("collect body")
+                        .to_bytes();
+                    let text = format!(
+                        "{method} {uri} host={host} proxy_conn={has_proxy_conn} body={}",
+                        String::from_utf8_lossy(&body)
+                    );
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(text))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+/// Starts a raw TCP echo server (prefixes echoed data with `"echo:"`) for `CONNECT` tunnel tests.
+async fn start_tcp_echo() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+    let addr = listener.local_addr().expect("echo addr");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 1024];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    let mut reply = b"echo:".to_vec();
+                    reply.extend_from_slice(&buf[..n]);
+                    let _ = stream.write_all(&reply).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn send_http_via_proxy(
+    proxy: SocketAddr,
+    method: Method,
+    uri: &str,
+    body: &'static str,
+) -> (StatusCode, String) {
+    let stream = TcpStream::connect(proxy).await.expect("connect proxy");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("proxy-connection", "keep-alive")
+        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn connect_via_proxy(
+    proxy: SocketAddr,
+    authority: &str,
+    payload: &[u8],
+) -> (StatusCode, Vec<u8>) {
+    let stream = TcpStream::connect(proxy).await.expect("connect proxy");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let req = Request::builder()
+        .method(Method::CONNECT)
+        .uri(authority)
+        .header(http::header::HOST, authority)
+        .body(Empty::<Bytes>::new())
+        .expect("build CONNECT");
+    let resp = sender.send_request(req).await.expect("send CONNECT");
+    let status = resp.status();
+    if status != StatusCode::OK {
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("read error body")
+            .to_bytes();
+        return (status, body.to_vec());
+    }
+    let upgraded = hyper::upgrade::on(resp).await.expect("upgrade");
+    let mut io = TokioIo::new(upgraded);
+    io.write_all(payload).await.expect("write tunnel payload");
+    io.shutdown().await.expect("shutdown write half");
+    let mut out = Vec::new();
+    io.read_to_end(&mut out).await.expect("read tunnel reply");
+    (status, out)
+}
+
+#[tokio::test]
+async fn public_http_and_connect_pass_including_dual_stack_dns() {
+    let http_origin = start_http_origin().await;
+    let echo_origin = start_tcp_echo().await;
+
+    let dns = HashMap::from([
+        (
+            "public.example".into(),
+            vec![
+                "[2606:2800:220:1:248:1893:25c8:1946]:80"
+                    .parse()
+                    .expect("v6"),
+                SocketAddr::from((PUBLIC_IP, 80)),
+            ],
+        ),
+        (
+            "archive.ubuntu.com".into(),
+            vec![SocketAddr::from((PUBLIC_IP, 80))],
+        ),
+    ]);
+    let routes = HashMap::from([
+        (SocketAddr::from((PUBLIC_IP, 80)), http_origin),
+        (SocketAddr::from((PUBLIC_IP, 443)), echo_origin),
+    ]);
+    let dialer = Arc::new(TestDialer::new(dns, routes));
+    let proxy = start_proxy("127.0.0.1/32".parse().expect("cidr"), None, dialer).await;
+
+    // Plain HTTP GET (like apt) with dual-stack DNS: AAAA skipped, global A dialed, hop-by-hop stripped.
+    let (status, body) = send_http_via_proxy(
+        proxy.addr,
+        Method::GET,
+        "http://public.example/ubuntu/InRelease?q=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        "GET /ubuntu/InRelease?q=1 host=public.example proxy_conn=false body="
+    );
+
+    // Plain HTTP POST with body.
+    let (status, body) = send_http_via_proxy(
+        proxy.addr,
+        Method::POST,
+        "http://archive.ubuntu.com/submit",
+        "hello-world",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        "POST /submit host=archive.ubuntu.com proxy_conn=false body=hello-world"
+    );
+
+    // CONNECT tunnel (HTTPS / TLS-like bidirectional payload).
+    let (status, echoed) =
+        connect_via_proxy(proxy.addr, "public.example:443", b"tls-client-hello").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(echoed, b"echo:tls-client-hello");
+
+    // Literal global IPv4 works without DNS.
+    let (status, echoed) =
+        connect_via_proxy(proxy.addr, &format!("{PUBLIC_IP}:443"), b"direct-ip").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(echoed, b"echo:direct-ip");
+}
+
+#[tokio::test]
+async fn private_ipv4_ipv6_and_private_tlds_are_rejected_without_dialing() {
+    let dns = HashMap::from([
+        (
+            "rebind.example".into(),
+            vec![
+                SocketAddr::from((PUBLIC_IP, 443)),
+                "127.0.0.1:443".parse().expect("loopback"),
+            ],
+        ),
+        (
+            "internal.example".into(),
+            vec!["169.254.169.254:80".parse().expect("metadata")],
+        ),
+        (
+            "v6only.example".into(),
+            vec!["[2606:4700:4700::1111]:443".parse().expect("v6")],
+        ),
+    ]);
+    let dialer = Arc::new(TestDialer::new(dns, HashMap::new()));
+    let dialer_copy = Arc::clone(&dialer);
+    let dialer_dyn: Arc<dyn Dialer> = dialer_copy;
+    let proxy = start_proxy("127.0.0.1/32".parse().expect("cidr"), None, dialer_dyn).await;
+
+    // 1. Private TLDs must be rejected BEFORE DNS (never added to resolved_hosts).
+    for host in [
+        "app.orbit",
+        "REVERB.OMEGA.",
+        "local.test",
+        "service.prod",
+        "localhost",
+    ] {
+        let (st, _) =
+            send_http_via_proxy(proxy.addr, Method::GET, &format!("http://{host}/"), "").await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "HTTP to {host} must be 403");
+        let (st, _) = connect_via_proxy(proxy.addr, &format!("{host}:443"), b"x").await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "CONNECT to {host} must be 403");
+    }
+    assert!(
+        dialer.resolved_hosts().is_empty(),
+        "private TLDs must never trigger DNS: {:?}",
+        dialer.resolved_hosts()
+    );
+
+    // 2. Literal private IPv4 and IPv6 addresses rejected without DNS or connect.
+    for target in [
+        "127.0.0.1:80",
+        "10.0.0.1:443",
+        "100.64.0.1:443",
+        "169.254.169.254:80",
+        "172.16.0.1:443",
+        "192.168.1.1:443",
+        "[::1]:443",
+        "[2606:4700:4700::1111]:443",
+    ] {
+        let (st, _) =
+            send_http_via_proxy(proxy.addr, Method::GET, &format!("http://{target}/"), "").await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "HTTP to {target} must be 403");
+        let (st, _) = connect_via_proxy(proxy.addr, target, b"x").await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "CONNECT to {target} must be 403");
+    }
+
+    // 3. DNS resolving to private IPv4, mixed rebinding IPv4, or IPv6-only rejected without connect.
+    for host in ["rebind.example", "internal.example", "v6only.example"] {
+        let (st, _) =
+            send_http_via_proxy(proxy.addr, Method::GET, &format!("http://{host}/"), "").await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "HTTP to {host} must be 403");
+        let (st, _) = connect_via_proxy(proxy.addr, &format!("{host}:443"), b"x").await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "CONNECT to {host} must be 403");
+    }
+
+    assert_eq!(
+        dialer.connect_count(),
+        0,
+        "no rejected target may ever open an outbound socket"
+    );
+}
+
+#[tokio::test]
+async fn non_bridge_client_source_is_rejected_at_accept() {
+    let dialer = Arc::new(TestDialer::new(HashMap::new(), HashMap::new()));
+    // Allow only 10.253.2.0/24; loopback client 127.0.0.1 must be dropped immediately.
+    let proxy = start_proxy("10.253.2.0/24".parse().expect("cidr"), None, dialer).await;
+
+    let mut stream = TcpStream::connect(proxy.addr).await.expect("tcp connect");
+    let _ = stream
+        .write_all(b"GET http://public.example/ HTTP/1.1\r\nHost: public.example\r\n\r\n")
+        .await;
+    let mut buf = Vec::new();
+    let read = stream.read_to_end(&mut buf).await;
+    // Peer must close the connection without writing any HTTP response.
+    assert!(
+        buf.is_empty() || read.is_err(),
+        "non-bridge client must receive no HTTP response, got: {:?}",
+        String::from_utf8_lossy(&buf)
+    );
+}
+
+#[tokio::test]
+async fn parent_proxy_chaining_forwards_http_and_connect_without_local_dns() {
+    let http_origin = start_http_origin().await;
+    let echo_origin = start_tcp_echo().await;
+
+    let parent_dns = HashMap::from([(
+        "nested.example".into(),
+        vec![SocketAddr::from((PUBLIC_IP, 80))],
+    )]);
+    let parent_routes = HashMap::from([
+        (SocketAddr::from((PUBLIC_IP, 80)), http_origin),
+        (SocketAddr::from((PUBLIC_IP, 443)), echo_origin),
+    ]);
+    let parent_dialer = Arc::new(TestDialer::new(parent_dns, parent_routes));
+    let parent = start_proxy("127.0.0.1/32".parse().expect("cidr"), None, parent_dialer).await;
+
+    let upstream = UpstreamProxy::parse(&format!("http://{}", parent.addr)).expect("parent url");
+    // Child proxy uses ForbidDirectDialer: proves zero local DNS / direct dial occurs.
+    let child = start_proxy(
+        "127.0.0.1/32".parse().expect("cidr"),
+        Some(upstream),
+        Arc::new(ForbidDirectDialer),
+    )
+    .await;
+
+    // Plain HTTP through child -> parent -> origin.
+    let (status, body) = send_http_via_proxy(
+        child.addr,
+        Method::GET,
+        "http://nested.example/packages/index.json",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        "GET /packages/index.json host=nested.example proxy_conn=false body="
+    );
+
+    // CONNECT through child -> parent -> echo server.
+    let (status, echoed) =
+        connect_via_proxy(child.addr, "nested.example:443", b"chained-tunnel").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(echoed, b"echo:chained-tunnel");
+
+    // Private TLDs and private literals are still blocked at the child proxy.
+    let (status, _) = connect_via_proxy(child.addr, "secret.orbit:443", b"x").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = connect_via_proxy(child.addr, "10.0.0.1:443", b"x").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn per_ip_domain_policy_enforces_allowlist_and_live_updates() {
+    let http_origin = start_http_origin().await;
+    let echo_origin = start_tcp_echo().await;
+
+    let dns = HashMap::from([
+        (
+            "api.github.com".into(),
+            vec![SocketAddr::from((PUBLIC_IP, 80))],
+        ),
+        (
+            "registry.npmjs.org".into(),
+            vec![SocketAddr::from((PUBLIC_IP, 80))],
+        ),
+        (
+            "blocked.example".into(),
+            vec![SocketAddr::from((PUBLIC_IP, 80))],
+        ),
+    ]);
+    let routes = HashMap::from([
+        (SocketAddr::from((PUBLIC_IP, 80)), http_origin),
+        (SocketAddr::from((PUBLIC_IP, 443)), echo_origin),
+    ]);
+    let dialer = Arc::new(TestDialer::new(dns, routes));
+    let proxy = start_proxy("127.0.0.1/32".parse().expect("cidr"), None, dialer).await;
+
+    // Install a per-IP allowlist for 127.0.0.1.
+    proxy.policies.write().expect("write lock").insert(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        DomainPolicy::AllowList(vec!["api.github.com".into(), ".npmjs.org".into()]),
+    );
+
+    let (st, _) =
+        send_http_via_proxy(proxy.addr, Method::GET, "http://api.github.com/repos", "").await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, echoed) = connect_via_proxy(proxy.addr, "registry.npmjs.org:443", b"npm").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(echoed, b"echo:npm");
+
+    let (st, _) =
+        send_http_via_proxy(proxy.addr, Method::GET, "http://blocked.example/secret", "").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = connect_via_proxy(proxy.addr, "blocked.example:443", b"x").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Live-update policy to AllowAll without restarting the proxy.
+    proxy
+        .policies
+        .write()
+        .expect("write lock")
+        .insert(IpAddr::V4(Ipv4Addr::LOCALHOST), DomainPolicy::AllowAll);
+    let (st, _) =
+        send_http_via_proxy(proxy.addr, Method::GET, "http://blocked.example/now-ok", "").await;
+    assert_eq!(st, StatusCode::OK);
+}

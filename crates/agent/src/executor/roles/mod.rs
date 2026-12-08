@@ -43,7 +43,7 @@ pub struct Settings {
     pub state: String,
     /// The HTTP proxy every process in an Instance container reaches the internet through
     /// (`ORBIT_INSTANCE_PROXY`), as Orbit's containers use the node's egress proxy. On a nested
-    /// fleet node this serves as the parent proxy of the node's own Squid egress proxy.
+    /// fleet node this serves as the upstream parent proxy of the node's own `orbit-proxy`.
     pub instance_proxy: Option<String>,
     /// Per-node Incus project for development Instances (owned by Gateway `RoleSettings`),
     /// overriding `<prefix>-instances`.
@@ -361,7 +361,7 @@ pub enum Part {
     InstanceHost,
     /// The production container host: Incus, the bridge, the release project and its image.
     ReleaseHost,
-    /// The Instance egress proxy (Squid + nftables table on the Instance bridge).
+    /// The Instance egress proxy (`orbit-agent proxy` on the Instance bridge).
     EgressProxy,
     /// Mailpit, the development mail catcher.
     Mailpit,
@@ -573,11 +573,9 @@ pub(crate) mod tests {
                 h.pool.clone(),
                 h.nested_source.clone(),
                 h.zfs_arc_conf.clone(),
-                h.egress.directory.clone(),
-                h.egress.config_path.clone(),
                 h.egress.unit.clone(),
-                h.egress.table_unit.clone(),
                 h.egress.user.clone(),
+                h.egress.binary.clone(),
                 h.guard_acl.clone(),
             ],
             Step::InstanceImage(i) => vec![i.project.clone(), i.image.clone(), i.vp_home.clone()],
@@ -747,11 +745,14 @@ pub(crate) mod tests {
             "git",
             "zstd",
             "curl",
-            "squid",
-            "nftables",
         ] {
             assert!(dev.contains(p), "app-dev owns {p}");
         }
+        assert!(!dev.contains("squid"), "app-dev must not install squid");
+        assert!(
+            !dev.contains("nftables"),
+            "app-dev must not install nftables"
+        );
         let db = packages("database", &s);
         assert!(db.contains("docker.io") && db.contains("docker-ce"));
         assert!(packages("vpn", &s).contains("wireguard-tools"));

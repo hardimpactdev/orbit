@@ -2932,6 +2932,7 @@ dependencies = [
  "orbit-incus",
  "orbit-power",
  "orbit-proto",
+ "orbit-proxy",
  "orbit-redact",
  "pbkdf2",
  "regex",
@@ -3109,6 +3110,19 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "orbit-proxy"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

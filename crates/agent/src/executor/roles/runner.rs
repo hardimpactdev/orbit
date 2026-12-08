@@ -70,8 +70,6 @@ pub struct Run {
     apt_updated: bool,
     /// dpkg's installed packages, read once per run and again after an install.
     packages: Option<BTreeSet<String>>,
-    /// `node.converge` with `full`: steps that compare live state with a digest re-apply anyway.
-    full: bool,
     /// The address the Gateway records for each development container on the node, by container name, when
     /// `node.converge` carries them: the instance-host step pins a running container's unpinned NIC to it.
     dev_addresses: Option<BTreeMap<String, String>>,
@@ -102,14 +100,6 @@ fn owner(o: &Owned) -> Value {
 }
 
 impl Run {
-    /// A run for `node.converge`; `full` re-applies live state a digest says is in place.
-    pub fn new(full: bool) -> Self {
-        Self {
-            full,
-            ..Self::default()
-        }
-    }
-
     /// Carries the Gateway's recorded development container addresses, by container name, to the instance-host step.
     pub fn with_dev_addresses(mut self, addresses: BTreeMap<String, String>) -> Self {
         self.dev_addresses = Some(addresses);
@@ -246,7 +236,7 @@ impl Run {
             } => self.service(unit, restart_when, reload_when),
             Step::InstanceHost(host) => {
                 let (changed, problems) =
-                    super::instances::converge(host, self.full, self.dev_addresses.as_ref())?;
+                    super::instances::converge(host, self.dev_addresses.as_ref())?;
                 self.problems.extend(problems);
                 Ok(changed)
             }

@@ -1,8 +1,6 @@
 //! The Instance container host: Incus, its pool (ZFS dataset on a real node, btrfs on a nested
-//! node), ZFS ARC cap, bridge, egress proxy (Squid + nftables), guard NIC ACL, project, default
-//! profile, and the Instance image, as Orbit's app-dev convergence prepares a Node
-//! (`instance-host.yml`, `instance-pool-create.yml`, `instance-egress.yml`,
-//! `task-container-host-system.yml`, `task-container-host-prepare.yml`, `instance-image.yml`).
+//! node), ZFS ARC cap, bridge, egress proxy (`orbit-agent proxy`), guard NIC ACL, project, default
+//! profile, and the Instance image, as Orbit's app-dev convergence prepares a Node.
 //!
 //! Incus comes from Orbit's pinned packages and is never upgraded in place. A node with
 //! `zfs_parent_dataset` configured makes `<zfs_parent_dataset>/<pool>` as a ZFS Incus pool tagged
@@ -752,7 +750,7 @@ pub struct Host {
     pub path: String,
     /// The writable Vite+ home inside every container ([`vp_home`]).
     pub vp_home: String,
-    /// The node's Squid egress proxy and nftables table configuration.
+    /// The node's `orbit-proxy` egress proxy configuration.
     pub egress: egress::Config,
     /// The guard ACL every container NIC carries ([`access`]).
     pub guard_acl: String,
@@ -833,7 +831,7 @@ pub fn free_subnet(used: &str) -> Option<String> {
 }
 
 /// Computes the network CIDR of an IPv4 interface address (for example `10.253.2.1/24` ->
-/// `10.253.2.0/24`), for Squid's `acl bridge src`.
+/// `10.253.2.0/24`), for `orbit-proxy --cidr`.
 pub fn network_cidr(address: &str) -> Result<String, String> {
     let (ip_str, prefix_str) = address
         .split_once('/')
@@ -933,14 +931,12 @@ pub fn converge_zfs_arc(
 /// Converges the pool ([`pool_order`]), the ZFS ARC cap (on ZFS pools), the bridge, the egress
 /// proxy, the guard ACL, the project, its default profile, and the existing containers
 /// ([`converge_existing_instances`]). Answers whether anything changed.
-/// `full` re-applies the egress ruleset even when the live table holds the file's digest.
 /// `dev_addresses` are the Gateway's recorded development container addresses by container name;
 /// with them, each running container whose NIC reserves no address is pinned
 /// ([`pin_running_addresses`]). Answers whether anything changed and each container left unpinned, as a problem that
 /// names it.
 pub fn converge(
     host: &Host,
-    full: bool,
     dev_addresses: Option<&BTreeMap<String, String>>,
 ) -> Result<(bool, Vec<String>), String> {
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
@@ -999,7 +995,7 @@ pub fn converge(
     if orbit_firewall::ufw_shim::ensure_bridge(&host.bridge)? {
         changes += 1;
     }
-    if egress::converge(&host.egress, &host.bridge, gateway, &cidr, full)? {
+    if egress::converge(&host.egress, gateway, &cidr)? {
         changes += 1;
     }
     let gateway_ip = gateway
@@ -1971,7 +1967,7 @@ exit 0
                 _ => None,
             })
             .collect();
-        assert_eq!(names, ["squid-mask"]);
+        assert!(names.is_empty(), "unexpected scripts: {names:?}");
         assert!(
             steps
                 .iter()
@@ -1983,7 +1979,14 @@ exit 0
             "git".into(),
             "zstd".into()
         ])));
-        assert!(steps.contains(&Step::Packages(vec!["squid".into(), "nftables".into()])));
+        assert!(!steps.iter().any(|st| matches!(
+            st,
+            Step::Packages(pkgs) if pkgs.iter().any(|p| p == "squid" || p == "nftables")
+        )));
+        assert!(steps.contains(&Step::User {
+            name: "orbit-proxy".into(),
+            home: "/var/lib/orbit/proxy".into(),
+        }));
         let Some(Step::InstanceImage(img)) = steps.last() else {
             panic!("{steps:?}")
         };

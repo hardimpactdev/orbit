@@ -12,6 +12,7 @@ orbit-git = { path = "../git" }
 orbit-host = { path = "../host" }
 orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
+orbit-proxy = { path = "../proxy" }
 orbit-redact = { path = "../redact" }
 anyhow.workspace = true
 async-nats.workspace = true

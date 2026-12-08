@@ -90,7 +90,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let before = observe(&s, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
     // One run for every role: a path one role changes restarts the services of the roles after it.
-    let mut run = roles::Run::new(p.full);
+    let mut run = roles::Run::default();
     if let Some(instances) = p.instances {
         run = run.with_dev_addresses(
             instances

@@ -5,7 +5,7 @@
 //! `security.mac_filtering=true`, and two network ACLs with default `reject` both ways:
 //!
 //! - the guard ACL [`guard_acl`], in the default profile: egress ONLY to the node's bridge gateway
-//!   on the explicit bridge service ports (the Squid egress proxy on port 3128, and on `app-dev`
+//!   on the explicit bridge service ports (the `orbit-proxy` egress proxy on port 3128, and on `app-dev`
 //!   Mailpit's SMTP port), and ingress ONLY from the node over the bridge (Caddy and the agent).
 //!   Containers get no raw internet, no LAN, no WireGuard, and no direct access to the node's
 //!   PostgreSQL or Reverb servers.
