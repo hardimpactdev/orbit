@@ -56,8 +56,8 @@ const EARLIER: &[&str] = &[
 
 /// What the schema left out after the earlier chain: a column only a one-time backfill read, the record event outbox
 /// with its triggers (the Gateway publishes record events itself after each commit), the secrets and plans of running
-/// Operations (a restart resumes only the long jobs, from their records and steps), the Caddy adoptions (Omega runs
-/// its own Caddy), the heartbeat column `last_seen` (node presence lives in a JetStream KV bucket), the websocket
+/// Operations (a restart resumes only the long jobs, from their records and steps), the Caddy adoption records and
+/// backups, the heartbeat column `last_seen` (node presence lives in a JetStream KV bucket), the websocket
 /// listener's `certificate` (Instances trust the Fleet Root CA their image carries), and the dev-server bookkeeping of
 /// Routes and Process units (a container's FrankenPHP serves `/__orbit/vite` and its `instance.env` names the domain, so
 /// neither Caddy nor a unit follows a dev server or a domain).
@@ -87,6 +87,7 @@ const LEFT_OUT: &[&str] = &[
     "DROP TABLE operation_secrets",
     "DROP TABLE operation_plans",
     "DROP TABLE caddy_adoptions",
+    "DROP TABLE caddy_backups",
     "ALTER TABLE nodes DROP COLUMN last_seen",
     "ALTER TABLE websocket_nodes DROP COLUMN certificate",
     "ALTER TABLE routes DROP COLUMN published_vite",
@@ -423,17 +424,6 @@ const SCHEMA: &[&str] = &[
     r#"CREATE INDEX activities_target ON activities (target_type, target_id)"#,
     r#"CREATE INDEX activities_target_node ON activities (target_node)"#,
     r#"CREATE INDEX activities_sample ON activities (command, caller_ip, path, created_at)"#,
-    r#"CREATE TABLE caddy_backups (
-        id INTEGER PRIMARY KEY,
-        node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE,
-        backup TEXT NOT NULL,
-        path TEXT NOT NULL,
-        caddyfile TEXT NOT NULL,
-        sha256 TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        restored_at TEXT,
-        UNIQUE (node, backup)
-    )"#,
     r#"CREATE TABLE extension_switches (
         slug TEXT PRIMARY KEY,
         enabled_at TEXT NOT NULL

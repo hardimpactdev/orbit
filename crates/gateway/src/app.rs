@@ -598,7 +598,7 @@ mod tests {
     }
 
     /// As the earlier chain left a database: its extra columns (dev-server bookkeeping too), its record event outbox and
-    /// triggers, its tables for running Operations' secrets and plans and for Caddy adoptions, no Fleet Root CA tables,
+    /// triggers, its tables for running Operations' secrets and plans and for Caddy adoptions and backups, no Fleet Root CA tables,
     /// and its migration records in place of the schema's.
     async fn as_the_earlier_chain_left_it(names: &[&str]) {
         remove_access_schema().await;
@@ -623,6 +623,18 @@ mod tests {
             "CREATE TABLE caddy_adoptions (node TEXT PRIMARY KEY REFERENCES nodes (name) ON DELETE CASCADE,
                 status TEXT NOT NULL)"
                 .to_owned(),
+            "CREATE TABLE IF NOT EXISTS caddy_backups (
+                id INTEGER PRIMARY KEY,
+                node TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE,
+                backup TEXT NOT NULL,
+                path TEXT NOT NULL,
+                caddyfile TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                restored_at TEXT,
+                UNIQUE (node, backup)
+            )"
+            .to_owned(),
             "ALTER TABLE websocket_nodes ADD COLUMN certificate TEXT NOT NULL DEFAULT ''".to_owned(),
             "DROP TABLE fleet_ca".to_owned(),
             "DROP TABLE node_pki".to_owned(),
@@ -689,10 +701,20 @@ mod tests {
             .statement()
             .await
             .unwrap();
+            crate::db::sql(
+                "INSERT INTO caddy_backups (node, backup, path, caddyfile, sha256, created_at)
+                 VALUES ('n1', 'backup', '/etc/caddy/Caddyfile', 'fixture', 'fixture', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
             assert_ne!(schema().await, fresh);
 
             migrate().await.unwrap();
-            assert_eq!(schema().await, fresh);
+            let adopted = schema().await;
+            assert!(!adopted.contains("caddy_backups"));
+            assert_eq!(adopted, fresh);
             let ran: Vec<String> = crate::db::sql("SELECT migration FROM migrations ORDER BY migration")
                 .unwrap()
                 .select()
@@ -745,6 +767,16 @@ mod tests {
             migrate().await.unwrap();
             let again = activities::list(&activities::Filter::default(), 10).await.unwrap();
             assert_eq!(serde_json::to_value(rows).unwrap(), serde_json::to_value(again).unwrap());
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn core_schema_has_no_caddy_backups() {
+        let (dir, app) = scratch("caddy-schema");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            assert!(!schema().await.contains("caddy_backups"));
         }));
         std::fs::remove_dir_all(dir).unwrap();
     }
