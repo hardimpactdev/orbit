@@ -1,5 +1,7 @@
 # Managed by Orbit. role.add rewrites this file.
-# Follows the unit of Caddy's own Debian package, with Orbit's names and an admin socket instead of port 2019.
+# Follows the unit of Caddy's own Debian package, with Orbit's names and an admin socket instead of port 2019. Caddy
+# starts from the configuration it saved last (--resume), or from the base configuration on its first start; the agent
+# changes it through the admin socket only.
 [Unit]
 Description=Orbit web server: Caddy ({{prefix}})
 Documentation=https://caddyserver.com/docs/
@@ -12,8 +14,7 @@ User={{prefix}}-caddy
 Group={{prefix}}-caddy
 Environment=XDG_CONFIG_HOME=/var/lib/{{prefix}}/caddy XDG_DATA_HOME=/var/lib/{{prefix}}/caddy
 RuntimeDirectory={{prefix}}-caddy
-ExecStart={{caddy}} run --environ --config /etc/{{prefix}}/caddy/Caddyfile --adapter caddyfile
-ExecReload={{caddy}} reload --config /etc/{{prefix}}/caddy/Caddyfile --adapter caddyfile --force
+ExecStart={{caddy}} run --resume --config {{config}}
 TimeoutStopSec=5s
 LimitNOFILE=1048576
 PrivateTmp=true

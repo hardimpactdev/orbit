@@ -11,7 +11,6 @@
 //! - [`probe`]: one HTTP final status, read with a bounded wait and a typed expectation.
 //! - [`package_ensure`]: one Debian package at one exact version, or absent; [`package_read`] reads it.
 //! - [`lock_exclusive`]: an exclusive lock on one lock file that other writers of the same files share.
-//! - [`caddy_publish`]: one Caddyfile over the revision the caller read, validated under a reserved name, then reloaded.
 //! - [`swap_file`]: one whole file written so that it can be put back ([`Swap::undo`]) when the caller's checks fail.
 //!
 //! Every command is fixed here; none comes from the input. File content arrives as a blob the caller handed the
@@ -56,14 +55,10 @@ pub use dotenv::{
 };
 pub use egress::{curl_proxy, egress_proxy, plain_proxy};
 pub use file::file_ensure;
-pub use lock::{lock_exclusive, lock_private, FileLock, LOCK_WAIT};
+pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed};
 pub use probe::{probe, probe_status};
-pub use publish::{
-    caddy_publish, caddy_publish_locked, caddy_reload, caddy_reload_locked, caddy_sites_publish,
-    caddy_sites_publish_locked, caddy_sites_revision, file_publish, CaddyReload, FileMode,
-    SitesPublished,
-};
+pub use publish::{file_publish, FileMode};
 pub use read::{file_read, Content, Read};
 pub use swap::{swap_file, Swap};
 pub use unit::{manager_ensure, unit_ensure};

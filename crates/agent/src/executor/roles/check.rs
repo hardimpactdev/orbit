@@ -119,8 +119,7 @@ impl Facts {
         let mut database_prefixes: BTreeMap<&str, &str> = BTreeMap::new();
         for step in plans.iter().flat_map(|steps| steps.iter()) {
             match step {
-                Step::Service { unit, .. }
-                | Step::Caddy(super::caddy::Publish::Service { unit, .. }) => {
+                Step::Service { unit, .. } => {
                     units.insert(unit.as_str());
                 }
                 Step::DatabaseServersRunning { prefix, active } => {
@@ -306,10 +305,6 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
             | Step::Sysctl { owned: o, .. } => {
                 vec![o.path.clone()]
             }
-            Step::Caddy(
-                super::caddy::Publish::Caddyfile { owned, .. }
-                | super::caddy::Publish::Site { owned, .. },
-            ) => vec![owned.path.clone()],
             Step::Link { path, .. } => vec![path.clone()],
             Step::ReverbRelease(r) => vec![r.install.clone()],
             Step::InstanceHost(host) => vec![unit_file(&host.egress.unit)],
@@ -464,27 +459,6 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
         Step::MailpitBind(bind) => owned_as(&bind.file),
         Step::ReverbRelease(r) => super::reverb_release::in_place(r),
-        Step::Caddy(action) => match action {
-            super::caddy::Publish::Caddyfile { owned, content, .. }
-            | super::caddy::Publish::Site { owned, content, .. } => {
-                fs::read(&owned.path).is_ok_and(|have| have == content.as_bytes())
-                    && owned_as(owned)
-            }
-            super::caddy::Publish::Service {
-                unit, restart_when, ..
-            } => facts.units.get(unit).is_some_and(|u| {
-                u.running && !stale(u, &restart_paths(unit, restart_when), &facts.clock)
-            }),
-            super::caddy::Publish::RemoveSites {
-                sites_dir, names, ..
-            } => names
-                .iter()
-                .all(|n| fs::symlink_metadata(format!("{sites_dir}/{n}")).is_err()),
-            super::caddy::Publish::Uninstall { unit, conf_dir, .. } => {
-                !Path::new(&format!("/etc/systemd/system/{unit}")).exists()
-                    && fs::symlink_metadata(conf_dir).is_err()
-            }
-        },
         // OS check, container hosts, image build, database removal, scripts and waits
         // are not read: the plan digest of the last apply covers them.
         Step::OsRelease { .. }
@@ -496,6 +470,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         | Step::InstanceHost(_)
         | Step::InstanceImage(_)
         | Step::DatabaseRemove { .. }
+        | Step::Caddy(_)
         | Step::WaitHttp { .. } => true,
         // Read once for all roles into [`Facts`]; [`drift`] names each server whose container is down.
         Step::DatabaseServersRunning { prefix, .. } => facts
@@ -726,7 +701,7 @@ mod tests {
     fn watched_paths_are_the_files_folders_and_links_a_plan_writes() {
         let steps = roles::install("websocket", &roles::tests::settings("orbit"));
         let paths = watched_paths(&steps);
-        assert!(paths.contains(&"/etc/orbit/caddy/sites/websocket-registry.caddy".to_string()));
+        assert!(paths.contains(&"/etc/orbit/caddy/caddy.json".to_string()));
         assert!(paths.contains(&"/opt/orbit-runtime/current".to_string()));
         assert!(paths.contains(&"/etc/orbit/websocket/env".to_string()));
         assert!(paths.iter().all(|p| p.starts_with('/')));

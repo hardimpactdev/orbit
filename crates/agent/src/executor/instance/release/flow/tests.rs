@@ -47,7 +47,7 @@ struct Fake {
     journal: Option<String>,
     inventory: Inventory,
     link: Option<String>,
-    upstream: String,
+    upstream: Option<String>,
     records: BTreeMap<String, Record>,
     releases: BTreeMap<String, Box_>,
     prep: Option<bool>,
@@ -86,8 +86,6 @@ impl Fake {
     }
 }
 
-const UNAVAILABLE: &str = "respond 503";
-
 impl Releases for Fake {
     fn journal(&mut self) -> Result<Option<Journal>, String> {
         Ok(self
@@ -110,11 +108,11 @@ impl Releases for Fake {
     fn live_link(&mut self) -> Result<Option<String>, String> {
         Ok(self.link.clone())
     }
-    fn upstream(&mut self) -> Result<String, String> {
+    fn upstream(&mut self) -> Result<Option<String>, String> {
         Ok(self.upstream.clone())
     }
-    fn proxy_to(&self, address: &str) -> String {
-        format!("proxy {address}")
+    fn dial_to(&self, address: &str) -> String {
+        format!("{address}:8080")
     }
     fn record(&mut self, sha: &str) -> Result<Option<Record>, String> {
         Ok(self.records.get(sha).cloned())
@@ -199,15 +197,11 @@ impl Releases for Fake {
             .collect())
     }
     fn public_statuses(&mut self) -> Result<Vec<u16>, String> {
-        Ok(vec![if self.upstream == UNAVAILABLE {
-            503
-        } else {
-            200
-        }])
+        Ok(vec![if self.upstream.is_none() { 503 } else { 200 }])
     }
-    fn route_switch(&mut self, upstream: &str, live: Option<&str>) -> Result<(), String> {
+    fn route_switch(&mut self, upstream: Option<&str>, live: Option<&str>) -> Result<(), String> {
         self.call(&format!("route_switch:{}", live.unwrap_or("-")))?;
-        self.upstream = upstream.into();
+        self.upstream = upstream.map(str::to_owned);
         self.link = live.map(str::to_owned);
         Ok(())
     }
@@ -352,10 +346,7 @@ fn plan(m: &mut Fake, op: &str, sha: &str, action: Action) -> Plan {
 }
 
 fn node() -> Fake {
-    Fake {
-        upstream: UNAVAILABLE.into(),
-        ..Fake::default()
-    }
+    Fake::default()
 }
 
 fn deploy(m: &mut Fake, op: &str, sha: &str) -> Result<Value, String> {
@@ -398,7 +389,7 @@ fn a_first_deploy_builds_clones_switches_and_parks_preparation() {
             old: None
         }
     );
-    assert_eq!(m.upstream, "proxy 10.0.0.1");
+    assert_eq!(m.upstream.as_deref(), Some("10.0.0.1:8080"));
     assert_eq!(m.prep, Some(false));
     assert!(m.releases["c1"].autostart && m.releases["c1"].work());
     assert!(journal(&m).retired);
@@ -466,7 +457,7 @@ fn a_redelivered_deploy_after_an_agent_crash_continues_from_the_last_finished_ph
         m.calls
     );
     assert_eq!(m.inventory.live.as_deref(), Some("c2"));
-    assert_eq!(m.upstream, "proxy 10.0.0.2");
+    assert_eq!(m.upstream.as_deref(), Some("10.0.0.2:8080"));
 }
 
 /// A step that is not required may fail; a required one stops the build before anything is cloned.
@@ -579,7 +570,7 @@ fn a_failed_first_switch_restores_the_unavailable_answer() {
         err.contains("deployment.switch_failed: restored the previous selection"),
         "{err}"
     );
-    assert_eq!(m.upstream, UNAVAILABLE);
+    assert_eq!(m.upstream, None);
     assert_eq!(m.link, None);
     assert!(m.releases.is_empty());
 }
@@ -606,7 +597,7 @@ fn a_rollback_serves_the_retained_release_again_and_retains_the_rolled_away_one(
         m.releases.contains_key("c2"),
         "the rolled-away live stays for rollback"
     );
-    assert_eq!(m.upstream, "proxy 10.0.0.1");
+    assert_eq!(m.upstream.as_deref(), Some("10.0.0.1:8080"));
 }
 
 #[test]
@@ -686,7 +677,7 @@ fn readback_checks_the_upstream_against_the_live_address() {
     let out = readback(&mut m).unwrap();
     assert_eq!(out["live"], "c1");
     assert_eq!(out["address"], "10.0.0.1");
-    m.upstream = "proxy 10.0.0.9".into();
+    m.upstream = Some("10.0.0.9:8080".into());
     assert!(readback(&mut m).unwrap_err().contains("upstream differs"));
 }
 

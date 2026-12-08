@@ -249,8 +249,10 @@ pub mod action {
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
     /// and the node's fresh state digest.
     pub const NODE_CONVERGE: &str = "node.converge";
-    /// Params `{"sites": [{"id", "domain", "publication", "upstream", "wake"?}]}`: every Route the node's Caddy serves.
-    /// The agent writes one site file per Route, validates, swaps and reloads. A development Route goes whole to the
+    /// Params `{"sites": [{"id", "domain", "publication", "upstream" | "release", "instance_id"?, "wake"?}], "keep":
+    /// [route ids]}`: every Route the node's Caddy serves; the Routes in `keep` (another running Operation changes them)
+    /// stay as the node serves them. The node changes its Caddy through the admin socket and keeps each sleeping
+    /// Instance's swapped upstream and each production Instance's live release. A development Route goes whole to the
     /// container's FrankenPHP, which proxies `/__orbit/vite` to the dev server itself.
     pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
     /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server.

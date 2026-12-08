@@ -1,5 +1,6 @@
 //! The Orbit node agent: one binary. `observer` reports node state and events; `executor` carries out actions.
 
+mod caddy;
 mod credentials;
 mod executor;
 mod observer;

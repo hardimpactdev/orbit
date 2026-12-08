@@ -131,9 +131,10 @@ pub trait Releases {
     fn save_inventory(&mut self, inventory: &Inventory) -> Result<(), String>;
     /// The short commit ([`short`]) of the release the `live` link selects.
     fn live_link(&mut self) -> Result<Option<String>, String>;
-    fn upstream(&mut self) -> Result<String, String>;
-    /// `upstream.caddy` for a release at `address`.
-    fn proxy_to(&self, address: &str) -> String;
+    /// Where the node's Caddy sends the Instance's sites (`host:port`); `None` while they answer 503.
+    fn upstream(&mut self) -> Result<Option<String>, String>;
+    /// The upstream of a release at `address`.
+    fn dial_to(&self, address: &str) -> String;
     fn record(&mut self, sha: &str) -> Result<Option<Record>, String>;
     fn save_record(&mut self, sha: &str, record: &Record) -> Result<(), String>;
 
@@ -161,9 +162,9 @@ pub trait Releases {
     fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, String>;
     fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, String>;
     fn public_statuses(&mut self) -> Result<Vec<u16>, String>;
-    /// Under the routing lock: writes `upstream`, validates Caddy, points the `live` link, reloads; puts both back on
-    /// any failure.
-    fn route_switch(&mut self, upstream: &str, live: Option<&str>) -> Result<(), String>;
+    /// Switches the Instance's sites to `upstream` through Caddy's admin socket (`None`: they answer 503), then points
+    /// the `live` link; puts both back on any failure.
+    fn route_switch(&mut self, upstream: Option<&str>, live: Option<&str>) -> Result<(), String>;
     fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), String>;
     /// Stops timers first and waits for their runs, then the Processes.
     fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), String>;
@@ -471,7 +472,7 @@ fn switch(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, String>
             // A new Instance has no former release: a switch back is checked against the site's answer now.
             j.initial_statuses = m.public_statuses()?;
         }
-        j.saved_upstream = Some(m.upstream()?);
+        j.saved_upstream = m.upstream()?;
         j.switch_started = true;
         save(m, j)?;
     }
@@ -497,8 +498,8 @@ fn switch(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, String>
 
 fn switch_over(m: &mut impl Releases, j: &Journal) -> Result<(), String> {
     let address = j.address.as_deref().ok_or("the candidate has no address")?;
-    let upstream = m.proxy_to(address);
-    m.route_switch(&upstream, Some(&j.sha))?;
+    let upstream = m.dial_to(address);
+    m.route_switch(Some(&upstream), Some(&j.sha))?;
     // Only one release may run the Processes, even if the node reboots mid-switch.
     if let Some(previous) = &j.previous {
         m.set_autostart(previous, false)?;
@@ -526,8 +527,7 @@ fn reverse(m: &mut impl Releases, j: &mut Journal) -> Result<(), String> {
         m.enable(&previous, &[])?;
         m.restore_work(&previous, &j.previous_work)?;
     }
-    let saved = j.saved_upstream.clone().ok_or("no saved upstream")?;
-    m.route_switch(&saved, j.previous.as_deref())?;
+    m.route_switch(j.saved_upstream.as_deref(), j.previous.as_deref())?;
     if let Err(e) = verify_restored(m, j) {
         // The retained guest stops either way, so a later rollback can select it again (`gw:families/instance/rollback.rs`).
         if j.action() == Action::Rollback && j.rollback_awake && !m.parked(&j.sha)? {
@@ -549,7 +549,7 @@ fn verify_restored(m: &mut impl Releases, j: &Journal) -> Result<(), String> {
         return Err(invalid("different inventory after switch-back"));
     }
     check_selection(m, j.previous.as_deref())?;
-    if Some(m.upstream()?) != j.saved_upstream {
+    if m.upstream()? != j.saved_upstream {
         return Err(invalid("different upstream after switch-back"));
     }
     if let Some(previous) = &j.previous {
@@ -681,7 +681,7 @@ pub fn readback(m: &mut impl Releases) -> Result<Value, String> {
     let (address, artifact) = match &inventory.live {
         Some(live) => {
             let address = m.address(live)?;
-            if m.upstream()? != m.proxy_to(&address) {
+            if m.upstream()? != Some(m.dial_to(&address)) {
                 return Err(invalid("the upstream differs from the selected container"));
             }
             (Some(address), Some(m.artifact(live)?))

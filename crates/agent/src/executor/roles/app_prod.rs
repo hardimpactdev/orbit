@@ -20,7 +20,7 @@ mod tests {
         let s = settings("orbit");
         let steps = install(&s);
         assert!(steps.iter().any(|st| matches!(st,
-            Step::Caddy(caddy::Publish::Service { unit, .. }) if unit == "orbit-caddy.service")));
+            Step::Service { unit, .. } if unit == "orbit-caddy.service")));
         // The runtime folder builds before the image that copies it.
         let link = steps
             .iter()

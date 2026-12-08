@@ -14,10 +14,10 @@
 //! request. A snapshot of the same epoch with a lower revision than the node holds is refused
 //! (`websocket.registry_superseded`), so a late resend never rolls the registry back.
 //!
-//! `websocket.registry_apply` also keeps Reverb's listener for Instances (Orbit's `reverb.orbit:8443`): a Caddy site for
-//! the Gateway's host name on [`access::INSTANCE_REVERB_PORT`], bound to the node's private address and, when the node
-//! has it, the Instance bridge's address, with a certificate from the node's intermediate under the Fleet Root CA, which
-//! every Instance image trusts. The container ACL guards it ([`access`]). The answer carries the addresses.
+//! `websocket.registry_apply` also keeps Reverb's listener for Instances (Orbit's `reverb.orbit:8443`): a Caddy server
+//! for the Gateway's host name on [`access::INSTANCE_REVERB_PORT`], bound to the node's private address and, when the
+//! node has it, the Instance bridge's address, with a certificate from the node's intermediate under the Fleet Root CA,
+//! which every Instance image trusts. The container ACL guards it ([`access`]). The answer carries the addresses.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -30,10 +30,9 @@ use orbit_host::{FileLock, FileMode, NodeSystem, file_publish, lock_exclusive};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
-use super::{Context, roles::access, roles::caddy, roles::websocket, route};
+use super::{Context, roles::access, roles::caddy, roles::websocket};
 
 /// How long the agent waits for Reverb to serve the change; below the Gateway's action timeout.
 const APPLY_WAIT: Duration = Duration::from_secs(25);
@@ -256,38 +255,8 @@ struct Listener {
     address: Ipv4Addr,
 }
 
-/// The listener's Caddy site: `hostname` on the Instance port at `binds`, to Reverb on `upstream`. Its certificate comes
-/// from the node's intermediate under the Fleet Root CA ([`caddy::CA`]), which every Instance image trusts.
-/// Ported from Orbit's `WebSocketCaddySiteRenderer`: `/internal/*` answers 403 because the agent
-/// reaches `/internal/orbit/registry-changed` directly on `127.0.0.1`.
-pub fn listener_site(hostname: &str, binds: &[Ipv4Addr], upstream: u16) -> String {
-    let binds = binds
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        "# Managed by Orbit. websocket.registry_apply rewrites this file. Reverb's listener for Instances.\n\
-         https://{hostname}:{port} {{\n\
-         \tbind {binds}\n\
-         \ttls {{\n\
-         \t\tissuer internal {{\n\
-         \t\t\tca {ca}\n\
-         \t\t}}\n\
-         \t}}\n\
-         \thandle /internal/* {{\n\
-         \t\trespond 403\n\
-         \t}}\n\
-         \thandle {{\n\
-         \t\treverse_proxy 127.0.0.1:{upstream}\n\
-         \t}}\n\
-         }}\n",
-        port = access::INSTANCE_REVERB_PORT,
-        ca = caddy::CA,
-    )
-}
-
-/// Publishes the listener site and answers its addresses.
+/// Serves Reverb's listener for Instances through the node's Caddy ([`crate::caddy::Listener`]) and answers its
+/// addresses.
 fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String> {
     let s = &ctx.roles;
     if !access::valid_hostname(&listener.hostname) {
@@ -299,19 +268,19 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
     let bridge = access::bridge_gateway(s)?;
     let mut binds = vec![listener.address];
     binds.extend(bridge.filter(|b| *b != listener.address));
-    let desired = BTreeMap::from([(
-        websocket::LISTENER_FILE.to_owned(),
-        listener_site(&listener.hostname, &binds, s.websocket_port),
-    )]);
-    let published = {
-        let lock = route::lock(s)?;
-        route::publish(s, websocket::LISTENER_FILE, &desired, &lock)?
-    };
+    let applied = crate::caddy::block_on(crate::caddy::node(s).set_listener(Some(
+        crate::caddy::Listener {
+            hostname: listener.hostname.clone(),
+            binds: binds.clone(),
+            port: access::INSTANCE_REVERB_PORT,
+            upstream: s.websocket_port,
+        },
+    )))??;
     Ok(json!({
         "hostname": listener.hostname, "port": access::INSTANCE_REVERB_PORT,
         "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridge_address": bridge.map(|b| b.to_string()),
-        "changed": published["reloaded"],
+        "changed": applied != crate::caddy::Applied::Unchanged,
     }))
 }
 
@@ -651,48 +620,6 @@ mod tests {
             );
             fs::remove_dir_all(&dir).unwrap();
         }
-    }
-
-    #[test]
-    fn the_listener_binds_the_private_address_and_the_bridge() {
-        let site = listener_site(
-            "reverb.omega",
-            &["10.0.0.7".parse().unwrap(), "10.253.0.1".parse().unwrap()],
-            8790,
-        );
-        assert!(
-            site.contains(
-                "https://reverb.omega:8443 {\n\tbind 10.0.0.7 10.253.0.1\n\ttls {\n\t\tissuer internal {\n\t\t\tca orbit\n\t\t}\n\t}\n"
-            )
-        );
-        assert!(site.contains("reverse_proxy 127.0.0.1:8790\n"));
-    }
-
-    #[test]
-    fn the_listener_rejects_internal_paths_with_403() {
-        let site = listener_site(
-            "reverb.orbit",
-            &["10.0.0.7".parse().unwrap(), "10.253.0.1".parse().unwrap()],
-            8790,
-        );
-        assert_eq!(
-            site,
-            "# Managed by Orbit. websocket.registry_apply rewrites this file. Reverb's listener for Instances.\n\
-             https://reverb.orbit:8443 {\n\
-             \tbind 10.0.0.7 10.253.0.1\n\
-             \ttls {\n\
-             \t\tissuer internal {\n\
-             \t\t\tca orbit\n\
-             \t\t}\n\
-             \t}\n\
-             \thandle /internal/* {\n\
-             \t\trespond 403\n\
-             \t}\n\
-             \thandle {\n\
-             \t\treverse_proxy 127.0.0.1:8790\n\
-             \t}\n\
-             }\n"
-        );
     }
 
     #[test]

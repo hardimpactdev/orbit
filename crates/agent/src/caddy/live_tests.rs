@@ -1,0 +1,782 @@
+//! Tests against a real Caddy 2.11.7: a throwaway `caddy run --resume` on a temporary admin socket, with its home,
+//! config and data folders in a temporary directory. The binary is `ORBIT_TEST_CADDY`, or the one a node role
+//! installed; without one the tests say so and pass.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command};
+
+use super::*;
+
+fn binary() -> Option<PathBuf> {
+    std::env::var_os("ORBIT_TEST_CADDY")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(
+            [
+                "/opt/orbit-omega/caddy/2.11.7/caddy",
+                "/opt/orbit/caddy/2.11.7/caddy",
+            ]
+            .map(PathBuf::from),
+        )
+        .find(|p| p.is_file())
+}
+
+/// A port nothing listens on, never the same twice in this process. Caddy binds its ports with `SO_REUSEPORT`, so two
+/// test Caddys given the same port would share its connections.
+fn free_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let offset = std::process::id() % 2000 * 10;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = u16::try_from(30_000 + (offset + n) % 30_000).unwrap();
+        if std::net::TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// A backend that answers every request with 200 and its `name`.
+async fn backend(name: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{name}",
+                    name.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// One plain HTTP request from loopback; answers the status and body.
+async fn get(port: u16, host: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    let status = answer
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = answer
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+struct Live {
+    dir: tempfile::TempDir,
+    binary: PathBuf,
+    child: Option<Child>,
+    caddy: Caddy,
+    http: u16,
+    /// Caddy's log lines, and a wake-up for each new one.
+    log: Arc<(std::sync::Mutex<Vec<String>>, tokio::sync::Notify)>,
+}
+
+impl Live {
+    /// Starts Caddy from its base configuration. Behind a coexistence port, so private sites answer plain HTTP from
+    /// loopback and the tests need no TLS.
+    async fn start() -> Option<Self> {
+        let Some(binary) = binary() else {
+            eprintln!("no Caddy binary: set ORBIT_TEST_CADDY to run the live Caddy tests");
+            return None;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let http = free_port();
+        let base = Base {
+            admin_socket: dir.path().join("admin.sock").display().to_string(),
+            storage: dir.path().join("storage").display().to_string(),
+            http_port: http,
+            https_port: free_port(),
+            hibernation: dir.path().join("hibernation").display().to_string(),
+            production: dir.path().join("production").display().to_string(),
+            authority: None,
+        };
+        std::fs::create_dir_all(&base.hibernation).unwrap();
+        let config = serde_json::to_vec(&build::config(&base, &State::default())).unwrap();
+        std::fs::write(dir.path().join("base.json"), config).unwrap();
+        let socket = base.admin_socket.clone();
+        let caddy = Caddy::new(socket, base, dir.path().join("agent/caddy.json"));
+        let mut live = Self {
+            dir,
+            binary,
+            child: None,
+            caddy,
+            http,
+            log: Arc::default(),
+        };
+        live.run().await;
+        Some(live)
+    }
+
+    /// `caddy run --resume`: the last saved configuration, or the base one. Returns once Caddy serves.
+    async fn run(&mut self) {
+        let home = self.dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut child = Command::new(&self.binary)
+            .args(["run", "--resume", "--config"])
+            .arg(self.dir.path().join("base.json"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("VP_HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("XDG_DATA_HOME", &home)
+            .env("REVERB_REGISTRY_TOKEN", "registry-token")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        // Caddy logs once it serves its first configuration; the rest of its log is drained in the background.
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("caddy exited before it served");
+            if line.contains("serving initial configuration") {
+                break;
+            }
+        }
+        let echo = std::env::var_os("ORBIT_TEST_CADDY_LOG").is_some();
+        let log = Arc::clone(&self.log);
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if echo {
+                    eprintln!("caddy: {line}");
+                }
+                log.0.lock().unwrap().push(line);
+                log.1.notify_waiters();
+            }
+        });
+        self.child = Some(child);
+    }
+
+    async fn stop(&mut self) {
+        // Caddy saved the configuration when it applied it, so even a kill keeps it.
+        if let Some(mut child) = self.child.take() {
+            child.kill().await.unwrap();
+        }
+    }
+
+    /// Returns once Caddy logged that it holds a certificate for `domain`; it obtains one just after a load.
+    async fn certificate(&self, domain: &str) {
+        let identifier = format!("\"identifier\":\"{domain}\"");
+        loop {
+            let logged = self.log.1.notified();
+            let held = self.log.0.lock().unwrap().iter().any(|l| {
+                l.contains(&identifier)
+                    && (l.contains("certificate obtained successfully")
+                        || l.contains("certificate is already managed"))
+            });
+            if held {
+                return;
+            }
+            logged.await;
+        }
+    }
+
+    fn site(v: Value) -> Site {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn dev(id: i64, domain: &str, port: u16) -> Site {
+    Live::site(json!({"id": id, "domain": domain, "publication": "private",
+        "upstream": format!("http://127.0.0.1:{port}"), "instance_id": id}))
+}
+
+fn production(id: i64, domain: &str, instance: u64) -> Site {
+    Live::site(json!({"id": id, "domain": domain, "publication": "private", "release": instance}))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_load_serves_every_site() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (a, b) = (backend("a").await, backend("b").await);
+    let applied = live
+        .caddy
+        .reconcile(vec![dev(1, "a.orbit", a), dev(2, "b.orbit", b)], &[])
+        .await
+        .unwrap();
+    assert_eq!(applied, Applied::Loaded);
+    assert_eq!(get(live.http, "a.orbit").await, (200, "a".into()));
+    assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
+    // The state the load came from is saved for the next agent.
+    let saved = State::read(&live.path().join("agent/caddy.json")).unwrap();
+    assert_eq!(saved.sites.len(), 2);
+    // The same set again changes nothing Caddy serves.
+    let again = live
+        .caddy
+        .reconcile(vec![dev(1, "a.orbit", a), dev(2, "b.orbit", b)], &[])
+        .await
+        .unwrap();
+    assert_eq!(again, Applied::Unchanged);
+    // A site the Gateway no longer sends goes.
+    live.caddy
+        .reconcile(vec![dev(1, "a.orbit", a)], &[])
+        .await
+        .unwrap();
+    assert_ne!(get(live.http, "b.orbit").await.1, "b");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_target_patches_only_its_route() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (a, b, c) = (backend("a").await, backend("b").await, backend("c").await);
+    live.caddy
+        .reconcile(vec![dev(1, "a.orbit", a), dev(2, "b.orbit", b)], &[])
+        .await
+        .unwrap();
+    // Only route 1's target changed: one PATCH of its route.
+    let applied = live
+        .caddy
+        .reconcile(vec![dev(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
+        .await
+        .unwrap();
+    assert_eq!(applied, Applied::Patched);
+    assert_eq!(get(live.http, "a.orbit").await, (200, "c".into()));
+    assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
+    let route: Value = live
+        .caddy
+        .admin()
+        .get("apps/http/servers/orbit/routes/0")
+        .await
+        .unwrap();
+    assert_eq!(route["@id"], "route-1");
+    // A new Route is a full load: it adds a TLS name too. Route 2, which another Operation changes, stays as served.
+    let added = live
+        .caddy
+        .reconcile(vec![dev(1, "a.orbit", c), dev(3, "d.orbit", a)], &[2])
+        .await
+        .unwrap();
+    assert_eq!(added, Applied::Loaded);
+    assert_eq!(get(live.http, "d.orbit").await, (200, "a".into()));
+    assert_eq!(get(live.http, "b.orbit").await, (200, "b".into()));
+    let removed = live
+        .caddy
+        .reconcile(vec![dev(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
+        .await
+        .unwrap();
+    assert_eq!(removed, Applied::Loaded);
+    assert_ne!(get(live.http, "d.orbit").await.1, "a");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_switch_drops_no_request() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let Ok(curl) = which("curl") else {
+        eprintln!("no curl: skipping the release switch loop");
+        return;
+    };
+    let (blue, green) = (backend("blue").await, backend("green").await);
+    live.caddy
+        .reconcile(vec![production(5, "shop.orbit", 12)], &[])
+        .await
+        .unwrap();
+    // Before its first release the site answers 503, and a load from the Gateway keeps the release afterwards.
+    assert_eq!(get(live.http, "shop.orbit").await.0, 503);
+    // The first release changes the configuration once.
+    let first = live
+        .caddy
+        .switch_release(12, Some(Dial::http(format!("127.0.0.1:{blue}"))))
+        .await
+        .unwrap();
+    assert_eq!(first, Applied::Patched);
+    assert_eq!(get(live.http, "shop.orbit").await, (200, "blue".into()));
+
+    let done = Arc::new(AtomicBool::new(false));
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let url = format!("http://127.0.0.1:{}/", live.http);
+    let looping = {
+        let (done, sent) = (Arc::clone(&done), Arc::clone(&sent));
+        std::thread::spawn(move || {
+            let mut answers = Vec::new();
+            while !done.load(Ordering::Relaxed) {
+                let out = std::process::Command::new(&curl)
+                    .args([
+                        "-s",
+                        "-w",
+                        " %{http_code}%{errormsg}",
+                        "-H",
+                        "Host: shop.orbit",
+                        &url,
+                    ])
+                    .output()
+                    .unwrap();
+                answers.push(String::from_utf8_lossy(&out.stdout).into_owned());
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+            answers
+        })
+    };
+    // Switch back and forth until the loop sent at least 100 requests across the switches.
+    let mut round = 0;
+    while round < 10 || sent.load(Ordering::Relaxed) < 100 {
+        round += 1;
+        let to = if round % 2 == 1 { green } else { blue };
+        let applied = live
+            .caddy
+            .switch_release(12, Some(Dial::http(format!("127.0.0.1:{to}"))))
+            .await
+            .unwrap();
+        // A switch between releases only replaces the release file Caddy reads; Caddy does not reload.
+        assert_eq!(applied, Applied::Unchanged);
+    }
+    done.store(true, Ordering::Relaxed);
+    let answers = looping.join().unwrap();
+    assert!(answers.len() >= 100, "{} answers", answers.len());
+    for answer in &answers {
+        assert!(
+            answer == "blue 200" || answer == "green 200",
+            "a request failed during the switches: {answer:?}"
+        );
+    }
+    // Both releases served while the loop ran.
+    assert!(answers.iter().any(|a| a == "green 200") && answers.iter().any(|a| a == "blue 200"));
+    let last = if round % 2 == 1 { "green" } else { "blue" };
+    assert_eq!(get(live.http, "shop.orbit").await, (200, last.into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_load_keeps_a_sleeping_swap_and_a_live_release() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (app, waker, release) = (
+        backend("app").await,
+        backend("waker").await,
+        backend("release").await,
+    );
+    let sites = || vec![dev(7, "dev.orbit", app), production(8, "shop.orbit", 12)];
+    live.caddy.reconcile(sites(), &[]).await.unwrap();
+    live.caddy
+        .switch_release(12, Some(Dial::http(format!("127.0.0.1:{release}"))))
+        .await
+        .unwrap();
+    let swapped = live
+        .caddy
+        .swap_upstream(7, Some(Dial::http(format!("127.0.0.1:{waker}"))))
+        .await
+        .unwrap();
+    assert_eq!(swapped, Applied::Patched);
+    assert_eq!(get(live.http, "dev.orbit").await.1, "waker");
+    // The Gateway sends its whole set again; neither the swap nor the release goes back.
+    assert_eq!(
+        live.caddy.reconcile(sites(), &[]).await.unwrap(),
+        Applied::Unchanged
+    );
+    assert_eq!(get(live.http, "dev.orbit").await.1, "waker");
+    assert_eq!(get(live.http, "shop.orbit").await.1, "release");
+    // A new agent reads the same state and keeps them too.
+    let next = Caddy::new(
+        live.caddy.admin().socket(),
+        live.caddy.base(),
+        live.path().join("agent/caddy.json"),
+    );
+    assert_eq!(next.reconcile(sites(), &[]).await.unwrap(), Applied::Loaded);
+    assert_eq!(get(live.http, "dev.orbit").await.1, "waker");
+    assert_eq!(get(live.http, "shop.orbit").await.1, "release");
+    assert_eq!(next.swap_upstream(7, None).await.unwrap(), Applied::Patched);
+    assert_eq!(get(live.http, "dev.orbit").await.1, "app");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_caddy_resumes_its_routes() {
+    let Some(mut live) = Live::start().await else {
+        return;
+    };
+    let a = backend("a").await;
+    live.caddy
+        .reconcile(vec![dev(1, "a.orbit", a)], &[])
+        .await
+        .unwrap();
+    live.stop().await;
+    live.run().await;
+    assert_eq!(get(live.http, "a.orbit").await, (200, "a".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_sites_and_the_websocket_servers_serve_over_tls() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (Ok(curl), Ok(openssl)) = (which("curl"), which("openssl")) else {
+        eprintln!("no curl or openssl: skipping the TLS check");
+        return;
+    };
+    let a = backend("a").await;
+    let reverb = backend("reverb").await;
+    let base = live.caddy.base();
+    live.caddy
+        .reconcile(vec![dev(1, "a.orbit", a)], &[])
+        .await
+        .unwrap();
+    let (cert, key) = (
+        live.path().join("registry.crt"),
+        live.path().join("registry.key"),
+    );
+    let made = std::process::Command::new(openssl)
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "1",
+        ])
+        .args([
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+        ])
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let registry_dir = live.path().join("registry");
+    std::fs::create_dir_all(&registry_dir).unwrap();
+    std::fs::write(registry_dir.join("snapshot.json"), br#"{"revision":3}"#).unwrap();
+    let registry_port = free_port();
+    live.caddy
+        .set_registry(Some(Registry {
+            port: registry_port,
+            certificate: cert.display().to_string(),
+            key: key.display().to_string(),
+            root: registry_dir.display().to_string(),
+            runtime_socket: live.path().join("runtime.sock").display().to_string(),
+        }))
+        .await
+        .unwrap();
+    let listener_port = free_port();
+    live.caddy
+        .set_listener(Some(Listener {
+            hostname: "reverb.orbit".into(),
+            binds: vec!["127.0.0.1".parse().unwrap()],
+            port: listener_port,
+            upstream: reverb,
+        }))
+        .await
+        .unwrap();
+    live.certificate("a.orbit").await;
+    live.certificate("reverb.orbit").await;
+    let root = live
+        .caddy
+        .admin()
+        .authority(build::AUTHORITY)
+        .await
+        .unwrap()
+        .root_certificate;
+    assert!(root.starts_with("-----BEGIN CERTIFICATE-----"), "{root}");
+    let ca = live.path().join("root.crt");
+    std::fs::write(&ca, &root).unwrap();
+    let curl = |args: &[&str]| {
+        let out = std::process::Command::new(&curl)
+            .args(["-s", "-w", " %{http_code}"])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let ca = ca.display().to_string();
+    let https = base.https_port;
+    assert_eq!(
+        curl(&[
+            "--cacert",
+            &ca,
+            "--resolve",
+            &format!("a.orbit:{https}:127.0.0.1"),
+            &format!("https://a.orbit:{https}/")
+        ]),
+        "a 200"
+    );
+    assert_eq!(
+        curl(&[
+            "--cacert",
+            &ca,
+            "--resolve",
+            &format!("reverb.orbit:{listener_port}:127.0.0.1"),
+            &format!("https://reverb.orbit:{listener_port}/app")
+        ]),
+        "reverb 200"
+    );
+    assert_eq!(
+        curl(&[
+            "--cacert",
+            &ca,
+            "--resolve",
+            &format!("reverb.orbit:{listener_port}:127.0.0.1"),
+            &format!("https://reverb.orbit:{listener_port}/internal/orbit/registry-changed")
+        ]),
+        " 403"
+    );
+    let registry = format!("https://127.0.0.1:{registry_port}/websocket-registry");
+    let cert = cert.display().to_string();
+    assert_eq!(
+        curl(&[
+            "--cacert",
+            &cert,
+            "-H",
+            "Authorization: Bearer registry-token",
+            &registry
+        ]),
+        r#"{"revision":3} 200"#
+    );
+    assert_eq!(
+        curl(&[
+            "--cacert",
+            &cert,
+            "-H",
+            "Authorization: Bearer other",
+            &registry
+        ]),
+        " 403"
+    );
+    assert_eq!(curl(&["--cacert", &cert, &registry]), " 403");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_authority_signs_private_sites() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (Ok(curl), Ok(openssl)) = (which("curl"), which("openssl")) else {
+        eprintln!("no curl or openssl: skipping the authority check");
+        return;
+    };
+    let dir = live.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&openssl)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "openssl {args:?}: {out:?}");
+    };
+    run(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=Fleet Root",
+        "-addext",
+        "basicConstraints=critical,CA:true",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "-keyout",
+        "root.key",
+        "-out",
+        "root.crt",
+    ]);
+    run(&[
+        "req",
+        "-new",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-subj",
+        "/CN=Node Intermediate",
+        "-keyout",
+        "intermediate.key",
+        "-out",
+        "intermediate.csr",
+    ]);
+    std::fs::write(
+        dir.join("ca.ext"),
+        "basicConstraints=critical,CA:true,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n",
+    )
+    .unwrap();
+    run(&[
+        "x509",
+        "-req",
+        "-in",
+        "intermediate.csr",
+        "-CA",
+        "root.crt",
+        "-CAkey",
+        "root.key",
+        "-CAcreateserial",
+        "-days",
+        "1",
+        "-extfile",
+        "ca.ext",
+        "-out",
+        "intermediate.crt",
+    ]);
+    let file = |name: &str| dir.join(name).display().to_string();
+    let mut base = live.caddy.base();
+    base.authority = Some(Authority {
+        root: config::KeyPair {
+            certificate: file("root.crt"),
+            private_key: None,
+            format: "pem_file".into(),
+        },
+        intermediate: Some(config::KeyPair {
+            certificate: file("intermediate.crt"),
+            private_key: Some(file("intermediate.key")),
+            format: "pem_file".into(),
+        }),
+    });
+    live.caddy.set_base(base);
+    // The node's intermediate takes effect with a load that reads its files again.
+    let applied = live.caddy.bootstrap(true).await.unwrap();
+    assert_eq!(applied, Applied::Loaded);
+    let a = backend("a").await;
+    live.caddy
+        .reconcile(vec![dev(1, "a.orbit", a)], &[])
+        .await
+        .unwrap();
+    live.certificate("a.orbit").await;
+    let https = live.caddy.base().https_port;
+    let out = std::process::Command::new(curl)
+        .args([
+            "-s",
+            "-w",
+            " %{http_code}",
+            "--cacert",
+            &file("root.crt"),
+            "--resolve",
+        ])
+        .arg(format!("a.orbit:{https}:127.0.0.1"))
+        .arg(format!("https://a.orbit:{https}/"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "a 200");
+
+    // A rotation writes a new intermediate at the same paths; a load that reads the files again takes it.
+    let before = live
+        .caddy
+        .admin()
+        .authority(build::AUTHORITY)
+        .await
+        .unwrap();
+    assert_eq!(
+        before.intermediate_certificate.trim(),
+        std::fs::read_to_string(dir.join("intermediate.crt"))
+            .unwrap()
+            .trim()
+    );
+    run(&[
+        "req",
+        "-new",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-subj",
+        "/CN=Node Intermediate 2",
+        "-keyout",
+        "intermediate.key",
+        "-out",
+        "intermediate.csr",
+    ]);
+    run(&[
+        "x509",
+        "-req",
+        "-in",
+        "intermediate.csr",
+        "-CA",
+        "root.crt",
+        "-CAkey",
+        "root.key",
+        "-CAcreateserial",
+        "-days",
+        "1",
+        "-extfile",
+        "ca.ext",
+        "-out",
+        "intermediate.crt",
+    ]);
+    assert_eq!(live.caddy.bootstrap(false).await.unwrap(), Applied::Loaded);
+    let unchanged = live
+        .caddy
+        .admin()
+        .authority(build::AUTHORITY)
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged.intermediate_certificate,
+        before.intermediate_certificate
+    );
+    live.caddy.bootstrap(true).await.unwrap();
+    let after = live
+        .caddy
+        .admin()
+        .authority(build::AUTHORITY)
+        .await
+        .unwrap();
+    assert_eq!(
+        after.intermediate_certificate.trim(),
+        std::fs::read_to_string(dir.join("intermediate.crt"))
+            .unwrap()
+            .trim()
+    );
+    assert_ne!(
+        after.intermediate_certificate,
+        before.intermediate_certificate
+    );
+}
+
+fn which(name: &str) -> Result<PathBuf, ()> {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .ok_or(())
+}

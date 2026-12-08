@@ -366,8 +366,8 @@ pub enum Step {
     ReverbRelease(reverb_release::Release),
     /// Mailpit's settings file from the Instance bridge's address ([`mailpit::Bind`]).
     MailpitBind(mailpit::Bind),
-    /// A Caddy configuration change or removal carried out under Orbit's Caddy publication lock ([`caddy::Publish`]).
-    Caddy(caddy::Publish),
+    /// A change to the node's Caddy through its admin socket ([`caddy::Change`]).
+    Caddy(caddy::Change),
     /// Waits until `url` answers with any HTTP status.
     WaitHttp {
         url: String,
@@ -654,26 +654,7 @@ pub(crate) mod tests {
                 vec![format!("{}/tools/{package}", s.opt())]
             }
             Step::MailpitBind(b) => vec![b.file.path.clone(), b.database.clone()],
-            Step::Caddy(c) => match c {
-                caddy::Publish::Caddyfile { owned, lock, .. } => {
-                    vec![owned.path.clone(), lock.clone()]
-                }
-                caddy::Publish::Site {
-                    owned,
-                    sites_dir,
-                    lock,
-                    ..
-                } => vec![owned.path.clone(), sites_dir.clone(), lock.clone()],
-                caddy::Publish::Service { lock, .. } => vec![lock.clone()],
-                caddy::Publish::RemoveSites {
-                    sites_dir, lock, ..
-                } => vec![sites_dir.clone(), lock.clone()],
-                caddy::Publish::Uninstall {
-                    unit,
-                    conf_dir,
-                    lock,
-                } => vec![unit.clone(), conf_dir.clone(), lock.clone()],
-            },
+            Step::Caddy(c) => c.names(),
         }
     }
 
@@ -725,8 +706,7 @@ pub(crate) mod tests {
         let alone = uninstall("app-dev", &[], false, &s);
         assert!(alone.iter().any(|st| matches!(
             st,
-            Step::Caddy(caddy::Publish::Uninstall { unit, lock, .. })
-                if unit == "orbit-caddy.service" && lock == "/run/lock/orbit/caddy.lock"
+            Step::RemoveUnit { unit } if unit == "orbit-caddy.service"
         )));
         assert!(alone.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()

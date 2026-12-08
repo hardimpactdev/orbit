@@ -564,10 +564,9 @@ mod tests {
         assert_eq!(eff.mailpit_smtp_port, 1025);
         assert_eq!(eff.role_settings, Some(expected.clone()));
         assert_eq!(eff.role_settings_digest(), expected.digest());
-        // Caddyfile rendered from effective() keeps 8480/8443, never 80/443.
-        let caddyfile = roles::caddy::caddyfile(&eff);
-        assert!(caddyfile.contains("http_port 8480"), "{caddyfile}");
-        assert!(caddyfile.contains("https_port 8443"), "{caddyfile}");
+        // Caddy's configuration from effective() keeps 8480/8443, never 80/443.
+        let caddy = roles::caddy::base(&eff);
+        assert_eq!((caddy.http_port, caddy.https_port), (8480, 8443));
 
         // Second startup sees role-settings.json already present and does nothing.
         assert!(!seed_role_settings_if_missing(&base, &agent_env, |_| None).unwrap());

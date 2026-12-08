@@ -9,13 +9,15 @@
 //! | Old | `instance-<id>-<sha12>` | The previous live, stopped, kept for rollback |
 //!
 //! Every container mounts the Instance's custom volume `instance-<id>-shared` at `/srv/shared`. The node keeps
-//! `/var/lib/<prefix>/production/<id>/`: `live` (link to the serving container), `upstream.caddy` (what the Route's site
-//! imports) and `.release/` (`inventory.json`, `operation.json` and one record per release that served).
+//! `/var/lib/<prefix>/production/<id>/`: `live` (link to the serving container) and `.release/` (`inventory.json`,
+//! `operation.json` and one record per release that served). The node's Caddy keeps the live release's address as the
+//! Instance's upstream ([`crate::caddy::Caddy::switch_release`]); a switch patches each of the Instance's sites through
+//! Caddy's admin socket.
 //!
-//! - `instance.create` (`"flavor": "production"`): the volume and the upstream file with a 503 answer, so the Route can go
-//!   live before the first release.
+//! - `instance.create` (`"flavor": "production"`): the volume and the Instance's folder. Its Routes answer 503 until the
+//!   first release.
 //! - `instance.deploy` and `instance.rollback`: one release, phase by phase ([`flow`]).
-//! - `instance.release_read`: what serves, checked against the link and the upstream file.
+//! - `instance.release_read`: what serves, checked against the link and Caddy's upstream.
 //! - `instance.capacity_read`: the figures the Gateway's capacity check needs.
 //! - `instance.destroy` (`"flavor": "production"`): every release container, the volume and the node's files.
 
@@ -129,7 +131,7 @@ fn check(p: &ReleaseParams) -> Result<(), String> {
     }
     if p.routes.is_empty()
         || p.routes.iter().any(|r| {
-            !crate::executor::route::valid_domain(&r.domain)
+            !crate::caddy::site::valid_domain(&r.domain)
                 || !matches!(r.publication.as_str(), "private" | "public")
         })
     {
@@ -284,13 +286,14 @@ pub fn release_environment(ctx: &Context, params: &Value) -> Result<Value, Strin
     node.sync_environment(&p.application, &p.environment, &units)
 }
 
-/// `instance.create` of a production Instance: the shared volume and the upstream file. A repeat changes nothing.
+/// `instance.create` of a production Instance: the shared volume and the Instance's folder. A repeat changes nothing.
+/// Its sites answer 503 until the first release switches them.
 pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: InstanceParams = parse(params)?;
     let paths = Paths::new(&ctx.roles, p.instance_id);
     let volume = node::ensure_volume(&ctx.roles, p.instance_id)?;
-    let upstream = paths.ensure_upstream()?;
-    Ok(json!({"volume": volume, "upstream": upstream}))
+    let folder = paths.ensure()?;
+    Ok(json!({"volume": volume, "folder": folder}))
 }
 
 /// `instance.destroy` of a production Instance: its containers, volume, mirror and node files.

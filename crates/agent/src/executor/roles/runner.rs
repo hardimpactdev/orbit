@@ -281,19 +281,7 @@ impl Run {
                 self.mark(&bind.file.path, changed);
                 Ok(changed)
             }
-            Step::Caddy(super::caddy::Publish::Service {
-                unit,
-                restart_when,
-                reload_when,
-                lock,
-            }) => self.service_with_lock(unit, restart_when, reload_when, Some(lock)),
-            Step::Caddy(action) => {
-                let changed = super::caddy::run_publish(action, &self.changed)?;
-                if let Some(path) = action.changed_path() {
-                    self.mark(path, changed);
-                }
-                Ok(changed)
-            }
+            Step::Caddy(change) => change.apply(&self.changed),
             Step::RemoveUnit { unit } => self.remove_unit(unit),
             Step::Remove { path } => {
                 let changed = ensure(
@@ -375,28 +363,6 @@ impl Run {
         restart_when: &[String],
         reload_when: &[String],
     ) -> Result<bool, String> {
-        self.service_with_lock(unit, restart_when, reload_when, None)
-    }
-
-    fn service_with_lock(
-        &mut self,
-        unit: &str,
-        restart_when: &[String],
-        reload_when: &[String],
-        caddy_lock: Option<&str>,
-    ) -> Result<bool, String> {
-        let held = match caddy_lock {
-            Some(path) => {
-                let system = orbit_host::NodeSystem::new();
-                let (uid, gid) = orbit_host::System::root_ids(&system);
-                Some((
-                    path,
-                    orbit_host::lock_private(&system, path, uid, gid, orbit_host::LOCK_WAIT)
-                        .map_err(host_error)?,
-                ))
-            }
-            None => None,
-        };
         // Read before the reload below: a reload clears `NeedDaemonReload`, and a unit whose
         // file changed outside this run must still restart.
         let before = super::check::read_unit(unit);
@@ -421,21 +387,6 @@ impl Run {
                 .is_some_and(|u| super::check::stale(u, &paths, &super::check::Clock::now()))
         });
         match action {
-            Some("reload") => {
-                if let Some((lock_path, lock)) = &held {
-                    orbit_host::caddy_reload_locked(
-                        &orbit_host::NodeSystem::new(),
-                        unit,
-                        lock_path,
-                        orbit_host::CaddyReload::Always,
-                        lock,
-                    )
-                    .map_err(host_error)?;
-                } else {
-                    command(&["systemctl", "reload", unit])?;
-                }
-                Ok(true)
-            }
             Some(verb) => {
                 command(&["systemctl", verb, unit])?;
                 Ok(true)

@@ -35,8 +35,6 @@ const FLAVOR: Flavor = Flavor::Production;
 const KEY: &str = "user.orbit.release.";
 /// Where the shared volume is mounted in every release container.
 pub const SHARED: &str = "/srv/shared";
-/// The answer of a production Route before its first release.
-const UNAVAILABLE: &str = "respond \"Orbit Route unavailable\" 503\n";
 
 fn project(s: &Settings) -> String {
     instances::project(s, FLAVOR)
@@ -73,18 +71,10 @@ impl Paths {
         make_dir(&self.private, 0o700)
     }
 
-    fn upstream(&self) -> PathBuf {
-        self.root.join("upstream.caddy")
-    }
-
-    /// Writes the 503 answer unless a release already wrote the file. Answers the file's path.
-    pub fn ensure_upstream(&self) -> Result<String, String> {
+    /// Makes the Instance's folders. A repeat changes nothing.
+    pub fn ensure(&self) -> Result<String, String> {
         self.make()?;
-        let path = self.upstream();
-        if !path.exists() {
-            atomic(&path, UNAVAILABLE.as_bytes(), 0o644)?;
-        }
-        Ok(path.display().to_string())
+        Ok(self.root.display().to_string())
     }
 }
 
@@ -391,6 +381,9 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
         "project": project, "pool": pool, "name": volume, "state": "absent", "timeout_ms": 300_000,
     }))
     .map_err(incus::incus_error)?;
+    // Its sites answer 503 until the Gateway withdraws them; the node forgets the release.
+    let caddy = crate::caddy::node(s);
+    crate::caddy::block_on(caddy.switch_release(id, None))??;
     let paths = Paths::new(s, id);
     for dir in [paths.root, PathBuf::from(mirror(s, id))] {
         match fs::remove_dir_all(&dir) {
@@ -1034,15 +1027,13 @@ impl Releases for Node<'_> {
         }
     }
 
-    fn upstream(&mut self) -> Result<String, String> {
-        fs::read_to_string(self.paths.upstream()).map_err(|e| format!("read upstream.caddy: {e}"))
+    fn upstream(&mut self) -> Result<Option<String>, String> {
+        let caddy = crate::caddy::node(self.s());
+        Ok(crate::caddy::block_on(caddy.release(self.id))??.map(|d| d.address))
     }
 
-    fn proxy_to(&self, address: &str) -> String {
-        format!(
-            "{}\n",
-            route::proxy(&format!("http://{address}:{}", render::WEB_PORT))
-        )
+    fn dial_to(&self, address: &str) -> String {
+        format!("{address}:{}", render::WEB_PORT)
     }
 
     fn record(&mut self, sha: &str) -> Result<Option<Record>, String> {
@@ -1355,19 +1346,16 @@ impl Releases for Node<'_> {
         )
     }
 
-    fn route_switch(&mut self, upstream: &str, live: Option<&str>) -> Result<(), String> {
-        let ctx = self.ctx;
-        let s = &ctx.roles;
-        // The node-wide Caddy publication lock: one Caddy publication or reload at a time, across roles and releases.
-        let publication = route::lock(s)?;
-        let _routing = lock(&Path::new(&route::production(s)).join(".routing.lock"))?;
-        let saved =
-            fs::read(self.paths.upstream()).map_err(|e| format!("read upstream.caddy: {e}"))?;
+    fn route_switch(&mut self, upstream: Option<&str>, live: Option<&str>) -> Result<(), String> {
+        let caddy = crate::caddy::node(self.s());
+        let switch = |dial: Option<crate::caddy::Dial>| {
+            crate::caddy::block_on(caddy.switch_release(self.id, dial))?.map(drop)
+        };
+        let saved = crate::caddy::block_on(caddy.release(self.id))??;
         let saved_link = fs::read_link(self.paths.root.join("live")).ok();
-        let apply = |content: &[u8], link: Option<PathBuf>| -> Result<(), String> {
-            atomic(&self.paths.upstream(), content, 0o644)?;
+        let link = |target: Option<PathBuf>| -> Result<(), String> {
             let path = self.paths.root.join("live");
-            match link {
+            match target {
                 None => match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1384,12 +1372,10 @@ impl Releases for Node<'_> {
                 .and_then(|d| d.sync_all())
                 .map_err(|e| e.to_string())
         };
-        let wanted = live.map(|sha| PathBuf::from(self.name(sha)));
-        let switched = apply(upstream.as_bytes(), wanted)
-            .and_then(|()| route::validate_live(s))
-            .and_then(|()| route::reload(s, &publication));
-        if let Err(e) = switched {
-            let restored = apply(&saved, saved_link).and_then(|()| route::reload(s, &publication));
+        // Caddy switches first, in one PATCH per site under the admin mutex; then the link follows what serves.
+        switch(upstream.map(crate::caddy::Dial::http))?;
+        if let Err(e) = link(live.map(|sha| PathBuf::from(self.name(sha)))) {
+            let restored = switch(saved).and_then(|()| link(saved_link));
             return Err(match restored {
                 Ok(()) => e,
                 Err(r) => format!("{e}; putting the previous upstream back failed too: {r}"),

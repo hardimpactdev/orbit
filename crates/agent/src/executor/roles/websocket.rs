@@ -6,15 +6,12 @@
 //! endpoint over HTTPS and applies changes without a restart. Orbit's Reverb pulls the
 //! Gateway's endpoint; here the node's Caddy serves it on `127.0.0.1:<websocket port + 1>`
 //! from the snapshot the agent writes (`websocket.registry_apply`), with a self-signed
-//! certificate Reverb trusts alone. The first snapshot is empty, so Reverb serves before the
-//! Gateway sends its registry.
-
-use orbit_host::CaddyReload;
+//! certificate Reverb trusts alone ([`crate::caddy::Registry`]). The first snapshot is empty, so Reverb serves before
+//! the Gateway sends its registry.
 
 use super::{Owned, Settings, Step, caddy, pins, render, reverb_release, runtime, script};
 
 const UNIT: &str = include_str!("../../../../../node/systemd/websocket.service");
-const REGISTRY_SITE: &str = include_str!("../../../../../node/caddy/websocket-registry.caddy");
 const REGISTRY_CERT: &str = include_str!("../../../../../node/scripts/registry-cert.sh");
 const CADDY_DROPIN: &str = include_str!("../../../../../node/systemd/caddy-websocket.conf");
 
@@ -81,10 +78,15 @@ fn registry_key(s: &Settings) -> String {
     format!("{}/registry.key", tls_dir(s))
 }
 
-const REGISTRY_FILE: &str = "websocket-registry.caddy";
-
-fn registry_site(s: &Settings) -> String {
-    format!("{}/caddy/sites/{REGISTRY_FILE}", s.etc())
+/// The registry endpoint the node's Caddy serves.
+pub fn registry(s: &Settings) -> crate::caddy::Registry {
+    crate::caddy::Registry {
+        port: registry_port(s),
+        certificate: registry_cert(s),
+        key: registry_key(s),
+        root: registry_dir(s),
+        runtime_socket: crate::observer::websocket_runtime::socket_path(s),
+    }
 }
 
 /// The drop-in that gives `<prefix>-caddy` the registry token.
@@ -158,39 +160,22 @@ fn install_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
             owned: Owned::new(snapshot_path(s), "root", caddy_group, 0o640),
             template: EMPTY_SNAPSHOT.into(),
         },
-        Step::Caddy(caddy::Publish::Site {
-            owned: Owned::new(registry_site(s), "root", caddy_group, 0o640),
-            sites_dir: format!("{}/caddy/sites", s.etc()),
-            name: REGISTRY_FILE.into(),
-            content: render(
-                REGISTRY_SITE,
-                &[
-                    ("registry_port", &registry_port(s).to_string()),
-                    ("cert", &registry_cert(s)),
-                    ("key", &registry_key(s)),
-                    ("registry_dir", &registry_dir(s)),
-                    (
-                        "runtime_socket",
-                        &crate::observer::websocket_runtime::socket_path(s),
-                    ),
-                ],
-            ),
-            server: server.clone(),
-            lock: caddy::lock_path(s),
-            reload: CaddyReload::None,
-        }),
         Step::Dir(Owned::root(server.dropin_dir(), 0o755)),
         Step::File {
             owned: Owned::root(dropin.clone(), 0o644),
             content: render(CADDY_DROPIN, &[("registry_env", &registry_env(s))]),
             check: None,
         },
-        Step::Caddy(caddy::Publish::Service {
+        // Caddy reads the registry token from its environment when it starts.
+        Step::Service {
             unit: server.unit.clone(),
-            restart_when: vec![],
-            reload_when: vec![registry_site(s), registry_env(s), dropin],
-            lock: caddy::lock_path(s),
-        }),
+            restart_when: vec![registry_env(s), dropin],
+            reload_when: vec![],
+        },
+        Step::Caddy(caddy::Change::Websocket(
+            caddy::Target::of(s),
+            Some(registry(s)),
+        )),
         Step::File {
             owned: Owned::root(unit_path.clone(), 0o644),
             content: render(
@@ -236,9 +221,6 @@ pub fn registry_url(s: &Settings) -> String {
     format!("https://127.0.0.1:{}/websocket-registry", registry_port(s))
 }
 
-/// Reverb's listener for Instances in Caddy's `sites/`, which `websocket.registry_apply` writes.
-pub const LISTENER_FILE: &str = "websocket-instances.caddy";
-
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     uninstall_for(s, &caddy::server(s))
 }
@@ -247,18 +229,10 @@ fn uninstall_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
     let dropin = caddy_dropin(s, server);
     vec![
         Step::RemoveUnit { unit: unit(s) },
-        // Remove the Caddy drop-in first, then remove the registry and listener sites, daemon-reload, and reload the
-        // serving Caddy under Orbit's Caddy publication lock before removing certificates and state.
-        Step::Remove {
-            path: dropin.clone(),
-        },
-        Step::Caddy(caddy::Publish::RemoveSites {
-            sites_dir: format!("{}/caddy/sites", s.etc()),
-            names: vec![REGISTRY_FILE.into(), LISTENER_FILE.into()],
-            server: server.clone(),
-            lock: caddy::lock_path(s),
-            reload_when: vec![dropin],
-        }),
+        // Caddy stops serving the registry endpoint and the listener before their certificates and state go. The
+        // drop-in with the registry token goes too; Caddy drops the token at its next start.
+        Step::Caddy(caddy::Change::Websocket(caddy::Target::of(s), None)),
+        Step::Remove { path: dropin },
         Step::Remove {
             path: registry_dir(s),
         },
@@ -306,42 +280,40 @@ mod tests {
         ));
         assert!(unit.contains("EnvironmentFile=/etc/orbit-omega/websocket/registry.env\n"));
         assert!(unit.contains("EnvironmentFile=/etc/orbit-omega/websocket/notification.env\n"));
-        let site = steps
-            .iter()
-            .find_map(|st| match st {
-                Step::Caddy(caddy::Publish::Site { owned, content, .. })
-                    if owned.path == "/etc/orbit-omega/caddy/sites/websocket-registry.caddy" =>
-                {
-                    Some(content.clone())
-                }
-                _ => None,
-            })
-            .expect("registry site");
-        assert!(site.contains("https://127.0.0.1:8792 {"));
-        assert!(site.contains(
-            "tls /etc/orbit-omega/websocket-registry/registry.crt /etc/orbit-omega/websocket-registry/registry.key"
-        ));
-        assert!(site.contains("root * /var/lib/orbit-omega/websocket-registry"));
-        // Reverb's boots and reports reach the agent's runtime listener.
-        assert!(
-            site.contains(
-                "reverse_proxy unix//var/lib/orbit-omega/websocket-registry/runtime.sock"
-            )
+        // Caddy serves the registry endpoint from its own certificate and the snapshot's folder; Reverb's boots and
+        // reports reach the agent's runtime listener.
+        let registry = registry(&s);
+        assert_eq!(registry.port, 8792);
+        assert_eq!(
+            registry.certificate,
+            "/etc/orbit-omega/websocket-registry/registry.crt"
         );
-        // Caddy serves the registry (under its publication lock) before Reverb starts and pulls it.
+        assert_eq!(
+            registry.key,
+            "/etc/orbit-omega/websocket-registry/registry.key"
+        );
+        assert_eq!(registry.root, "/var/lib/orbit-omega/websocket-registry");
+        assert_eq!(
+            registry.runtime_socket,
+            "/var/lib/orbit-omega/websocket-registry/runtime.sock"
+        );
+        // Caddy serves the registry before Reverb starts and pulls it.
+        let load_at = steps
+            .iter()
+            .position(|st| {
+                *st == Step::Caddy(caddy::Change::Websocket(
+                    caddy::Target::of(&s),
+                    Some(registry.clone()),
+                ))
+            })
+            .unwrap();
         let service = |name: &str, watched: &str| {
             steps.iter().position(|st| match st {
                 Step::Service {
                     unit,
                     restart_when,
                     reload_when,
-                }
-                | Step::Caddy(caddy::Publish::Service {
-                    unit,
-                    restart_when,
-                    reload_when,
-                    ..
-                }) => {
+                } => {
                     unit == name
                         && restart_when
                             .iter()
@@ -351,9 +323,9 @@ mod tests {
                 _ => false,
             })
         };
-        let site_at = service("orbit-omega-caddy.service", "websocket-registry.caddy").unwrap();
+        let token_at = service("orbit-omega-caddy.service", "registry.env").unwrap();
         let reverb_at = service("orbit-omega-websocket.service", "registry.env").unwrap();
-        assert!(site_at < reverb_at);
+        assert!(token_at < load_at && load_at < reverb_at);
         assert!(steps.contains(&Step::SecretFile {
             owned: Owned::new(
                 "/var/lib/orbit-omega/websocket-registry/snapshot.json",
@@ -400,16 +372,11 @@ mod tests {
             file(&steps, dropin)
                 .contains("EnvironmentFile=-/etc/orbit-omega/websocket/registry.env\n")
         );
+        // Caddy reads it when it starts, so a new token or drop-in restarts Caddy.
         assert!(steps.iter().any(|st| matches!(
             st,
-            Step::Caddy(caddy::Publish::Service {
-                unit,
-                reload_when,
-                lock,
-                ..
-            }) if unit == "orbit-omega-caddy.service"
-                && reload_when.iter().any(|p| p == dropin)
-                && lock == "/run/lock/orbit-omega/caddy.lock"
+            Step::Service { unit, restart_when, .. }
+                if unit == "orbit-omega-caddy.service" && restart_when.iter().any(|p| p == dropin)
         )));
     }
 
@@ -438,19 +405,16 @@ mod tests {
             }
         );
         assert!(!steps.iter().any(|st| matches!(st, Step::RemoveUser { .. })));
-        // The drop-in goes, then both websocket site files go and Caddy reloads under the Caddy publication lock.
+        // Caddy drops the registry endpoint and the listener first, then the drop-in goes.
         assert_eq!(
             steps[1],
+            Step::Caddy(caddy::Change::Websocket(caddy::Target::of(&s), None))
+        );
+        assert_eq!(
+            steps[2],
             Step::Remove {
                 path: "/etc/systemd/system/orbit-caddy.service.d/orbit-websocket.conf".into()
             }
         );
-        assert!(matches!(
-            &steps[2],
-            Step::Caddy(caddy::Publish::RemoveSites { sites_dir, names, lock, .. })
-                if sites_dir == "/etc/orbit/caddy/sites"
-                    && names == &["websocket-registry.caddy", "websocket-instances.caddy"]
-                    && lock == "/run/lock/orbit/caddy.lock"
-        ));
     }
 }
