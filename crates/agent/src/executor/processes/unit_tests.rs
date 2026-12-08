@@ -189,9 +189,10 @@ fn a_replacement_that_does_not_start_restores_the_previous_unit_and_state() {
         .failing
         .push(format!("systemctl restart {UNIT}"));
     let result = activate(&mut sandbox.node, UNIT, Change::Replace, Desired::Running);
+    // The previous unit is back and running: the caller keeps the Process as it was.
     assert!(matches!(
         result,
-        Err(ProcessError::StartFailed { restored: true, .. })
+        Err(ProcessError::ActivationFailed { ref step, .. }) if step == "start"
     ));
     assert_eq!(fs::read_to_string(&path).unwrap(), unit("old"));
     let calls = &sandbox.node.programs.calls;
@@ -213,8 +214,32 @@ fn a_new_unit_that_does_not_start_is_removed() {
         .failing
         .push(format!("systemctl restart {UNIT}"));
     let result = activate(&mut sandbox.node, UNIT, Change::Create, Desired::Running);
-    assert!(matches!(result, Err(ProcessError::StartFailed { .. })));
+    assert!(matches!(
+        result,
+        Err(ProcessError::StartFailed { restored: true, .. })
+    ));
     assert!(!sandbox.node.units.join(UNIT).exists());
+}
+
+#[test]
+fn an_unchanged_unit_that_does_not_start_is_not_reported_restored() {
+    let mut sandbox = sandbox();
+    let path = sandbox.node.units.join(UNIT);
+    fs::write(&path, unit("old")).unwrap();
+    sandbox
+        .node
+        .programs
+        .failing
+        .push(format!("systemctl restart {UNIT}"));
+    let result = activate(&mut sandbox.node, UNIT, Change::Reload, Desired::Running);
+    assert!(matches!(
+        result,
+        Err(ProcessError::StartFailed {
+            restored: false,
+            ..
+        })
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), unit("old"));
 }
 
 #[test]

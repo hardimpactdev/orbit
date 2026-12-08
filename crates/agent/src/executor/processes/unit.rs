@@ -762,6 +762,11 @@ impl<P: Programs, F: Files> Node<P, F> {
 
 /// Publishes the staged candidate (or reloads), sets the desired state, and puts the previous
 /// unit and state back when that fails.
+///
+/// A replaced unit that is back with its previous state answers `process.activation_failed`, so a caller can tell it
+/// from a Process left without its unit running. A new unit that does not reach its state is removed
+/// (`process.start_failed` or `process.stop_failed`, `restored`); an unchanged unit that does not is left as it is
+/// (not `restored`).
 pub fn activate<P: Programs, F: Files>(
     node: &mut Node<P, F>,
     unit: &str,
@@ -817,15 +822,21 @@ pub fn activate<P: Programs, F: Files>(
                 rollback_failed,
             )?;
         }
-        return Err(match desired {
-            Desired::Running => ProcessError::StartFailed {
-                step: "start".into(),
-                restored: true,
+        let step = match desired {
+            Desired::Running => "start",
+            Desired::Stopped => "stop",
+        };
+        let restored = change != Change::Reload;
+        return Err(match (change, desired) {
+            (Change::Replace, _) => activation_failed(step.into(), activation),
+            (_, Desired::Running) => ProcessError::StartFailed {
+                step: step.into(),
+                restored,
                 output: activation,
             },
-            Desired::Stopped => ProcessError::StopFailed {
-                step: "stop".into(),
-                restored: true,
+            (_, Desired::Stopped) => ProcessError::StopFailed {
+                step: step.into(),
+                restored,
                 output: activation,
             },
         });

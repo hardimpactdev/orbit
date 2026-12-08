@@ -664,6 +664,77 @@ fn without_containers() -> Application {
     })
 }
 
+/// An agent that answers a systemd unit by its program: `/bin/refused` fails verify before any change, `/bin/restored`
+/// does not start and its previous unit is back, `/bin/broken` leaves the Process without its unit running.
+fn judging_units() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|_, params| {
+            match params["command"][0].as_str() {
+            Some("/bin/refused") => Err(
+                "process.candidate_invalid: the new unit does not pass systemd-analyze verify (step verify-unit, exit 1)"
+                    .into(),
+            ),
+            Some("/bin/restored") => Err(
+                "process.activation_failed: the new unit did not take over, and the previous one is back (step start, exit 1)"
+                    .into(),
+            ),
+            Some("/bin/broken") => Err(
+                "process.start_failed: the Process did not start (step start, exit 1)".into(),
+            ),
+            _ => Ok(json!({"state": "active"})),
+        }
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A systemd update the node refuses before any change, or rolls back to the previous unit, keeps the running Process
+/// `active` with its previous spec and reports the error on the Operation; one that leaves it broken marks it failed.
+#[laravel::test(app = judging_units)]
+async fn a_systemd_update_the_node_refuses_or_rolls_back_keeps_the_process_running(
+    app: Application,
+) {
+    let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
+    let id = recorded(
+        "systemd",
+        json!({"command": ["/usr/bin/sleep", "infinity"]}),
+    )
+    .await;
+    db::processes::set_state(id, "active", None, Some("active"), Utc::now())
+        .await
+        .unwrap();
+    for (program, status, code) in [
+        ("/bin/refused", "active", "process.candidate_invalid"),
+        ("/bin/restored", "active", "process.activation_failed"),
+        ("/bin/broken", "failed", "process.start_failed"),
+    ] {
+        let (accepted, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("{P}/{id}"),
+            Some(json!({"command": [program]})),
+        )
+        .await;
+        assert_eq!(accepted, StatusCode::ACCEPTED, "{res}");
+        let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{program}: {done}");
+        assert!(
+            done["error"].as_str().unwrap().contains(code),
+            "{program}: {done}"
+        );
+        let p = db::processes::get_process(id).await.unwrap().unwrap();
+        assert_eq!(p.status, status, "{program}");
+        assert_eq!(
+            p.spec["command"],
+            json!(["/usr/bin/sleep", "infinity"]),
+            "{program}"
+        );
+    }
+}
+
 /// A docker Process whose create failed has no container to replace: its update makes one, as a
 /// systemd Process's update converges its unit.
 #[laravel::test(app = without_containers)]

@@ -1029,10 +1029,7 @@ mod tests {
                    "environment": {"TOKEN": "new"}, "start": true}),
         )
         .unwrap_err();
-        assert!(
-            matches!(err, ProcessError::StartFailed { restored: true, .. }),
-            "{err}"
-        );
+        assert_eq!(err.code(), "process.activation_failed", "{err}");
         assert_eq!(unit_text(&s, unit), before);
         assert!(env_named_by(&s, unit).contains("TOKEN=\"old\""));
         assert_eq!(env_files(&s, 3), files_before);
@@ -1043,7 +1040,7 @@ mod tests {
             json!({"process_id": 3, "name": "web", "command": ["/bin/new"], "start": true}),
         )
         .unwrap_err();
-        assert!(matches!(err, ProcessError::StartFailed { .. }), "{err}");
+        assert_eq!(err.code(), "process.activation_failed", "{err}");
         assert!(env_named_by(&s, unit).contains("TOKEN=\"old\""));
 
         // Once a change takes, the previous file goes.
@@ -1544,10 +1541,7 @@ mod tests {
 
         let err = create(&mut node, &env_dir, spec("new"), true).unwrap_err();
         println!("update TOKEN=new: {err}");
-        assert!(
-            matches!(err, ProcessError::StartFailed { restored: true, .. }),
-            "{err}"
-        );
+        assert_eq!(err.code(), "process.activation_failed", "{err}");
         let state = unit::status(&mut node, 41, unit).unwrap();
         println!("state after rollback: {state}");
         assert_eq!(state, "active");

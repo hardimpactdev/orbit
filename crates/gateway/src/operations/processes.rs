@@ -418,9 +418,8 @@ fn agent_spec_changed(previous: &Process, candidate: &Process) -> bool {
 /// replaced through `process.update`, or made through `process.create` when the Process is
 /// `failed`. When an `active` Process changes only Gateway-side metadata
 /// (`restart_on_deploy`, `health_check`, `tool`, and similar), the Gateway records the update
-/// without contacting the node. When the agent switched back to the previous container
-/// (`process.upgrade_rolled_back`), the Process stays `active` with its previous spec; on any
-/// other agent failure it becomes `failed` while keeping its previous spec.
+/// without contacting the node. The Process keeps its previous spec on any agent failure, and its
+/// status follows [`update_outcome`].
 pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
     let p = load(id).await?;
     let payload = super::secret(operation).await?;
@@ -459,12 +458,13 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
             ),
         )
         .await;
+        let (status, apply) = update_outcome(&p.status, &res);
         match &res {
-            Ok(out) => {
+            Ok(out) if apply => {
                 mark_rendered(&p, dev.as_ref()).await?;
                 apply_update(id, &spec, tool, out["state"].as_str()).await?
             }
-            Err(_) => set_state(id, "failed", None, None).await?,
+            _ => set_state(id, &status, None, None).await?,
         }
         return res.map_err(|e| format!("process {}: {e}", p.name));
     }
@@ -496,7 +496,7 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
         docker_update_params(&p, &candidate),
     )
     .await;
-    let (status, apply) = docker_outcome(&p.status, &res);
+    let (status, apply) = update_outcome(&p.status, &res);
     if apply {
         let observed = res.as_ref().ok().and_then(|out| out["state"].as_str());
         apply_update(id, &spec, tool, observed).await?;
@@ -528,17 +528,34 @@ async fn apply_update(
     .map_err(db_err)
 }
 
-/// The record after a docker `process.update`: its status, and whether the candidate spec is
-/// committed (only when the agent applied it). When the agent switched back to the previous
-/// container (`process.upgrade_rolled_back`), the Process stays `active` with its previous spec.
-/// When it refused the request before it changed anything (`process.invalid`), the container is
-/// as it was, so the Process keeps its `previous` status and its previous spec.
-pub fn docker_outcome(previous: &str, res: &JobResult) -> (String, bool) {
-    match res {
-        Ok(_) => ("active".into(), true),
-        Err(e) if e.starts_with("process.upgrade_rolled_back") => ("active".into(), false),
-        Err(e) if e.starts_with("process.invalid:") => (previous.to_owned(), false),
-        Err(_) => ("failed".into(), false),
+/// The agent's codes for a `process.create` or `process.update` that left the Process as it was: refused before any
+/// change (a request, account, unit or target that does not pass its checks), or a replaced unit put back with its
+/// previous state (`process.activation_failed`).
+const UNCHANGED: &[&str] = &[
+    "process.invalid",
+    "process.candidate_invalid",
+    "process.name_collision",
+    "process.target_unavailable",
+    "process.target_inactive",
+    "process.activation_failed",
+];
+
+/// The record after a process:update: its status, and whether the candidate spec is committed
+/// (only when the agent applied it). When the agent switched back to the previous container
+/// (`process.upgrade_rolled_back`), the Process stays `active` with its previous spec. When it left
+/// the unit or container as it was ([`UNCHANGED`]), the Process keeps its `previous` status and its
+/// previous spec. Any other failure may have left it broken, so it becomes `failed`.
+pub fn update_outcome(previous: &str, res: &JobResult) -> (String, bool) {
+    let Err(e) = res else {
+        return ("active".into(), true);
+    };
+    let code = e.split_once(':').map_or(e.as_str(), |(code, _)| code);
+    if code == "process.upgrade_rolled_back" {
+        ("active".into(), false)
+    } else if UNCHANGED.contains(&code) {
+        (previous.to_owned(), false)
+    } else {
+        ("failed".into(), false)
     }
 }
 
@@ -1132,7 +1149,7 @@ mod tests {
     #[test]
     fn a_rolled_back_docker_update_keeps_the_previous_image_running() {
         let outcome = |res: JobResult| {
-            let (status, apply) = docker_outcome("active", &res);
+            let (status, apply) = update_outcome("active", &res);
             (status, apply)
         };
         assert_eq!(
@@ -1157,13 +1174,51 @@ mod tests {
             Err("process.invalid: the Process request does not pass its checks (replace: docker.mount_invalid)".into())
         };
         assert_eq!(
-            docker_outcome("active", &refused()),
+            update_outcome("active", &refused()),
             ("active".into(), false)
         );
         assert_eq!(
-            docker_outcome("failed", &refused()),
+            update_outcome("failed", &refused()),
             ("failed".into(), false)
         );
+    }
+
+    /// A systemd update the agent refused before any change, or whose previous unit it put back, keeps the Process as
+    /// it was; one that may have left the unit broken marks it failed.
+    #[test]
+    fn a_systemd_update_the_agent_refused_or_undid_keeps_the_process_as_it_was() {
+        for code in [
+            "process.invalid",
+            "process.candidate_invalid",
+            "process.name_collision",
+            "process.target_inactive",
+            "process.activation_failed",
+        ] {
+            let res: JobResult = Err(format!("{code}: why (step x, exit 1)"));
+            assert_eq!(
+                update_outcome("active", &res),
+                ("active".into(), false),
+                "{code}"
+            );
+            assert_eq!(
+                update_outcome("stopped", &res),
+                ("stopped".into(), false),
+                "{code}"
+            );
+        }
+        for code in [
+            "process.start_failed",
+            "process.converge_failed",
+            "process.rollback_failed",
+            "process.recovery_required",
+        ] {
+            let res: JobResult = Err(format!("{code}: why (step x, exit 1)"));
+            assert_eq!(
+                update_outcome("active", &res),
+                ("failed".into(), false),
+                "{code}"
+            );
+        }
     }
 
     #[test]

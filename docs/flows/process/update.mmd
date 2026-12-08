@@ -64,10 +64,14 @@ sequenceDiagram
         Note over A: Record in results journal<br/>ack order after receipt stored
         A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
         Note over GW: Mark Process active<br/>succeeded
+      else refused before any change, or previous unit restored
+        A--xGW: Publish receipt (error)<br/>process.invalid · process.candidate_invalid · process.activation_failed
+        %%> Refused before any change: `process.invalid`, `process.candidate_invalid`, `process.name_collision`, `process.target_unavailable` or `process.target_inactive`. A replaced unit that did not reach its state is put back with its previous state: `process.activation_failed`.
+        Note over GW: Keep status and previous spec<br/>Operation failed
       else node offline, order fails, or timeout
         N--xA: Step failed
         A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
-        Note over GW: Mark Process failed<br/>accepted spec kept · rerun converges
+        Note over GW: Mark Process failed<br/>previous spec kept · rerun converges
       end
     else docker (node only)
       %% deviation: agent parks the current container beside the new one instead of docker rm -f before docker run -d, so failed health checks roll back to the previous container (process.upgrade_rolled_back)
