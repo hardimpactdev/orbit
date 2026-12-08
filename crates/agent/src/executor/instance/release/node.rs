@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use orbit_incus::{
-    AclRequest, ConfigRequest, DeviceRequest, InstanceQuery, InstanceRequest, InstanceState,
+    AclRequest, ConfigRequest, DeviceRequest, InstanceQuery, InstanceRequest, InstanceState, Local,
     SnapshotSource, Socket, State, VolumeRequest,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -553,10 +553,10 @@ impl<'a> Node<'a> {
         restart: &[String],
     ) -> Result<Value, String> {
         use orbit_proto::release_limits as limits;
-        let failed = |e: String| format!("env.runtime_refresh_failed: {e}");
+        let failed = |stage| format!("env.runtime_refresh_failed: {stage}");
         let live = Releases::inventory(self)?
             .live
-            .ok_or_else(|| failed("the Instance has no live release".into()))?;
+            .ok_or_else(|| failed("the Instance has no live release"))?;
         let name = self.name(&live);
         if self.status(&name)?.as_deref() != Some("Running") {
             return Err("process.target_inactive: the live release is not running".into());
@@ -569,46 +569,56 @@ impl<'a> Node<'a> {
             APP_GID,
             "0640",
             environment.as_bytes(),
-        )?;
+        )
+        .map_err(|_| "env.write_failed: cannot publish the release .env")?;
         let cached = format!("{application}/bootstrap/cache/config.php");
-        let cache = pull_file(&self.project, &name, &cached)?.is_some();
+        let cache = pull_file(&self.project, &name, &cached)
+            .map_err(|_| failed("cannot check the release configuration cache"))?
+            .is_some();
+        let client = Local::default();
+        let run = |cwd, secs, argv: &[&str]| {
+            incus::exec_private(&client, &self.project, &name, cwd, secs, argv)
+        };
         if cache {
-            as_agent(
-                &self.project,
-                &name,
+            run(
                 application,
                 limits::CONFIG_CACHE.as_secs(),
-                &[],
-                &["php", "artisan", "config:cache", "--no-interaction"],
+                &[
+                    "runuser",
+                    "-u",
+                    "agent",
+                    "--",
+                    "php",
+                    "artisan",
+                    "config:cache",
+                    "--no-interaction",
+                ],
             )
-            .map_err(|e| failed(format!("config:cache: {e}")))?;
+            .map_err(|_| failed("cannot rebuild the release configuration cache"))?;
         }
-        exec(
-            &self.project,
-            &name,
+        run(
+            "/",
             limits::WEB_RELOAD.as_secs(),
             &["systemctl", "reload-or-restart", &self.web_unit()],
         )
-        .map_err(|e| failed(format!("web server reload: {e}")))?;
+        .map_err(|_| failed("cannot reload the release web server"))?;
         let mut restarted = Vec::new();
         for unit in restart {
-            let active = exec(
-                &self.project,
-                &name,
+            let active = run(
+                "/",
                 limits::UNIT_CHECK.as_secs(),
                 &["systemctl", "is-active", unit],
             )
-            .is_ok_and(|o| o.trim() == "active");
+            .is_ok_and(|o| o.trim_ascii() == b"active");
             if !active {
                 continue;
             }
-            exec(
-                &self.project,
-                &name,
+            run(
+                "/",
                 limits::UNIT_RESTART.as_secs(),
                 &["systemctl", "restart", unit],
             )
-            .map_err(|e| failed(format!("restart {unit}: {e}")))?;
+            .map_err(|_| format!("env.runtime_refresh_failed: cannot restart {unit}"))?;
             restarted.push(unit.clone());
         }
         Ok(json!({
