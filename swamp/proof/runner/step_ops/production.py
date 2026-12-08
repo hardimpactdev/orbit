@@ -19,7 +19,7 @@ DEFAULT_BRANCH = 'main'
 RELEASES_PROJECT = 'orbit-releases'
 RELEASES_POOL = 'orbit-releases'
 INSTANCES_PROJECT = 'orbit-instances'
-LOCAL_ROOT_CA = '/var/lib/orbit/caddy/pki/authorities/local/root.crt'
+LOCAL_ROOT_CA = '/var/lib/orbit/caddy/orbit-ca/root.crt'
 PRODUCTION_ROOT = '/var/lib/orbit/production'
 
 # Minimal PHP app written into public/index.php during before_activation build steps.
@@ -130,7 +130,7 @@ print(json.dumps({
     'inventory': read_json(os.path.join(rel_dir, 'inventory.json')),
     'operation': read_json(os.path.join(rel_dir, 'operation.json')),
     'live_link': live_link,
-    'upstream': read_text(os.path.join(inst_dir, 'upstream.caddy')),
+    'upstream': read_text(os.path.join(inst_dir, 'upstream')),
     'containers': containers,
     'shared_volume': has_volume,
     'unit_states': unit_states,
@@ -494,7 +494,7 @@ def prod_release_facts(run, args):
             if cinfo.get('autostart') != 'true':
                 failures.append(f'live container {cname} boot.autostart is {cinfo.get("autostart")!r}, expected true')
             if cinfo.get('ipv4') and cinfo['ipv4'] not in upstream:
-                failures.append(f'upstream.caddy does not point to live IP {cinfo["ipv4"]}: {upstream.strip()!r}')
+                failures.append(f'upstream file does not point to live IP {cinfo["ipv4"]}: {upstream.strip()!r}')
 
     if args.get('old_absent'):
         if inv.get('old') is not None:
@@ -536,7 +536,7 @@ def prod_release_facts(run, args):
             failures.append(f"operation.json retired is {op.get('retired')!r}, expected true")
 
     if args.get('upstream_contains') and str(args['upstream_contains']) not in upstream:
-        failures.append(f'upstream.caddy {upstream.strip()!r} missing {args["upstream_contains"]!r}')
+        failures.append(f'upstream file {upstream.strip()!r} missing {args["upstream_contains"]!r}')
 
     unit_states = facts.get('unit_states') or {}
     for pattern in active_units:

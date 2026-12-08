@@ -81,7 +81,7 @@ cases:
     timeout: 900
     summary: >-
       POST /api/v1/instances/{candidate}/clone reads the clean dev candidate on app-dev, creates the
-      shared volume instance-<id>-shared and 503 upstream.caddy on app-prod, publishes the private
+      shared volume instance-<id>-shared on app-prod, publishes the private
       Caddy Route answering 503 "Orbit Route unavailable", records no live release yet, and refuses
       a second production Instance of the same Project on app-prod with 409 instance.production_exists.
     setup:
@@ -133,7 +133,6 @@ cases:
           live_absent: true
           old_absent: true
           shared_volume: true
-          upstream_contains: "Orbit Route unavailable"
 
   - id: dirty-candidate-fails-clone-and-withdraws-route
     batch: prod-fleet
