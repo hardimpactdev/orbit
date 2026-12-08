@@ -5,11 +5,9 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::json;
+use crate::{manager_ensure, Changes, Exit, ManagerEnsure, System, UnitEnsure, UnitState};
 
-use crate::{manager_ensure, Exit, System};
-
-use super::tests::unit_ensure;
+use super::tests::unit_changes;
 
 /// One unit as `systemctl show` reports it, the verbs that fail, every `systemctl` argv it was given with its time limit, and
 /// a clock that each call moves by its cost, up to the call's time limit.
@@ -324,10 +322,6 @@ impl System for Units {
         })
     }
 
-    fn blob(&self, _sha256: &str) -> Result<Vec<u8>, String> {
-        Err("no blobs".to_owned())
-    }
-
     fn root_ids(&self) -> (u32, u32) {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::metadata("/proc/self").expect("proc");
@@ -347,9 +341,14 @@ impl System for Units {
 fn unit_ensure_keeps_its_argv_and_answer() {
     let units = Units::new("loaded", "inactive", "disabled");
     assert_eq!(
-        unit_ensure(
+        unit_changes(
             &units,
-            &json!({"unit": "web.service", "enabled": true, "state": "running", "budget_ms": 1000})
+            &UnitEnsure {
+                unit: "web.service".into(),
+                enabled: true,
+                state: UnitState::Running,
+                budget_ms: 1000
+            }
         ),
         Ok(2)
     );
@@ -396,17 +395,17 @@ fn starts(units: &Units) -> Vec<String> {
 fn the_manager_reloads_once_and_a_repeat_does_not() {
     let units = Units::new("loaded", "active", "enabled");
     *units.need_reload.borrow_mut() = "yes";
-    let input = json!({"reloaded": true, "budget_ms": 5000});
-    assert_eq!(manager_ensure(&units, &input), Ok(1));
+    let input = ManagerEnsure { budget_ms: 5000 };
+    assert_eq!(manager_ensure(&units, &input), Ok(Changes { count: 1 }));
     assert_eq!(units.changes(), ["daemon-reload"]);
     assert_eq!(starts(&units), Vec::<String>::new());
     // The manager has loaded its unit files. A repeat answers 0 and does not reload again.
-    assert_eq!(manager_ensure(&units, &input), Ok(0));
+    assert_eq!(manager_ensure(&units, &input), Ok(Changes { count: 0 }));
     assert_eq!(units.changes(), ["daemon-reload"]);
     assert_eq!(starts(&units), Vec::<String>::new());
     // Already loaded: nothing to reload, and still no service is started.
     let units = Units::new("loaded", "inactive", "disabled");
-    assert_eq!(manager_ensure(&units, &input), Ok(0));
+    assert_eq!(manager_ensure(&units, &input), Ok(Changes { count: 0 }));
     assert_eq!(units.changes(), Vec::<String>::new());
     assert_eq!(starts(&units), Vec::<String>::new());
 }
@@ -417,43 +416,20 @@ fn the_manager_refuses_a_reload_that_does_not_converge_and_a_bad_order() {
     *units.need_reload.borrow_mut() = "yes";
     units.reload_sticks.set(true);
     assert_eq!(
-        manager_ensure(&units, &json!({"reloaded": true, "budget_ms": 5000}))
+        manager_ensure(&units, &ManagerEnsure { budget_ms: 5000 })
             .expect_err("still needed")
             .code,
         "manager.state_mismatch"
     );
     assert_eq!(units.changes(), ["daemon-reload"]);
-    for input in [
-        json!({"reloaded": false, "budget_ms": 5000}),
-        json!({"reloaded": true, "budget_ms": 999}),
-        json!({"budget_ms": 5000}),
-        json!({"reloaded": null, "budget_ms": 5000}),
-        json!({"reloaded": true, "budget_ms": 5000, "files": {"nonce": "0123456789abcdef0123456789abcdef", "marker": "/run/reload-nonce", "units": ["web.service"]}}),
-    ] {
+    for budget_ms in [999, 300_001] {
+        let input = ManagerEnsure { budget_ms };
         let units = Units::new("loaded", "active", "enabled");
         assert_eq!(
             manager_ensure(&units, &input).expect_err("refused").code,
             "host.input_invalid",
-            "{input}"
+            "{input:?}"
         );
-        assert_eq!(units.calls.borrow().len(), 0, "{input}");
-    }
-}
-
-#[test]
-fn unit_ensure_takes_only_the_named_plain_order() {
-    for input in [
-        json!(["web.service", true, "running", 1000]),
-        json!({"unit": "web.service", "enabled": true, "budget_ms": 1000}),
-        json!({"unit": "web.service", "enabled": true, "state": "running", "budget_ms": 1000, "strict": true}),
-        json!({"unit": "web.service", "enabled": false, "state": "stopped", "budget_ms": 1000, "reset_failed": true}),
-    ] {
-        let units = Units::new("loaded", "inactive", "disabled");
-        assert_eq!(
-            unit_ensure(&units, &input).expect_err("refused").code,
-            "host.input_invalid",
-            "{input}"
-        );
-        assert_eq!(units.calls.borrow().len(), 0, "{input}");
+        assert_eq!(units.calls.borrow().len(), 0, "{input:?}");
     }
 }

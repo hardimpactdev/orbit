@@ -12,9 +12,7 @@
 
 use std::time::Duration;
 
-use serde::Deserialize;
-
-use crate::{invalid, parse, strings, Failure, System};
+use crate::{invalid, strings, Changes, Failure, System};
 
 /// How long a `dpkg-query` or `apt-cache` read may take.
 const QUERY: Duration = Duration::from_secs(30);
@@ -26,27 +24,24 @@ const REMOVE_SECONDS: u32 = 120;
 /// `dpkg-query --showformat`: the package, its three-word status and its version, one row per line.
 const SHOW: &str = "--showformat=${Package}\t${Status}\t${Version}\n";
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum Input {
-    Present(Present),
-    Absent(Absent),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Present {
-    package: String,
-    version: String,
-    /// Packages that are not installed yet may come with the pin. Upgrades and removals of others still refuse.
-    #[serde(default)]
-    new_dependencies: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Absent {
-    package: String,
+/// The desired state of a Debian package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PackageEnsure<'a> {
+    /// Install the exact version.
+    Present {
+        /// Debian package name.
+        package: &'a str,
+        /// Exact version pin.
+        version: &'a str,
+        /// Allow the install to add dependencies that are absent.
+        new_dependencies: bool,
+    },
+    /// Remove the installed package and retain its configuration files.
+    Absent {
+        /// Debian package name.
+        package: &'a str,
+    },
 }
 
 /// Whether the transaction may install packages other than the asked one: a Tool's dependencies, never an upgrade or a
@@ -81,45 +76,38 @@ pub fn package_read(system: &impl System, package: &str) -> Result<Option<Instal
 
 /// Converges one Debian package to the order's exact version, or to absent, and answers how many changes it made.
 ///
-/// The input is `{"package", "state": "present", "version"}` or `{"package", "state": "absent"}`. A repeat answers `0`.
-/// An unavailable pin answers `package.unavailable` and leaves the installed package. A transaction that would install
-/// or upgrade another package answers `package.transaction` before the install. A read-back that is not the pin answers
-/// `package.version_mismatch` and removes nothing.
+/// A repeat answers `0`. An unavailable pin leaves the installed package in place.
+/// The simulated transaction must preserve other installed packages.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for an input outside its shape, including a command or an argument list; `package.held` for a
-/// held package that is not already at the asked version, or for a removal of a held package; `package.unavailable` for
-/// a pin `apt-cache madison` does not list; `package.transaction` for a simulated transaction that would install or
-/// upgrade another package; `package.version_mismatch` for a read-back that is not the pin; and `package.ensure_failed`
-/// for a read, a change or a removal's read-back that fails.
-pub fn package_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    if !input.is_object() {
-        return Err(invalid("input"));
-    }
-    match parse(input)? {
-        Input::Present(wanted) => {
-            if !package_ok(&wanted.package) || !version_ok(&wanted.version) {
+/// Returns an error for an invalid name or version, a held package that needs a change, an
+/// unavailable pin, an unsafe transaction, or a failed command or read-back.
+pub fn package_ensure(system: &impl System, input: &PackageEnsure<'_>) -> Result<Changes, Failure> {
+    let count = match *input {
+        PackageEnsure::Present {
+            package,
+            version,
+            new_dependencies,
+        } => {
+            if !package_ok(package) || !version_ok(version) {
                 return Err(invalid("package"));
             }
-            present(
-                system,
-                &wanted.package,
-                &wanted.version,
-                if wanted.new_dependencies {
-                    Others::MayInstall
-                } else {
-                    Others::Refused
-                },
-            )
+            let others = if new_dependencies {
+                Others::MayInstall
+            } else {
+                Others::Refused
+            };
+            present(system, package, version, others)
         }
-        Input::Absent(wanted) => {
-            if !package_ok(&wanted.package) {
+        PackageEnsure::Absent { package } => {
+            if !package_ok(package) {
                 return Err(invalid("package"));
             }
-            absent(system, &wanted.package)
+            absent(system, package)
         }
-    }
+    }?;
+    Ok(Changes { count })
 }
 
 fn present(

@@ -7,15 +7,14 @@ rust-version = "1.89"
 description = "Node primitives for files, dotenv keys, systemd units, HTTP probes, packages, and locks"
 
 [dependencies]
-base64 = "0.22"
 orbit-incus = { path = "../incus" }
 regex = "1"
-rustix = { version = "1", features = ["fs", "process", "system", "thread"] }
 serde.workspace = true
-serde_json.workspace = true
 sha2 = "0.10"
 
 [dev-dependencies]
+rustix = { version = "1", features = ["process"] }
+serde_json.workspace = true
 tempfile = "3"
 
 [lints]

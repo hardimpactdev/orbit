@@ -13,8 +13,7 @@
 //! - [`lock_exclusive`]: an exclusive lock on one lock file that other writers of the same files share.
 //! - [`swap_file`]: one whole file written so that it can be put back ([`Swap::undo`]) when the caller's checks fail.
 //!
-//! Every command is fixed here; none comes from the input. File content arrives as a blob the caller handed the
-//! [`NodeSystem`] ([`NodeSystem::blob`]), checked by its SHA-256.
+//! Every command is fixed here; none comes from the input. Callers pass file content as bytes.
 
 mod dotenv;
 mod egress;
@@ -45,8 +44,6 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
-#[cfg(test)]
-use serde::Deserialize;
 
 pub use dotenv::{
     dotenv_check, dotenv_edit, dotenv_keys, Pair as DotenvPair, Report as DotenvReport,
@@ -55,12 +52,12 @@ pub use dotenv::{
 pub use egress::{curl_proxy, egress_proxy, plain_proxy};
 pub use file::{file_ensure, read_file_source, FileEnsure};
 pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
-pub use package::{package_ensure, package_read, Installed};
+pub use package::{package_ensure, package_read, Installed, PackageEnsure};
 pub use probe::{probe, probe_status, ProbeHeader, ProbeRequest, ProbeResponse, ProbeStatus};
 pub use publish::{file_publish, FileMode};
-pub use read::{file_read, Content, FileRead, Listing, Read, ReadEntries, ReadRange};
+pub use read::{file_read, Content, FileRead, Read, ReadRange};
 pub use swap::{swap_file, Swap};
-pub use unit::{manager_ensure, unit_ensure, UnitEnsure, UnitState};
+pub use unit::{manager_ensure, unit_ensure, ManagerEnsure, UnitEnsure, UnitState};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
@@ -69,9 +66,6 @@ const CLEAN_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 /// A user or group name.
 pub(crate) static NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z_][a-z0-9_-]{0,31}$").expect("a valid pattern"));
-/// A SHA-256 in lower-case hex.
-pub(crate) static DIGEST: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").expect("a valid pattern"));
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,11 +244,6 @@ pub trait System {
         egress_proxy()
     }
 
-    /// The owner a Conn Server binary and every folder above it must have: root on a Node.
-    fn binary_owner(&self) -> u32 {
-        0
-    }
-
     /// A user's id by name.
     ///
     /// # Errors
@@ -283,41 +272,6 @@ pub trait System {
             .ok_or_else(|| format!("no group {name}"))
     }
 
-    /// The uid, gid and permission bits of an open file, in the caller's user namespace. The descriptor names the inode, so
-    /// a replaced directory entry is not consulted.
-    ///
-    /// # Errors
-    ///
-    /// The system error.
-    fn owner_of_fd(&self, file: std::os::fd::BorrowedFd<'_>) -> Result<(u32, u32, u32), String> {
-        let stat = rustix::fs::fstat(file).map_err(|error| error.to_string())?;
-        Ok((stat.st_uid, stat.st_gid, stat.st_mode & 0o7777))
-    }
-
-    /// Every group id a user is in: its primary group and each supplementary group.
-    ///
-    /// # Errors
-    ///
-    /// A message when the user does not exist.
-    fn groups(&self, name: &str) -> Result<Vec<u32>, String> {
-        let line = self.run(10, &strings(&["/usr/bin/getent", "passwd", name]))?;
-        let primary = line
-            .trim()
-            .split(':')
-            .nth(3)
-            .and_then(|gid| gid.parse().ok())
-            .ok_or_else(|| format!("no user {name}"))?;
-        let listed = self.run(10, &strings(&["/usr/bin/getent", "initgroups", name]))?;
-        let mut groups: Vec<u32> = listed
-            .split_whitespace()
-            .skip(1)
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .map_err(|_| format!("no groups for {name}"))?;
-        groups.push(primary);
-        Ok(groups)
-    }
-
     /// Changes the owner of a path without following a final link.
     ///
     /// # Errors
@@ -325,15 +279,6 @@ pub trait System {
     /// The system error.
     fn lchown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), String> {
         std::os::unix::fs::lchown(path, Some(uid), Some(gid)).map_err(|error| error.to_string())
-    }
-
-    /// The content an input names by its SHA-256 (`{"blob": {"sha256": "…"}}`).
-    ///
-    /// # Errors
-    ///
-    /// A message when the system holds no such content.
-    fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
-        Err(format!("no content {sha256}"))
     }
 
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
@@ -371,27 +316,14 @@ pub(crate) fn clean(command: &mut Command) -> &mut Command {
     command.env_clear().env("PATH", CLEAN_PATH)
 }
 
-/// The Node's own system: real paths, `timeout`-bounded commands, and the content an action hands its primitives.
+/// The Node's real filesystem and commands.
 #[derive(Debug, Clone, Default)]
-pub struct NodeSystem {
-    /// File content by its SHA-256, which a primitive's input names as `{"blob": {"sha256": "…"}}`.
-    blobs: std::collections::HashMap<String, Vec<u8>>,
-}
+pub struct NodeSystem;
 
 impl NodeSystem {
-    /// A system that holds no content yet.
+    /// Uses the local Node as the target of host primitives.
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Holds `content` for this system's primitives and answers the reference an input names it by.
-    pub fn blob(&mut self, content: impl Into<Vec<u8>>) -> BlobRef {
-        let content = content.into();
-        let digest = sha256(&content);
-        self.blobs.insert(digest.clone(), content);
-        BlobRef {
-            blob: BlobDigest { sha256: digest },
-        }
+        Self
     }
 }
 
@@ -426,13 +358,6 @@ impl System for NodeSystem {
             Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
         }
     }
-
-    fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
-        self.blobs
-            .get(sha256)
-            .cloned()
-            .ok_or_else(|| format!("no content {sha256}"))
-    }
 }
 
 /// How a command run by [`System::exec`] ended.
@@ -463,41 +388,8 @@ impl Exit {
     }
 }
 
-/// A reference to the content registered with a Node system.
-#[derive(Debug, Clone)]
-#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
-pub struct BlobRef {
-    pub(crate) blob: BlobDigest,
-}
-
-#[derive(Debug, Clone)]
-#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
-pub(crate) struct BlobDigest {
-    pub(crate) sha256: String,
-}
-
-impl BlobRef {
-    /// The blob's bytes, only when the reference is a SHA-256 and the bytes read hash to it.
-    pub(crate) fn bytes(&self, system: &impl System) -> Result<Vec<u8>, Failure> {
-        if !DIGEST.is_match(&self.blob.sha256) {
-            return Err(invalid("blob reference"));
-        }
-        let bytes = system
-            .blob(&self.blob.sha256)
-            .map_err(|detail| Failure::new("host.content_missing", detail))?;
-        if sha256(&bytes) != self.blob.sha256 {
-            return Err(Failure::new(
-                "host.content_missing",
-                "the blob does not hash to its reference",
-            ));
-        }
-        Ok(bytes)
-    }
-}
-
 /// Owner and permissions of a file or directory on the Node.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
 pub struct Owner {
     /// Local user name.
     pub user: String,
@@ -569,14 +461,6 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
         })
 }
 
-/// The order's input in its typed shape, or `host.input_invalid`.
-pub(crate) fn parse<T: serde::de::DeserializeOwned>(
-    input: &serde_json::Value,
-) -> Result<T, Failure> {
-    serde_json::from_value(input.clone())
-        .map_err(|error| Failure::new("host.input_invalid", error.to_string()))
-}
-
 pub(crate) fn invalid(detail: &str) -> Failure {
     Failure::new("host.input_invalid", detail.to_owned())
 }
@@ -584,13 +468,4 @@ pub(crate) fn invalid(detail: &str) -> Failure {
 /// Owned strings, for an argument list.
 pub fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
-}
-
-/// The largest answer an action may return, in bytes of its JSON string encoding: 60 KiB, which keeps the whole reply
-/// within 64 KiB.
-pub(crate) const MAX_OUTPUT_BYTES: usize = 60 * 1024;
-
-/// Whether `stdout` fits a reply: its JSON string encoding, escapes included, is at most [`MAX_OUTPUT_BYTES`].
-pub(crate) fn output_fits(stdout: &str) -> bool {
-    serde_json::to_string(stdout).is_ok_and(|encoded| encoded.len() <= MAX_OUTPUT_BYTES)
 }

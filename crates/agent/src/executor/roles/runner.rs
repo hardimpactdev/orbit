@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use orbit_host::{FileEnsure, NodeSystem, Owner, UnitEnsure, UnitState};
+use orbit_host::{FileEnsure, ManagerEnsure, NodeSystem, Owner, UnitEnsure, UnitState};
 use serde_json::{Value, json};
 
 use super::{Owned, Step};
@@ -84,7 +84,7 @@ fn host_error(failure: orbit_host::Failure) -> String {
     format!("{}: {}", failure.code, failure.detail)
 }
 
-fn ensure(request: FileEnsure) -> Result<bool, String> {
+fn ensure(request: FileEnsure<'_>) -> Result<bool, String> {
     orbit_host::file_ensure(&NodeSystem::new(), request)
         .map(orbit_host::Changes::changed)
         .map_err(host_error)
@@ -538,7 +538,7 @@ pub(super) fn sysctl_live(key: &str) -> Option<String> {
 pub(super) fn manager() -> Result<(), String> {
     orbit_host::manager_ensure(
         &orbit_host::NodeSystem::new(),
-        &json!({"reloaded": true, "budget_ms": 60_000}),
+        &ManagerEnsure { budget_ms: 60_000 },
     )
     .map(drop)
     .map_err(host_error)
@@ -573,22 +573,12 @@ pub(super) fn write_file(
     content: &[u8],
     check: Option<&[String]>,
 ) -> Result<bool, String> {
-    let mut system = NodeSystem::new();
-    let content = system.blob(content);
     let write = |path| {
-        orbit_host::file_ensure(
-            &system,
-            FileEnsure::File {
-                path,
-                content: Some(content.clone()),
-                source_path: None,
-                source_sha256: None,
-                owner: owner(o),
-                from_sha256: None,
-            },
-        )
-        .map(orbit_host::Changes::changed)
-        .map_err(host_error)
+        ensure(FileEnsure::File {
+            path,
+            content,
+            owner: owner(o),
+        })
     };
 
     if let Some(check) = check {

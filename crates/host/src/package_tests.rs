@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use serde_json::json;
-
 use super::*;
 
 /// One installed package in the fake's database.
@@ -260,12 +258,20 @@ impl System for Manager {
     }
 }
 
-fn present(package: &str, version: &str) -> serde_json::Value {
-    json!({"package": package, "state": "present", "version": version})
+fn present<'a>(package: &'a str, version: &'a str) -> PackageEnsure<'a> {
+    PackageEnsure::Present {
+        package,
+        version,
+        new_dependencies: false,
+    }
 }
 
-fn absent(package: &str) -> serde_json::Value {
-    json!({"package": package, "state": "absent"})
+fn absent(package: &str) -> PackageEnsure<'_> {
+    PackageEnsure::Absent { package }
+}
+
+fn package_changes(system: &impl System, input: &PackageEnsure<'_>) -> Result<u32, Failure> {
+    package_ensure(system, input).map(|response| response.count)
 }
 
 fn at_version(version: &str) -> Record {
@@ -291,11 +297,11 @@ fn first_install_sets_the_pin_and_a_repeat_changes_nothing() {
     let manager = Manager::new();
     manager.offer("hello", &["2:1.2.3-1"]);
     assert_eq!(
-        package_ensure(&manager, &present("hello", "2:1.2.3-1")).expect("install"),
+        package_changes(&manager, &present("hello", "2:1.2.3-1")).expect("install"),
         1
     );
     assert_eq!(
-        package_ensure(&manager, &present("hello", "2:1.2.3-1")).expect("replay"),
+        package_changes(&manager, &present("hello", "2:1.2.3-1")).expect("replay"),
         0,
         "a repeat is zero changes"
     );
@@ -368,7 +374,7 @@ fn an_upgrade_of_only_the_requested_package_is_installed() {
     manager.offer("hello", &["2.0"]);
     manager.transaction("Inst hello [1.0] (2.0 example [all])\n");
     assert_eq!(
-        package_ensure(&manager, &present("hello", "2.0")).expect("upgrade"),
+        package_changes(&manager, &present("hello", "2.0")).expect("upgrade"),
         1
     );
     assert_eq!(
@@ -386,7 +392,7 @@ fn an_extra_install_in_the_transaction_is_refused_before_apt_changes_the_host() 
     let manager = Manager::new();
     manager.offer("hello", &["2.0"]);
     manager.transaction("Inst hello (2.0 example [all])\nInst extra:amd64 (1.0 example [amd64])\n");
-    let error = package_ensure(&manager, &present("hello", "2.0")).expect_err("extra install");
+    let error = package_changes(&manager, &present("hello", "2.0")).expect_err("extra install");
     assert_eq!(error.code, "package.transaction");
     assert_eq!(error.detail, "hello=2.0 would install extra");
     assert!(
@@ -408,7 +414,7 @@ fn a_repeat_of_an_installed_pin_runs_no_install() {
     let manager = Manager::new();
     manager.at("hello", "2.10-3");
     assert_eq!(
-        package_ensure(&manager, &present("hello", "2.10-3")).expect("replay"),
+        package_changes(&manager, &present("hello", "2.10-3")).expect("replay"),
         0
     );
     assert_eq!(manager.programs(), vec!["/usr/bin/dpkg-query".to_owned()]);
@@ -427,7 +433,7 @@ fn a_read_back_other_than_the_pin_fails_and_removes_nothing() {
     let manager = Manager::new();
     manager.offer("hello", &["2.10-3"]);
     manager.leave("1.0-1");
-    let error = package_ensure(&manager, &present("hello", "2.10-3")).expect_err("mismatch");
+    let error = package_changes(&manager, &present("hello", "2.10-3")).expect_err("mismatch");
     assert_eq!(error.code, "package.version_mismatch");
     assert!(
         manager
@@ -452,7 +458,7 @@ fn an_unavailable_pin_leaves_the_installed_package() {
     let manager = Manager::new();
     manager.at("hello", "1.0-1");
     manager.offer("hello", &["1.0-1"]);
-    let error = package_ensure(&manager, &present("hello", "2.10-3")).expect_err("unavailable");
+    let error = package_changes(&manager, &present("hello", "2.10-3")).expect_err("unavailable");
     assert_eq!(error.code, "package.unavailable");
     assert_eq!(
         manager.programs(),
@@ -473,11 +479,11 @@ fn removal_removes_only_that_package_and_a_repeat_changes_nothing() {
     let manager = Manager::new();
     manager.at("hello", "2.10-3");
     assert_eq!(
-        package_ensure(&manager, &absent("hello")).expect("remove"),
+        package_changes(&manager, &absent("hello")).expect("remove"),
         1
     );
     assert_eq!(
-        package_ensure(&manager, &absent("hello")).expect("repeat removal"),
+        package_changes(&manager, &absent("hello")).expect("repeat removal"),
         0
     );
     let removal = manager
@@ -519,7 +525,7 @@ fn removal_removes_only_that_package_and_a_repeat_changes_nothing() {
 fn repeat_removal_of_an_absent_package_changes_nothing() {
     let manager = Manager::new();
     assert_eq!(
-        package_ensure(&manager, &absent("hello")).expect("absent"),
+        package_changes(&manager, &absent("hello")).expect("absent"),
         0
     );
     assert_eq!(manager.programs(), vec!["/usr/bin/dpkg-query".to_owned()]);
@@ -535,7 +541,7 @@ fn configuration_files_left_behind_count_as_absent() {
     let manager = Manager::new();
     manager.once("hello\tdeinstall ok config-files\t2.10-3\n");
     assert_eq!(
-        package_ensure(&manager, &absent("hello")).expect("config files"),
+        package_changes(&manager, &absent("hello")).expect("config files"),
         0
     );
     assert!(
@@ -559,7 +565,7 @@ fn a_held_package_at_the_pin_changes_nothing() {
     manager.hold("hello", "2.10-3");
     manager.offer("hello", &["2.10-3"]);
     assert_eq!(
-        package_ensure(&manager, &present("hello", "2.10-3")).expect("held pin"),
+        package_changes(&manager, &present("hello", "2.10-3")).expect("held pin"),
         0
     );
     assert_eq!(manager.programs(), vec!["/usr/bin/dpkg-query".to_owned()]);
@@ -578,7 +584,7 @@ fn a_held_package_at_another_version_fails_before_apt() {
     let manager = Manager::new();
     manager.hold("hello", "1.0-1");
     manager.offer("hello", &["2.10-3"]);
-    let error = package_ensure(&manager, &present("hello", "2.10-3")).expect_err("held");
+    let error = package_changes(&manager, &present("hello", "2.10-3")).expect_err("held");
     assert_eq!(error.code, "package.held");
     assert_eq!(manager.programs(), vec!["/usr/bin/dpkg-query".to_owned()]);
     assert_eq!(
@@ -595,7 +601,7 @@ fn a_held_package_at_another_version_fails_before_apt() {
 fn removal_of_a_held_package_fails_before_dpkg() {
     let manager = Manager::new();
     manager.hold("hello", "2.10-3");
-    let error = package_ensure(&manager, &absent("hello")).expect_err("held");
+    let error = package_changes(&manager, &absent("hello")).expect_err("held");
     assert_eq!(error.code, "package.held");
     assert!(manager
         .calls
@@ -613,18 +619,11 @@ fn removal_of_a_held_package_fails_before_dpkg() {
 }
 
 #[test]
-fn an_order_cannot_name_a_command_or_an_argument_list() {
+fn an_order_refuses_an_invalid_package_or_version() {
     let manager = Manager::new();
-    for input in [
-        json!({"package": "hello", "state": "present", "version": "2.10-3", "command": "apt-get"}),
-        json!({"package": "hello", "state": "absent", "argv": ["dpkg", "--purge", "hello"]}),
-        json!(["hello", "absent"]),
-        json!({"package": "-hello", "state": "absent"}),
-        json!({"package": "hello", "state": "present", "version": "-1"}),
-        json!({"package": "hello", "state": "absent", "version": "2.10-3"}),
-    ] {
+    for input in [absent("-hello"), present("hello", "-1")] {
         assert_eq!(
-            package_ensure(&manager, &input).expect_err("refused").code,
+            package_changes(&manager, &input).expect_err("refused").code,
             "host.input_invalid"
         );
     }
@@ -644,7 +643,7 @@ fn disagreeing_installed_versions_fail_before_a_change() {
     let manager = Manager::new();
     manager.once("hello\tinstall ok installed\t1.0-1\nhello\tinstall ok installed\t2.0-1\n");
     manager.offer("hello", &["2.0-1"]);
-    let error = package_ensure(&manager, &present("hello", "2.0-1")).expect_err("two versions");
+    let error = package_changes(&manager, &present("hello", "2.0-1")).expect_err("two versions");
     assert_eq!(error.code, "package.ensure_failed");
     assert_eq!(manager.programs(), vec!["/usr/bin/dpkg-query".to_owned()]);
     assert_eq!(
@@ -845,7 +844,7 @@ fn a_pin_that_would_upgrade_an_unheld_neighbor_is_refused_before_the_host_change
         ],
     );
     let before = archive.installed();
-    let error = package_ensure(&archive, &present("widget", "2.0")).expect_err("neighbor upgrade");
+    let error = package_changes(&archive, &present("widget", "2.0")).expect_err("neighbor upgrade");
     assert_eq!(error.code, "package.transaction");
     assert_eq!(error.detail, "widget=2.0 would upgrade libneigh");
     assert_eq!(
@@ -885,7 +884,7 @@ fn a_pin_with_no_neighbor_installs_only_that_package() {
         }],
     );
     assert_eq!(
-        package_ensure(&archive, &present("solo", "1.0")).expect("install"),
+        package_changes(&archive, &present("solo", "1.0")).expect("install"),
         1
     );
     let status = archive.installed();
@@ -916,14 +915,17 @@ fn a_pin_with_no_neighbor_installs_only_that_package() {
 
 #[test]
 fn new_dependencies_admit_a_fresh_install_but_never_an_upgrade_or_removal() {
-    let wanted =
-        json!({"package": "hello", "state": "present", "version": "2.0", "new_dependencies": true});
+    let wanted = PackageEnsure::Present {
+        package: "hello",
+        version: "2.0",
+        new_dependencies: true,
+    };
     let manager = Manager::new();
     manager.offer("hello", &["2.0"]);
     manager
         .transaction("Inst libextra:amd64 (1.0 example [amd64])\nInst hello (2.0 example [all])\n");
     assert_eq!(
-        package_ensure(&manager, &wanted).expect("a new dependency"),
+        package_changes(&manager, &wanted).expect("a new dependency"),
         1
     );
     assert_eq!(manager.database()["hello"], at_version("2.0"));
@@ -933,14 +935,14 @@ fn new_dependencies_admit_a_fresh_install_but_never_an_upgrade_or_removal() {
     manager.transaction(
         "Inst wget [1.21-1] (1.22-1 example [amd64])\nInst hello (2.0 example [all])\n",
     );
-    let error = package_ensure(&manager, &wanted).expect_err("an upgrade");
+    let error = package_changes(&manager, &wanted).expect_err("an upgrade");
     assert_eq!(error.code, "package.transaction");
     assert_eq!(error.detail, "hello=2.0 would upgrade wget");
 
     let manager = Manager::new();
     manager.offer("hello", &["2.0"]);
     manager.transaction("Remv wget [1.21-1]\nInst hello (2.0 example [all])\n");
-    let error = package_ensure(&manager, &wanted).expect_err("a removal");
+    let error = package_changes(&manager, &wanted).expect_err("a removal");
     assert_eq!(error.detail, "hello=2.0 would remove wget");
     assert!(!manager.database().contains_key("hello"));
 }
@@ -960,11 +962,14 @@ fn a_pin_with_a_missing_dependency_installs_both_only_when_asked() {
         },
     ];
     let archive = Archive::new(&[], &debs);
-    let error = package_ensure(&archive, &present("tooly", "1.0")).expect_err("no dependencies");
+    let error = package_changes(&archive, &present("tooly", "1.0")).expect_err("no dependencies");
     assert_eq!(error.detail, "tooly=1.0 would install libdep");
-    let wanted =
-        json!({"package": "tooly", "state": "present", "version": "1.0", "new_dependencies": true});
-    assert_eq!(package_ensure(&archive, &wanted).expect("install"), 1);
+    let wanted = PackageEnsure::Present {
+        package: "tooly",
+        version: "1.0",
+        new_dependencies: true,
+    };
+    assert_eq!(package_changes(&archive, &wanted).expect("install"), 1);
     let status = archive.installed();
     assert!(status.contains("Package: tooly\n"), "{status}");
     assert!(status.contains("Package: libdep\n"), "{status}");

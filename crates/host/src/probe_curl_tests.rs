@@ -113,10 +113,6 @@ impl System for Haunted {
     fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
         self.node.run_clean(limit, argv)
     }
-
-    fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
-        self.node.blob(sha256)
-    }
 }
 
 fn haunted(trap: &Trap) -> Haunted {
@@ -237,7 +233,7 @@ fn the_probe_reads_no_file_url_and_follows_no_redirect_to_one() {
 
 #[test]
 fn a_body_of_any_size_answers_with_its_status_alone() {
-    let large = vec![b'x'; crate::MAX_OUTPUT_BYTES + 10 * 1024];
+    let large = vec![b'x'; 70 * 1024];
     let port = serve(ok(&large));
     let url = format!("http://127.0.0.1:{port}/");
     for input in [

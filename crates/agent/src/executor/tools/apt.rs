@@ -10,7 +10,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use orbit_host::{Installed, System, package_ensure, package_read, strings};
+use orbit_host::{Installed, PackageEnsure, System, package_ensure, package_read, strings};
+#[cfg(test)]
 use serde_json::json;
 
 use super::repository::Repository;
@@ -207,7 +208,11 @@ impl<S: System> Apt<'_, S> {
 
     /// Installs `package` at `version`, with new dependencies but no upgrade or removal of another package.
     pub fn write(&self, package: &str, version: &str) -> Result<(), ToolError> {
-        let input = json!({"state": "present", "package": package, "version": version, "new_dependencies": true});
+        let input = PackageEnsure::Present {
+            package,
+            version,
+            new_dependencies: true,
+        };
         package_ensure(self.system, &input)
             .map(|_| ())
             .map_err(|f| {
@@ -244,7 +249,7 @@ impl<S: System> Apt<'_, S> {
 
     /// Removes `package` with `dpkg --remove`, never purging or autoremoving.
     pub fn remove(&self, package: &str) -> Result<(), ToolError> {
-        package_ensure(self.system, &json!({"state": "absent", "package": package}))
+        package_ensure(self.system, &PackageEnsure::Absent { package })
             .map(|_| ())
             .map_err(|f| {
                 let code = if f.code == "package.held" {

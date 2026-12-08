@@ -3245,7 +3245,6 @@ dependencies = [
 name = "orbit-host"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "orbit-incus",
  "regex",
  "rustix",

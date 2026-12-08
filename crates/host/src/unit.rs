@@ -6,10 +6,8 @@ use std::sync::LazyLock;
 
 use std::time::Duration;
 
+use crate::{invalid, strings, Changes, Failure, System};
 use regex::Regex;
-use serde::Deserialize;
-
-use crate::{invalid, parse, strings, Changes, Failure, System};
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
@@ -19,7 +17,6 @@ static UNIT: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A systemd unit's desired enablement and activity.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
 pub struct UnitEnsure {
     /// Unit name with its service, timer or socket suffix.
     pub unit: String,
@@ -42,7 +39,6 @@ const INTERVAL: Duration = Duration::from_millis(250);
 
 /// The requested terminal state of a unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(test, derive(Deserialize), serde(rename_all = "snake_case"))]
 #[non_exhaustive]
 pub enum UnitState {
     /// The unit is active.
@@ -173,38 +169,24 @@ fn observe(
     Ok((enabled, active, failed))
 }
 
-/// The order for [`manager_ensure`]: the manager has reloaded, within `budget_ms`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManagerInput {
-    reloaded: bool,
-    budget_ms: u64,
+/// The time budget for converging the systemd manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagerEnsure {
+    /// Time allowed for each systemctl call, in milliseconds.
+    pub budget_ms: u64,
 }
 
-/// `systemd.manager.ensure`: the one systemd manager on this machine has loaded its unit files.
+/// Loads unit files when any loaded unit reports that it needs a daemon reload.
 ///
-/// The order `reloaded: true` is the desired state. The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`,
-/// which lists units the manager already holds. One `NeedDaemonReload=yes` runs `systemctl daemon-reload` once. The read after
-/// it must be all `no`. A repeat finds `no` and answers 0. It never starts or restarts a service.
+/// A repeat makes no changes. The manager reload leaves service activity alone.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` when `reloaded` is not `true` or the budget is outside 1 s to 300 s. `manager.ensure_failed` when a
-/// call fails, outlasts the budget, or the show is not `NeedDaemonReload=yes` or `no` for each unit. `manager.state_mismatch`
-/// when a unit still needs a reload after the read-back.
-pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    if input
-        .get("reloaded")
-        .is_some_and(serde_json::Value::is_null)
-        || input
-            .get("budget_ms")
-            .is_some_and(serde_json::Value::is_null)
-    {
-        return Err(invalid("reloaded"));
-    }
-    let input: ManagerInput = parse(input)?;
-    if !input.reloaded || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
-        return Err(invalid("reloaded"));
+/// Returns `host.input_invalid` for a budget outside 1 to 300 seconds, `manager.ensure_failed`
+/// when a command or state read fails, or `manager.state_mismatch` if a reload remains necessary.
+pub fn manager_ensure(system: &impl System, input: &ManagerEnsure) -> Result<Changes, Failure> {
+    if !(MIN_BUDGET_MS..=MAX_BUDGET_MS).contains(&input.budget_ms) {
+        return Err(invalid("manager budget"));
     }
     let limit = Duration::from_millis(input.budget_ms);
     let run = |argv: &[&str]| {
@@ -249,7 +231,7 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
             "a unit still needs a daemon reload".to_owned(),
         ));
     }
-    Ok(changes)
+    Ok(Changes { count: changes })
 }
 
 /// Whether any unit the show returned answered `NeedDaemonReload=yes`. A blank line separates units.

@@ -42,7 +42,7 @@ fn request(input: &Value) -> Result<ProbeRequest, Failure> {
         ca,
         resolve,
         status,
-    } = parse(input)?;
+    } = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     let status = match status {
         None => ProbeStatus::Success,
         Some(Value::String(status)) if status == "any" => ProbeStatus::Any,
@@ -156,10 +156,6 @@ impl System for Script {
 
     fn run_clean(&self, _limit: Duration, _argv: &[String]) -> Result<String, String> {
         Err("not scripted".to_owned())
-    }
-
-    fn blob(&self, _sha256: &str) -> Result<Vec<u8>, String> {
-        Err("no blobs".to_owned())
     }
 
     fn now(&self) -> Instant {
