@@ -50,7 +50,7 @@ Each Instance is the container `instance-<id>`. When it attaches a server, it ge
 | Crate | Used for |
 | --- | --- |
 | `crates/incus` | Containers, snapshots, devices, commands in a container, the pool, bridge, project and default profile, through the Incus REST API on its socket |
-| `crates/host` | Files, folders, links and units on the node, and files inside containers |
+| `crates/host` | Files, folders, links and units on the node |
 | `crates/git` | The node's mirror of an Instance's repository, its bundle, and the fetch and checkout in the workspace as `agent` |
 | `crates/docker` | Managed database and process containers, images, and volumes through the Docker Engine API |
 | `crates/firewall` | Host firewall policy and operator rules through kernel netlink |

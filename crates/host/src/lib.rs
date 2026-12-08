@@ -2,8 +2,6 @@
 //! lock and unit.
 //!
 //! - [`file_ensure`]: one file, folder or link, or its absence, on the Node.
-//! - [`file_read`]: the digest, type, owner and mode of one path, and one range of a plain file's bytes when asked, read
-//!   only, on the Node.
 //! - [`dotenv_edit`]: the dotenv editor on bytes the caller holds, with removal of lines Orbit wrote and a report by key
 //!   name; [`dotenv_check`] checks its input.
 //! - [`manager_ensure`]: the systemd manager has loaded its unit files.
@@ -23,7 +21,6 @@ mod lock;
 mod package;
 mod probe;
 mod publish;
-mod read;
 mod swap;
 mod unit;
 
@@ -55,7 +52,6 @@ pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed, PackageEnsure};
 pub use probe::{probe, probe_status, ProbeHeader, ProbeRequest, ProbeResponse, ProbeStatus};
 pub use publish::{file_publish, FileMode};
-pub use read::{file_read, Content, FileRead, Read, ReadRange};
 pub use swap::{swap_file, Swap};
 pub use unit::{manager_ensure, unit_ensure, ManagerEnsure, UnitEnsure, UnitState};
 
@@ -279,20 +275,6 @@ pub trait System {
     /// The system error.
     fn lchown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), String> {
         std::os::unix::fs::lchown(path, Some(uid), Some(gid)).map_err(|error| error.to_string())
-    }
-
-    /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
-    fn root_ids(&self) -> (u32, u32) {
-        (0, 0)
-    }
-
-    /// Writes a folder's entries to disk (`fsync` on the folder), so a rename in it survives a crash.
-    ///
-    /// # Errors
-    ///
-    /// The system error.
-    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::File::open(path)?.sync_all()
     }
 
     /// The monotonic time a probe's budget is measured on.

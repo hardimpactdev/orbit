@@ -322,12 +322,6 @@ impl System for Units {
         })
     }
 
-    fn root_ids(&self) -> (u32, u32) {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::metadata("/proc/self").expect("proc");
-        (meta.uid(), meta.gid())
-    }
-
     fn now(&self) -> std::time::Instant {
         *self.clock.borrow()
     }
