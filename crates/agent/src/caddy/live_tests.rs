@@ -345,6 +345,37 @@ async fn a_new_target_patches_only_its_route() {
     assert_ne!(get(live.http, "d.orbit").await.1, "a");
 }
 
+/// Every change makes Caddy start a new admin server and stop the old one in the background; a request the old one
+/// accepted but read only after its shutdown began is closed without an answer. Back-to-back changes must each still
+/// reach Caddy as the one PATCH they are.
+/// `ORBIT_TEST_CADDY_ROUNDS` sets the number of changes (200) for a longer stress run.
+#[tokio::test(flavor = "multi_thread")]
+async fn back_to_back_changes_each_patch_their_route() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (a, b) = (backend("a").await, backend("b").await);
+    live.caddy
+        .reconcile(vec![custom(1, "a.orbit", a)], &[])
+        .await
+        .unwrap();
+    let rounds: usize = std::env::var("ORBIT_TEST_CADDY_ROUNDS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(200);
+    for round in 0..rounds {
+        let to = if round.is_multiple_of(2) { b } else { a };
+        let applied = live
+            .caddy
+            .reconcile(vec![custom(1, "a.orbit", to)], &[])
+            .await
+            .unwrap();
+        assert_eq!(applied, Applied::Patched, "round {round}");
+    }
+    let last = if rounds.is_multiple_of(2) { "a" } else { "b" };
+    assert_eq!(get(live.http, "a.orbit").await, (200, last.into()));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_release_switch_drops_no_request() {
     let Some(live) = Live::start().await else {
