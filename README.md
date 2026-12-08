@@ -19,7 +19,7 @@ The stage plan lives in the Orbit Omega panel (hardimpactdev/orbit-omega-panel).
 
 ## Run it locally
 
-Put a `nats-server` binary (any recent release) in the git-ignored `.local/` folder. NATS admits no anonymous client: the Gateway connects with a key derived from `ORBIT_NATS_SEED`, and every agent with the nkey node add issued it. Make the Gateway's keys, render the server's authorization from them, then start NATS and the Gateway:
+Put a `nats-server` binary (any recent release) in the git-ignored `.local/` folder. NATS admits no anonymous client: the Gateway connects with a key derived from `ORBIT_NATS_SEED`, and every agent with the nkey node add issued it. Set `ORBIT_WIREGUARD_CIDR` to your WireGuard network and use a non-loopback WireGuard address assigned to this host for `ORBIT_SERVING_ADDRESS`. Replace the example network and address with your own before starting the Gateway.
 
 ```sh
 cargo build
@@ -27,10 +27,11 @@ umask 077
 cat > .local/gateway.env <<EOF
 APP_KEY=base64:$(head -c 32 /dev/urandom | base64)
 ORBIT_NATS_SEED=base64:$(head -c 32 /dev/urandom | base64)
+ORBIT_WIREGUARD_CIDR=10.44.0.0/24
 ORBIT_SERVING_NODE=local
-ORBIT_SERVING_ADDRESS=127.0.0.1
+ORBIT_SERVING_ADDRESS=10.44.0.1
 ORBIT_DB=.local/orbit.db
-ORBIT_LISTEN=127.0.0.1:8080
+ORBIT_LISTEN=10.44.0.1:8080
 EOF
 set -a; . .local/gateway.env; set +a
 { echo 'listen: 127.0.0.1:4222'; echo 'jetstream { store_dir: .local/nats }'; ./target/debug/orbit-gateway nats-config; } > .local/nats.conf
@@ -46,8 +47,9 @@ Configuration comes from environment variables:
 | --- | --- | --- |
 | `ORBIT_NATS_URL` | Gateway, agent | `nats://127.0.0.1:4222` |
 | `ORBIT_SUBJECT_PREFIX` | Gateway, agent (must match) | `orbit` |
+| `ORBIT_WIREGUARD_CIDR` | Gateway | required. The network CIDR for WireGuard peer identity, such as `10.44.0.0/24`. |
 | `ORBIT_SERVING_NODE` | Gateway | none; node name of the Gateway's serving host (set together with `ORBIT_SERVING_ADDRESS` to record it with control-plane authority) |
-| `ORBIT_SERVING_ADDRESS` | Gateway | none; WireGuard address of the Gateway's serving host (set together with `ORBIT_SERVING_NODE`) |
+| `ORBIT_SERVING_ADDRESS` | Gateway | none. Set it with `ORBIT_SERVING_NODE` to a non-loopback host address inside `ORBIT_WIREGUARD_CIDR`. |
 | `ORBIT_NATS_SEED` | Gateway | required; `base64:` and 32 random bytes. The Gateway's NATS user and the auth callout's issuer come from it (see "NATS authentication and sealed orders") |
 | `APP_KEY` | Gateway | required; encrypts every stored secret (see "Gateway database") |
 | `APP_PREVIOUS_KEYS` | Gateway | none; old keys during a rotation, comma-separated |
@@ -71,7 +73,9 @@ Agents put their heartbeat into the JetStream KV bucket `<prefix>_presence` (max
 
 ## Add a node
 
-node:add bootstraps the node over one short SSH session that installs and starts orbit-agent; then the agent takes over. The Gateway needs:
+Every `node:add` request needs the node's unique `wireguard_ip` inside `ORBIT_WIREGUARD_CIDR`. By default the Gateway starts an SSH bootstrap that installs and starts `orbit-agent`. Set `agent: false` to register an operator device without SSH setup or roles.
+
+For an agent node, the Gateway needs these files.
 
 - `<ORBIT_SSH_KEY_DIR>/gateway`: the Gateway's private SSH key (no passphrase, readable only by the Gateway). The login user gets its public half. A request may name another key in the same folder with `ssh_key`; it never carries a key.
 - `/opt/<prefix>-agent/current/bin/orbit-agent`: the agent binary in the Gateway's agent folder.
@@ -79,15 +83,18 @@ node:add bootstraps the node over one short SSH session that installs and starts
 The node needs SSH as `ssh_user` (default `root`, as on a fresh server) by that key. Pin its host key with the fingerprint that `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the node:
 
 ```sh
-J='Content-Type: application/json'; B=http://127.0.0.1:8080/api/v1
-curl -H "$J" -d '{"name":"app-dev","host":"10.0.0.12","ssh_host_fingerprint":"SHA256:...","roles":["app-dev"]}' $B/nodes
+J='Content-Type: application/json'; B=http://$ORBIT_SERVING_ADDRESS:8080/api/v1
+curl -H "$J" -d '{"name":"app-dev","host":"10.0.0.12","wireguard_ip":"10.44.0.12","ssh_host_fingerprint":"SHA256:...","roles":["app-dev"]}' $B/nodes
 ```
 
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `name` | required | Node name, one NATS subject token. |
-| `host` | required | DNS name or IP address. |
-| `ssh_host_fingerprint` | required | `SHA256:...` of the node's ed25519 host key. |
+| `wireguard_ip` | required | Unique host address inside the Gateway's WireGuard CIDR. |
+| `agent` | `true` | Set to `false` to record an operator device. |
+| `platform` | `linux` | Linux for agent nodes. Operator devices can use `linux`, `macos`, or `ipados`. |
+| `host` | required for agent nodes | The SSH host as a DNS name or IP address. Operator devices use `wireguard_ip`. |
+| `ssh_host_fingerprint` | required for agent nodes | `SHA256:...` of the node's ed25519 host key. |
 | `ssh_port` | 22 | |
 | `ssh_user` | `root` | The bootstrap user. Any other user runs the script through `sudo -n`. |
 | `ssh_key` | `gateway` | A key in `ORBIT_SSH_KEY_DIR` that `ssh_user` accepts. |

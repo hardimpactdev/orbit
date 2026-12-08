@@ -145,6 +145,41 @@ mod tests {
     }
 
     #[test]
+    fn documented_registration_examples_use_wireguard_hosts() {
+        let readme = include_str!("../../../README.md");
+        let add = include_str!("../../../docs/api/node/add.mdx");
+        let setting = |name| {
+            readme
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap()
+        };
+        let network = WireGuardNetwork::parse(setting("ORBIT_WIREGUARD_CIDR=")).unwrap();
+        assert!(network.address(setting("ORBIT_SERVING_ADDRESS=")).is_some());
+        let managed = readme
+            .lines()
+            .find_map(|line| {
+                let (_, rest) = line.split_once("-d '{\"name\":\"app-dev\"")?;
+                let (rest, _) = rest.split_once("'")?;
+                serde_json::from_str::<serde_json::Value>(&format!("{{\"name\":\"app-dev\"{rest}"))
+                    .ok()
+            })
+            .expect("managed node registration example");
+        let (_, example) = add.split_once("```json\n").unwrap();
+        let (example, _) = example.split_once("\n```").unwrap();
+        let operator: serde_json::Value = serde_json::from_str(example).unwrap();
+        for example in [&managed, &operator] {
+            assert!(
+                network
+                    .address(example["wireguard_ip"].as_str().unwrap())
+                    .is_some()
+            );
+        }
+        assert_eq!(operator["agent"], false);
+        assert_eq!(operator["platform"], "macos");
+    }
+
+    #[test]
     fn special_addresses_are_invalid_even_before_the_subnet_check() {
         for address in [
             "0.0.0.0",

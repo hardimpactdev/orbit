@@ -345,6 +345,24 @@
           }
         },
         "responses": {
+          "201": {
+            "description": "The registered operator node, created without installing an agent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Node"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "202": {
             "description": "Accepted. Returns only the running `node.add` Operation (the NATS nkey seed is delivered over SSH, never returned here).",
             "content": {

@@ -2,8 +2,14 @@
 title: "node:add"
 sidebarTitle: "node:add"
 openapi: "/openapi.json POST /api/v1/nodes"
-description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.setup, and apply its initial roles."
+description: "Register a WireGuard peer as an operator device or bootstrap a Linux node with orbit-agent."
 ---
+
+Every node needs a unique WireGuard address inside the Gateway's configured `ORBIT_WIREGUARD_CIDR`. To register an operator device, send `agent: false`. Orbit returns the node record with `201 Created`. For a managed Linux node, the Gateway starts a `node.add` Operation and returns `202 Accepted`.
+
+```json
+{"name":"studio","wireguard_ip":"10.44.0.15","agent":false,"platform":"macos"}
+```
 
 ## Behavior
 
@@ -11,8 +17,11 @@ description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.s
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.add` with the same request replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`).
 - **Request fields** (unknown fields are rejected with `422` `validation.failed`, message `"The request data is invalid."`, with per-field messages in `error.details`):
   - `name` (`string`, **required**): 1 to 63 ASCII letters, digits, `-`, or `_`. Must not already belong to a node that has checked in, holds an `active` role, has a WireGuard key, or runs a non-Linux platform (`409` `node.exists`). A Linux node that never checked in (no heartbeat, version, `seal_key`, WireGuard key, or `active` role) can be re-enrolled in place.
-  - `host` (`string`, **required**): trimmed DNS name (up to 253 characters; labels of 1 to 63 ASCII letters, digits, or `-`, not starting or ending with `-`) or IPv4/IPv6 address.
-  - `ssh_host_fingerprint` (`string`, **required**, no default): `SHA256:<base64>` (32-byte digest in unpadded base64, as `ssh-keygen -l` prints it).
+  - `wireguard_ip` (string, required). A unique host address inside `ORBIT_WIREGUARD_CIDR`. Orbit uses it to identify API and MCP calls from this node.
+  - `agent` (boolean, defaults to `true`). Set it to `false` to register an operator device. Leave roles empty and omit the SSH fields. If you send `host`, use the same address as `wireguard_ip`.
+  - `platform` (string, defaults to `linux`). Agent nodes use `linux`. Operator devices can use `linux`, `macos`, or `ipados`.
+  - `host` (`string`, required for agent nodes): trimmed DNS name (up to 253 characters; labels of 1 to 63 ASCII letters, digits, or `-`, not starting or ending with `-`) or IPv4/IPv6 address.
+  - `ssh_host_fingerprint` (`string`, required for agent nodes): `SHA256:<base64>` (32-byte digest in unpadded base64, as `ssh-keygen -l` prints it).
   - `ssh_port` (`integer`, optional, default `22`): `1` to `65535`.
   - `ssh_user` (`string`, optional, default `"root"`): 1 to 64 ASCII letters, digits, `_`, or `-`, starting with an ASCII letter or `_`.
   - `ssh_key` (`string`, optional, default `"gateway"`): name of an SSH key file in the Gateway's key folder (never a raw private key); 1 to 64 ASCII letters, digits, `_`, `-`, or `.`, not starting with `.`.
@@ -32,7 +41,7 @@ description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.s
     - `mailpit_ui_port` (`integer`, `1` to `65535`, default `8025`): Mailpit's web UI port on loopback (`127.0.0.1`); must differ from the effective `mailpit_smtp_port`.
   - `roles` (`array` of strings, optional, default `[]`): subset of `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, `ingress`. Sorted and deduplicated before saving. Incompatible role pairs (`gateway` with `app-dev`, `app-prod`, `database`, or `ingress`; `vpn` with `database`; `ingress` with `app-dev` or `database`; `app-dev` with `app-prod`) are refused with `422` (`node.role_conflict`) before the node is recorded (`websocket` may share a node with any role). `gateway`, `vpn`, and `websocket` are singleton roles: at most one node in the fleet may hold each (counting any non-`failed` role and any role on a node that has checked in; a `failed` role on a node that never checked in does not block another node), or `node:add` refuses with `422` (`node.role_conflict`, `"Role [<role>] is already assigned to node [<holder>]."`). Because `vpn` is protected from generic mutation after enrollment, assign `vpn` here during `node:add`.
 
-- **Execution**:
+- **Agent bootstrap**:
   1. Claims the per-node lock and atomically verifies in SQLite that no running node lifecycle, role, or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, or `node.converge`) holds this node name (`409 operation.target_busy`), inserts the node in SQLite (`version` starts as `null`) with each requested role set to `pending`—or, when re-enrolling a Linux node that never checked in, updates its `host` and replaces its non-active roles with the requested roles as `pending`—records the `node.add` Operation with all validated target fields in `input`, and returns HTTP `202 Accepted` containing only the Operation in `data`.
   2. Inside the background job, issues a new NATS nkey for the node (storing only its public half `nats_key` in SQLite; the seed stays in job memory and is sent only over the SSH bootstrap session's stdin) and runs one pinned, key-only SSH bootstrap session (5-minute budget). The bootstrap verifies `ssh_host_fingerprint`, creates or reuses `login_user` with passwordless sudo and the Gateway's key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if absent, writes `/etc/orbit/nats.nkey` (root, mode `0600`), `/var/lib/orbit/agent/role-settings.json` (root, mode `0600`, holding the node's `settings` object), and `/etc/orbit/agent.env` (including `ORBIT_INSTANCE_PROXY` when set), and starts `orbit-agent.service`. Only once SSH bootstrap finishes does the Gateway store `nats_key` and record the `bootstrap` phase in one transaction, so a refused bootstrap leaves the node's key untouched.
   3. Waits for the agent's first presence put (its heartbeat on `$KV.orbit_presence.<node>`) stored at or after the key's store time, until the configured wait timeout (default 600 seconds). The Gateway wakes on each presence change rather than polling. That put records `version` and the node's public X25519 `seal_key`, which every later order's params are sealed to, and sets `last_seen`.
@@ -71,10 +80,12 @@ description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.s
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `409` | `node.exists` | A node with this name already exists and has checked in, holds an `active` role, has a WireGuard key, or is not a Linux node. |
+| `409` | `node.wireguard_ip_taken` | Another node uses the WireGuard address. |
 | `409` | `operation.target_busy` | Another node lifecycle, role, or converge Operation already holds this node. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.add` request. |
 | `422` | `node.role_conflict` | Two requested roles cannot share a node (`Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `websocket`) is already assigned to another node (`Role [<role>] is already assigned to node [<holder>].`). |
 | `422` | `validation.failed` | `"The request data is invalid."` — `name`, `host`, `ssh_host_fingerprint`, SSH/port/login options, `instance_proxy`, `settings`, a role name, `Idempotency-Key`, unknown fields, or the JSON body is invalid (per-field messages in `error.details`). |
+| `502` | `node_access.revoke_failed` | Orbit could not revoke the previous identity while re-enrolling the node. Repeat the request to finish. |
 | `500` | `internal` | Internal database error. |
 
 ### Bootstrap errors
