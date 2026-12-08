@@ -21,6 +21,7 @@
 
 mod flow;
 mod node;
+mod stability;
 
 use serde::Deserialize;
 use serde_json::{Value, json};

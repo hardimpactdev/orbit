@@ -24,10 +24,11 @@ use super::super::render::{self, Names};
 use super::super::{
     AGENT_UID, APP_GID, WORKSPACE, address, as_agent, bridge_gateway, create_from_image, exec,
     fetch, git_error, incus, machine::mirror_has_first_parent, own_machine_id, pull_file,
-    push_file, snapshot, stability, start_container, wait_active,
+    push_file, snapshot, start_container, wait_active,
 };
 use super::ReleaseParams;
 use super::flow::{Inventory, Journal, Record, Releases, Unit, UnitState, short};
+use super::stability;
 
 const FLAVOR: Flavor = Flavor::Production;
 /// Each release container's identity, as Orbit's `user.orbit.release.*` keys.

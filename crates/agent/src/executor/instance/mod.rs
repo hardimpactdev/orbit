@@ -32,7 +32,6 @@ mod phases;
 mod release;
 pub mod render;
 mod source;
-mod stability;
 
 use std::collections::BTreeSet;
 use std::path::Path;

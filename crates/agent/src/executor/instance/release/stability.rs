@@ -1,11 +1,14 @@
-//! Proves that started guest units keep running (`gw:families/instance/stability.rs`). A service that exits at once
-//! while `Restart=` is set reads `active` right after its start, so one read cannot prove it. We read each unit's
+//! Proves that a production release's started units keep running (`gw:families/instance/stability.rs`) before the
+//! Operation records it as live or as the restored live. Only production uses it: there the window guards traffic that
+//! already moved. A development create or deploy checks each unit once with `systemctl is-active` and answers at once.
+//!
+//! A service that exits at once while `Restart=` is set reads `active` right after its start, so one read cannot prove it. We read each unit's
 //! `ActiveState` and `NRestarts`, wait at least [`DELAY`], and read each unit again, requiring `active` with the same
 //! `NRestarts`. Every first read comes before the second reads, so several units wait about [`DELAY`] in total.
 
 use std::time::{Duration, Instant};
 
-use super::exec;
+use super::super::exec;
 
 /// How long started units must stay `active` without restarting (`gw:families/instance/stability.rs::DELAY_MS`).
 pub const DELAY: Duration = Duration::from_secs(10);
@@ -281,5 +284,18 @@ mod tests {
             |_| panic!("no sleep"),
         )
         .unwrap();
+    }
+
+    /// A development create or deploy answers once its units read `active`: no development path waits out the window.
+    #[test]
+    fn development_instances_wait_for_no_stability_window() {
+        for (file, source) in [
+            ("machine.rs", include_str!("../machine.rs")),
+            ("phases.rs", include_str!("../phases.rs")),
+            ("mod.rs", include_str!("../mod.rs")),
+        ] {
+            assert!(!source.contains("check_units"), "{file} waits for stability");
+            assert!(!source.contains("NRestarts"), "{file} reads NRestarts");
+        }
     }
 }

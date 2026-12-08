@@ -15,8 +15,8 @@ use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
     checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
     in_workspace, incus, mail, mail_path, mark_checkout, mirror, own_machine_id, parse, project,
-    pull_file, push_file, remote_head, snapshot, stability, start_container, valid_branch,
-    valid_seed, wait_active, wait_port, write_env,
+    pull_file, push_file, remote_head, snapshot, start_container, valid_branch, valid_seed,
+    wait_active, wait_port, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
@@ -1156,8 +1156,6 @@ impl Machine for Container<'_> {
         if self.web.is_some() {
             wait_port(project, name, render::WEB_PORT)?;
         }
-        stability::check_units(project, name, &units)
-            .map_err(|e| format!("deployment.processes_inactive: {e}"))?;
         self.units.clone_from(&units);
         Ok(json!({"units": units, "processes": processes}))
     }
