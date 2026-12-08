@@ -206,25 +206,45 @@ fn peer_set_password(container: &str, verifier: &str) -> Result<(), String> {
 /// on `address` and, when the node has it, the Instance bridge's address. Answers the addresses
 /// and reported server version, never the password.
 ///
-/// A server that runs and answers is recorded active on the node ([`database::update_active`]); one whose create failed
-/// is not, so the database role never starts its container again.
+/// A server that runs and answers is recorded active on the node ([`database::update_active`]). A first create that
+/// fails is not, so the database role never starts its container, and the bridge ufw rule its create opened goes: its
+/// port may belong to another host service. The Gateway rebinds an active server with this action too; when that fails
+/// the server stays active on the node, as it does in the Gateway's record, so it stays watched and reachable.
 pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let out = create_server(ctx, params);
     let Some(slug) = params["slug"].as_str().filter(|s| valid_slug(s)) else {
         return out;
     };
-    let live = out.is_ok();
-    let recorded = database::update_active(&database::active_servers_file(&ctx.roles), |active| {
-        if live {
-            active.insert(slug.to_owned());
-        } else {
-            active.remove(slug);
-        }
-    });
-    // The create's own failure names the cause; a failure to record comes second.
+    let (recorded, close) = record_create(
+        &database::active_servers_file(&ctx.roles),
+        slug,
+        out.is_ok(),
+    );
+    let closed = if close {
+        database::revoke_server_ufw(&ctx.roles, slug, "ufw").map(drop)
+    } else {
+        Ok(())
+    };
+    // The create's own failure names the cause; a failure to record or close comes second.
     let out = out?;
     recorded?;
+    closed?;
     Ok(out)
+}
+
+/// Records a `database_server.create` of `slug` in the active servers file `path`: a live server is in; a failed one
+/// stays as it was, active when an earlier create made it live (a rebind). Answers the record's result and whether the
+/// server's bridge rule should close: a failed create of a server that is not active.
+fn record_create(path: &str, slug: &str, live: bool) -> (Result<(), String>, bool) {
+    let mut active_before = false;
+    let recorded = database::update_active(path, |active| {
+        active_before = active.contains(slug);
+        if live {
+            active.insert(slug.to_owned());
+        }
+    });
+    let close = !live && recorded.is_ok() && !active_before;
+    (recorded, close)
 }
 
 fn create_server(ctx: &Context, params: &Value) -> Result<Value, String> {
@@ -1290,6 +1310,37 @@ pub(super) mod pg_test {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed rebind keeps an active server watched and its bridge rule open; a failed first create is not recorded
+    /// and its rule closes.
+    #[test]
+    fn a_failed_create_keeps_an_active_server_and_closes_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database-servers.json");
+        let path = path.to_str().unwrap();
+
+        let (recorded, close) = record_create(path, "main", true);
+        recorded.unwrap();
+        assert!(!close);
+
+        // The Gateway rebinds `main`, and the create fails.
+        let (recorded, close) = record_create(path, "main", false);
+        recorded.unwrap();
+        assert!(!close, "an active server keeps its rule");
+        assert_eq!(
+            database::read_active(path).unwrap(),
+            Some(["main".to_owned()].into())
+        );
+
+        // A new server's create fails: its port may belong to another host service.
+        let (recorded, close) = record_create(path, "broken", false);
+        recorded.unwrap();
+        assert!(close, "a failed new server's rule closes");
+        assert_eq!(
+            database::read_active(path).unwrap(),
+            Some(["main".to_owned()].into())
+        );
+    }
 
     #[test]
     fn user_create_reads_the_shared_privilege_rule() {

@@ -45,7 +45,7 @@ sequenceDiagram
     G->>A: Order database_server.create<br/>&lt;op&gt;.database-server.create.0 on orbit.agent.{node}.orders
     %%> What it does:
     %%> - publishes a sealed JetStream order with `driver`, `slug`, `tag`, `port`, private `address`, and admin `password` (plus `default_open` and recorded ACL `users` for `redis`) on `orbit.agent.{node}.orders` (15 min timeout)
-    %%> - `orbit-agent` ensures the engine's ufw bridge rule when the Instance bridge is present
+    %%> - `orbit-agent` ensures the server's ufw bridge rule when the Instance bridge is present, and closes it again when the create fails
     alt Valkey (redis)
       A->>PG: Pull image, volume, write /data/users.acl and start<br/>valkey/valkey:8.1 · orbit-<slug>-data · 0600 hashes
       %%> What it does:

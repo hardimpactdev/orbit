@@ -324,24 +324,36 @@ pub fn revoke_server_ufw(s: &Settings, slug: &str, ufw: &str) -> Result<bool, St
     instances::revoke(&instances::bridge(s), &ufw_tag_for(slug), ufw)
 }
 
-/// Converges per-server ufw bridge rules for every recorded server on the node, then migrates away
-/// the old driver-only rules (`database`, `database-mysql`, `database-valkey`).
+/// Converges the per-server ufw bridge rules to the Gateway's records, then migrates away the old driver-only rules
+/// (`database`, `database-mysql`, `database-valkey`). `servers` is every server the Gateway records on the node, with
+/// its port and status; `active` is the node's active servers after [`sync_active`].
+///
+/// A server that `active` names gets its rule: only a server that runs and answers is reachable from Instances. A
+/// pending server that `active` does not name keeps what it has, since its create still runs and admits its own rule.
+/// Every other per-server rule goes: a server whose create failed (its port may belong to another host service) and a
+/// server the Gateway does not record.
 pub fn converge_servers_ufw(
     s: &Settings,
     gateway: &str,
-    servers: &[(&str, u16)],
+    servers: &[(&str, u16, Recorded)],
+    active: &BTreeSet<String>,
     ufw: &str,
 ) -> Result<bool, String> {
     let bridge = instances::bridge(s);
     let rules: Vec<(String, Vec<String>)> = servers
         .iter()
-        .map(|&(slug, port)| ufw_rule_for(s, gateway, slug, port))
+        .filter(|(slug, _, _)| active.contains(*slug))
+        .map(|&(slug, port, _)| ufw_rule_for(s, gateway, slug, port))
         .collect();
-    let mut changed = if rules.is_empty() {
-        false
-    } else {
-        instances::admit(&bridge, rules, ufw)?
-    };
+    let keep: BTreeSet<&str> = servers
+        .iter()
+        .filter(|(slug, _, recorded)| active.contains(*slug) || *recorded == Recorded::Pending)
+        .map(|(slug, _, _)| *slug)
+        .collect();
+    let mut changed = instances::revoke_prefix_except(&bridge, SERVER_UFW_TAG_PREFIX, &keep, ufw)?;
+    if !rules.is_empty() && instances::admit(&bridge, rules, ufw)? {
+        changed = true;
+    }
     for &legacy in LEGACY_UFW_TAGS {
         if instances::revoke(&bridge, legacy, ufw)? {
             changed = true;
@@ -1328,12 +1340,12 @@ mod tests {
         assert!(vk.image.starts_with("valkey/valkey@sha256:"));
     }
 
-    #[test]
-    fn per_server_ufw_rules_do_not_overwrite_each_other_and_migrate_legacy_driver_rules() {
+    /// A fake `ufw` in `dir` that keeps its rules in `dir/rules`, one `ufw allow ... comment '<c>'` line each, and
+    /// answers as an active ufw.
+    fn fake_ufw(dir: &Path) -> String {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let ufw_path = dir.path().join("ufw");
+        let ufw_path = dir.join("ufw");
         let script = format!(
             r#"#!/bin/sh
 d={}
@@ -1358,11 +1370,68 @@ allow*)
   echo "$out" >> "$d/rules" ;;
 esac
 "#,
-            dir.path().display()
+            dir.display()
         );
         std::fs::write(&ufw_path, script).unwrap();
         std::fs::set_permissions(&ufw_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let ufw = ufw_path.to_str().unwrap();
+        ufw_path.to_str().unwrap().to_owned()
+    }
+
+    /// Only a server the node runs is reachable from Instances: a failed server's port may belong to another host
+    /// service. A pending server whose create still runs keeps what its create admitted.
+    #[test]
+    fn converge_opens_the_bridge_only_for_active_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ufw = fake_ufw(dir.path());
+        let s = settings("orbit");
+        let rules_file = dir.path().join("rules");
+        // A failed server's rule from its create, a creating server's rule, and one of a server the Gateway forgot.
+        std::fs::write(
+            &rules_file,
+            "\
+ufw allow in on orbitinst0 to 10.253.0.1 port 5433 proto tcp comment 'orbitinst0-database-server-broken'
+ufw allow in on orbitinst0 to 10.253.0.1 port 5434 proto tcp comment 'orbitinst0-database-server-creating'
+ufw allow in on orbitinst0 to 10.253.0.1 port 5435 proto tcp comment 'orbitinst0-database-server-gone'
+ufw allow in on orbitinst0 to 10.253.0.1 port 8443 proto tcp comment 'orbitinst0-websocket'
+",
+        )
+        .unwrap();
+        let active: BTreeSet<String> = ["main".to_owned()].into();
+        assert!(
+            converge_servers_ufw(
+                &s,
+                "10.253.0.1",
+                &[
+                    ("main", 5432, Recorded::Active),
+                    ("broken", 5433, Recorded::Inactive),
+                    ("creating", 5434, Recorded::Pending),
+                    ("idle", 5436, Recorded::Pending),
+                ],
+                &active,
+                &ufw,
+            )
+            .unwrap()
+        );
+        let rules = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(
+            rules.contains("port 5432 proto tcp comment 'orbitinst0-database-server-main'"),
+            "{rules}"
+        );
+        assert!(!rules.contains("database-server-broken"), "{rules}");
+        assert!(!rules.contains("database-server-gone"), "{rules}");
+        assert!(
+            rules.contains("comment 'orbitinst0-database-server-creating'"),
+            "{rules}"
+        );
+        assert!(!rules.contains("database-server-idle"), "{rules}");
+        assert!(rules.contains("comment 'orbitinst0-websocket'"), "{rules}");
+    }
+
+    #[test]
+    fn per_server_ufw_rules_do_not_overwrite_each_other_and_migrate_legacy_driver_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let ufw = fake_ufw(dir.path());
+        let ufw = ufw.as_str();
 
         let s = settings("orbit");
         let rules_file = dir.path().join("rules");
@@ -1400,12 +1469,18 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
         assert!(!after_admit.contains("comment 'orbitinst0-database'\n"));
         assert!(after_admit.contains("comment 'orbitinst0-database-mysql'\n"));
 
-        // Converge keeps all recorded servers (including custom ports) and migrates remaining legacy driver rules.
+        // Converge keeps all active servers (including custom ports) and migrates remaining legacy driver rules.
+        let all_active: BTreeSet<String> = ["pg-a", "pg-b", "mysql"].map(String::from).into();
         assert!(
             converge_servers_ufw(
                 &s,
                 "10.253.0.1",
-                &[("pg-a", 5432), ("pg-b", 5433), ("mysql", 3307)],
+                &[
+                    ("pg-a", 5432, Recorded::Active),
+                    ("pg-b", 5433, Recorded::Active),
+                    ("mysql", 3307, Recorded::Active),
+                ],
+                &all_active,
                 ufw,
             )
             .unwrap()

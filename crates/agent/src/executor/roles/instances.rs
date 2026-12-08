@@ -1590,6 +1590,20 @@ pub fn revoke_prefix(bridge: &str, prefix: &str, ufw: &str) -> Result<bool, Stri
     revoke_matching(ufw, |c| c.starts_with(&full))
 }
 
+/// Removes every ufw rule whose comment is `<bridge>-<prefix><name>` for a `name` that `keep` does not hold.
+pub fn revoke_prefix_except(
+    bridge: &str,
+    prefix: &str,
+    keep: &BTreeSet<&str>,
+    ufw: &str,
+) -> Result<bool, String> {
+    let full = format!("{bridge}-{prefix}");
+    revoke_matching(ufw, |c| {
+        c.strip_prefix(&full)
+            .is_some_and(|name| !keep.contains(name))
+    })
+}
+
 /// Revokes `<bridge>-<what>` only if its added rule targets `port` (used to migrate a legacy
 /// driver-only database rule when creating a server on that same port without clobbering another
 /// server on a different port).
