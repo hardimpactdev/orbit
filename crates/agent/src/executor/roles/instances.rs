@@ -1535,6 +1535,24 @@ pub fn admit<S: AsRef<str>>(
     Ok(changed)
 }
 
+/// The comments of the rules `ufw show added` lists, on a node whose ufw is active; `None` when ufw is absent or not
+/// active, as [`admit`] then adds no rule.
+pub fn active_comments(ufw: &str) -> Result<Option<BTreeSet<String>>, String> {
+    let Ok(Some(status)) = run_ufw(ufw, &["status"]) else {
+        return Ok(None);
+    };
+    if !status.lines().any(|l| l.trim() == "Status: active") {
+        return Ok(None);
+    }
+    Ok(run_ufw(ufw, &["show", "added"])?.map(|added| {
+        added
+            .lines()
+            .filter_map(added_line_comment)
+            .map(str::to_owned)
+            .collect()
+    }))
+}
+
 /// Removes every ufw rule whose comment satisfies `matches`. Works when ufw is active
 /// (`status numbered` + `--force delete <n>`, highest first) and when ufw is inactive
 /// (`show added` + `--force delete <spec>`), and returns `Ok(false)` when ufw is absent.

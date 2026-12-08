@@ -12,7 +12,8 @@
 //!
 //! `database_servers` is every database server the Gateway records on the node, with its status. The agent first makes
 //! its list of active servers match it ([`roles::database::sync_active`]); only those servers' containers are watched
-//! and started again, and only they get a bridge ufw rule ([`roles::database::converge_servers_ufw`]).
+//! and started again, and only they get a bridge ufw rule ([`roles::database::converge_servers_ufw`]). A server that
+//! is active by the time the rules converge, or whose create runs then, keeps its rule.
 
 use std::time::Instant;
 
@@ -162,9 +163,13 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
                 )
             })
             .collect();
-        let active = roles::database::read_active(&roles::database::active_servers_file(&s))?
-            .unwrap_or_default();
-        roles::database::converge_servers_ufw(&s, &gateway.to_string(), &recorded, &active, "ufw")?;
+        roles::database::converge_servers_ufw(
+            &s,
+            &gateway.to_string(),
+            &recorded,
+            &roles::database::active_servers_file(&s),
+            "ufw",
+        )?;
     }
     let state = observe(&s, &ctx.node, &ctx.session_key);
     Ok(json!({"roles": outcomes, "state": state}))

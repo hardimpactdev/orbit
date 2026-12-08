@@ -326,29 +326,44 @@ pub fn revoke_server_ufw(s: &Settings, slug: &str, ufw: &str) -> Result<bool, St
 
 /// Converges the per-server ufw bridge rules to the Gateway's records, then migrates away the old driver-only rules
 /// (`database`, `database-mysql`, `database-valkey`). `servers` is every server the Gateway records on the node, with
-/// its port and status; `active` is the node's active servers after [`sync_active`].
+/// its port and status, as the converge read them at its start; `active` is the node's active servers file
+/// ([`active_servers_file`]).
 ///
-/// A server that `active` names gets its rule: only a server that runs and answers is reachable from Instances. A
-/// pending server that `active` does not name keeps what it has, since its create still runs and admits its own rule.
-/// Every other per-server rule goes: a server whose create failed (its port may belong to another host service) and a
-/// server the Gateway does not record.
+/// A server in the snapshot that the active list names gets its rule: only a server that runs and answers is
+/// reachable from Instances. The rule of a server stays when the active list names it now, when the snapshot records
+/// it pending, or when its create runs ([`begin_create`]): a create that finished or started during a long converge
+/// is not in the snapshot, and its create admits its own rule. Every other per-server rule goes: a server whose create
+/// failed (its port may belong to another host service) and a server the Gateway does not record.
+///
+/// The active list and the running creates are read, and the rules revoked, under the active list's lock, which a
+/// create takes once it holds its own lock and a create and a destroy take to record their outcome. So a create
+/// either shows as running or admits its rule after the revoke.
 pub fn converge_servers_ufw(
     s: &Settings,
     gateway: &str,
     servers: &[(&str, u16, Recorded)],
-    active: &BTreeSet<String>,
+    active: &str,
     ufw: &str,
 ) -> Result<bool, String> {
+    let _lock = lock_active(active)?;
+    let live = read_active(active)?.unwrap_or_default();
+    let creating = creating(active)?;
     let bridge = instances::bridge(s);
     let rules: Vec<(String, Vec<String>)> = servers
         .iter()
-        .filter(|(slug, _, _)| active.contains(*slug))
+        .filter(|(slug, _, _)| live.contains(*slug))
         .map(|&(slug, port, _)| ufw_rule_for(s, gateway, slug, port))
         .collect();
-    let keep: BTreeSet<&str> = servers
+    let keep: BTreeSet<&str> = live
         .iter()
-        .filter(|(slug, _, recorded)| active.contains(*slug) || *recorded == Recorded::Pending)
-        .map(|(slug, _, _)| *slug)
+        .chain(&creating)
+        .map(String::as_str)
+        .chain(
+            servers
+                .iter()
+                .filter(|(_, _, recorded)| *recorded == Recorded::Pending)
+                .map(|(slug, _, _)| *slug),
+        )
         .collect();
     let mut changed = instances::revoke_prefix_except(&bridge, SERVER_UFW_TAG_PREFIX, &keep, ufw)?;
     if !rules.is_empty() && instances::admit(&bridge, rules, ufw)? {
@@ -360,6 +375,37 @@ pub fn converge_servers_ufw(
         }
     }
     Ok(changed)
+}
+
+/// The active servers among `active` whose bridge rule ufw lacks, on a node whose Instance bridge exists and whose ufw
+/// is active; [`converge_servers_ufw`] adds them again. Empty where no rule is needed.
+pub fn servers_without_bridge_rule(
+    prefix: &str,
+    active: &BTreeSet<String>,
+    ufw: &str,
+) -> Result<BTreeSet<String>, String> {
+    let bridge = instances::bridge_for_prefix(prefix);
+    if active.is_empty() || super::access::bridge_gateway_for(&bridge)?.is_none() {
+        return Ok(BTreeSet::new());
+    }
+    missing_bridge_rules(&bridge, active, ufw)
+}
+
+/// The servers among `active` whose rule `<bridge>-database-server-<slug>` ufw lacks; empty when ufw is absent or
+/// inactive, as [`instances::admit`] then adds none.
+fn missing_bridge_rules(
+    bridge: &str,
+    active: &BTreeSet<String>,
+    ufw: &str,
+) -> Result<BTreeSet<String>, String> {
+    let Some(comments) = instances::active_comments(ufw)? else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(active
+        .iter()
+        .filter(|slug| !comments.contains(&format!("{bridge}-{}", ufw_tag_for(slug))))
+        .cloned()
+        .collect())
 }
 
 /// The kernel setting that lets Docker publish a server on an address the node does not hold yet.
@@ -436,18 +482,23 @@ pub fn read_active(path: &str) -> Result<Option<BTreeSet<String>>, String> {
     }
 }
 
-/// Changes the active servers [`active_servers_file`] names under its own lock, so a converge and a server action do
-/// not lose each other's change. A missing file starts empty. The file is replaced whole.
-pub fn update_active(path: &str, change: impl FnOnce(&mut BTreeSet<String>)) -> Result<(), String> {
+/// Takes the lock of the active servers file `path`, which every change of the list and [`converge_servers_ufw`] hold.
+fn lock_active(path: &str) -> Result<orbit_host::FileLock, String> {
     if let Some(folder) = Path::new(path).parent() {
         std::fs::create_dir_all(folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
     }
-    let _lock = orbit_host::lock_exclusive(
+    orbit_host::lock_exclusive(
         &orbit_host::NodeSystem::new(),
         &format!("{path}.lock"),
         orbit_host::LOCK_WAIT,
     )
-    .map_err(|f| format!("{}: {}", f.code, f.detail))?;
+    .map_err(|f| format!("{}: {}", f.code, f.detail))
+}
+
+/// Changes the active servers [`active_servers_file`] names under its own lock, so a converge and a server action do
+/// not lose each other's change. A missing file starts empty. The file is replaced whole.
+pub fn update_active(path: &str, change: impl FnOnce(&mut BTreeSet<String>)) -> Result<(), String> {
+    let _lock = lock_active(path)?;
     let before = read_active(path)?;
     let mut active = before.clone().unwrap_or_default();
     change(&mut active);
@@ -458,6 +509,56 @@ pub fn update_active(path: &str, change: impl FnOnce(&mut BTreeSet<String>)) -> 
     let bytes = serde_json::to_vec(&active).map_err(|e| e.to_string())?;
     std::fs::write(&staged, bytes).map_err(|e| format!("write {staged}: {e}"))?;
     std::fs::rename(&staged, path).map_err(|e| format!("rename {staged}: {e}"))
+}
+
+/// The folder of the locks that running server creates hold, next to the active servers file `path`.
+fn creates_dir(path: &str) -> String {
+    format!("{path}.creating")
+}
+
+/// Marks a `database_server.create` of `slug` as running until the returned lock drops, so [`converge_servers_ufw`]
+/// keeps the bridge rule the create admits. The lock is a `flock`, so a create that dies leaves no mark.
+///
+/// The create takes its own lock first and then passes through the active list's lock: a converge that holds the
+/// active list's lock either sees the create's lock, or the create admits its rule only after the converge revoked.
+pub fn begin_create(path: &str, slug: &str) -> Result<orbit_host::FileLock, String> {
+    let dir = creates_dir(path);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {dir}: {e}"))?;
+    let lock = orbit_host::lock_exclusive(
+        &orbit_host::NodeSystem::new(),
+        &format!("{dir}/{slug}.lock"),
+        orbit_host::LOCK_WAIT,
+    )
+    .map_err(|f| format!("{}: {}", f.code, f.detail))?;
+    drop(lock_active(path)?);
+    Ok(lock)
+}
+
+/// The servers whose create runs ([`begin_create`]): each lock in [`creates_dir`] that another holder keeps.
+fn creating(path: &str) -> Result<BTreeSet<String>, String> {
+    let dir = creates_dir(path);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(format!("read {dir}: {e}")),
+    };
+    let mut running = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read {dir}: {e}"))?;
+        let name = entry.file_name();
+        let Some(slug) = name.to_str().and_then(|n| n.strip_suffix(".lock")) else {
+            continue;
+        };
+        let lock = format!("{dir}/{slug}.lock");
+        match orbit_host::lock_exclusive(&orbit_host::NodeSystem::new(), &lock, Duration::ZERO) {
+            Ok(_free) => {}
+            Err(f) if f.code == "host.lock_busy" => {
+                running.insert(slug.to_owned());
+            }
+            Err(f) => return Err(format!("{}: {}", f.code, f.detail)),
+        }
+    }
+    Ok(running)
 }
 
 /// What `node.converge` learns of each server the Gateway records on the node: its slug and whether the Gateway
@@ -1396,7 +1497,12 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 8443 proto tcp comment 'orbitinst0
 ",
         )
         .unwrap();
-        let active: BTreeSet<String> = ["main".to_owned()].into();
+        let active = dir.path().join("database-servers.json");
+        let active = active.to_str().unwrap();
+        update_active(active, |a| {
+            a.insert("main".into());
+        })
+        .unwrap();
         assert!(
             converge_servers_ufw(
                 &s,
@@ -1407,7 +1513,7 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 8443 proto tcp comment 'orbitinst0
                     ("creating", 5434, Recorded::Pending),
                     ("idle", 5436, Recorded::Pending),
                 ],
-                &active,
+                active,
                 &ufw,
             )
             .unwrap()
@@ -1425,6 +1531,90 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 8443 proto tcp comment 'orbitinst0
         );
         assert!(!rules.contains("database-server-idle"), "{rules}");
         assert!(rules.contains("comment 'orbitinst0-websocket'"), "{rules}");
+    }
+
+    /// A long `node.converge` read the Gateway's servers at its start. A create that finished since is active but not
+    /// in that snapshot, and a create that runs now has opened its rule: both rules stay. A failed server's rule goes.
+    #[test]
+    fn converge_keeps_the_rules_of_creates_that_finished_or_run_during_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ufw = fake_ufw(dir.path());
+        let s = settings("orbit");
+        let rules_file = dir.path().join("rules");
+        std::fs::write(
+            &rules_file,
+            "\
+ufw allow in on orbitinst0 to 10.253.0.1 port 5432 proto tcp comment 'orbitinst0-database-server-main'
+ufw allow in on orbitinst0 to 10.253.0.1 port 5433 proto tcp comment 'orbitinst0-database-server-broken'
+ufw allow in on orbitinst0 to 10.253.0.1 port 5434 proto tcp comment 'orbitinst0-database-server-finished'
+ufw allow in on orbitinst0 to 10.253.0.1 port 5435 proto tcp comment 'orbitinst0-database-server-running'
+",
+        )
+        .unwrap();
+        let active = dir.path().join("database-servers.json");
+        let active = active.to_str().unwrap();
+        update_active(active, |a| {
+            a.insert("main".into());
+        })
+        .unwrap();
+        let snapshot = [
+            ("main", 5432, Recorded::Active),
+            ("broken", 5433, Recorded::Inactive),
+        ];
+
+        // `finished` became active after the snapshot; `running` is still being created.
+        drop(begin_create(active, "finished").unwrap());
+        update_active(active, |a| {
+            a.insert("finished".into());
+        })
+        .unwrap();
+        let running = begin_create(active, "running").unwrap();
+
+        converge_servers_ufw(&s, "10.253.0.1", &snapshot, active, &ufw).unwrap();
+        let rules = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(
+            rules.contains("comment 'orbitinst0-database-server-main'"),
+            "{rules}"
+        );
+        assert!(
+            rules.contains("comment 'orbitinst0-database-server-finished'"),
+            "{rules}"
+        );
+        assert!(
+            rules.contains("comment 'orbitinst0-database-server-running'"),
+            "{rules}"
+        );
+        assert!(!rules.contains("database-server-broken"), "{rules}");
+
+        // The create of `running` fails and ends without recording it active: the next converge closes its rule.
+        drop(running);
+        converge_servers_ufw(&s, "10.253.0.1", &snapshot, active, &ufw).unwrap();
+        let rules = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(!rules.contains("database-server-running"), "{rules}");
+        assert!(
+            rules.contains("comment 'orbitinst0-database-server-finished'"),
+            "{rules}"
+        );
+    }
+
+    /// An active server whose bridge rule is gone is named, so drift makes `node.converge` add it again.
+    #[test]
+    fn an_active_server_without_its_bridge_rule_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let ufw = fake_ufw(dir.path());
+        std::fs::write(
+            dir.path().join("rules"),
+            "ufw allow in on orbitinst0 to 10.253.0.1 port 5432 proto tcp comment 'orbitinst0-database-server-main'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            missing_bridge_rules("orbitinst0", &slugs(&["main", "vk"]), &ufw),
+            Ok(slugs(&["vk"]))
+        );
+        assert_eq!(
+            missing_bridge_rules("orbitinst0", &slugs(&["main"]), &ufw),
+            Ok(BTreeSet::new())
+        );
     }
 
     #[test]
@@ -1470,7 +1660,12 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
         assert!(after_admit.contains("comment 'orbitinst0-database-mysql'\n"));
 
         // Converge keeps all active servers (including custom ports) and migrates remaining legacy driver rules.
-        let all_active: BTreeSet<String> = ["pg-a", "pg-b", "mysql"].map(String::from).into();
+        let all_active = dir.path().join("database-servers.json");
+        let all_active = all_active.to_str().unwrap();
+        update_active(all_active, |a| {
+            a.extend(["pg-a", "pg-b", "mysql"].map(String::from))
+        })
+        .unwrap();
         assert!(
             converge_servers_ufw(
                 &s,
@@ -1480,7 +1675,7 @@ ufw allow in on orbitinst0 to 10.253.0.1 port 6379 proto tcp comment 'orbitinst0
                     ("pg-b", 5433, Recorded::Active),
                     ("mysql", 3307, Recorded::Active),
                 ],
-                &all_active,
+                all_active,
                 ufw,
             )
             .unwrap()

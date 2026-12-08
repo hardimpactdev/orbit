@@ -210,16 +210,17 @@ fn peer_set_password(container: &str, verifier: &str) -> Result<(), String> {
 /// fails is not, so the database role never starts its container, and the bridge ufw rule its create opened goes: its
 /// port may belong to another host service. The Gateway rebinds an active server with this action too; when that fails
 /// the server stays active on the node, as it does in the Gateway's record, so it stays watched and reachable.
+///
+/// The create holds its running mark ([`database::begin_create`]) from before it admits the rule until it recorded its
+/// outcome, so a `node.converge` that runs meanwhile keeps the rule.
 pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let out = create_server(ctx, params);
     let Some(slug) = params["slug"].as_str().filter(|s| valid_slug(s)) else {
-        return out;
+        return create_server(ctx, params);
     };
-    let (recorded, close) = record_create(
-        &database::active_servers_file(&ctx.roles),
-        slug,
-        out.is_ok(),
-    );
+    let path = database::active_servers_file(&ctx.roles);
+    let _running = database::begin_create(&path, slug)?;
+    let out = create_server(ctx, params);
+    let (recorded, close) = record_create(&path, slug, out.is_ok());
     let closed = if close {
         database::revoke_server_ufw(&ctx.roles, slug, "ufw").map(drop)
     } else {
