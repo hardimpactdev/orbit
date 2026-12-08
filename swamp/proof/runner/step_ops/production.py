@@ -551,31 +551,53 @@ def prod_release_facts(run, args):
     return failures
 
 
+CAPACITY_FAULT_FILE = '/dev/shm/proof-capacity-fault'
+
+
+def capacity_fault_bytes(mem_available):
+    """Memory the live release must really hold so a deploy needs more than app-prod has left.
+
+    A deploy needs twice what a release holds plus 1 GiB, out of what the node has left once live holds its share:
+    2h + 1 GiB > available - h when h > (available - 1 GiB) / 3. A third of what is available plus 2 GiB clears it.
+    """
+    return mem_available // 3 + 2 * 1024 ** 3
+
+
 @registry.step(
     'prod_capacity_fault',
     ('setup', 'act', 'expect'),
     {'instance_id', 'live_commit'},
-    {'on', 'action', 'memory_limit'},
+    {'on', 'action'},
     lock='global',
     names_node=True,
 )
 def prod_capacity_fault(run, args):
-    """Plant or clear a realistic RAM capacity constraint on the live release container (`limits.memory`)."""
+    """Make the live release really hold memory (a tmpfs file in its /dev/shm), or free it again.
+
+    The Gateway's capacity check counts what release containers hold, not their configured limits, so the fault is
+    real resident memory, sized from app-prod's MemAvailable.
+    """
     node = str(args.get('on', 'app-prod'))
     inst_id = str(args['instance_id'])
     cname = f"instance-{inst_id}-{_short(args['live_commit'])}"
-    action = str(args.get('action', 'plant'))
-    if action == 'restore':
-        done = run.fleet.sh(node, shlex.join(['incus', 'config', 'unset', '--project', RELEASES_PROJECT, cname, 'limits.memory']), timeout=30)
-        if done.returncode != 0 and 'not set' not in done.stderr.lower():
+    remove = shlex.join(['incus', 'exec', '--project', RELEASES_PROJECT, cname, '--', 'rm', '-f', CAPACITY_FAULT_FILE])
+    if str(args.get('action', 'plant')) == 'restore':
+        done = run.fleet.sh(node, remove, timeout=60)
+        if done.returncode != 0:
             return [f'prod_capacity_fault restore {cname}: {done.stderr.strip()[-200:]}']
         return []
-    limit = str(args.get('memory_limit', '64GiB'))
-    done = run.fleet.sh(node, shlex.join(['incus', 'config', 'set', '--project', RELEASES_PROJECT, cname, f'limits.memory={limit}']), timeout=30)
+    done = run.fleet.sh(node, "awk '/^MemAvailable:/ { print $2 * 1024 }' /proc/meminfo", timeout=30)
+    try:
+        hold = capacity_fault_bytes(int(done.stdout.strip()))
+    except ValueError:
+        return [f'prod_capacity_fault {node}: cannot read MemAvailable: {done.stderr.strip()[-200:]}']
+    mib = hold // 1024 ** 2
+    fill = shlex.join(['incus', 'exec', '--project', RELEASES_PROJECT, cname, '--',
+                       'dd', 'if=/dev/zero', f'of={CAPACITY_FAULT_FILE}', 'bs=1M', f'count={mib}', 'status=none'])
+    run.background.append(fleet_module.Background(run.fleet, node, remove + ' 2>/dev/null || true'))
+    done = run.fleet.sh(node, fill, timeout=600)
     if done.returncode != 0:
-        return [f'prod_capacity_fault plant {cname}: {done.stderr.strip()[-200:]}']
-    restore_cmd = shlex.join(['incus', 'config', 'unset', '--project', RELEASES_PROJECT, cname, 'limits.memory']) + ' 2>/dev/null || true'
-    run.background.append(fleet_module.Background(run.fleet, node, restore_cmd))
+        return [f'prod_capacity_fault plant {cname} ({mib} MiB): {done.stderr.strip()[-200:]}']
     return []
 
 

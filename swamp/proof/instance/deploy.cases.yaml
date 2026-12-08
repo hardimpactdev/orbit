@@ -181,7 +181,6 @@ cases:
           on: app-prod
           instance_id: "${prod_id}"
           live_commit: "${cand.commit0}"
-          memory_limit: 64GiB
     act:
       - api:
           method: POST

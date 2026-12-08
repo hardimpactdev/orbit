@@ -194,5 +194,15 @@ class ProductionStepsTest(unittest.TestCase):
             self.assertEqual(run.names['live_sha'], 'a' * 40)
 
 
+class CapacityFaultTest(unittest.TestCase):
+    def test_held_memory_makes_a_deploy_need_more_than_is_left(self):
+        from step_ops import production
+        gib = 1024 ** 3
+        for available in (4 * gib, 25 * gib, 60 * gib):
+            held = production.capacity_fault_bytes(available)
+            self.assertGreater(2 * held + gib, available - held)
+            self.assertLess(held, available)
+
 if __name__ == '__main__':
     unittest.main()
+
