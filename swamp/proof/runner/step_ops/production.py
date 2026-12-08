@@ -295,7 +295,7 @@ def prod_candidate_fixture(run, args):
         },
     })
     if created['status'] not in (200, 201):
-        return [f"prod_candidate_fixture project {slug}: HTTP {created['status']} {steps.redacted(created.get('body'), run.fleet)}"]
+        return [f"prod_candidate_fixture project {slug}: HTTP {created['status']} {steps.redacted(created.get('body'))}"]
     pdata = (created.get('body') or {}).get('data') or {}
     run.background.append(ProjectCleanup(run.fleet, pdata.get('slug', slug)))
 
@@ -309,7 +309,7 @@ def prod_candidate_fixture(run, args):
         'seconds': timeout,
     }, timeout=30)
     if reply['status'] != 202:
-        return [f"prod_candidate_fixture instance:create {slug}: HTTP {reply['status']} {steps.redacted(reply.get('body'), run.fleet)}"]
+        return [f"prod_candidate_fixture instance:create {slug}: HTTP {reply['status']} {steps.redacted(reply.get('body'))}"]
     op = reply.get('operation') or {}
     if op.get('status') != 'succeeded':
         return [f"prod_candidate_fixture instance.create {slug}: {op.get('status')} ({op.get('error') or reply.get('operation_error')})"]
@@ -733,5 +733,5 @@ def prod_app_step(run, args):
         })
         want = (200, 201)
     if reply['status'] not in want:
-        return [f"prod_app_step {mode}: HTTP {reply['status']} {steps.redacted(reply.get('body'), run.fleet)}"]
+        return [f"prod_app_step {mode}: HTTP {reply['status']} {steps.redacted(reply.get('body'))}"]
     return []

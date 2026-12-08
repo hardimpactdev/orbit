@@ -45,7 +45,6 @@ cases:
           method: POST
           path: "instances/${inst.id}/sleep"
           as: app-prod
-          token: none
           expect: {status: 403, code: node_access.required, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}

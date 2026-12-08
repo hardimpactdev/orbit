@@ -5,7 +5,7 @@
 command: github:token
 chart: github/token
 target: gateway
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 1
 
@@ -28,18 +28,19 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: unauthenticated-refused
+  - id: access-required
     batch: fresh-fleet
     read_only: true
     covers: [auth, refused]
-    summary: GET /api/v1/github/token without valid caller authentication returns 401/403 and exposes no token.
+    summary: GET /api/v1/github/token from app-prod without a Gateway grant returns 403 node_access.required and exposes no token.
     act:
       - api:
           method: GET
           path: github/token
-          token: none
+          as: app-prod
           expect:
-            status: [401, 403]
+            status: 403
+            code: node_access.required
             request: none
             json:
               - {path: data.token, absent: true}

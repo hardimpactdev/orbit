@@ -4,13 +4,11 @@ Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/runner
 tools/swamp-proof-guest/api_call.py, adapted to Orbit Omega's Gateway -> NATS -> agent inner fleet
 inside an Omega fan-out clone (gateway 10.232.2.11, app-dev 10.232.2.12, app-prod 10.232.2.13).
 
-Secrets (ORBIT_TOKEN and response tokens) are never passed on command lines or written to evidence.
+Request bodies and headers travel on stdin to the source guest.
 """
-import http.client
 import json
 import os
 import shlex
-import socket
 import subprocess
 import time
 import urllib.parse
@@ -23,8 +21,7 @@ TERMINAL_STATUSES = ('succeeded', 'failed', 'cancelled')
 READY_SECONDS = 120
 OPERATION_SECONDS = 180
 
-# Helper executed via stdin on an inner guest when a step sends an HTTP request `as: <node>`
-# so the Gateway observes that guest's source IP and no bearer token ever appears in argv.
+# Run inside the selected guest so the Gateway sees that guest's source address.
 GUEST_HTTP_HELPER = r"""
 import http.client, json, sys, time, urllib.parse
 req = json.load(sys.stdin)
@@ -127,10 +124,9 @@ class Background:
 class Fleet:
     """The inner fleet (`gateway`, `app-dev`, `app-prod`) inside an Omega fan-out clone."""
 
-    def __init__(self, nodes, gateway_url=None, token=None, incus_project=None, outer_clone=None, outer_project=None):
+    def __init__(self, nodes, gateway_url=None, incus_project=None, outer_clone=None, outer_project=None):
         self.nodes = nodes
         self.gateway_url = (gateway_url or os.environ.get('ORBIT_PROOF_GATEWAY_URL') or DEFAULT_GATEWAY_URL).rstrip('/')
-        self._token = token
         self.incus_project = incus_project or os.environ.get('ORBIT_PROOF_INCUS_PROJECT') or None
         self.outer_clone = outer_clone if outer_clone is not None else (os.environ.get('ORBIT_PROOF_CLONE') or None)
         self.outer_project = outer_project or os.environ.get('ORBIT_PROOF_CLONE_PROJECT') or 'orbit-instances-nested'
@@ -143,20 +139,6 @@ class Fleet:
         if self.outer_clone:
             return ['incus', 'exec', '--project', self.outer_project, self.outer_clone, '--', *inner]
         return inner
-
-    def token(self):
-        if self._token is None:
-            done = self.sh('gateway', "sed -n 's/^ORBIT_TOKEN=//p' /etc/orbit/gateway.env", timeout=15)
-            tok = done.stdout.strip()
-            if done.returncode != 0 or not tok:
-                raise FleetError('cannot read ORBIT_TOKEN from gateway:/etc/orbit/gateway.env')
-            self._token = tok
-        return self._token
-
-    def scrub(self, text):
-        if not isinstance(text, str) or not self._token:
-            return text
-        return text.replace(self._token, '[REDACTED]')
 
     def sh(self, node, command, timeout=60, stdin_text=None):
         if node not in self.nodes:
@@ -172,60 +154,23 @@ class Fleet:
             stdin=None if stdin_text is not None else subprocess.DEVNULL,
         )
 
-    def _raw_http(self, method, url, headers, body=None, raw_body=None, timeout=60, source_node=None):
-        if source_node is None and self.outer_clone:
-            source_node = 'gateway'
-        if source_node is not None:
-            payload = {
-                'method': method,
-                'url': url,
-                'headers': headers,
-                'body': body,
-                'raw_body': raw_body,
-                'timeout': timeout,
-            }
-            done = self.sh(source_node, shlex.join(['python3', '-I', '-c', GUEST_HTTP_HELPER]),
-                           timeout=timeout + 15, stdin_text=json.dumps(payload))
-            if done.returncode != 0:
-                raise FleetError(f'{method} {url} as {source_node}: {self.scrub((done.stderr or done.stdout).strip())[-300:]}')
-            try:
-                return json.loads(done.stdout)
-            except ValueError as error:
-                raise FleetError(f'{method} {url} as {source_node}: helper returned non-JSON') from error
-
-        parsed = urllib.parse.urlsplit(url)
-        conn_cls = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
-        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-        target = parsed.path or '/'
-        if parsed.query:
-            target += '?' + parsed.query
-        req_headers = dict(headers)
-        wire_body = raw_body
-        if wire_body is None and body is not None:
-            wire_body = json.dumps(body)
-            req_headers.setdefault('Content-Type', 'application/json')
-        started = time.monotonic()
-        conn = conn_cls(parsed.hostname, port, timeout=timeout)
+    def _raw_http(self, source_node, method, url, headers, body=None, raw_body=None, timeout=60):
+        payload = {
+            'method': method,
+            'url': url,
+            'headers': headers,
+            'body': body,
+            'raw_body': raw_body,
+            'timeout': timeout,
+        }
+        done = self.sh(source_node, shlex.join(['python3', '-I', '-c', GUEST_HTTP_HELPER]),
+                       timeout=timeout + 15, stdin_text=json.dumps(payload))
+        if done.returncode != 0:
+            raise FleetError(f'{method} {url} as {source_node}: {done.stderr.strip()[-300:]}')
         try:
-            conn.request(
-                method,
-                target,
-                body=wire_body.encode('utf-8') if isinstance(wire_body, str) else wire_body,
-                headers=req_headers,
-            )
-            resp = conn.getresponse()
-            raw = resp.read().decode('utf-8', errors='replace')
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-            return {
-                'status': resp.status,
-                'headers': resp_headers,
-                'text': raw,
-                'secs': round(time.monotonic() - started, 3),
-            }
-        except (OSError, http.client.HTTPException, socket.timeout) as error:
-            raise FleetError(f'{method} {url}: {self.scrub(str(error))}') from error
-        finally:
-            conn.close()
+            return json.loads(done.stdout)
+        except ValueError as error:
+            raise FleetError(f'{method} {url} as {source_node}: helper returned non-JSON') from error
 
     def api(self, request, timeout=60):
         method = str(request.get('method', 'GET')).upper()
@@ -241,19 +186,11 @@ class Fleet:
         headers = {'Accept': 'application/json, text/event-stream'}
         headers.update({str(k): str(v) for k, v in (request.get('headers') or {}).items()})
 
-        tok_mode = request.get('token', 'gateway')
-        if tok_mode == 'gateway':
-            headers.setdefault('Authorization', f'Bearer {self.token()}')
-        elif tok_mode not in (None, 'none', ''):
-            headers['Authorization'] = f'Bearer {tok_mode}'
-
-        source_node = request.get('as')
         raw = self._raw_http(
-            method, url, headers,
+            request.get('as') or 'gateway', method, url, headers,
             body=request.get('body'),
             raw_body=request.get('raw_body'),
             timeout=timeout,
-            source_node=source_node,
         )
         body = parse_response_body(raw['text'])
         answer = {
@@ -309,7 +246,7 @@ class Fleet:
         last_err = 'not tried'
         while time.monotonic() < deadline:
             try:
-                health = self.api({'method': 'GET', 'path': '/health', 'token': 'none'}, timeout=5)
+                health = self.api({'method': 'GET', 'path': '/health'}, timeout=5)
                 if health['status'] == 200:
                     st = self.api({'method': 'GET', 'path': '/api/v1/gateway/status'}, timeout=5)
                     data = (st.get('body') or {}).get('data') if isinstance(st.get('body'), dict) else None
@@ -329,17 +266,15 @@ class Fleet:
         last_err = 'not tried'
         while time.monotonic() < deadline:
             try:
-                st = self.api({'method': 'GET', 'path': '/api/v1/gateway/status'}, timeout=5)
-                data = (st.get('body') or {}).get('data') if isinstance(st.get('body'), dict) else None
-                nodes = data.get('nodes') if isinstance(data, dict) else None
-                if st['status'] == 200 and isinstance(nodes, dict):
-                    total = int(nodes.get('total') or 0)
-                    online = int(nodes.get('online') or 0)
-                    if online >= total:
-                        return data
-                    last_err = f'{online}/{total} online'
+                reply = self.api({'method': 'GET', 'path': '/api/v1/nodes', 'query': {'limit': 200}}, timeout=5)
+                nodes = dot_at(reply.get('body'), 'data')
+                if reply['status'] == 200 and isinstance(nodes, list):
+                    offline = [node['name'] for node in nodes if node['agent'] is not False and not node['online']]
+                    if not offline:
+                        return
+                    last_err = f'offline: {", ".join(offline)}'
                 else:
-                    last_err = f'status HTTP {st["status"]}'
+                    last_err = f'node list HTTP {reply["status"]}'
             except FleetError as err:
                 last_err = str(err)
             time.sleep(0.5)
@@ -348,7 +283,6 @@ class Fleet:
     def reset(self, snapshot='base', ready_seconds=READY_SECONDS):
         """Restore inner guests to their `base` snapshot and wait for Gateway, NATS, and enrolled nodes."""
         started = time.monotonic()
-        self._token = None
         for role in ROLES:
             guest = self.nodes[role]['instance']
             subprocess.run(self._incus_cmd('stop', '--force', guest), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -362,9 +296,9 @@ class Fleet:
             done = subprocess.run(self._incus_cmd('start', guest), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
             if done.returncode != 0:
                 raise FleetError(f'incus start {guest}: {done.stderr.strip()}')
-        self.wait_gateway_ready(seconds=ready_seconds)
+        status = self.wait_gateway_ready(seconds=ready_seconds)
         remaining = max(15, int(ready_seconds - (time.monotonic() - started)))
-        status = self.wait_nodes_online(seconds=min(60, remaining))
+        self.wait_nodes_online(seconds=min(60, remaining))
         return {'snapshot': snapshot, 'secs': round(time.monotonic() - started, 1), 'gateway': status}
 
     def enroll_node(self, name, roles=(), harden_ssh=False, timeout=180):
@@ -401,6 +335,7 @@ class Fleet:
         body = {
             'name': name,
             'host': self.nodes[name]['ip'],
+            'wireguard_ip': self.nodes[name]['ip'],
             'ssh_host_fingerprint': fp,
             'ssh_user': 'orbit' if has_orbit else 'root',
             'harden_ssh': harden_ssh,

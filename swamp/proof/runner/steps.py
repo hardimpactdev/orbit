@@ -43,22 +43,20 @@ class Failed(Exception):
     """An assertion failed and dependent steps cannot continue."""
 
 
-def redacted(value, fleet=None):
+def redacted(value):
     if isinstance(value, dict):
         return {
-            key: '[REDACTED]' if str(key).lower() in SECRET_FIELDS else redacted(item, fleet)
+            key: '[REDACTED]' if str(key).lower() in SECRET_FIELDS else redacted(item)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [redacted(item, fleet) for item in value]
-    if isinstance(value, str) and fleet is not None:
-        return fleet.scrub(value)
+        return [redacted(item) for item in value]
     return value
 
 
-def redacted_names(names, fleet=None):
+def redacted_names(names):
     return {
-        name: '[REDACTED]' if any(s in name.lower() for s in ('token', 'secret', 'password', 'key', 'session')) else redacted(value, fleet)
+        name: '[REDACTED]' if any(s in name.lower() for s in ('token', 'secret', 'password', 'key', 'session')) else redacted(value)
         for name, value in names.items()
     }
 
@@ -257,7 +255,7 @@ def record_evidence(run, kind, request, answer):
     run.calls += 1
     run.evidence_text(
         f'{kind}-{run.calls}.json',
-        json.dumps({'request': redacted(request, run.fleet), 'answer': redacted(answer, run.fleet)}, indent=2),
+        json.dumps({'request': redacted(request), 'answer': redacted(answer)}, indent=2),
     )
 
 
@@ -272,7 +270,7 @@ def _op_ids(run):
     'api',
     ('setup', 'act', 'expect'),
     {'method', 'path'},
-    {'query', 'body', 'raw_body', 'headers', 'token', 'as', 'key', 'expect', 'save', 'follow_path', 'operation_seconds'},
+    {'query', 'body', 'raw_body', 'headers', 'as', 'key', 'expect', 'save', 'follow_path', 'operation_seconds'},
 )
 def api(run, args):
     """Send one HTTP request to the inner Gateway API (or root path starting with `/`)."""
@@ -299,7 +297,6 @@ def api(run, args):
         'body': args.get('body'),
         'raw_body': args.get('raw_body'),
         'headers': headers,
-        'token': args.get('token', 'gateway'),
         'as': args.get('as'),
         'follow': (args.get('follow_path') or 'data.id') if 'operation' in expect else None,
         'seconds': int(args.get('operation_seconds') or API_OPERATION_SECONDS),
@@ -321,7 +318,7 @@ def api(run, args):
     'mcp',
     ('setup', 'act', 'expect'),
     set(),
-    {'method', 'tool', 'arguments', 'params', 'id', 'raw_body', 'token', 'as', 'headers', 'is_error', 'rpc_error', 'expect', 'save', 'follow_path'},
+    {'method', 'tool', 'arguments', 'params', 'id', 'raw_body', 'as', 'headers', 'is_error', 'rpc_error', 'expect', 'save', 'follow_path'},
 )
 def mcp(run, args):
     """Send one JSON-RPC request to POST /mcp.
@@ -373,7 +370,6 @@ def mcp(run, args):
         'body': body,
         'raw_body': raw_body,
         'headers': args.get('headers') or {},
-        'token': args.get('token', 'gateway'),
         'as': args.get('as'),
         'follow': (args.get('follow_path') or ('data.id' if not is_tool_call else 'data.id')) if 'operation' in expect else None,
         'seconds': API_OPERATION_SECONDS,
@@ -390,7 +386,7 @@ def mcp(run, args):
         want_status = expect.get('status', [200, 400, 404])
         allowed = want_status if isinstance(want_status, list) else [want_status]
         if answer['status'] not in allowed or 'error' not in reply or 'result' in reply:
-            failures.append(f"{label}: HTTP {answer['status']} body={redacted(reply, run.fleet)!r}, expected JSON-RPC error with HTTP {want_status}")
+            failures.append(f"{label}: HTTP {answer['status']} body={redacted(reply)!r}, expected JSON-RPC error with HTTP {want_status}")
         failures += [f'{label}: {f}' for f in check_json(reply.get('error') or {}, args['rpc_error'])]
     elif is_tool_call:
         if 'status' in expect:
@@ -399,7 +395,7 @@ def mcp(run, args):
             if answer['status'] not in allowed:
                 failures.append(f"{label}: HTTP {answer['status']}, expected {want}")
         elif answer['status'] != 200 or 'result' not in reply:
-            failures.append(f"{label}: HTTP {answer['status']}, expected JSON-RPC result (got {redacted(reply, run.fleet)!r})")
+            failures.append(f"{label}: HTTP {answer['status']}, expected JSON-RPC result (got {redacted(reply)!r})")
         if 'is_error' in args:
             got_err = bool((reply.get('result') or {}).get('isError'))
             if got_err != bool(args['is_error']):
@@ -417,14 +413,13 @@ def mcp(run, args):
     return failures
 
 
-@registry.step('mcp_list', ('act', 'expect'), set(), {'has', 'none', 'min_count', 'schema_valid', 'token', 'as'}, lock='read')
+@registry.step('mcp_list', ('act', 'expect'), set(), {'has', 'none', 'min_count', 'schema_valid', 'as'}, lock='read')
 def mcp_list(run, args):
     """Call `tools/list` on POST /mcp and verify present/absent tool names and schemas."""
     request = {
         'method': 'POST',
         'path': '/mcp',
         'body': {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
-        'token': args.get('token', 'gateway'),
         'as': args.get('as'),
     }
     try:
@@ -435,7 +430,7 @@ def mcp_list(run, args):
     reply = answer.get('body') if isinstance(answer.get('body'), dict) else {}
     tools = (reply.get('result') or {}).get('tools') if isinstance(reply.get('result'), dict) else None
     if answer['status'] != 200 or not isinstance(tools, list):
-        return [f"mcp tools/list: HTTP {answer['status']}, expected result.tools list (got {redacted(reply, run.fleet)!r})"]
+        return [f"mcp tools/list: HTTP {answer['status']}, expected result.tools list (got {redacted(reply)!r})"]
     failures = []
     names = {t.get('name') for t in tools if isinstance(t, dict)}
     for name in args.get('has') or []:
@@ -483,7 +478,7 @@ def node_sh(run, args):
     want_exit = int(args.get('expect_exit', 0))
     failures = []
     if done.returncode != want_exit:
-        failures.append(f"node_sh {node}: exit {done.returncode}, expected {want_exit} (stderr: {run.fleet.scrub(done.stderr.strip())[-240:]})")
+        failures.append(f"node_sh {node}: exit {done.returncode}, expected {want_exit} (stderr: {done.stderr.strip()[-240:]})")
     for needle in args.get('contains') or []:
         if str(needle) not in done.stdout:
             failures.append(f'node_sh {node}: stdout missing {needle!r}')
@@ -558,7 +553,7 @@ def sqlite_facts(run, args):
     facts = {'count': len(rows), 'rows': rows}
     if 'lacks_substring' not in args:
         run.calls += 1
-        run.evidence_text(f'sqlite-facts-{run.calls}.json', json.dumps(redacted(facts, run.fleet), indent=2))
+        run.evidence_text(f'sqlite-facts-{run.calls}.json', json.dumps(redacted(facts), indent=2))
     failures += check_json(facts, args.get('expect') or [])
     return failures
 
@@ -584,7 +579,7 @@ def project_fixture(run, args):
         body['node'] = args['node']
     reply = run.fleet.api({'method': 'POST', 'path': '/api/v1/projects', 'body': body})
     if reply['status'] not in (200, 201):
-        return [f"project_fixture {slug}: HTTP {reply['status']} {redacted(reply.get('body'), run.fleet)}"]
+        return [f"project_fixture {slug}: HTTP {reply['status']} {redacted(reply.get('body'))}"]
     data = (reply.get('body') or {}).get('data') or {}
     run.names[f"{args['as']}.slug"] = data.get('slug', slug)
     run.names[f"{args['as']}.id"] = data.get('id', slug)
@@ -763,7 +758,7 @@ def instance_fixture(run, args):
         'seconds': timeout,
     }, timeout=30)
     if reply['status'] != 202:
-        return [f"instance_fixture {project}/{name}: HTTP {reply['status']} {redacted(reply.get('body'), run.fleet)}"]
+        return [f"instance_fixture {project}/{name}: HTTP {reply['status']} {redacted(reply.get('body'))}"]
     op = reply.get('operation') or {}
     if op.get('status') != 'succeeded':
         return [f"instance_fixture {project}/{name}: instance.create {op.get('status')} ({op.get('error') or reply.get('operation_error')})"]

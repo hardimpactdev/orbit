@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 RUNNER_DIR = Path(__file__).resolve().parents[1]
 PROOF_ROOT = RUNNER_DIR.parent
@@ -27,16 +28,12 @@ class FakeFleet:
             'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
         }
         self.gateway_url = 'http://10.232.2.11:8080'
-        self._token = 'super-secret-gateway-token'
         self.responses = list(responses or [])
         self.sh_responses = list(sh_responses or [])
         self.api_calls = []
         self.sh_calls = []
         self.ops = []
         self.enrolled = []
-
-    def scrub(self, text):
-        return text.replace(self._token, '[REDACTED]') if isinstance(text, str) else text
 
     def api(self, request, timeout=60):
         self.api_calls.append(request)
@@ -185,18 +182,58 @@ class CheckJsonAndRedactionTest(unittest.TestCase):
         ])
         self.assertEqual(failures, [])
 
-    def test_redaction_strips_secrets_and_gateway_token(self):
-        fake = FakeFleet()
+    def test_redaction_strips_credentials_from_evidence(self):
         cleaned = steps.redacted({
             'token': 'abc',
             'access_token': 'xyz',
-            'headers': {'Authorization': 'Bearer super-secret-gateway-token'},
-            'note': 'leaked super-secret-gateway-token here',
-        }, fake)
+            'headers': {'Authorization': 'Bearer test-credential'},
+            'data': {'credentials': {'nats_seed': 'test-seed'}},
+        })
         self.assertEqual(cleaned['token'], '[REDACTED]')
         self.assertEqual(cleaned['access_token'], '[REDACTED]')
         self.assertEqual(cleaned['headers']['Authorization'], '[REDACTED]')
-        self.assertNotIn('super-secret-gateway-token', cleaned['note'])
+        self.assertEqual(cleaned['data']['credentials']['nats_seed'], '[REDACTED]')
+
+
+class FleetTransportTest(unittest.TestCase):
+    @staticmethod
+    def response(status, body):
+        stdout = json.dumps({'status': status, 'headers': {}, 'text': json.dumps(body), 'secs': 0.01})
+        return subprocess.CompletedProcess([], 0, stdout, '')
+
+    def assert_request(self, call, source, method, path):
+        argv = call.args[0]
+        self.assertEqual(argv[-6:-3], ['exec', source, '--'])
+        payload = json.loads(call.kwargs['input'])
+        self.assertEqual(payload['url'], 'http://10.232.2.11:8080' + path)
+        self.assertEqual(payload['method'], method)
+        self.assertNotIn('authorization', {name.lower() for name in payload['headers']})
+
+    def test_default_request_runs_from_gateway_without_authorization_in_both_clone_modes(self):
+        for clone in ('', 'proof-clone'):
+            with self.subTest(clone=clone):
+                fleet = fleet_module.Fleet(FakeFleet().nodes, outer_clone=clone)
+                with patch.object(fleet_module.subprocess, 'run', return_value=self.response(200, {})) as run:
+                    fleet.api({'path': '/api/v1/gateway/status'})
+                self.assertEqual(run.call_count, 1)
+                self.assert_request(run.call_args, 'gateway', 'GET', '/api/v1/gateway/status')
+                if clone:
+                    self.assertIn(clone, run.call_args.args[0])
+
+    def test_operation_polls_run_from_gateway_without_authorization(self):
+        fleet = fleet_module.Fleet(FakeFleet().nodes, outer_clone='')
+        with patch.object(fleet_module.subprocess, 'run', side_effect=[
+            self.response(202, {'data': {'id': 'op-1'}}),
+            self.response(200, {'data': {'status': 'running'}}),
+            self.response(200, {'data': {'status': 'succeeded'}}),
+        ]) as run, patch.object(fleet_module.time, 'sleep'):
+            reply = fleet.api({'method': 'POST', 'path': '/api/v1/instances/5/setup', 'as': 'app-prod', 'follow': 'data.id'})
+        self.assertEqual(reply['operation'], {'status': 'succeeded'})
+        self.assertIsNone(reply['operation_error'])
+        start, first_poll, second_poll = run.call_args_list
+        self.assert_request(start, 'app-prod', 'POST', '/api/v1/instances/5/setup')
+        for poll in (first_poll, second_poll):
+            self.assert_request(poll, 'gateway', 'GET', '/api/v1/operations/op-1')
 
 
 class RunnerExecutionTest(unittest.TestCase):
@@ -244,7 +281,7 @@ class RunnerExecutionTest(unittest.TestCase):
             'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
             'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
         }
-        fleet = fleet_module.Fleet(nodes, gateway_url='http://10.232.2.11:8080', token='tok')
+        fleet = fleet_module.Fleet(nodes, gateway_url='http://10.232.2.11:8080')
         calls = []
         responses = [
             {'status': 200, 'body': {'data': {'name': 'app-prod', 'online': False}}},
@@ -269,28 +306,19 @@ class RunnerExecutionTest(unittest.TestCase):
         delete_calls = [c for c in calls if c['method'] == 'DELETE']
         self.assertEqual(len(delete_calls), 1)
         self.assertEqual(delete_calls[0]['body'], {'offline': True, 'force': True})
+        self.assertEqual(calls[2]['body']['wireguard_ip'], '10.232.2.13')
 
-    def test_wait_nodes_online_polls_until_all_enrolled_nodes_report_online(self):
-        nodes = {
-            'gateway': {'instance': 'gateway', 'name': 'gateway', 'ip': '10.232.2.11'},
-            'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
-            'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
-        }
-        fleet = fleet_module.Fleet(nodes, gateway_url='http://10.232.2.11:8080', token='tok')
+    def test_wait_nodes_online_waits_for_agents_and_ignores_the_serving_record(self):
+        fleet = fleet_module.Fleet(FakeFleet().nodes)
+        gateway = {'name': 'gateway', 'agent': False, 'online': False}
         responses = [
-            {'status': 200, 'body': {'data': {'nodes': {'total': 2, 'online': 1}}}},
-            {'status': 200, 'body': {'data': {'nodes': {'total': 2, 'online': 2}}}},
+            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {}, 'online': False}]}},
+            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {}, 'online': True}]}},
         ]
-        calls = []
-        fleet.api = lambda req, timeout=60: (calls.append(req), responses.pop(0))[1]
-        old_sleep = fleet_module.time.sleep
-        fleet_module.time.sleep = lambda _: None
-        try:
-            data = fleet.wait_nodes_online(seconds=5)
-        finally:
-            fleet_module.time.sleep = old_sleep
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(data['nodes'], {'total': 2, 'online': 2})
+        with patch.object(fleet, 'api', side_effect=responses) as api, patch.object(fleet_module.time, 'sleep') as sleep:
+            fleet.wait_nodes_online(seconds=5)
+        self.assertEqual(api.call_count, 2)
+        sleep.assert_called_once()
 
 
 if __name__ == '__main__':

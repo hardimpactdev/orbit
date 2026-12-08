@@ -4,7 +4,7 @@
 command: gateway:status
 chart: gateway/status
 target: gateway
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 2
 
@@ -13,12 +13,12 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [health, unauthenticated]
-    summary: GET /health answers 200 {"status":"ok"} without a bearer token and starts no Operation.
+    summary: GET /health answers 200 {"status":"ok"} from app-prod without a Gateway grant and starts no Operation.
     act:
       - api:
           method: GET
           path: /health
-          token: none
+          as: app-prod
           expect:
             status: 200
             request: none
@@ -80,27 +80,27 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: status-missing-and-bad-token-refused
+  - id: status-access-and-origin-refused
     batch: standing-fixture
     read_only: true
     covers: [refused, auth]
-    summary: GET /api/v1/gateway/status without a token or with a wrong bearer token returns 401 unauthorized.
+    summary: GET /api/v1/gateway/status refuses a peer without a Gateway grant and refuses a cross-origin request.
     act:
       - api:
           method: GET
           path: gateway/status
-          token: none
+          as: app-prod
           expect:
-            status: 401
-            code: unauthorized
+            status: 403
+            code: node_access.required
             request: none
       - api:
           method: GET
           path: gateway/status
-          token: definitely-wrong-proof-token
+          headers: {Sec-Fetch-Site: cross-site}
           expect:
-            status: 401
-            code: unauthorized
+            status: 403
+            code: peer.origin_forbidden
             request: none
     expect:
       - unchanged: {since: act, what: [operations]}

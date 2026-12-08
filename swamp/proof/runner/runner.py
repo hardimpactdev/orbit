@@ -149,7 +149,7 @@ def execute(case, fleet, spec, evidence, negative=False):
         'summary': case.summary,
         'steps': run.log,
         'phase_secs': run.timings,
-        'names': steps.redacted_names(run.names, fleet),
+        'names': steps.redacted_names(run.names),
         'failed': failures,
     }
     return result, receipt

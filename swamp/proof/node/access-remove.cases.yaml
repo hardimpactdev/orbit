@@ -4,7 +4,7 @@
 command: node:access:remove
 chart: node/access-remove
 target: gateway
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 1
 
@@ -62,5 +62,4 @@ cases:
           method: GET
           path: nodes/app-dev
           as: app-prod
-          token: none
-          expect: {status: [401, 403], request: none}
+          expect: {status: 403, code: node_access.required, request: none}

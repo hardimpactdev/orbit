@@ -43,7 +43,6 @@ cases:
           method: GET
           path: websocket-registry
           as: gateway
-          token: none
           save:
             data.epoch: reg_epoch
           expect: {status: 200, request: none}
@@ -76,7 +75,6 @@ cases:
           method: GET
           path: websocket-registry
           as: app-prod
-          token: none
           expect: {status: 403, code: peer.identity_unknown, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}

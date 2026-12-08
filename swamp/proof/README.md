@@ -11,6 +11,8 @@ no Reverb, no WireGuard-era or Swamp-Club plumbing).
 
 ## Running proofs on a fan-out clone
 
+Run the fleet with the base's serving node configuration. The runner sends API and MCP requests from the inner `gateway` guest, including Operation polls. The Gateway registers that guest at `10.232.2.11` on startup, and the serving node has access across the fleet. Use `as: app-dev` or `as: app-prod` to exercise another guest's address and grants. The base records those addresses when it enrolls the app nodes.
+
 Validate plans (no fleet needed):
 
 ```sh

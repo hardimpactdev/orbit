@@ -4,7 +4,7 @@
 command: mcp:tools
 chart: mcp/tools
 target: gateway
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 1
 
@@ -173,19 +173,20 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: unauthenticated-refused
+  - id: access-required
     batch: fresh-fleet
     read_only: true
     covers: [auth, refused]
-    summary: POST /mcp without valid credentials is refused with 401/403 and exposes no tool catalogue.
+    summary: POST /mcp from app-prod without a Gateway grant returns 403 node_access.required and exposes no tool catalogue.
     act:
       - api:
           method: POST
           path: /mcp
-          token: none
+          as: app-prod
           body: {jsonrpc: "2.0", id: 1, method: tools/list}
           expect:
-            status: [401, 403]
+            status: 403
+            code: node_access.required
             request: none
             json:
               - {path: result, absent: true}

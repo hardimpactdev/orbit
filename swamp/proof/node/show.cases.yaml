@@ -4,7 +4,7 @@
 command: node:show
 chart: node/show
 target: gateway
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 2
 
@@ -73,16 +73,16 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: unauthenticated-refused
+  - id: access-required
     batch: standing-fixture
     read_only: true
     covers: [refused, auth]
-    summary: GET /api/v1/nodes/app-dev without a bearer token returns 401 unauthorized.
+    summary: GET /api/v1/nodes/app-dev from app-prod without access returns 403 node_access.required.
     act:
       - api:
           method: GET
           path: nodes/app-dev
-          token: none
-          expect: {status: 401, code: unauthorized, request: none}
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}

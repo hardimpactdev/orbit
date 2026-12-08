@@ -4,7 +4,7 @@
 command: node:add
 chart: node/add
 target: app-dev
-sources: [gateway]
+sources: [gateway, app-prod]
 baseline: [operations]
 parallel: 1
 
@@ -69,21 +69,21 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: unauthenticated-refused
+  - id: access-required
     batch: standing-fixture
     read_only: true
     covers: [refused, auth]
-    summary: POST /api/v1/nodes without a bearer token returns 401 unauthorized.
+    summary: POST /api/v1/nodes from app-prod without access returns 403 node_access.required.
     act:
       - api:
           method: POST
           path: nodes
-          token: none
+          as: app-prod
           body:
             name: unauth-node
             host: "10.232.2.99"
             ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-          expect: {status: 401, code: unauthorized, request: none}
+          expect: {status: 403, code: node_access.required, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 
@@ -118,6 +118,7 @@ cases:
           body:
             name: app-prod
             host: "${app-prod.ip}"
+            wireguard_ip: "${app-prod.ip}"
             ssh_host_fingerprint: "${fp}"
             ssh_user: orbit
             harden_ssh: false
