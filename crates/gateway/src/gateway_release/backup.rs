@@ -155,9 +155,9 @@ async fn replace_release_records(tx: &mut SqliteTransaction<'_>) -> Result<()> {
            WHERE state = 'running' AND operation_id IN (SELECT id FROM operations WHERE status = 'running');
          DELETE FROM operation_steps WHERE operation IN (SELECT id FROM operations WHERE status = 'running');
          UPDATE operations SET status = 'failed', error = 'operation.interrupted_by_database_restore',
-           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE status = 'running';
-         INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at)
-           SELECT id, node, kind, params, status, result, error, created_at, finished_at
+           error_code = 'operation.interrupted_by_database_restore', finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE status = 'running';
+         INSERT INTO operations (id, node, kind, params, status, result, error, error_code, created_at, finished_at)
+           SELECT id, node, kind, params, status, result, error, error_code, created_at, finished_at
            FROM live.operations WHERE kind = 'gateway.release';
          INSERT INTO gateway_releases (
              id, operation_id, sha, trigger, previous, restore_from, outcome, snapshot, error_code, message, created_at, updated_at
@@ -292,11 +292,11 @@ mod tests {
                     .unwrap();
                 records::finish(
                     old_op.id,
-                    &super::super::ResultRecord::verified(target.clone()),
+                    &super::super::ResultRecord::failed("gateway.release_prepare_failed", "bad artifact".into()),
                     chrono::Utc::now(),
                 )
                 .await?;
-                db::sql("UPDATE operations SET status = 'succeeded' WHERE id = ?1")?
+                db::sql("UPDATE operations SET status = 'failed', error_code = 'gateway.release_prepare_failed' WHERE id = ?1")?
                     .bind(old_op.id.to_string())
                     .update()
                     .await?;
@@ -334,12 +334,22 @@ mod tests {
         assert_eq!(id, operation.to_string());
         assert_eq!(status, "running");
         assert_eq!(outcome, "queued");
-        let stale: String =
-            sqlx::query_scalar("SELECT status FROM operations WHERE kind = 'node.add'")
+        let stale: (String, String) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE kind = 'node.add'")
                 .fetch_one(&mut db)
                 .await
                 .unwrap();
-        assert_eq!(stale, "failed");
+        assert_eq!(stale.0, "failed");
+        assert_eq!(stale.1, "operation.interrupted_by_database_restore");
+        let (operation_code, release_code): (String, String) = sqlx::query_as(
+            "SELECT operations.error_code, gateway_releases.error_code FROM gateway_releases
+             JOIN operations ON operation_id = operations.id WHERE outcome = 'failed'",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(operation_code, "gateway.release_prepare_failed");
+        assert_eq!(release_code, operation_code);
         db.close().await.unwrap();
 
         undo_restore(&path, operation).await.unwrap();

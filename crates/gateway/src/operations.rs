@@ -515,25 +515,33 @@ async fn finish(op: &mut Operation, outcome: JobResult) {
 async fn finish_gateway_release(op: &mut Operation, outcome: JobResult) -> db::Result<()> {
     use crate::gateway_release::{Outcome, ResultRecord, records};
 
-    let result: ResultRecord = match outcome {
-        Ok(value) => {
-            serde_json::from_value(value).map_err(|err| laravel::Error::msg(err.to_string()))?
-        }
-        Err(err) => ResultRecord::failed("gateway.release_failed", err),
+    let (result, job_error) = match outcome {
+        Ok(value) => (
+            serde_json::from_value::<ResultRecord>(value)
+                .map_err(|err| laravel::Error::msg(err.to_string()))?,
+            None,
+        ),
+        Err(err) => (
+            ResultRecord::failed(err.code(), err.message().to_owned()),
+            Some(err),
+        ),
     };
     let value = json!(result);
     if result.outcome == Outcome::Verified {
         conclude(op, Ok(value));
     } else {
-        let code = result
-            .error_code
-            .as_deref()
-            .unwrap_or("gateway.release_failed");
-        let message = result
-            .message
-            .as_deref()
-            .unwrap_or("Gateway release failed.");
-        conclude(op, Err(format!("{code}: {message}")));
+        let error = job_error.unwrap_or_else(|| {
+            let code = result
+                .error_code
+                .as_deref()
+                .unwrap_or(crate::gateway_release::FAILED);
+            let message = result
+                .message
+                .as_deref()
+                .unwrap_or("Gateway release failed.");
+            JobError::coded(code, message)
+        });
+        conclude(op, Err(error));
         op.result = Some(value);
     }
     let finished = op.finished_at.unwrap_or_else(Utc::now);
@@ -1859,6 +1867,11 @@ mod resume_tests {
         assert_eq!(operation.kind, KIND);
         assert_eq!(record.outcome, Outcome::SwitchedBack);
         assert_eq!(operation.status, Status::Failed);
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("gateway.release_switched_back")
+        );
+        assert_eq!(operation.error_code, record.error_code);
         assert_eq!(operation.result.unwrap()["outcome"], "switched_back");
         assert_eq!(Some(record.updated_at), operation.finished_at);
     }

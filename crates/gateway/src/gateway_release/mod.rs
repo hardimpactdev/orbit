@@ -14,11 +14,12 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::operations::{Job, db_err};
+use crate::operations::{Job, JobError, db_err};
 
 pub(crate) use install::{Version, is_hex, release_id};
 
 pub(crate) const KIND: &str = "gateway.release";
+pub(crate) const FAILED: &str = "gateway.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
 pub(crate) use swap::main as run_helper;
 
@@ -250,10 +251,12 @@ pub(crate) fn job(settings: Settings, id: Uuid) -> Job {
     Box::pin(async move {
         let rec = records::by_operation(id)
             .await
-            .map_err(db_err)?
-            .ok_or("Gateway release record is missing")?;
-        records::mark_running(id).await.map_err(db_err)?;
+            .map_err(|err| JobError::coded(FAILED, db_err(err)))?
+            .ok_or_else(|| JobError::coded(FAILED, "Gateway release record is missing"))?;
+        records::mark_running(id)
+            .await
+            .map_err(|err| JobError::coded(FAILED, db_err(err)))?;
         let result = release(&settings, &rec).await;
-        serde_json::to_value(result).map_err(|err| err.to_string())
+        serde_json::to_value(result).map_err(|err| JobError::coded(FAILED, err))
     })
 }
