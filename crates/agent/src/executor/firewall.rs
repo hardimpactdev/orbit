@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use orbit_firewall::kernel::NodeNetfilter;
 use orbit_firewall::policy::{HostPolicy, PolicyMode, Protocol, ServicePort};
 use orbit_firewall::rules::{self, Verdict};
-use orbit_firewall::store::{Firewall, Netfilter};
+use orbit_firewall::store::{Firewall, Netfilter, RULES_FILE};
 use orbit_proto::firewall::{
     FirewallState, IdentityInput, Mutation, Report, RuleInput, TransportPorts,
 };
@@ -182,22 +182,6 @@ fn check_mode(probe: impl FnOnce() -> io::Result<PolicyMode>) -> Option<PolicyMo
     }
 }
 
-/// Before the first node configuration order, honor the local WireGuard ListenPort.
-fn initial_ports(settings: &roles::Settings, wg_config: &Path) -> TransportPorts {
-    let ports = settings.firewall_ports;
-    match wireguard_listen_port(wg_config) {
-        Ok(Some(wireguard)) => TransportPorts {
-            wireguard: Some(wireguard),
-            ..ports
-        },
-        Ok(None) => ports,
-        Err(error) => {
-            tracing::warn!(%error, "cannot read the local WireGuard ListenPort");
-            ports
-        }
-    }
-}
-
 fn wireguard_listen_port(path: &Path) -> io::Result<Option<NonZeroU16>> {
     let config = match fs::read_to_string(path) {
         Ok(config) => zeroize::Zeroizing::new(config),
@@ -226,6 +210,19 @@ fn wireguard_listen_port(path: &Path) -> io::Result<Option<NonZeroU16>> {
 struct Configuration {
     mode: PolicyMode,
     transport_ports: Option<TransportPorts>,
+}
+
+#[derive(Deserialize)]
+struct LegacyRules {
+    ports: Option<LegacyPorts>,
+}
+
+#[derive(Deserialize)]
+struct LegacyPorts {
+    nats: Option<NonZeroU16>,
+    agent_nats: NonZeroU16,
+    realtime: Option<NonZeroU16>,
+    wireguard: Option<NonZeroU16>,
 }
 
 /// Joins the node's persisted configuration with its rules and netlink table.
@@ -282,42 +279,66 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             .ok_or_else(|| "firewall.store_failed: firewall was not restored".into())
     }
 
-    fn ports(&self, config: Configuration) -> TransportPorts {
-        config
-            .transport_ports
-            .unwrap_or_else(|| initial_ports(self.roles, &self.wg_config))
+    fn initial_transport_ports(&self) -> Result<Option<TransportPorts>, String> {
+        if let Some(ports) = self.roles.firewall_ports {
+            return Ok(Some(ports));
+        }
+        let path = self.rules_dir().join(RULES_FILE);
+        let fail = |err: &dyn std::fmt::Display| {
+            format!("firewall.store_failed: {}: {err}", path.display())
+        };
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(fail(&err)),
+        };
+        let legacy: LegacyRules = serde_json::from_slice(&bytes).map_err(|err| fail(&err))?;
+        Ok(legacy.ports.map(|ports| TransportPorts {
+            nats: ports
+                .nats
+                .unwrap_or(TransportPorts::bootstrap(ports.agent_nats).nats),
+            agent_nats: ports.agent_nats,
+            realtime: ports.realtime,
+            wireguard: ports.wireguard,
+        }))
     }
 
-    fn firewall(&self, mode: PolicyMode, ports: TransportPorts) -> Firewall<N> {
+    fn rules_dir(&self) -> PathBuf {
+        Path::new(&self.roles.state).join("firewall")
+    }
+
+    fn firewall(&self, mode: PolicyMode, ports: Option<TransportPorts>) -> Firewall<N> {
+        let ports = ports.unwrap_or_else(|| TransportPorts::bootstrap(self.roles.agent_nats_port));
+        let mut policy = host_policy_for(
+            self.roles,
+            mode,
+            ssh_ports_from_disk(Path::new("/etc/ssh")),
+            ports,
+        );
+        if mode == PolicyMode::Enforce {
+            // The Gateway supplies the fleet port; the node's WireGuard config owns its local listener.
+            match wireguard_listen_port(&self.wg_config) {
+                Ok(port) => policy.wireguard_ports.extend(port.map(NonZeroU16::get)),
+                Err(error) => tracing::warn!(%error, "cannot read the local WireGuard ListenPort"),
+            }
+        }
         Firewall {
             netfilter: self.netfilter,
             table: table(&self.roles.prefix),
-            dir: Path::new(&self.roles.state).join("firewall"),
-            policy: host_policy_for(
-                self.roles,
-                mode,
-                ssh_ports_from_disk(Path::new("/etc/ssh")),
-                ports,
-            ),
+            dir: self.rules_dir(),
+            policy,
         }
     }
 
     fn restore(&self, probe: impl FnOnce() -> io::Result<PolicyMode>) -> Result<bool, String> {
         let _guard = LOCK.lock().expect("firewall lock is poisoned");
-        let config = match self.load()? {
-            Some(config) => config,
-            None => {
-                let config = Configuration {
-                    mode: check_mode(probe).unwrap_or(PolicyMode::Enforce),
-                    transport_ports: None,
-                };
-                self.save(config)?;
-                config
-            }
+        let current = self.load()?;
+        let mode = if current.is_none() {
+            check_mode(probe)
+        } else {
+            None
         };
-        self.firewall(config.mode, self.ports(config))
-            .sync()
-            .map_err(|err| err.to_string())
+        self.apply(current, mode, None)
     }
 
     fn configure(
@@ -326,18 +347,46 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         probe: impl FnOnce() -> Option<PolicyMode>,
     ) -> Result<(), String> {
         let _guard = LOCK.lock().expect("firewall lock is poisoned");
-        let current = self.configured()?;
-        let next = Configuration {
-            mode: probe().unwrap_or(current.mode),
-            transport_ports: ports.or(current.transport_ports),
+        self.apply(self.load()?, probe(), ports).map(drop)
+    }
+
+    fn apply(
+        &self,
+        current: Option<Configuration>,
+        mode: Option<PolicyMode>,
+        ports: Option<TransportPorts>,
+    ) -> Result<bool, String> {
+        let Some(mode) = mode.or(current.map(|config| config.mode)) else {
+            if ports.is_some() {
+                return Err("firewall.mode_unknown: cannot apply new transport ports".into());
+            }
+            let firewall = self.firewall(PolicyMode::Coexist, None);
+            if self
+                .netfilter
+                .read(&firewall.table)
+                .map_err(|err| err.to_string())?
+                .present
+            {
+                return Ok(false);
+            }
+            return firewall.sync().map_err(|err| err.to_string());
         };
-        if next != current {
+        let transport_ports = match ports.or(current.and_then(|config| config.transport_ports)) {
+            Some(ports) => Some(ports),
+            None => self.initial_transport_ports()?,
+        };
+        let next = Configuration {
+            mode,
+            transport_ports,
+        };
+        let changed = self
+            .firewall(mode, transport_ports)
+            .sync()
+            .map_err(|err| err.to_string())?;
+        if Some(next) != current {
             self.save(next)?;
         }
-        self.firewall(next.mode, self.ports(next))
-            .sync()
-            .map(drop)
-            .map_err(|err| err.to_string())
+        Ok(changed)
     }
 
     fn observe(
@@ -349,8 +398,7 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             return Ok(None);
         };
         let observed = check_mode(probe);
-        let ports = self.ports(config);
-        let in_sync = match self.firewall(config.mode, ports).list() {
+        let in_sync = match self.firewall(config.mode, config.transport_ports).list() {
             Ok(report) => Some(report.in_sync),
             Err(error) => {
                 tracing::warn!(%error, "cannot read firewall table");
@@ -373,7 +421,7 @@ fn with_firewall<T>(
     let _guard = LOCK.lock().expect("firewall lock is poisoned");
     let host = HostFirewall::system(roles);
     let config = host.configured()?;
-    run(host.firewall(config.mode, host.ports(config))).map_err(|err| err.to_string())
+    run(host.firewall(config.mode, config.transport_ports)).map_err(|err| err.to_string())
 }
 
 /// Parses Gateway transport configuration on role changes.
@@ -469,6 +517,7 @@ pub(crate) mod tests {
     pub(crate) struct TestKernel {
         table: RefCell<Option<Ruleset>>,
         fail_replace: Cell<bool>,
+        wg_config: Option<PathBuf>,
     }
 
     impl Netfilter for &TestKernel {
@@ -508,11 +557,21 @@ pub(crate) mod tests {
     }
 
     impl TestKernel {
+        pub(crate) fn with_wireguard_config(path: PathBuf) -> Self {
+            Self {
+                wg_config: Some(path),
+                ..Self::default()
+            }
+        }
+
         fn host<'a>(&'a self, roles: &'a roles::Settings) -> HostFirewall<'a, &'a Self> {
             HostFirewall {
                 roles,
                 netfilter: self,
-                wg_config: Path::new(&roles.state).join("wireguard.conf"),
+                wg_config: self
+                    .wg_config
+                    .clone()
+                    .unwrap_or_else(|| Path::new(&roles.state).join("wireguard.conf")),
             }
         }
 
@@ -553,7 +612,7 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-            host.firewall(config.mode, host.ports(config))
+            host.firewall(config.mode, config.transport_ports)
                 .ensure(rule)
                 .unwrap();
         }
@@ -589,17 +648,104 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn first_boot_with_failed_probe_enforces_default_drop() {
+    fn first_boot_with_failed_probe_uses_coexistence_until_retry_succeeds() {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings(&dir);
         let kernel = TestKernel::default();
         let host = kernel.host(&settings);
+        let rules = dir.path().join("firewall/rules.json");
+        fs::create_dir(rules.parent().unwrap()).unwrap();
+        fs::write(&rules, br#"{"rules":[{"id":1,"action":"deny","port":"5432","protocol":"tcp","source":"any"}]}"#)
+            .unwrap();
         assert!(host.restore(failing_probe).unwrap());
-        assert_default_drop(&kernel.ruleset(), true);
-        let observed = host.observe(failing_probe).unwrap().unwrap();
-        assert_eq!(observed.mode, PolicyMode::Enforce);
-        assert_eq!(observed.detected_mode, None);
-        assert_eq!(observed.in_sync, Some(true));
+        assert_default_drop(&kernel.ruleset(), false);
+        kernel.assert_deny();
+        assert!(!host.config_path().exists());
+        assert!(host.observe(failing_probe).unwrap().is_none());
+
+        host.configure(None, || check_mode(failing_probe)).unwrap();
+        assert!(!host.config_path().exists());
+        host.configure(None, || Some(PolicyMode::Coexist)).unwrap();
+        assert_eq!(host.configured().unwrap().mode, PolicyMode::Coexist);
+        assert_default_drop(&kernel.ruleset(), false);
+        kernel.assert_deny();
+    }
+
+    #[test]
+    fn first_boot_with_failed_probe_keeps_the_existing_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        host.firewall(PolicyMode::Enforce, Some(test_ports()))
+            .sync()
+            .unwrap();
+        let previous = kernel.ruleset();
+
+        assert!(!host.restore(failing_probe).unwrap());
+        assert_eq!(kernel.ruleset(), previous);
+        assert!(!host.config_path().exists());
+
+        host.configure(None, || Some(PolicyMode::Enforce)).unwrap();
+        assert_eq!(host.configured().unwrap().mode, PolicyMode::Enforce);
+    }
+
+    #[test]
+    fn first_boot_migrates_gateway_transport_ports_and_keeps_operator_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        fs::create_dir_all(settings.role_marks()).unwrap();
+        fs::write(
+            Path::new(&settings.role_marks()).join("gateway"),
+            "installed",
+        )
+        .unwrap();
+        fs::create_dir(dir.path().join("firewall")).unwrap();
+        let rules_path = dir.path().join("firewall/rules.json");
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+
+        // The original transport format had no realtime field. An operator allow for it still applies.
+        for realtime in [Some(4254), None] {
+            let mut ports =
+                serde_json::json!({"nats": 4252, "agent_nats": 4253, "wireguard": 51821});
+            let rules = if let Some(port) = realtime {
+                ports["realtime"] = serde_json::json!(port);
+                serde_json::json!([])
+            } else {
+                serde_json::json!([{"id": 1, "action": "allow", "port": "4254", "protocol": "tcp", "source": "any"}])
+            };
+            let legacy =
+                serde_json::to_vec(&serde_json::json!({"rules": rules, "ports": ports})).unwrap();
+            fs::write(&rules_path, &legacy).unwrap();
+            host.restore(|| Ok(PolicyMode::Enforce)).unwrap();
+            let expected = TransportPorts {
+                realtime: realtime.and_then(NonZeroU16::new),
+                ..test_ports()
+            };
+            let stored = host.configured().unwrap();
+            assert_eq!(stored.transport_ports, Some(expected));
+            let applied = kernel.ruleset();
+            assert!(
+                applied
+                    .rules
+                    .iter()
+                    .any(|rule| rule.comment == "floor:role-nats")
+            );
+            assert!(applied.rules.iter().any(|rule| rule.comment
+                == if realtime.is_some() {
+                    "floor:role-nats-realtime"
+                } else {
+                    "orbit:rule-1"
+                }));
+            assert_eq!(fs::read(&rules_path).unwrap(), legacy);
+
+            kernel.reboot();
+            host.restore(|| panic!("boot must use the migrated configuration"))
+                .unwrap();
+            assert_eq!(kernel.ruleset(), applied);
+            fs::remove_file(host.config_path()).unwrap();
+        }
     }
 
     #[test]
@@ -641,6 +787,7 @@ pub(crate) mod tests {
 
         kernel.fail_replace.set(true);
         assert!(host.configure(None, || check_mode(probe)).is_err());
+        assert_eq!(host.configured().unwrap().mode, PolicyMode::Coexist);
         assert_default_drop(&kernel.ruleset(), false);
         kernel.assert_deny();
         assert!(host.observe(probe).unwrap().unwrap().needs_reconcile());
@@ -668,19 +815,35 @@ pub(crate) mod tests {
 
     #[test]
     fn first_boot_uses_local_nats_and_wireguard_configuration() {
-        let mut settings = roles::tests::settings("orbit");
-        settings.firewall_ports.agent_nats = NonZeroU16::new(4253).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("orbit.conf");
-        assert_eq!(initial_ports(&settings, &config).wireguard, None);
+        let settings = settings(&dir);
+        fs::create_dir_all(settings.role_marks()).unwrap();
         fs::write(
-            &config,
+            Path::new(&settings.role_marks()).join("gateway"),
+            "installed",
+        )
+        .unwrap();
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        assert!(
+            host.firewall(PolicyMode::Enforce, None)
+                .policy
+                .wireguard_ports
+                .is_empty()
+        );
+        fs::write(
+            &host.wg_config,
             "[Interface]\nListenPort = 51821 # configured\n[Peer]\n",
         )
         .unwrap();
-        let ports = initial_ports(&settings, &config);
-        assert_eq!(ports.agent_nats.get(), 4253);
-        assert_eq!(ports.wireguard.unwrap().get(), 51821);
+        let policy = host.firewall(PolicyMode::Enforce, None).policy;
+        assert_eq!(policy.wireguard_ports, [51821]);
+        assert!(
+            policy
+                .role_ports
+                .iter()
+                .any(|port| port.label == "nats-agent" && port.port == 4253)
+        );
     }
 
     #[test]

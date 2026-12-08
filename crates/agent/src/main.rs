@@ -52,10 +52,11 @@ impl Config {
             .ok()
             .and_then(|addr| std::num::NonZeroU16::new(addr.port()))
             .context("ORBIT_NATS_URL must name a valid NATS server address")?;
-        let firewall_ports = transport_ports(std::env::var("ORBIT_FIREWALL_PORTS"), nats_port)?;
+        let firewall_ports = transport_ports(std::env::var("ORBIT_FIREWALL_PORTS"))?;
         Ok(Self {
             roles: executor::roles::Settings {
                 firewall_ports,
+                agent_nats_port: nats_port,
                 http_port: orbit_proto::role_settings::DEFAULT_CADDY_HTTP_PORT,
                 https_port: orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT,
                 websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
@@ -158,13 +159,10 @@ async fn connect_nats(config: &Config) -> anyhow::Result<async_nats::Client> {
 
 fn transport_ports(
     configured: Result<String, std::env::VarError>,
-    agent_nats: std::num::NonZeroU16,
-) -> anyhow::Result<orbit_proto::firewall::TransportPorts> {
-    use orbit_proto::firewall::TransportPorts;
-
+) -> anyhow::Result<Option<orbit_proto::firewall::TransportPorts>> {
     match configured {
-        Ok(raw) => serde_json::from_str(&raw).ok(),
-        Err(std::env::VarError::NotPresent) => Some(TransportPorts::bootstrap(agent_nats)),
+        Ok(raw) => serde_json::from_str(&raw).ok().map(Some),
+        Err(std::env::VarError::NotPresent) => Some(None),
         Err(_) => None,
     }
     .context("ORBIT_FIREWALL_PORTS must contain the Gateway's transport ports")
@@ -363,11 +361,11 @@ mod tests {
     use crate::executor::firewall::tests::TestKernel;
 
     #[test]
-    fn split_nats_bootstrap_includes_both_listeners() {
-        let agent_port = std::num::NonZeroU16::new(4253).unwrap();
-        let ports = transport_ports(Err(std::env::VarError::NotPresent), agent_port).unwrap();
-        assert_eq!(ports.nats.get(), 4222);
-        assert_eq!(ports.agent_nats, agent_port);
+    fn missing_transport_environment_leaves_ports_unconfigured() {
+        assert_eq!(
+            transport_ports(Err(std::env::VarError::NotPresent)).unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -403,9 +401,8 @@ mod tests {
             subject_prefix: DEFAULT_SUBJECT_PREFIX.into(),
             agent_unit: DEFAULT_AGENT_UNIT.into(),
             roles: executor::roles::Settings {
-                firewall_ports: orbit_proto::firewall::TransportPorts::bootstrap(
-                    std::num::NonZeroU16::new(closed_port).unwrap(),
-                ),
+                firewall_ports: None,
+                agent_nats_port: std::num::NonZeroU16::new(closed_port).unwrap(),
                 http_port: 80,
                 https_port: 443,
                 websocket_port: 8790,

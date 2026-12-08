@@ -243,7 +243,7 @@ pub async fn run(
                 continue;
             }
         };
-        if state.firewall.is_some_and(|state| state.needs_reconcile()) {
+        if state.firewall.is_none_or(|state| state.needs_reconcile()) {
             let settings = settings.clone();
             match tokio::task::spawn_blocking(move || firewall::reconcile(&settings, None)).await {
                 Ok(Ok(())) => {}

@@ -20,7 +20,7 @@ use orbit_proto::role_settings::{
     DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
     DEFAULT_MAILPIT_UI_PORT,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::db::firewall::{Rule, drift};
@@ -155,21 +155,20 @@ impl GatewayPorts {
     pub(crate) fn configure_order(self, kind: &str, params: &mut Value) -> Result<(), String> {
         use orbit_proto::action;
 
-        let mut ports = self.transport();
         match kind {
-            action::NODE_CONVERGE | action::ROLE_ADD | action::ROLE_REMOVE => {}
-            action::VPN_CONVERGE => {
-                // Use the same Gateway-owned port the order will set on the hub interface.
-                let port = NonZeroU16::deserialize(&params["listen_port"])
-                    .map_err(|err| format!("vpn.input_invalid: listen_port: {err}"))?;
-                ports.wireguard = Some(port);
-            }
+            action::NODE_CONVERGE
+            | action::ROLE_ADD
+            | action::ROLE_REMOVE
+            | action::VPN_CONVERGE => {}
             _ => return Ok(()),
         }
         let params = params
             .as_object_mut()
             .ok_or("node configuration params must be an object")?;
-        params.insert("transport_ports".into(), serde_json::json!(ports));
+        params.insert(
+            "transport_ports".into(),
+            serde_json::json!(self.transport()),
+        );
         Ok(())
     }
 
@@ -530,11 +529,12 @@ pub fn error(agent: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
+    use serde::Deserialize;
 
     use super::*;
 
     #[test]
-    fn transport_settings_follow_node_orders_and_the_hub_listen_port() {
+    fn node_and_hub_orders_carry_the_same_fleet_transport_ports() {
         use orbit_proto::action;
 
         let gateway = GatewayPorts::from_config(
@@ -559,12 +559,7 @@ mod tests {
             assert_eq!(ports.nats.get(), 4252);
             assert_eq!(ports.agent_nats.get(), 4253);
             assert_eq!(ports.realtime.unwrap().get(), 4254);
-            let wireguard = if kind == action::VPN_CONVERGE {
-                51822
-            } else {
-                51821
-            };
-            assert_eq!(ports.wireguard.unwrap().get(), wireguard);
+            assert_eq!(ports.wireguard.unwrap().get(), 51821);
         }
 
         let mut params = json!({"rule": {}});

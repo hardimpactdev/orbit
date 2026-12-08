@@ -69,9 +69,6 @@ fn locked<T>(host: &Host, run: impl FnOnce() -> Result<T, String>) -> Result<T, 
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: HubInput = parse(params, "vpn.input_invalid")?;
     input.wireguard.validate()?;
-    if input.transport_ports.wireguard != Some(input.wireguard.listen_port) {
-        return Err("vpn.input_invalid: transport_ports.wireguard must match listen_port".into());
-    }
     let _role_lock = role::lock(&ctx.roles)?;
     input.dns.validate()?;
     if !has_role(ctx, "vpn") {
@@ -131,6 +128,8 @@ pub fn role_removed(ctx: &Context, purge: bool) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::executor::firewall::tests::TestKernel;
+    use crate::executor::{converge::converge_with, tests::ctx};
+    use orbit_firewall::nft::{Expr, Verdict};
     use orbit_proto::firewall::PolicyMode;
 
     #[test]
@@ -139,14 +138,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut roles = roles::tests::settings("orbit");
         roles.state = dir.path().to_str().unwrap().into();
-        let kernel = TestKernel::default();
+        let kernel = TestKernel::with_wireguard_config(fixture.host.config());
         kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();
 
         let run = |port| {
             let input: HubInput = parse(
                 &json!({
                     "address": "10.6.0.1/24", "listen_port": port, "peers": [], "dns": {},
-                    "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": port},
+                    "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51820},
                 }),
                 "vpn.input_invalid",
             )
@@ -163,10 +162,57 @@ mod tests {
                 .into_iter()
                 .filter(|rule| rule.chain == "input" && rule.comment == "floor:wireguard")
                 .collect();
-            assert_eq!(wireguard.len(), 1);
+            assert_eq!(wireguard.len(), 2);
             wireguard
         };
         assert_ne!(run(51821), run(51822));
         assert!(!dir.path().join("firewall/rules.json").exists());
+    }
+
+    #[test]
+    fn plain_node_converge_keeps_the_hubs_listener_open() {
+        let fixture = fixture::Fixture::new("orbit");
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx();
+        ctx.roles.state = dir.path().to_str().unwrap().into();
+        let kernel = TestKernel::with_wireguard_config(fixture.host.config());
+        kernel
+            .restore(&ctx.roles, || Ok(PolicyMode::Enforce))
+            .unwrap();
+
+        let input: HubInput = parse(
+            &json!({
+                "address": "10.6.0.1/24", "listen_port": 51822, "peers": [], "dns": {},
+                "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51822},
+            }),
+            "vpn.input_invalid",
+        )
+        .unwrap();
+        converge_hub(&fixture.host, &input, |ports| {
+            kernel.configure(&ctx.roles, Some(ports))
+        })
+        .unwrap();
+        let listener_open = || {
+            kernel.ruleset().rules.iter().any(|rule| {
+                rule.chain == "input"
+                    && rule.comment == "floor:wireguard"
+                    && rule.exprs.last() == Some(&Expr::Verdict(Verdict::Accept))
+                    && rule.exprs.iter().any(|expr| {
+                        matches!(expr, Expr::Cmp { data, .. } if data == &51822u16.to_be_bytes())
+                    })
+            })
+        };
+        assert!(listener_open(), "vpn.converge opened the hub's port");
+
+        converge_with(
+            &ctx,
+            &json!({
+                "roles": [],
+                "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51821},
+            }),
+            |roles, ports| kernel.configure(roles, ports),
+        )
+        .unwrap();
+        assert!(listener_open(), "plain converge kept the hub's port open");
     }
 }

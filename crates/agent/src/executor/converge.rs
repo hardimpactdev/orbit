@@ -63,7 +63,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     converge_with(ctx, params, super::firewall::reconcile)
 }
 
-fn converge_with(
+pub(super) fn converge_with(
     ctx: &Context,
     params: &Value,
     configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,

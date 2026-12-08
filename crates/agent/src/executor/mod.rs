@@ -191,9 +191,8 @@ pub(crate) mod tests {
             nats_credentials: std::path::PathBuf::from(&state).join("nats.nkey"),
             journal_dir: std::path::PathBuf::from(&state).join("journal"),
             roles: roles::Settings {
-                firewall_ports: orbit_proto::firewall::TransportPorts::bootstrap(
-                    std::num::NonZeroU16::new(4253).unwrap(),
-                ),
+                firewall_ports: None,
+                agent_nats_port: std::num::NonZeroU16::new(4253).unwrap(),
                 prefix: "orbit".into(),
                 http_port: 80,
                 https_port: 443,
