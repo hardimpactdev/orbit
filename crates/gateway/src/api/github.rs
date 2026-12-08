@@ -5,7 +5,7 @@
 //! `ShowGitHubAppAction`, `SyncGitHubAppAction`, `DestroyGitHubAppAction`, `GitHubAppData`, `GitHubAppInstallData`,
 //! `GitHubAppManifestPage` and `InstallGitHubAppRequest`. Nothing here contacts a node or starts an Operation: the
 //! Gateway answers within the request. `register` and `callback` are opened by the operator's browser and the webhook
-//! by GitHub, so they sit outside the bearer token; the registration's single-use state and the webhook's HMAC guard
+//! by GitHub, so they sit outside the WireGuard peer check; the registration's single-use state and the webhook's HMAC guard
 //! them instead.
 
 use axum::{

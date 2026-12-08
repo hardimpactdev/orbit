@@ -6,7 +6,7 @@
 //!
 //! - Validates `Idempotency-Key` (exactly one header, 1 to 128 ASCII chars from `A-Za-z0-9._:-`)
 //!   before target lookup or admission.
-//! - Scopes keys per authenticated caller (SHA-256 of the bearer token, never stored in plain text)
+//! - Scopes keys per authenticated calling node (canonical WireGuard address and node creation time)
 //!   and operation kind. WebSocket registry operations (`websocket.*`) also refuse reusing a key
 //!   across different WebSocket kinds with `409 websocket.idempotency_conflict`.
 //! - Fingerprints the canonicalized request (method, route pattern, sorted target params, sorted

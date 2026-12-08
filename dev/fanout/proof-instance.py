@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Instance proof in a base clone: a small Laravel app on the inner app-dev, through the proxy. Runs as root in the clone
-(fanout-x.sh --root, or incus exec). The bearer token is read from the inner gateway's gateway.env and never printed.
+(fanout-x.sh --root, or incus exec). Calls the inner Gateway without a bearer token; the Gateway identifies the caller by
+the clone host's WireGuard peer address.
 
 Creates the laravel-app Project `proof-laravel` (laravel/laravel, branch 10.x: the pinned static PHP has no mbregex, which
 Laravel 11 and later need), a `composer install` setup step, and its `default` Instance on app-dev. Then it checks that the
@@ -17,13 +18,11 @@ API = "http://10.232.2.11:8080/api/v1"
 NODE = "app-dev"
 SLUG = "proof-laravel"
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-TOKEN = subprocess.run(["incus", "exec", "gateway", "--", "sed", "-n", "s/^ORBIT_TOKEN=//p", "/etc/orbit/gateway.env"],
-                       capture_output=True, text=True, check=True).stdout.strip()
 
 
 def api(method, path, body=None):
     req = urllib.request.Request(API + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             text = r.read()
