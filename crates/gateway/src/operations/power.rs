@@ -1,8 +1,8 @@
 //! Development Instance power: `instance.sleep` and `instance.wake` (Orbit's `InstanceSleep` and `InstanceWake`).
 //!
 //! The agent freezes or stops the container and keeps its memory plan; a wake resumes or boots it and waits until the
-//! web answers. Every app Route carries a wake handler, so a visit to a sleeping Instance wakes it through the Gateway's
-//! runtime activation endpoint ([`activate`]). Both actions are safe to repeat: the agent holds one lock per Instance.
+//! web answers. Every app Route carries a wake handler, so a visit to a sleeping Instance starts an `instance.wake` through
+//! the Gateway's runtime activation endpoint. Both actions are safe to repeat: the agent holds one lock per Instance.
 
 use chrono::Utc;
 use orbit_proto::action;
@@ -169,22 +169,6 @@ pub async fn wake(state: AppState, id: i64) -> JobResult {
         .await
         .map_err(db_err)?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))
-}
-
-/// The runtime activation a Route's wake handler asks for: wakes the Instance and answers once it serves. Starts no
-/// Operation; the visit waits for the answer.
-pub async fn activate(state: &AppState, i: &Instance) -> Result<(), String> {
-    require_online(state, &i.node).await?;
-    send_action(
-        state,
-        &i.node,
-        action::INSTANCE_WAKE,
-        wake_params(i, READY_SECONDS).await?,
-    )
-    .await?;
-    idb::set_power(i.id, power::AWAKE, Utc::now())
-        .await
-        .map_err(db_err)
 }
 
 /// Wakes a sleeping development Instance through the power path before an action that needs its container running

@@ -951,7 +951,8 @@ async fn deploy(
         }
     };
     wait_for_processes(&state, find(&id).await?.id).await?;
-    let i = crate::api::transaction(async || {
+    // The busy check and the record share one transaction, so two deploys cannot both pass the check.
+    let (id, op) = crate::api::transaction(async || {
         let i = find(&id).await?;
         if !i.is_default() && !i.is_production() {
             return Err(ApiError::conflict(
@@ -972,16 +973,15 @@ async fn deploy(
                 format!("project {} holds no repository", p.slug),
             ));
         }
-        Ok(i)
+        let manual = crate::db::deployments::origin::MANUAL;
+        let input = json!({"instance_id": i.id, "commit": commit, "origin": manual});
+        Ok((i.id, operations::record(&i.node, ops::DEPLOY, input).await?))
     })
     .await?;
-    let id = i.id;
     let manual = crate::db::deployments::origin::MANUAL;
-    let input = json!({"instance_id": id, "commit": commit, "origin": manual});
-    let op = operations::start(&state, &i.node, ops::DEPLOY, input, move |s| {
+    operations::run(&state, op.clone(), move |s| {
         ops::deploy(s, id, commit, manual.to_owned())
-    })
-    .await?;
+    });
     Ok(accepted(op))
 }
 

@@ -111,6 +111,91 @@ async fn only_the_instances_own_node_activates_it_without_a_token(app: Applicati
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
+/// A Gateway whose visits wait 300 ms for other lifecycle work instead of Orbit's 30 s.
+fn short_hold() -> Application {
+    crate::app::testing_with(|s| s.process_admission_wait = std::time::Duration::from_millis(300))
+}
+
+async fn operations_of(kind: &str) -> Vec<db::OperationSummary> {
+    let filter = db::OperationFilter {
+        node: None,
+        kind: Some(kind),
+        status: None,
+        before: None,
+    };
+    db::list_operations(&filter, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, op)| op)
+        .collect()
+}
+
+/// Orbit's `InstanceWake::activate`: a visit admits an `instance.wake` Operation, so it never wakes the container beside a
+/// transfer, sleep, deploy or other lifecycle Operation; it waits for that Operation and then answers busy.
+#[laravel::test(app = short_hold)]
+async fn a_visit_waits_for_lifecycle_work_and_records_its_wake(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", false).await;
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    let uri = format!("/api/v1/runtime-activations/app-instance/{id}");
+    let visit = || s.app.request(Method::GET, &uri).with_ip([10, 9, 0, 5]);
+
+    let transfer = operations::record("dev", "instance.transfer", json!({"instance_id": id}))
+        .await
+        .unwrap();
+    let res = visit().await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        res.text().contains("busy with other work"),
+        "{}",
+        res.text()
+    );
+    assert!(operations_of("instance.wake").await.is_empty());
+
+    // A sleep that ends within the visit's wait, with the Instance asleep: the visit then records its own wake.
+    let mut done = transfer.clone();
+    done.status = db::Status::Failed;
+    done.finished_at = Some(Utc::now());
+    db::finish_operation(&done).await.unwrap();
+    let sleep = operations::record("dev", "instance.sleep", json!({"instance_id": id}))
+        .await
+        .unwrap();
+    idb::set_power(id, "asleep", Utc::now()).await.unwrap();
+    let ended = laravel::task::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut done = sleep;
+        done.status = db::Status::Succeeded;
+        done.finished_at = Some(Utc::now());
+        db::finish_operation(&done).await.unwrap();
+    });
+    let res = visit().await;
+    ended.await.unwrap();
+    // The node is offline: the recorded wake fails, and the visit says so.
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(res.text().contains("The wake failed"), "{}", res.text());
+    let wakes = operations_of("instance.wake").await;
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].status, db::Status::Failed);
+
+    // A wake that another visit started and that ends with the Instance awake lets the waiting visit through.
+    let other = operations::record("dev", "instance.wake", json!({"instance_id": id}))
+        .await
+        .unwrap();
+    let ended = laravel::task::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        idb::set_power(id, "awake", Utc::now()).await.unwrap();
+        let mut done = other;
+        done.status = db::Status::Succeeded;
+        done.finished_at = Some(Utc::now());
+        db::finish_operation(&done).await.unwrap();
+    });
+    let res = visit().await;
+    ended.await.unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT, "{}", res.text());
+    assert_eq!(operations_of("instance.wake").await.len(), 2);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
     let s = state(&app).await;

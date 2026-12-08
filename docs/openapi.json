@@ -12522,7 +12522,7 @@
           "Instances"
         ],
         "security": [],
-        "description": "Caddy's `forward_auth` on the Instance's own node calls this for a visit to a sleeping Instance. It needs no bearer token; only a request from the address of the Instance's node is accepted. The visit waits while the Instance wakes.",
+        "description": "Caddy's `forward_auth` on the Instance's own node calls this for a visit to a sleeping Instance. It needs no bearer token; only a request from the address of the Instance's node is accepted. It starts an `instance.wake` Operation once no other Operation holds the Instance, waiting up to 30 seconds for one that does, and the visit waits while the Instance wakes.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceRef"
@@ -12533,7 +12533,7 @@
             "description": "The Instance is awake; Caddy proxies the visit."
           },
           "503": {
-            "description": "The caller is not the Instance's node, the Instance is not active, or the wake failed. A short plain-text reason that Caddy shows the visitor.",
+            "description": "The caller is not the Instance's node, the Instance is not active, another Operation still holds it after 30 seconds, or the wake failed. A short plain-text reason that Caddy shows the visitor.",
             "content": {
               "text/plain": {
                 "schema": {

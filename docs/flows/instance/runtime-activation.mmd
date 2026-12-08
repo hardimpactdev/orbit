@@ -34,14 +34,21 @@ sequenceDiagram
       GW--xN: 503 text/plain<br/>no-store, private · noindex
       N--xV: 503 with the reason
     else allowed
+      loop while another Operation holds the Instance, up to 30 s
+        GW->>D: Check busy and record instance.wake<br/>one transaction
+        %%> Rules:
+        %%> - a transfer, sleep, deploy, Process or Schedule change, or another wake holds the Instance: wait 250 ms and check again
+        %%> - the holding Operation left the Instance `awake`: answer `204` with no new wake
+        %%> - still held after 30 s: `503 The Instance is busy with other work. Try again shortly.`
+      end
       GW->>A: instance.wake order<br/>orbit.agent.{node}.orders · web · 30 s
       %%> What it does:
-      %%> - wakes the development container and waits up to 30 s for FrankenPHP; starts no Operation
+      %%> - wakes the development container and waits up to 30 s for FrankenPHP; the agent runs it after any other change of the same Instance
       %%> Not built yet:
       %%> - production Instance live release container wake on visit
       A-->>GW: Journaled receipt<br/>orbit.agent.{node}.receipts
       alt awake
-        GW->>D: Record power: awake
+        GW->>D: Record power: awake<br/>the Operation succeeds
         GW-->>N: 204 No Content<br/>Cache-Control: no-store
         N-->>V: Proxied to the woken Instance
       else wake failed

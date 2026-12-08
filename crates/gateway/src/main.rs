@@ -176,7 +176,8 @@ pub struct AppState {
     /// How long node.add waits for the node's first heartbeat.
     pub node_add_timeout: chrono::TimeDelta,
     /// How long a change of an Instance's Processes, or of the Instance while its Processes change, waits for the
-    /// other change to end before it answers `process.operation_busy` (Orbit's Process admission lock: 30 s).
+    /// other change to end before it answers `process.operation_busy` (Orbit's Process admission lock: 30 s). A visit to a
+    /// sleeping Instance waits as long for other lifecycle work before its wake is admitted.
     pub process_admission_wait: std::time::Duration,
     /// The domain every private Route ends in (`ORBIT_DOMAIN_SUFFIX`), such as `orbit`.
     pub domain_suffix: Arc<str>,

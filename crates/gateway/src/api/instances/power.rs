@@ -2,6 +2,9 @@
 //! `InstancePowerController` and `RuntimeActivationsController`).
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use axum::{
     extract::{ConnectInfo, Path},
@@ -15,8 +18,11 @@ use super::{find, settled};
 use crate::{
     AppState,
     api::{ApiResult, accepted},
-    db::{self, instances::status},
-    operations::{self, power},
+    db::{
+        self,
+        instances::{self as idb, status},
+    },
+    operations::{self, instances as ops, power},
 };
 
 pub fn routes(route: &mut Router) {
@@ -33,23 +39,22 @@ pub fn activation_routes(route: &mut Router) {
 }
 
 async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<Response> {
-    let i =
-        crate::api::transaction(async || settled(id, "instance.lifecycle_conflict").await).await?;
-    let id = i.id;
-    let op = operations::start(
-        state,
-        &i.node,
-        kind,
-        json!({"instance_id": id}),
-        move |s| async move {
-            if kind == power::SLEEP {
-                power::sleep(s, id).await
-            } else {
-                power::wake(s, id).await
-            }
-        },
-    )
+    // The check and the record share one transaction, so two requests cannot both pass the check.
+    let op = crate::api::transaction(async || {
+        let i = settled(id, "instance.lifecycle_conflict").await?;
+        Ok(operations::record(&i.node, kind, json!({"instance_id": i.id})).await?)
+    })
     .await?;
+    let id = op.input["instance_id"]
+        .as_i64()
+        .expect("the recorded input names the Instance");
+    operations::run(state, op.clone(), move |s| async move {
+        if kind == power::SLEEP {
+            power::sleep(s, id).await
+        } else {
+            power::wake(s, id).await
+        }
+    });
     Ok(accepted(op))
 }
 
@@ -80,24 +85,96 @@ async fn activate(
     }
 }
 
+/// What a visit's admission found in one transaction.
+enum Admission {
+    /// The Instance is not active.
+    Inactive(String),
+    /// A lifecycle, Process or Schedule Operation holds the Instance.
+    Busy,
+    /// The Instance woke while the visit waited: nothing is left to do.
+    Awake,
+    /// The visit recorded this `instance.wake`.
+    Started(Box<db::Operation>),
+}
+
+/// How often a visit reads the Instance's Operations again while it waits.
+const VISIT_POLL: Duration = Duration::from_millis(250);
+
+/// Orbit's `InstanceWake::activate`: a visit admits an `instance.wake` Operation the way `instance:wake` does, so it never
+/// runs beside a transfer, sleep, deploy or other change of the Instance. While another Operation holds the Instance the
+/// visit admits again until its wait ends; when that Operation left the Instance awake, the visit is let through. The
+/// visit then waits for its wake to end.
+fn unread() -> String {
+    "The Gateway could not read the Instance.".to_owned()
+}
+
 async fn activation(state: &AppState, caller: IpAddr, id: &str) -> Result<(), String> {
     let refused = || "The Instance's own node must ask for its wake.".to_owned();
     let i = find(id).await.map_err(|_| refused())?;
     let node = db::get_node(&i.node)
         .await
-        .map_err(|_| "The Gateway could not read the Instance.".to_owned())?
+        .map_err(|_| unread())?
         .ok_or_else(refused)?;
     if !node_addresses(&node.host).await.contains(&caller) {
         return Err(refused());
     }
-    if i.status != status::ACTIVE {
-        return Err(format!("The Instance is {}, not active.", i.status));
+    let admit_until = Instant::now() + state.process_admission_wait;
+    let mut waited = false;
+    let op = loop {
+        let admission = crate::api::transaction(async || {
+            let i = find(id).await?;
+            if i.status != status::ACTIVE {
+                return Ok(Admission::Inactive(i.status));
+            }
+            if idb::busy(i.id, &ops::busy_kinds()).await? {
+                return Ok(Admission::Busy);
+            }
+            if waited && i.power == idb::power::AWAKE {
+                return Ok(Admission::Awake);
+            }
+            let op = operations::record(&i.node, power::WAKE, json!({"instance_id": i.id})).await?;
+            Ok(Admission::Started(Box::new(op)))
+        })
+        .await
+        .map_err(|_| unread())?;
+        match admission {
+            Admission::Inactive(s) => return Err(format!("The Instance is {s}, not active.")),
+            Admission::Awake => return Ok(()),
+            Admission::Started(op) => break *op,
+            Admission::Busy if Instant::now() + VISIT_POLL >= admit_until => {
+                return Err("The Instance is busy with other work. Try again shortly.".to_owned());
+            }
+            Admission::Busy => {
+                waited = true;
+                tokio::time::sleep(VISIT_POLL).await;
+            }
+        }
+    };
+    let (op_id, instance) = (op.id, i.id);
+    operations::run(state, op, move |s| power::wake(s, instance));
+    // The wake's own wait for the web, and time for its order to reach the node and answer.
+    let wake_until = Instant::now() + Duration::from_secs(power::READY_SECONDS + 15);
+    loop {
+        let op = db::get_operation(op_id)
+            .await
+            .map_err(|_| unread())?
+            .ok_or_else(|| "The Gateway lost the wake.".to_owned())?;
+        match op.status {
+            db::Status::Succeeded => return Ok(()),
+            db::Status::Failed => {
+                let e = op.error.unwrap_or_default();
+                tracing::warn!(instance, error = %e, "runtime activation failed");
+                let code = e.split_once(':').map_or("instance.wake_failed", |(c, _)| c);
+                return Err(format!(
+                    "The wake failed ({code}). Reload the page to try again."
+                ));
+            }
+            db::Status::Running if Instant::now() >= wake_until => {
+                return Err("The Instance is still waking. Reload the page in a moment.".to_owned());
+            }
+            db::Status::Running => tokio::time::sleep(VISIT_POLL).await,
+        }
     }
-    power::activate(state, &i).await.map_err(|e| {
-        tracing::warn!(instance = i.id, error = %e, "runtime activation failed");
-        let code = e.split_once(':').map_or("instance.wake_failed", |(c, _)| c);
-        format!("The wake failed ({code}). Reload the page to try again.")
-    })
 }
 
 /// The addresses a node's `host` names: the address itself, or what the name resolves to.

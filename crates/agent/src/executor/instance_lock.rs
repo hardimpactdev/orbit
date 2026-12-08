@@ -1,6 +1,6 @@
-//! One mutating change of an Instance at a time. The agent runs several orders at once, and Instance lifecycle,
-//! Process, attachment access (ACL, `/etc/hosts`, CA trust), and `.env` / release environment actions rewrite shared
-//! per-Instance state; so they run one after the other on the same Instance. The Gateway already holds the second
+//! One mutating change of an Instance at a time. The agent runs several orders at once, and Instance lifecycle (power and
+//! transfer included), Process, Schedule, attachment access (ACL, `/etc/hosts`, CA trust), and `.env` / release
+//! environment actions rewrite shared per-Instance state; so they run one after the other on the same Instance. The Gateway already holds the second
 //! request until the first Operation ends; this lock is the agent's own defence.
 
 use std::collections::HashSet;
@@ -20,8 +20,9 @@ static HELD: LazyLock<Held> = LazyLock::new(|| Held {
     freed: Condvar::new(),
 });
 
-/// The Instance whose state the order mutates: lifecycle, setup, mail, environment/access changes (including release
-/// environment refreshes), and `process.*` changes of an Instance's Process. None for reads and node-owned Processes.
+/// The Instance whose state the order mutates: lifecycle, power, transfer, setup, mail, environment/access changes
+/// (including release environment refreshes), `schedule.*` changes, and `process.*` changes of an Instance's Process.
+/// None for reads and node-owned Processes.
 pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
     let changes = matches!(
         kind,
@@ -34,6 +35,17 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
             | action::INSTANCE_CONNECTION_ENVIRONMENT
             | action::INSTANCE_SYNC_ENVIRONMENT
             | action::INSTANCE_RELEASE_ENVIRONMENT
+            | action::INSTANCE_SLEEP
+            | action::INSTANCE_WAKE
+            | action::INSTANCE_TRANSFER_EXPORT
+            | action::INSTANCE_TRANSFER_IMPORT
+            | action::INSTANCE_TRANSFER_RESTORE
+            | action::SCHEDULE_CREATE
+            | action::SCHEDULE_ENABLE
+            | action::SCHEDULE_DISABLE
+            | action::SCHEDULE_RUN
+            | action::SCHEDULE_DESTROY
+            | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
             | action::PROCESS_CREATE
             | action::PROCESS_UPDATE
             | action::PROCESS_START
@@ -95,6 +107,23 @@ mod tests {
             Some(7)
         );
         assert_eq!(instance_of(action::INSTANCE_ROLLBACK, &i), Some(7));
+        // Power, transfer and Schedule changes hold the Instance too, so a visit's wake never runs beside an export.
+        for kind in [
+            action::INSTANCE_SLEEP,
+            action::INSTANCE_WAKE,
+            action::INSTANCE_TRANSFER_EXPORT,
+            action::INSTANCE_TRANSFER_IMPORT,
+            action::INSTANCE_TRANSFER_RESTORE,
+            action::SCHEDULE_CREATE,
+            action::SCHEDULE_ENABLE,
+            action::SCHEDULE_DISABLE,
+            action::SCHEDULE_RUN,
+            action::SCHEDULE_DESTROY,
+            action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS,
+        ] {
+            assert_eq!(instance_of(kind, &i), Some(7), "{kind}");
+        }
+        assert_eq!(instance_of(action::SCHEDULE_LOGS, &i), None);
         // A node's own Process and a read hold nothing.
         assert_eq!(
             instance_of(action::PROCESS_CREATE, &json!({"process_id": 3})),

@@ -350,7 +350,8 @@ async fn clone(
 /// Starts instance.rollback of a production Instance with a retained release.
 async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     super::wait_for_processes(&state, find(&id).await?.id).await?;
-    let i = crate::api::transaction(async || {
+    // The busy check and the record share one transaction, so a rollback cannot pass beside a deploy.
+    let (id, op) = crate::api::transaction(async || {
         let i = find(&id).await?;
         if !i.is_production() {
             return Err(ApiError::conflict(
@@ -372,18 +373,11 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
                 format!("instance {} has no retained release", i.id),
             ));
         }
-        Ok(i)
+        let op = operations::record(&i.node, ops::ROLLBACK, json!({"instance_id": i.id})).await?;
+        Ok((i.id, op))
     })
     .await?;
-    let id = i.id;
-    let op = operations::start(
-        &state,
-        &i.node,
-        ops::ROLLBACK,
-        json!({"instance_id": id}),
-        move |s| ops::rollback(s, id),
-    )
-    .await?;
+    operations::run(&state, op.clone(), move |s| ops::rollback(s, id));
     Ok(accepted(op))
 }
 
