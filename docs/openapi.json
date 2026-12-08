@@ -3241,7 +3241,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`process.name_taken`, `process.target_inactive` when the target Instance is asleep or not active, `process.operation_busy` after waiting up to 30 s for an Instance Operation, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`process.name_taken`, `process.target_inactive` when the target Instance is asleep or not active, `process.operation_busy` after waiting up to 30 s for an Instance Operation, or `operation.idempotency_conflict`); or the Process would collide with a development-server preset on port 5173 (`process.container_port_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3746,7 +3746,7 @@
             }
           },
           "422": {
-            "description": "The body is invalid or names the Process's identity (`target_type`, `target_id`, `name`) or `start` (`validation.failed`), or it changes the runtime (`process.target_unsupported`).",
+            "description": "The body is invalid or names the Process's identity (`target_type`, `target_id`, `name`) or `start` (`validation.failed`), or it changes the runtime (`process.target_unsupported`); or the Process runs a development-server preset (`process.option_invalid`).",
             "content": {
               "application/json": {
                 "schema": {
