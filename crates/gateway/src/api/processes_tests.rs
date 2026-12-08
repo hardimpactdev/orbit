@@ -679,9 +679,10 @@ async fn a_docker_update_needs_a_pinned_image(app: Application) {
 fn without_containers() -> Application {
     crate::app::testing_with(|s| {
         let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
-            orbit_proto::action::PROCESS_UPDATE => {
-                Err("process.not_found: the Process has no unit (step read)".into())
-            }
+            orbit_proto::action::PROCESS_UPDATE => Err(orbit_proto::ActionError::coded(
+                "process.not_found",
+                "the Process has no unit (step read)",
+            )),
             _ => Ok(json!({"state": "running"})),
         });
         s.bus = std::sync::Arc::new(
@@ -694,21 +695,20 @@ fn without_containers() -> Application {
 /// does not start and its previous unit is back, `/bin/broken` leaves the Process without its unit running.
 fn judging_units() -> Application {
     crate::app::testing_with(|s| {
-        let agent = crate::bus::fake::Agent::new(|_, params| {
-            match params["command"][0].as_str() {
-            Some("/bin/refused") => Err(
-                "process.candidate_invalid: the new unit does not pass systemd-analyze verify (step verify-unit, exit 1)"
-                    .into(),
-            ),
-            Some("/bin/restored") => Err(
-                "process.activation_failed: the new unit did not take over, and the previous one is back (step start, exit 1)"
-                    .into(),
-            ),
-            Some("/bin/broken") => Err(
-                "process.start_failed: the Process did not start (step start, exit 1)".into(),
-            ),
+        let agent = crate::bus::fake::Agent::new(|_, params| match params["command"][0].as_str() {
+            Some("/bin/refused") => Err(orbit_proto::ActionError::coded(
+                "process.candidate_invalid",
+                "the new unit does not pass systemd-analyze verify (step verify-unit, exit 1)",
+            )),
+            Some("/bin/restored") => Err(orbit_proto::ActionError::coded(
+                "process.activation_failed",
+                "the new unit did not take over, and the previous one is back (step start, exit 1)",
+            )),
+            Some("/bin/broken") => Err(orbit_proto::ActionError::coded(
+                "process.start_failed",
+                "the Process did not start (step start, exit 1)",
+            )),
             _ => Ok(json!({"state": "active"})),
-        }
         });
         s.bus = std::sync::Arc::new(
             crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),

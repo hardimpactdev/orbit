@@ -707,9 +707,15 @@ fn failing_releases() -> Application {
                 }
                 action::INSTANCE_DEPLOY | action::INSTANCE_ROLLBACK => {
                     if SWITCHED.load(std::sync::atomic::Ordering::SeqCst) {
-                        Err("deployment.step_failed: after-activation step 1 failed; the new release serves".into())
+                        Err(orbit_proto::ActionError::coded(
+                            "deployment.step_failed",
+                            "after-activation step 1 failed; the new release serves",
+                        ))
                     } else {
-                        Err("deployment.not_ready: shop.orbit answered 502 through Caddy".into())
+                        Err(orbit_proto::ActionError::coded(
+                            "deployment.not_ready",
+                            "shop.orbit answered 502 through Caddy",
+                        ))
                     }
                 }
                 action::ROUTE_CADDY_CONVERGE => Ok(json!({"sites": 1, "skipped": []})),
@@ -843,7 +849,7 @@ async fn a_failed_release_follows_what_serves_and_uses_only_active_routes(app: A
     }
     let (worker_id, queue_id, web_id) = (existing[0], existing[1], existing[2]);
     let owner = pdb::Owner::Instance(id);
-    let release = async |path: &str, body: Option<serde_json::Value>| {
+    let release = async |path: &str, body: Option<serde_json::Value>, code: &str| {
         let (st, res) = call(
             &s,
             Method::POST,
@@ -856,6 +862,7 @@ async fn a_failed_release_follows_what_serves_and_uses_only_active_routes(app: A
         let op = res["data"]["id"].as_str().unwrap().to_owned();
         let (_, done) = call(&s, Method::GET, &format!("/api/v1/operations/{op}"), None).await;
         assert_eq!(done["data"]["status"], "failed", "{done}");
+        assert_eq!(done["data"]["error_code"], code, "{done}");
         done["data"]["error"]
             .as_str()
             .unwrap_or_default()
@@ -871,7 +878,12 @@ async fn a_failed_release_follows_what_serves_and_uses_only_active_routes(app: A
     };
 
     // Failing before the switch: deploy and rollback leave existing records untouched and remove the new `creating` row.
-    let err = release("deploy", Some(json!({"commit": "3".repeat(40)}))).await;
+    let err = release(
+        "deploy",
+        Some(json!({"commit": "3".repeat(40)})),
+        "deployment.not_ready",
+    )
+    .await;
     assert!(err.starts_with("deployment.not_ready"), "{err}");
     for pid in [worker_id, queue_id, web_id] {
         let p = pdb::get_process(pid).await.unwrap().unwrap();
@@ -888,7 +900,7 @@ async fn a_failed_release_follows_what_serves_and_uses_only_active_routes(app: A
     );
     assert!(pdb::find_by_name(&owner, "ssr").await.unwrap().is_none());
 
-    let err = release("rollback", None).await;
+    let err = release("rollback", None, "deployment.not_ready").await;
     assert!(err.starts_with("deployment.not_ready"), "{err}");
     assert!(pdb::find_by_name(&owner, "ssr").await.unwrap().is_none());
     assert_eq!(
@@ -909,7 +921,12 @@ async fn a_failed_release_follows_what_serves_and_uses_only_active_routes(app: A
     // Failing after the switch (e.g. required after_activation step): readback confirms `4…` serves, so the
     // records follow the new release atomically (`web` takes its new command, `ssr` becomes active, `queue` goes).
     SWITCHED.store(true, std::sync::atomic::Ordering::SeqCst);
-    let err = release("deploy", Some(json!({"commit": "4".repeat(40)}))).await;
+    let err = release(
+        "deploy",
+        Some(json!({"commit": "4".repeat(40)})),
+        "deployment.step_failed",
+    )
+    .await;
     assert!(err.starts_with("deployment.step_failed"), "{err}");
     let inst = idb::get(id).await.unwrap().unwrap();
     assert_eq!(inst.release_live.as_deref(), Some("4".repeat(40).as_str()));
@@ -936,9 +953,14 @@ async fn a_failed_release_follows_what_serves_and_uses_only_active_routes(app: A
         rdb::set_status(r.id, "failed", Utc::now()).await.unwrap();
     }
     let runs_before = agent.runs().len();
-    let err = release("deploy", Some(json!({"commit": "5".repeat(40)}))).await;
+    let err = release(
+        "deploy",
+        Some(json!({"commit": "5".repeat(40)})),
+        "deployment.route_unavailable",
+    )
+    .await;
     assert!(err.starts_with("deployment.route_unavailable"), "{err}");
-    let err = release("rollback", None).await;
+    let err = release("rollback", None, "deployment.route_unavailable").await;
     assert!(err.starts_with("deployment.route_unavailable"), "{err}");
     assert_eq!(agent.runs().len(), runs_before);
 }

@@ -19,6 +19,8 @@
 //! recorded in `operation_steps` with distinct step keys (`forward.*`, `rollback.*`) and distinct order steps, so a
 //! Gateway restart mid-rollback always finishes the rollback and never replays the forward path.
 
+use crate::operations::JobError;
+
 use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
@@ -115,47 +117,62 @@ async fn load(id: i64) -> Result<Instance, String> {
 /// Why the forward path stopped: a failure before cutover triggers rollback, while a failure
 /// cleaning up the old source container after cutover does not roll the Instance back.
 enum StepError {
-    Rollback(String),
-    Cleanup(String),
+    Rollback(JobError),
+    Cleanup(JobError),
 }
 
 impl From<String> for StepError {
     fn from(e: String) -> Self {
+        Self::Rollback(e.into())
+    }
+}
+
+impl From<JobError> for StepError {
+    fn from(e: JobError) -> Self {
         Self::Rollback(e)
     }
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Rollback {
+    #[serde(flatten)]
+    error: JobError,
+    imported: bool,
+    moved: bool,
+}
+
 pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
-        return finish_rollback(&state, &plan, &rollback).await;
+        let rollback = serde_json::from_value(rollback)
+            .map_err(|e| format!("read the recorded transfer failure: {e}"))?;
+        return finish_rollback(&state, &plan, rollback).await;
     }
     match steps(&state, &plan).await {
         Ok(out) => Ok(out),
         Err(StepError::Cleanup(e)) => Err(e),
         Err(StepError::Rollback(e)) => {
-            let rollback = json!({
-                "error": e,
-                "imported": load_step(STEP_IMPORT).await?.is_some(),
-                "moved": load_step(STEP_MOVE_INSTANCE).await?.is_some(),
-            });
-            record_step(STEP_ROLLBACK_START, &rollback).await?;
-            finish_rollback(&state, &plan, &rollback).await
+            let rollback = Rollback {
+                error: e.map_message(|text| orbit_redact::redact_credentials(&text)),
+                imported: load_step(STEP_IMPORT).await?.is_some(),
+                moved: load_step(STEP_MOVE_INSTANCE).await?.is_some(),
+            };
+            record_step(STEP_ROLLBACK_START, &json!(rollback)).await?;
+            finish_rollback(&state, &plan, rollback).await
         }
     }
 }
 
-async fn finish_rollback(state: &AppState, plan: &Plan, rollback: &Value) -> JobResult {
-    let error = rollback["error"]
-        .as_str()
-        .unwrap_or("instance.transfer failed")
-        .to_owned();
-    let imported = rollback["imported"].as_bool().unwrap_or(false);
-    let moved = rollback["moved"].as_bool().unwrap_or(false);
+async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> JobResult {
+    let Rollback {
+        error,
+        imported,
+        moved,
+    } = rollback;
     match roll_back(state, plan, imported, moved).await {
         Ok(()) => Err(error),
-        Err(r) => Err(format!(
-            "{error}; the rollback failed too, the Instance needs a person: {r}"
-        )),
+        Err(r) => Err(error.map_message(|text| {
+            format!("{text}; the rollback failed too, the Instance needs a person: {r}")
+        })),
     }
 }
 
@@ -185,7 +202,7 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
         let from = crate::objects::Source::Out(&plan.source);
         crate::objects::hand_over(state, from, &plan.destination, &plan.transfer)
             .await
-            .map_err(|e| format!("instance.transfer_send_failed: {e}"))?;
+            .map_err(|e| JobError::coded("instance.transfer_send_failed", format_args!("{e}")))?;
         record_step(STEP_COPY, &json!({})).await?;
     }
     let imported = match load_step(STEP_IMPORT).await? {
@@ -308,14 +325,17 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
     )
     .await
     .map_err(|e| {
-        StepError::Cleanup(format!(
-            "instance.transfer_cleanup_failed: the Instance runs on {}, but its old container on {} stays: {e}",
-            plan.destination, plan.source
+        StepError::Cleanup(JobError::coded(
+            "instance.transfer_cleanup_failed",
+            format_args!(
+                "the Instance runs on {}, but its old container on {} stays: {e}",
+                plan.destination, plan.source
+            ),
         ))
     })?;
     forget_revoked(&revocations)
         .await
-        .map_err(StepError::Cleanup)?;
+        .map_err(|error| StepError::Cleanup(error.into()))?;
     Ok(json!({
         "instance_id": plan.instance_id,
         "source": plan.source,
@@ -332,7 +352,7 @@ async fn move_records(
     container: &str,
     address: &str,
     environment: &Map<String, Value>,
-) -> Result<Vec<cdb::Revocation>, String> {
+) -> Result<Vec<cdb::Revocation>, JobError> {
     let move_instance = load_step(STEP_MOVE_INSTANCE).await?.is_none();
     let revocations = load_conn_revocations().await?;
     if !move_instance && (plan.conn_to.is_none() || revocations.is_some()) {
@@ -368,8 +388,11 @@ async fn move_records(
     moved.map_err(|error| {
         let database_error = db_err(error);
         match unavailable_port {
-            Some(port) => format!("conn.port_unavailable: port {port} on {}", plan.destination),
-            None => database_error,
+            Some(port) => JobError::coded(
+                "conn.port_unavailable",
+                format_args!("port {port} on {}", plan.destination),
+            ),
+            None => database_error.into(),
         }
     })
 }
@@ -394,7 +417,7 @@ async fn roll_back(
     plan: &Plan,
     imported: bool,
     moved: bool,
-) -> Result<(), String> {
+) -> Result<(), crate::operations::JobError> {
     if moved {
         if load_step(STEP_ROLLBACK_RECORDS).await?.is_none() {
             let i = load(plan.instance_id).await?;
@@ -495,7 +518,7 @@ async fn roll_back(
         .await?;
         record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
     }
-    power::record_awake(state, &i).await
+    power::record_awake(state, &i).await.map_err(Into::into)
 }
 
 async fn host(node: &str) -> Result<String, String> {

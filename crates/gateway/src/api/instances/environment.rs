@@ -262,7 +262,7 @@ mod tests {
         .clone()
     }
 
-    fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+    fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         assert_eq!(kind, action::INSTANCE_SYNC_ENVIRONMENT);
         let keys: Vec<&str> = params["set"]
             .as_array()
@@ -575,7 +575,12 @@ mod tests {
         crate::app::testing_with(|s| {
             s.bus = Arc::new(
                 crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Agent::new(
-                    |_, _| Err("instance.env_write_failed: .env is read-only".into()),
+                    |_, _| {
+                        Err(orbit_proto::ActionError::coded(
+                            "instance.env_write_failed",
+                            ".env is read-only",
+                        ))
+                    },
                 )),
             );
         })

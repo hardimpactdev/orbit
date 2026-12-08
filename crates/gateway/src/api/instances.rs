@@ -686,6 +686,7 @@ async fn create(
                         status: db::Status::Succeeded,
                         result: Some(json!({"instance_id": existing.id, "already_active": true})),
                         error: None,
+                        error_code: None,
                         created_at: now,
                         finished_at: Some(now),
                     };

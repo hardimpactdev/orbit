@@ -11,6 +11,8 @@
 //!
 //! A failed create or destroy leaves the Instance `failed`, to destroy and create again.
 
+use crate::operations::JobError;
+
 use std::time::Instant;
 
 use chrono::Utc;
@@ -235,10 +237,8 @@ pub(super) async fn finish_failed_provision_rollback(
     id: i64,
     rollback: &Value,
 ) -> JobResult {
-    let error = rollback["error"]
-        .as_str()
-        .unwrap_or("instance provisioning failed")
-        .to_owned();
+    let error: JobError = serde_json::from_value(rollback.clone())
+        .map_err(|e| format!("read the recorded provision failure: {e}"))?;
     if load_step(STEP_ROLLBACK_STATUS).await?.is_none() {
         idb::set_status(id, status::FAILED, Utc::now())
             .await
@@ -247,7 +247,9 @@ pub(super) async fn finish_failed_provision_rollback(
     }
     if load_step(STEP_ROLLBACK_WITHDRAW_ROUTES).await?.is_none() {
         if let Err(w) = withdraw_routes(state, id, false).await {
-            return Err(format!("{error}; withdrawing the Route also failed: {w}"));
+            return Err(
+                error.map_message(|text| format!("{text}; withdrawing the Route also failed: {w}"))
+            );
         }
         record_step(STEP_ROLLBACK_WITHDRAW_ROUTES, &json!({})).await?;
     }
@@ -279,7 +281,7 @@ pub async fn create(
         }
         // As Orbit: a failed create withdraws the Instance's Route; the record stays for the destroy.
         Err(e) => {
-            let rollback = json!({"error": e});
+            let rollback = json!(e.map_message(|text| orbit_redact::redact_credentials(&text)));
             record_step(STEP_ROLLBACK_START, &rollback).await?;
             finish_failed_provision_rollback(&state, id, &rollback).await
         }
@@ -290,7 +292,7 @@ pub async fn create(
 pub(super) async fn publish_routes(
     state: &AppState,
     i: &Instance,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, JobError> {
     let ids: Vec<i64> = {
         rdb::for_instance(i.id)
             .await
@@ -305,7 +307,7 @@ pub(super) async fn publish_routes(
     }
     crate::api::routes::converge_step(state, &i.node, &ids, None, "publish")
         .await
-        .map_err(|e| format!("route: {e}"))?;
+        .map_err(|e| e.map_message(|text| format!("route: {text}")))?;
     for id in ids {
         rdb::set_status(id, "active", Utc::now())
             .await
@@ -351,7 +353,11 @@ fn recorded_previous_status<'a>(plan: &'a WithdrawPlan, id: i64, fallback: &'a s
 /// a failed create's node is offline, the records change without the node, whose next converge drops any site left.
 /// The withdraw plan records whether to send a converge and what status to restore on failure. A resumed create uses
 /// the same plan.
-pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), String> {
+pub(super) async fn withdraw_routes(
+    state: &AppState,
+    id: i64,
+    delete: bool,
+) -> Result<(), crate::operations::JobError> {
     let (node, routes) = {
         let Some(i) = idb::get(id).await.map_err(db_err)? else {
             return Ok(());
@@ -424,7 +430,8 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
         }
         .map_err(db_err)?;
     }
-    res.map(|_| ()).map_err(|e| format!("route: {e}"))
+    res.map(|_| ())
+        .map_err(|e| e.map_message(|text| format!("route: {text}")))
 }
 
 /// The domain of Instance `i`: its own, else its first active Route's, else (during its create) its first pending
@@ -472,14 +479,18 @@ pub(crate) fn web(i: &Instance, p: &Project) -> Value {
 
 /// Copies an uploaded seed archive from the Gateway's bucket into `node`'s in-bucket, where only that node reads it
 /// (through the object relay). The upload stays until the create succeeded, so a retry copies it again.
-async fn seed_archive_on_node(state: &AppState, node: &str, archive: &Value) -> Result<(), String> {
+async fn seed_archive_on_node(
+    state: &AppState,
+    node: &str,
+    archive: &Value,
+) -> Result<(), JobError> {
     let name = archive["name"]
         .as_str()
         .ok_or("seed_archive: no name")?
         .to_owned();
     crate::objects::hand_over(state, crate::objects::Source::SeedArchives, node, &name)
         .await
-        .map_err(|e| format!("instance.seed_archive_missing: {e}"))?;
+        .map_err(|e| JobError::coded("instance.seed_archive_missing", format_args!("{e}")))?;
     Ok(())
 }
 
@@ -504,9 +515,9 @@ async fn create_phases(
                         .map_err(db_err)?
                         .ok_or("the default Instance was removed")?;
                     seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
-                    let snapshot = d
-                        .seed_snapshot
-                        .ok_or("instance.default_seed_missing: the default has no seed")?;
+                    let snapshot = d.seed_snapshot.ok_or_else(|| {
+                        JobError::coded("instance.default_seed_missing", "the default has no seed")
+                    })?;
                     json!({"instance_id": d.id, "snapshot": snapshot})
                 }
             };
@@ -692,7 +703,7 @@ async fn plan_attachments(
     state: &AppState,
     i: &Instance,
     databases: &[AttachDatabase],
-) -> Result<Attachments, String> {
+) -> Result<Attachments, JobError> {
     let mut out = Attachments {
         order: Value::Null,
         targets: Vec::new(),
@@ -714,9 +725,9 @@ async fn plan_attachments(
             .map_err(db_err)?
             .ok_or_else(|| format!("database {} was removed", spec.slug))?;
         if d.status != "active" {
-            return Err(format!(
-                "operation.target_busy: database {} is {}",
-                d.slug, d.status
+            return Err(JobError::coded(
+                "operation.target_busy",
+                format_args!("database {} is {}", d.slug, d.status),
             ));
         }
         let server = ddb::get_server_by_id(d.server_id)
@@ -730,9 +741,12 @@ async fn plan_attachments(
             server.bridge_address.as_deref(),
         )
         .ok_or_else(|| {
-            format!(
-                "database.network_unavailable: database server {} records no reachable address",
-                server.slug
+            JobError::coded(
+                "database.network_unavailable",
+                format_args!(
+                    "database server {} records no reachable address",
+                    server.slug
+                ),
             )
         })?;
         out.values
@@ -765,7 +779,7 @@ async fn plan_attachments(
 
 /// The default's database and WebSocket attachment keys and network access. The agent removes them for the seed and
 /// restores them before the units start. Null for an Instance without attachments. Secrets.
-async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, String> {
+async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, JobError> {
     let targets = ddb::targets(i.id).await.map_err(db_err)?;
     let websocket = wdb::target(i.id).await.map_err(db_err)?.is_some();
     if targets.is_empty() && !websocket {
@@ -793,21 +807,31 @@ async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, Str
 
 /// What `instance.create` sends for the Instance's Conn Server: the node address and port reserved at admission, the
 /// server's label `<instance>.<project slug>` and the workspace project's title.
-async fn conn_params(i: &Instance, p: &Project) -> Result<Value, String> {
+async fn conn_params(i: &Instance, p: &Project) -> Result<Value, JobError> {
     let env = crate::db::conn::get(i.id)
         .await
         .map_err(db_err)?
-        .ok_or("instance.conn_missing: the Instance has no Conn Server port")?;
+        .ok_or_else(|| {
+            JobError::coded(
+                "instance.conn_missing",
+                "the Instance has no Conn Server port",
+            )
+        })?;
     publication(i, p, &i.node, env.port).await
 }
 
 /// Where a transfer's destination publishes the Instance's Conn Server: its address and the port reserved there.
-pub async fn conn_publication(i: &Instance, node: &str, port: u16) -> Result<Value, String> {
+pub async fn conn_publication(i: &Instance, node: &str, port: u16) -> Result<Value, JobError> {
     let p = project_by_id(i.project_id).await?;
     publication(i, &p, node, port).await
 }
 
-async fn publication(i: &Instance, p: &Project, node: &str, port: u16) -> Result<Value, String> {
+async fn publication(
+    i: &Instance,
+    p: &Project,
+    node: &str,
+    port: u16,
+) -> Result<Value, crate::operations::JobError> {
     let host = crate::db::get_node(node)
         .await
         .map_err(db_err)?
@@ -951,10 +975,9 @@ async fn deploy_default(
         None => {
             require_online(state, &i.node).await?;
             super::power::ensure_awake(state, &i, Some("deploy-wake")).await?;
-            let branch = i
-                .branch
-                .clone()
-                .ok_or("instance.default_missing: the default has no branch yet")?;
+            let branch = i.branch.clone().ok_or_else(|| {
+                JobError::coded("instance.default_missing", "the default has no branch yet")
+            })?;
             // As Orbit's deploy-default: the Project's dev deploy steps, not its setup steps.
             let steps = crate::db::steps::dev_deploy_steps(p.id)
                 .await
@@ -989,7 +1012,7 @@ async fn deploy_default(
                     .or(out["seed"].as_str())
                     .ok_or("deploy: the answer has no seed")?
                     .to_owned();
-                Ok::<_, String>((out, commit, seed))
+                Ok::<_, JobError>((out, commit, seed))
             };
             let (out, commit, seed) = match answer.await {
                 Ok(answer) => answer,
@@ -1052,7 +1075,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                 match super::power::ensure_awake(&state, &i, Some("destroy-wake")).await {
                     Ok(()) => {}
                     // A failed Instance's container may already be gone; let destroy finish cleaning up.
-                    Err(e) if e.contains("unknown_target") => {}
+                    Err(e) if e.message().contains("unknown_target") => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -1566,6 +1589,7 @@ mod tests {
             status: db::Status::Failed,
             result: None,
             error: None,
+            error_code: Some(orbit_proto::ACTION_FAILED.into()),
             created_at: Utc::now(),
             finished_at: None,
         };
@@ -1696,7 +1720,9 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(
-            conflict.starts_with("process.container_port_conflict"),
+            conflict
+                .message()
+                .starts_with("process.container_port_conflict"),
             "{conflict}"
         );
 

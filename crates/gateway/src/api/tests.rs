@@ -507,7 +507,7 @@ fn leaking_database() -> Application {
     crate::app::testing_with(|s| {
         let agent = crate::bus::fake::Agent::new(|kind, params| {
             if kind == orbit_proto::action::ROLE_ADD && params["role"] == "database" {
-                Err(secret_shapes())
+                Err(secret_shapes().into())
             } else {
                 Ok(json!({}))
             }
@@ -979,7 +979,7 @@ async fn node_remove_operation_checks_the_guards_before_contact(app: Application
             .await
             .unwrap_err();
         assert_eq!(
-            err,
+            err.message(),
             "node.has_firewall_rules: The Node still owns firewall rules."
         );
         assert!(db::get_node("n").await.unwrap().is_some());
@@ -1375,6 +1375,7 @@ async fn resume_takes_back_the_instances_running_operations_hold(app: Applicatio
         status: db::Status::Running,
         result: None,
         error: None,
+        error_code: None,
         created_at: Utc::now(),
         finished_at: None,
     };
@@ -1418,6 +1419,7 @@ async fn restart_fails_interrupted_operations_and_resumes_node_add(app: Applicat
         status: db::Status::Running,
         result: None,
         error: None,
+        error_code: None,
         created_at: Utc::now(),
         finished_at: None,
     };
@@ -1558,7 +1560,7 @@ async fn an_order_to_a_node_without_a_seal_key_is_not_sent(app: Application) {
     let err = crate::operations::send_action(&state, "a", "ping", json!({}))
         .await
         .unwrap_err();
-    assert!(err.contains("has no seal key"), "{err}");
+    assert!(err.message().contains("has no seal key"), "{err}");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1989,7 +1991,7 @@ async fn role_remove_operation_checks_the_guards_before_contact(app: Application
     .await
     .unwrap_err();
     assert_eq!(
-        err,
+        err.message(),
         "node.has_database_servers: Remove the Node Database servers first."
     );
     assert_eq!(
@@ -2030,7 +2032,7 @@ async fn node_remove_refuses_a_node_with_a_clone_source(app: Application) {
     let err = crate::operations::node_remove((*state).clone(), "n".into(), true)
         .await
         .unwrap_err();
-    assert!(err.starts_with("node.has_instances"), "{err}");
+    assert!(err.message().starts_with("node.has_instances"), "{err}");
     assert!(db::get_node("n").await.unwrap().is_some());
     assert_eq!(count("SELECT COUNT(*) FROM instances").await, 2);
     assert!(!db::node_removal::claimed("n").await.unwrap());
@@ -3678,7 +3680,7 @@ fn role_remove_partial_failure_marks_role_failed_and_clears_websocket_nodes() {
                 Err("remove instance host orbit-instances: incus.api_failed: DELETE /1.0/storage-pools/orbit-instances".into())
             }
             Some("database") => Err("node db1 did not answer within 1800s".into()),
-            other => Err(format!("unexpected role {other:?}")),
+            other => Err(format!("unexpected role {other:?}").into()),
         }
     });
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
@@ -3835,9 +3837,9 @@ fn role_remove_refusal_before_change_keeps_previous_status_and_routing() {
             ),
             Some("app-prod") => Err("order expired before the node ran it".into()),
             Some("websocket") => {
-                Err("host.lock_busy: /var/lib/orbit/agent/roles.lock is held".into())
+                Err(orbit_proto::ActionError::coded("host.lock_busy", "/var/lib/orbit/agent/roles.lock is held"))
             }
-            other => Err(format!("unexpected role {other:?}")),
+            other => Err(format!("unexpected role {other:?}").into()),
         }
     });
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));

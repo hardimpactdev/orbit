@@ -43,7 +43,13 @@ where
     )
     .await
     .map_err(db_err)?;
-    let res = job.await;
+    let res = job.await.map_err(|error| {
+        if error.code() == orbit_proto::ACTION_FAILED {
+            error.with_code("deployment.failed")
+        } else {
+            error
+        }
+    });
     let finish = match &res {
         Ok(out) => Finish {
             succeeded: true,
@@ -53,15 +59,12 @@ where
                 .or_else(|| best_effort(&out["best_effort_failed"])),
             ..Finish::default()
         },
-        Err(e) => {
-            let (failed_step, error_code) = outcome(e);
-            Finish {
-                succeeded: false,
-                failed_step,
-                error_code: Some(error_code),
-                ..Finish::default()
-            }
-        }
+        Err(e) => Finish {
+            succeeded: false,
+            failed_step: e.phase().map(str::to_owned),
+            error_code: Some(e.code().to_owned()),
+            ..Finish::default()
+        },
     };
     if let Ok(out) = &res
         && let Some(c) = out["commit"].as_str()
@@ -122,58 +125,9 @@ fn best_effort(steps: &Value) -> Option<Value> {
     }
 }
 
-fn is_code(s: &str) -> bool {
-    let mut parts = s.split('.');
-    let ok = |p: Option<&str>| {
-        p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-    };
-    ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
-}
-
-fn is_phase(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-}
-
-/// The phase a failed run stopped in and its error code, from an error such as `build: deployment.step_failed: …`. An
-/// error without a code is `deployment.failed`.
-pub fn outcome(error: &str) -> (Option<String>, String) {
-    let parts: Vec<&str> = error.split(": ").collect();
-    let failed_step = parts
-        .first()
-        .filter(|p| is_phase(p) && parts.len() > 1)
-        .map(|p| (*p).to_owned());
-    let code = parts
-        .iter()
-        .map(|p| p.trim())
-        .find(|p| is_code(p))
-        .unwrap_or("deployment.failed")
-        .to_owned();
-    (failed_step, code)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_failure_names_its_phase_and_code() {
-        assert_eq!(
-            outcome("build: deployment.step_failed: build step 2 (migrate) failed: x"),
-            (Some("build".into()), "deployment.step_failed".into())
-        );
-        assert_eq!(
-            outcome("deployment.node_capacity: ram needs 1 bytes, 0 available"),
-            (None, "deployment.node_capacity".into())
-        );
-        assert_eq!(
-            outcome("node app-prod is offline"),
-            (None, "deployment.failed".into())
-        );
-        assert_eq!(
-            outcome("public: deployment.switch_failed: restored the previous selection: down"),
-            (Some("public".into()), "deployment.switch_failed".into())
-        );
-    }
 
     #[test]
     fn phases_become_events_and_failed_best_effort_steps_are_named() {

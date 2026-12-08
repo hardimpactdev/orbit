@@ -13,6 +13,8 @@
 //! them. Private Routes take their certificates from the node's intermediate under the Fleet Root
 //! CA.
 
+use crate::operations::JobError;
+
 use axum::{
     Json,
     body::Bytes,
@@ -817,7 +819,7 @@ struct PublishedRoute {
 
 impl Change {
     /// Sends the in-flight candidate while SQLite still holds the previous Route and Instance values.
-    async fn publish(self, state: &AppState, route: Route) -> Result<PublishedRoute, String> {
+    async fn publish(self, state: &AppState, route: Route) -> Result<PublishedRoute, JobError> {
         let creating = matches!(self, Self::Create);
         let publishing = [route.id];
         let publishing = if creating { publishing.as_slice() } else { &[] };
@@ -865,7 +867,7 @@ impl PublishedRoute {
         self.route.instance_id
     }
 
-    async fn write_app_url(&mut self, state: &AppState, id: i64) -> Result<bool, String> {
+    async fn write_app_url(&mut self, state: &AppState, id: i64) -> Result<bool, JobError> {
         let Some(mut i) = idb::get(id).await.map_err(db_err)? else {
             return Ok(false);
         };
@@ -898,18 +900,18 @@ impl PublishedRoute {
         Ok(awake)
     }
 
-    async fn rollback(&self, state: &AppState, id: i64, error: String) -> String {
-        let mut error = format!("route.app_url_failed: {error}");
+    async fn rollback(&self, state: &AppState, id: i64, error: JobError) -> JobError {
+        let mut error = JobError::coded("route.app_url_failed", format_args!("{error}"));
         if let Err(again) = self.change.fail_create(&self.route).await {
-            error.push_str(&format!("; marking the Route failed: {again}"));
+            error = error.map_message(|text| format!("{text}; marking the Route failed: {again}"));
         }
         if let Err(again) = converge_step(state, &self.route.node, &[], None, "rollback").await {
             tracing::warn!(route = self.route.id, error = %again, "restoring the Route publication failed");
         }
         if let Err(again) = restore_app_url(state, id, &self.route.domain).await {
-            error.push_str(&format!(
-                "; writing the previous APP_URL back failed too: {again}"
-            ));
+            error = error.map_message(|text| {
+                format!("{text}; writing the previous APP_URL back failed too: {again}")
+            });
         }
         error
     }
@@ -1077,7 +1079,11 @@ async fn check_target(route: &Route, target: &rdb::InstanceTarget) -> ApiResult<
 }
 
 /// Restores the Instance's stored `APP_URL` and dev env after a failed candidate write.
-async fn restore_app_url(state: &AppState, id: i64, withdrawn: &str) -> Result<(), String> {
+async fn restore_app_url(
+    state: &AppState,
+    id: i64,
+    withdrawn: &str,
+) -> Result<(), crate::operations::JobError> {
     let Some(i) = idb::get(id).await.map_err(db_err)? else {
         return Ok(());
     };
@@ -1222,7 +1228,12 @@ async fn converge_with(
         .locks
         .claim([Key::new(ResourceKind::RouteSend, node)], None)
         .await
-        .map_err(|busy| format!("route.send_failed: {} stayed held", busy.name()))?;
+        .map_err(|busy| {
+            JobError::coded(
+                "route.send_failed",
+                format_args!("{} stayed held", busy.name()),
+            )
+        })?;
     let current = operations::current_operation();
     let (sites, keep) = {
         let all = rdb::on_node(node).await.map_err(db_err)?;

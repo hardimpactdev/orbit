@@ -11,6 +11,8 @@
 //! number of keys and the size of the file they make. Omega stores each value as written, so a value holds no
 //! `{{instance.*}}` placeholder to expand, and a value is one line, as the node's `.env` editor writes it.
 
+use crate::operations::JobError;
+
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
@@ -225,8 +227,9 @@ async fn write(
     environment.extend(pending.clone());
     let set = lines(&environment, &keys);
     if set.is_empty() && remove.is_empty() {
-        return Err(format!(
-            "env.configuration_missing: instance {instance_id} stores none of the keys to write"
+        return Err(JobError::coded(
+            "env.configuration_missing",
+            format_args!("instance {instance_id} stores none of the keys to write"),
         ));
     }
     let requested: Vec<&str> = set.iter().filter_map(|l| l["key"].as_str()).collect();
@@ -260,16 +263,18 @@ async fn write(
     };
     for key in pending.keys() {
         if reports("kept", key) {
-            return Err(format!(
-                "env.write_failed: the application .env kept the existing line for {key}"
+            return Err(JobError::coded(
+                "env.write_failed",
+                format_args!("the application .env kept the existing line for {key}"),
             ));
         }
         if !["written", "added", "unchanged"]
             .iter()
             .any(|field| reports(field, key))
         {
-            return Err(format!(
-                "env.write_failed: the node did not confirm the value of {key}"
+            return Err(JobError::coded(
+                "env.write_failed",
+                format_args!("the node did not confirm the value of {key}"),
             ));
         }
     }

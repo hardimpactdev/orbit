@@ -254,7 +254,9 @@ pub mod kind {
     ];
 }
 
-pub type JobResult = Result<Value, String>;
+pub use orbit_proto::ActionError as JobError;
+
+pub type JobResult = Result<Value, JobError>;
 
 /// A job, boxed so a resumed Operation can pick its kind's job at run time.
 pub type Job = Pin<Box<dyn Future<Output = JobResult> + Send>>;
@@ -356,6 +358,7 @@ pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<O
         status: Status::Running,
         result: None,
         error: None,
+        error_code: None,
         created_at: Utc::now(),
         finished_at: None,
     };
@@ -457,7 +460,7 @@ pub(crate) fn run_committing<T, Job, Commit>(
     commit: impl FnOnce(T) -> Commit + Send + 'static,
 ) where
     T: Send + 'static,
-    Job: Future<Output = Result<T, String>> + Send + 'static,
+    Job: Future<Output = Result<T, JobError>> + Send + 'static,
     Commit: Future<Output = db::Result<Value>> + Send + 'static,
 {
     let job = job(state.clone());
@@ -476,7 +479,7 @@ pub(crate) fn run_committing<T, Job, Commit>(
                         if let Err(release) = interrupt::release(&op).await {
                             tracing::error!(%release, id = %op.id, "release records after commit failed");
                         }
-                        db_err(error)
+                        db_err(error).into()
                     }
                 }
             }
@@ -518,11 +521,14 @@ fn conclude(op: &mut Operation, outcome: JobResult) {
             orbit_redact::redact_command_output(kind, &mut result);
             op.status = Status::Succeeded;
             op.result = (!result.is_null()).then_some(result);
+            op.error = None;
+            op.error_code = None;
         }
         Err(error) => {
             op.status = Status::Failed;
             op.result = None;
-            op.error = Some(orbit_redact::redact_credentials(&error));
+            op.error = Some(orbit_redact::redact_credentials(error.message()));
+            op.error_code = Some(error.code().into());
         }
     }
     op.finished_at = Some(Utc::now());
@@ -627,6 +633,7 @@ pub async fn resume(state: &AppState) -> crate::db::Result<()> {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;
             op.error = Some(interrupt::ERROR.into());
+            op.error_code = Some(interrupt::CODE.into());
             op.finished_at = Some(Utc::now());
             // Keep the Operation eligible for recovery until its records are out of their in-progress states.
             interrupt::release(&op).await?;
@@ -724,14 +731,19 @@ async fn add_node(
         .map_err(db_err)?
     {
         Some(done) => done,
-        None if *joined => return Err("node.add: check-in recorded without SSH bootstrap".into()),
+        None if *joined => {
+            return Err(JobError::coded(
+                "node.add",
+                "check-in recorded without SSH bootstrap",
+            ));
+        }
         None => bootstrap_node(state, &target, operation).await?,
     };
     if !*joined {
         let keyed_at = bootstrap.result["keyed_at"]
             .as_str()
             .and_then(|t| t.parse::<DateTime<Utc>>().ok())
-            .ok_or("node.add: the recorded bootstrap has no key time")?;
+            .ok_or_else(|| JobError::coded("node.add", "the recorded bootstrap has no key time"))?;
         node = wait_for_first_heartbeat(state, &name, keyed_at, check_in_deadline).await?;
         *joined = true;
     }
@@ -746,7 +758,7 @@ async fn add_node(
             );
             let out = send_action(state, &name, action::NODE_SETUP, params)
                 .await
-                .map_err(|e| format!("node.setup: {e}"))?;
+                .map_err(|e| e.map_message(|text| format!("node.setup: {text}")))?;
             db::put_operation_step(operation, SETUP_STEP, &out, Utc::now())
                 .await
                 .map_err(db_err)?;
@@ -817,13 +829,16 @@ async fn bootstrap_node(
     state: &AppState,
     target: &Target,
     operation: Uuid,
-) -> Result<db::OperationStep, String> {
+) -> Result<db::OperationStep, crate::operations::JobError> {
     let (nats_key, nats_seed) = crate::nats_auth::issue_node_key();
     let output = state
         .bootstrap
         .run(target, &nats_seed)
         .await
-        .map_err(|e| format!("bootstrap over SSH: {e}"))?;
+        .map_err(|error| {
+            JobError::from(format!("bootstrap over SSH: {error}"))
+                .with_code("node.bootstrap_failed")
+        })?;
     let keyed_at = Utc::now();
     let done = db::OperationStep {
         result: json!({"output": output, "keyed_at": keyed_at.to_rfc3339()}),
@@ -863,14 +878,14 @@ enum RoleDispatch {
 /// for a role that makes the Instance bridge, also binds the node's services to it ([`rebind_bridge`])),
 /// then records the role `active` on success or `failed` if any step fails.
 async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDispatch) -> JobResult {
-    let outcome = async {
+    let outcome: JobResult = async {
         if matches!(dispatch, RoleDispatch::RequireOnline) {
             require_online(state, node)
                 .await
-                .map_err(|e| format!("role {role}: {e}"))?;
+                .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))?;
         }
         let Some(record) = load_node(node).await? else {
-            return Err(format!("role {role}: node was removed"));
+            return Err(format!("role {role}: node was removed").into());
         };
         let mut params = json!({"role": role, "settings": record.settings});
         // The role being added counts: its Caddy needs the PKI from its first install.
@@ -888,11 +903,13 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
         }
         let mut out = send_step(state, node, action::ROLE_ADD, role, params)
             .await
-            .map_err(|e| format!("role {role}: {e}"))?;
+            .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))?;
         if role == "websocket" {
             let registry = crate::api::websockets::apply_on(state.clone(), node.to_owned())
                 .await
-                .map_err(|e| format!("websocket listener on {node}: {e}"))?;
+                .map_err(|e| {
+                    e.map_message(|text| format!("websocket listener on {node}: {text}"))
+                })?;
             match out.as_object_mut() {
                 Some(map) => {
                     map.insert("registry".into(), registry);
@@ -927,7 +944,7 @@ const BRIDGE_ROLES: [&str; 2] = ["app-dev", "app-prod"];
 /// role is active) and each active database server (`database_server.create` again). Each records the bridge address
 /// it binds, so an Instance on the node reaches it over the bridge. The agent reads the bridge itself; nothing that
 /// already binds it changes.
-pub(crate) async fn rebind_bridge(state: &AppState, node: &str) -> Result<Value, String> {
+pub(crate) async fn rebind_bridge(state: &AppState, node: &str) -> JobResult {
     let mut out = serde_json::Map::new();
     let websocket = db::get_role(node, "websocket")
         .await
@@ -938,7 +955,9 @@ pub(crate) async fn rebind_bridge(state: &AppState, node: &str) -> Result<Value,
         let registry =
             crate::api::websockets::apply_on_order(state.clone(), node.to_owned(), order)
                 .await
-                .map_err(|e| format!("websocket listener on {node}: {e}"))?;
+                .map_err(|e| {
+                    e.map_message(|text| format!("websocket listener on {node}: {text}"))
+                })?;
         out.insert("registry".into(), registry);
     }
     let mut servers = Vec::new();
@@ -1006,15 +1025,16 @@ pub async fn role_remove(
     let refused = db::node_removal::role_refusal(&node, &role)
         .await
         .map_err(db_err)?
-        .map(|r| format!("{}: {}", r.code, r.message));
+        .map(|r| JobError::coded(r.code, r.message));
     let ready = match refused {
         Some(refused) => Err(refused),
         None => match require_online(&state, &node).await {
             Ok(()) => match db::node_seal_key(&node).await.map_err(db_err)? {
-                None => Err(format!("node {node} not found")),
+                None => Err(format!("node {node} not found").into()),
                 Some(None) => Err(format!(
                     "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-                )),
+                )
+                .into()),
                 Some(Some(_)) => Ok(()),
             },
             Err(e) => Err(e),
@@ -1024,7 +1044,8 @@ pub async fn role_remove(
         Ok(()) => {
             let params = role_remove_params(&role, purge);
             let res = send_action(&state, &node, action::ROLE_REMOVE, params).await;
-            let unchanged = matches!(&res, Err(err) if role_remove_unchanged_refusal(err));
+            let unchanged =
+                matches!(&res, Err(err) if role_remove_unchanged_refusal(err.message()));
             (res, unchanged)
         }
         Err(e) => (Err(e), true),
@@ -1086,13 +1107,13 @@ fn removal_roles(roles: &[db::Role]) -> Vec<String> {
 /// On success, the node is deleted with its own configuration.
 pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobResult {
     let Some(record) = load_node(&node).await? else {
-        return Err(format!("node {node} not found"));
+        return Err(format!("node {node} not found").into());
     };
     if let Some(refused) = db::node_removal::claim(&node, offline, Utc::now())
         .await
         .map_err(db_err)?
     {
-        return Err(format!("{}: {}", refused.code, refused.message));
+        return Err(JobError::coded(refused.code, refused.message));
     }
     let (agent, roles_removed) = if offline {
         (None, Vec::new())
@@ -1127,7 +1148,7 @@ async fn remove_online_node(
     state: &AppState,
     node: &str,
     roles_to_remove: &[String],
-) -> Result<(Value, Vec<String>), String> {
+) -> Result<(Value, Vec<String>), JobError> {
     let operation = current_operation();
     let mut pending_roles = Vec::with_capacity(roles_to_remove.len());
     for role in roles_to_remove {
@@ -1221,13 +1242,13 @@ async fn remove_online_node(
     Ok((agent, roles_removed))
 }
 
-async fn require_node_remove_online(state: &AppState, node: &str) -> Result<(), String> {
+async fn require_node_remove_online(state: &AppState, node: &str) -> Result<(), JobError> {
     match online(state, node).await? {
         Some(true) => Ok(()),
-        _ => Err(
-            "node.unreachable: The Node does not answer. Remove it with offline and force."
-                .to_owned(),
-        ),
+        _ => Err(JobError::coded(
+            "node.unreachable",
+            "The Node does not answer. Remove it with offline and force.",
+        )),
     }
 }
 
@@ -1241,10 +1262,15 @@ pub(crate) async fn online(state: &AppState, node: &str) -> Result<Option<bool>,
     Ok(node_liveness(state, node).await?.map(Liveness::is_online))
 }
 
-pub(crate) async fn require_online(state: &AppState, node: &str) -> Result<(), String> {
+pub(crate) async fn require_online(
+    state: &AppState,
+    node: &str,
+) -> Result<(), crate::operations::JobError> {
     match online(state, node).await? {
-        None => Err(format!("node {node} not found")),
-        Some(false) => Err(format!("node {node} is offline")),
+        None => Err(JobError::from(format!("node {node} not found")).with_code("node.not_found")),
+        Some(false) => {
+            Err(JobError::from(format!("node {node} is offline")).with_code("node.offline"))
+        }
         Some(true) => Ok(()),
     }
 }
@@ -1298,19 +1324,21 @@ pub(crate) async fn send_order(
 ) -> JobResult {
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
     if !orbit_proto::is_order_id(&id) {
-        return Err(format!(
-            "operation.order_id_invalid: order id {id} is not 1 to 100 letters, digits, '-' or '.'"
+        return Err(JobError::coded(
+            "operation.order_id_invalid",
+            format_args!("order id {id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
     state.firewall_ports.configure_order(kind, &mut params)?;
     let timeout = order_timeout(kind, &params);
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
     let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
-        None => return Err(format!("node {node} not found")),
+        None => return Err(format!("node {node} not found").into()),
         Some(None) => {
             return Err(format!(
                 "node {node} has no seal key yet: its agent sends one with its first heartbeat"
-            ));
+            )
+            .into());
         }
         Some(Some(key)) => key,
     };
@@ -1323,12 +1351,7 @@ pub(crate) async fn send_order(
         &recipient,
     )
     .map_err(|err| format!("seal the order for node {node}: {err}"))?;
-    let res = state.bus.send(node, &order, timeout).await?;
-    if res.ok {
-        Ok(res.output)
-    } else {
-        Err(res.error.unwrap_or_else(|| "action failed".into()))
-    }
+    state.bus.send(node, &order, timeout).await?.into_result()
 }
 
 #[cfg(test)]
@@ -1446,13 +1469,14 @@ mod tests {
             status: Status::Running,
             result: None,
             error: None,
+            error_code: None,
             created_at: Utc::now(),
             finished_at: None,
         };
         let stderr = crate::api::tests::SECRET_SHAPES
             .map(|(line, _)| line)
             .join("\n");
-        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr)));
+        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr.into())));
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         let error = op.error.unwrap();
         assert!(log.contains("operation finished"), "{log}");
@@ -1482,12 +1506,13 @@ mod tests {
             status: Status::Running,
             result: None,
             error: None,
+            error_code: None,
             created_at: Utc::now(),
             finished_at: None,
         };
         let stderr =
             format!("{pem_body}\n-----END PRIVATE KEY-----\nremote: \x1b[31m{token}\x1b[0m denied");
-        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr)));
+        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr.into())));
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         let error = op.error.unwrap();
         assert!(!log.contains(token), "{log}");
@@ -1504,6 +1529,7 @@ mod tests {
             status: Status::Running,
             result: None,
             error: None,
+            error_code: None,
             created_at: Utc::now(),
             finished_at: None,
         };
@@ -1695,7 +1721,7 @@ mod resume_tests {
             )
             .await
             .unwrap_err();
-            assert!(err.starts_with("operation.order_id_invalid:"), "{err}");
+            assert!(err.code() == "operation.order_id_invalid", "{err}");
         }
     }
 
@@ -1708,6 +1734,7 @@ mod resume_tests {
             status: Status::Running,
             result: None,
             error: None,
+            error_code: None,
             created_at: Utc::now(),
             finished_at: None,
         }

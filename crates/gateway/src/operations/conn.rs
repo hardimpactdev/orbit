@@ -10,6 +10,8 @@
 //! [`revoke_access`] after it, which waits for the revoke. Ported from Orbit's `conn.session_hold` and
 //! `conn.pairing_revoke` (`gw:families/conn_tasks/conn/public/held_session.rs`, `families/conn_tasks/access_revoke.rs`).
 
+use crate::operations::JobError;
+
 use std::time::Duration;
 
 use chrono::Utc;
@@ -55,7 +57,12 @@ pub async fn hold(state: AppState, held: i64) -> JobResult {
         .await
         .map_err(db_err)?
         .filter(|row| row.status == cdb::status::ISSUING)
-        .ok_or("node_access.required: the held session was withdrawn before issue")?;
+        .ok_or_else(|| {
+            JobError::coded(
+                "node_access.required",
+                "the held session was withdrawn before issue",
+            )
+        })?;
     match issue(&state, &row).await {
         Ok(out) => Ok(out),
         Err(error) => {
@@ -110,28 +117,33 @@ async fn issue(state: &AppState, row: &cdb::Held) -> JobResult {
     .await?;
     let session_id = out["session_id"]
         .as_str()
-        .ok_or("conn.session_failed: the node answered no session")?;
-    let sealed = out["sealed"]
-        .as_str()
-        .ok_or("conn.session_failed: the node answered no sealed token")?;
+        .ok_or_else(|| JobError::coded("conn.session_failed", "the node answered no session"))?;
+    let sealed = out["sealed"].as_str().ok_or_else(|| {
+        JobError::coded("conn.session_failed", "the node answered no sealed token")
+    })?;
     let plain = Zeroizing::new(
         key.open_sealed(sealed)
-            .map_err(|e| format!("conn.session_failed: {e}"))?,
+            .map_err(|e| JobError::coded("conn.session_failed", format_args!("{e}")))?,
     );
     let token: Zeroizing<String> = Zeroizing::new(
         serde_json::from_slice::<Value>(&plain)
             .ok()
             .and_then(|v| v["token"].as_str().map(str::to_owned))
-            .ok_or("conn.session_failed: the sealed answer holds no token")?,
+            .ok_or_else(|| {
+                JobError::coded("conn.session_failed", "the sealed answer holds no token")
+            })?,
     );
     if !cdb::set_held(row.id, session_id, &token, Utc::now())
         .await
         .map_err(db_err)?
     {
         // The consumer's access ended while the server issued it.
-        return Err(format!(
-            "node_access.required: {} lost access to {} while the session was issued",
-            row.consumer, instance.node
+        return Err(JobError::coded(
+            "node_access.required",
+            format_args!(
+                "{} lost access to {} while the session was issued",
+                row.consumer, instance.node
+            ),
         ));
     }
     Ok(json!({"instance_id": row.instance_id, "consumer": row.consumer, "session_id": session_id}))
@@ -211,7 +223,12 @@ pub async fn pairing_revoke(state: AppState, consumer: String, serving: String) 
         }
     }
     if !errors.is_empty() {
-        return Err(errors.join("; "));
+        let message = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(message.into());
     }
     Ok(json!({"consumer": consumer, "serving": serving, "instances": results}))
 }
@@ -248,7 +265,7 @@ pub(crate) async fn revoke_transfer(
     node: &str,
     step: &str,
     revocations: &[cdb::Revocation],
-) -> Result<(), String> {
+) -> Result<(), crate::operations::JobError> {
     for (batch, rows) in revocations.chunks(256).enumerate() {
         let subjects: Vec<_> = rows.iter().map(|r| &r.subject).collect();
         send_step(
@@ -283,7 +300,8 @@ pub(crate) async fn revoke_pending(
             json!({"instance_id": instance.id, "subjects": subjects}),
             Uuid::new_v4().to_string(),
         )
-        .await?;
+        .await
+        .map_err(|e| e.to_string())?;
         let ids: Vec<_> = batch.iter().map(|row| row.id).collect();
         cdb::delete_held(&ids).await.map_err(db_err)?;
     }
@@ -353,7 +371,7 @@ pub async fn revoke_access(state: &AppState, consumer: &str, serving: &str) -> R
                 pairing_revoke(state.clone(), consumer.into(), serving.into()),
             )
             .await
-            .unwrap_or_else(|_| Err(format!("Conn revocation exceeded {}s", wait.as_secs())))
+            .unwrap_or_else(|_| Err(format!("Conn revocation exceeded {}s", wait.as_secs()).into()))
         })
         .await;
     super::conclude(&mut op, result);

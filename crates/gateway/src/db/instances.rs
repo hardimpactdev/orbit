@@ -818,6 +818,7 @@ pub(crate) mod tests {
             status: db::Status::Running,
             result: None,
             error: None,
+            error_code: None,
             created_at: Utc::now(),
             finished_at: None,
         };
@@ -839,6 +840,7 @@ pub(crate) mod tests {
             status: db::Status::Running,
             result: None,
             error: None,
+            error_code: None,
             created_at: Utc::now(),
             finished_at: None,
         };

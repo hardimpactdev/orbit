@@ -8,6 +8,8 @@
 //! release lock. Before its first release there is no live container: the change is only recorded, and the release
 //! installs the Process as recorded, as every release installs the Instance's Processes.
 
+use crate::operations::JobError;
+
 use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
@@ -35,7 +37,7 @@ pub enum Placement {
 }
 
 /// Where `p`'s unit lives.
-pub async fn placement(p: &Process) -> Result<Placement, String> {
+pub async fn placement(p: &Process) -> Result<Placement, crate::operations::JobError> {
     let Some(id) = p.instance_id else {
         return Ok(Placement::Direct);
     };
@@ -194,7 +196,7 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
         Ok(out) => set_state(p.id, "active", Some(desired), out["state"].as_str()).await?,
         Err(_) => set_state(p.id, "failed", None, None).await?,
     }
-    res.map_err(|e| format!("process {}: {e}", p.name))
+    res.map_err(|e| e.map_message(|text| format!("process {}: {text}", p.name)))
 }
 
 /// process.start, process.stop and process.restart: the agent changes the unit; the Process
@@ -326,7 +328,7 @@ pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {
             Ok(out) if apply => apply_update(id, &spec, tool, out["state"].as_str()).await?,
             _ => set_state(id, &status, None, None).await?,
         }
-        return res.map_err(|e| format!("process {}: {e}", p.name));
+        return res.map_err(|e| e.map_message(|text| format!("process {}: {text}", p.name)));
     }
     if p.status == "active" && !agent_spec_changed(&p, &candidate) {
         apply_update(id, &spec, tool, p.runtime_status.as_deref()).await?;
@@ -347,7 +349,7 @@ pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {
             Ok(out) => apply_update(id, &spec, tool, out["state"].as_str()).await?,
             Err(_) => set_state(id, "failed", None, None).await?,
         }
-        return res.map_err(|e| format!("process {}: {e}", p.name));
+        return res.map_err(|e| e.map_message(|text| format!("process {}: {text}", p.name)));
     }
     let res = send_action(
         &state,
@@ -363,7 +365,7 @@ pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {
     } else {
         set_state(id, &status, None, None).await?;
     }
-    res.map_err(|e| format!("process {}: {e}", p.name))
+    res.map_err(|e| e.map_message(|text| format!("process {}: {text}", p.name)))
 }
 
 async fn apply_update(
@@ -409,7 +411,7 @@ pub fn update_outcome(previous: &str, res: &JobResult) -> (String, bool) {
     let Err(e) = res else {
         return ("active".into(), true);
     };
-    let code = e.split_once(':').map_or(e.as_str(), |(code, _)| code);
+    let code = e.code();
     if code == "process.upgrade_rolled_back" {
         ("active".into(), false)
     } else if UNCHANGED.contains(&code) {
@@ -443,7 +445,11 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
 /// when the file changed: after a Route domain change (`route:create`, `route:update`, `route:target:set`,
 /// `instance:rename`). Only an active development Instance gets it. A sleeping one's node keeps the file and writes it
 /// on the next wake, also a wake on a visit without the Gateway, before visitors reach it. Answers whether it was sent.
-pub async fn sync_dev_env(state: &AppState, i: &idb::Instance, step: &str) -> Result<bool, String> {
+pub async fn sync_dev_env(
+    state: &AppState,
+    i: &idb::Instance,
+    step: &str,
+) -> Result<bool, crate::operations::JobError> {
     if i.is_production() || i.status != idb::status::ACTIVE {
         return Ok(false);
     }
@@ -534,7 +540,7 @@ pub fn plan(
     definitions: &[ProjectProcess],
     role: InstanceRole,
     application: &str,
-) -> Result<Vec<Planned>, String> {
+) -> Result<Vec<Planned>, JobError> {
     let environment = role.environment();
     let matching: Vec<&ProjectProcess> = definitions
         .iter()
@@ -549,9 +555,12 @@ pub fn plan(
         .map(|d| d.name.as_str())
         .collect();
     if !docker.is_empty() {
-        return Err(format!(
-            "process.target_unsupported: only systemd Processes can be installed; docker Project processes: {}",
-            docker.join(", ")
+        return Err(JobError::coded(
+            "process.target_unsupported",
+            format_args!(
+                "only systemd Processes can be installed; docker Project processes: {}",
+                docker.join(", ")
+            ),
         ));
     }
     // Refuse dev-server container port conflicts (Orbit's ContainerProcesses::devServer /
@@ -564,10 +573,13 @@ pub fn plan(
         .collect();
     if dev_presets.len() > 1 {
         let names: Vec<&str> = dev_presets.iter().map(|(_, d)| d.name.as_str()).collect();
-        return Err(format!(
-            "process.container_port_conflict: multiple dev-server preset Processes share port {}: {}",
-            presets::CONTAINER_PORT,
-            names.join(", ")
+        return Err(JobError::coded(
+            "process.container_port_conflict",
+            format_args!(
+                "multiple dev-server preset Processes share port {}: {}",
+                presets::CONTAINER_PORT,
+                names.join(", ")
+            ),
         ));
     }
     if let Some((preset_idx, preset_def)) = dev_presets.first().copied() {
@@ -575,11 +587,14 @@ pub fn plan(
             if idx != preset_idx
                 && presets::uses_container_port(&other.spec, presets::CONTAINER_PORT)
             {
-                return Err(format!(
-                    "process.container_port_conflict: Process {} conflicts with dev-server preset {} on port {}",
-                    other.name,
-                    preset_def.name,
-                    presets::CONTAINER_PORT
+                return Err(JobError::coded(
+                    "process.container_port_conflict",
+                    format_args!(
+                        "Process {} conflicts with dev-server preset {} on port {}",
+                        other.name,
+                        preset_def.name,
+                        presets::CONTAINER_PORT
+                    ),
                 ));
             }
         }
@@ -622,7 +637,7 @@ fn place_preset(
     d: &ProjectProcess,
     spec: &mut Map<String, Value>,
     application: &str,
-) -> Result<(), String> {
+) -> Result<(), JobError> {
     let Some(preset) = d.spec.get("preset").and_then(Value::as_str) else {
         return Ok(());
     };
@@ -638,9 +653,9 @@ fn place_preset(
             }
             Ok(())
         }
-        _ => Err(format!(
-            "process.container_command_unsupported: Project process {} has a custom preset command",
-            d.name
+        _ => Err(JobError::coded(
+            "process.container_command_unsupported",
+            format_args!("Project process {} has a custom preset command", d.name),
         )),
     }
 }
@@ -670,7 +685,7 @@ pub struct InstancePlan {
 /// rows) and changes one thing only: each new Process is recorded `creating`, because its id names
 /// its unit. Every other change waits for the action's result ([`apply_instance_plan`],
 /// [`abandon_instance_plan`]).
-pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<InstancePlan, String> {
+pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<InstancePlan, JobError> {
     let owner = Owner::Instance(target.instance_id);
     let definitions =
         db::projects::list_project_processes(target.project_id, None, usize::MAX >> 1)
@@ -699,9 +714,9 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
                 .iter()
                 .any(|p| !p.project_copy && p.name == item.name)
             {
-                return Ok(Err(format!(
-                    "process.name_taken: the Instance already has a Process named {}",
-                    item.name
+                return Ok(Err(JobError::coded(
+                    "process.name_taken",
+                    format_args!("the Instance already has a Process named {}", item.name),
                 )));
             }
         }
@@ -715,11 +730,14 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
                 if presets::preset_of(&own.spec).is_some()
                     || presets::uses_container_port(&own.spec, presets::CONTAINER_PORT)
                 {
-                    return Ok(Err(format!(
-                        "process.container_port_conflict: Process {} conflicts with dev-server preset {} on port {}",
-                        own.name,
-                        preset_item.name,
-                        presets::CONTAINER_PORT
+                    return Ok(Err(JobError::coded(
+                        "process.container_port_conflict",
+                        format_args!(
+                            "Process {} conflicts with dev-server preset {} on port {}",
+                            own.name,
+                            preset_item.name,
+                            presets::CONTAINER_PORT
+                        ),
                     )));
                 }
             }
@@ -938,11 +956,14 @@ mod tests {
             ("active".into(), true)
         );
         assert_eq!(
-            outcome(Err("process.upgrade_rolled_back: svc exited".into())),
+            outcome(Err(JobError::coded(
+                "process.upgrade_rolled_back",
+                "svc exited"
+            ))),
             ("active".into(), false)
         );
         assert_eq!(
-            outcome(Err("process.rollback_failed: gone".into())),
+            outcome(Err(JobError::coded("process.rollback_failed", "gone"))),
             ("failed".into(), false)
         );
     }
@@ -952,7 +973,10 @@ mod tests {
     #[test]
     fn a_docker_update_the_agent_refuses_keeps_the_process_as_it_was() {
         let refused = || -> JobResult {
-            Err("process.invalid: the Process request does not pass its checks (replace: docker.mount_invalid)".into())
+            Err(JobError::coded(
+                "process.invalid",
+                "the Process request does not pass its checks (replace: docker.mount_invalid)",
+            ))
         };
         assert_eq!(
             update_outcome("active", &refused()),
@@ -975,7 +999,7 @@ mod tests {
             "process.target_inactive",
             "process.activation_failed",
         ] {
-            let res: JobResult = Err(format!("{code}: why (step x, exit 1)"));
+            let res: JobResult = Err(JobError::coded(code, "why (step x, exit 1)"));
             assert_eq!(
                 update_outcome("active", &res),
                 ("active".into(), false),
@@ -993,7 +1017,7 @@ mod tests {
             "process.rollback_failed",
             "process.recovery_required",
         ] {
-            let res: JobResult = Err(format!("{code}: why (step x, exit 1)"));
+            let res: JobResult = Err(JobError::coded(code, "why (step x, exit 1)"));
             assert_eq!(
                 update_outcome("active", &res),
                 ("failed".into(), false),
@@ -1101,8 +1125,11 @@ mod tests {
             json!("/srv/workspace/.env")
         );
         let err = plan(&defs, InstanceRole::Production, "/srv/workspace").unwrap_err();
-        assert!(err.starts_with("process.target_unsupported"), "{err}");
-        assert!(err.contains("prod-only"));
+        assert!(
+            err.message().starts_with("process.target_unsupported"),
+            "{err}"
+        );
+        assert!(err.message().contains("prod-only"));
     }
 
     /// A production Instance's Processes read the release's application `.env` too.
@@ -1222,6 +1249,7 @@ mod tests {
         assert!(
             plan(&[custom], InstanceRole::Copy, "/srv/workspace")
                 .unwrap_err()
+                .message()
                 .starts_with("process.container_command_unsupported")
         );
     }
@@ -1629,7 +1657,7 @@ mod tests {
             for_create: false,
         };
         let err = plan_instance_processes(&target).await.unwrap_err();
-        assert!(err.starts_with("process.name_taken"), "{err}");
+        assert!(err.message().starts_with("process.name_taken"), "{err}");
         // Planning must be all-or-nothing: `aaa` was not left behind as a `creating` row.
         let remaining = pdb::list_processes(&Owner::Instance(9), None, 100)
             .await
@@ -1745,7 +1773,10 @@ mod tests {
             "/srv/workspace",
         )
         .unwrap_err();
-        assert!(err.starts_with("process.container_port_conflict"), "{err}");
+        assert!(
+            err.message().starts_with("process.container_port_conflict"),
+            "{err}"
+        );
 
         // Default skips `vite`, so `vp-dev` + normal worker succeeds (projected ORBIT_DEV_SERVER_PORT
         // must not trigger a false port conflict).
@@ -1776,7 +1807,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                err.starts_with("process.container_port_conflict"),
+                err.message().starts_with("process.container_port_conflict"),
                 "{colliding}: {err}"
             );
         }
@@ -1857,7 +1888,10 @@ mod tests {
             for_create: false,
         };
         let err = plan_instance_processes(&target).await.unwrap_err();
-        assert!(err.starts_with("process.container_port_conflict"), "{err}");
+        assert!(
+            err.message().starts_with("process.container_port_conflict"),
+            "{err}"
+        );
         let remaining = pdb::list_processes(&Owner::Instance(9), None, 100)
             .await
             .unwrap();

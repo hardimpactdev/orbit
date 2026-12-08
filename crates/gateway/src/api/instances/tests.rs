@@ -433,6 +433,7 @@ async fn create_refuses_what_orbit_refuses(app: Application) {
         status: crate::db::Status::Running,
         result: None,
         error: None,
+        error_code: None,
         created_at: chrono::Utc::now(),
         finished_at: None,
     };
@@ -1045,7 +1046,10 @@ fn failing_setup_agent() -> Application {
             if kind == orbit_proto::action::INSTANCE_SETUP {
                 assert_eq!(params["steps"][0]["name"], "current");
                 assert_eq!(params["steps"][0]["command"], "exit 17");
-                return Err("instance.setup_step_failed: step current failed: command exited with status 17".into());
+                return Err(orbit_proto::ActionError::coded(
+                    "instance.setup_step_failed",
+                    "step current failed: command exited with status 17",
+                ));
             }
             Ok(json!({}))
         });
@@ -1120,7 +1124,7 @@ fn with_agent(s: &mut crate::AppState, answer: crate::bus::fake::Answer) {
 }
 
 /// The agent finds the default at its commit with its seed: it only converges and starts the Processes it is sent.
-fn unchanged(kind: &str, params: &Value) -> Result<Value, String> {
+fn unchanged(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     if kind != orbit_proto::action::INSTANCE_DEPLOY {
         return Ok(json!({}));
     }
@@ -1134,7 +1138,7 @@ fn unchanged(kind: &str, params: &Value) -> Result<Value, String> {
 }
 
 /// The agent's deploy fails after the Processes phase.
-fn refused(kind: &str, _: &Value) -> Result<Value, String> {
+fn refused(kind: &str, _: &Value) -> Result<Value, orbit_proto::ActionError> {
     if kind == orbit_proto::action::INSTANCE_DEPLOY {
         Err("check: deployment.processes_inactive: queue is not active".into())
     } else {
@@ -1796,7 +1800,10 @@ fn failing_once_agent() -> Application {
             if kind == orbit_proto::action::INSTANCE_CREATE
                 && !CREATE_FAILED_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
-                return Err("process.start_failed: horizon exited".into());
+                return Err(orbit_proto::ActionError::coded(
+                    "process.start_failed",
+                    "horizon exited",
+                ));
             }
             Ok(if kind == orbit_proto::action::INSTANCE_CREATE {
                 json!({"container": "instance-1", "address": "10.253.0.30", "branch": "main",

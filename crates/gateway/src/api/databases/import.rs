@@ -11,6 +11,8 @@
 //! `database.import_login_failed`, `database.import_file_refused` or `database.import_failed`, its message ending in
 //! the `database_state`. The dump is never held whole in memory or written to the Gateway's disk.
 
+use crate::operations::JobError;
+
 use std::{
     io,
     pin::Pin,
@@ -276,7 +278,12 @@ async fn job(
 async fn load(state: &AppState, node: &str, params: Value) -> JobResult {
     let result = operations::send_action(state, node, action::DATABASE_IMPORT, params)
         .await
-        .map_err(|err| format!("database.import_failed: {err} (database_state unknown)"))?;
+        .map_err(|err| {
+            JobError::coded(
+                "database.import_failed",
+                format_args!("{err} (database_state unknown)"),
+            )
+        })?;
     outcome(&result)
 }
 
@@ -292,22 +299,30 @@ fn outcome(result: &Value) -> JobResult {
         Some("ok") => Ok(json!({
             "exit_code": 0, "bytes_read": result["bytes_read"], "tables": result["tables"],
         })),
-        Some("not_empty") => Err(format!(
-            "database.not_empty: the database already holds {} tables (database_state {state})",
-            number("tables")
+        Some("not_empty") => Err(JobError::coded(
+            "database.not_empty",
+            format_args!(
+                "the database already holds {} tables (database_state {state})",
+                number("tables")
+            ),
         )),
-        Some("login_failed") => Err(format!(
-            "database.import_login_failed: the owner could not log in (database_state {state})"
+        Some("login_failed") => Err(JobError::coded(
+            "database.import_login_failed",
+            format_args!("the owner could not log in (database_state {state})"),
         )),
-        Some("file_refused") => Err(format!(
-            "database.import_file_refused: the dump object is missing or its size differs (database_state {state})"
+        Some("file_refused") => Err(JobError::coded(
+            "database.import_file_refused",
+            format_args!("the dump object is missing or its size differs (database_state {state})"),
         )),
-        _ => Err(format!(
-            "database.import_failed: {} (database_state {state}, exit_code {}, bytes_read {}, tables {})",
-            result["error"].as_str().unwrap_or("the load failed"),
-            number("exit_code"),
-            number("bytes_read"),
-            number("tables"),
+        _ => Err(JobError::coded(
+            "database.import_failed",
+            format_args!(
+                "{} (database_state {state}, exit_code {}, bytes_read {}, tables {})",
+                result["error"].as_str().unwrap_or("the load failed"),
+                number("exit_code"),
+                number("bytes_read"),
+                number("tables"),
+            ),
         )),
     }
 }
@@ -354,7 +369,10 @@ mod tests {
         assert_eq!(empty.sniff().await, Ok(None));
     }
 
-    fn loading_agent_answer(kind: &str, _params: &Value) -> Result<Value, String> {
+    fn loading_agent_answer(
+        kind: &str,
+        _params: &Value,
+    ) -> Result<Value, orbit_proto::ActionError> {
         match kind {
             action::DATABASE_IMPORT => Ok(json!({
                 "outcome": "ok", "database_state": "done", "exit_code": 0, "bytes_read": 9, "tables": 2,
@@ -421,8 +439,11 @@ mod tests {
             ),
         ] {
             let err = outcome(&result).unwrap_err();
-            assert!(err.starts_with(&format!("{code}: ")), "{err}");
-            assert!(err.contains(&format!("database_state {state}")), "{err}");
+            assert!(err.message().starts_with(&format!("{code}: ")), "{err}");
+            assert!(
+                err.message().contains(&format!("database_state {state}")),
+                "{err}"
+            );
         }
     }
 

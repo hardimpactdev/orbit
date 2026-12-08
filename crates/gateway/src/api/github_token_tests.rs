@@ -211,14 +211,14 @@ async fn a_source_token_is_minted_only_where_the_app_covers_the_repository(app: 
     // Not installed on a private repository: the action fails with what to fix.
     let err = source_token(api, &shop, Access::Write).await.unwrap_err();
     assert!(
-        err.starts_with(
+        err.message().starts_with(
             "source.github_app_denied: the GitHub App orbit-acme cannot read acme/shop"
         ),
         "{err}"
     );
     // GitHub failing fails the action, rather than a fetch that cannot read the repository.
     let err = source_token(api, &shop, Access::Write).await.unwrap_err();
-    assert!(err.starts_with("github.unavailable"), "{err}");
+    assert!(err.message().starts_with("github.unavailable"), "{err}");
     assert!(
         source_token(api, &lab, Access::Read)
             .await

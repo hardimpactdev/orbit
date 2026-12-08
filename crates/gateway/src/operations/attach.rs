@@ -225,11 +225,15 @@ impl NodeRenderError {
         }
     }
 
-    pub fn into_op_error(self) -> String {
+    pub fn into_op_error(self) -> super::JobError {
         match self {
-            Self::Database(err) => db_err(err),
-            Self::NetworkUnavailable(msg) => format!("database.network_unavailable: {msg}"),
-            Self::WebsocketUnavailable(msg) => format!("websocket.runtime_unavailable: {msg}"),
+            Self::Database(err) => db_err(err).into(),
+            Self::NetworkUnavailable(msg) => {
+                super::JobError::coded("database.network_unavailable", msg)
+            }
+            Self::WebsocketUnavailable(msg) => {
+                super::JobError::coded("websocket.runtime_unavailable", msg)
+            }
         }
     }
 }

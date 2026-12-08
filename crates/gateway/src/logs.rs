@@ -68,7 +68,7 @@ impl Streams {
 }
 
 /// Sends the node its whole list of open streams.
-async fn apply(state: &AppState, node: &str) -> Result<Value, String> {
+async fn apply(state: &AppState, node: &str) -> crate::operations::JobResult {
     let streams = state.log_streams.list(node);
     operations::send_action(
         state,
@@ -128,7 +128,9 @@ pub async fn follow(
         state.log_streams.remove(node, &id);
         ApiError::new(StatusCode::BAD_GATEWAY, failed, m)
     };
-    let out = apply(state, node).await.map_err(refused)?;
+    let out = apply(state, node)
+        .await
+        .map_err(|error| refused(error.to_string()))?;
     if let Some(r) = out["refused"]
         .as_array()
         .and_then(|r| r.iter().find(|r| r["id"] == id.as_str()))

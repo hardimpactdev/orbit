@@ -75,7 +75,13 @@ async fn logs(
         params
     })
     .await
-    .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, "instance.logs_failed", m))?;
+    .map_err(|m| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "instance.logs_failed",
+            m.to_string(),
+        )
+    })?;
     let text = redact::log_text(out["logs"].as_str().unwrap_or_default(), &values);
     Ok(data(json!({"id": i.id, "name": i.name, "lines": lines, "logs": text})).into_response())
 }

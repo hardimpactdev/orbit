@@ -694,7 +694,7 @@ async fn server_create_params(
     server: &ddb::Server,
     address: &str,
     password: &str,
-) -> Result<Value, String> {
+) -> Result<Value, orbit_proto::ActionError> {
     let mut params = json!({"driver": server.driver, "slug": server.slug, "tag": server.tag, "port": server.port,
         "address": address, "password": password});
     if server.driver == "redis" {
@@ -1472,7 +1472,7 @@ async fn create_job(state: AppState, node: String, slug: String, run: CreateRun)
     let res = operations::send_action(&state, &node, action::DATABASE_CREATE, params).await;
     if let Err(err) = &res
         && run.reserved
-        && err.starts_with("database.name_conflict")
+        && err.code() == "database.name_conflict"
         && ddb::release_reserved(d.id).await.map_err(db_err)?
     {
         return res;
@@ -1686,13 +1686,16 @@ async fn register_job(
     .await
     .map_err(db_err)?
     .map_err(|taken| match taken {
-        DatabaseTaken::Slug => format!(
-            "database.slug_conflict: database {} already exists",
-            spec.slug
+        DatabaseTaken::Slug => operations::JobError::coded(
+            "database.slug_conflict",
+            format_args!("database {} already exists", spec.slug),
         ),
-        DatabaseTaken::Name => format!(
-            "database.name_conflict: server {} already records {} or {}",
-            server.slug, spec.database, spec.username
+        DatabaseTaken::Name => operations::JobError::coded(
+            "database.name_conflict",
+            format_args!(
+                "server {} already records {} or {}",
+                server.slug, spec.database, spec.username
+            ),
         ),
     })?;
     Ok(out)
@@ -2956,10 +2959,10 @@ mod tests {
                 Ok(match kind {
                     action::DATABASE_REGISTER => {
                         if params["username"] == "bad_owner" {
-                            return Err(
-                                "database.role_elevated: role bad_owner holds elevated privileges"
-                                    .into(),
-                            );
+                            return Err(orbit_proto::ActionError::coded(
+                                "database.role_elevated",
+                                "role bad_owner holds elevated privileges",
+                            ));
                         }
                         json!({
                             "database": params["database"],
@@ -2968,7 +2971,10 @@ mod tests {
                         })
                     }
                     action::DATABASE_USER_CREATE if params["password"] == "fail-once" => {
-                        return Err("database.query_failed: interrupted before unlock".into());
+                        return Err(orbit_proto::ActionError::coded(
+                            "database.query_failed",
+                            "interrupted before unlock",
+                        ));
                     }
                     action::DATABASE_TEST_CLEAN => json!({"cleaned": params["databases"]}),
                     _ => json!({}),

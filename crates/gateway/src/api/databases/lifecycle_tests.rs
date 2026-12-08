@@ -15,24 +15,34 @@ use crate::api::tests::{TestState, call, finished, state};
 static UNREPAIRABLE_CREATED: AtomicBool = AtomicBool::new(false);
 static FLAKY_FAILED: AtomicBool = AtomicBool::new(false);
 
-fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     if kind == action::DATABASE_CREATE {
         match params["database"].as_str() {
             Some("taken") => {
-                return Err(
-                    "database.name_conflict: the server already holds a login or database named taken".into(),
-                );
+                return Err(orbit_proto::ActionError::coded(
+                    "database.name_conflict",
+                    "the server already holds a login or database named taken",
+                ));
             }
             Some("broken") => {
-                return Err("database.query_failed: the database statement failed".into());
+                return Err(orbit_proto::ActionError::coded(
+                    "database.query_failed",
+                    "the database statement failed",
+                ));
             }
             // The first run fails; every later one succeeds.
             Some("flaky") if !FLAKY_FAILED.swap(true, Ordering::SeqCst) => {
-                return Err("database.owner_login_failed: owner identity query failed".into());
+                return Err(orbit_proto::ActionError::coded(
+                    "database.owner_login_failed",
+                    "owner identity query failed",
+                ));
             }
             // Its first create makes the owner; a repair adopts it and fails.
             Some("unrepairable") if UNREPAIRABLE_CREATED.swap(true, Ordering::SeqCst) => {
-                return Err("database.query_failed: failed to create database".into());
+                return Err(orbit_proto::ActionError::coded(
+                    "database.query_failed",
+                    "failed to create database",
+                ));
             }
             _ => {}
         }

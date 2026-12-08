@@ -86,9 +86,10 @@ fn firewall_agent() -> Application {
             action::FIREWALL_ALLOW if params["rule"]["port"] == "5432" => {
                 Ok(json!({"changed": true, "table": "orbit_firewall", "rules": 1}))
             }
-            action::FIREWALL_ALLOW => Err(
-                "firewall.allow_unavailable: the external firewall controls inbound access".into(),
-            ),
+            action::FIREWALL_ALLOW => Err(orbit_proto::ActionError::coded(
+                "firewall.allow_unavailable",
+                "the external firewall controls inbound access",
+            )),
             action::FIREWALL_DENY => {
                 Ok(json!({"changed": true, "table": "orbit_firewall", "rules": 1}))
             }
@@ -127,9 +128,9 @@ async fn a_shared_host_allow_refusal_is_stored_on_the_operation_and_rule(app: Ap
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     let result = finished(&state, res["data"]["id"].as_str().unwrap()).await;
     assert_eq!(result["status"], "failed");
-    let error = result["error"].as_str().unwrap();
-    let (code, _) = error.split_once(": ").unwrap();
+    let code = result["error_code"].as_str().unwrap();
     assert_eq!(code, "firewall_rule.allow_unavailable");
+    assert!(result["error"].as_str().unwrap().starts_with(code));
 
     let (_, res) = list(&state, "?node=shared").await;
     let rule = &res["data"][0]["rules"][0];

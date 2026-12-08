@@ -745,8 +745,8 @@ mod tests {
                     .await
                     .unwrap_err();
             assert!(
-                err.contains("node.role_conflict")
-                    && err.contains(&format!(
+                err.message().contains("node.role_conflict")
+                    && err.message().contains(&format!(
                         "Role [{singleton}] is already assigned to node [{second}]."
                     )),
                 "{singleton}: {err}"

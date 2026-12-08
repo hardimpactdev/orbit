@@ -2,7 +2,7 @@
 //!
 //! Ported from Orbit's `operation_show.rs` (`public_input`, `summary`, `poll_after_seconds` backoff).
 //! Left out: Orbit-only columns not present on Omega's `operations` table (`target_type`, `target_id`,
-//! `sequence`, `current_step`, `failed_step`, `error_code`, `attempts`, `triggered_by`, `cancel_requested`,
+//! `sequence`, `current_step`, `failed_step`, `attempts`, `triggered_by`, `cancel_requested`,
 //! `caller_node_id`, `caller_node_name`, `overdue_since`, `hold_wait_reason`, `assistance`, `steps`);
 //! Omega exposes live phases under `progress`.
 
@@ -220,6 +220,7 @@ mod tests {
             status,
             result: None,
             error: None,
+            error_code: None,
             created_at,
             finished_at: (status != Status::Running).then_some(created_at),
         }
@@ -358,6 +359,25 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["poll_after_seconds"], Value::Null);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn failed_job_has_a_code_independent_of_its_message(app: Application) {
+        let s = state(&app).await;
+        let op = crate::operations::start(&s, "n1", "node.action", json!({}), |_| async {
+            Err("other.code: failed to run".into())
+        })
+        .await
+        .unwrap();
+
+        let done = crate::api::tests::finished(&s, &op.id.to_string()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error_code"], "operation.failed", "{done}");
+        assert_eq!(done["error"], "other.code: failed to run", "{done}");
+
+        let (status, list) = call(&s, Method::GET, "/api/v1/operations", None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["data"][0]["error_code"], "operation.failed", "{list}");
     }
 
     fn websocket_serving_app() -> Application {

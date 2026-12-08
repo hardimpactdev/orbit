@@ -274,6 +274,7 @@ mod tests {
             status: db::Status::Running,
             result: None,
             error: None,
+            error_code: None,
             created_at: now,
             finished_at: None,
         };

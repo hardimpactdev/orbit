@@ -970,14 +970,18 @@ fn failing_transfer_app() -> Application {
             let transfer = params["transfer"].as_str().unwrap_or_default();
             match kind {
                 action::INSTANCE_TRANSFER_EXPORT if transfer.starts_with("fail-export") => {
-                    Err("instance.transfer_send_failed: the bucket is gone".into())
+                    Err(orbit_proto::ActionError::coded(
+                        "instance.transfer_send_failed",
+                        "the bucket is gone",
+                    ))
                 }
                 action::INSTANCE_TRANSFER_EXPORT => {
                     Ok(json!({"transfer": transfer, "sha256": "a".repeat(64), "bytes": 1024}))
                 }
-                action::INSTANCE_TRANSFER_IMPORT => {
-                    Err("instance.transfer_archive_mismatch: not the one sent".into())
-                }
+                action::INSTANCE_TRANSFER_IMPORT => Err(orbit_proto::ActionError::coded(
+                    "instance.transfer_archive_mismatch",
+                    "not the one sent",
+                )),
                 action::INSTANCE_TRANSFER_RESTORE => {
                     Ok(json!({"container": "instance-1", "address": "10.253.0.20"}))
                 }

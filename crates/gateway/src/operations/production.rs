@@ -15,6 +15,8 @@
 //! Each release carries the Instance's Processes, Schedules and the access its attachments need, so all of them follow
 //! the live container (Orbit's handover).
 
+use crate::operations::JobError;
+
 use std::time::Instant;
 
 use chrono::Utc;
@@ -67,7 +69,7 @@ pub async fn clone(state: AppState, id: i64) -> JobResult {
             Ok(out)
         }
         Err(e) => {
-            let rollback = json!({"error": e});
+            let rollback = json!(e.map_message(|text| orbit_redact::redact_credentials(&text)));
             record_step(STEP_ROLLBACK_START, &rollback).await?;
             finish_failed_provision_rollback(&state, id, &rollback).await
         }
@@ -79,11 +81,16 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
     let (i, p) = load(id).await?;
     let candidate_id = i
         .candidate_instance_id
-        .ok_or("instance.clone: the Instance has no candidate")?;
+        .ok_or_else(|| JobError::coded("instance.clone", "the Instance has no candidate"))?;
     let candidate = idb::get(candidate_id)
         .await
         .map_err(db_err)?
-        .ok_or("instance.candidate_unavailable: the candidate Instance was removed")?;
+        .ok_or_else(|| {
+            JobError::coded(
+                "instance.candidate_unavailable",
+                "the candidate Instance was removed",
+            )
+        })?;
     require_online(state, &candidate.node).await?;
     require_online(state, &i.node).await?;
     super::power::ensure_awake(state, &candidate, Some("candidate-wake")).await?;
@@ -98,16 +105,23 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
     )
     .await?;
     if source["dirty"] == true {
-        return Err(
-            "instance.clone_source_dirty: the candidate's workspace has uncommitted changes".into(),
-        );
+        return Err(JobError::coded(
+            "instance.clone_source_dirty",
+            "the candidate's workspace has uncommitted changes",
+        ));
     }
-    let branch = source["branch"]
-        .as_str()
-        .ok_or("instance.clone_source_detached: the candidate's workspace is on no branch")?;
-    let commit = source["commit"]
-        .as_str()
-        .ok_or("instance.clone_source_empty: the candidate's workspace has no commit")?;
+    let branch = source["branch"].as_str().ok_or_else(|| {
+        JobError::coded(
+            "instance.clone_source_detached",
+            "the candidate's workspace is on no branch",
+        )
+    })?;
+    let commit = source["commit"].as_str().ok_or_else(|| {
+        JobError::coded(
+            "instance.clone_source_empty",
+            "the candidate's workspace has no commit",
+        )
+    })?;
     idb::set_production(id, candidate.id, branch, commit, Utc::now())
         .await
         .map_err(db_err)?;
@@ -147,16 +161,16 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
 
 /// The Routes a release checks and switches: the Instance's active ones, as Caddy serves them. A Route that failed,
 /// is pending, or is being removed serves nothing, so the node neither probes nor switches for it.
-async fn release_routes(i: &Instance) -> Result<Vec<Value>, String> {
+async fn release_routes(i: &Instance) -> Result<Vec<Value>, JobError> {
     let routes: Vec<Value> = published(rdb::for_instance(i.id).await.map_err(db_err)?, &[])
         .into_iter()
         .map(|r| json!({"domain": r.domain, "publication": r.publication}))
         .collect();
     if routes.is_empty() {
-        return Err(
-            "deployment.route_unavailable: the Instance needs an active Route for release readiness and traffic switching"
-                .into(),
-        );
+        return Err(JobError::coded(
+            "deployment.route_unavailable",
+            "the Instance needs an active Route for release readiness and traffic switching",
+        ));
     }
     Ok(routes)
 }
@@ -169,12 +183,16 @@ async fn plan(
     commit: &str,
     routes: Vec<Value>,
     prepared: &jobs::InstancePlan,
-) -> Result<Value, String> {
+) -> Result<Value, JobError> {
     let operation = current_operation()
         .ok_or("a release runs inside an Operation")?
         .to_string();
-    let root =
-        web_root(i, p).ok_or("deployment.not_ready: a production Instance serves web pages")?;
+    let root = web_root(i, p).ok_or_else(|| {
+        JobError::coded(
+            "deployment.not_ready",
+            "a production Instance serves web pages",
+        )
+    })?;
     let app = application(i, p);
     let laravel = p.kind == "laravel-app";
     let relative = app
@@ -259,23 +277,31 @@ pub async fn deploy(
     };
     let commit = match (commit, &i.release_live) {
         (Some(c), _) => c,
-        (None, None) => i
-            .starting_commit
-            .clone()
-            .ok_or("deployment.selection_invalid: the Instance has no commit to deploy")?,
+        (None, None) => i.starting_commit.clone().ok_or_else(|| {
+            JobError::coded(
+                "deployment.selection_invalid",
+                "the Instance has no commit to deploy",
+            )
+        })?,
         (None, Some(_)) => {
-            let branch = i
-                .deployment_branch()
-                .ok_or("deployment_config.unavailable: the Instance has no deployment branch")?;
+            let branch = i.deployment_branch().ok_or_else(|| {
+                JobError::coded(
+                    "deployment_config.unavailable",
+                    "the Instance has no deployment branch",
+                )
+            })?;
             crate::source::head(&state.github_api, p, branch)
                 .await
-                .map_err(|e| format!("source: {e}"))?
+                .map_err(|e| JobError::from(format!("source: {e}")).with_code(e.code()))?
         }
     };
     super::deployments::resolved(&commit).await?;
     if [&i.release_live, &i.release_old].contains(&&Some(commit.clone())) {
-        return Err(format!(
-            "deployment.selection_invalid: {commit} is already retained as live or old; deploy another commit, or roll back to old"
+        return Err(JobError::coded(
+            "deployment.selection_invalid",
+            format_args!(
+                "{commit} is already retained as live or old; deploy another commit, or roll back to old"
+            ),
         ));
     }
     let routes = release_routes(i).await?;
@@ -310,7 +336,7 @@ async fn release(
     p: &Project,
     commit: &str,
     routes: Vec<Value>,
-) -> Result<(jobs::InstancePlan, JobResult), String> {
+) -> Result<(jobs::InstancePlan, JobResult), JobError> {
     // Only a deploy fetches, so only a deploy mints: a rollback never asks GitHub. Before the Processes are prepared, so
     // a failed mint leaves none behind.
     let source_token =
@@ -334,7 +360,7 @@ async fn release(
 /// cover this deploy's real need ([`need`]), which it then reserves (its RAM without the 1 GiB headroom, which the node
 /// keeps once, and its pool space). A resumed Operation keeps the reservation it made; it still reads the figures, so its orders keep
 /// their ids.
-async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), String> {
+async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), JobError> {
     // One capacity check and reservation at a time, so two deploys never both count the same free memory.
     let _one = state
         .locks
@@ -360,7 +386,7 @@ async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), 
     };
     cdb::reserve(operation, &i.node, i.id, held, Utc::now())
         .await
-        .map_err(db_err)
+        .map_err(|error| db_err(error).into())
 }
 
 /// instance.rollback: the retained `old` serves again. Its history row pauses automatic deployment and blocks the
@@ -382,10 +408,12 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     let started = Instant::now();
     let (i, p) = (i.clone(), p.clone());
     require_online(state, &i.node).await?;
-    let old = i
-        .release_old
-        .clone()
-        .ok_or("rollback.release_not_retained: the Instance has no retained release")?;
+    let old = i.release_old.clone().ok_or_else(|| {
+        JobError::coded(
+            "rollback.release_not_retained",
+            "the Instance has no retained release",
+        )
+    })?;
     let routes = release_routes(&i).await?;
     let prepared = jobs::plan_instance_processes(&target(&i, &p)).await?;
     let mut params = match plan(state, &i, &p, &old, routes, &prepared).await {
@@ -553,13 +581,16 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
         Err(e) => {
             return Err(match read {
                 Ok(_) => e,
-                Err(r) => {
-                    format!("{e}; deployment.selection_unconfirmed: the readback failed too: {r}")
-                }
+                Err(r) => e.map_message(|text| {
+                    format!(
+                        "{text}; deployment.selection_unconfirmed: the readback failed too: {r}"
+                    )
+                }),
             });
         }
     };
-    let read = read.map_err(|e| format!("deployment.selection_unconfirmed: {e}"))?;
+    let read =
+        read.map_err(|e| JobError::coded("deployment.selection_unconfirmed", format_args!("{e}")))?;
     let mut phases = out["phases"].clone();
     if let Some(s) = ctx.capacity_secs {
         phases["capacity"] = json!({"state": "done", "seconds": s});
@@ -581,16 +612,17 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
 
 /// Memory a release container really holds: what is resident (its cgroup's charge less its file cache) and what it
 /// swapped out. A stopped container holds none. A running one the node could not measure refuses the deploy.
-fn held(v: &Value) -> Result<(u64, u64), String> {
+fn held(v: &Value) -> Result<(u64, u64), JobError> {
     if v.is_null() || v["status"] == "Stopped" {
         return Ok((0, 0));
     }
     let resident = v["held"].as_u64().unwrap_or(0);
     let swap = v["swap"].as_u64().unwrap_or(0);
     if resident == 0 {
-        return Err(
-            "deployment.node_capacity: a running release's memory could not be measured".into(),
-        );
+        return Err(JobError::coded(
+            "deployment.node_capacity",
+            "a running release's memory could not be measured",
+        ));
     }
     Ok((resident, swap))
 }
@@ -609,7 +641,7 @@ struct Need {
 /// memory and swap), plus 1 GiB of headroom; what a running preparation already holds is out of the node's free memory
 /// already. The configured `limits.memory` is a ceiling, not a need, so it counts for nothing. The pool takes the
 /// release plus a tenth of the pool (at least 1 GiB).
-fn need(f: &Value) -> Result<Need, String> {
+fn need(f: &Value) -> Result<Need, JobError> {
     let (prep_resident, prep_swap) = held(&f["preparation"])?;
     let (live_resident, live_swap) = held(&f["live"])?;
     let working = (prep_resident + prep_swap).max(live_resident + live_swap);
@@ -626,26 +658,26 @@ fn need(f: &Value) -> Result<Need, String> {
 }
 
 /// The check: what the node has free, less what other running deploys reserved, covers the need.
-fn admit(n: &Need, reserved: Held) -> Result<(), String> {
+fn admit(n: &Need, reserved: Held) -> Result<(), JobError> {
     let ram = n.available_ram.saturating_sub(reserved.ram);
     if ram < n.ram {
-        return Err(format!(
-            "deployment.node_capacity: ram needs {} bytes, {ram} unreserved",
-            n.ram
+        return Err(JobError::coded(
+            "deployment.node_capacity",
+            format_args!("ram needs {} bytes, {ram} unreserved", n.ram),
         ));
     }
     let pool = n.available_pool.saturating_sub(reserved.pool);
     if pool < n.disk {
-        return Err(format!(
-            "deployment.node_capacity: pool needs {} bytes, {pool} unreserved",
-            n.disk
+        return Err(JobError::coded(
+            "deployment.node_capacity",
+            format_args!("pool needs {} bytes, {pool} unreserved", n.disk),
         ));
     }
     Ok(())
 }
 
 #[cfg(test)]
-fn capacity(f: &Value) -> Result<(), String> {
+fn capacity(f: &Value) -> Result<(), JobError> {
     admit(&need(f)?, Held::default())
 }
 
@@ -667,7 +699,8 @@ mod tests {
         capacity(&figures(Value::Null, 2)).unwrap();
         let err = capacity(&figures(Value::Null, 0)).unwrap_err();
         assert!(
-            err.starts_with("deployment.node_capacity: ram needs"),
+            err.message()
+                .starts_with("deployment.node_capacity: ram needs"),
             "{err}"
         );
     }
@@ -684,7 +717,7 @@ mod tests {
         capacity(&figures(live.clone(), 5)).unwrap();
         let err = capacity(&figures(live, 4)).unwrap_err();
         assert_eq!(
-            err,
+            err.message(),
             format!(
                 "deployment.node_capacity: ram needs {} bytes, {} unreserved",
                 5 * GIB,
@@ -695,6 +728,7 @@ mod tests {
         assert!(
             capacity(&figures(unmeasured, 64))
                 .unwrap_err()
+                .message()
                 .contains("could not be measured")
         );
     }
@@ -716,7 +750,8 @@ mod tests {
         // 11 GiB free; the release takes 2 GiB and 10 GiB stays free.
         let err = capacity(&f).unwrap_err();
         assert!(
-            err.starts_with("deployment.node_capacity: pool needs"),
+            err.message()
+                .starts_with("deployment.node_capacity: pool needs"),
             "{err}"
         );
         f["pool"]["used"] = json!(88 * GIB);
@@ -747,7 +782,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(
-            err,
+            err.message(),
             format!(
                 "deployment.node_capacity: ram needs {GIB} bytes, {} unreserved",
                 GIB - 1
@@ -773,7 +808,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.starts_with("deployment.node_capacity: pool needs"),
+            err.message()
+                .starts_with("deployment.node_capacity: pool needs"),
             "{err}"
         );
     }

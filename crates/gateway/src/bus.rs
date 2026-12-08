@@ -404,7 +404,7 @@ pub mod fake {
     }
 
     /// Each action's output, or its error.
-    pub type Answer = fn(&str, &Value) -> Result<Value, String>;
+    pub type Answer = fn(&str, &Value) -> Result<Value, orbit_proto::ActionError>;
 
     pub struct Agent {
         answer: Answer,
@@ -561,11 +561,13 @@ pub mod fake {
                 params,
             });
             // An answer written for orders (`{}`, `{"state": ...}`) is no reply; the call then gets an empty one.
-            outcome.map(|output| {
-                serde_json::from_value(output)
-                    .or_else(|_| serde_json::from_value(empty_reply(&request.kind)))
-                    .unwrap_or_else(|err| panic!("no empty reply to {}: {err}", request.kind))
-            })
+            outcome
+                .map(|output| {
+                    serde_json::from_value(output)
+                        .or_else(|_| serde_json::from_value(empty_reply(&request.kind)))
+                        .unwrap_or_else(|err| panic!("no empty reply to {}: {err}", request.kind))
+                })
+                .map_err(|error| error.to_string())
         }
 
         /// Takes one order; answers its result unless the agent holds receipts.

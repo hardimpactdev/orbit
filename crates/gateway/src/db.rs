@@ -659,14 +659,15 @@ pub struct Operation {
     pub status: Status,
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
+    pub error_code: Option<String>,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }
 
 pub async fn insert_operation(op: &Operation) -> Result<()> {
     sql(
-        "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )?
     .bind(op.id.to_string())
     .bind(&op.node)
@@ -677,6 +678,7 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     .bind(&op.error)
     .bind(ts(op.created_at))
     .bind(op.finished_at.map(ts))
+    .bind(&op.error_code)
     .insert()
     .await?;
     crate::operations::hold(op).await?;
@@ -708,12 +710,13 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
 
 /// Records an Operation's outcome in the caller's transaction.
 pub(crate) async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
-    sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5 WHERE id = ?1")?
+    sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6 WHERE id = ?1")?
         .bind(op.id.to_string())
         .bind(op.status.as_str())
         .bind(op.result.as_ref().map(|v| v.to_string()))
         .bind(&op.error)
         .bind(op.finished_at.map(ts))
+        .bind(&op.error_code)
         .update()
         .await?;
     // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
@@ -802,13 +805,14 @@ fn operation_row(r: &AnyRow) -> Result<(i64, Operation)> {
             error: r.try_get(7)?,
             created_at: time(r, 8)?,
             finished_at: opt_time(r, 9)?,
+            error_code: r.try_get(10)?,
         },
     ))
 }
 
 pub async fn get_operation(id: Uuid) -> Result<Option<Operation>> {
     sql(
-        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at
+        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
          FROM operations WHERE id = ?1",
     )?
     .bind(id.to_string())
@@ -837,6 +841,7 @@ pub struct OperationSummary {
     pub kind: String,
     pub status: Status,
     pub error: Option<String>,
+    pub error_code: Option<String>,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
 }
@@ -847,7 +852,7 @@ pub async fn list_operations(
     limit: usize,
 ) -> Result<Vec<(i64, OperationSummary)>> {
     sql(
-        "SELECT rowid, id, node, kind, status, error, created_at, finished_at
+        "SELECT rowid, id, node, kind, status, error, created_at, finished_at, error_code
          FROM operations
          WHERE (?1 IS NULL OR node = ?1) AND (?2 IS NULL OR kind = ?2)
            AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR rowid < ?4)
@@ -873,6 +878,7 @@ pub async fn list_operations(
                 error: r.try_get(5)?,
                 created_at: time(r, 6)?,
                 finished_at: opt_time(r, 7)?,
+                error_code: r.try_get(8)?,
             },
         ))
     })
@@ -882,7 +888,7 @@ pub async fn list_operations(
 /// Every running Operation, whole, newest first: a resume rebuilds each job from its input.
 pub async fn running_operations() -> Result<Vec<Operation>> {
     sql(
-        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at
+        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
          FROM operations WHERE status = ?1 ORDER BY rowid DESC",
     )?
     .bind(Status::Running.as_str())
@@ -896,7 +902,7 @@ pub async fn running_operations() -> Result<Vec<Operation>> {
 /// The newest Operation of `kind` for Instance `instance_id`, if any.
 pub async fn latest_instance_operation(instance_id: i64, kind: &str) -> Result<Option<Operation>> {
     sql(
-        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at
+        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
          FROM operations
          WHERE kind = ?2 AND json_extract(params, '$.instance_id') = ?1
          ORDER BY rowid DESC LIMIT 1",

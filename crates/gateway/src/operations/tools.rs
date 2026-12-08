@@ -11,6 +11,8 @@
 //! seals it for the node again, and the job sends the same order id, so the agent answers an order it already ran from
 //! its journal. A resumed agent swap waits for its heartbeat again.
 
+use crate::operations::JobError;
+
 use std::time::Duration;
 
 use chrono::Utc;
@@ -41,17 +43,19 @@ pub const APT_REPOSITORY_REMOVE: &str = "tool.apt_repository_remove";
 pub const SWAP_WAIT: Duration = Duration::from_secs(80);
 
 /// Fails with `tool.node_offline` unless the node is known and online.
-async fn require_online(state: &AppState, node: &str) -> Result<(), String> {
+async fn require_online(state: &AppState, node: &str) -> Result<(), JobError> {
     super::require_online(state, node)
         .await
-        .map_err(|e| format!("tool.node_offline: {e}"))
+        .map_err(|e| JobError::coded("tool.node_offline", format_args!("{e}")))
 }
 
-/// The code of an agent error `"<code>: <detail>"`.
-pub fn error_code(error: &str) -> &str {
-    match error.split_once(": ") {
-        Some((code, _)) if code.starts_with("tool.") => code,
-        _ => "tool.manager_failed",
+/// The Tool record uses its manager failure code for errors outside the Tool domain.
+fn error_code(error: &JobError) -> &str {
+    let code = error.code();
+    if code.starts_with("tool.") {
+        code
+    } else {
+        "tool.manager_failed"
     }
 }
 
@@ -154,7 +158,12 @@ async fn settle_swap(state: &AppState, tool: &Tool, mut out: Value) -> JobResult
     let id = out["install_id"]
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or("tool.agent_swap_unconfirmed: the swap answer has no install_id")?;
+        .ok_or_else(|| {
+            JobError::coded(
+                "tool.agent_swap_unconfirmed",
+                "the swap answer has no install_id",
+            )
+        })?;
     let version = tool.desired_version.as_deref().unwrap_or_default();
     wait_for_swap(state, &tool.node, id, version).await?;
     out["status"] = json!("installed");
@@ -169,7 +178,7 @@ pub async fn wait_for_swap(
     node: &str,
     id: Uuid,
     version: &str,
-) -> Result<(), String> {
+) -> Result<(), JobError> {
     let deadline = tokio::time::Instant::now() + SWAP_WAIT;
     let mut changes = state.presence.changes();
     loop {
@@ -185,36 +194,43 @@ pub async fn wait_for_swap(
             .await
             .is_err()
         {
-            return Err(format!(
-                "tool.agent_swap_unconfirmed: no heartbeat reported swap {id} within {}s; check the node",
-                SWAP_WAIT.as_secs()
+            return Err(JobError::coded(
+                "tool.agent_swap_unconfirmed",
+                format_args!(
+                    "no heartbeat reported swap {id} within {}s; check the node",
+                    SWAP_WAIT.as_secs()
+                ),
             ));
         }
     }
 }
 
 /// What a heartbeat says about swap `id`: `None` while it does not report the swap's end.
-pub fn swap_outcome(hb: &Heartbeat, id: Uuid, version: &str) -> Option<Result<(), String>> {
+pub fn swap_outcome(hb: &Heartbeat, id: Uuid, version: &str) -> Option<Result<(), JobError>> {
     let install = hb.install.as_ref().filter(|i| i.id == id)?;
     let error = || install.error.clone().unwrap_or_default();
     match install.outcome {
         InstallOutcome::Swapping => None,
         InstallOutcome::Installed if hb.runtime_version.as_deref() == Some(version) => Some(Ok(())),
-        InstallOutcome::Installed => Some(Err(format!(
-            "tool.agent_runtime_drift: the swap reported installed, but the agent runs {}",
-            hb.runtime_version
-                .as_deref()
-                .unwrap_or("outside the agent folder")
+        InstallOutcome::Installed => Some(Err(JobError::coded(
+            "tool.agent_runtime_drift",
+            format_args!(
+                "the swap reported installed, but the agent runs {}",
+                hb.runtime_version
+                    .as_deref()
+                    .unwrap_or("outside the agent folder")
+            ),
         ))),
-        InstallOutcome::RolledBack => Some(Err(if error().starts_with("tool.") {
-            error()
-        } else {
-            format!("tool.agent_health_check_failed: rolled back: {}", error())
-        })),
-        InstallOutcome::RollbackFailed => Some(Err(format!(
-            "tool.agent_rollback_failed: the node needs a person: {}",
-            error()
-        ))),
+        InstallOutcome::RolledBack | InstallOutcome::RollbackFailed => {
+            let code = install.error_code.clone().unwrap_or_else(|| {
+                match install.outcome {
+                    InstallOutcome::RolledBack => "tool.agent_health_check_failed",
+                    _ => "tool.agent_rollback_failed",
+                }
+                .into()
+            });
+            Some(Err(JobError::from_parts(error(), Some(code), None)))
+        }
     }
 }
 
@@ -324,12 +340,11 @@ pub async fn converge_tools(
                 continue;
             };
             let settled = if result["status"] == "failed" {
-                Err(format!(
-                    "{}: {}",
+                Err(JobError::coded(
                     result["error_code"]
                         .as_str()
                         .unwrap_or("tool.manager_failed"),
-                    result["error"].as_str().unwrap_or("failed")
+                    result["error"].as_str().unwrap_or("failed"),
                 ))
             } else {
                 settle_swap(state, tool, result.clone()).await
@@ -348,7 +363,7 @@ pub async fn converge_tools(
     if failures.is_empty() {
         Ok(out)
     } else {
-        Err(failures.join("; "))
+        Err(JobError::coded("tool.converge_failed", failures.join("; ")))
     }
 }
 
@@ -481,7 +496,12 @@ mod tests {
             Some(Ok(()))
         );
         let drift = swap_outcome(&heartbeat(Some(done), Some("v1")), id, "v2").unwrap();
-        assert!(drift.unwrap_err().starts_with("tool.agent_runtime_drift"));
+        assert!(
+            drift
+                .unwrap_err()
+                .message()
+                .starts_with("tool.agent_runtime_drift")
+        );
 
         let back = swap(
             id,
@@ -501,10 +521,16 @@ mod tests {
     #[test]
     fn error_codes_come_from_the_agent_answer() {
         assert_eq!(
-            error_code("tool.package_held: jq is held at 1.7"),
+            error_code(&JobError::coded("tool.package_held", "jq is held at 1.7")),
             "tool.package_held"
         );
-        assert_eq!(error_code("node n1 is offline"), "tool.manager_failed");
-        assert_eq!(error_code("timeout: no receipt"), "tool.manager_failed");
+        assert_eq!(
+            error_code(&JobError::from("node n1 is offline")),
+            "tool.manager_failed"
+        );
+        assert_eq!(
+            error_code(&JobError::from("timeout: no receipt")),
+            "tool.manager_failed"
+        );
     }
 }

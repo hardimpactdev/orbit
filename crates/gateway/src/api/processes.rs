@@ -1125,7 +1125,7 @@ async fn logs(
     let p = find(id).await?;
     let at = jobs::placement(&p)
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e))?;
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
     if at == jobs::Placement::Pending {
         return Err(ApiError::conflict(
             "process.target_unavailable",

@@ -15,6 +15,8 @@
 //! ([`release_definitions`]) with their timers disabled; the switch starts the enabled timers in the release that serves
 //! and stops them in the one before (Orbit's handover).
 
+use crate::operations::JobError;
+
 use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Value, json};
@@ -94,19 +96,19 @@ fn definition(s: &Schedule, working_directory: &str) -> Value {
     })
 }
 
-/// The code and step of an agent failure, `"<code>: <summary> (step <step>)"`. A failure without a `schedule.*` code
-/// (the node did not answer) takes `fallback`, Orbit's code for the verb.
-pub fn failure<'a>(error: &'a str, verb: &'a str, fallback: &'static str) -> (&'a str, &'a str) {
-    let code = error
-        .split_once(':')
-        .map(|(c, _)| c)
-        .filter(|c| c.starts_with("schedule.") && !c.contains(' '))
-        .unwrap_or(fallback);
-    let step = error
-        .rfind("(step ")
-        .and_then(|at| error[at + 6..].strip_suffix(')'))
-        .unwrap_or(verb);
-    (step, code)
+/// Uses the agent's Schedule code when present, or the verb's code for other failures.
+pub(crate) fn failure<'a>(
+    error: &'a JobError,
+    verb: &'a str,
+    fallback: &'static str,
+) -> (&'a str, &'a str) {
+    let code = error.code();
+    let code = if code.starts_with("schedule.") {
+        code
+    } else {
+        fallback
+    };
+    (error.phase().unwrap_or(verb), code)
 }
 
 async fn load(id: &str) -> Result<(Schedule, Instance, Project), String> {
@@ -199,9 +201,9 @@ async fn control(state: &AppState, id: &str, kind: &str) -> JobResult {
     let (s, i, _) = load(id).await?;
     let Some(params) = placed(&i, json!({"instance_id": i.id, "schedule_id": s.id})) else {
         if kind == action::SCHEDULE_RUN {
-            return Err(format!(
-                "schedule.target_unavailable: production Instance {} has no live release yet",
-                i.id
+            return Err(JobError::coded(
+                "schedule.target_unavailable",
+                format_args!("production Instance {} has no live release yet", i.id),
             ));
         }
         // The first release installs the timer in the recorded state.
@@ -239,7 +241,7 @@ pub async fn destroy(state: AppState, id: String) -> JobResult {
 /// `production` for a production Instance), each with its timer `disabled` (Orbit's `captureSchedule`), and adopts the
 /// ones an earlier try of the same create recorded. A name the Instance already holds for something else refuses
 /// `schedule.retry_conflict`.
-pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedule>, String> {
+pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedule>, JobError> {
     let environment = if i.is_production() {
         PRODUCTION
     } else {
@@ -262,9 +264,12 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
                 ..s
             },
             Some(_) => {
-                return Err(format!(
-                    "schedule.retry_conflict: Schedule {} already exists and cannot be adopted as a Project schedule copy",
-                    d.name
+                return Err(JobError::coded(
+                    "schedule.retry_conflict",
+                    format_args!(
+                        "Schedule {} already exists and cannot be adopted as a Project schedule copy",
+                        d.name
+                    ),
                 ));
             }
             None => Schedule {
@@ -286,12 +291,12 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
         };
         sdb::save(&s).await.map_err(db_err)?;
     }
-    sdb::for_instance(i.id).await.map_err(db_err)
+    Ok(sdb::for_instance(i.id).await.map_err(db_err)?)
 }
 
 /// The `instance.clone` hook of a production Instance: records its Schedules, `active` with nothing on the node, since
 /// it has no release yet; each release installs them.
-pub async fn record_for_production(i: &Instance, p: &Project) -> Result<usize, String> {
+pub async fn record_for_production(i: &Instance, p: &Project) -> Result<usize, JobError> {
     let schedules = record_for_instance(i, p).await?;
     for s in &schedules {
         sdb::set_state(&s.id, status::ACTIVE, None, Utc::now())
@@ -342,7 +347,8 @@ mod tests {
     fn failures_keep_the_agents_code_and_step() {
         assert_eq!(
             failure(
-                "schedule.failed: a Schedule step failed in the container (step daemon-reload)",
+                &JobError::coded("schedule.failed", "a Schedule step failed in the container")
+                    .with_step("daemon-reload"),
                 "create",
                 "schedule.install_failed"
             ),
@@ -350,14 +356,21 @@ mod tests {
         );
         assert_eq!(
             failure(
-                "schedule.run_active: a run of the Schedule is still active",
+                &JobError::coded(
+                    "schedule.run_active",
+                    "a run of the Schedule is still active"
+                ),
                 "destroy",
                 "schedule.remove_failed"
             ),
             ("destroy", "schedule.run_active")
         );
         assert_eq!(
-            failure("node n1 is offline", "run", "schedule.run_failed"),
+            failure(
+                &JobError::from("node n1 is offline"),
+                "run",
+                "schedule.run_failed"
+            ),
             ("run", "schedule.run_failed")
         );
     }
@@ -402,6 +415,9 @@ mod tests {
         other.project_schedule_id = None;
         sdb::save(&other).await.unwrap();
         let err = record_for_instance(&i, &p).await.unwrap_err();
-        assert!(err.starts_with("schedule.retry_conflict:"), "{err}");
+        assert!(
+            err.message().starts_with("schedule.retry_conflict:"),
+            "{err}"
+        );
     }
 }

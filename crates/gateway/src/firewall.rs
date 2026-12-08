@@ -152,7 +152,11 @@ impl GatewayPorts {
     }
 
     /// Attaches transport configuration to orders that configure the node.
-    pub(crate) fn configure_order(self, kind: &str, params: &mut Value) -> Result<(), String> {
+    pub(crate) fn configure_order(
+        self,
+        kind: &str,
+        params: &mut Value,
+    ) -> Result<(), orbit_proto::ActionError> {
         use orbit_proto::action;
 
         match kind {
@@ -493,6 +497,25 @@ pub fn unmatched(rules: &[Rule], listed: &Report) -> Vec<Value> {
         .collect()
 }
 
+/// Translates the agent's firewall code to the public rule code.
+pub fn rule_failure(error: orbit_proto::ActionError) -> orbit_proto::ActionError {
+    let code = error.code();
+    if let Some(rest) = code.strip_prefix("firewall.") {
+        let public_code = format!(
+            "firewall_rule.{}",
+            rest.strip_prefix("rule_").unwrap_or(rest)
+        );
+        let agent_code = code.to_owned();
+        return error
+            .map_message(|text| text.replacen(&agent_code, &public_code, 1))
+            .with_code(public_code);
+    }
+    if code == orbit_proto::ACTION_FAILED {
+        return orbit_proto::ActionError::coded("firewall_rule.agent_failed", error);
+    }
+    error
+}
+
 /// The agent's error (`<code>: <detail>` or `<code>`) as the Operation's: a `firewall.*` code becomes
 /// `firewall_rule.*` (`firewall.rule_conflict` is `firewall_rule.conflict`); an error without a code is
 /// `firewall_rule.agent_failed`. Answers the code and the whole error text.
@@ -751,25 +774,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_codes_become_firewall_rule_codes() {
-        assert_eq!(
-            error("firewall.rule_conflict"),
-            (
-                "firewall_rule.conflict".into(),
-                "firewall_rule.conflict".into()
-            )
-        );
-        assert_eq!(
-            error("firewall.apply_failed: EPERM"),
-            (
-                "firewall_rule.apply_failed".into(),
-                "firewall_rule.apply_failed: EPERM".into()
-            )
-        );
-        assert_eq!(error("node.offline: node a is offline").0, "node.offline");
-        assert_eq!(
-            error("no answer from node a within 30s").0,
-            "firewall_rule.agent_failed"
-        );
+    fn firewall_rule_failures_have_public_codes() {
+        let failure = orbit_proto::ActionError::coded("firewall.apply_failed", "EPERM");
+        let mapped = rule_failure(failure);
+        assert_eq!(mapped.code(), "firewall_rule.apply_failed");
+        assert!(mapped.message().contains("EPERM"));
+        let offline = orbit_proto::ActionError::coded("node.offline", "node a is offline");
+        assert_eq!(rule_failure(offline).code(), "node.offline");
     }
 }

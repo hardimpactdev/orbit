@@ -29,7 +29,7 @@ const SESSION: &str = "/api/v1/conn/environments/env-default/session";
 const REALTIME_URL: &str = "wss://gateway.omega.test:4223";
 const SESSION_ID: &str = "34b47148-e42d-4eb9-ba80-136a207be51f";
 
-fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     match kind {
         action::CONN_SESSION_ISSUE => {
             let sealed = orbit_proto::seal::seal(
@@ -55,7 +55,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
             "conn": {"environment_id": "env-feature"}, "phases": {},
         })),
         action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => Ok(json!({"installed": 0})),
-        _ => Err(format!("unexpected fixture action {kind}")),
+        _ => Err(format!("unexpected fixture action {kind}").into()),
     }
 }
 
@@ -134,7 +134,7 @@ fn operation_id(body: &Value, kind: &str, input: Value) -> String {
         *body,
         json!({"data": {
             "id": id, "kind": kind, "node": DEV, "input": input, "status": "running",
-            "result": null, "error": null, "created_at": created, "finished_at": null,
+            "result": null, "error": null, "error_code": null, "created_at": created, "finished_at": null,
             "poll_after_seconds": 2,
         }})
     );

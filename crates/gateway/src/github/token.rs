@@ -296,11 +296,11 @@ pub async fn source_token(
     api: &str,
     p: &db::projects::Project,
     access: Access,
-) -> Result<Option<Token>, String> {
+) -> Result<Option<Token>, crate::operations::JobError> {
     let Some(repository) = project_repository(p) else {
         return Ok(None);
     };
-    let unavailable = |e: GitHubError| format!("github.unavailable: {e}");
+    let unavailable = |e: GitHubError| crate::operations::JobError::coded("github.unavailable", e);
     match repository_token(api, &repository, access).await {
         Ok(token) => Ok(Some(token)),
         Err(GitHubError::Missing) => Ok(None),
@@ -313,9 +313,12 @@ pub async fn source_token(
                 .ok()
                 .flatten()
                 .map_or_else(String::new, |a| a.identity.slug);
-            Err(format!(
-                "source.github_app_denied: the GitHub App {slug} cannot read {}/{}: install it for that account or add the repository to its installation",
-                repository.owner, repository.name
+            Err(crate::operations::JobError::coded(
+                "source.github_app_denied",
+                format_args!(
+                    "the GitHub App {slug} cannot read {}/{}: install it for that account or add the repository to its installation",
+                    repository.owner, repository.name
+                ),
             ))
         }
         Err(e) => Err(unavailable(e)),

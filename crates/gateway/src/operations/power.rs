@@ -95,8 +95,8 @@ pub async fn sleep(state: AppState, id: i64) -> JobResult {
                 .map_err(db_err)?;
             Ok(json!({"instance_id": id, "power": power::ASLEEP, "sleep": out}))
         }
-        Err(e) if e.starts_with("instance.container_sleep_incomplete") => {
-            let rollback = json!({"error": e});
+        Err(e) if e.code() == "instance.container_sleep_incomplete" => {
+            let rollback = json!(e.map_message(|text| orbit_redact::redact_credentials(&text)));
             record_step(STEP_ROLLBACK_START, &rollback).await?;
             finish_sleep_rollback(&state, id, &rollback).await
         }
@@ -105,10 +105,8 @@ pub async fn sleep(state: AppState, id: i64) -> JobResult {
 }
 
 async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResult {
-    let error = rollback["error"]
-        .as_str()
-        .unwrap_or("instance.container_sleep_incomplete")
-        .to_owned();
+    let error: super::JobError = serde_json::from_value(rollback.clone())
+        .map_err(|e| format!("read the recorded sleep failure: {e}"))?;
     if load_step(STEP_ROLLBACK_WAKE).await?.is_none() {
         let i = load(id).await?;
         let woken = send_step(
@@ -121,14 +119,18 @@ async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> J
         .await;
         match woken {
             Ok(_) => {
-                super::conn::revoke_pending(state, &i)
-                    .await
-                    .map_err(|revoke| {
-                        format!("{error}; Conn revocation after rollback failed: {revoke}")
-                    })?;
+                if let Err(revoke) = super::conn::revoke_pending(state, &i).await {
+                    return Err(error.map_message(|text| {
+                        format!("{text}; Conn revocation after rollback failed: {revoke}")
+                    }));
+                }
                 record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
             }
-            Err(w) => return Err(format!("{error}; the wake that followed failed too: {w}")),
+            Err(w) => {
+                return Err(error.map_message(|text| {
+                    format!("{text}; the wake that followed failed too: {w}")
+                }));
+            }
         }
     }
     Err(error)
@@ -154,7 +156,7 @@ pub async fn ensure_awake(
     state: &AppState,
     i: &Instance,
     step: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), super::JobError> {
     if i.is_production() || i.power != power::ASLEEP {
         return Ok(());
     }
@@ -171,7 +173,7 @@ pub async fn ensure_awake(
         Some(step) => send_step(state, &i.node, action::INSTANCE_WAKE, step, params).await?,
         None => send_action(state, &i.node, action::INSTANCE_WAKE, params).await?,
     };
-    record_awake(state, i).await
+    record_awake(state, i).await.map_err(Into::into)
 }
 
 /// Publish the awake state only once the node confirms every pending Conn revoke.

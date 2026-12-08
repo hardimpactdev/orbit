@@ -24,7 +24,7 @@ use crate::operations;
 const SWAP: &str = "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b";
 
 /// The agent's answer to each action, as far as the Gateway reads it.
-fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     Ok(match kind {
         action::DATABASE_SERVER_CREATE => {
             json!({"addresses": ["10.0.0.8"], "bridge_address": null})
@@ -187,6 +187,7 @@ fn restart(
             After::Interrupted => {
                 assert_eq!(done["status"], "failed", "{done}");
                 assert_eq!(done["error"], operations::interrupt::ERROR, "{done}");
+                assert_eq!(done["error_code"], operations::interrupt::CODE, "{done}");
                 assert!(
                     agent.resent().is_empty(),
                     "an interrupted short Operation sent its order again"
@@ -301,7 +302,7 @@ async fn a_silent_node_is_offline_at_once(app: Application) {
     let err = operations::role_add(live.clone(), "lone".into(), "app-prod".into())
         .await
         .unwrap_err();
-    assert!(err.contains("node lone is offline"), "{err}");
+    assert!(err.message().contains("node lone is offline"), "{err}");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(1),
         "waited before judging the node offline"
@@ -318,7 +319,7 @@ async fn a_silent_node_is_offline_at_once(app: Application) {
     )
     .await
     .unwrap_err();
-    assert!(err.contains("node lone is offline"), "{err}");
+    assert!(err.message().contains("node lone is offline"), "{err}");
     let role = db::get_role("lone", "vpn").await.unwrap().unwrap();
     assert_eq!(role.status, "active");
 
@@ -327,12 +328,15 @@ async fn a_silent_node_is_offline_at_once(app: Application) {
     let err = operations::node_remove(live.clone(), "lone".into(), true)
         .await
         .unwrap_err();
-    assert!(err.starts_with("node.vpn_removal_forbidden"), "{err}");
+    assert!(
+        err.message().starts_with("node.vpn_removal_forbidden"),
+        "{err}"
+    );
     db::delete_role("lone", "vpn").await.unwrap();
     let err = operations::node_remove(live.clone(), "lone".into(), false)
         .await
         .unwrap_err();
-    assert!(err.starts_with("node.unreachable"), "{err}");
+    assert!(err.message().starts_with("node.unreachable"), "{err}");
     assert!(db::get_node("lone").await.unwrap().is_some());
     assert!(!db::node_removal::claimed("lone").await.unwrap());
     let out = operations::node_remove(live, "lone".into(), true)
@@ -1131,12 +1135,12 @@ fn online_node_remove_removes_assigned_roles_including_failed_in_order_before_no
 /// (matching Orbit's `NodeRemovalRecords::fail`).
 #[test]
 fn online_node_remove_keeps_node_and_records_when_a_role_removal_refuses() {
-    fn refuse_app_dev(kind: &str, params: &Value) -> Result<Value, String> {
+    fn refuse_app_dev(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         if kind == action::ROLE_REMOVE && params["role"] == "app-dev" {
-            return Err(
-                "instance.host_busy: Incus project orbit-instances still holds Instance containers; destroy the Instances first"
-                    .into(),
-            );
+            return Err(orbit_proto::ActionError::coded(
+                "instance.host_busy",
+                "Incus project orbit-instances still holds Instance containers; destroy the Instances first",
+            ));
         }
         answer(kind, params)
     }
@@ -1203,7 +1207,7 @@ fn online_node_remove_keeps_node_and_records_when_a_role_removal_refuses() {
 /// triggered the rollback has cleared before the restart.
 #[test]
 fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fails() {
-    fn transfer_answer(kind: &str, params: &Value) -> Result<Value, String> {
+    fn transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         Ok(match kind {
             action::INSTANCE_TRANSFER_EXPORT => {
                 json!({"sha256": "a".repeat(64), "bytes": 4096})
@@ -1637,9 +1641,12 @@ fn online_node_remove_removes_active_and_failed_roles_together() {
 /// Gateway never keeps routing to removed software, while the node stays and its claim is freed.
 #[test]
 fn online_node_remove_deletes_removed_roles_and_websocket_nodes_when_node_remove_refuses() {
-    fn refuse_node_remove(kind: &str, params: &Value) -> Result<Value, String> {
+    fn refuse_node_remove(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         if kind == action::NODE_REMOVE {
-            return Err("node.busy: agent update is running".into());
+            return Err(orbit_proto::ActionError::coded(
+                "node.busy",
+                "agent update is running",
+            ));
         }
         answer(kind, params)
     }
@@ -1721,7 +1728,7 @@ fn online_node_remove_deletes_removed_roles_and_websocket_nodes_when_node_remove
 /// claim is released.
 #[test]
 fn online_node_remove_deletes_first_role_and_fails_remaining_when_second_role_fails() {
-    fn refuse_websocket(kind: &str, params: &Value) -> Result<Value, String> {
+    fn refuse_websocket(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         if kind == action::ROLE_REMOVE && params["role"] == "websocket" {
             return Err("websocket stop failed".into());
         }

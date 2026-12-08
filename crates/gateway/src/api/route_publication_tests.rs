@@ -14,7 +14,7 @@ use crate::api::tests::{call, finished, state};
 use crate::bus::fake::Agent;
 use crate::db::{self, instances as idb, routes as rdb};
 
-fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     if kind != action::INSTANCE_SYNC_ENVIRONMENT {
         return Ok(json!({}));
     }
@@ -118,9 +118,12 @@ fn a_cloning_production_route_stays_off_other_converges() {
     }));
 }
 
-fn failing_env_write(kind: &str, params: &Value) -> Result<Value, String> {
+fn failing_env_write(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     if kind == action::INSTANCE_SYNC_ENVIRONMENT {
-        return Err("instance.environment_write_failed: disk full".into());
+        return Err(orbit_proto::ActionError::coded(
+            "instance.environment_write_failed",
+            "disk full",
+        ));
     }
     answer(kind, params)
 }
@@ -560,11 +563,11 @@ fn a_failed_update_restores_the_previous_app_url() {
 #[test]
 fn a_route_rollback_writes_the_restored_app_url_back() {
     // The dev server fails to restart once instance.env names the new domain.
-    fn failing_render(kind: &str, params: &Value) -> Result<Value, String> {
+    fn failing_render(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         match kind {
-            action::INSTANCE_DEV_ENV if params["domain"] == "new.shop.orbit" => {
-                Err("instance.exec_failed: vp dev exited".into())
-            }
+            action::INSTANCE_DEV_ENV if params["domain"] == "new.shop.orbit" => Err(
+                orbit_proto::ActionError::coded("instance.exec_failed", "vp dev exited"),
+            ),
             _ => answer(kind, params),
         }
     }
@@ -645,11 +648,11 @@ fn a_route_rollback_writes_the_restored_app_url_back() {
 /// rollback removes the line the forward write put there, so `.env` keeps no withdrawn domain.
 #[test]
 fn a_route_rollback_without_a_previous_app_url_removes_the_line() {
-    fn failing_render(kind: &str, params: &Value) -> Result<Value, String> {
+    fn failing_render(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         match kind {
-            action::INSTANCE_DEV_ENV if params["domain"] == "new.shop.orbit" => {
-                Err("instance.exec_failed: vp dev exited".into())
-            }
+            action::INSTANCE_DEV_ENV if params["domain"] == "new.shop.orbit" => Err(
+                orbit_proto::ActionError::coded("instance.exec_failed", "vp dev exited"),
+            ),
             _ => answer(kind, params),
         }
     }
@@ -732,14 +735,17 @@ fn a_route_rollback_without_a_previous_app_url_removes_the_line() {
 /// restored store, so the withdrawn domain's line goes with it.
 #[test]
 fn a_production_route_rollback_without_a_previous_app_url_renders_no_line() {
-    fn failing_release_env(kind: &str, params: &Value) -> Result<Value, String> {
+    fn failing_release_env(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         match kind {
             action::INSTANCE_RELEASE_ENVIRONMENT
                 if params["environment"]
                     .as_str()
                     .is_some_and(|e| e.contains("APP_URL=https://shop.example.com")) =>
             {
-                Err("instance.release_environment_failed: disk full".into())
+                Err(orbit_proto::ActionError::coded(
+                    "instance.release_environment_failed",
+                    "disk full",
+                ))
             }
             _ => answer(kind, params),
         }
@@ -992,7 +998,7 @@ async fn wait_pending(agent: &Agent, expected: usize) {
     );
 }
 
-fn instance_agent_answer(kind: &str, params: &Value) -> Result<Value, String> {
+fn instance_agent_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     match kind {
         action::INSTANCE_CREATE => Ok(json!({
             "container": "instance-10",
@@ -1527,7 +1533,7 @@ fn route_create_rolls_back_when_app_url_write_fails() {
 /// destroyed, while an `active` Route of an active Instance is still refused.
 #[test]
 fn failed_route_create_for_active_instance_can_be_destroyed_and_recreated() {
-    fn fail_shop_converge(kind: &str, params: &Value) -> Result<Value, String> {
+    fn fail_shop_converge(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         if kind == action::ROUTE_CADDY_CONVERGE
             && params["sites"]
                 .as_array()
@@ -1632,12 +1638,15 @@ fn identical_route_create_restarts_failed_route_and_activates_it() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static FAILING: AtomicBool = AtomicBool::new(true);
-    fn maybe_fail(kind: &str, params: &Value) -> Result<Value, String> {
+    fn maybe_fail(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
         if !FAILING.load(Ordering::SeqCst) {
             return answer(kind, params);
         }
         if kind == action::INSTANCE_SYNC_ENVIRONMENT {
-            return Err("instance.environment_write_failed: disk full".into());
+            return Err(orbit_proto::ActionError::coded(
+                "instance.environment_write_failed",
+                "disk full",
+            ));
         }
         if kind == action::ROUTE_CADDY_CONVERGE
             && params["sites"]

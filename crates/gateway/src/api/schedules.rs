@@ -536,9 +536,9 @@ async fn logs(
         .map_err(|m| {
             let (_, code) = ops::failure(&m, "logs", "schedule.logs_failed");
             if code == "schedule.target_inactive" {
-                return ApiError::conflict("schedule.target_inactive", m);
+                return ApiError::conflict("schedule.target_inactive", m.to_string());
             }
-            ApiError::new(StatusCode::BAD_GATEWAY, code_static(code), m)
+            ApiError::new(StatusCode::BAD_GATEWAY, code_static(code), m.to_string())
         })?;
     Ok(data(logs_answer(&s, &i.environment, lines, &out)?))
 }

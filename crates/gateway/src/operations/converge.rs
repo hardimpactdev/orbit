@@ -20,6 +20,8 @@
 //! they bind the bridge as it is now ([`Rebind`]), also when the caller named only other roles. A node with such a
 //! service but no state in the bucket binds them all again rather than skip the comparison.
 
+use crate::operations::JobError;
+
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -95,15 +97,16 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
                 continue;
             }
             if let Some(holder) = seen_singletons.get(role) {
-                *entry = Err(format!(
-                    "node.role_conflict: Role [{role}] is already assigned to node [{holder}]."
+                *entry = Err(JobError::coded(
+                    "node.role_conflict",
+                    format_args!("Role [{role}] is already assigned to node [{holder}]."),
                 ));
                 break;
             }
             seen_singletons.insert(role.clone(), target.node.clone());
         }
     }
-    let mut results: Vec<Option<Result<Value, String>>> = vec![None; targets.len()];
+    let mut results: Vec<Option<JobResult>> = vec![None; targets.len()];
     let mut ready = Vec::new();
     for (i, p) in prepared.into_iter().enumerate() {
         match p {
@@ -126,10 +129,11 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
             ready.retain(|(j, p)| {
                 let held = changes_agent(&p.work);
                 if held {
-                    results[*j] = Some(Err(format!(
+                    results[*j] = Some(Err(JobError::from(format!(
                         "not converged: the agent change failed on node {} first",
                         targets[i].node
-                    )));
+                    ))
+                    .with_code("node.converge_held")));
                 }
                 !held
             });
@@ -153,11 +157,16 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
             Ok(out) => {
                 nodes.insert(target.node.clone(), out);
             }
-            Err(err) => failures.push(format!("{}: {err}", target.node)),
+            Err(err) => failures.push(err.map_message(|text| format!("{}: {text}", target.node))),
         }
     }
-    if !failures.is_empty() {
-        return Err(failures.join("; "));
+    if let Some(first) = failures.first() {
+        let detail = failures
+            .iter()
+            .map(JobError::message)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(first.clone().map_message(|_| detail));
     }
     Ok(json!({
         "nodes": nodes,
@@ -196,7 +205,7 @@ async fn plans(
     state: &AppState,
     targets: &[Target],
     full: bool,
-) -> Result<Vec<Result<Prepared, String>>, String> {
+) -> Result<Vec<Result<Prepared, JobError>>, JobError> {
     if let Some(stored) = load_step(STEP_PLAN).await? {
         let mut out = Vec::new();
         for target in targets {
@@ -232,20 +241,25 @@ async fn plans(
 
 /// Refuses activating or converging any singleton role on `node` while another node holds it
 /// (`db::other_role_holder`), using Orbit's `node.role_conflict` error code.
-async fn check_singleton_roles(node: &str, roles: &[(String, String)]) -> Result<(), String> {
+async fn check_singleton_roles(node: &str, roles: &[(String, String)]) -> Result<(), JobError> {
     for (role, _) in roles {
         if is_singleton_role(role)
             && let Some(holder) = db::other_role_holder(role, node).await.map_err(db_err)?
         {
-            return Err(format!(
-                "node.role_conflict: Role [{role}] is already assigned to node [{holder}]."
+            return Err(JobError::coded(
+                "node.role_conflict",
+                format_args!("Role [{role}] is already assigned to node [{holder}]."),
             ));
         }
     }
     Ok(())
 }
 
-async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepared, String> {
+async fn prepare(
+    state: &AppState,
+    target: &Target,
+    full: bool,
+) -> Result<Prepared, crate::operations::JobError> {
     let started = Instant::now();
     let Some(node) = db::get_node(&target.node).await.map_err(db_err)? else {
         return Err("node was removed".into());
@@ -282,7 +296,7 @@ async fn apply(
     p: Prepared,
     full: bool,
     orders: Orders,
-) -> Result<Value, String> {
+) -> Result<Value, crate::operations::JobError> {
     let Prepared {
         started,
         work,
@@ -351,7 +365,7 @@ async fn apply(
             record_roles(target, &work.unchanged, Some(&res["roles"]), ws_activation).await?;
         out["roles"] = res["roles"].clone();
         if let Some((role, error)) = failed {
-            return Err(format!("role {role}: {error}"));
+            return Err(error.map_message(|text| format!("role {role}: {text}")));
         }
         role_outcomes = Some(res["roles"].clone());
         // The roles may have made or removed the bridge: compare with the state the agent answered.
@@ -551,7 +565,12 @@ enum WebsocketActivation {
 }
 
 /// Persists a role status change, guarding singleton activations against concurrent holders.
-async fn set_role_status(node: &str, role: &str, before: &str, status: &str) -> Result<(), String> {
+async fn set_role_status(
+    node: &str,
+    role: &str,
+    before: &str,
+    status: &str,
+) -> Result<(), JobError> {
     if status == before {
         return Ok(());
     }
@@ -567,8 +586,9 @@ async fn set_role_status(node: &str, role: &str, before: &str, status: &str) -> 
         .await
         .map_err(db_err)?;
         if let Some(holder) = conflict {
-            return Err(format!(
-                "node.role_conflict: Role [{role}] is already assigned to node [{holder}]."
+            return Err(JobError::coded(
+                "node.role_conflict",
+                format_args!("Role [{role}] is already assigned to node [{holder}]."),
             ));
         }
     } else {
@@ -585,7 +605,7 @@ async fn record_websocket_active(
     target: &Target,
     unchanged: &[String],
     outcomes: Option<&Value>,
-) -> Result<(), String> {
+) -> Result<(), crate::operations::JobError> {
     let Some((_, before)) = target.roles.iter().find(|(role, _)| role == "websocket") else {
         return Ok(());
     };
@@ -610,7 +630,7 @@ async fn record_roles(
     unchanged: &[String],
     outcomes: Option<&Value>,
     ws_activation: WebsocketActivation,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, JobError)>, JobError> {
     let mut failed = None;
     for (role, before) in &target.roles {
         let status = match outcomes.map(|o| &o[role]) {
@@ -619,7 +639,11 @@ async fn record_roles(
             Some(o) if o["status"] == "failed" => {
                 failed = Some((
                     role.clone(),
-                    o["error"].as_str().unwrap_or("failed").to_string(),
+                    JobError::from_parts(
+                        o["error"].as_str().unwrap_or("failed").into(),
+                        o["error_code"].as_str().map(str::to_owned),
+                        None,
+                    ),
                 ));
                 if before == "active" {
                     "active"

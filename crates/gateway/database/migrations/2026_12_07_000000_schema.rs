@@ -647,7 +647,28 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     }
     ensure_node_access(tx).await?;
     ensure_conn_held_sessions(tx).await?;
+    ensure_operation_error_code(tx).await?;
     ensure_audit_scrub(tx).await
+}
+
+/// Adds the failure code to an existing Operation record without interpreting its diagnostic text.
+async fn ensure_operation_error_code(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    let installed = tx
+        .query("SELECT 1 FROM pragma_table_info('operations') WHERE name = 'error_code'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if installed {
+        return Ok(());
+    }
+    tx.query("ALTER TABLE operations ADD COLUMN error_code TEXT")
+        .statement()
+        .await?;
+    tx.query("UPDATE operations SET error_code = ?1 WHERE status = 'failed'")
+        .bind(orbit_proto::ACTION_FAILED)
+        .statement()
+        .await?;
+    Ok(())
 }
 
 /// Installs the consumer foreign key in the collapsed schema, including databases that already recorded it.

@@ -1,5 +1,7 @@
 //! Websocket app operations publish registry changes to JetStream KV.
 
+use crate::operations::JobError;
+
 use axum::{
     Json,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
@@ -121,9 +123,12 @@ fn db_err(err: laravel::Error) -> String {
     "database error".into()
 }
 
-fn registry_error(err: anyhow::Error) -> String {
+fn registry_error(err: anyhow::Error) -> JobError {
     tracing::error!(%err, "publish websocket registry");
-    "websocket.registry_write_failed: could not publish the websocket registry".into()
+    JobError::coded(
+        "websocket.registry_write_failed",
+        "could not publish the websocket registry",
+    )
 }
 
 async fn create(
@@ -268,7 +273,10 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
             }
         }
         if !failed.is_empty() {
-            return Err(failed.join(", "));
+            return Err(JobError::coded(
+                "websocket.rollout_failed",
+                failed.join(", "),
+            ));
         }
         Ok(
             json!({"revision": rotated.version.revision, "nodes": [], "instance_rollout": instances}),

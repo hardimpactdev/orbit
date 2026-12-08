@@ -26,7 +26,7 @@ const PHONE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 12));
 const DESKTOP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 13));
 
 /// The node's answers: a session issue seals `tok-<subject>` to the order's key; a revoke revokes every subject.
-fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     match kind {
         action::CONN_SESSION_ISSUE => {
             let token = format!("tok-{}", params["subject"].as_str().unwrap());
@@ -49,24 +49,36 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
 }
 
 /// The node issues no session.
-fn refusing(kind: &str, params: &Value) -> Result<Value, String> {
+fn refusing(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     match kind {
-        action::CONN_SESSION_ISSUE => Err("conn.environment_asleep: instance 1 is frozen".into()),
+        action::CONN_SESSION_ISSUE => Err(orbit_proto::ActionError::coded(
+            "conn.environment_asleep",
+            "instance 1 is frozen",
+        )),
         _ => answer(kind, params),
     }
 }
 
-fn one_conn_server_is_unavailable(kind: &str, params: &Value) -> Result<Value, String> {
+fn one_conn_server_is_unavailable(
+    kind: &str,
+    params: &Value,
+) -> Result<Value, orbit_proto::ActionError> {
     if kind == action::CONN_SESSION_REVOKE && params["subjects"][0] == "orbit-held-unavailable" {
-        return Err("conn.environment_asleep: the instance is frozen".into());
+        return Err(orbit_proto::ActionError::coded(
+            "conn.environment_asleep",
+            "the instance is frozen",
+        ));
     }
     answer(kind, params)
 }
 
-fn first_revoke_fails(kind: &str, params: &Value) -> Result<Value, String> {
+fn first_revoke_fails(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     static FAILED: AtomicBool = AtomicBool::new(false);
     if kind == action::CONN_SESSION_REVOKE && !FAILED.swap(true, Ordering::Relaxed) {
-        return Err("conn.revocation_failed: server temporarily unavailable".into());
+        return Err(orbit_proto::ActionError::coded(
+            "conn.revocation_failed",
+            "server temporarily unavailable",
+        ));
     }
     answer(kind, params)
 }

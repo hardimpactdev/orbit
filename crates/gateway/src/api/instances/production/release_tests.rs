@@ -22,7 +22,7 @@ const GIB: u64 = 1 << 30;
 
 /// The agent's answers, as far as the Gateway reads them. The node has 15 GiB of its pool free: one release reserves
 /// 10 GiB of it (a tenth of the pool beside the release).
-fn answer(kind: &str, params: &Value) -> Result<Value, String> {
+fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     Ok(match kind {
         action::INSTANCE_SOURCE_READ => {
             json!({"branch": "main", "commit": "a".repeat(40), "dirty": false})
@@ -147,6 +147,19 @@ async fn deploy(s: &crate::api::tests::TestState, id: i64, commit: &str) -> Valu
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{res}");
     finished(s, res["data"]["id"].as_str().unwrap()).await
+}
+
+#[laravel::test(app = release_agent)]
+async fn deploying_a_retained_commit_records_the_selection_error(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    nodes(agent).await;
+    let id = production(true).await;
+
+    let done = deploy(&s, id, &"1".repeat(40)).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["error_code"], "deployment.selection_invalid", "{done}");
+    assert!(agent.runs().is_empty(), "{:?}", agent.runs());
 }
 
 /// Each release carries the Instance's Processes, Schedules, both phases of its deploy steps and its access, so they

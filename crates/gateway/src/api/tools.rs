@@ -843,7 +843,7 @@ async fn ask(state: &AppState, node: &str, kind: &str, failed: &'static str) -> 
     super::require_named_node_online(state, node, "node.unavailable").await?;
     let out = operations::send_action(state, node, kind, json!({}))
         .await
-        .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, failed, m))?;
+        .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, failed, m.to_string()))?;
     let mut out = out;
     out["node"] = json!(node);
     Ok(data(out))

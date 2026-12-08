@@ -83,7 +83,9 @@ async fn renew_held(state: &AppState, node: &str) -> Result<Outcome, String> {
         Renewal::Moved => return Ok(Outcome::Moved),
         Renewal::Due(pki, intermediate) => (pki, intermediate),
     };
-    crate::operations::send_action(state, node, action::PKI_RENEW, json!({ "pki": pki })).await?;
+    crate::operations::send_action(state, node, action::PKI_RENEW, json!({ "pki": pki }))
+        .await
+        .map_err(|error| error.to_string())?;
     db::pki::put_intermediate(&intermediate)
         .await
         .map_err(|e| e.to_string())?;

@@ -4,6 +4,8 @@
 //! these facts at Project create and default deploy (`CaptureProjectSourceFactsAction`); Omega answers them in the
 //! Operation's result and stores nothing.
 
+use crate::operations::JobError;
+
 use axum::{
     Json,
     extract::{Path, rejection::JsonRejection},
@@ -96,10 +98,12 @@ async fn detect_job(state: AppState, node: String, id: i64, commit: Option<Strin
         .map_err(db_err)?
         .ok_or("the Project was removed")?;
     let kind: ProjectType = p.kind.parse().map_err(|e: String| e)?;
-    let url = p
-        .repository_url
-        .clone()
-        .ok_or("project.repository_required: the Project holds no repository")?;
+    let url = p.repository_url.clone().ok_or_else(|| {
+        JobError::coded(
+            "project.repository_required",
+            "the Project holds no repository",
+        )
+    })?;
     require_online(&state, &node).await?;
     let source_token =
         crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
@@ -125,7 +129,10 @@ async fn detect_job(state: AppState, node: String, id: i64, commit: Option<Strin
         || !read["head"].as_str().is_some_and(valid_commit)
         || !read["files"].is_object()
     {
-        return Err("project.source_unavailable: the agent returned invalid source facts".into());
+        return Err(JobError::coded(
+            "project.source_unavailable",
+            "the agent returned invalid source facts",
+        ));
     }
     Ok(classified(kind, p.root.as_deref(), &read))
 }
@@ -198,9 +205,10 @@ mod tests {
                     }),
                     b'e' => return Ok(json!({"files": {}})),
                     _ => {
-                        return Err(
-                            "project.source_commit_unknown: revision is outside the branch".into(),
-                        );
+                        return Err(orbit_proto::ActionError::coded(
+                            "project.source_commit_unknown",
+                            "revision is outside the branch",
+                        ));
                     }
                 };
                 Ok(

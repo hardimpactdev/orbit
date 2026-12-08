@@ -5,6 +5,8 @@
 //! already held the rule), `removed: false` on a remove is `rule_absent` (already gone, a success). A refusal or failure
 //! marks the rule `failed` with its `firewall_rule.*` code ([`crate::firewall::error`]).
 
+use crate::operations::JobError;
+
 use chrono::Utc;
 use orbit_proto::{
     action,
@@ -38,27 +40,29 @@ pub async fn job(state: AppState, kind: String, node: String, rule_id: i64) -> J
     }
 }
 
-async fn load(node: &str, id: i64) -> Result<fdb::Rule, String> {
-    fdb::get(node, id)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("firewall_rule.not_found: node {node} has no rule {id}"))
+async fn load(node: &str, id: i64) -> Result<fdb::Rule, JobError> {
+    fdb::get(node, id).await.map_err(db_err)?.ok_or_else(|| {
+        JobError::coded(
+            "firewall_rule.not_found",
+            format_args!("node {node} has no rule {id}"),
+        )
+    })
 }
 
 /// Runs one action on the node; a refusal marks the rule `failed` and answers the mapped error.
 async fn send(state: &AppState, rule: &fdb::Rule, kind: &str, params: Value) -> JobResult {
     let out = match require_online(state, &rule.node).await {
         Ok(()) => send_action(state, &rule.node, kind, params).await,
-        Err(e) => Err(format!("node.offline: {e}")),
+        Err(e) => Err(JobError::coded("node.offline", e)),
     };
     match out {
         Ok(out) => Ok(out),
         Err(e) => {
-            let (code, text) = firewall::error(&e);
-            fdb::set_status(rule.id, status::FAILED, Some(&code), Utc::now())
+            let error = firewall::rule_failure(e);
+            fdb::set_status(rule.id, status::FAILED, Some(error.code()), Utc::now())
                 .await
                 .map_err(db_err)?;
-            Err(text)
+            Err(error)
         }
     }
 }
@@ -73,7 +77,8 @@ async fn ensure(state: AppState, node: String, id: i64) -> JobResult {
     };
     let input = Mutation {
         rule: RuleInput {
-            id: u64::try_from(rule.id).map_err(|e| format!("firewall_rule.input_invalid: {e}"))?,
+            id: u64::try_from(rule.id)
+                .map_err(|e| JobError::coded("firewall_rule.input_invalid", format_args!("{e}")))?,
             port: rule.port.clone(),
             protocol: rule.protocol.clone(),
             source: rule.source.clone(),

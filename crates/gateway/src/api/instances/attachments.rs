@@ -757,6 +757,7 @@ mod tests {
                 status: crate::db::Status::Running,
                 result: None,
                 error: None,
+                error_code: None,
                 created_at: Utc::now(),
                 finished_at: None,
             };
