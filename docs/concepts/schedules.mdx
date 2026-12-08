@@ -31,6 +31,18 @@ Each run starts as the Instance's app account, `www-data`, in a login Bash shell
 
 The timer sets `Persistent=false` and `DeferReactivation=true`, so cycling a container or rolling back a production release never fires catch-up runs for time spent stopped.
 
+### How a run is recorded
+
+When a run ends, the Schedule's service writes how it ended (its result, exit code or signal, and the time) to a small record file in the container. A path unit in the container (`orbit-schedule-reports.path`) starts a reporter as soon as a record appears. The reporter sends the record and the timer's state over a Unix socket that `orbit-agent` serves at `/var/lib/orbit-schedule-reports/reports.sock`, which every Instance container mounts read-only. The Node names the sending container from the kernel's cgroup of the caller, so a container can only report runs of its own Instance.
+
+The Node keeps each run in a queue on its own disk until the Gateway records it as the Schedule's `last_run_at`, `last_run_status`, `last_run_exit_code`, and `timer_state`. The container deletes its record only after the Node holds it:
+
+- If `orbit-agent` is not running, the record stays in the container. The agent's next start makes its socket again, which starts every reporter, and the record is sent then.
+- If the Gateway is unreachable, the run waits in the Node's queue. The Node sends it again when the next run arrives, or after a pause that doubles from 5 seconds to 5 minutes.
+- When a production release stops, the Node moves the records it still holds into the queue.
+
+The Node never reads a container on a timer, so an Instance with Schedules costs nothing between runs. Each run's output stays in the container's journal; read it with [`schedule:logs`](/api/schedule/logs).
+
 ### Where the command is kept
 
 The command is written only to `/etc/orbit/schedules/<id>.sh`, owned by `root` with group `www-data` and mode `0750`. The service and timer files in `/etc/systemd/system` are readable by every account in the container and never hold the command. Orbit acts only on files that carry the Schedule's own marker line (`X-Orbit-Schedule-ID=<id>`); when it finds a Schedule file it did not write, it stops with `schedule.artifact_conflict` and changes nothing.

@@ -46,7 +46,13 @@ In Omega's `instance.create` Operation, after `instance.start` succeeds:
 
 - Name rules (`^[a-z0-9]+(-[a-z0-9]+)*$`, at most 63) and the per-Instance unique name, from `ScheduleSpecificationValidator`.
 - Cron expressions. Orbit's newer path fires cron calendars from Swamp (`ScheduleTrigger::forCalendar`, `gw:families/core_ops/schedule_cron_calendar.rs`). Omega only uses systemd timers, so the Gateway either refuses cron or converts it to `OnCalendar` before sending.
-- Run completion records are built: the service's `ExecStopPost` writes `/var/lib/<prefix>/schedule-runs/<id>` in the
-  container, the agent's observer reads it every 10 s and sends a `ScheduleRun` request on `<prefix>.agent.<node>.schedule_runs`,
-  and the Gateway answers `{ok}` after it records `last_run_at`, `last_run_status`, `last_run_exit_code` and `timer_state`. The
-  old agent's `POST /schedules/{id}/complete` is gone.
+- Run completion records are built and event-driven: the service's `ExecStopPost` writes `/var/lib/<prefix>/schedule-runs/<id>`
+  in the container. The container's `<prefix>-schedule-reports.path` (`DirectoryNotEmpty=` on that folder, `PathChanged=` on the
+  socket folder) starts a oneshot reporter that moves the records to `/var/lib/<prefix>/schedule-runs-held`, posts them with the
+  timer state to the agent's `/var/lib/<prefix>-schedule-reports/reports.sock` (mounted read-only into every container by the
+  project's default profile), and deletes each one the agent answers it holds. The agent names the container by the peer's
+  cgroup, writes each run to its durable queue (`<lib>/agent/schedule-runs`) and sends it as a `ScheduleRun` request on
+  `<prefix>.agent.<node>.schedule_runs`; the Gateway answers `{ok}` after it records `last_run_at`, `last_run_status`,
+  `last_run_exit_code` and `timer_state`. Sends happen on a new report and at agent start; only a failed send is retried
+  (5 s doubling to 5 min) while the queue holds runs. Nothing execs into a container on a timer. Every `schedule.create` and
+  node converge (running containers with Schedules) puts the reporter in place; containers need `curl` (in the image).
