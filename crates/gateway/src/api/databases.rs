@@ -61,6 +61,23 @@ pub mod kind {
     pub const IMPORT: &str = "database.import";
     pub const TEST_POOL_RELEASE: &str = "database.test_pool_release";
     pub const TEST_POOL_CLEANUP: &str = "database.test_pool_cleanup";
+
+    /// Every kind that holds its server's `database_server:{id}` fence while it runs. A new
+    /// Operation on the server is refused while one of these runs.
+    pub const SERVER_FENCED: &[&str] = &[
+        SERVER_CREATE,
+        SERVER_CLOSE,
+        SERVER_DESTROY,
+        CREATE,
+        REGISTER,
+        DESTROY,
+        USER_CREATE,
+        TEST_POOL_RELEASE,
+        TEST_POOL_CLEANUP,
+        READ,
+        WRITE,
+        IMPORT,
+    ];
 }
 
 /// Pinned image tags and default ports per database engine.
@@ -459,7 +476,7 @@ pub(super) fn claim_server(state: &AppState, server_id: i64) -> ApiResult<crate:
 /// (`409 operation.target_busy`). Call inside the admission transaction together with
 /// [`claim_server`] and [`operations::record`].
 pub(super) async fn ensure_no_running_server_op(server_id: i64) -> ApiResult<()> {
-    if ddb::has_running_server_operation(server_id).await? {
+    if ddb::has_running_server_operation(server_id, kind::SERVER_FENCED).await? {
         return Err(ApiError::conflict(
             "operation.target_busy",
             "Another Operation owns this target.",
@@ -2194,6 +2211,59 @@ mod tests {
         assert!(reserved("Postgres") && reserved("pg_monitor") && !reserved("app"));
         assert!(system_database("template1") && system_database("postgres"));
         assert!(!system_database("shop"));
+    }
+
+    /// Every database Operation kind that changes or reads a server holds its fence; only the
+    /// instant `database.update` (recorded already finished) does not.
+    #[test]
+    fn every_server_operation_kind_is_fenced() {
+        let every = [
+            kind::SERVER_CREATE,
+            kind::SERVER_CLOSE,
+            kind::CREATE,
+            kind::REGISTER,
+            kind::DESTROY,
+            kind::USER_CREATE,
+            kind::SERVER_DESTROY,
+            kind::READ,
+            kind::WRITE,
+            kind::IMPORT,
+            kind::TEST_POOL_RELEASE,
+            kind::TEST_POOL_CLEANUP,
+        ];
+        let mut fenced = kind::SERVER_FENCED.to_vec();
+        fenced.sort_unstable();
+        let mut expected = every.to_vec();
+        expected.sort_unstable();
+        assert_eq!(fenced, expected);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_running_server_operation_of_each_fenced_kind_is_seen() {
+        sql::tests::active_database().await;
+        let server = ddb::get_server("pg").await.unwrap().unwrap();
+        for k in kind::SERVER_FENCED {
+            assert!(
+                !ddb::has_running_server_operation(server.id, kind::SERVER_FENCED)
+                    .await
+                    .unwrap()
+            );
+            operations::record("db", k, json!({"server_id": server.id}))
+                .await
+                .unwrap();
+            assert!(
+                ddb::has_running_server_operation(server.id, kind::SERVER_FENCED)
+                    .await
+                    .unwrap(),
+                "{k}"
+            );
+            assert!(ensure_no_running_server_op(server.id).await.is_err(), "{k}");
+            db::sql("UPDATE operations SET status = 'succeeded'")
+                .unwrap()
+                .update()
+                .await
+                .unwrap();
+        }
     }
 
     async fn database_node_record(online: bool) {

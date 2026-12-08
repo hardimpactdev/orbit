@@ -764,29 +764,17 @@ pub async fn valkey_acl_users(
     .collect()
 }
 
-/// Whether SQLite already records a running database Operation owning `server_id` (the durable
-/// half of Orbit's `database_server:{id}` fence).
-pub async fn has_running_server_operation(server_id: i64) -> Result<bool> {
+/// Whether SQLite already records a running Operation of one of `kinds` on `server_id` (the
+/// durable half of Orbit's `database_server:{id}` fence).
+pub async fn has_running_server_operation(server_id: i64, kinds: &[&str]) -> Result<bool> {
     sql("SELECT EXISTS (
              SELECT 1 FROM operations
              WHERE status = 'running'
                AND json_extract(params, '$.server_id') = ?1
-               AND kind IN (
-                   'database_server.create',
-                   'database_server.close',
-                   'database_server.destroy',
-                   'database.create',
-                   'database.register',
-                   'database.destroy',
-                   'database.user_create',
-                   'database.test_pool_release',
-                   'database.test_pool_cleanup',
-                   'database.read',
-                   'database.write',
-                   'database.import'
-               )
+               AND kind IN (SELECT value FROM json_each(?2))
          )")?
     .bind(server_id)
+    .bind(serde_json::to_string(kinds).map_err(|e| laravel::Error::msg(e.to_string()))?)
     .scalar()
     .await?
     .ok_or_else(|| laravel::Error::msg("query returned no row"))
