@@ -195,6 +195,9 @@ pub mod release_limits {
     }
 }
 
+/// The PHP minor version included in the development Instance runtime.
+pub const DEV_PHP_VERSION: &str = "8.5";
+
 /// The limits of every step list: a Project's setup, teardown and dev deploy steps and a production Instance's deploy
 /// steps. The Gateway refuses a list past them; the agent refuses an order past them and holds one run of a list to the
 /// total.

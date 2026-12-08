@@ -119,6 +119,14 @@ async fn detect_job(state: AppState, node: String, id: i64, commit: Option<Strin
         }),
     )
     .await?;
+    if !read["branch"]
+        .as_str()
+        .is_some_and(orbit_proto::is_valid_branch)
+        || !read["head"].as_str().is_some_and(valid_commit)
+        || !read["files"].is_object()
+    {
+        return Err("project.source_unavailable: the agent returned invalid source facts".into());
+    }
     Ok(classified(kind, p.root.as_deref(), &read))
 }
 
@@ -138,7 +146,7 @@ pub fn classified(kind: ProjectType, root: Option<&str>, read: &Value) -> Value 
         "source_profile_error": facts.source_profile_error,
         "detected_type": detected.map(ProjectType::as_str),
         "type_matches": detected.is_none_or(|d| d == kind),
-        "template": files.get(&paths.template).is_some_and(|f| !f.is_null()),
+        "template": files.get(&paths.template).map(detect::EntryPoint::of) == Some(detect::EntryPoint::Regular),
     })
 }
 
@@ -176,10 +184,28 @@ mod tests {
             let agent = crate::bus::fake::Agent::new(|kind, params| {
                 assert_eq!(kind, action::PROJECT_SOURCE);
                 assert_eq!(params["branch"], "main");
-                Ok(json!({"branch": "main", "head": "b".repeat(40), "files": {
+                let revision = params["commit"].as_str().map_or(b'b', |c| c.as_bytes()[0]);
+                let files = match revision {
+                    b'b' => json!({
                     "composer.json": {"mode": "100644", "content": r#"{"require": {"laravel/framework": "^12"}}"#},
                     "artisan": {"mode": "100755", "content": ""},
-                }}))
+                    }),
+                    b'c' => json!({"composer.json": null, "artisan": null}),
+                    b'd' => json!({
+                        "composer.json": {"mode": "100644", "content": r#"{"require": {"laravel/framework": "^12"}}"#},
+                        "artisan": {"mode": "120000", "content": null},
+                        ".env.example": {"mode": "120000", "content": null},
+                    }),
+                    b'e' => return Ok(json!({"files": {}})),
+                    _ => {
+                        return Err(
+                            "project.source_commit_unknown: revision is outside the branch".into(),
+                        );
+                    }
+                };
+                Ok(
+                    json!({"branch": "main", "head": char::from(revision).to_string().repeat(40), "files": files}),
+                )
             });
             s.bus = std::sync::Arc::new(
                 crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
@@ -253,6 +279,42 @@ mod tests {
         assert_eq!(op["status"], "succeeded", "{op}");
         assert_eq!(op["result"]["laravel"], true);
         assert_eq!(op["result"]["php_version"], "8.5");
+        for (revision, expected_status, php, profile) in [
+            ("c", "succeeded", Value::Null, Value::Null),
+            (
+                "d",
+                "succeeded",
+                Value::Null,
+                json!("app-dev.laravel_source_invalid"),
+            ),
+            ("e", "failed", Value::Null, Value::Null),
+            ("f", "failed", Value::Null, Value::Null),
+        ] {
+            let commit = revision.repeat(40);
+            let (st, body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/projects/shop/source",
+                Some(json!({"node": "dev", "commit": commit})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], expected_status, "{done}");
+            if expected_status == "succeeded" {
+                assert_eq!(done["result"]["head"], commit);
+                assert_eq!(done["result"]["php_version"], php);
+                assert_eq!(done["result"]["source_profile_error"], profile);
+                assert_eq!(done["result"]["template"], false);
+            } else {
+                let code = if revision == "e" {
+                    "project.source_unavailable"
+                } else {
+                    "project.source_commit_unknown"
+                };
+                assert!(done["error"].as_str().unwrap().starts_with(code), "{done}");
+            }
+        }
         assert_eq!(op["result"]["detected_type"], "laravel-app");
         assert_eq!(op["result"]["template"], false);
         let run = &agent.runs()[0];

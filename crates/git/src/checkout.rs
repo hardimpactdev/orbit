@@ -20,6 +20,28 @@ const WALK_LIMIT: usize = 1_000_000;
 /// Maximum lock wait in milliseconds (5 minutes).
 const MAX_LOCK_WAIT_MS: u64 = 300_000;
 
+/// Initializes a development Instance's work tree before its first bundle arrives.
+///
+/// # Errors
+///
+/// Returns an error if the work tree or branch is invalid, or the guest cannot initialize it.
+pub fn init_worktree(
+    system: &NodeSystem,
+    worktree: &str,
+    initial_branch: &str,
+    guest: &crate::At,
+) -> Result<(), Failure> {
+    let worktree = path(worktree, "worktree")?;
+    branch(initial_branch)?;
+    let system = system.targeted(Some(guest), Some(10_000))?;
+    system.bytes(
+        CODE,
+        &worktree,
+        &["init", "--quiet", "--initial-branch", initial_branch],
+    )?;
+    Ok(())
+}
+
 /// A requested change to the checked-out branch.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

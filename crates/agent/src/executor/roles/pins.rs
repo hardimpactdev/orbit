@@ -21,7 +21,7 @@ pub const CADDY_DEB: Artifact = Artifact {
 };
 
 /// PHP minor version, as the runtime folder names its part (`php/8.5`).
-pub const PHP_VERSION: &str = "8.5";
+pub const PHP_VERSION: &str = orbit_proto::DEV_PHP_VERSION;
 /// The static glibc PHP 8.5.13 build with FrankenPHP 1.13.5 (`bin/php`, `bin/frankenphp`).
 pub const STATIC_PHP: Artifact = Artifact {
     url: "https://github.com/hardimpactdev/orbit/releases/download/static-php-8.5.13-d69ff4238198/static-php-8.5.13-d69ff4238198-linux-x86_64.tar.gz",

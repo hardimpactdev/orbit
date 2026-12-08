@@ -7,7 +7,7 @@
 //! - [`bundle_ensure`]: one bundle file of one ref, written from a repository on the node.
 //!
 //! An input may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
-//! as that user, through `incus exec` with the same Git argument list; `/usr/bin/git` is the guest's own binary there.
+//! as that user, through the Incus exec API with the same Git argument list; `/usr/bin/git` is the guest's own binary there.
 //!
 //! Every path, ref, URL and credential reference comes from the caller. Git runs as `/usr/bin/git` with an argument list
 //! fixed here, never through a shell, in a cleared environment, and with `--` or `--end-of-options` before each operand
@@ -28,6 +28,7 @@ mod checkout;
 mod fetch;
 mod history;
 mod read;
+mod source;
 #[cfg(test)]
 mod tests;
 
@@ -42,13 +43,15 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 pub use bundle::{bundle_ensure, BundleInput};
-pub use checkout::{checkout, CheckedOut, CheckoutInput};
+pub use checkout::{checkout, init_worktree, CheckedOut, CheckoutInput};
 pub use fetch::{askpass_env, fetch, remote_head, FetchInput, Fetched};
 pub use history::{history_read, Answer, History, HistoryInput, Query as HistoryQuery};
 pub use read::{worktree_read, ReadInput as WorktreeInput, Worktree};
+pub use source::{head_objects, is_tree_path, source_files, SourceEntry};
 
 const GIT: &str = "/usr/bin/git";
 const TIMEOUT: &str = "/usr/bin/timeout";
+#[cfg(test)]
 const INCUS: &str = "/usr/bin/incus";
 const RUNUSER: &str = "/usr/sbin/runuser";
 const ENV: &str = "/usr/bin/env";
@@ -61,6 +64,8 @@ const LOCAL_SECONDS: u32 = 60;
 /// What a capped read says when standard output passes its limit. Callers map it to their own code.
 pub(crate) const OUTPUT_LIMIT: &str = "output exceeds the scan limit";
 const REMOTE_SECONDS: u32 = 120;
+/// Bounds the in-memory Incus streams when a Git caller gives no smaller limit.
+const MAX_GUEST_OUTPUT: usize = 16 * 1024 * 1024;
 
 /// A typed failure: the code goes to the Gateway, the detail only to the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +233,7 @@ pub(crate) struct Guest {
     user: String,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct GuestStatus {
     status: String,
@@ -314,6 +320,7 @@ fn glob_escaped(path: &str) -> String {
 }
 
 /// A query value with every byte but an unreserved one percent-encoded, so a project name such as `a#b` stays one value.
+#[cfg(test)]
 fn query_value(value: &str) -> String {
     value.bytes().fold(String::new(), |mut out, byte| {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
@@ -543,22 +550,7 @@ impl NodeSystem {
             system.deadline = Some(since + Duration::from_millis(ms));
         }
         if let Some(guest) = &guest {
-            let url = format!(
-                "/1.0/instances/{}/state?project={}",
-                guest.name,
-                query_value(&guest.project)
-            );
-            let argv = vec![INCUS.to_owned(), "query".to_owned(), url];
-            let ran = system.exec(&argv, &[], &[])?;
-            if ran.code != Some(0) {
-                return Err(Failure::new(
-                    "git.instance_unreachable",
-                    format!("incus query: {}", ran.stderr.trim()),
-                ));
-            }
-            let state: GuestStatus = serde_json::from_slice(&ran.stdout)
-                .map_err(|_| Failure::new("git.instance_unreachable", "incus answered no state"))?;
-            if state.status != "Running" {
+            if !system.guest_running(guest)? {
                 return Err(Failure::new(
                     "git.instance_unavailable",
                     format!("{} does not run", guest.name),
@@ -567,6 +559,36 @@ impl NodeSystem {
         }
         system.guest = guest;
         Ok(system)
+    }
+
+    fn guest_running(&self, guest: &Guest) -> Result<bool, Failure> {
+        #[cfg(test)]
+        if self.script.is_some() {
+            let url = format!(
+                "/1.0/instances/{}/state?project={}",
+                guest.name,
+                query_value(&guest.project)
+            );
+            let ran = self.exec(&[INCUS.into(), "query".into(), url], &[], &[])?;
+            if ran.code != Some(0) {
+                return Err(Failure::new(
+                    "git.instance_unreachable",
+                    format!("incus query: {}", ran.stderr.trim()),
+                ));
+            }
+            let state: GuestStatus = serde_json::from_slice(&ran.stdout)
+                .map_err(|_| Failure::new("git.instance_unreachable", "incus answered no state"))?;
+            return Ok(state.status == "Running");
+        }
+        let status = orbit_incus::Inner::node(None)
+            .and_then(|incus| incus.status(&guest.project, &guest.name, self.guest_deadline()))
+            .map_err(|error| guest_failure(&error))?;
+        Ok(status.as_deref() == Some("Running"))
+    }
+
+    fn guest_deadline(&self) -> Instant {
+        self.deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(u64::from(REMOTE_SECONDS)))
     }
 
     /// `git.read_timeout` once the order's budget is spent, so work done after the last call never answers late.
@@ -737,29 +759,14 @@ impl NodeSystem {
 
     /// Runs one fixed program inside the instance as its user, with only the environment `tail` starts with.
     fn in_instance(&self, guest: &Guest, cwd: &Path, tail: Vec<String>) -> Result<Ran, Failure> {
-        let cwd = cwd.display().to_string();
-        let mut argv: Vec<String> = [
-            INCUS,
-            "--project",
-            &guest.project,
-            "exec",
-            "--disable-stdin",
-            "--cwd",
-            &cwd,
-            &guest.name,
-            "--",
-            RUNUSER,
-            "-u",
-            &guest.user,
-            "--",
-            ENV,
-            "-i",
-        ]
-        .iter()
-        .map(|part| (*part).to_owned())
-        .collect();
+        let cwd = cwd
+            .to_str()
+            .ok_or_else(|| invalid("a guest folder is not UTF-8"))?;
+        let mut argv: Vec<String> = [RUNUSER, "-u", &guest.user, "--", ENV, "-i"]
+            .map(str::to_owned)
+            .into();
         argv.extend(tail);
-        let ran = self.exec(&argv, &[], &[])?;
+        let ran = self.guest_exec(guest, cwd, &argv)?;
         // Incus, `runuser`, `env` and `timeout` speak before Git does; none of their failures is Git's answer.
         if matches!(ran.code, Some(125..=127 | 255))
             || ran.stderr.starts_with("Error: ")
@@ -771,6 +778,48 @@ impl NodeSystem {
             ));
         }
         Ok(ran)
+    }
+
+    fn guest_exec(&self, guest: &Guest, cwd: &str, argv: &[String]) -> Result<Ran, Failure> {
+        #[cfg(test)]
+        if self.script.is_some() {
+            let mut invocation: Vec<String> = [
+                INCUS,
+                "--project",
+                &guest.project,
+                "exec",
+                "--disable-stdin",
+                "--cwd",
+                cwd,
+                &guest.name,
+                "--",
+            ]
+            .map(str::to_owned)
+            .into();
+            invocation.extend_from_slice(argv);
+            return self.exec(&invocation, &[], &[]);
+        }
+        let stdout_limit = self.stdout_limit.unwrap_or(MAX_GUEST_OUTPUT);
+        let stderr_limit = self.stderr_limit.unwrap_or(MAX_GUEST_OUTPUT);
+        let command = orbit_incus::LocalCommand {
+            argv,
+            uid: 0,
+            gid: 0,
+            cwd,
+            stdin: None,
+            max_output: stdout_limit.max(stderr_limit),
+        };
+        let done = orbit_incus::Local::default()
+            .exec(&guest.project, &guest.name, &command, self.guest_deadline())
+            .map_err(|error| guest_failure(&error))?;
+        if done.stdout.len() > stdout_limit || done.stderr.len() > stderr_limit {
+            return Err(Failure::new("git.read_failed", OUTPUT_LIMIT));
+        }
+        Ok(Ran {
+            code: i32::try_from(done.code).ok(),
+            stdout: done.stdout,
+            stderr: String::from_utf8_lossy(&done.stderr).into_owned(),
+        })
     }
 
     /// What is at a path, never following a final link, and whether the path resolves, following links, to anything.
@@ -939,7 +988,7 @@ impl NodeSystem {
         Ok(Some(held))
     }
 
-    /// Runs one fixed argument list with a cleared environment plus `env` (an `incus` call keeps the executor's own), in a
+    /// Runs one fixed argument list with a cleared environment plus `env`, in a
     /// process group of its own. At the order's deadline the whole group is killed: `git.read_timeout`.
     fn exec(
         &self,
@@ -975,10 +1024,8 @@ impl NodeSystem {
             ));
         }
         let mut command = Command::new(program);
-        if program != INCUS {
-            command.env_clear();
-        }
         command
+            .env_clear()
             .envs(
                 env.iter()
                     .map(|(key, value)| (key.as_str(), value.as_str())),
@@ -1004,14 +1051,9 @@ impl NodeSystem {
                 });
             }
         }
-        let mut child = command.spawn().map_err(|error| {
-            let code = if program == INCUS {
-                "git.instance_unreachable"
-            } else {
-                "git.run_failed"
-            };
-            Failure::new(code, error.to_string())
-        })?;
+        let mut child = command
+            .spawn()
+            .map_err(|error| Failure::new("git.run_failed", error.to_string()))?;
         let exceeded = Arc::new(AtomicBool::new(false));
         let stderr_hit = Arc::new(AtomicBool::new(false));
         let stdout = drain(
@@ -1102,6 +1144,15 @@ impl NodeSystem {
         String::from_utf8(self.bytes(code, at, args)?)
             .map_err(|_| Failure::new(code, "git answered bytes that are not UTF-8"))
     }
+}
+
+fn guest_failure(error: &orbit_incus::Failure) -> Failure {
+    let code = if error.code == "incus.operation_timeout" {
+        "git.read_timeout"
+    } else {
+        "git.instance_unreachable"
+    };
+    Failure::new(code, error.to_string())
 }
 
 fn drain(

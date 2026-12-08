@@ -3229,6 +3229,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "orbit-host",
+ "orbit-incus",
  "serde",
  "serde_json",
  "sha2 0.10.9",

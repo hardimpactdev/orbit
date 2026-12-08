@@ -2,11 +2,9 @@
 //! repository (Orbit's `ProjectSourceReader`). The Gateway classifies them (`project.detect`); the agent only fetches
 //! and reads.
 
-use std::process::{Command, Stdio};
-
 use orbit_git::Answer;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::machine::is_commit;
 use super::{fetch, git_error, parse, remote_head, valid_branch};
@@ -14,9 +12,6 @@ use crate::executor::Context;
 
 /// The most files one read takes.
 const MAX_PATHS: usize = 8;
-/// The largest file a read answers with.
-const MAX_FILE: u64 = 256 * 1024;
-
 /// Params of `project.source`.
 #[derive(Debug, Deserialize)]
 struct SourceParams {
@@ -39,16 +34,11 @@ fn mirror(ctx: &Context, project_id: u64) -> String {
     format!("{}/project-repositories/{project_id}.git", ctx.roles.lib())
 }
 
-/// A repository path: relative, without `..`, an empty segment or a control character.
-fn valid_path(p: &str) -> bool {
-    (1..=1024).contains(&p.len())
-        && !p.starts_with('/')
-        && !p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-        && !p.bytes().any(|b| b.is_ascii_control())
-}
-
 fn check(p: &SourceParams) -> Result<(), String> {
-    if p.paths.is_empty() || p.paths.len() > MAX_PATHS || !p.paths.iter().all(|x| valid_path(x)) {
+    if p.paths.is_empty()
+        || p.paths.len() > MAX_PATHS
+        || !p.paths.iter().all(|x| orbit_git::is_tree_path(x))
+    {
         return Err(format!(
             "params.paths must be 1 to {MAX_PATHS} relative repository paths"
         ));
@@ -65,75 +55,8 @@ fn check(p: &SourceParams) -> Result<(), String> {
     Ok(())
 }
 
-/// One `ls-tree` line, `<mode> <type> <object>\t<path>`: the mode and object of a blob.
-fn tree_entry(line: &str) -> Option<(&str, &str)> {
-    let (meta, _) = line.split_once('\t')?;
-    let mut fields = meta.split(' ');
-    match (fields.next(), fields.next(), fields.next()) {
-        (Some(mode), Some("blob"), Some(object)) => Some((mode, object)),
-        _ => None,
-    }
-}
-
-/// Read-only Git call in the Project mirror for blob listing and content (up to `MAX_FILE`, with mode and object id,
-/// which can exceed 4 KiB).
-fn source_git(mirror: &str, args: &[&str]) -> Result<(i32, String), String> {
-    let out = Command::new("timeout")
-        .args([
-            "120",
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "--no-optional-locks",
-            "-C",
-            mirror,
-        ])
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    Ok((
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-    ))
-}
-
-/// The file at `path` in `commit`: its mode and text, or null when the commit has no blob there.
-fn read_file(mirror: &str, commit: &str, path: &str) -> Result<Value, String> {
-    let (code, listed) = source_git(mirror, &["ls-tree", "--full-tree", commit, "--", path])?;
-    if code != 0 {
-        return Err(format!(
-            "project.source_unavailable: git ls-tree exited with {code}"
-        ));
-    }
-    let Some((mode, object)) = listed.lines().find_map(tree_entry) else {
-        return Ok(Value::Null);
-    };
-    let (code, size) = source_git(mirror, &["cat-file", "-s", object])?;
-    let size: u64 = size.parse().unwrap_or(u64::MAX);
-    if code != 0 || size > MAX_FILE {
-        return Err(format!(
-            "project.source_unavailable: {path} is larger than {MAX_FILE} bytes"
-        ));
-    }
-    let (code, text) = source_git(mirror, &["cat-file", "blob", object])?;
-    if code != 0 {
-        return Err(format!(
-            "project.source_unavailable: git cat-file exited with {code}"
-        ));
-    }
-    Ok(json!({"mode": mode, "object": object, "content": text}))
-}
-
 /// Whether `commit` is reachable from `refs/heads/<branch>` in `mirror`, read through `orbit_git::history_read`.
-fn commit_on_branch(mirror: &str, branch: &str, commit: &str) -> Result<bool, String> {
+fn commit_at_head(mirror: &str, head: &str, commit: &str) -> Result<bool, String> {
     let system = orbit_git::NodeSystem::new();
     let held = orbit_git::history_read(
         &system,
@@ -147,14 +70,13 @@ fn commit_on_branch(mirror: &str, branch: &str, commit: &str) -> Result<bool, St
     if !matches!(held.answers.as_slice(), [Answer::Commits(found)] if !found.is_empty()) {
         return Ok(false);
     }
-    let refname = format!("refs/heads/{branch}");
     let ancestry = orbit_git::history_read(
         &system,
         &orbit_git::HistoryInput::new(
             mirror,
             vec![orbit_git::HistoryQuery::IsAncestor([
                 commit.to_string(),
-                refname.to_string(),
+                head.to_string(),
             ])],
         )
         .map_err(git_error)?,
@@ -182,40 +104,102 @@ pub fn project_source(ctx: &Context, params: &Value) -> Result<Value, String> {
     )
     .map_err(|e| format!("project.source_unavailable: {e}"))?
     .ok_or_else(|| format!("project.source_unavailable: the origin has no branch {branch}"))?;
-    let commit = match p.commit {
-        None => head.clone(),
-        Some(c) => {
-            if !commit_on_branch(&mirror, &branch, &c)? {
-                return Err(format!(
-                    "project.source_commit_unknown: {c} is not on {branch}"
-                ));
-            }
-            c
-        }
-    };
-    let mut files = Map::new();
-    for path in &p.paths {
-        files.insert(path.clone(), read_file(&mirror, &commit, path)?);
+    let commit = p.commit.as_deref().unwrap_or(&head);
+    if p.commit.is_some() && !commit_at_head(&mirror, &head, commit)? {
+        return Err(format!(
+            "project.source_commit_unknown: {commit} is not on {branch}"
+        ));
     }
+    read_revision(&mirror, &branch, commit, &p.paths)
+}
+
+fn read_revision(
+    mirror: &str,
+    branch: &str,
+    commit: &str,
+    paths: &[String],
+) -> Result<Value, String> {
+    let files = orbit_git::source_files(&orbit_git::NodeSystem::new(), mirror, commit, paths)
+        .map_err(|e| format!("project.source_unavailable: {e}"))?;
     Ok(json!({"branch": branch, "head": commit, "files": files}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, path::Path, process::Command};
+
+    fn git(at: &Path, args: &[&str]) -> String {
+        let out = Command::new("/usr/bin/git")
+            .current_dir(at)
+            .args([
+                "-c",
+                "user.name=Orbit test",
+                "-c",
+                "user.email=orbit@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
 
     #[test]
-    fn ls_tree_lines_give_the_mode_and_object_of_a_blob() {
+    fn source_reads_laravel_generic_and_invalid_revisions_from_a_real_mirror() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        fs::write(dir.join("README"), "A generic repository\n").unwrap();
+        git(dir, &["add", "README"]);
+        git(dir, &["commit", "-m", "generic"]);
+        let generic = git(dir, &["rev-parse", "HEAD"]);
+        fs::create_dir(dir.join("site")).unwrap();
+        let composer =
+            " {\n  \"require\": {\"php\": \"^8.5\", \"laravel/framework\": \"^12\"}\n}\n";
+        fs::write(dir.join("site/composer.json"), composer).unwrap();
+        fs::write(dir.join("site/artisan"), "#!/usr/bin/env php\n").unwrap();
+        fs::write(dir.join("site/.env.example"), "APP_NAME=Shop\n").unwrap();
+        git(dir, &["add", "site"]);
+        git(dir, &["commit", "-m", "laravel"]);
+        let laravel = git(dir, &["rev-parse", "HEAD"]);
+        fs::remove_file(dir.join("site/artisan")).unwrap();
+        std::os::unix::fs::symlink("composer.json", dir.join("site/artisan")).unwrap();
+        git(dir, &["add", "site/artisan"]);
+        git(dir, &["commit", "-m", "invalid entry point"]);
+        let invalid = git(dir, &["rev-parse", "HEAD"]);
+        let mirror = tempfile::tempdir().unwrap();
+        let mirror_path = mirror.path().join("mirror.git");
+        let mirror_path = mirror_path.to_str().unwrap();
+        git(dir, &["clone", "--mirror", ".", mirror_path]);
+        let paths = [
+            "site/composer.json",
+            "site/artisan",
+            "site/.env.example",
+            "site/*",
+        ]
+        .map(str::to_owned);
+
+        assert!(commit_at_head(mirror_path, &invalid, &generic).unwrap());
+        assert!(!commit_at_head(mirror_path, &laravel, &invalid).unwrap());
+        let generic = read_revision(mirror_path, "main", &generic, &paths).unwrap();
+        assert_eq!(generic["files"]["site/composer.json"], Value::Null);
+        let laravel = read_revision(mirror_path, "main", &laravel, &paths).unwrap();
+        assert_eq!(laravel["files"]["site/composer.json"]["content"], composer);
         assert_eq!(
-            tree_entry("100644 blob 3b18e512dba79e4c8300dd08aeb37f8e728b8dad\tcomposer.json"),
-            Some(("100644", "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"))
+            laravel["files"]["site/.env.example"]["content"],
+            "APP_NAME=Shop\n"
         );
-        assert_eq!(
-            tree_entry("120000 blob 0123abcd\tartisan"),
-            Some(("120000", "0123abcd"))
-        );
-        assert_eq!(tree_entry("040000 tree 0123abcd\tapp"), None);
-        assert_eq!(tree_entry("garbage"), None);
+        assert_eq!(laravel["files"]["site/*"], Value::Null);
+
+        let invalid = read_revision(mirror_path, "main", &invalid, &paths).unwrap();
+        assert_eq!(invalid["files"]["site/artisan"]["mode"], "120000");
+        assert_eq!(invalid["files"]["site/artisan"]["content"], Value::Null);
+        assert!(read_revision(mirror_path, "main", &"f".repeat(40), &paths).is_err());
     }
 
     #[test]

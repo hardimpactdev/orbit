@@ -9,6 +9,7 @@ description = "Git primitives: one ref fetched, one work tree's branch checked o
 [dependencies]
 libc.workspace = true
 orbit-host = { path = "../host" }
+orbit-incus = { path = "../incus" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

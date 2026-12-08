@@ -8,8 +8,10 @@ use serde_json::{Map, Value};
 
 use super::rules::ProjectType;
 
+const PHP_UNSUPPORTED: &str = "app-dev.php_version_unsupported";
+
 /// The PHP versions an Instance runs, newest first. Omega's runtime carries one static build (`pins::PHP_VERSION`).
-pub const PHP_VERSIONS: [&str; 1] = ["8.5"];
+pub const PHP_VERSIONS: [&str; 1] = [orbit_proto::DEV_PHP_VERSION];
 
 /// The facts a source read records (Orbit's `php_version`, `is_laravel` and `source_profile_error`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -102,15 +104,20 @@ impl SourcePaths {
 pub fn facts(kind: ProjectType, paths: &SourcePaths, files: &Map<String, Value>) -> Facts {
     let none = Value::Null;
     let composer = files.get(&paths.composer).unwrap_or(&none);
-    let Some(json) = composer["content"].as_str() else {
+    if composer.is_null() {
         return Facts {
             php_version: None,
             laravel: false,
             source_profile_error: None,
         };
-    };
+    }
     let entry = EntryPoint::of(files.get(&paths.entry).unwrap_or(&none));
-    match classify(json, kind, entry) {
+    let classified = composer["content"]
+        .as_str()
+        .filter(|_| EntryPoint::of(composer) == EntryPoint::Regular)
+        .ok_or(PHP_UNSUPPORTED)
+        .and_then(|json| classify(json, kind, entry));
+    match classified {
         Ok((php, laravel)) => Facts {
             php_version: Some(php.to_owned()),
             laravel,
@@ -131,13 +138,12 @@ pub fn classify(
     kind: ProjectType,
     entry: EntryPoint,
 ) -> Result<(&'static str, bool), &'static str> {
-    const PHP: &str = "app-dev.php_version_unsupported";
     const LARAVEL: &str = "app-dev.laravel_source_invalid";
     const SYMFONY: &str = "app-dev.symfony_source_invalid";
-    let composer: Value = serde_json::from_str(json).map_err(|_| PHP)?;
+    let composer: Value = serde_json::from_str(json).map_err(|_| PHP_UNSUPPORTED)?;
     // PHP's json_decode gives an array for an object or a list; anything else is refused.
     if !composer.is_object() && !composer.is_array() {
-        return Err(PHP);
+        return Err(PHP_UNSUPPORTED);
     }
     let empty = Map::new();
     let require = composer["require"].as_object().unwrap_or(&empty);
@@ -145,9 +151,9 @@ pub fn classify(
     let constraint = match require.get("php") {
         None | Some(Value::Null) => None,
         Some(Value::String(c)) => Some(c.as_str()),
-        Some(_) => return Err(PHP),
+        Some(_) => return Err(PHP_UNSUPPORTED),
     };
-    let version = select_php(constraint).ok_or(PHP)?;
+    let version = select_php(constraint).ok_or(PHP_UNSUPPORTED)?;
     match kind {
         ProjectType::Monorepo => return Ok((version, false)),
         ProjectType::SymfonyApp => {
@@ -440,6 +446,7 @@ pub fn detected_type(app: &str, files: &Map<String, Value>) -> Option<ProjectTyp
     let regular = |f: &str| files.get(&at(app, f)).map(EntryPoint::of) == Some(EntryPoint::Regular);
     let composer: Option<Value> = files
         .get(&at(app, "composer.json"))
+        .filter(|f| EntryPoint::of(f) == EntryPoint::Regular)
         .and_then(|f| f["content"].as_str())
         .and_then(|c| serde_json::from_str(c).ok());
     let requires = |name: &str| {
