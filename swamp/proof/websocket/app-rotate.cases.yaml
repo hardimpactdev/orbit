@@ -15,8 +15,8 @@ cases:
     batch: enrolled-nodes
     covers: [main, rotate, redaction]
     summary: >-
-      Rotating a WebSocket app issues a new secret, increments credential_generation, verifies the new secret and
-      revokes the previous secret on Reverb via websocket.app_rotate, and never exposes secrets.
+      Rotating a WebSocket app issues a new public key and secret under the same app ID, increments
+      credential_generation through websocket.app_rotate, and never exposes secrets.
     setup:
       - api:
           method: POST
@@ -46,8 +46,7 @@ cases:
               - {path: data.input, lacks_keys: [secret, previous_secret]}
             operation:
               - {path: status, equals: succeeded}
-              - {path: result.nodes.0.result.rotated, equals: true}
-              - {path: result.nodes.0.result.new_secret_status, equals: 200}
+              - {path: result, lacks_keys: [secret, previous_secret]}
     expect:
       - api:
           method: GET
@@ -56,7 +55,7 @@ cases:
             status: 200
             json:
               - {path: data.app_id, equals: "${app_id}"}
-              - {path: data.key, equals: "${app_key}"}
+              - {path: data.key, not_equals: "${app_key}"}
               - {path: data.credential_generation, equals: 2}
               - {path: data, lacks_keys: [secret]}
       - api:
@@ -136,10 +135,10 @@ cases:
       - node_sh:
           on: gateway
           cmd: >-
-            sqlite3 /var/lib/orbit/gateway.db
-            "INSERT OR IGNORE INTO websocket_apps (name, app_id, key, secret, credential_generation, created_at)
-             SELECT 'gateway', 'proof-gateway-id', 'proof-gateway-key', secret, 1, created_at
-             FROM websocket_apps WHERE name = 'proof-seed';"
+            python3 -c "import sqlite3; c = sqlite3.connect('/var/lib/orbit/gateway.db', timeout=30);
+            c.execute(\"INSERT OR IGNORE INTO websocket_apps (name, app_id, key, secret, credential_generation, created_at)
+            SELECT 'gateway', 'proof-gateway-id', 'proof-gateway-key', secret, 1, created_at
+            FROM websocket_apps WHERE name = 'proof-seed'\"); c.commit()"
     act:
       - api:
           method: POST
@@ -153,7 +152,9 @@ cases:
       - unchanged: {since: act, what: [operations]}
       - node_sh:
           on: gateway
-          cmd: sqlite3 /var/lib/orbit/gateway.db "DELETE FROM websocket_apps WHERE name = 'gateway';"
+          cmd: >-
+            python3 -c "import sqlite3; c = sqlite3.connect('/var/lib/orbit/gateway.db', timeout=30);
+            c.execute(\"DELETE FROM websocket_apps WHERE name = 'gateway'\"); c.commit()"
       - api:
           method: DELETE
           path: websocket-apps/proof-seed
