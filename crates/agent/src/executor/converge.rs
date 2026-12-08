@@ -51,10 +51,13 @@ struct Params {
     /// running container's unpinned NIC to its address, or reports the Instance when the container holds another.
     #[serde(default)]
     instances: Option<Vec<DevInstance>>,
+    /// The Fleet Root CA and this node's intermediate, for a node that serves sites.
+    #[serde(default)]
+    pki: Option<orbit_proto::pki::NodePki>,
 }
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
-/// "instances"?: [{id, address}]}`.
+/// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
@@ -65,7 +68,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             .map_err(|e| format!("invalid settings: {e}"))?;
     }
     let _lock = role::lock(&ctx.roles)?;
-    let s = role::resolve_settings(&ctx.roles, p.settings)?;
+    let s = role::resolve_settings(&ctx.roles, p.settings)?.with_pki(p.pki)?;
     if let Some(servers) = &p.database_servers {
         let recorded: Vec<(&str, roles::database::Recorded)> = servers
             .iter()
@@ -208,6 +211,28 @@ mod tests {
             orbit_proto::RoleSettings::default().digest()
         );
         assert_eq!(ctx.roles.effective().http_port, 80);
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
+    }
+
+    #[test]
+    fn converge_keeps_the_pki_privately_and_reports_its_digest() {
+        use std::os::unix::fs::PermissionsExt;
+        let ctx = ctx();
+        let pki = json!({"root": "ROOT", "intermediate": "INTER", "key": "THE KEY"});
+        let out = converge(&ctx, &json!({"roles": ["gateway"], "pki": pki})).unwrap();
+        let held: orbit_proto::pki::NodePki = serde_json::from_value(pki).unwrap();
+        assert_eq!(out["state"]["pki"], held.digest());
+        let path = ctx.roles.pki_path();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // A restarted agent reads it back.
+        assert_eq!(ctx.roles.effective().pki, Some(held));
+        // The answer and the node state never carry the key.
+        assert!(!out.to_string().contains("THE KEY"));
+        // Without a PKI the node keeps none.
+        let out = converge(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        assert!(out["state"].get("pki").is_none(), "{out}");
+        assert!(!std::path::Path::new(&path).exists());
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 

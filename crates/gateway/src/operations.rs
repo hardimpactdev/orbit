@@ -807,7 +807,8 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
     apply_role(&state, &node, &role).await
 }
 
-/// Sends `role.add` (always with the node's full [`orbit_proto::RoleSettings`], `{}` when empty;
+/// Sends `role.add` (always with the node's full [`orbit_proto::RoleSettings`], `{}` when empty, and the node's PKI
+/// when it serves sites, [`crate::pki::for_roles`];
 /// for `websocket`, also applies the current app registry so Reverb serves existing apps at once;
 /// for a role that makes the Instance bridge, also binds the node's services to it ([`rebind_bridge`])),
 /// then records the role `active` on success or `failed` if any step fails.
@@ -816,11 +817,23 @@ async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
         require_online(state, node)
             .await
             .map_err(|e| format!("role {role}: {e}"))?;
-        let settings = load_node(node)
-            .await?
-            .map(|n| n.settings)
-            .unwrap_or_default();
-        let params = json!({"role": role, "settings": settings});
+        let Some(record) = load_node(node).await? else {
+            return Err(format!("role {role}: node was removed"));
+        };
+        let mut params = json!({"role": role, "settings": record.settings});
+        // The role being added counts: its Caddy needs the PKI from its first install.
+        let roles = record
+            .roles
+            .iter()
+            .filter(|r| r.status != "removing")
+            .map(|r| r.role.as_str())
+            .chain([role]);
+        if let Some(pki) = crate::pki::for_roles(node, roles, &state.domain_suffix)
+            .await
+            .map_err(|e| format!("role {role}: {e}"))?
+        {
+            params["pki"] = json!(pki);
+        }
         let mut out = send_step(state, node, action::ROLE_ADD, role, params)
             .await
             .map_err(|e| format!("role {role}: {e}"))?;

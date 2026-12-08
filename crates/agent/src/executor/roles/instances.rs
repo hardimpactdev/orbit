@@ -225,7 +225,25 @@ pub fn node_bound_files(s: &Settings, proxy: &str) -> Vec<(String, String)> {
     files
 }
 
+/// Where an Instance image keeps the Fleet Root CA certificate, which `update-ca-certificates` adds to the system
+/// trust store, so every container trusts the fleet's private sites (its Routes, Reverb's listener) out of the box.
+pub fn fleet_root_file(prefix: &str) -> String {
+    format!("/usr/local/share/ca-certificates/{prefix}-fleet-root.crt")
+}
+
+/// The prepare script's lines that install `root` (PEM) as [`fleet_root_file`]. A PEM certificate holds no single quote.
+fn trust_lines(prefix: &str, root: Option<&str>) -> String {
+    match root {
+        Some(pem) if !pem.contains('\'') => format!(
+            "install -d -o root -g root -m 0755 /usr/local/share/ca-certificates\nprintf '%s' '{pem}' > {file}\nchmod 0644 {file}\nupdate-ca-certificates >/dev/null\n",
+            file = fleet_root_file(prefix),
+        ),
+        _ => String::new(),
+    }
+}
+
 /// Renders the image prepare script for explicit container egress `proxy` (`http://<gateway>:3128`).
+#[allow(clippy::too_many_arguments)]
 fn render_prepare_script(
     prefix: &str,
     runtime: &str,
@@ -234,6 +252,7 @@ fn render_prepare_script(
     vp_home: &str,
     apt_egress_conf: &str,
     proxy: Option<&str>,
+    fleet_root: Option<&str>,
 ) -> String {
     let shared_vp_home = format!("{runtime}/current/vite-plus-home");
     let env = environment(vp_home, proxy);
@@ -253,6 +272,7 @@ fn render_prepare_script(
             ("shared_vp_home", &shared_vp_home),
             ("vp_version", pins::VITE_PLUS_VERSION),
             ("apt_proxy", &apt_proxy),
+            ("fleet_root", &trust_lines(prefix, fleet_root)),
             ("systemd_environment", &assignments(path, &env)),
             ("shell_environment", &assignments(&shell_path, &env)),
         ],
@@ -312,6 +332,9 @@ pub struct ImageBuild {
     pub apt_egress_conf: String,
     /// The runtime the image carries: production only. A development image mounts the node's folder instead.
     pub bake: Option<Bake>,
+    /// The Fleet Root CA certificate (PEM) the image trusts, from the node's PKI. Its SHA-256 is part of the image's
+    /// name, so a new root builds a new image.
+    pub fleet_root: Option<String>,
     pub prepare: &'static str,
     pub build_script: &'static str,
 }
@@ -335,6 +358,7 @@ impl ImageBuild {
                 version: runtime::version(),
                 vite_plus_home: runtime::vite_plus_home(s),
             }),
+            fleet_root: s.effective().pki.map(|p| p.root),
             prepare: PREPARE,
             build_script: IMAGE,
         }
@@ -350,12 +374,21 @@ impl ImageBuild {
             &self.vp_home,
             &self.apt_egress_conf,
             Some(proxy),
+            self.fleet_root.as_deref(),
         )
+    }
+
+    /// SHA-256 of the Fleet Root CA certificate the image trusts, or empty without one.
+    pub fn fleet_root_sha256(&self) -> String {
+        self.fleet_root
+            .as_deref()
+            .map(|pem| orbit_proto::pki::sha256_hex(pem.as_bytes()))
+            .unwrap_or_default()
     }
 }
 
 /// The image build script's arguments: `project stable stock prepare`, then the baked runtime's
-/// `root version vite-plus-home` or three empty strings.
+/// `root version vite-plus-home` or three empty strings, then the SHA-256 of the Fleet Root CA the image trusts.
 fn image_args(build: &ImageBuild, prepare: String) -> Vec<String> {
     let mut args = vec![
         build.project.clone(),
@@ -367,6 +400,7 @@ fn image_args(build: &ImageBuild, prepare: String) -> Vec<String> {
         Some(b) => args.extend([b.root.clone(), b.version.clone(), b.vite_plus_home.clone()]),
         None => args.extend([String::new(), String::new(), String::new()]),
     }
+    args.push(build.fleet_root_sha256());
     args
 }
 
@@ -1640,6 +1674,67 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn with_root(root: &str) -> Settings {
+        let mut s = settings("orbit");
+        s.pki = Some(orbit_proto::pki::NodePki {
+            root: root.into(),
+            intermediate: "INTERMEDIATE".into(),
+            key: zeroize::Zeroizing::new("KEY".into()),
+        });
+        s
+    }
+
+    #[test]
+    fn the_image_trusts_the_fleet_root_and_a_new_root_is_a_new_image() {
+        let root = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let build = ImageBuild::from_settings(&with_root(root), Flavor::Development);
+        let p = build.render_prepare("http://10.253.0.1:3128");
+        assert!(p.contains(&format!(
+            "printf '%s' '{root}' > /usr/local/share/ca-certificates/orbit-fleet-root.crt\nchmod 0644 /usr/local/share/ca-certificates/orbit-fleet-root.crt\nupdate-ca-certificates >/dev/null\n"
+        )), "{p}");
+        // The root installs before the image's packages are cleaned, and the key never reaches the image.
+        assert!(p.find("update-ca-certificates").unwrap() < p.find("apt-get clean").unwrap());
+        assert!(!p.contains("KEY") && !p.contains("INTERMEDIATE"));
+        let args = image_args(&build, String::new());
+        assert_eq!(args[7], orbit_proto::pki::sha256_hex(root.as_bytes()));
+        // A new root changes the plan, so the role converges and builds again.
+        let other = ImageBuild::from_settings(&with_root("OTHER"), Flavor::Production);
+        let again = ImageBuild::from_settings(&with_root(root), Flavor::Production);
+        let digest = |b: ImageBuild| {
+            crate::executor::roles::check::plan_digest(&[Step::InstanceImage(Box::new(b))])
+        };
+        assert_ne!(digest(other.clone()), digest(again.clone()));
+        assert_ne!(
+            image_args(&other, String::new())[7],
+            image_args(&again, String::new())[7]
+        );
+        // Without a PKI the image installs no root.
+        let bare = prepare(&settings("orbit"), Flavor::Development);
+        assert!(!bare.contains("fleet-root"));
+    }
+
+    /// The image's name (`<stable>-<digest>`) follows the root's SHA-256: the same build with another root publishes
+    /// another image.
+    #[test]
+    fn the_image_name_changes_with_the_fleet_root() {
+        let alias = |root: &str| {
+            let (ok, _, err, log) = image_build_trusting(0, root);
+            assert!(ok, "{err}");
+            log.lines()
+                .find_map(|l| {
+                    l.strip_prefix("incus publish ")?
+                        .split(" --alias ")
+                        .nth(1)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| panic!("{log}"))
+        };
+        let a = alias(&"a".repeat(64));
+        assert_eq!(a, alias(&"a".repeat(64)));
+        assert_ne!(a, alias(&"b".repeat(64)));
+        assert!(a.starts_with("orbit-instance-"), "{a}");
+    }
+
     #[test]
     fn image_build_plan_digest_tracks_prepare_and_build_scripts() {
         let s = settings("orbit");
@@ -1659,6 +1754,11 @@ mod tests {
     /// `apt_failures` times before it reaches the archive (through the proxy), and a stub `sleep`. Answers the exit
     /// status, stdout, stderr and the `incus` calls.
     fn image_build(apt_failures: u32) -> (bool, String, String, String) {
+        image_build_trusting(apt_failures, "")
+    }
+
+    /// [`image_build`] for an image that trusts the Fleet Root CA whose SHA-256 is `fleet_root`.
+    fn image_build_trusting(apt_failures: u32, fleet_root: &str) -> (bool, String, String, String) {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("orbit-image-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1696,6 +1796,10 @@ exit 0
                 "orbit-instance",
                 STOCK_IMAGE,
                 "true",
+                "",
+                "",
+                "",
+                fleet_root,
             ])
             .env("PATH", path)
             .output()
@@ -2020,7 +2124,7 @@ exit 0
         let dev = ImageBuild::from_settings(&s, Flavor::Development);
         assert_eq!(dev.bake, None);
         let args = image_args(&dev, "prepare".into());
-        assert_eq!(&args[4..], ["", "", ""]);
+        assert_eq!(&args[4..], ["", "", "", ""]);
         let prod = ImageBuild::from_settings(&s, Flavor::Production);
         let args = image_args(&prod, "prepare".into());
         assert_eq!(
@@ -2028,10 +2132,11 @@ exit 0
             [
                 "/opt/orbit-runtime".to_owned(),
                 runtime::version(),
-                runtime::vite_plus_home(&s)
+                runtime::vite_plus_home(&s),
+                String::new(),
             ]
         );
-        assert!(IMAGE.contains(r#""$stock" "$prepare" "$version""#));
+        assert!(IMAGE.contains(r#""$stock" "$prepare" "$version" "$fleet_root""#));
         assert!(IMAGE.contains(r#"ln -sfn "$version" "$runtime/current""#));
     }
 

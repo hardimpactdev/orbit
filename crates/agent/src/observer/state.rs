@@ -96,6 +96,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             .map(|(package, code)| (package, code.to_owned()))
             .collect(),
         role_settings: Some(s.role_settings_digest()),
+        pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         bridge_address: bridge_address(s),
     }
 }

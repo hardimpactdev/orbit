@@ -85,7 +85,7 @@ pub trait Machine {
     /// The Instance's Conn Server running and published; answers `{environment_id, version}`.
     fn start_conn(&mut self) -> Result<Value, String>;
     /// Converges the running container's access to a new Instance's: its own ACL allowing nothing on its NIC, no managed
-    /// hosts lines and no trusted authorities. A copy brings its default's from the seed. Answers what changed.
+    /// hosts lines. A copy brings its default's from the seed. Answers what changed.
     fn own_access(&mut self) -> Result<Value, String>;
 
     /// The commit the workspace was checked out at for this Instance, from its checkout mark.
@@ -652,7 +652,7 @@ mod tests {
         }
         fn own_access(&mut self) -> Result<Value, String> {
             self.call("own_access")?;
-            Ok(json!({"acl": false, "hosts": false, "trust": false}))
+            Ok(json!({"acl": false, "hosts": false}))
         }
         fn checkout_mark(&mut self) -> Result<Option<String>, String> {
             Ok(self.mark.clone())

@@ -14,6 +14,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use orbit_proto::is_role;
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use super::{
@@ -32,6 +33,17 @@ pub(crate) fn parse_settings(params: &Value) -> Result<Option<orbit_proto::RoleS
                 .map_err(|e| format!("invalid settings: {e}"))?;
             Ok(Some(rs))
         }
+    }
+}
+
+/// Parses optional `params.pki`: the Fleet Root CA and this node's intermediate the Gateway sends a node that serves
+/// sites.
+pub(crate) fn parse_pki(params: &Value) -> Result<Option<orbit_proto::pki::NodePki>, String> {
+    match params.get("pki") {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => orbit_proto::pki::NodePki::deserialize(val)
+            .map(Some)
+            .map_err(|_| "invalid pki: expected root, intermediate and key".into()),
     }
 }
 
@@ -150,12 +162,14 @@ pub fn seed_role_settings_if_missing(
     Ok(true)
 }
 
-/// Params `{"role": ..., "settings"?: {...}}`. Installs and starts what the role needs.
+/// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}}`. Installs and starts what the role needs. The PKI replaces
+/// the node's as the settings do: a node the Gateway sends none serves no sites and keeps none.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
     let requested = parse_settings(params)?;
+    let pki = parse_pki(params)?;
     let _lock = lock(&ctx.roles)?;
-    let s = resolve_settings(&ctx.roles, requested)?;
+    let s = resolve_settings(&ctx.roles, requested)?.with_pki(pki)?;
     let steps = apply(
         &s,
         role,

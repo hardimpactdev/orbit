@@ -59,6 +59,10 @@ pub struct Settings {
     pub zfs_arc_max: Option<u64>,
     /// The Gateway [`orbit_proto::RoleSettings`] last persisted on this node, if any.
     pub role_settings: Option<orbit_proto::RoleSettings>,
+    /// The Fleet Root CA and this node's intermediate CA the Gateway last delivered, for a node that serves sites
+    /// (persisted under `<state>/pki.json`). Caddy issues the private sites' certificates with them, and the Instance
+    /// images carry the root.
+    pub pki: Option<orbit_proto::pki::NodePki>,
     /// The running agent binary, normally `<agent folder>/<version>/bin/orbit-agent`.
     pub agent: AgentBinary,
 }
@@ -143,39 +147,59 @@ impl Settings {
         out
     }
 
-    /// Loads `<state>/role-settings.json` if present and replaces every `RoleSettings`-owned field
-    /// from it. If `self.role_settings` is already populated (for example from
-    /// [`Self::with_role_settings`]), returns `self.clone()` directly.
+    /// Loads `<state>/role-settings.json` and `<state>/pki.json` when present: replaces every `RoleSettings`-owned field
+    /// from the first and the PKI from the second. Fields already populated (for example from
+    /// [`Self::with_role_settings`]) stay.
     pub fn effective(&self) -> Self {
-        if self.role_settings.is_some() {
-            return self.clone();
+        let mut out = self.clone();
+        if out.pki.is_none() {
+            out.pki = std::fs::read(self.pki_path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        }
+        if out.role_settings.is_some() {
+            return out;
         }
         let Ok(bytes) = std::fs::read(self.role_settings_path()) else {
-            return self.clone();
+            return out;
         };
         let Ok(rs) = serde_json::from_slice::<orbit_proto::RoleSettings>(&bytes) else {
-            return self.clone();
+            return out;
         };
-        self.with_role_settings(&rs)
+        out.with_role_settings(&rs)
+    }
+
+    /// Where the agent persists the Gateway-delivered [`orbit_proto::pki::NodePki`] (mode 0600: it holds the
+    /// intermediate's key).
+    pub fn pki_path(&self) -> String {
+        format!("{}/pki.json", self.state)
+    }
+
+    /// Records `pki` as the node's PKI, or removes the record when the Gateway sent none (the node serves no sites).
+    pub fn with_pki(&self, pki: Option<orbit_proto::pki::NodePki>) -> Result<Self, String> {
+        let path = self.pki_path();
+        match &pki {
+            Some(p) => {
+                let bytes = zeroize::Zeroizing::new(
+                    serde_json::to_vec(p).map_err(|e| format!("encode the PKI: {e}"))?,
+                );
+                write_private(&self.state, &path, &bytes)?;
+            }
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("remove {path}: {e}")),
+            },
+        }
+        let mut out = self.clone();
+        out.pki = pki;
+        Ok(out)
     }
 
     /// Persists `rs` atomically (mode 0600) to `<state>/role-settings.json`.
     pub fn save_role_settings(&self, rs: &orbit_proto::RoleSettings) -> Result<(), String> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::create_dir_all(&self.state).map_err(|e| format!("create {}: {e}", self.state))?;
-        let path = self.role_settings_path();
-        let tmp = format!("{path}.new");
         let bytes = serde_json::to_vec(rs).map_err(|e| format!("encode role settings: {e}"))?;
-        let res = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(&bytes))
-            .and_then(|()| std::fs::rename(&tmp, &path));
-        res.map_err(|e| format!("record {path}: {e}"))
+        write_private(&self.state, &self.role_settings_path(), &bytes)
     }
 
     /// Canonical SHA-256 digest of the effective [`orbit_proto::RoleSettings`] active on this node
@@ -186,6 +210,37 @@ impl Settings {
             orbit_proto::RoleSettings::digest,
         )
     }
+}
+
+/// Secret text a step writes. Its Debug form is the SHA-256 of the text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub zeroize::Zeroizing<String>);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Secret({})",
+            orbit_proto::pki::sha256_hex(self.0.as_bytes())
+        )
+    }
+}
+
+/// Writes `bytes` to `path` in `dir` atomically, mode 0600.
+fn write_private(dir: &str, path: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {dir}: {e}"))?;
+    let tmp = format!("{path}.new");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("record {path}: {e}"))
 }
 
 /// One idempotent change on the node. Each step reports whether it changed anything.
@@ -210,6 +265,12 @@ pub enum Step {
         owned: Owned,
         content: String,
         check: Option<Vec<String>>,
+    },
+    /// A file with exact secret content, such as the node intermediate CA's key. Its Debug form shows only a digest, so
+    /// plan digests and logs never hold the secret.
+    KeyFile {
+        owned: Owned,
+        content: Secret,
     },
     /// A file written once, with every `{{secret}}` replaced by a fresh random value. A file
     /// that exists is kept, so the secret survives later runs.
@@ -534,6 +595,7 @@ pub(crate) mod tests {
             zfs_parent_dataset: None,
             zfs_arc_max: None,
             role_settings: None,
+            pki: None,
             agent: AgentBinary {
                 path: format!("/opt/{prefix}-agent/0123456789ab/bin/orbit-agent"),
             },
@@ -545,7 +607,10 @@ pub(crate) mod tests {
         match step {
             Step::OsRelease { .. } | Step::Packages(_) | Step::WaitHttp { .. } => vec![],
             Step::User { name, home } => vec![name.clone(), home.clone()],
-            Step::Dir(o) | Step::File { owned: o, .. } | Step::SecretFile { owned: o, .. } => {
+            Step::Dir(o)
+            | Step::File { owned: o, .. }
+            | Step::KeyFile { owned: o, .. }
+            | Step::SecretFile { owned: o, .. } => {
                 vec![o.path.clone()]
             }
             Step::Link { path, .. } | Step::Remove { path } => vec![sysctl_name(path)],

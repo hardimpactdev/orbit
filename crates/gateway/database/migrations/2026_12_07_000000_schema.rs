@@ -53,7 +53,8 @@ const EARLIER: &[&str] = &[
 /// What the schema left out after the earlier chain: a column only a one-time backfill read, the record event outbox
 /// with its triggers (the Gateway publishes record events itself after each commit), the secrets and plans of running
 /// Operations (a restart resumes only the long jobs, from their records and steps), the Caddy adoptions (Omega runs
-/// its own Caddy) and the heartbeat column `last_seen` (node presence lives in a JetStream KV bucket).
+/// its own Caddy), the heartbeat column `last_seen` (node presence lives in a JetStream KV bucket) and the websocket
+/// listener's `certificate` (Instances trust the Fleet Root CA their image carries).
 const LEFT_OUT: &[&str] = &[
     "ALTER TABLE nodes DROP COLUMN settings_backfilled",
     "DROP TRIGGER record_activity_created",
@@ -81,6 +82,28 @@ const LEFT_OUT: &[&str] = &[
     "DROP TABLE operation_plans",
     "DROP TABLE caddy_adoptions",
     "ALTER TABLE nodes DROP COLUMN last_seen",
+    "ALTER TABLE websocket_nodes DROP COLUMN certificate",
+];
+
+/// What the schema has that the earlier chain did not make: the Fleet Root CA and the node intermediates. It runs after
+/// [`SCHEMA`] on a fresh database and after [`LEFT_OUT`] on an adopted one.
+const ADDED: &[&str] = &[
+    r#"CREATE TABLE fleet_ca (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        certificate TEXT NOT NULL,
+        private_key TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )"#,
+    r#"CREATE TABLE node_pki (
+        node TEXT PRIMARY KEY REFERENCES nodes (name) ON DELETE CASCADE,
+        certificate TEXT NOT NULL,
+        private_key TEXT NOT NULL,
+        root_sha256 TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        not_after TEXT NOT NULL,
+        issued_at TEXT NOT NULL
+    )"#,
 ];
 
 /// Every table, index and trigger, in creation order.
@@ -260,7 +283,6 @@ const SCHEMA: &[&str] = &[
         revision INTEGER NOT NULL,
         address TEXT NOT NULL,
         bridge_address TEXT,
-        certificate TEXT NOT NULL,
         applied_at TEXT NOT NULL
     )"#,
     r#"CREATE TABLE apt_repositories (
@@ -626,7 +648,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     if adopt(tx).await? {
         return Ok(());
     }
-    for statement in SCHEMA {
+    for statement in SCHEMA.iter().chain(ADDED) {
         tx.query(*statement).statement().await?;
     }
     tx.query("INSERT INTO websocket_registry VALUES (1, lower(hex(randomblob(16))), 1)")
@@ -659,7 +681,7 @@ async fn adopt(tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
             EARLIER.len()
         )));
     }
-    for statement in LEFT_OUT {
+    for statement in LEFT_OUT.iter().chain(ADDED) {
         tx.query(*statement).statement().await?;
     }
     tx.query("DELETE FROM migrations WHERE migration IN (SELECT value FROM json_each(?1))")

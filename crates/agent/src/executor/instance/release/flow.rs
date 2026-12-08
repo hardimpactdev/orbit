@@ -149,7 +149,7 @@ pub trait Releases {
     fn build_bytes(&mut self) -> Result<u64, String>;
     /// Seals preparation as `built-<operation>`, clones the candidate from it and starts it.
     fn clone_candidate(&mut self, artifact: &str) -> Result<(), String>;
-    /// Gives the candidate the attachments' access again. It keeps preparation's NIC, ACL and trusted authorities, but
+    /// Gives the candidate the attachments' access again. It keeps preparation's NIC and ACL, but
     /// its image's hosts template writes `/etc/hosts` anew on copy, which drops the attachments' hosts lines.
     fn candidate_access(&mut self, sha: &str) -> Result<(), String>;
     fn park_preparation(&mut self) -> Result<(), String>;

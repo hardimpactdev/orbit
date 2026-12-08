@@ -459,7 +459,7 @@ mod tests {
                     Ok(json!({
                         "epoch": params["snapshot"]["epoch"],
                         "revision": params["snapshot"]["revision"],
-                        "listener": {"bridge_address": null, "certificate": "PEM"},
+                        "listener": {"bridge_address": null},
                     }))
                 } else {
                     Ok(json!({}))

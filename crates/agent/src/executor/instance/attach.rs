@@ -7,8 +7,8 @@
 //!      ACL. With no server left the ACL allows nothing; the NIC keeps it and every other key, such as a release's
 //!      reserved address. The ACL is shared by every container of the Instance, so only the Instance's destroy deletes
 //!      it.
-//!    - Orbit's managed lines in `/etc/hosts` (`<address> <name> # <prefix>`), such as `reverb.orbit`.
-//!    - the certificate authorities it trusts for those names, as `/usr/local/share/ca-certificates/<prefix>-<name>.crt`.
+//!    - Orbit's managed lines in `/etc/hosts` (`<address> <name> # <prefix>`), such as `reverb.orbit`. The container
+//!      trusts those servers' certificates through the Fleet Root CA its image carries.
 //! 2. The keys in `.env`, changed in place by Orbit's `.env` editor ([`orbit_host::dotenv_edit`]); the lines Orbit wrote for keys
 //!    that left go. The file keeps its owner and mode; a link or any other entry that is not a regular file is refused.
 //! 3. When `.env` changed: Laravel's cached configuration goes and the Instance's running units restart.
@@ -62,8 +62,6 @@ pub(super) struct Access {
     endpoints: BTreeSet<access::Endpoint>,
     #[serde(default)]
     hosts: BTreeSet<Host>,
-    #[serde(default)]
-    trust: Vec<Trust>,
 }
 
 /// One managed `/etc/hosts` line.
@@ -74,34 +72,7 @@ struct Host {
     name: String,
 }
 
-/// One certificate authority the container trusts, in PEM.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Trust {
-    name: String,
-    certificate: String,
-}
-
 const HOSTS: &str = "/etc/hosts";
-const CA_DIR: &str = "/usr/local/share/ca-certificates";
-
-/// A trust name: lowercase letters, digits and inner hyphens, at most 40.
-fn valid_trust_name(name: &str) -> bool {
-    (1..=40).contains(&name.len())
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-/// One or more PEM certificates and nothing else, at most 16 KiB.
-fn valid_certificate(pem: &str) -> bool {
-    pem.len() <= 16 * 1024
-        && pem.starts_with("-----BEGIN CERTIFICATE-----\n")
-        && pem.trim_end().ends_with("-----END CERTIFICATE-----")
-        && pem.bytes().all(|b| b == b'\n' || (0x20..0x7f).contains(&b))
-}
 
 fn check(wanted: &Access) -> Result<(), String> {
     if let Some(e) = wanted.endpoints.iter().find(|e| e.port == 0) {
@@ -114,15 +85,6 @@ fn check(wanted: &Access) -> Result<(), String> {
     {
         return Err(format!("access host {:?} is not a host name", h.name));
     }
-    let mut names = BTreeSet::new();
-    for t in &wanted.trust {
-        if !valid_trust_name(&t.name) || !names.insert(&t.name) {
-            return Err(format!("access trust {:?} is invalid or repeated", t.name));
-        }
-        if !valid_certificate(&t.certificate) {
-            return Err(format!("access trust {} is not a PEM certificate", t.name));
-        }
-    }
     Ok(())
 }
 
@@ -131,17 +93,16 @@ fn check(wanted: &Access) -> Result<(), String> {
 pub(super) struct Reached {
     pub acl: bool,
     pub hosts: bool,
-    pub trust: bool,
 }
 
 impl Reached {
     pub fn changed(self) -> bool {
-        self.acl || self.hosts || self.trust
+        self.acl || self.hosts
     }
 }
 
-/// Checks `wanted` and converges the container's access to it: its own ACL and NIC, the managed
-/// hosts lines, and the trusted authorities. The release build calls it for every release container
+/// Checks `wanted` and converges the container's access to it: its own ACL and NIC and the managed
+/// hosts lines. The release build calls it for every release container
 /// it installs.
 pub(super) fn converge(
     s: &Settings,
@@ -153,8 +114,7 @@ pub(super) fn converge(
     check(wanted)?;
     let acl = converge_acl(s, instance_id, project, name, &wanted.endpoints)?;
     let hosts = converge_hosts(&s.prefix, project, name, &wanted.hosts)?;
-    let trust = converge_trust(&s.prefix, project, name, &wanted.trust)?;
-    Ok(Reached { acl, hosts, trust })
+    Ok(Reached { acl, hosts })
 }
 
 /// The container a change lands in: the development container, or the production Instance's live release (with its
@@ -189,7 +149,7 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     let Some((project, name, _live)) = target(ctx, &p)? else {
         return Ok(json!({
             "environment": {"status": "deferred"},
-            "access": {"changed": false, "acl": false, "hosts": false, "trust": false,
+            "access": {"changed": false, "acl": false, "hosts": false,
                 "endpoints": p.access.endpoints.len()},
             "restarted": [],
         }));
@@ -221,7 +181,7 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     Ok(json!({
         "environment": environment,
         "access": {"changed": reached.changed(), "acl": reached.acl, "hosts": reached.hosts,
-            "trust": reached.trust, "endpoints": p.access.endpoints.len()},
+            "endpoints": p.access.endpoints.len()},
         "restarted": restarted,
     }))
 }
@@ -304,7 +264,7 @@ pub(super) fn apply(
     Ok(json!({
         "environment": environment,
         "access": {"changed": reached.changed(), "acl": reached.acl, "hosts": reached.hosts,
-            "trust": reached.trust, "endpoints": a.access.endpoints.len()},
+            "endpoints": a.access.endpoints.len()},
     }))
 }
 
@@ -419,53 +379,6 @@ fn converge_hosts(
     Ok(true)
 }
 
-fn converge_trust(
-    prefix: &str,
-    project: &str,
-    name: &str,
-    trust: &[Trust],
-) -> Result<bool, String> {
-    let path = |n: &str| format!("{CA_DIR}/{prefix}-{n}.crt");
-    let pattern = format!("{prefix}-*.crt");
-    let listed = exec(
-        project,
-        name,
-        30,
-        &[
-            "find",
-            CA_DIR,
-            "-maxdepth",
-            "1",
-            "-name",
-            &pattern,
-            "-printf",
-            "%f\n",
-        ],
-    )?;
-    let wanted: BTreeSet<String> = trust
-        .iter()
-        .map(|t| format!("{prefix}-{}.crt", t.name))
-        .collect();
-    let mut changed = false;
-    for file in listed.lines().filter(|f| !wanted.contains(*f)) {
-        incus::remove_file(project, name, &format!("{CA_DIR}/{file}"))?;
-        changed = true;
-    }
-    for t in trust {
-        let at = path(&t.name);
-        let same = incus::pull_file(project, name, &at)?
-            .is_some_and(|(bytes, _)| bytes == t.certificate.as_bytes());
-        if !same {
-            push_file(project, name, &at, 0, 0, "0644", t.certificate.as_bytes())?;
-            changed = true;
-        }
-    }
-    if changed {
-        exec(project, name, 120, &["update-ca-certificates", "--fresh"])?;
-    }
-    Ok(changed)
-}
-
 /// Removes Laravel's cached configuration (what `config:clear` removes) and restarts the Instance's
 /// active `<prefix>-*.service` units, as Orbit's refresh does after a changed `.env`. Answers the
 /// restarted unit names.
@@ -509,8 +422,6 @@ pub(super) fn refresh(
 mod tests {
     use super::*;
 
-    const PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
-
     /// The lines a create's attachments wrote are found again by the Gateway's fingerprint of `KEY=value`, so the
     /// seed's withdraw removes exactly them.
     #[test]
@@ -545,7 +456,6 @@ mod tests {
         let ok: Access = serde_json::from_value(json!({
             "endpoints": [{"address": "10.253.0.1", "port": 5432}],
             "hosts": [{"address": "10.253.0.1", "name": "reverb.orbit"}],
-            "trust": [{"name": "reverb", "certificate": PEM}],
         }))
         .unwrap();
         assert!(check(&ok).is_ok());
@@ -553,9 +463,6 @@ mod tests {
             json!({"endpoints": [{"address": "10.253.0.1", "port": 0}]}),
             json!({"hosts": [{"address": "10.253.0.1", "name": "Reverb.orbit"}]}),
             json!({"hosts": [{"address": "10.253.0.1", "name": "a b"}]}),
-            json!({"trust": [{"name": "../x", "certificate": PEM}]}),
-            json!({"trust": [{"name": "reverb", "certificate": "x"}]}),
-            json!({"trust": [{"name": "r", "certificate": PEM}, {"name": "r", "certificate": PEM}]}),
         ] {
             let wanted: Access = serde_json::from_value(bad.clone()).unwrap();
             assert!(check(&wanted).is_err(), "{bad}");
@@ -565,6 +472,13 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_value::<Access>(json!({"paths": []})).is_err());
+        // The container trusts the Fleet Root CA its image carries; access names no authority.
+        assert!(
+            serde_json::from_value::<Access>(
+                json!({"trust": [{"name": "reverb", "certificate": "PEM"}]})
+            )
+            .is_err()
+        );
     }
 
     /// Detaching the last server empties the Instance's ACL and keeps it: a release or a copy may still name it, and the
@@ -636,7 +550,7 @@ mod tests {
         assert_eq!(
             connection_environment(&ctx, &params("production")).unwrap(),
             json!({"environment": {"status": "deferred"},
-                "access": {"changed": false, "acl": false, "hosts": false, "trust": false, "endpoints": 1},
+                "access": {"changed": false, "acl": false, "hosts": false, "endpoints": 1},
                 "restarted": []})
         );
         let err = connection_environment(&ctx, &params("staging")).unwrap_err();

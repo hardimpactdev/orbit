@@ -205,10 +205,7 @@ async fn a_release_carries_processes_schedules_steps_and_access(app: Application
     assert_eq!(plan["schedules"][0]["desired"], "enabled");
     assert_eq!(plan["processes"][0]["name"], "queue");
     assert_eq!(plan["processes"][0]["start"], true);
-    assert_eq!(
-        plan["access"],
-        json!({"endpoints": [], "hosts": [], "trust": []})
-    );
+    assert_eq!(plan["access"], json!({"endpoints": [], "hosts": []}));
     assert_eq!(cdb::others("prod", "none").await.unwrap(), Held::default());
 
     // A rollback carries the same Processes and Schedules and runs no deploy steps.

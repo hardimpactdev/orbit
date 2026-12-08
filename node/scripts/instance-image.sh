@@ -7,11 +7,13 @@
 # A production image carries the runtime: the node's `<runtime>/<version>` and its Vite+ home are copied in, and the
 # image's own `<runtime>/current` points at that version, so a release keeps it whatever the node converges to later.
 # The version is part of the digest. A development image carries none: its containers mount the node's folder.
-# Args: project stable-alias stock prepare-script [runtime version vite-plus-home], the last three empty for development.
+# The prepare script installs the Fleet Root CA; its SHA-256 is part of the digest too, so a new root is a new image.
+# Args: project stable-alias stock prepare-script runtime version vite-plus-home fleet-root-sha256, runtime, version and
+# vite-plus-home empty for development.
 # Prints `changed` or `unchanged`.
 set -eu
-project=$1 stable=$2 stock=$3 prepare=$4 runtime=${5:-} version=${6:-} vp_home=${7:-}
-alias="$stable-$(printf '%s\n%s\n%s' "$stock" "$prepare" "$version" | sha256sum | cut -c1-12)"
+project=$1 stable=$2 stock=$3 prepare=$4 runtime=${5:-} version=${6:-} vp_home=${7:-} fleet_root=${8:-}
+alias="$stable-$(printf '%s\n%s\n%s\n%s' "$stock" "$prepare" "$version" "$fleet_root" | sha256sum | cut -c1-12)"
 changed=unchanged
 fingerprint() { incus image info "$1" --project "$project" 2>/dev/null | awk '/^Fingerprint:/ { print $2 }'; }
 if [ -z "$(fingerprint "$alias")" ]; then

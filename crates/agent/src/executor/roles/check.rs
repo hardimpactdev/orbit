@@ -301,6 +301,7 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
             Step::Dir(o)
             | Step::File { owned: o, .. }
             | Step::SecretFile { owned: o, .. }
+            | Step::KeyFile { owned: o, .. }
             | Step::DropIn { owned: o, .. }
             | Step::Sysctl { owned: o, .. } => {
                 vec![o.path.clone()]
@@ -425,6 +426,9 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
             fs::read(&owned.path).is_ok_and(|have| have == content.as_bytes()) && owned_as(owned)
         }
         Step::SecretFile { owned, .. } => owned_as(owned),
+        Step::KeyFile { owned, content } => {
+            fs::read(&owned.path).is_ok_and(|have| have == content.0.as_bytes()) && owned_as(owned)
+        }
         Step::DropIn { owned, content } => {
             fs::read(&owned.path).is_ok_and(|have| have == content.as_bytes()) && owned_as(owned)
         }

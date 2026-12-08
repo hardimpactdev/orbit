@@ -229,7 +229,6 @@ mod tests {
                 revision: v.revision,
                 address: "10.0.0.7".into(),
                 bridge_address: None,
-                certificate: "PEM".into(),
                 applied_at: Utc::now(),
             })
             .await
@@ -238,7 +237,7 @@ mod tests {
     }
 
     /// The node reports `roles` installed, each in sync or not.
-    fn report(state: &TestState, name: &str, roles: &[(&str, bool)]) {
+    async fn report(state: &TestState, name: &str, roles: &[(&str, bool)]) {
         let roles = roles
             .iter()
             .map(|(r, in_sync)| {
@@ -259,6 +258,7 @@ mod tests {
                 tools: BTreeMap::new(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                pki: crate::pki::reported(name).await,
                 bridge_address: None,
                 reserved: BTreeMap::new(),
             },
@@ -307,7 +307,7 @@ mod tests {
                 roles.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>(),
             );
             async move {
-                crate::operations::converge::role_params(&n1, &roles, false)
+                crate::operations::converge::role_params(&n1, &roles, false, "orbit")
                     .await
                     .unwrap()
             }
@@ -326,7 +326,7 @@ mod tests {
     async fn a_node_in_sync_gets_no_work_and_its_failed_role_becomes_active(app: Application) {
         let state = state(&app).await;
         node("n1", &[("websocket", "active"), ("database", "failed")]).await;
-        report(&state, "n1", &[("websocket", true), ("database", true)]);
+        report(&state, "n1", &[("websocket", true), ("database", true)]).await;
         // The node is offline: any request to it would fail, so success proves none was sent.
         let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -344,13 +344,13 @@ mod tests {
     async fn a_node_that_differs_gets_work_and_full_ignores_the_state(app: Application) {
         let state = state(&app).await;
         node("n1", &[("websocket", "active")]).await;
-        report(&state, "n1", &[("websocket", false)]);
+        report(&state, "n1", &[("websocket", false)]).await;
         let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
         let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "failed");
         assert_eq!(done["error"], "n1: node is offline");
 
-        report(&state, "n1", &[("websocket", true)]);
+        report(&state, "n1", &[("websocket", true)]).await;
         let (_, body) = post(
             &state,
             "/api/v1/nodes/n1/converge",
@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(show["data"]["drift"]["items"][0]["unverifiable"], true);
 
         // A report where database drifted; the record follows it without any converge.
-        report(&state, "n1", &[("websocket", true), ("database", false)]);
+        report(&state, "n1", &[("websocket", true), ("database", false)]).await;
         assert_eq!(health(&state).await, "drifted");
         let (_, show) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
         assert_eq!(
@@ -501,7 +501,7 @@ mod tests {
                  "observed": "in_sync", "matches": true, "unverifiable": false},
             ])
         );
-        report(&state, "n1", &[("websocket", true), ("database", true)]);
+        report(&state, "n1", &[("websocket", true), ("database", true)]).await;
         assert_eq!(health(&state).await, "healthy");
     }
 
@@ -511,8 +511,8 @@ mod tests {
         node("n1", &[("websocket", "active")]).await;
         node("n2", &[("app-dev", "active"), ("database", "active")]).await;
         node("n3", &[("database", "active")]).await;
-        report(&state, "n1", &[("websocket", true)]);
-        report(&state, "n2", &[("app-dev", true), ("database", true)]);
+        report(&state, "n1", &[("websocket", true)]).await;
+        report(&state, "n2", &[("app-dev", true), ("database", true)]).await;
 
         let (status, body) = post(
             &state,
@@ -556,8 +556,8 @@ mod tests {
             // `first` failed without checking in; `second` holds the active singleton.
             node(&first, &[(singleton, "failed"), ("app-dev", "active")]).await;
             node(&second, &[(singleton, "active")]).await;
-            report(&state, &first, &[(singleton, true), ("app-dev", true)]);
-            report(&state, &second, &[(singleton, true)]);
+            report(&state, &first, &[(singleton, true), ("app-dev", true)]).await;
+            report(&state, &second, &[(singleton, true)]).await;
 
             // Single-node converge on `first` refuses with 422 node.role_conflict.
             let (status, body) =

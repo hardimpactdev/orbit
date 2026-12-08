@@ -35,11 +35,11 @@ note() { # CHECK OK DETAIL
 	[[ $2 == true ]] || failures=$((failures + 1))
 }
 
-# The Caddy local authority's root certificate of a node (public, under the agent's lib folder): it signs every private
-# Route the node serves and, on a websocket node, Reverb's listener for Instances.
+# The Fleet Root CA certificate as a node's Caddy holds it (public, in Caddy's storage): every private Route and, on a
+# websocket node, Reverb's listener for Instances chain to it.
 route_ca() {
 	# shellcheck disable=SC2016 # expanded on the node
-	fx_inner "$1" sh -c 'f=$(find /var/lib -maxdepth 6 -path "*/caddy/pki/authorities/local/root.crt" 2>/dev/null | head -1); [ -n "$f" ] && cat "$f"'
+	fx_inner "$1" sh -c 'f=$(find /var/lib -maxdepth 4 -path "*/caddy/orbit-ca/root.crt" 2>/dev/null | head -1); [ -n "$f" ] && cat "$f"'
 }
 
 # LABEL INSTANCE_NAME DOMAIN SLUG: every check of one Instance; SLUG names its database and its websocket app.

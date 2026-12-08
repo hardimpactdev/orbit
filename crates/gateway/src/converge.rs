@@ -71,6 +71,9 @@ pub struct Desired {
     /// default set). A node whose reported `role_settings` digest differs needs its roles
     /// converged.
     pub role_settings: String,
+    /// The [`orbit_proto::pki::NodePki::digest`] the node should report, for a node that serves sites. A node whose
+    /// reported `pki` differs needs its roles converged. `None` compares nothing.
+    pub pki: Option<String>,
 }
 
 impl Default for Desired {
@@ -79,13 +82,23 @@ impl Default for Desired {
             roles: Vec::new(),
             tools: Vec::new(),
             role_settings: orbit_proto::RoleSettings::default().digest(),
+            pki: None,
         }
+    }
+}
+
+impl Desired {
+    /// Whether the node's reported role settings and PKI are the desired ones.
+    fn settings_match(&self, s: &NodeState) -> bool {
+        s.role_settings.as_deref() == Some(self.role_settings.as_str())
+            && self.pki.as_ref().is_none_or(|d| s.pki.as_ref() == Some(d))
     }
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
 /// it records ([`desired_tool`]). Each Tool's input is `{"id", "manager"}`; the converge job
-/// replaces it with the whole `tool.converge` input of the Tools it sends.
+/// replaces it with the whole `tool.converge` input of the Tools it sends. The PKI is compared
+/// only by a converge, which issues it ([`crate::pki::for_node`]).
 pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
     Desired {
         roles: node
@@ -99,6 +112,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
             .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
             .collect(),
         role_settings: node.settings.digest(),
+        pki: None,
     }
 }
 
@@ -141,8 +155,7 @@ pub struct Item {
 /// reports but should not have is an item that expects it `absent`.
 pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
     let mut out = Vec::new();
-    let settings_match =
-        |s: &NodeState| s.role_settings.as_deref() == Some(desired.role_settings.as_str());
+    let settings_match = |s: &NodeState| desired.settings_match(s);
     for role in ROLES {
         let wanted = desired.roles.iter().any(|d| d == role);
         let reported = observed.and_then(|s| s.roles.get(*role));
@@ -228,8 +241,7 @@ impl Plan {
 pub fn plan(desired: &Desired, observed: Option<&NodeState>, full: bool) -> Plan {
     let observed = observed.filter(|_| !full);
     let mut out = Plan::default();
-    let settings_match =
-        |s: &NodeState| s.role_settings.as_deref() == Some(desired.role_settings.as_str());
+    let settings_match = |s: &NodeState| desired.settings_match(s);
     for role in ROLES
         .iter()
         .filter(|r| desired.roles.iter().any(|d| d == *r))
@@ -281,6 +293,7 @@ mod tests {
             tools: BTreeMap::from([("apt".into(), BTreeMap::from([("jq".into(), "1.7".into())]))]),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+            pki: None,
             bridge_address: None,
             reserved: BTreeMap::new(),
         }
@@ -313,6 +326,25 @@ mod tests {
         assert_eq!(p.roles, ["app-dev", "database"]);
         assert_eq!(p.tools, [json!({"manager": "apt", "package": "ripgrep"})]);
         assert_eq!(p.unchanged, ["role:websocket", "tool:apt/jq"]);
+    }
+
+    #[test]
+    fn a_node_without_the_desired_pki_converges_its_roles() {
+        let mut desired = Desired {
+            roles: vec!["websocket".into()],
+            pki: Some("new".into()),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.pki = Some("old".into());
+        assert_eq!(plan(&desired, Some(&state), false).roles, ["websocket"]);
+        assert!(!items(&desired, Some(&state))[0].matches);
+        state.pki = Some("new".into());
+        assert!(plan(&desired, Some(&state), false).is_empty());
+        // A node that serves no sites is not compared.
+        desired.pki = None;
+        state.pki = None;
+        assert!(plan(&desired, Some(&state), false).is_empty());
     }
 
     #[test]

@@ -464,8 +464,8 @@ mod tests {
     ];
 
     /// As the earlier chain left a database: its extra columns, its record event outbox and triggers, its tables for
-    /// running Operations' secrets and plans and for Caddy adoptions, and its migration records in place of the
-    /// schema's.
+    /// running Operations' secrets and plans and for Caddy adoptions, no Fleet Root CA tables, and its migration records
+    /// in place of the schema's.
     async fn as_the_earlier_chain_left_it(names: &[&str]) {
         let mut statements = vec![
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
@@ -482,6 +482,9 @@ mod tests {
             "CREATE TABLE caddy_adoptions (node TEXT PRIMARY KEY REFERENCES nodes (name) ON DELETE CASCADE,
                 status TEXT NOT NULL)"
                 .to_owned(),
+            "ALTER TABLE websocket_nodes ADD COLUMN certificate TEXT NOT NULL DEFAULT ''".to_owned(),
+            "DROP TABLE fleet_ca".to_owned(),
+            "DROP TABLE node_pki".to_owned(),
             "DELETE FROM migrations".to_owned(),
         ];
         for (name, on) in RECORD_TRIGGERS {

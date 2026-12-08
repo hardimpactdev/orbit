@@ -22,6 +22,7 @@ pub mod idempotency;
 pub mod instances;
 pub mod node_removal;
 pub mod node_settings;
+pub mod pki;
 pub mod processes;
 pub mod projects;
 pub mod routes;

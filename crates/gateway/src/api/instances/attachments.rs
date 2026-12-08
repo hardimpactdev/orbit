@@ -741,7 +741,7 @@ mod tests {
         let i = idb::get(id).await.unwrap().unwrap();
         assert_eq!(
             attach::current_access(&i, "omega").await.unwrap(),
-            json!({"endpoints": [], "hosts": [], "trust": []})
+            json!({"endpoints": [], "hosts": []})
         );
         let d = ddb::get_database("shop-dev").await.unwrap().unwrap();
         ddb::set_target(id, "DB", d.id, Utc::now()).await.unwrap();
@@ -1077,7 +1077,6 @@ mod tests {
             revision: app.revision - 1,
             address: "10.0.0.1".into(),
             bridge_address: Some("10.253.0.1".into()),
-            certificate: "PEM".into(),
             applied_at: Utc::now(),
         };
         wdb::record_node(&record).await.unwrap();
@@ -1091,7 +1090,6 @@ mod tests {
             revision: record.revision,
             address: "10.0.0.1".into(),
             bridge_address: Some("10.253.0.1".into()),
-            certificate: "PEM".into(),
             applied_at: Utc::now(),
         })
         .await
@@ -1221,7 +1219,6 @@ mod tests {
             revision: ws.revision,
             address: "10.0.0.1".into(),
             bridge_address: Some("10.253.0.1".into()),
-            certificate: "PEM".into(),
             applied_at: Utc::now(),
         })
         .await

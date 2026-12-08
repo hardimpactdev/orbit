@@ -304,7 +304,7 @@ fn transfer_agent_app() -> Application {
 }
 
 /// Ported from `php:NativeInstanceTransferIntent.php:33-52`: transfer refuses without stored `.env` configuration and
-/// re-renders `.env` and network access (database endpoints, websocket listener hosts and CA trust) for the destination
+/// re-renders `.env` and network access (database endpoints, websocket listener hosts) for the destination
 /// node before waking and cutting over.
 #[laravel::test(app = transfer_agent_app)]
 async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Application) {
@@ -406,7 +406,6 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
         revision: ws_version.revision,
         address: "10.0.0.5".into(),
         bridge_address: Some("10.253.0.1".into()),
-        certificate: "-----BEGIN CERTIFICATE-----\nCERT-A\n-----END CERTIFICATE-----\n".into(),
         applied_at: now,
     })
     .await
@@ -417,7 +416,6 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
         revision: ws_version.revision,
         address: "10.0.0.6".into(),
         bridge_address: Some("10.253.1.1".into()),
-        certificate: "-----BEGIN CERTIFICATE-----\nCERT-B\n-----END CERTIFICATE-----\n".into(),
         applied_at: now,
     })
     .await
@@ -505,10 +503,6 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
     assert_eq!(
         env_run.params["access"]["hosts"],
         json!([{"address": "10.253.1.1", "name": "reverb.orbit"}])
-    );
-    assert_eq!(
-        env_run.params["access"]["trust"][0]["certificate"],
-        "-----BEGIN CERTIFICATE-----\nCERT-B\n-----END CERTIFICATE-----\n"
     );
 
     // Stored environment reflects the destination host as well, and no secret leaked into Operations.

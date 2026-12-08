@@ -5,8 +5,8 @@
 //!    The Gateway checks it, copies it into the destination's in-bucket and deletes the source's copy
 //!    ([`crate::objects`]): no node reads another node's objects.
 //! 2. `instance.transfer_import` on the destination: the export becomes a started container there.
-//! 3. `instance.connection_environment` on the destination: re-renders `.env` and network access (ACL, `/etc/hosts`,
-//!    CA trust) for the destination node (`php:NativeInstanceTransferIntent.php:33-52`).
+//! 3. `instance.connection_environment` on the destination: re-renders `.env` and network access (ACL and `/etc/hosts`)
+//!    for the destination node (`php:NativeInstanceTransferIntent.php:33-52`).
 //! 4. `instance.wake` on the destination: waits until the Instance serves.
 //! 5. The records move (Instance, stored `.env`, Processes, Routes); each Process unit rendered for another
 //!    projection renders again on the destination; `route.caddy_converge` on the destination, then on the source.
@@ -222,7 +222,7 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             .ok_or(format!("import: the answer has no {k}"))
     };
     let (container, address) = (field("container")?, field("address")?);
-    // Re-render `.env` and network access (ACL, `/etc/hosts`, CA trust) for the destination node
+    // Re-render `.env` and network access (ACL and `/etc/hosts`) for the destination node
     // (`php:NativeInstanceTransferIntent.php:33-52`) before waking and cutting over traffic.
     let (dest_env, dest_access) = attach::for_node(&i, &plan.destination, &state.domain_suffix)
         .await

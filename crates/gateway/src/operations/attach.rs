@@ -141,8 +141,8 @@ pub fn listener_for<'a>(
 }
 
 /// The container's access after a change: an ACL rule for each database attachment (its stored `<PREFIX>_HOST` and
-/// `<PREFIX>_PORT` in `env`) and, with a websocket app, for Reverb's listener, with the hosts line and the authority
-/// that signed the listener.
+/// `<PREFIX>_PORT` in `env`) and, with a websocket app, for Reverb's listener, with its hosts line. The container trusts
+/// the listener's certificate through the Fleet Root CA its image carries.
 pub fn access(
     instance_node: &str,
     prefixes: &[String],
@@ -167,7 +167,6 @@ pub fn access(
         })
         .collect();
     let mut hosts = Vec::new();
-    let mut trust = Vec::new();
     if let Some(l) = listener
         && let Some(address) = server_address(
             instance_node,
@@ -178,11 +177,10 @@ pub fn access(
     {
         endpoints.push(json!({"address": address.to_string(), "port": REVERB_PORT}));
         hosts.push(json!({"address": address.to_string(), "name": format!("reverb.{suffix}")}));
-        trust.push(json!({"name": "reverb", "certificate": l.certificate}));
     }
     endpoints.sort_by_key(Value::to_string);
     endpoints.dedup();
-    json!({"endpoints": endpoints, "hosts": hosts, "trust": trust})
+    json!({"endpoints": endpoints, "hosts": hosts})
 }
 
 /// The Instance's whole access from what it has attached now ([`access`]): what each of its release containers gets.
@@ -237,7 +235,7 @@ impl NodeRenderError {
     }
 }
 
-/// Re-renders the Instance's stored `.env` values and whole container network access (`endpoints`, `hosts`, `trust`)
+/// Re-renders the Instance's stored `.env` values and whole container network access (`endpoints`, `hosts`)
 /// for `target_node` (`php:NativeInstanceTransferIntent.php:33-52`). Each attached database's host becomes the bridge
 /// address when `target_node` runs its server, else the server's private address; an attached websocket app picks the
 /// listener for `target_node`.
@@ -550,7 +548,6 @@ mod tests {
                 revision: 3,
                 address: "10.0.0.8".into(),
                 bridge_address: None,
-                certificate: "PEM-A".into(),
                 applied_at: Utc::now(),
             },
             wdb::NodeRecord {
@@ -559,7 +556,6 @@ mod tests {
                 revision: 3,
                 address: "10.0.0.7".into(),
                 bridge_address: Some("10.253.0.1".into()),
-                certificate: "PEM-DEV".into(),
                 applied_at: Utc::now(),
             },
         ];
@@ -582,14 +578,10 @@ mod tests {
             a["hosts"],
             json!([{"address": "10.253.0.1", "name": "reverb.omega"}])
         );
-        assert_eq!(
-            a["trust"],
-            json!([{"name": "reverb", "certificate": "PEM-DEV"}])
-        );
         // Elsewhere the first websocket node by name, at its private address; with nothing attached, nothing.
         assert_eq!(listener_for("far", &records).unwrap().node, "a-ws");
         let none = access("far", &[], &env, None, "omega");
-        assert_eq!(none, json!({"endpoints": [], "hosts": [], "trust": []}));
+        assert_eq!(none, json!({"endpoints": [], "hosts": []}));
     }
 
     #[laravel::test(app = crate::app::testing)]

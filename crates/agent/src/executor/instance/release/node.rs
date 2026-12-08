@@ -822,11 +822,12 @@ fi"#;
         )
     }
 
-    fn authority_root(&self, routes: &[super::RouteSpec]) -> Option<String> {
+    /// The Fleet Root CA certificate a check of the Instance's private Routes trusts, when it has one.
+    fn fleet_root(&self, routes: &[super::RouteSpec]) -> Option<String> {
         if !routes.iter().any(|r| r.publication == "private") {
             return None;
         }
-        Some(crate::executor::roles::caddy::server(self.s()).authority_root())
+        Some(crate::executor::roles::caddy::fleet_root(self.s()))
     }
 
     fn unit_names(units: &[Unit]) -> Vec<String> {
@@ -1344,7 +1345,7 @@ impl Releases for Node<'_> {
     fn public_statuses(&mut self) -> Result<Vec<u16>, String> {
         let p = self.plan()?;
         let port = self.s().effective().https_port;
-        let ca = self.authority_root(&p.routes);
+        let ca = self.fleet_root(&p.routes);
         observe_public_statuses(
             &orbit_host::NodeSystem::new(),
             &p.routes,
@@ -1507,7 +1508,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
     fn public_probe(&mut self) -> Result<(), String> {
         let p = self.plan()?;
         let port = self.s().effective().https_port;
-        let ca = self.authority_root(&p.routes);
+        let ca = self.fleet_root(&p.routes);
         probe_public(
             &orbit_host::NodeSystem::new(),
             &p.routes,

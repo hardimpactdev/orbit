@@ -266,9 +266,6 @@ pub struct NodeRecord {
     pub address: String,
     /// The Instance bridge's address the listener also binds, when the node has the bridge.
     pub bridge_address: Option<String>,
-    /// The root certificate of the authority that signed the listener's certificate (public).
-    #[serde(skip)]
-    pub certificate: String,
     pub applied_at: DateTime<Utc>,
 }
 
@@ -279,26 +276,23 @@ fn node_row(r: &AnyRow) -> Result<NodeRecord> {
         revision: r.try_get(2)?,
         address: r.try_get(3)?,
         bridge_address: r.try_get(4)?,
-        certificate: r.try_get(5)?,
-        applied_at: time(r, 6)?,
+        applied_at: time(r, 5)?,
     })
 }
 
 /// Records what a node applied. A lower revision of the same epoch than the one recorded changes nothing, so a slow
 /// answer never moves the record back.
 pub async fn record_node(r: &NodeRecord) -> Result<()> {
-    sql("INSERT INTO websocket_nodes (node, epoch, revision, address, bridge_address, certificate, applied_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+    sql("INSERT INTO websocket_nodes (node, epoch, revision, address, bridge_address, applied_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (node) DO UPDATE SET epoch = excluded.epoch, revision = excluded.revision,
-           address = excluded.address, bridge_address = excluded.bridge_address,
-           certificate = excluded.certificate, applied_at = excluded.applied_at
+           address = excluded.address, bridge_address = excluded.bridge_address, applied_at = excluded.applied_at
          WHERE excluded.epoch <> websocket_nodes.epoch OR excluded.revision >= websocket_nodes.revision")?
         .bind(&r.node)
         .bind(&r.epoch)
         .bind(r.revision)
         .bind(&r.address)
         .bind(r.bridge_address.as_deref())
-        .bind(&r.certificate)
         .bind(ts(r.applied_at))
         .update()
         .await?;
@@ -307,7 +301,7 @@ pub async fn record_node(r: &NodeRecord) -> Result<()> {
 
 /// The record of every node whose websocket role is active, by node name.
 pub async fn node_records() -> Result<Vec<NodeRecord>> {
-    sql("SELECT w.node, w.epoch, w.revision, w.address, w.bridge_address, w.certificate, w.applied_at
+    sql("SELECT w.node, w.epoch, w.revision, w.address, w.bridge_address, w.applied_at
          FROM websocket_nodes w JOIN node_roles r ON r.node = w.node AND r.role = 'websocket' AND r.status = 'active'
          ORDER BY w.node")?
         .select()
@@ -357,7 +351,7 @@ pub async fn node_confirms_current(node: &str) -> Result<bool> {
 /// What `node` last applied, whatever its role status.
 pub async fn node_record(node: &str) -> Result<Option<NodeRecord>> {
     sql(
-        "SELECT node, epoch, revision, address, bridge_address, certificate, applied_at
+        "SELECT node, epoch, revision, address, bridge_address, applied_at
          FROM websocket_nodes WHERE node = ?1",
     )?
     .bind(node)
@@ -402,7 +396,6 @@ mod tests {
             revision: 5,
             address: "10.0.0.7".into(),
             bridge_address: Some("10.253.0.1".into()),
-            certificate: "PEM".into(),
             applied_at: Utc::now(),
         };
         record_node(&r).await.unwrap();
@@ -437,7 +430,6 @@ mod tests {
                 revision: 1,
                 address: "10.0.0.7".into(),
                 bridge_address: None,
-                certificate: "PEM".into(),
                 applied_at: Utc::now(),
             })
             .await

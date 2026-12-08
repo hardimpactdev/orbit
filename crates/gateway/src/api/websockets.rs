@@ -516,7 +516,6 @@ fn node_outcome(runtime: &Runtime, out: Result<Value, String>) -> Result<wdb::No
             .ok_or("the node answered no revision")?,
         address: runtime.address.to_string(),
         bridge_address: listener["bridge_address"].as_str().map(str::to_owned),
-        certificate: text(&listener["certificate"], "listener certificate")?,
         applied_at: Utc::now(),
     })
 }
@@ -756,7 +755,7 @@ mod tests {
         match kind {
             action::WEBSOCKET_REGISTRY_APPLY => Ok(json!({
                 "epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
-                "listener": {"bridge_address": null, "certificate": "PEM"},
+                "listener": {"bridge_address": null},
             })),
             action::WEBSOCKET_APP_ROTATE => Ok(json!({"revision": params["snapshot"]["revision"]})),
             action::INSTANCE_CONNECTION_ENVIRONMENT => {
@@ -891,6 +890,7 @@ mod tests {
                 tools: BTreeMap::new(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                pki: None,
                 bridge_address: listener.bridge_address,
                 reserved: BTreeMap::new(),
             },
@@ -956,6 +956,7 @@ mod tests {
                 tools: BTreeMap::new(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                pki: crate::pki::reported("dev").await,
                 bridge_address: None,
                 reserved: BTreeMap::new(),
             },
@@ -1034,7 +1035,7 @@ mod tests {
                         let bridge = BRIDGE.load(Ordering::SeqCst).then_some("10.253.0.1");
                         Ok(json!({
                             "epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
-                            "listener": {"bridge_address": bridge, "certificate": "PEM"},
+                            "listener": {"bridge_address": bridge},
                         }))
                     }
                     _ => registry_answer(kind, params),
@@ -1148,6 +1149,7 @@ mod tests {
             tools: BTreeMap::new(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+            pki: None,
             bridge_address: bridge.map(Into::into),
             reserved: BTreeMap::new(),
         };
@@ -1178,7 +1180,7 @@ mod tests {
                 }
                 action::WEBSOCKET_REGISTRY_APPLY => Ok(json!({
                     "epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
-                    "listener": {"bridge_address": "10.253.0.1", "certificate": "PEM"},
+                    "listener": {"bridge_address": "10.253.0.1"},
                 })),
                 _ => registry_answer(kind, params),
             });
@@ -1224,7 +1226,6 @@ mod tests {
             revision: registry.revision,
             address: "10.0.0.8".into(),
             bridge_address: None,
-            certificate: "PEM".into(),
             applied_at: Utc::now(),
         })
         .await
@@ -1248,6 +1249,7 @@ mod tests {
                 tools: BTreeMap::new(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                pki: None,
                 bridge_address: Some("10.253.0.1".into()),
                 reserved: BTreeMap::new(),
             },
@@ -1393,6 +1395,7 @@ mod tests {
                 tools: BTreeMap::new(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                pki: None,
                 bridge_address: None,
                 reserved: BTreeMap::new(),
             },
@@ -1490,7 +1493,6 @@ mod tests {
             revision: v.revision,
             address: "10.0.0.8".into(),
             bridge_address: None,
-            certificate: "PEM".into(),
             applied_at: Utc::now(),
         })
         .await
@@ -1630,7 +1632,6 @@ mod tests {
             revision: v1.revision,
             address: "10.0.0.7".into(),
             bridge_address: None,
-            certificate: "PEM".into(),
             applied_at: Utc::now(),
         })
         .await
@@ -1773,7 +1774,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn the_registry_shows_each_nodes_revision_without_its_certificate(app: Application) {
+    async fn the_registry_shows_each_nodes_revision(app: Application) {
         let s = state(&app).await;
         runtime().await;
         wdb::record_node(&wdb::NodeRecord {
@@ -1782,7 +1783,6 @@ mod tests {
             revision: 1,
             address: "10.0.0.7".into(),
             bridge_address: None,
-            certificate: "-----BEGIN CERTIFICATE-----".into(),
             applied_at: Utc::now(),
         })
         .await
@@ -1792,7 +1792,6 @@ mod tests {
         assert_eq!(res["data"]["revision"], 1);
         assert_eq!(res["data"]["nodes"][0]["node"], "ws");
         assert_eq!(res["data"]["nodes"][0]["revision"], 1);
-        assert!(!res.to_string().contains("BEGIN CERTIFICATE"));
     }
 
     #[test]
@@ -1803,10 +1802,7 @@ mod tests {
         };
         let ok = node_outcome(
             &runtime,
-            Ok(
-                json!({"epoch": "e", "revision": 4, "listener": {"bridge_address": "10.253.0.1",
-                "certificate": "PEM"}}),
-            ),
+            Ok(json!({"epoch": "e", "revision": 4, "listener": {"bridge_address": "10.253.0.1"}})),
         )
         .unwrap();
         assert_eq!((ok.revision, ok.address.as_str()), (4, "10.0.0.7"));

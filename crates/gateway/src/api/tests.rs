@@ -522,7 +522,7 @@ fn refusing_database() -> Application {
             } else if kind == orbit_proto::action::WEBSOCKET_REGISTRY_APPLY {
                 Ok(
                     json!({"epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
-                    "listener": {"bridge_address": null, "certificate": "PEM"}}),
+                    "listener": {"bridge_address": null}}),
                 )
             } else {
                 Ok(json!({}))
@@ -2946,7 +2946,7 @@ fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
                 Ok(json!({
                     "epoch": "e1",
                     "revision": params["snapshot"]["revision"],
-                    "listener": {"bridge_address": "10.253.0.1", "certificate": "CERT"},
+                    "listener": {"bridge_address": "10.253.0.1"},
                 }))
             }
         }
@@ -3624,7 +3624,6 @@ fn role_remove_partial_failure_marks_role_failed_and_clears_websocket_nodes() {
             revision: v.revision,
             address: "10.0.0.10".into(),
             bridge_address: Some("10.253.0.1".into()),
-            certificate: "PEM".into(),
             applied_at: Utc::now(),
         })
         .await
@@ -3871,7 +3870,6 @@ fn role_remove_refusal_before_change_keeps_previous_status_and_routing() {
             revision: v.revision,
             address: "10.0.0.12".into(),
             bridge_address: None,
-            certificate: "PEM".into(),
             applied_at: Utc::now(),
         })
         .await

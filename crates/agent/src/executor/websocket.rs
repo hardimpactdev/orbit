@@ -16,8 +16,8 @@
 //!
 //! `websocket.registry_apply` also keeps Reverb's listener for Instances (Orbit's `reverb.orbit:8443`): a Caddy site for
 //! the Gateway's host name on [`access::INSTANCE_REVERB_PORT`], bound to the node's private address and, when the node
-//! has it, the Instance bridge's address, with a certificate from Caddy's local authority. The container ACL guards it
-//! ([`access`]). The answer carries the addresses and that authority's root certificate, which attached Instances trust.
+//! has it, the Instance bridge's address, with a certificate from the node's intermediate under the Fleet Root CA, which
+//! every Instance image trusts. The container ACL guards it ([`access`]). The answer carries the addresses.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -256,7 +256,8 @@ struct Listener {
     address: Ipv4Addr,
 }
 
-/// The listener's Caddy site: `hostname` on the Instance port at `binds`, to Reverb on `upstream`.
+/// The listener's Caddy site: `hostname` on the Instance port at `binds`, to Reverb on `upstream`. Its certificate comes
+/// from the node's intermediate under the Fleet Root CA ([`caddy::CA`]), which every Instance image trusts.
 /// Ported from Orbit's `WebSocketCaddySiteRenderer`: `/internal/*` answers 403 because the agent
 /// reaches `/internal/orbit/registry-changed` directly on `127.0.0.1`.
 pub fn listener_site(hostname: &str, binds: &[Ipv4Addr], upstream: u16) -> String {
@@ -269,7 +270,11 @@ pub fn listener_site(hostname: &str, binds: &[Ipv4Addr], upstream: u16) -> Strin
         "# Managed by Orbit. websocket.registry_apply rewrites this file. Reverb's listener for Instances.\n\
          https://{hostname}:{port} {{\n\
          \tbind {binds}\n\
-         \ttls internal\n\
+         \ttls {{\n\
+         \t\tissuer internal {{\n\
+         \t\t\tca {ca}\n\
+         \t\t}}\n\
+         \t}}\n\
          \thandle /internal/* {{\n\
          \t\trespond 403\n\
          \t}}\n\
@@ -278,10 +283,11 @@ pub fn listener_site(hostname: &str, binds: &[Ipv4Addr], upstream: u16) -> Strin
          \t}}\n\
          }}\n",
         port = access::INSTANCE_REVERB_PORT,
+        ca = caddy::CA,
     )
 }
 
-/// Publishes the listener site and answers its addresses and the root certificate attached Instances trust.
+/// Publishes the listener site and answers its addresses.
 fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String> {
     let s = &ctx.roles;
     if !access::valid_hostname(&listener.hostname) {
@@ -301,25 +307,11 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
         let lock = route::lock(s)?;
         route::publish(s, websocket::LISTENER_FILE, &desired, &lock)?
     };
-    // Caddy makes its local authority when it first serves a `tls internal` site.
-    let root = caddy::server(s).authority_root();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let certificate = loop {
-        match fs::read_to_string(&root) {
-            Ok(pem) if pem.starts_with("-----BEGIN CERTIFICATE-----") => break pem,
-            _ if Instant::now() >= deadline => {
-                return Err(format!(
-                    "Caddy made no local authority at {root} within 15s"
-                ));
-            }
-            _ => std::thread::sleep(Duration::from_millis(250)),
-        }
-    };
     Ok(json!({
         "hostname": listener.hostname, "port": access::INSTANCE_REVERB_PORT,
         "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridge_address": bridge.map(|b| b.to_string()),
-        "certificate": certificate, "changed": published["reloaded"],
+        "changed": published["reloaded"],
     }))
 }
 
@@ -670,7 +662,7 @@ mod tests {
         );
         assert!(
             site.contains(
-                "https://reverb.omega:8443 {\n\tbind 10.0.0.7 10.253.0.1\n\ttls internal\n"
+                "https://reverb.omega:8443 {\n\tbind 10.0.0.7 10.253.0.1\n\ttls {\n\t\tissuer internal {\n\t\t\tca orbit\n\t\t}\n\t}\n"
             )
         );
         assert!(site.contains("reverse_proxy 127.0.0.1:8790\n"));
@@ -688,7 +680,11 @@ mod tests {
             "# Managed by Orbit. websocket.registry_apply rewrites this file. Reverb's listener for Instances.\n\
              https://reverb.orbit:8443 {\n\
              \tbind 10.0.0.7 10.253.0.1\n\
-             \ttls internal\n\
+             \ttls {\n\
+             \t\tissuer internal {\n\
+             \t\t\tca orbit\n\
+             \t\t}\n\
+             \t}\n\
              \thandle /internal/* {\n\
              \t\trespond 403\n\
              \t}\n\

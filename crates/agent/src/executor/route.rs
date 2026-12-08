@@ -195,8 +195,8 @@ pub fn file_name(domain: &str) -> String {
 }
 
 /// A custom proxy site, as Orbit's Rust Gateway renders one (`route_publication/caddy/routes.rs`:
-/// `ordinary` and `service_proxy`). A private Route gets a certificate from Caddy's internal
-/// authority (Orbit uses its own); a public one listens on the bare domain with
+/// `ordinary` and `service_proxy`). A private Route gets a certificate from the node's intermediate
+/// under the Fleet Root CA ([`caddy::CA`]); a public one listens on the bare domain with
 /// `tls force_automate`. The proxy streams (`flush_interval -1`) and allows long requests.
 /// `hibernation` is the folder of the asleep markers and access logs.
 /// `production` is the folder of the production Instances' release files ([`production`]).
@@ -212,10 +212,7 @@ pub fn render_for(site: &Site, hibernation: &str, production: &str, local_http: 
     let (address, tls) = if site.public {
         (site.domain.clone(), "tls force_automate".to_string())
     } else {
-        (
-            format!("https://{}", site.domain),
-            "tls internal".to_string(),
-        )
+        (format!("https://{}", site.domain), caddy::private_tls())
     };
     let application = match &site.upstream {
         Upstream::Url(url) => proxy(url),
@@ -516,7 +513,7 @@ mod tests {
         assert_eq!(
             render(&site, "/var/lib/orbit/caddy/hibernation", PROD),
             "# Managed by Orbit: route 9. route.caddy_converge rewrites this file.\n\
-             https://shop.orbit {\n    tls internal\n    import /var/lib/orbit/production/12/upstream.caddy\n}\n"
+             https://shop.orbit {\n    tls {\n        issuer internal {\n            ca orbit\n        }\n    }\n    import /var/lib/orbit/production/12/upstream.caddy\n}\n"
         );
         let public = json!({"sites": [{"id": 9, "domain": "shop.example", "publication": "public", "release": 12}]});
         let text = render(&parse(&public).unwrap()[0], "/h", PROD);
@@ -548,7 +545,7 @@ mod tests {
         assert_eq!(
             render(&site, "/var/lib/orbit/caddy/hibernation", PROD),
             "# Managed by Orbit: route 3. route.caddy_converge rewrites this file.\n\
-             https://docs.orbit {\n    tls internal\n    reverse_proxy http://127.0.0.1:9000 {\n        \
+             https://docs.orbit {\n    tls {\n        issuer internal {\n            ca orbit\n        }\n    }\n    reverse_proxy http://127.0.0.1:9000 {\n        \
              flush_interval -1\n        transport http {\n            read_timeout 1h\n            \
              response_header_timeout 1h\n            network_proxy none\n        }\n    }\n}\n"
         );
@@ -583,7 +580,7 @@ mod tests {
         assert_eq!(
             text,
             "# Managed by Orbit: route 4. route.caddy_converge rewrites this file.\n\
-             https://shop.orbit {\n    tls internal\n    @orbit_probe header X-Orbit-Probe 1\n    \
+             https://shop.orbit {\n    tls {\n        issuer internal {\n            ca orbit\n        }\n    }\n    @orbit_probe header X-Orbit-Probe 1\n    \
              log_skip @orbit_probe\n    log_skip @orbit_asleep\n    log {\n        \
              output file /var/lib/orbit/caddy/hibernation/app-instance-7.log {\n            roll_size 1MiB\n            \
              roll_keep 1\n        }\n    }\n    @orbit_asleep {\n        not header X-Orbit-Probe 1\n        file {\n            \

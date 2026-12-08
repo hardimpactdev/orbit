@@ -55,6 +55,7 @@ impl Config {
                 zfs_parent_dataset: None,
                 zfs_arc_max: None,
                 role_settings: None,
+                pki: None,
                 agent: executor::roles::AgentBinary::current()
                     .context("read the running agent binary")?,
                 prefix,
@@ -403,6 +404,7 @@ mod tests {
                 zfs_parent_dataset: None,
                 zfs_arc_max: None,
                 role_settings: None,
+                pki: None,
                 agent: executor::roles::AgentBinary::current().unwrap(),
                 prefix: "orbit".into(),
             },

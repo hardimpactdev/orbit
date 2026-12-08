@@ -31,7 +31,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
         }
         action::WEBSOCKET_REGISTRY_APPLY => json!({
             "epoch": "e1", "revision": params["snapshot"]["revision"],
-            "listener": {"bridge_address": "10.253.0.1", "certificate": "CERT"},
+            "listener": {"bridge_address": "10.253.0.1"},
         }),
         action::WEBSOCKET_APP_ROTATE => json!({"revision": params["snapshot"]["revision"]}),
         action::INSTANCE_CREATE => json!({
@@ -269,7 +269,6 @@ async fn fleet(agent: &Agent) -> i64 {
         revision: registry.revision,
         address: "10.0.0.7".into(),
         bridge_address: Some("10.253.0.1".into()),
-        certificate: "CERT".into(),
         applied_at: now,
     })
     .await
@@ -345,7 +344,7 @@ async fn a_silent_node_is_offline_at_once(app: Application) {
 }
 
 /// Node `n` reports its roles in sync, its Instance bridge, and the apt packages `installed`, now.
-fn report(state: &TestState, installed: &[&str]) {
+async fn report(state: &TestState, installed: &[&str]) {
     use orbit_proto::state::{NodeState, RoleState};
     let in_sync = RoleState {
         planned: "p".into(),
@@ -369,6 +368,7 @@ fn report(state: &TestState, installed: &[&str]) {
             .into(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+            pki: crate::pki::reported("n").await,
             // The bridge its websocket record and database server bind ([`fleet`]).
             bridge_address: Some("10.253.0.1".into()),
             reserved: Default::default(),
@@ -407,12 +407,12 @@ fn node_converge_resumes_with_the_plan_it_stored() {
             wanted("jq").await;
             wanted("ripgrep").await;
             // Roles in sync, neither Tool installed: the converge sends both Tools.
-            report(state, &[]);
+            report(state, &[]).await;
             (Method::POST, "/api/v1/nodes/n/converge".into(), None)
         },
         // The new Gateway hears ripgrep installed (by the order in flight). A plan made now would send jq alone, and
         // the agent's journal would answer for both: ripgrep would never be recorded.
-        async |state| report(state, &["ripgrep"]),
+        async |state| report(state, &["ripgrep"]).await,
         async |done, runs| {
             assert!(of(&runs, action::NODE_CONVERGE).is_empty());
             let sent = of(&runs, action::TOOL_CONVERGE);
@@ -435,7 +435,7 @@ fn converge_of_several_nodes_resumes_and_each_node_converges_once() {
             (Method::POST, "/api/v1/nodes/converge".into(), Some(body))
         },
         // The new Gateway hears `n` report, so it compares the bridge its server and listener bind.
-        async |state| report(state, &[]),
+        async |state| report(state, &[]).await,
         async |done, runs| {
             let mut nodes: Vec<_> = runs
                 .iter()
@@ -477,7 +477,7 @@ fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
         )
         .await
         .unwrap();
-        report(&state, &[]);
+        report(&state, &[]).await;
         crate::operations::resume(&state).await.unwrap();
         let done = finished(&state, &op.id.to_string()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
@@ -521,7 +521,7 @@ fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
         crate::operations::resume(&state).await.unwrap();
         // The node's next report reaches the new Gateway a moment later.
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        report(&state, &[]);
+        report(&state, &[]).await;
         let done = finished(&state, &op.id.to_string()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         let sent: Vec<_> = agent
@@ -601,7 +601,7 @@ fn node_converge_names_each_database_server_with_its_status() {
             .await
             .unwrap();
         // The database role drifted: its server container is down.
-        report(&state, &[]);
+        report(&state, &[]).await;
         let mut drifted = state.node_states.fresh("n", Utc::now()).unwrap();
         drifted.roles.get_mut("database").unwrap().drift =
             vec!["database server pg container running".into()];
@@ -1641,7 +1641,6 @@ fn online_node_remove_deletes_removed_roles_and_websocket_nodes_when_node_remove
             revision: v.revision,
             address: "10.0.0.9".into(),
             bridge_address: None,
-            certificate: "cert".into(),
             applied_at: Utc::now(),
         })
         .await

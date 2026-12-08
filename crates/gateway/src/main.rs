@@ -16,6 +16,7 @@ mod mcp;
 mod nats_auth;
 mod objects;
 mod operations;
+mod pki;
 mod presence;
 mod presets;
 mod realtime;
@@ -317,6 +318,16 @@ fn main() -> ExitCode {
             }
         };
     }
+    // `orbit-gateway fleet-ca <generate|import|show>` manages the Fleet Root CA in ORBIT_DB.
+    if std::env::args().nth(1).as_deref() == Some("fleet-ca") {
+        return match fleet_ca(std::env::args().skip(2).collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match Config::from_env().and_then(|c| c.validate().map(|()| c)) {
         Ok(config) => config,
         Err(err) => {
@@ -353,6 +364,58 @@ fn import_project_instructions() -> anyhow::Result<()> {
         .map_err(|err| anyhow::anyhow!("{err}"))?;
     for report in reports {
         println!("{}", serde_json::to_string(&report)?);
+    }
+    Ok(())
+}
+
+const FLEET_CA_USAGE: &str = "usage: orbit-gateway fleet-ca generate [--replace]
+       orbit-gateway fleet-ca import <root.crt> <root.key> [--replace]
+       orbit-gateway fleet-ca show";
+
+/// `fleet-ca generate`, `fleet-ca import <certificate file> <key file>` (each with `--replace` to replace a stored root)
+/// and `fleet-ca show`. Each prints the root's public facts as one JSON line ([`pki::Summary`]); nothing prints the key.
+fn fleet_ca(args: Vec<String>) -> anyhow::Result<()> {
+    let replace = args.iter().any(|a| a == "--replace");
+    let rest: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--replace")
+        .collect();
+    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
+    let app = app::tool(&db_path);
+    let run = |work: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<pki::Summary>, pki::Error>>>,
+    >| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(app.scope(async move || {
+                app::check_key()?;
+                app::migrate().await?;
+                work.await.map_err(|e| laravel::Error::msg(e.to_string()))
+            }))
+            .map_err(|err| anyhow::anyhow!("{err}"))
+    };
+    let summary = match rest.as_slice() {
+        ["generate"] => run(Box::pin(
+            async move { pki::generate(replace).await.map(Some) },
+        ))?,
+        ["import", certificate, key] => {
+            let certificate = std::fs::read_to_string(certificate)
+                .with_context(|| format!("read {certificate}"))?;
+            let key = zeroize::Zeroizing::new(
+                std::fs::read_to_string(key).with_context(|| format!("read {key}"))?,
+            );
+            run(Box::pin(async move {
+                pki::import(&certificate, &key, replace).await.map(Some)
+            }))?
+        }
+        ["show"] if !replace => run(Box::pin(pki::summary()))?,
+        _ => anyhow::bail!(FLEET_CA_USAGE),
+    };
+    match summary {
+        Some(summary) => println!("{}", serde_json::to_string(&summary)?),
+        None => anyhow::bail!("no Fleet Root CA yet: `orbit-gateway fleet-ca generate` makes one"),
     }
     Ok(())
 }

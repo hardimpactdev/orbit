@@ -733,7 +733,7 @@ impl Machine for Container<'_> {
             &self.name,
             &super::attach::Access::default(),
         )?;
-        Ok(json!({"acl": reached.acl, "hosts": reached.hosts, "trust": reached.trust}))
+        Ok(json!({"acl": reached.acl, "hosts": reached.hosts}))
     }
 
     fn checkout_mark(&mut self) -> Result<Option<String>, String> {

@@ -1,11 +1,11 @@
 set -eu
-# Runs as root in the image build container, as Orbit's InstanceImage prepare: packages, the accounts, the workspace, the
-# writable Vite+ home, apt's egress proxy and the container environment. `www-data` (33) runs FrankenPHP and the
+# Runs as root in the image build container, as Orbit's InstanceImage prepare: packages, the Fleet Root CA in the system
+# trust store, the accounts, the workspace, the writable Vite+ home, apt's egress proxy and the container environment. `www-data` (33) runs FrankenPHP and the
 # Processes; `agent` (2750) owns the workspace and runs the setup steps, with passwordless sudo. instance-image.sh has
 # read the package index through the proxy.
 export DEBIAN_FRONTEND=noninteractive
 apt-get install --yes -q --no-install-recommends ca-certificates acl git sudo gcc libc6-dev binutils
-mkdir -p /etc/cloud
+{{fleet_root}}mkdir -p /etc/cloud
 touch /etc/cloud/cloud-init.disabled
 if id ubuntu >/dev/null 2>&1; then userdel --remove ubuntu; fi
 if getent group lxd >/dev/null 2>&1; then groupdel lxd; fi

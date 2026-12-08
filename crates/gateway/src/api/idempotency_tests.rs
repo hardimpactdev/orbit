@@ -380,7 +380,7 @@ fn replay_and_conflict_survive_a_gateway_restart() {
             orbit_proto::action::WEBSOCKET_REGISTRY_APPLY => json!({
                 "epoch": "e1",
                 "revision": params["snapshot"]["revision"],
-                "listener": {"bridge_address": "10.253.0.1", "certificate": "CERT"},
+                "listener": {"bridge_address": "10.253.0.1"},
             }),
             _ => json!({}),
         })

@@ -265,6 +265,9 @@ async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepar
             .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
             .collect(),
         role_settings: node.settings.digest(),
+        pki: node_pki(&node, &state.domain_suffix)
+            .await?
+            .map(|p| p.digest()),
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
     Ok(Prepared {
@@ -330,7 +333,7 @@ async fn apply(
     }
     let mut role_outcomes = None;
     if !work.roles.is_empty() {
-        let params = role_params(target, &work.roles, full).await?;
+        let params = role_params(target, &work.roles, full, &state.domain_suffix).await?;
         let res = send_order(
             state,
             &target.node,
@@ -388,13 +391,15 @@ pub(crate) async fn role_params(
     target: &Target,
     roles: &[String],
     full: bool,
+    domain: &str,
 ) -> Result<Value, String> {
-    let settings = db::get_node(&target.node)
-        .await
-        .map_err(db_err)?
-        .map(|node| node.settings)
-        .unwrap_or_default();
-    let mut params = json!({"roles": roles, "full": full, "settings": settings});
+    let Some(node) = db::get_node(&target.node).await.map_err(db_err)? else {
+        return Err("node was removed".into());
+    };
+    let mut params = json!({"roles": roles, "full": full, "settings": node.settings});
+    if let Some(pki) = node_pki(&node, domain).await? {
+        params["pki"] = json!(pki);
+    }
     let db_servers = db::databases::list_servers_on_node(&target.node)
         .await
         .map_err(db_err)?;
@@ -423,6 +428,23 @@ pub(crate) async fn role_params(
         );
     }
     Ok(params)
+}
+
+/// The PKI `node` holds when one of its roles serves sites ([`crate::pki::for_roles`]): the root and the node's
+/// intermediate, issued or reissued here when due.
+async fn node_pki(
+    node: &db::Node,
+    domain: &str,
+) -> Result<Option<orbit_proto::pki::NodePki>, String> {
+    crate::pki::for_roles(
+        &node.name,
+        node.roles
+            .iter()
+            .filter(|r| r.status != "removing")
+            .map(|r| r.role.as_str()),
+        domain,
+    )
+    .await
 }
 
 /// What still binds another Instance bridge address than the node reports now (its fresh state's `bridge_address`):

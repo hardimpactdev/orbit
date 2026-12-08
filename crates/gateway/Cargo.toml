@@ -29,6 +29,11 @@ hmac = "0.12"
 # RS256 for the GitHub App JWT; already in the tree through rustls.
 ring = "0.17"
 nkeys = "0.4"
+# The Fleet Root CA and the node intermediates (crate::pki): generate, import, sign.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+x509-parser = "0.18"
+pem = "4"
+time = "0.3"
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 # Streams a seed archive's upload into the transfer object store.
 tokio-util = { version = "0.7", features = ["io"] }
@@ -36,6 +41,9 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# Checks a node intermediate's chain to the Fleet Root CA, name constraints included.
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
 # Test-only extensions that prove the extension switch.
 orbit-ext-probe = { path = "../ext-probe" }
 orbit-ext-probe-dependent = { path = "../ext-probe-dependent" }

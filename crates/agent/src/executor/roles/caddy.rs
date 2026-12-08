@@ -11,7 +11,7 @@ use std::path::Path;
 use orbit_host::{CaddyReload, FileLock, LOCK_WAIT, NodeSystem, Read, System};
 use serde_json::{Value, json};
 
-use super::{Owned, Settings, Step, fetch, pins, render, script};
+use super::{Owned, Secret, Settings, Step, fetch, pins, render, script};
 
 const CADDYFILE: &str = include_str!("../../../../../node/caddy/Caddyfile");
 const UNIT: &str = include_str!("../../../../../node/systemd/caddy.service");
@@ -365,12 +365,6 @@ impl Server {
         format!("{}/{name}.conf", self.dropin_dir())
     }
 
-    /// The root certificate of Caddy's local authority, which signs its `tls internal` sites. Caddy's storage is
-    /// `<lib>/caddy`, its home, which its Caddyfile names.
-    pub fn authority_root(&self) -> String {
-        format!("{}/pki/authorities/local/root.crt", self.home)
-    }
-
     /// The unit's drop-in folder. Other drop-ins may live in it, so a role never removes it.
     pub fn dropin_dir(&self) -> String {
         format!("/etc/systemd/system/{}.d", self.unit)
@@ -391,6 +385,45 @@ impl Server {
             .map(|(k, v)| format!("{k}={v}"))
             .collect()
     }
+}
+
+/// The id of the certificate authority in Caddy's PKI app that issues every private site's certificate: the node's
+/// intermediate under the Fleet Root CA.
+pub const CA: &str = "orbit";
+
+/// The folder of the Fleet Root CA certificate and the node's intermediate CA (`root.crt`, `intermediate.crt`,
+/// `intermediate.key`) in Caddy's storage, which only Caddy's user and root read.
+pub fn pki_dir(s: &Settings) -> String {
+    format!("{}/caddy/orbit-ca", s.lib())
+}
+
+/// The Fleet Root CA certificate on the node: Caddy's PKI app reads it, and a check of a private site trusts it.
+pub fn fleet_root(s: &Settings) -> String {
+    format!("{}/root.crt", pki_dir(s))
+}
+
+fn intermediate(s: &Settings) -> String {
+    format!("{}/intermediate.crt", pki_dir(s))
+}
+
+fn intermediate_key(s: &Settings) -> String {
+    format!("{}/intermediate.key", pki_dir(s))
+}
+
+/// The `tls` directive of a private site, indented for a site block: its certificate comes from [`CA`].
+pub fn private_tls() -> String {
+    format!("tls {{\n        issuer internal {{\n            ca {CA}\n        }}\n    }}")
+}
+
+/// The global `pki` option: the [`CA`] authority from the Fleet Root CA (its certificate alone) and the node's
+/// intermediate (certificate and key), which signs. Caddy never installs either into a trust store.
+fn pki_options(s: &Settings) -> String {
+    format!(
+        "\n\tskip_install_trust\n\tpki {{\n\t\tca {CA} {{\n\t\t\tname \"Orbit\"\n\t\t\troot {{\n\t\t\t\tcert {}\n\t\t\t}}\n\t\t\tintermediate {{\n\t\t\t\tcert {}\n\t\t\t\tkey {}\n\t\t\t}}\n\t\t}}\n\t}}",
+        fleet_root(s),
+        intermediate(s),
+        intermediate_key(s),
+    )
 }
 
 /// The Caddy that serves the node's sites.
@@ -415,22 +448,26 @@ fn deb(s: &Settings) -> String {
 
 /// The base Caddyfile: global options and the import of the sites folder. When `http_port` is
 /// not 80 (Omega behind a front Caddy on the same host), loopback is trusted for forwarded
-/// headers so upstreams see the front Caddy's `X-Forwarded-Proto: https`.
+/// headers so upstreams see the front Caddy's `X-Forwarded-Proto: https`. With the node's PKI,
+/// the `pki` option names [`CA`].
 pub fn caddyfile(s: &Settings) -> String {
     let effective = s.effective();
     let s = &effective;
-    let extra_options = if s.http_port != 80 {
-        "\n\tservers {\n\t\ttrusted_proxies static 127.0.0.1/32 ::1/128\n\t}"
+    let mut extra_options = if s.http_port != 80 {
+        "\n\tservers {\n\t\ttrusted_proxies static 127.0.0.1/32 ::1/128\n\t}".to_owned()
     } else {
-        ""
+        String::new()
     };
+    if s.pki.is_some() {
+        extra_options.push_str(&pki_options(s));
+    }
     render(
         CADDYFILE,
         &[
             ("prefix", &s.prefix),
             ("http_port", &s.http_port.to_string()),
             ("https_port", &s.https_port.to_string()),
-            ("extra_options", extra_options),
+            ("extra_options", &extra_options),
         ],
     )
 }
@@ -447,7 +484,7 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
     let caddyfile_path = format!("{conf}/Caddyfile");
     let unit_path = format!("/etc/systemd/system/{}", unit(s));
     let bin = binary(s);
-    vec![
+    let mut steps = vec![
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         fetch(&pins::CADDY_DEB, deb(s)),
         script("caddy-binary", BINARY, vec![deb(s), bin.clone()]),
@@ -466,6 +503,32 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
             0o750,
         )),
         Step::Dir(Owned::new(hibernation(s), &user, &user, 0o750)),
+    ];
+    // The PKI files come before the Caddyfile that names them, so its validation finds them. A new intermediate
+    // reloads Caddy, which then signs with it.
+    let mut reload_when = vec![caddyfile_path.clone()];
+    match &s.pki {
+        Some(pki) => {
+            steps.push(Step::Dir(Owned::new(pki_dir(s), &user, &user, 0o750)));
+            steps.push(Step::File {
+                owned: Owned::new(fleet_root(s), &user, &user, 0o644),
+                content: pki.root.clone(),
+                check: None,
+            });
+            steps.push(Step::File {
+                owned: Owned::new(intermediate(s), &user, &user, 0o644),
+                content: pki.intermediate.clone(),
+                check: None,
+            });
+            steps.push(Step::KeyFile {
+                owned: Owned::new(intermediate_key(s), &user, &user, 0o600),
+                content: Secret(pki.key.clone()),
+            });
+            reload_when.extend([fleet_root(s), intermediate(s), intermediate_key(s)]);
+        }
+        None => steps.push(Step::Remove { path: pki_dir(s) }),
+    }
+    steps.extend([
         Step::Caddy(Publish::Caddyfile {
             owned: Owned::new(caddyfile_path.clone(), "root", &user, 0o640),
             content: caddyfile(s),
@@ -483,10 +546,11 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
         Step::Caddy(Publish::Service {
             unit: unit(s),
             restart_when: vec![bin],
-            reload_when: vec![caddyfile_path],
+            reload_when,
             lock: lock_path(s),
         }),
-    ]
+    ]);
+    steps
 }
 
 pub fn uninstall(s: &Settings) -> Vec<Step> {
@@ -529,11 +593,50 @@ mod tests {
         assert!(!default.contains("trusted_proxies"));
     }
 
+    fn pki() -> orbit_proto::pki::NodePki {
+        orbit_proto::pki::NodePki {
+            root: "ROOT PEM".into(),
+            intermediate: "INTERMEDIATE PEM".into(),
+            key: zeroize::Zeroizing::new("THE KEY".into()),
+        }
+    }
+
     #[test]
-    fn the_local_authority_lives_in_the_serving_caddys_storage() {
+    fn the_node_pki_is_caddys_orbit_authority_and_a_new_intermediate_reloads_it() {
+        let mut s = settings("orbit");
+        s.pki = Some(pki());
+        let file = caddyfile(&s);
+        assert!(file.contains("\tskip_install_trust\n"), "{file}");
+        assert!(file.contains(
+            "\tpki {\n\t\tca orbit {\n\t\t\tname \"Orbit\"\n\t\t\troot {\n\t\t\t\tcert /var/lib/orbit/caddy/orbit-ca/root.crt\n\t\t\t}\n\t\t\tintermediate {\n\t\t\t\tcert /var/lib/orbit/caddy/orbit-ca/intermediate.crt\n\t\t\t\tkey /var/lib/orbit/caddy/orbit-ca/intermediate.key\n\t\t\t}\n\t\t}\n\t}"
+        ), "{file}");
+        let steps = install(&s);
+        let key = steps
+            .iter()
+            .position(|st| matches!(st, Step::KeyFile { owned, .. } if owned.path == "/var/lib/orbit/caddy/orbit-ca/intermediate.key" && owned.owner == "orbit-caddy" && owned.mode == 0o600))
+            .expect("the key file");
+        let main = steps
+            .iter()
+            .position(|st| matches!(st, Step::Caddy(Publish::Caddyfile { .. })))
+            .unwrap();
+        assert!(key < main);
+        assert!(steps.iter().any(|st| matches!(st, Step::File { owned, content, .. } if owned.path == "/var/lib/orbit/caddy/orbit-ca/root.crt" && content == "ROOT PEM")));
+        assert!(steps.iter().any(|st| matches!(st, Step::Caddy(Publish::Service { reload_when, .. }) if reload_when.contains(&"/var/lib/orbit/caddy/orbit-ca/intermediate.key".to_owned()))));
+        // No plan digest or log line holds the key.
+        assert!(!format!("{steps:?}").contains("THE KEY"));
+        // Without a PKI the node keeps no CA files and names no authority.
+        let bare = settings("orbit");
+        assert!(!caddyfile(&bare).contains("pki"));
+        assert!(install(&bare).contains(&Step::Remove {
+            path: "/var/lib/orbit/caddy/orbit-ca".into()
+        }));
+    }
+
+    #[test]
+    fn a_private_site_takes_its_certificate_from_the_orbit_authority() {
         assert_eq!(
-            server(&settings("orbit")).authority_root(),
-            "/var/lib/orbit/caddy/pki/authorities/local/root.crt"
+            private_tls(),
+            "tls {\n        issuer internal {\n            ca orbit\n        }\n    }"
         );
     }
 

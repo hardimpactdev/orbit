@@ -555,6 +555,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         roles: vec!["app-dev".into()],
         tools: vec![],
         role_settings: rs.digest(),
+        pki: None,
     };
     let mut observed = orbit_proto::state::NodeState {
         node: "beast".into(),
@@ -571,6 +572,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         settings: "s".into(),
         reserved: std::collections::BTreeMap::new(),
         role_settings: None,
+        pki: None,
         bridge_address: None,
     };
     // Observed node has not yet applied the new role settings -> converge plans app-dev.
@@ -620,6 +622,9 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
                         "settings": "s2",
                         "reserved": {},
                         "role_settings": reported_digest,
+                        "pki": serde_json::from_value::<orbit_proto::pki::NodePki>(params["pki"].clone())
+                            .ok()
+                            .map(|p| p.digest()),
                     }
                 })
             }
@@ -681,6 +686,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             settings: "s1".into(),
             reserved: std::collections::BTreeMap::new(),
             role_settings: Some(initial.digest()),
+            pki: None,
             bridge_address: None,
         };
         state.node_states.record(old_state.clone(), Utc::now());
@@ -794,6 +800,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             settings: "s2".into(),
             reserved: std::collections::BTreeMap::new(),
             role_settings: Some(both.digest()),
+            pki: None,
             bridge_address: None,
         };
         state

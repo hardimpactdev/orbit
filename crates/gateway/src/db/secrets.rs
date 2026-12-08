@@ -100,6 +100,20 @@ const GITHUB_APP: [Column; 2] = [
     },
 ];
 
+/// The Fleet Root CA's key and each node intermediate's key ([`crate::pki`]).
+const PKI: [Column; 2] = [
+    Column {
+        name: "fleet_ca.private_key",
+        select: "SELECT rowid, private_key FROM fleet_ca",
+        update: "UPDATE fleet_ca SET private_key = ?2 WHERE rowid = ?1",
+    },
+    Column {
+        name: "node_pki.private_key",
+        select: "SELECT rowid, private_key FROM node_pki",
+        update: "UPDATE node_pki SET private_key = ?2 WHERE rowid = ?1",
+    },
+];
+
 /// Encrypted idempotency verifiers for endpoints that accept secret fields.
 const IDEMPOTENCY_VERIFIER: Column = Column {
     name: "operation_idempotency_keys.secret_verifier",
@@ -136,7 +150,12 @@ pub async fn reencrypt() -> Result<usize> {
         written += IDEMPOTENCY_VERIFIER.reencrypt::<String>().await?;
         written += LATER_JSON.reencrypt::<Value>().await?;
         written += APT_AUTH.reencrypt::<Value>().await?;
-        for column in TEXT.iter().chain(&LATER_TEXT).chain(&GITHUB_APP) {
+        for column in TEXT
+            .iter()
+            .chain(&LATER_TEXT)
+            .chain(&GITHUB_APP)
+            .chain(&PKI)
+        {
             written += column.reencrypt::<String>().await?;
         }
         for column in &JSON {

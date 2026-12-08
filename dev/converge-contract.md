@@ -25,6 +25,7 @@ JetStream KV bucket `<prefix>_node_state` (max age 75 s), key `<node>`, put on `
 - `roles` lists each role with a mark in `/var/lib/<prefix>/agent/roles/`. A mark holds the SHA-256 of the role's planned steps (`roles::check::plan_digest`, the `Debug` form of `roles::install(role, settings)`) from its last successful apply. The mark is emptied before each apply and written only after success, so a failed or interrupted apply leaves no record.
 - `planned` and `applied` are HMAC-SHA256 (first 16 bytes, hex) of those digests under a random key the agent makes at start and never sends. They compare equal only within one agent run, and reveal nothing about what they cover (the plan can include `ORBIT_INSTANCE_PROXY`, which may carry a login). `settings` is the same keyed digest of the agent settings.
 - `drift` names each install step whose result is not in place: package missing (from one read of `/var/lib/dpkg/status`), file content or owner or mode differs, folder, link or user missing, service not enabled and active (one `systemctl show` for all units). A secret file is checked for presence, owner and mode only; its content is never read. Scripts and HTTP waits are not read; the plan digest covers them.
+- `role_settings` is the SHA-256 of the Gateway role settings the node holds, and `pki` the `NodePki::digest` (SHA-256 over the Fleet Root CA and node intermediate certificates) of the PKI it holds, absent when it holds none. Neither covers a secret: the intermediate's key is in no digest and no `Debug` form (`roles::Secret`).
 - `tools.apt` is every installed dpkg package with its version.
 - `tools.release` is each release Tool in place: every link in `/opt/<prefix>/tools/bin/` that points into `<package>/<version folder>`, with the version from that folder's `.orbit-version` (`observer::packages::release_versions`). A link Orbit did not make is left out.
 - `tools.agent` is `orbit-agent` at the agent folder version the agent runs from (`/opt/<prefix>-agent/<version>`), or empty outside the agent folder.
@@ -40,7 +41,7 @@ The Gateway keeps the newest state per known node in memory (`converge::NodeStat
 
 | Item | Matches when | Item id |
 | --- | --- | --- |
-| Role | the fresh state lists it and it is in sync | `role:<name>` |
+| Role | the fresh state lists it and it is in sync, and the state's `role_settings` and, for a node with a serving role (`app-dev`, `app-prod`, `ingress`, `websocket`), its `pki` equal the desired ones | `role:<name>` |
 | Tool | `tools[manager][package]` exists, and equals `desired_version` when one is set (`DesiredTool::met_by`) | `tool:<manager>/<package>` |
 
 No fresh state, or `full: true`: nothing matches. A Tool that is `removing`, whose removal failed, or the agent Tool without a release pin is not compared (`converge::desired_tool`). A node with no differing item gets no request. Roles are sent in `orbit_proto::ROLES` order.
@@ -53,7 +54,7 @@ All target nodes run concurrently (`operations::converge::run`, `join_all`), one
 
 | Action | Params | Answer |
 | --- | --- | --- |
-| `node.converge` | `{"roles": [..], "full": bool}` | `{"roles": {role: {"status": "unchanged"\|"converged"\|"failed", "changed": [step..], "steps", "duration_ms", "error"?}}, "state": NodeState}` |
+| `node.converge` | `{"roles": [..], "full": bool, "settings": {..}, "pki"?: {"root", "intermediate", "key"}}` (the PKI only for a node with a serving role; [`crate::pki::for_roles`] issues or reissues the intermediate first) | `{"roles": {role: {"status": "unchanged"\|"converged"\|"failed", "changed": [step..], "steps", "duration_ms", "error"?}}, "state": NodeState}` |
 | `tool.converge` | `{"repositories": [{"repository", "packages"}..], "tools": [<tool input>..]}` | the Tool family's answer, stored as `result.nodes.<node>.tools` |
 
 The agent reads the node again and skips a role in sync by now unless `full`, runs the rest in order and stops at the first failure. The Gateway records the returned `state` at once.

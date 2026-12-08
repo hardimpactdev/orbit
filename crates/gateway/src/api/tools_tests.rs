@@ -36,6 +36,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             tools: map,
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+            pki: None,
             bridge_address: None,
             reserved: [
                 ("caddy", "tool.package_role_owned"),

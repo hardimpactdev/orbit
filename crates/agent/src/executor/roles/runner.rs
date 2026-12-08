@@ -30,6 +30,7 @@ pub(super) fn describe(step: &Step) -> String {
         Step::Dir(o) => format!("dir {}", o.path),
         Step::File { owned, .. } => format!("file {}", owned.path),
         Step::SecretFile { owned, .. } => format!("secret file {}", owned.path),
+        Step::KeyFile { owned, .. } => format!("key file {}", owned.path),
         Step::DropIn { owned, .. } => format!("drop-in {}", owned.path),
         Step::Sysctl { owned, key, value } => format!("sysctl {key} = {value} in {}", owned.path),
         Step::DatabaseServersRunning { prefix, .. } => {
@@ -141,6 +142,11 @@ impl Run {
                 check,
             } => {
                 let changed = write_file(owned, content.as_bytes(), check.as_deref())?;
+                self.mark(&owned.path, changed);
+                Ok(changed)
+            }
+            Step::KeyFile { owned, content } => {
+                let changed = write_file(owned, content.0.as_bytes(), None)?;
                 self.mark(&owned.path, changed);
                 Ok(changed)
             }
