@@ -9,12 +9,12 @@ Everything Omega creates on Beast uses the `orbit-omega` prefix and the `omega-i
 - **Gateway**: standing Orbit Omega Gateway on Beast (`http://10.44.0.7:8452`, old Orbit Process `2973`, `/home/nckrtl/omega-standing`)
 - **NATS**: `nats://10.44.0.7:4252` (old Orbit Process `2972`)
 - **Subject prefix / domain suffix**: `ORBIT_SUBJECT_PREFIX=omega`, `ORBIT_DOMAIN_SUFFIX=omega`
-- **Auth**: since `bbb515e` the API admits callers by WireGuard address. Beast is the serving host (`ORBIT_SERVING_NODE=beast`), so calls from Beast need no token. The `Authorization: Bearer` headers in the examples below are ignored.
+- **Auth**: since `bbb515e` the API admits callers by WireGuard address. Beast is the serving host (`ORBIT_SERVING_NODE=beast`), so calls from Beast need no token. There is no token any more: `etc/gateway.token` was removed on 2026-12-08.
 
-## State (2026-12-08 18:50 UTC)
+## State (2026-12-08 21:25 UTC)
 
-- Gateway and agent `5022509`. Roles `app-dev` and `database`, both in sync, zero drift.
-- Agent Tool 4 pinned to `5022509` (`https://github.com/hardimpactdev/orbit-omega/releases/download/orbit-agent-5022509/orbit-agent-5022509-linux-x86_64.tar.gz`).
+- Gateway and agent `0f13c6d`. Roles `app-dev` and `database`, both in sync, zero drift.
+- Agent Tool 4 pinned to `0f13c6d` (`https://github.com/hardimpactdev/orbit-omega/releases/download/orbit-agent-0f13c6d/orbit-agent-0f13c6d-linux-x86_64.tar.gz`).
 - Caddy 2.11.7 on `:8480`/`:8444`, driven over `/run/orbit-omega-caddy/admin.sock` (`--resume`). The PKI is the Fleet Root CA with intermediate `Orbit Node CA beast`. The `nckrtl.omega` leaf served on `:8444` was issued at 18:07 UTC by Caddy's own `Orbit` authority, before the node held the PKI. Caddy keeps that cached leaf until it renews it (it expires 2026-12-09 06:07 UTC). Clients reach `*.omega` through running Orbit's Caddy on `:443`, which the Mac trusts.
 - Egress proxy `orbit-omega-proxy.service` on `10.253.2.1:3128`. No Squid. The netlink firewall runs in coexistence mode (ufw is active), so it keeps no table while there is no operator rule. Allow rules answer `firewall_rule.allow_unavailable`, and deny rules go into `inet orbit_omega_firewall`.
 - Database server `beast-pg`: PostgreSQL 18.7 in the container `orbit-omega-db-beast-pg` (bollard), on `10.44.0.7:5432` and `10.253.2.1:5432`. Databases `nckrtl` (owner Instance 11, test pool `nckrtl_test*`) and `nckrtl-prod` (attached to the production Instance on Shark).
@@ -86,9 +86,7 @@ FP=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
 Send `POST /api/v1/nodes` to the standing Omega Gateway (`http://10.44.0.7:8452`):
 
 ```sh
-TOKEN=$(cat ~/omega-standing/etc/gateway.token)
 curl -fsS -X POST http://10.44.0.7:8452/api/v1/nodes \
-  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d "{
     \"name\": \"beast\",
@@ -123,7 +121,7 @@ Why each setting is chosen:
 Poll the returned Operation ID until `"status": "succeeded"`:
 
 ```sh
-curl -fsS -H "Authorization: Bearer $TOKEN" "http://10.44.0.7:8452/api/v1/operations/<operation_id>"
+curl -fsS "http://10.44.0.7:8452/api/v1/operations/<operation_id>"
 ```
 
 ## Step 3: Forward `*.omega` from Old Orbit's Caddy to Omega's Caddy
@@ -177,7 +175,7 @@ Run these checks on Beast after `node:add` finishes:
 
 ```sh
 # 1. Node is online and app-dev is active in Omega Gateway
-curl -fsS -H "Authorization: Bearer $TOKEN" http://10.44.0.7:8452/api/v1/nodes/beast
+curl -fsS http://10.44.0.7:8452/api/v1/nodes/beast
 
 # 2. ZFS dataset, Incus pool/project/bridge/ACL are isolated and dnsmasq DNS is off
 zfs list fast/omega-instances fast/orbit-instances
@@ -211,7 +209,7 @@ curl -fsk --resolve "<app>.omega:443:10.44.0.7" https://<app>.omega/
 
 ## Upgrading Beast's Agent and Converging
 
-Sudo is not used on Beast. Roll a new agent out through the agent Tool: publish the build as a pre-release (`orbit-agent-<sha>`), then `POST /api/v1/tools/4/update` with its pin, then `node:converge`. See "Update" and "Rollout to 5022509" in `dev/standing-gateway.md`, including how to swap across a presence or permission change. The manual steps below need root and are kept only for a host where sudo is allowed:
+Sudo is not used on Beast. Roll a new agent out through the agent Tool: publish the build as a pre-release (`orbit-agent-<sha>`), then `POST /api/v1/tools/4/update` with its pin, then `node:converge`. See "Update" and "Rollout to 5022509" in `dev/standing-gateway.md`, including how to swap across a presence or permission change. Since `0f13c6d` the Tool path also updates Sabre and Shark without sudo. The manual steps below need root and are kept only for a host where sudo is allowed:
 
 ```sh
 V=$(~/omega-standing/bin/stage)
@@ -221,9 +219,7 @@ sudo ln -sfn "$V" /opt/orbit-omega-agent/current.new
 sudo mv -T /opt/orbit-omega-agent/current.new /opt/orbit-omega-agent/current
 sudo systemctl restart orbit-omega-agent.service
 
-TOKEN=$(cat ~/omega-standing/etc/gateway.token)
 curl -fsS -X POST http://10.44.0.7:8452/api/v1/nodes/beast/converge \
-  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{}'
 ```
@@ -236,7 +232,6 @@ To remove the `app-dev` role cleanly (after destroying any Omega Instances on `b
 
 ```sh
 curl -fsS -X DELETE http://10.44.0.7:8452/api/v1/nodes/beast/roles/app-dev \
-  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"force":true}'
 ```
