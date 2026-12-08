@@ -1178,6 +1178,137 @@ mod tests {
         assert_eq!(server_bridge().await.as_deref(), Some("10.253.0.1"));
     }
 
+    /// An agent on a node whose Instance bridge is up: Reverb and each database server bind it.
+    fn bridged() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+                action::DATABASE_SERVER_CREATE => {
+                    Ok(json!({"addresses": [params["address"]], "bridge_address": "10.253.0.1"}))
+                }
+                action::WEBSOCKET_REGISTRY_APPLY => Ok(json!({
+                    "epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
+                    "listener": {"bridge_address": "10.253.0.1", "certificate": "PEM"},
+                })),
+                _ => registry_answer(kind, params),
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    /// A converge the caller scoped to `app-dev` still binds Reverb to the bridge the node reports. A database server
+    /// another Operation holds is skipped and keeps its record, so the rebind never writes it while that Operation runs;
+    /// the next converge binds it, as the job's step `rebind-<id>`.
+    #[laravel::test(app = bridged)]
+    async fn a_scoped_converge_rebinds_reverb_and_skips_a_fenced_server(app: Application) {
+        use orbit_proto::state::{NodeState, RoleState};
+        use std::collections::BTreeMap;
+
+        let s = state(&app).await;
+        wdb::create("chat", "chatid", "chatkey", "sec", Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        websocket_node(&s, "dev", "10.0.0.8", true).await;
+        db::set_role("dev", "app-dev", "active", Utc::now())
+            .await
+            .unwrap();
+        let server =
+            crate::db::databases::upsert_server("vk", "redis", "dev", "8.1", 6379, Utc::now())
+                .await
+                .unwrap()
+                .unwrap();
+        crate::db::databases::root_password(server, "pw")
+            .await
+            .unwrap();
+        crate::db::databases::set_server_active(server, "10.0.0.8", None, Utc::now())
+            .await
+            .unwrap();
+        // Reverb's listener started before the bridge existed.
+        let registry = wdb::version().await.unwrap();
+        wdb::record_node(&wdb::NodeRecord {
+            node: "dev".into(),
+            epoch: registry.epoch,
+            revision: registry.revision,
+            address: "10.0.0.8".into(),
+            bridge_address: None,
+            certificate: "PEM".into(),
+            applied_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(reverb_address_for("dev").await, "10.0.0.8");
+
+        // The bridge is up now and the node says so; every role is in sync.
+        let in_sync = RoleState {
+            planned: "p".into(),
+            applied: Some("p".into()),
+            drift: vec![],
+        };
+        s.node_states.record(
+            NodeState {
+                node: "dev".into(),
+                observed_at: Utc::now(),
+                roles: BTreeMap::from([
+                    ("websocket".into(), in_sync.clone()),
+                    ("app-dev".into(), in_sync),
+                ]),
+                tools: BTreeMap::new(),
+                settings: "s".into(),
+                role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                bridge_address: Some("10.253.0.1".into()),
+                reserved: BTreeMap::new(),
+            },
+            Utc::now(),
+        );
+        let server_creates = || {
+            s.bus
+                .agent()
+                .unwrap()
+                .runs()
+                .into_iter()
+                .filter(|r| r.kind == action::DATABASE_SERVER_CREATE)
+                .collect::<Vec<_>>()
+        };
+        let server_bridge = || async {
+            crate::db::databases::get_server("vk")
+                .await
+                .unwrap()
+                .unwrap()
+                .bridge_address
+        };
+        let converge = "/api/v1/nodes/dev/converge";
+        let scoped = json!({"roles": ["app-dev"]});
+
+        // Another Operation holds the server.
+        let fence = s
+            .database_server_locks
+            .claim(&[format!("database_server:{server}")])
+            .unwrap();
+        let done = run(&s, Method::POST, converge, Some(scoped.clone())).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(reverb_address_for("dev").await, "10.253.0.1", "{done}");
+        let out = &done["result"]["nodes"]["dev"]["database_servers"][0];
+        assert_eq!(out["skipped"], "operation.target_busy", "{done}");
+        assert!(server_creates().is_empty());
+        assert_eq!(server_bridge().await, None);
+
+        drop(fence);
+        let done = run(&s, Method::POST, converge, Some(scoped)).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let sent = server_creates();
+        assert_eq!(sent.len(), 1, "{done}");
+        assert_eq!(
+            sent[0].order,
+            format!(
+                "{}.database-server.create.rebind-{server}",
+                done["id"].as_str().unwrap()
+            )
+        );
+        assert_eq!(server_bridge().await.as_deref(), Some("10.253.0.1"));
+    }
+
     fn failing_registry_apply() -> Application {
         crate::app::testing_with(|s| {
             let agent = crate::bus::fake::Agent::new(|kind, params| match kind {

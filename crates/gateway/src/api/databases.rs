@@ -743,7 +743,33 @@ async fn server_create_params(
 /// Runs `database_server.create` again on an active server, so it publishes on the node's Instance bridge as it is
 /// now: the bridge came or went after the server started. The agent recreates the container on its kept volume only
 /// when its binds changed. Records the addresses it binds; a failure leaves the server's record as it was.
+///
+/// It holds the server's `database_server:{id}` fence while it runs, as every server Operation does, so it never
+/// writes the server (a Valkey ACL included) while another Operation changes it. A server another Operation holds is
+/// skipped (`"skipped": "operation.target_busy"`): its record keeps the old bridge, so the next converge binds it.
+/// The send is the job's step `rebind-<id>`, so a job resumed after a Gateway restart sends the same order again.
 pub(crate) async fn rebind_server(state: &AppState, server: &ddb::Server) -> JobResult {
+    let skipped = |why: &str| Ok(json!({"slug": server.slug, "skipped": why}));
+    let Ok(_fence) = state
+        .database_server_locks
+        .claim(&[format!("database_server:{}", server.id)])
+    else {
+        return skipped("operation.target_busy");
+    };
+    if ddb::has_running_server_operation(server.id, kind::SERVER_FENCED)
+        .await
+        .map_err(db_err)?
+    {
+        return skipped("operation.target_busy");
+    }
+    // Read again under the fence: an Operation that ended since the caller listed it may have closed the server.
+    let Some(server) = ddb::get_server_by_id(server.id)
+        .await
+        .map_err(db_err)?
+        .filter(|s| s.status == "active")
+    else {
+        return skipped("server.inactive");
+    };
     let address = server
         .address
         .as_deref()
@@ -752,10 +778,17 @@ pub(crate) async fn rebind_server(state: &AppState, server: &ddb::Server) -> Job
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {} has no admin password", server.slug))?;
-    let params = server_create_params(server, address, password.as_str()).await?;
-    let out = operations::send_action(state, &server.node, action::DATABASE_SERVER_CREATE, params)
-        .await
-        .map_err(|e| format!("database server {}: {e}", server.slug))?;
+    let params = server_create_params(&server, address, password.as_str()).await?;
+    let step = format!("rebind-{}", server.id);
+    let out = operations::send_step(
+        state,
+        &server.node,
+        action::DATABASE_SERVER_CREATE,
+        &step,
+        params,
+    )
+    .await
+    .map_err(|e| format!("database server {}: {e}", server.slug))?;
     let bound = out["addresses"][0].as_str().unwrap_or(address);
     ddb::set_server_active(server.id, bound, out["bridge_address"].as_str(), Utc::now())
         .await

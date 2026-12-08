@@ -10,7 +10,7 @@
 //! The plans come from node reports the Gateway keeps only in memory, so the job stores them with its Operation before
 //! it sends anything ([`db::put_operation_plan`]), and takes two order ids per node up front, in node order. After a
 //! Gateway restart the job ([`resume`]) sends the stored work under the same ids: the agent answers an order it already
-//! ran from its journal. A resumed job that stored no plan yet waits for the nodes' next reports first.
+//! ran from its journal. A resumed job that stored no plan yet plans from the nodes' next reports.
 //!
 //! A node with the `websocket` role that is not yet `active` (for example `failed`) or owes the current app registry
 //! revision ([`crate::db::websockets::node_confirms_current`]) also takes it (`websocket.registry_apply`), whether or
@@ -18,7 +18,8 @@
 //!
 //! A node whose fresh report names another Instance bridge address than its `websocket` record or an active database
 //! server holds (the bridge came or went after they started) takes the registry or `database_server.create` again, so
-//! they bind the bridge as it is now ([`Rebind`]).
+//! they bind the bridge as it is now ([`Rebind`]), also when the caller named only other roles. A resumed job whose
+//! stored work sends a node no roles waits for that node's next report first, so it still compares the bridge.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -214,6 +215,19 @@ async fn plans(
         None => None,
     };
     if let Some(stored) = stored {
+        // After a Gateway restart it holds no node report. A node whose stored work sends no roles gets no fresh state
+        // from `node.converge`, so its rebinds ([`Rebind`]) read its next report.
+        if resumed {
+            let reportless: Vec<Target> = targets
+                .iter()
+                .filter(|t| {
+                    serde_json::from_value::<Stored>(stored["nodes"][&t.node].clone())
+                        .is_ok_and(|s| s.work.roles.is_empty())
+                })
+                .cloned()
+                .collect();
+            wait_for_reports(state, &reportless).await;
+        }
         let mut out = Vec::new();
         for target in targets {
             out.push(
@@ -451,7 +465,13 @@ impl Rebind {
             return Ok(Self::default());
         };
         let bridge = observed.bridge_address.as_deref();
-        let websocket = target.roles.iter().any(|(role, _)| role == "websocket")
+        // The node's websocket role, whether or not the caller scoped the converge to it.
+        let has_websocket = target.roles.iter().any(|(role, _)| role == "websocket")
+            || db::get_role(&target.node, "websocket")
+                .await
+                .map_err(db_err)?
+                .is_some_and(|r| r.status == "active");
+        let websocket = has_websocket
             && crate::db::websockets::node_record(&target.node)
                 .await
                 .map_err(db_err)?

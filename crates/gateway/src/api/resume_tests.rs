@@ -1256,6 +1256,57 @@ fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A resumed converge whose stored plan has no work still binds the node's services to its bridge: it waits for the
+/// node's next report, which names a bridge the database server does not bind yet, and sends the server again under
+/// the step's own order id.
+#[test]
+fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        fleet(&agent).await;
+        let server = ddb::get_server("pg").await.unwrap().unwrap();
+        // The server started before the bridge existed.
+        ddb::set_server_active(server.id, "10.0.0.7", None, Utc::now())
+            .await
+            .unwrap();
+        // A Gateway that stopped after it stored a plan with no work.
+        let op = crate::operations::record(
+            "n",
+            crate::operations::kind::NODE_CONVERGE,
+            json!({"roles": null, "full": false}),
+        )
+        .await
+        .unwrap();
+        let empty = json!({"work": {"roles": [], "tools": [], "unchanged": ["role:app-dev"]}, "observed_at": null});
+        db::put_operation_plan(op.id, &json!({"nodes": {"n": empty}}))
+            .await
+            .unwrap();
+        crate::operations::resume(&state).await.unwrap();
+        // The node's next report reaches the new Gateway a moment later.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        report(&state, &[]);
+        let done = finished(&state, &op.id.to_string()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let sent: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::DATABASE_SERVER_CREATE)
+            .collect();
+        assert_eq!(sent.len(), 1, "{done}");
+        assert_eq!(
+            sent[0].order,
+            format!("{}.database-server.create.rebind-{}", op.id, server.id)
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn tool_install_resumes_and_installs_the_tool() {
     restart_during(
