@@ -9,7 +9,7 @@ use super::{action, ddb};
 use crate::api::tests::{TestState, call, finished, state};
 
 /// Answers by database name: `taken` is someone else's (`database.name_conflict`), `broken` fails after the name
-/// check. Everything else succeeds.
+/// check, `unrepairable` fails every repair. Everything else succeeds.
 fn answer(kind: &str, params: &Value) -> Result<Value, String> {
     if kind == action::DATABASE_CREATE {
         match params["database"].as_str() {
@@ -20,6 +20,10 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
             }
             Some("broken") => {
                 return Err("database.query_failed: the database statement failed".into());
+            }
+            // Its first create makes the owner; a repair adopts it and fails.
+            Some("unrepairable") if params["adopt_owner"] == true => {
+                return Err("database.query_failed: failed to create database".into());
             }
             _ => {}
         }
@@ -188,4 +192,36 @@ async fn a_failed_instance_database_never_lends_its_owner(app: Application) {
     assert_eq!(last(&s, action::DATABASE_CREATE)["adopt_owner"], false);
     let fresh = ddb::get_database("shop-next").await.unwrap().unwrap();
     assert_ne!(fresh.password.as_str(), failed.password.as_str());
+}
+
+/// A repair that fails reports the failure on its Operation and leaves the database active and leasable.
+#[laravel::test(app = scripted_app)]
+async fn a_failed_pool_repair_keeps_the_database_active(app: Application) {
+    let s = state(&app).await;
+    let inst = pg_with_instance(&s).await;
+    let body =
+        json!({"slug": "unrepairable", "server": "pg", "instance_id": inst, "test_processes": 1});
+    let done = create(&s, body.clone()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+
+    // The identical request repairs the pool; the node refuses it.
+    let done = create(&s, body).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["input"]["repair"], true, "{done}");
+    assert_eq!(
+        ddb::get_database("unrepairable")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    let (status, lease) = call(
+        &s,
+        Method::POST,
+        "/api/v1/database-connections/unrepairable/test-pool/lease",
+        Some(json!({"holder": "pest-worker-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{lease}");
 }

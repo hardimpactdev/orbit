@@ -45,7 +45,7 @@ sequenceDiagram
       %%> What it does:
       %%> - derives `<db>_test` and `<db>_test_test_1..N` (`test_processes`, default `8`, max `32`; PostgreSQL caps primary name at 50 chars so `_test_test_32` fits 63 chars; MySQL also grants `<test_db>%`)
       %%> - inside the admission transaction, reuses the owner login and encrypted password of an `active` database of the Instance on this server (`adopt_owner: true`); a pending, failed or removing database never lends its owner, or derives `<project_slug>_<instance_name>` (up to 32 chars) and generates a 40-char password
-      %%> - on an identical retry of an active PostgreSQL Instance-owned database (`server`, `instance_id`, `test_processes`, `locale` match), skips row insert and starts a `database.create` repair pass (`adopt_owner: true`, `repair: true`) to create any missing pool databases
+      %%> - on an identical retry of an active PostgreSQL Instance-owned database (`server`, `instance_id`, `test_processes`, `locale` match), skips row insert and starts a `database.create` repair pass (`adopt_owner: true`, `repair: true`) to create any missing pool databases; a failed repair fails the Operation and keeps the database `active`
     end
     Note over G: Derive identity, reserve row and start Operation<br/>database.create · status: pending
     %%> What it does:

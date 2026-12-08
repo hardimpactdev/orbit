@@ -1106,6 +1106,7 @@ async fn create(
                             let run = CreateRun {
                                 adopt_owner: true,
                                 reserved: false,
+                                repair: true,
                             };
                             let res = create_job(s, node, slug, run).await;
                             drop(claim);
@@ -1314,6 +1315,7 @@ async fn create(
             let run = CreateRun {
                 adopt_owner: shared_owner,
                 reserved: true,
+                repair: false,
             };
             let res = create_job(s, node, body.slug, run).await;
             drop(claim);
@@ -1331,6 +1333,9 @@ struct CreateRun {
     /// This run reserved the record (a fresh create, not a retry or repair). A `database.name_conflict` then gives the
     /// record back: the agent refuses a foreign name before it changes anything.
     reserved: bool,
+    /// The run repairs an active database's missing test pool databases. A failed repair leaves the database
+    /// `active`: what was already there still serves.
+    repair: bool,
 }
 
 impl CreateRun {
@@ -1339,6 +1344,7 @@ impl CreateRun {
         Self {
             adopt_owner: flag("adopt_owner"),
             reserved: flag("reserved"),
+            repair: flag("repair"),
         }
     }
 }
@@ -1348,7 +1354,8 @@ impl CreateRun {
 /// recorded test database pool; Valkey creates reconcile the server's ACL file and live users.
 ///
 /// A fresh create refused with `database.name_conflict` deletes its record (Orbit's `releases_reservation`), so a
-/// foreign login or database never stays recorded as Orbit's.
+/// foreign login or database never stays recorded as Orbit's. A failed repair fails its Operation and keeps the
+/// database `active`.
 async fn create_job(state: AppState, node: String, slug: String, run: CreateRun) -> JobResult {
     let adopt_owner = run.adopt_owner;
     let d = load(&slug).await?;
@@ -1399,7 +1406,11 @@ async fn create_job(state: AppState, node: String, slug: String, run: CreateRun)
     {
         return res;
     }
-    let status = if res.is_ok() { "active" } else { "failed" };
+    let status = if res.is_ok() || run.repair {
+        "active"
+    } else {
+        "failed"
+    };
     ddb::set_database_status(d.id, status, Utc::now())
         .await
         .map_err(db_err)?;
