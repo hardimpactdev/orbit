@@ -8,9 +8,6 @@ use serde_json::json;
 
 use super::*;
 
-/// What a command answers: its exit code, `None` for a signal, and its output bytes.
-type Answer = (Option<i32>, Vec<u8>);
-
 /// An observer run before a scripted command answers, to inspect on-disk state while it runs.
 type OnRun = Box<dyn Fn(&[String])>;
 
@@ -39,9 +36,6 @@ struct Fake {
     /// A destination and a file that it becomes a hard link to on the next user lookup, which a primitive makes between
     /// reading its input and changing the destination.
     relink: RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>>,
-    /// What `getent -- <database> <key>` answers, by `<database> <key>`: its exit code and output bytes. A key it does not hold
-    /// exits 2.
-    getent: RefCell<BTreeMap<String, Answer>>,
     /// Whether user and group lookups fail, as with no NSS, and the folders synced.
     lookups_down: std::cell::Cell<bool>,
     synced: RefCell<Vec<std::path::PathBuf>>,
@@ -67,7 +61,6 @@ impl Fake {
             stop: RefCell::default(),
             seal: RefCell::default(),
             relink: RefCell::default(),
-            getent: RefCell::default(),
             lookups_down: std::cell::Cell::default(),
             synced: RefCell::default(),
             own_groups: RefCell::default(),
@@ -349,22 +342,6 @@ impl System for Fake {
 
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
         self.run(seconds, argv)
-    }
-
-    fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
-        self.ran.borrow_mut().push(argv.to_vec());
-        let [program, dashes, database, key] = argv else {
-            return Err("not a getent call".to_owned());
-        };
-        if (program.as_str(), dashes.as_str()) != ("/usr/bin/getent", "--") {
-            return Err("not a fixed getent argv".to_owned());
-        }
-        Ok(self
-            .getent
-            .borrow()
-            .get(&format!("{database} {key}"))
-            .cloned()
-            .unwrap_or((Some(2), Vec::new())))
     }
 
     fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
@@ -664,29 +641,6 @@ fn file_ensure_takes_exactly_one_of_content_and_source_path() {
 }
 
 #[test]
-fn dotenv_ensure_sets_the_last_key_and_appends_a_missing_one() {
-    let fake = Fake::new();
-    fake.write("/app/.env", b"A=1\nAPP_URL=old\nAPP_URL=older\n");
-    let input = json!({"path": "/app/.env", "user": "u", "values": [{"key": "APP_URL", "value": "https://x.test"}, {"key": "NEW", "value": "y"}]});
-    assert_eq!(dotenv_ensure(&fake, &input), Ok(1));
-    assert_eq!(
-        fake.read("/app/.env"),
-        b"A=1\nAPP_URL=old\nAPP_URL=https://x.test\nNEW=y\n"
-    );
-    assert_eq!(
-        fs::metadata(fake.path("/app/.env")).expect("meta").mode() & 0o7777,
-        0o640
-    );
-    assert_eq!(dotenv_ensure(&fake, &input), Ok(0));
-    let missing =
-        json!({"path": "/app/none.env", "user": "u", "values": [{"key": "A", "value": "1"}]});
-    assert_eq!(
-        dotenv_ensure(&fake, &missing).expect_err("missing").code,
-        "dotenv.ensure_failed"
-    );
-}
-
-#[test]
 fn unit_ensure_changes_only_what_differs() {
     let fake = Fake::new();
     let input =
@@ -716,36 +670,6 @@ fn unit_ensure_fails_when_systemd_cannot_be_read() {
         .expect_err("unread")
         .code,
         "unit.ensure_failed"
-    );
-}
-
-#[test]
-fn probe_waits_for_the_expectation_within_its_budget() {
-    let fake = Fake::new();
-    fake.answers
-        .borrow_mut()
-        .push(("/usr/bin/curl", "{\"a.test\"}".to_owned()));
-    let input =
-        json!({"url": "http://127.0.0.1:2019/config/", "budget_ms": 600, "lacks": ["\"a.test\""]});
-    assert_eq!(
-        probe(&fake, &input).expect_err("still served").code,
-        "http.probe_unmet"
-    );
-    assert_eq!(
-        probe(
-            &fake,
-            &json!({"url": "http://127.0.0.1:2019/config/", "budget_ms": 600, "contains": ["a.test"]})
-        ),
-        Ok(Probed { output: None })
-    );
-    assert_eq!(
-        probe(
-            &fake,
-            &json!({"url": "file:///etc/shadow", "budget_ms": 1000})
-        )
-        .expect_err("scheme")
-        .code,
-        "host.input_invalid"
     );
 }
 
@@ -796,29 +720,17 @@ fn file_ensure_never_changes_a_folder_through_a_link_and_a_guard_needs_the_file(
 }
 
 #[test]
-fn dotenv_ensure_refuses_a_key_named_twice() {
-    let fake = Fake::new();
-    fake.write("/app/.env", b"A=1\n");
-    let input = json!({"path": "/app/.env", "user": "u", "values": [{"key": "A", "value": "2"}, {"key": "A", "value": "3"}]});
-    assert_eq!(
-        dotenv_ensure(&fake, &input).expect_err("conflict").code,
-        "host.input_invalid"
-    );
-    assert_eq!(fake.read("/app/.env"), b"A=1\n");
-}
-
-#[test]
 fn probe_passes_the_url_literally_and_refuses_an_answer_after_its_budget() {
     let fake = Fake::new();
     fake.answers
         .borrow_mut()
-        .push(("/usr/bin/curl", "ok".to_owned()));
+        .push(("/usr/bin/curl", "200".to_owned()));
     assert_eq!(
         probe(
             &fake,
-            &json!({"url": "http://127.0.0.1/{a,b}", "budget_ms": 600, "contains": ["ok"]})
+            &json!({"url": "http://127.0.0.1/{a,b}", "budget_ms": 600})
         ),
-        Ok(Probed { output: None })
+        Ok(())
     );
     assert!(fake
         .ran
@@ -832,7 +744,7 @@ fn probe_passes_the_url_literally_and_refuses_an_answer_after_its_budget() {
     assert_eq!(
         probe(
             &late,
-            &json!({"url": "http://127.0.0.1/", "budget_ms": 600, "contains": ["ok"]})
+            &json!({"url": "http://127.0.0.1/", "budget_ms": 600})
         )
         .expect_err("late")
         .code,
@@ -858,10 +770,6 @@ impl System for Late {
 
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
         self.fake.change(seconds, argv)
-    }
-
-    fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
-        self.fake.status(seconds, argv)
     }
 
     fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
@@ -1497,337 +1405,6 @@ const OTHER_USER: u32 = 40_002;
 const TEAM: u32 = 40_003;
 /// A second group of the `other` account.
 const STAFF: u32 = 40_004;
-
-/// An account database as `getent` answers it: an ordinary user, and www-data, whose home is not below /home.
-fn accounts() -> Fake {
-    let fake = Fake::new();
-    for (database, key, line) in [
-        (
-            "passwd",
-            "alice",
-            "alice:x:1000:1000:Alice:/home/alice:/bin/bash",
-        ),
-        (
-            "passwd",
-            "www-data",
-            "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin",
-        ),
-        ("group", "1000", "alice:x:1000:"),
-        ("group", "33", "www-data:x:33:caddy"),
-    ] {
-        fake.answer(database, key, Some(0), format!("{line}\n").as_bytes());
-    }
-    fake
-}
-
-impl Fake {
-    fn answer(&self, database: &str, key: &str, code: Option<i32>, out: &[u8]) {
-        self.getent
-            .borrow_mut()
-            .insert(format!("{database} {key}"), (code, out.to_vec()));
-    }
-}
-
-#[test]
-fn account_read_answers_an_existing_users_ids_primary_group_and_home() {
-    let fake = accounts();
-    let read = account_read(&fake, &json!({"user": "alice"})).expect("read");
-    assert_eq!(
-        read,
-        Account::Present {
-            user: "alice".to_owned(),
-            uid: 1000,
-            gid: 1000,
-            group: "alice".to_owned(),
-            home: "/home/alice".to_owned()
-        }
-    );
-    // The answer holds the ids, the group's name and the home, and nothing else: no password and no shadow data.
-    assert_eq!(
-        serde_json::to_value(&read).expect("json"),
-        json!({"state": "present", "user": "alice", "uid": 1000, "gid": 1000, "group": "alice", "home": "/home/alice"})
-    );
-    // Two fixed getent calls with `--` first; only the checked name and the gid it read are arguments.
-    assert_eq!(
-        *fake.ran.borrow(),
-        [
-            strings(&["/usr/bin/getent", "--", "passwd", "alice"]),
-            strings(&["/usr/bin/getent", "--", "group", "1000"])
-        ]
-    );
-}
-
-#[test]
-fn account_read_answers_the_home_nss_holds() {
-    let fake = accounts();
-    assert_eq!(
-        account_read(&fake, &json!({"user": "www-data"})).expect("read"),
-        Account::Present {
-            user: "www-data".to_owned(),
-            uid: 33,
-            gid: 33,
-            group: "www-data".to_owned(),
-            home: "/var/www".to_owned()
-        }
-    );
-}
-
-#[test]
-fn account_read_answers_absent_only_when_getent_passwd_has_no_such_user() {
-    let fake = accounts();
-    let read = account_read(&fake, &json!({"user": "nobody-here"})).expect("absent");
-    assert_eq!(read, Account::Absent);
-    assert_eq!(
-        serde_json::to_value(read).expect("json"),
-        json!({"state": "absent"})
-    );
-    assert_eq!(
-        *fake.ran.borrow(),
-        [strings(&["/usr/bin/getent", "--", "passwd", "nobody-here"])]
-    );
-}
-
-#[test]
-fn account_read_takes_only_a_user_object() {
-    let fake = accounts();
-    for user in [
-        "",
-        "Alice",
-        "al ice",
-        "../root",
-        "a\0b",
-        "-alice",
-        "--help",
-        "a:b",
-        "a234567890123456789012345678901234",
-    ] {
-        assert_eq!(
-            account_read(&fake, &json!({"user": user}))
-                .expect_err(user)
-                .code,
-            "host.input_invalid",
-            "{user}"
-        );
-    }
-    for input in [
-        json!({"user": "alice", "shadow": true}),
-        json!({}),
-        json!(["www-data"]),
-        json!("www-data"),
-        json!({"user": 33}),
-    ] {
-        assert_eq!(
-            account_read(&fake, &input)
-                .expect_err("not a user object")
-                .code,
-            "host.input_invalid",
-            "{input}"
-        );
-    }
-    assert!(fake.ran.borrow().is_empty(), "a refused input runs nothing");
-}
-
-#[test]
-fn account_read_fails_a_primary_group_nss_cannot_resolve() {
-    let fake = accounts();
-    fake.answer("group", "1000", Some(2), b"");
-    assert_eq!(
-        account_read(&fake, &json!({"user": "alice"}))
-            .expect_err("no primary group")
-            .code,
-        "account.read_failed"
-    );
-}
-
-#[test]
-fn account_read_fails_every_other_getent_answer_and_never_answers_absent() {
-    // 1: a bad argument; 3: enumeration unsupported; 124: the time limit; 127: no getent; None: killed by a signal.
-    for code in [Some(1), Some(3), Some(124), Some(127), None] {
-        let fake = accounts();
-        fake.answer("passwd", "alice", code, b"");
-        assert_eq!(
-            account_read(&fake, &json!({"user": "alice"}))
-                .expect_err("passwd")
-                .code,
-            "account.read_failed",
-            "{code:?}"
-        );
-        let fake = accounts();
-        fake.answer("group", "1000", code, b"");
-        assert_eq!(
-            account_read(&fake, &json!({"user": "alice"}))
-                .expect_err("group")
-                .code,
-            "account.read_failed",
-            "{code:?}"
-        );
-    }
-}
-
-#[test]
-fn account_read_fails_a_line_it_cannot_parse() {
-    for line in [
-        "",
-        "garbage\n",
-        "alice:x:1000:1000:Alice:/home/alice\n",
-        "alice:x:1000:1000:A:/home/alice:/bin/sh:extra\n",
-        "alice:x:-1:1000::/home/alice:/bin/sh\n",
-        "alice:x:1000:abc::/home/alice:/bin/sh\n",
-        ":x:1000:1000::/home/alice:/bin/sh\n",
-        "alice:x:1000:1000::/home/alice:/bin/sh\nalice:x:1001:1001::/home/a:/bin/sh\n",
-    ] {
-        let fake = accounts();
-        fake.answer("passwd", "alice", Some(0), line.as_bytes());
-        assert_eq!(
-            account_read(&fake, &json!({"user": "alice"}))
-                .expect_err(line)
-                .code,
-            "account.read_failed",
-            "{line}"
-        );
-    }
-    for line in [
-        "",
-        "alice\n",
-        "alice:x:1001:\n",
-        ":x:1000:\n",
-        "alice:x:1000\n",
-    ] {
-        let fake = accounts();
-        fake.answer("group", "1000", Some(0), line.as_bytes());
-        assert_eq!(
-            account_read(&fake, &json!({"user": "alice"}))
-                .expect_err(line)
-                .code,
-            "account.read_failed",
-            "{line}"
-        );
-    }
-}
-
-#[test]
-fn account_read_answers_the_canonical_name_nss_resolves() {
-    // A source such as sss or LDAP may resolve an alias or a case-folded name to its canonical account.
-    let fake = accounts();
-    fake.answer(
-        "passwd",
-        "alice-ad",
-        Some(0),
-        b"alice:x:1000:1000:Alice:/home/alice:/bin/bash\n",
-    );
-    let read = account_read(&fake, &json!({"user": "alice-ad"})).expect("read");
-    assert_eq!(
-        read,
-        Account::Present {
-            user: "alice".to_owned(),
-            uid: 1000,
-            gid: 1000,
-            group: "alice".to_owned(),
-            home: "/home/alice".to_owned()
-        }
-    );
-}
-
-#[test]
-fn account_read_fails_bytes_that_are_not_utf8_and_never_changes_them() {
-    let fake = accounts();
-    fake.answer(
-        "passwd",
-        "alice",
-        Some(0),
-        b"alice:x:1000:1000::/home/al\xffice:/bin/sh\n",
-    );
-    assert_eq!(
-        account_read(&fake, &json!({"user": "alice"}))
-            .expect_err("home")
-            .code,
-        "account.read_failed"
-    );
-    let fake = accounts();
-    fake.answer("group", "1000", Some(0), b"al\xe9ice:x:1000:\n");
-    assert_eq!(
-        account_read(&fake, &json!({"user": "alice"}))
-            .expect_err("group")
-            .code,
-        "account.read_failed"
-    );
-    // Valid UTF-8 beyond ASCII passes unchanged.
-    let fake = accounts();
-    fake.answer(
-        "passwd",
-        "alice",
-        Some(0),
-        "alice:x:1000:1000::/home/ali\u{e7}e:/bin/sh\n".as_bytes(),
-    );
-    assert!(
-        matches!(account_read(&fake, &json!({"user": "alice"})).expect("read"), Account::Present { home, .. } if home == "/home/ali\u{e7}e")
-    );
-}
-
-#[test]
-fn the_getent_argv_queries_one_key_also_under_posixly_correct() {
-    // The host's real getent, with and without POSIXLY_CORRECT, which stops option parsing at the first operand.
-    let run = |argv: &[String], posix: bool| {
-        let mut command = std::process::Command::new(&argv[0]);
-        command.args(&argv[1..]).env_remove("POSIXLY_CORRECT");
-        if posix {
-            command.env("POSIXLY_CORRECT", "1");
-        }
-        let output = command.output().expect("getent runs");
-        (
-            output.status.code(),
-            String::from_utf8(output.stdout).expect("utf-8"),
-        )
-    };
-    for posix in [false, true] {
-        let (code, out) = run(&account::getent_argv("passwd", "root"), posix);
-        assert_eq!(code, Some(0), "posix {posix}");
-        assert_eq!(
-            out.lines().collect::<Vec<_>>().len(),
-            1,
-            "posix {posix}: {out}"
-        );
-        assert!(out.starts_with("root:"), "posix {posix}: {out}");
-    }
-    // The argv with `--` after the database reads `--` as a second key under POSIXLY_CORRECT, and exits 2.
-    assert_eq!(
-        run(&strings(&["/usr/bin/getent", "passwd", "--", "root"]), true).0,
-        Some(2)
-    );
-}
-
-#[test]
-fn account_read_repeated_answers_the_same() {
-    let fake = accounts();
-    for user in ["alice", "www-data", "nobody-here"] {
-        let first = account_read(&fake, &json!({"user": user})).expect(user);
-        assert_eq!(
-            account_read(&fake, &json!({"user": user})).expect(user),
-            first,
-            "{user}"
-        );
-    }
-}
-
-#[test]
-fn account_read_reads_the_hosts_own_account_database() {
-    // The Node's system, through the real getent: root's home is /root, not /home/root.
-    let system = NodeSystem::new();
-    assert_eq!(
-        account_read(&system, &json!({"user": "root"})).expect("root"),
-        Account::Present {
-            user: "root".to_owned(),
-            uid: 0,
-            gid: 0,
-            group: "root".to_owned(),
-            home: "/root".to_owned()
-        }
-    );
-    assert_eq!(
-        account_read(&system, &json!({"user": "no-such-user-here"})).expect("absent"),
-        Account::Absent
-    );
-}
 
 /// The bytes of a `content` answer, and the answer's digest and size.
 fn range_of(read: &Read) -> (Vec<u8>, String, u64) {

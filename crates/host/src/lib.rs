@@ -4,15 +4,11 @@
 //! - [`file_ensure`]: one file, folder or link, or its absence, on the node or inside one Incus instance on it.
 //! - [`file_read`]: the digest, type, owner and mode of one path, and one range of a plain file's bytes when asked, read
 //!   only, on the node or inside one Incus instance on it.
-//! - [`account_read`]: the uid, primary group and home of one account, read only through the host's NSS, or from the
-//!   account files of one Incus instance on it.
-//! - [`dotenv_ensure`]: keys of one dotenv file, on the node or inside one local container.
-//! - [`dotenv_edit`]: the same guest editor on bytes the caller holds, with removal of lines Orbit wrote and a report by
-//!   key name; [`dotenv_check`] checks its input.
+//! - [`dotenv_edit`]: the dotenv editor on bytes the caller holds, with removal of lines Orbit wrote and a report by key
+//!   name; [`dotenv_check`] checks its input.
 //! - [`manager_ensure`]: the systemd manager has loaded its unit files.
 //! - [`unit_ensure`]: one unit, enabled and running or stopped.
-//! - [`probe`]: one HTTP answer, read with a bounded wait and a typed expectation, on the node or in the network namespace
-//!   of one Incus instance on it.
+//! - [`probe`]: one HTTP final status, read with a bounded wait and a typed expectation.
 //! - [`package_ensure`]: one Debian package at one exact version, or absent; [`package_read`] reads it.
 //! - [`lock_exclusive`]: an exclusive lock on one lock file that other writers of the same files share.
 //! - [`caddy_publish`]: one Caddyfile over the revision the caller read, validated under a reserved name, then reloaded.
@@ -21,29 +17,21 @@
 //! Every command is fixed here; none comes from the input. File content arrives as a blob the caller handed the
 //! [`NodeSystem`] ([`NodeSystem::blob`]), checked by its SHA-256.
 
-mod account;
 mod at;
 mod dotenv;
 mod egress;
 mod file;
 mod fs;
-mod guest;
 mod lock;
 mod package;
 mod probe;
 mod publish;
 mod read;
-mod statfs;
 mod swap;
 mod unit;
-mod xattr;
 
 #[cfg(test)]
 mod at_tests;
-#[cfg(test)]
-mod dotenv_at_tests;
-#[cfg(test)]
-mod guest_tests;
 #[cfg(test)]
 mod package_tests;
 #[cfg(test)]
@@ -51,11 +39,7 @@ mod probe_curl_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
-mod row2_tests;
-#[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod unit_ensure_at_tests;
 #[cfg(test)]
 mod unit_tests;
 
@@ -67,16 +51,14 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::Deserialize;
 
-pub use account::{account_read, Account};
 pub use dotenv::{
-    dotenv_check, dotenv_edit, dotenv_ensure, Pair as DotenvPair, Report as DotenvReport,
-    Written as DotenvWritten,
+    dotenv_check, dotenv_edit, Pair as DotenvPair, Report as DotenvReport, Written as DotenvWritten,
 };
 pub use egress::{curl_proxy, egress_proxy, plain_proxy};
 pub use file::file_ensure;
 pub use lock::{lock_exclusive, lock_private, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed};
-pub use probe::{body_output, probe, probe_status, Probed, MAX_BODY as PROBE_MAX_BODY};
+pub use probe::{probe, probe_status};
 pub use publish::{
     caddy_publish, caddy_publish_locked, caddy_reload, caddy_reload_locked, caddy_sites_publish,
     caddy_sites_publish_locked, caddy_sites_revision, file_publish, CaddyReload, FileMode,
@@ -84,7 +66,7 @@ pub use publish::{
 };
 pub use read::{file_read, Content, Read};
 pub use swap::{swap_file, Swap};
-pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
+pub use unit::{manager_ensure, unit_ensure};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
@@ -146,21 +128,6 @@ pub trait System {
         } else {
             Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
         }
-    }
-
-    /// Runs a command with a time limit and returns its exit code, `None` when a signal ended it, and its standard output as
-    /// the exact bytes, whatever the code.
-    ///
-    /// # Errors
-    ///
-    /// A message when the command cannot start.
-    fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
-        let output = Command::new(TIMEOUT)
-            .arg(seconds.to_string())
-            .args(argv)
-            .output()
-            .map_err(|error| error.to_string())?;
-        Ok((output.status.code(), output.stdout))
     }
 
     /// Runs a command with a time limit, a clean environment that holds only a fixed `PATH` (no `HOME`, `CURL_HOME` or proxy
@@ -360,33 +327,6 @@ pub trait System {
     /// The system error.
     fn lchown(&self, path: &Path, uid: u32, gid: u32) -> Result<(), String> {
         std::os::unix::fs::lchown(path, Some(uid), Some(gid)).map_err(|error| error.to_string())
-    }
-
-    /// A descriptor's extended attribute, such as its access list; `None` when it has none.
-    ///
-    /// # Errors
-    ///
-    /// The system error.
-    fn xattr(
-        &self,
-        fd: std::os::fd::BorrowedFd<'_>,
-        name: &str,
-    ) -> std::io::Result<Option<Vec<u8>>> {
-        xattr::read_xattr(fd, name)
-    }
-
-    /// Sets a descriptor's extended attribute, or removes it for `None`.
-    ///
-    /// # Errors
-    ///
-    /// The system error.
-    fn set_xattr(
-        &self,
-        fd: std::os::fd::BorrowedFd<'_>,
-        name: &str,
-        value: Option<&[u8]>,
-    ) -> std::io::Result<()> {
-        xattr::write_xattr(fd, name, value)
     }
 
     /// The content an input names by its SHA-256 (`{"blob": {"sha256": "…"}}`).

@@ -1,6 +1,6 @@
 //! `http.probe` with the Node's real `/usr/bin/curl` against a local HTTP server: no `.curlrc` under `HOME` or `CURL_HOME`
-//! configures it, no proxy variable reaches it, it reads no `file://` URL, also not on a redirect, and `--max-filesize`
-//! stops a body above the cap.
+//! configures it, no proxy variable reaches it, it reads no `file://` URL, also not on a redirect, and a body of any size
+//! answers with its status alone.
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::*;
 
@@ -86,10 +86,6 @@ impl System for Haunted {
         self.node.run(seconds, argv)
     }
 
-    fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
-        self.node.status(seconds, argv)
-    }
-
     fn status_input(
         &self,
         seconds: u32,
@@ -133,40 +129,20 @@ fn haunted(trap: &Trap) -> Haunted {
 fn no_curlrc_under_home_or_curl_home_configures_the_probe() {
     let port = serve(ok(b"served"));
     let url = format!("http://127.0.0.1:{port}/");
-    let trap = Trap::new("url = \"file://MARKER\"\n");
-    // The trap works: curl without `-q` reads the `.curlrc` under `HOME` and under `CURL_HOME`, and the file URL in it.
+    // A proxy nothing listens on: a probe that read the `.curlrc` would never reach the server.
+    let trap = Trap::new("proxy = \"http://127.0.0.1:9\"\n");
     for (variable, home) in [("HOME", trap.home()), ("CURL_HOME", trap.curl_home())] {
-        let output = Command::new("/usr/bin/curl")
-            .args(["--silent", &url])
+        let trapped = Command::new("/usr/bin/curl")
+            .args(["--silent", "--fail", &url])
             .env_clear()
             .env(variable, home)
-            .output()
+            .status()
             .expect("curl");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("TRAPPED"),
-            "{variable}: the trap is not read"
-        );
+        assert!(!trapped.success(), "{variable}: the trap is not read");
     }
-    let system = haunted(&trap);
     assert_eq!(
-        probe(
-            &system,
-            &json!({"url": url, "budget_ms": 3000, "contains": ["served"], "lacks": ["TRAPPED"]})
-        ),
-        Ok(Probed { output: None })
-    );
-    assert_eq!(
-        probe(&system, &json!([url, 3000, ["served"]])),
-        Ok(Probed { output: None })
-    );
-    let probed = probe(
-        &system,
-        &json!({"url": url, "budget_ms": 3000, "answer": "body"}),
-    )
-    .expect("served");
-    assert_eq!(
-        serde_json::from_str::<Value>(&probed.output.expect("output")).expect("JSON"),
-        json!({"body": "served"})
+        probe(&haunted(&trap), &json!({"url": url, "budget_ms": 3000})),
+        Ok(())
     );
 }
 
@@ -207,11 +183,8 @@ fn the_probe_environment_holds_only_a_fixed_path() {
         "the trap proxy is used when it reaches curl"
     );
     assert_eq!(
-        probe(
-            &NodeSystem::new(),
-            &json!({"url": url, "budget_ms": 3000, "prefix": "direct"})
-        ),
-        Ok(Probed { output: None })
+        probe(&NodeSystem::new(), &json!({"url": url, "budget_ms": 3000})),
+        Ok(())
     );
 }
 
@@ -219,17 +192,15 @@ fn the_probe_environment_holds_only_a_fixed_path() {
 fn the_probe_reads_no_file_url_and_follows_no_redirect_to_one() {
     let trap = Trap::new("location\n");
     let marker = trap.dir.path().join("marker").display().to_string();
-    for input in [
-        json!({"url": format!("file://{marker}"), "budget_ms": 600}),
-        json!([format!("file://{marker}"), 600]),
-        json!({"url": format!("file://{marker}"), "budget_ms": 600, "answer": "body"}),
-    ] {
-        assert_eq!(
-            probe(&NodeSystem::new(), &input).expect_err("file").code,
-            "host.input_invalid",
-            "{input}"
-        );
-    }
+    assert_eq!(
+        probe(
+            &NodeSystem::new(),
+            &json!({"url": format!("file://{marker}"), "budget_ms": 600})
+        )
+        .expect_err("file")
+        .code,
+        "host.input_invalid"
+    );
     let port = serve(format!("HTTP/1.1 302 Found\r\nLocation: file://{marker}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes());
     let url = format!("http://127.0.0.1:{port}/");
     // curl with the probe's first arguments refuses the redirect to `file://` even when told to follow it.
@@ -246,47 +217,32 @@ fn the_probe_reads_no_file_url_and_follows_no_redirect_to_one() {
         "curl refuses an unsupported protocol"
     );
     assert!(!String::from_utf8_lossy(&followed.stdout).contains("TRAPPED"));
-    // The probe, with a `.curlrc` that would follow redirects: main's shape answers the 302's empty body, a request misses.
-    let system = haunted(&trap);
+    // The probe, with a `.curlrc` that would follow redirects, answers the 302 itself: not a 2xx.
     assert_eq!(
-        probe(
-            &system,
-            &json!({"url": url, "budget_ms": 600, "contains": ["TRAPPED"]})
-        )
-        .expect_err("unread")
-        .code,
+        probe(&haunted(&trap), &json!({"url": url, "budget_ms": 600}))
+            .expect_err("3xx")
+            .code,
         "http.probe_unmet"
     );
     assert_eq!(
-        probe(
-            &system,
-            &json!({"url": url, "budget_ms": 600, "answer": "body"})
-        )
-        .expect_err("3xx")
-        .code,
-        "http.probe_unmet"
+        probe_status(
+            &haunted(&trap),
+            &json!({"url": url, "budget_ms": 600, "status": 302})
+        ),
+        Ok(302)
     );
 }
 
 #[test]
-fn a_status_probe_answers_a_body_above_the_cap_and_a_body_check_stops_at_it() {
+fn a_body_of_any_size_answers_with_its_status_alone() {
     let large = vec![b'x'; crate::MAX_OUTPUT_BYTES + 10 * 1024];
     let port = serve(ok(&large));
     let url = format!("http://127.0.0.1:{port}/");
     for input in [
         json!({"url": url, "budget_ms": 3000, "status": 200}),
-        json!({"url": url, "budget_ms": 3000, "status": "non5xx"}),
-        json!({"url": url, "budget_ms": 3000, "insecure": true}),
+        json!({"url": url, "budget_ms": 3000, "status": "any"}),
+        json!({"url": url, "budget_ms": 3000}),
     ] {
         assert_eq!(probe_status(&NodeSystem::new(), &input), Ok(200), "{input}");
     }
-    assert_eq!(
-        probe(
-            &NodeSystem::new(),
-            &json!({"url": url, "budget_ms": 3000, "status": 200, "contains": ["x"]})
-        )
-        .expect_err("too large")
-        .code,
-        "http.probe_too_large"
-    );
 }

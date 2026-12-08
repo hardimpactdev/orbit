@@ -1,4 +1,4 @@
-//! `file.ensure` and `account.read` with `at`, against a recording system that answers `incus file` as the Incus daemon and
+//! `file.ensure` and `file.read` with `at`, against a recording system that answers `incus file` as the Incus daemon and
 //! its client do on the nested fleet: every call is kept; an entry inside the instance is a file, a folder or a link with its
 //! owner and mode; `pull --archive` into a missing Node folder fails on the client's first local call for the entry's type;
 //! and a folder's owner is set only when the uid is mapped.
@@ -158,10 +158,6 @@ impl System for Incus {
     }
 
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
-        Err(format!("unexpected {argv:?}"))
-    }
-
-    fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         Err(format!("unexpected {argv:?}"))
     }
 
@@ -753,151 +749,6 @@ fn orders_outside_the_shape_are_refused_before_any_call() {
         );
     }
     assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
-}
-
-#[test]
-fn instance_and_project_names_follow_the_incus_rules() {
-    let incus = Incus::new();
-    let read = |project: &str, name: &str| {
-        account_read(
-            &incus,
-            &json!({"user": "agent", "at": {"instance": {"project": project, "name": name}}}),
-        )
-        .map_err(|failure| failure.code)
-    };
-    // The rule Incus 7.0.2 applies: `:`, control characters and DEL are admitted in a project name.
-    for (project, name) in [
-        ("copies", "1ab"),
-        ("copies", &"a".repeat(63)),
-        ("copies", &"9".repeat(21)),
-        (&"p".repeat(64), "copy-1"),
-        ("a.b", "a--b"),
-        ("a@b~c", "A1"),
-        ("1", "x"),
-        ("a:b", "x"),
-        ("a\u{1}b", "x"),
-        ("a\u{7f}b", "x"),
-        ("aéb", "x"),
-    ] {
-        assert_eq!(
-            read(project, name),
-            Err("account.read_failed"),
-            "{project} {name}"
-        );
-    }
-    let calls = incus.calls().len();
-    for (project, name) in [
-        ("copies", "123"),
-        ("copies", "-ab"),
-        ("copies", "ab-"),
-        ("copies", "a.b"),
-        ("copies", "a_b"),
-        ("copies", "aéb"),
-        ("copies", &"a".repeat(64)),
-        ("copies", ""),
-        ("a_b", "x"),
-        ("ab.", "x"),
-        ("-ab", "x"),
-        ("a b", "x"),
-        ("a+b", "x"),
-        ("a/b", "x"),
-        ("a\tb", "x"),
-        ("a\u{a0}b", "x"),
-        ("a\u{2003}b", "x"),
-        ("a$b", "x"),
-        ("a?b", "x"),
-        ("a&b", "x"),
-        ("a\"b", "x"),
-        ("a'b", "x"),
-        ("a`b", "x"),
-        ("a*b", "x"),
-        ("éa", "x"),
-        (&"p".repeat(65), "x"),
-        ("", "x"),
-        // No argument can carry a NUL: refused apart from the naming rule.
-        ("a\0b", "x"),
-    ] {
-        assert_eq!(
-            read(project, name),
-            Err("host.input_invalid"),
-            "{project} {name}"
-        );
-    }
-    assert_eq!(incus.calls().len(), calls);
-}
-
-#[test]
-fn account_read_inside_an_instance_parses_its_own_files_through_incus_file_pull() {
-    let incus = Incus::new();
-    incus.file(
-        "/etc/passwd",
-        b"root:x:0:0:root:/root:/bin/bash\nagent:x:1000:2750:Agent:/home/agent:/bin/bash\n",
-        0,
-        0,
-        0o644,
-    );
-    incus.file("/etc/group", b"root:x:0:\nagent:x:002750:\n", 0, 0, 0o644);
-    let read = |input: Value| {
-        account_read(&incus, &input)
-            .map(|answer| serde_json::to_value(answer).expect("json"))
-            .map_err(|failure| failure.code)
-    };
-    // The group's gid is matched as a number, as NSS reads it.
-    assert_eq!(
-        read(json!({"user": "agent", "at": at()})),
-        Ok(
-            json!({"state": "present", "user": "agent", "uid": 1000, "gid": 2750, "group": "agent", "home": "/home/agent"})
-        )
-    );
-    assert_eq!(
-        incus.calls(),
-        [
-            strings(&[
-                "/usr/bin/incus",
-                "--project",
-                "copies",
-                "file",
-                "pull",
-                "copy-1/etc/passwd",
-                "-"
-            ]),
-            strings(&[
-                "/usr/bin/incus",
-                "--project",
-                "copies",
-                "file",
-                "pull",
-                "copy-1/etc/group",
-                "-"
-            ]),
-        ]
-    );
-    assert_eq!(
-        read(json!({"user": "ghost", "at": at()})),
-        Ok(json!({"state": "absent"}))
-    );
-    // Only an omitted `at` reads the Node: `null` and positional arrays are refused before any lookup.
-    incus.reset();
-    for input in [
-        json!({"user": "agent", "at": null}),
-        json!({"user": "agent", "at": [at()]}),
-        json!({"user": "agent", "at": {"instance": ["copies", "copy-1"]}}),
-        json!(["agent"]),
-    ] {
-        assert_eq!(read(input.clone()), Err("host.input_invalid"), "{input}");
-    }
-    assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
-    // A primary group the instance does not hold, or no account file, is no answer.
-    incus.file("/etc/group", b"root:x:0:\n", 0, 0, 0o644);
-    assert_eq!(
-        read(json!({"user": "agent", "at": at()})),
-        Err("account.read_failed")
-    );
-    incus.entries.borrow_mut().remove("/etc/passwd");
-    assert_eq!(
-        read(json!({"user": "agent", "at": at()})),
-        Err("account.read_failed")
-    );
 }
 
 /// `file.read` of `path` inside the instance, as its wire JSON.

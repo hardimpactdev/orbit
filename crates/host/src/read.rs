@@ -24,7 +24,6 @@ const NOATIME: i32 = 0o1_000_000;
 /// The most bytes one range holds: its base64 (about 43.7 KiB) and the rest of the answer fit one reply.
 const MOST: u32 = 32 * 1024;
 /// With `at`, the most bytes one `incus file pull` may write on the Node: 1 MiB, and one byte more that marks a larger entry.
-/// `dotenv.ensure` with `at` uses the same bound for its guest file.
 pub(crate) const STAGED: u64 = 1024 * 1024 + 1;
 /// `O_DIRECTORY`: the open fails unless the path is a folder.
 const DIRECTORY: i32 = 0o200_000;
@@ -117,13 +116,6 @@ pub enum Read {
         #[serde(skip_serializing_if = "Option::is_none")]
         listing: Option<Listing>,
     },
-    /// With `filesystem: true`: the type of the file system that holds the path, from `fstatfs`, such as `tmpfs`, or the
-    /// magic number in hex for a type without a name here.
-    #[serde(rename = "present")]
-    Filesystem {
-        /// The file system's type.
-        filesystem: String,
-    },
     /// Something is at the path inside an instance (`at`): `file`, `directory` or `symlink`, the entry itself. Only a plain
     /// file has a digest, owner, group and mode, which no `incus file` subcommand reads for a folder or a link.
     #[serde(rename = "present")]
@@ -161,37 +153,19 @@ pub enum Read {
 /// on anything but a plain file: only a path that is not there answers absent.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
-    let (input, range, filesystem, entries) = match &input {
+    let (input, range, entries) = match &input {
         serde_json::Value::Object(fields)
-            if ["content", "filesystem", "entries"]
+            if ["content", "entries"]
                 .iter()
                 .any(|field| fields.contains_key(*field)) =>
         {
             let mut fields = fields.clone();
-            let filesystem = fields.remove("filesystem");
             let range = fields.remove("content");
             let entries = fields.remove("entries");
-            (
-                serde_json::Value::Object(fields),
-                range,
-                filesystem,
-                entries,
-            )
+            (serde_json::Value::Object(fields), range, entries)
         }
-        _ => (input, None, None, None),
+        _ => (input, None, None),
     };
-    // Present at all, `filesystem` is `true`, alone: no range.
-    match filesystem {
-        None => {}
-        Some(serde_json::Value::Bool(true)) if range.is_none() && entries.is_none() => {
-            let input: Input = parse(&input)?;
-            if !crate::bounded(&input.path) {
-                return Err(invalid("path"));
-            }
-            return crate::statfs::filesystem(system, at.as_ref(), &input.path);
-        }
-        Some(_) => return Err(invalid("filesystem: true, without content")),
-    }
     let input: Input = parse(&input)?;
     if !absolute(&input.path) || (entries.is_some() && !crate::bounded(&input.path)) {
         return Err(invalid("path"));

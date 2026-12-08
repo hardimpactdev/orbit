@@ -1,11 +1,6 @@
-//! `at`: one Incus instance on the Node that `file.ensure`, `file.read`, `account.read` and `dotenv.ensure` act inside instead
-//! of the Node. `file.ensure`, `file.read` and `account.read` reach it through `incus file` alone, never `incus exec`, so
-//! nothing in the instance runs: the Incus daemon reads and writes the path itself, with the numeric owner and mode the order
-//! names. `file.read` `filesystem` and `seal_to`, `hostname.ensure`, `file.line.ensure`, `json.ensure`, and the type check,
-//! inode read, owner and rename of `dotenv.ensure` act instead through the verified root of a local container ([`crate::guest`]).
-//!
-//! `systemd.unit.read` and `systemd.unit.restart` with `at` run their fixed `systemctl` calls inside the instance instead,
-//! as root through `incus exec`, after `incus query` has read the instance as running ([`At::exec`], [`At::state`]).
+//! `at`: one Incus instance on the Node that `file.ensure` and `file.read` act inside instead of the Node. They reach it
+//! through `incus file` alone, never `incus exec`, so nothing in the instance runs: the Incus daemon reads and writes the
+//! path itself, with the numeric owner and mode the order names.
 
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
@@ -17,9 +12,6 @@ use serde_json::Value;
 use crate::{invalid, sha256, Failure, System};
 
 const INCUS: &str = "/usr/bin/incus";
-/// What runs a command inside the instance with an empty environment, and the bound it gets there.
-const ENV: &str = "/usr/bin/env";
-const TIMEOUT: &str = "/usr/bin/timeout";
 /// What bounds the bytes one `incus file pull` may write on the Node: the kernel's file size limit of the client.
 const PRLIMIT: &str = "/usr/bin/prlimit";
 /// The time limit of one `incus file` call; a pushed file can be large.
@@ -111,110 +103,7 @@ pub(crate) fn take(input: &Value) -> Result<(Value, Option<At>), Failure> {
     Ok((Value::Object(fields), Some(at)))
 }
 
-/// A time limit as `timeout` reads it: whole seconds and milliseconds.
-pub(crate) fn seconds(limit: std::time::Duration) -> String {
-    let millis = limit.as_millis();
-    format!("{}.{:03}", millis / 1000, millis % 1000)
-}
-
 impl At {
-    /// `incus --project <project> exec --disable-stdin <instance> -- /usr/bin/env -i /usr/bin/timeout <limit> <argv…>`: the
-    /// fixed command runs as root inside the instance, with an empty environment and its own bound. `incus exec` answers the
-    /// command's exit code.
-    pub(crate) fn exec(&self, limit: std::time::Duration, argv: &[String]) -> Vec<String> {
-        let head = [
-            INCUS,
-            "--project",
-            &self.instance.project,
-            "exec",
-            "--disable-stdin",
-            &self.instance.name,
-            "--",
-            ENV,
-            "-i",
-            TIMEOUT,
-        ];
-        head.iter()
-            .map(|part| (*part).to_owned())
-            .chain([seconds(limit)])
-            .chain(argv.iter().cloned())
-            .collect()
-    }
-
-    /// `incus query /1.0/instances/<instance>/state?project=<project>`: `incus query` refuses `--project`, so the project goes
-    /// in the request, percent-encoded. It reads and never starts the instance.
-    pub(crate) fn state(&self) -> Vec<String> {
-        use std::fmt::Write as _;
-        let project = self
-            .instance
-            .project
-            .bytes()
-            .fold(String::new(), |mut text, byte| {
-                if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                    text.push(char::from(byte));
-                } else {
-                    let _ = write!(text, "%{byte:02X}");
-                }
-                text
-            });
-        [
-            INCUS.to_owned(),
-            "query".to_owned(),
-            format!(
-                "/1.0/instances/{}/state?project={project}",
-                self.instance.name
-            ),
-        ]
-        .to_vec()
-    }
-
-    /// `incus query /1.0/instances/<instance>?project=<project>`: the instance itself, with its `type`.
-    pub(crate) fn info(&self) -> Vec<String> {
-        let mut argv = self.state();
-        argv[2] = argv[2].replacen("/state?", "?", 1);
-        argv
-    }
-
-    /// `incus query /1.0`: this host's own Incus server, with its name and whether it is clustered.
-    pub(crate) fn server() -> Vec<String> {
-        [INCUS, "query", "/1.0"]
-            .iter()
-            .map(|part| (*part).to_owned())
-            .collect()
-    }
-
-    /// The instance's name.
-    pub(crate) fn name(&self) -> &str {
-        &self.instance.name
-    }
-
-    /// The cgroup Incus runs the container's payload in: `lxc.payload.<name>`, or `lxc.payload.<project>_<name>` outside the
-    /// `default` project.
-    pub(crate) fn payload(&self) -> String {
-        if self.instance.project == "default" {
-            format!("lxc.payload.{}", self.instance.name)
-        } else {
-            format!(
-                "lxc.payload.{}_{}",
-                self.instance.project, self.instance.name
-            )
-        }
-    }
-
-    /// Whether the state `incus query` answered is a running instance; else why not.
-    pub(crate) fn running(&self, answer: &str) -> Result<(), String> {
-        let state: Value = serde_json::from_str(answer)
-            .map_err(|error| format!("{}: the state does not read: {error}", self.instance.name))?;
-        match state.get("status").and_then(Value::as_str) {
-            Some("Running") => Ok(()),
-            status => Err(format!(
-                "{} is not running: {}",
-                self.instance.name,
-                status.unwrap_or("no status")
-            )),
-        }
-    }
-
     /// Whether the project and instance names are names Incus admits, and can travel as one argument each.
     pub(crate) fn valid(&self) -> bool {
         instance_name(&self.instance.name)
@@ -309,11 +198,6 @@ impl At {
         self.call(system, &["delete", "--force", &self.target(path)], None)
             .map(drop)
             .map_err(|error| format!("{}: {error}", self.instance.name))
-    }
-
-    /// The bytes of the file at `path`, or `None` when nothing is there. A final link is followed, as a reader would.
-    pub(crate) fn pull(&self, system: &impl System, path: &str) -> Result<Option<Vec<u8>>, String> {
-        self.found(self.call(system, &["pull", &self.target(path), "-"], None))
     }
 
     /// What the entry at `path` is, or `None` when nothing is there, and nothing is copied. `incus file pull --archive` keeps
