@@ -12,6 +12,28 @@ use serde_json::{Value, json};
 
 use crate::{AppState, bootstrap::testing::FakeBootstrap, db};
 
+/// The fixture's serving node. Laravel test requests use a loopback socket peer by default.
+pub(crate) const SERVING_NODE: &str = "gateway-host";
+pub(crate) const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
+
+pub(crate) async fn seed_serving() -> laravel::Result<()> {
+    // Fixture data has no corresponding live record event.
+    db::sql(
+        "INSERT INTO nodes (name, host, wireguard_ip, agent, created_at)
+             VALUES (?1, ?2, ?2, 0, ?3) ON CONFLICT (name) DO NOTHING",
+    )?
+    .bind(SERVING_NODE)
+    .bind(SERVING_IP.to_string())
+    .bind(db::ts(Utc::now()))
+    .update()
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn record_serving() {
+    seed_serving().await.unwrap();
+}
+
 /// A well-formed host key pin.
 pub(crate) const FP: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -70,7 +92,7 @@ pub(crate) async fn call(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut req = state.app.request(method, uri).token("t");
+    let mut req = state.app.request(method, uri);
     if let Some(body) = body {
         req = req.json(body);
     }
@@ -91,7 +113,6 @@ pub(crate) async fn call_raw(
     let res = state
         .app
         .request(method, uri)
-        .token("t")
         .header("content-type", "application/json")
         .body(body)
         .await;
@@ -216,13 +237,6 @@ async fn a_refused_transaction_rolls_its_writes_back() {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn requires_token(app: Application) {
-    let state = state(&app).await;
-    let res = state.app.get("/api/v1/gateway/status").await;
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[laravel::test(app = crate::app::testing)]
 async fn gateway_status_counts_nodes(app: Application) {
     let state = state(&app).await;
     call(
@@ -247,7 +261,7 @@ async fn gateway_status_counts_nodes(app: Application) {
     assert_eq!(d["database_ok"], true);
     assert_eq!(d["nats_connected"], false);
     assert!(d["uptime_secs"].is_number());
-    assert_eq!(d["nodes"], json!({"total": 2, "online": 1}));
+    assert_eq!(d["nodes"], json!({"total": 3, "online": 1}));
 }
 
 static GATED: std::sync::LazyLock<std::sync::Arc<FakeBootstrap>> = std::sync::LazyLock::new(|| {
@@ -719,7 +733,9 @@ async fn heartbeat_from_unknown_node_is_ignored(app: Application) {
     let state = state(&app).await;
     heartbeat("ghost").await;
     let (_, list) = call(&state, Method::GET, "/api/v1/nodes", None).await;
-    assert_eq!(list["data"], json!([]));
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["name"], SERVING_NODE);
+    assert!(!state.presence.is_online("ghost"));
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1440,10 +1456,12 @@ async fn node_add_hands_the_nats_seed_to_the_ssh_step_and_keeps_only_its_public_
         .select()
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1);
-    for column in 0..rows[0].len() {
-        let value: Option<String> = rows[0].try_get(column).unwrap_or(None);
-        assert!(!value.unwrap_or_default().contains(&seed[2..]));
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        for column in 0..row.len() {
+            let value: Option<String> = row.try_get(column).unwrap_or(None);
+            assert!(!value.unwrap_or_default().contains(&seed[2..]));
+        }
     }
     assert_operations_hold_none_of(&[&seed, &seed[2..]]).await;
 }
@@ -1524,7 +1542,7 @@ async fn node_liveness_comes_from_the_presence_view(app: Application) {
     assert_eq!(body["data"]["health"], "offline");
     assert_eq!(body["data"]["agent"]["state"], "not_seen");
     let (_, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
-    assert_eq!(body["data"]["nodes"], json!({"total": 2, "online": 1}));
+    assert_eq!(body["data"]["nodes"], json!({"total": 3, "online": 1}));
     assert!(body["data"].get("heartbeat_subscriber").is_none(), "{body}");
 
     // n1's presence ran out: offline since its last put.
@@ -1537,7 +1555,7 @@ async fn node_liveness_comes_from_the_presence_view(app: Application) {
         json!({"state": "offline", "since": last})
     );
     let (_, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
-    assert_eq!(body["data"]["nodes"], json!({"total": 2, "online": 0}));
+    assert_eq!(body["data"]["nodes"], json!({"total": 3, "online": 0}));
 
     // A node that checked in before this Gateway started, and has no presence now, is offline.
     state.presence.forget("n1");
@@ -1810,9 +1828,13 @@ async fn node_add_refuses_every_conflicting_role_pair_before_creating_node_or_op
 #[laravel::test(app = crate::app::testing)]
 async fn node_add_admits_compatible_role_pairs(app: Application) {
     let state = state(&app).await;
-    for (name, roles) in [
-        ("prod-db", vec!["app-prod", "database"]),
-        ("gw-vpn-ws", vec!["gateway", "vpn", "websocket"]),
+    for (name, host, roles) in [
+        ("prod-db", "10.0.0.21", vec!["app-prod", "database"]),
+        (
+            "gw-vpn-ws",
+            "10.0.0.22",
+            vec!["gateway", "vpn", "websocket"],
+        ),
     ] {
         let (status, res) = call(
             &state,
@@ -1820,7 +1842,7 @@ async fn node_add_admits_compatible_role_pairs(app: Application) {
             "/api/v1/nodes",
             Some(json!({
                 "name": name,
-                "host": "10.0.0.21",
+                "host": host,
                 "ssh_host_fingerprint": FP,
                 "roles": roles,
             })),
@@ -3410,6 +3432,7 @@ fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
 
     laravel::testing::__run(app1.scope(async || {
         crate::app::migrate().await.unwrap();
+        seed_serving().await.unwrap();
         let state = state(&app1).await;
 
         let (status, op) = call(
@@ -3946,6 +3969,7 @@ fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
     // 1. hub-1 fails node:add on heartbeat timeout: key revoked, vpn role failed.
     laravel::testing::__run(app1.scope(async || {
         crate::app::migrate().await.unwrap();
+        seed_serving().await.unwrap();
         let state = state(&app1).await;
         let (status, op) = call(
             &state,

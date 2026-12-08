@@ -14,7 +14,10 @@ use serde_json::json;
 
 use super::{
     ApiError, ApiResult, accepted,
-    nodes::{check_role, claim_node_operation, ensure_no_running_node_operation},
+    nodes::{
+        check_managed_node_eligible, check_role, claim_node_operation,
+        ensure_no_running_node_operation,
+    },
     optional_json,
 };
 use crate::{
@@ -51,6 +54,7 @@ struct ManyBody {
 
 /// Validates any requested role scope for `node` (before taking the per-node lock).
 fn validate_scope(node: &db::Node, scope: Option<&[String]>) -> ApiResult<()> {
+    check_managed_node_eligible(node, "Converging requires a managed Linux Node.")?;
     if let Some(scope) = scope {
         for role in scope {
             check_role(role)?;
@@ -165,7 +169,7 @@ async fn many_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Respo
     let b: ManyBody = optional_json(&bytes)?;
     let all = db::list_nodes(None, i64::MAX as usize).await?;
     let chosen: Vec<&db::Node> = match &b.nodes {
-        None => all.iter().collect(),
+        None => all.iter().filter(|n| n.agent).collect(),
         Some(names) => {
             let mut chosen = Vec::new();
             for name in names {
@@ -479,7 +483,13 @@ mod tests {
             let state = state.clone();
             async move {
                 let (_, list) = call(&state, Method::GET, "/api/v1/nodes", None).await;
-                list["data"][0]["health"].clone()
+                list["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|node| node["name"] == "n1")
+                    .unwrap()["health"]
+                    .clone()
             }
         };
         // No report yet: nothing can be checked.

@@ -1,7 +1,6 @@
 //! `activity:list` and `activity:show`: the Activity rows [`super::audit`] records, newest first. Ported from the old
 //! Rust Gateway's `activity_list.rs` and `activity_http.rs` (ActivitiesController, ListActivitiesAction,
-//! ActivityData), with bearer-token auth in place of the WireGuard peer and node access checks, and Omega's
-//! envelope, cursor pagination and node names.
+//! ActivityData), with the Gateway’s envelope, cursor pagination and node names.
 
 use axum::Json;
 use axum::extract::{Path, Query, rejection::QueryRejection};
@@ -366,7 +365,6 @@ mod tests {
         let mut request = s
             .app
             .request(Method::POST, "/api/v1/processes")
-            .token("t")
             .header("X-Orbit-Request-Id", "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81")
             .json(json!({
                 "target_type": "node", "target_id": "n1", "name": "web", "runtime": "systemd",
@@ -405,10 +403,10 @@ mod tests {
     #[laravel::test(app = crate::app::testing)]
     async fn refused_calls_are_recorded_and_bad_filters_refused(app: Application) {
         let s = state(&app).await;
-        let response = s.app.request(Method::GET, "/api/v1/nodes").await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = s.app.get("/api/v1/nodes").with_ip([10, 44, 0, 99]).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let body = activities(&s, "?status=failed").await;
-        assert_eq!(body["data"][0]["error_code"], "unauthorized");
+        assert_eq!(body["data"][0]["error_code"], "peer.identity_unknown");
         assert_eq!(body["data"][0]["command"], "node:list");
 
         for bad in [
@@ -469,7 +467,6 @@ mod tests {
                 let res = s
                     .app
                     .request(Method::POST, "/mcp")
-                    .token("t")
                     .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                         "params": {"name": name, "arguments": arguments}}))
                     .await;

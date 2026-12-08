@@ -290,7 +290,7 @@ async fn install_checks_its_input(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn the_family_needs_the_bearer_token_except_browser_and_webhook_routes(app: Application) {
+async fn the_family_requires_peer_identity_except_browser_and_webhook_routes(app: Application) {
     let s = state(&app).await;
     for (method, uri) in [
         (Method::GET, "/api/v1/github/app"),
@@ -299,8 +299,8 @@ async fn the_family_needs_the_bearer_token_except_browser_and_webhook_routes(app
         (Method::POST, "/api/v1/github/app/adopt"),
         (Method::DELETE, "/api/v1/github/app"),
     ] {
-        let res = s.app.request(method, uri).await;
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        let res = s.app.request(method, uri).with_ip([10, 44, 0, 99]).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri}");
     }
     let res = s.app.get("/api/v1/github/app/register?state=x").await;
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -610,7 +610,6 @@ async fn mcp(s: &TestState, method: &str, params: Value) -> Value {
     let res = s
         .app
         .request(Method::POST, "/mcp")
-        .token("t")
         .json(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .await;
     serde_json::from_str(&res.text()).unwrap()

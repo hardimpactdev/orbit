@@ -645,6 +645,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             "10.0.0.10",
             &["app-dev".into()],
             &initial,
+            None,
             now,
         )
         .await

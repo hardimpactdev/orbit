@@ -32,7 +32,6 @@ async fn mcp(s: &TestState, method: &str, params: Value) -> Value {
     let res = s
         .app
         .request(Method::POST, "/mcp")
-        .token("t")
         .json(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .await;
     serde_json::from_str(&res.text()).unwrap()
@@ -188,9 +187,9 @@ async fn a_disabled_extensions_routes_refuse_and_stay_registered(app: Applicatio
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn an_extensions_routes_still_need_the_token(app: Application) {
-    let res = app.request(Method::GET, "/api/v1/probe").await;
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+async fn an_extensions_routes_require_a_known_peer(app: Application) {
+    let res = app.get("/api/v1/probe").with_ip([10, 44, 0, 99]).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -243,8 +242,12 @@ async fn mcp_answers_initialize_unknown_tools_and_methods(app: Application) {
     assert_eq!(reply["error"]["code"], -32602);
     let reply = mcp(&s, "nope", json!({})).await;
     assert_eq!(reply["error"]["code"], -32601);
-    let res = app.request(Method::POST, "/mcp").json(json!({})).await;
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let res = app
+        .post("/mcp")
+        .with_ip([10, 44, 0, 99])
+        .json(json!({}))
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -430,52 +433,48 @@ async fn probe_destroy_hook_runs_while_disabled_and_rolls_back_its_own_writes(ap
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn probe_http_and_mcp_get_the_same_authenticated_caller_and_refusal_details(
-    app: Application,
-) {
+async fn probe_http_and_mcp_get_the_same_authenticated_caller(app: Application) {
     let s = state(&app).await;
     assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
-    crate::db::insert_node("operator", "10.1.2.3", &[], chrono::Utc::now())
+    let now = chrono::Utc::now();
+    crate::db::insert_node("operator", "ssh.example.com", &[], now)
+        .await
+        .unwrap();
+    crate::db::access::set_address("operator", Some("10.1.2.3"))
+        .await
+        .unwrap();
+    crate::db::access::add_grant("operator", crate::api::tests::SERVING_NODE, now)
         .await
         .unwrap();
 
-    for ip in [[10, 1, 2, 3], [10, 1, 2, 4]] {
-        let response = app
-            .request(Method::GET, "/api/v1/probe/caller")
-            .token("t")
-            .with_ip(ip)
-            .await;
-        let http: Value = serde_json::from_str(&response.text()).unwrap();
-        let reply = app
-            .request(Method::POST, "/mcp")
-            .token("t")
-            .with_ip(ip)
-            .json(json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": "probe-caller"},
-            }))
-            .await;
-        let reply: Value = serde_json::from_str(&reply.text()).unwrap();
-        let result = &reply["result"];
-        let mcp: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        if ip == [10, 1, 2, 3] {
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(http["data"], json!({"node": "operator", "online": false}));
-            assert_eq!(mcp, http);
-            assert_eq!(result["isError"], false);
-        } else {
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            assert_eq!(code(&http), "probe.caller_unknown");
-            assert_eq!(
-                http["error"]["details"],
-                json!({"identity": "unidentified"})
-            );
-            assert_eq!(mcp["error"], http["error"]);
-            assert_eq!(mcp["status"], 403);
-            assert_eq!(result["isError"], true);
-        }
-    }
+    let rpc = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "probe-caller"},
+    });
+    let response = app.get("/api/v1/probe/caller").with_ip([10, 1, 2, 3]).await;
+    assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
+    let http: Value = serde_json::from_str(&response.text()).unwrap();
+    assert_eq!(http["data"], json!({"node": "operator", "online": false}));
+
+    let reply = app
+        .post("/mcp")
+        .with_ip([10, 1, 2, 3])
+        .json(rpc.clone())
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK, "{}", reply.text());
+    let reply: Value = serde_json::from_str(&reply.text()).unwrap();
+    assert_eq!(reply["result"]["isError"], false);
+    let mcp: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp, http);
+
+    let http = app.get("/api/v1/probe/caller").with_ip([10, 1, 2, 4]).await;
+    let mcp = app.post("/mcp").with_ip([10, 1, 2, 4]).json(rpc).await;
+    assert_eq!(http.status(), StatusCode::FORBIDDEN);
+    assert_eq!(mcp.status(), StatusCode::FORBIDDEN);
+    let error: Value = serde_json::from_str(&http.text()).unwrap();
+    assert_eq!(code(&error), "peer.identity_unknown");
+    assert_eq!(mcp.text(), http.text());
 }
 
 #[laravel::test(app = crate::app::testing)]

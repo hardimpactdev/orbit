@@ -69,6 +69,7 @@ async fn fleet(agent: &Agent) -> i64 {
     let now = Utc::now();
     for (node, host) in [("sabre", "10.44.0.10"), ("shark", "10.44.0.11")] {
         db::insert_node(node, host, &[], now).await.unwrap();
+        db::access::set_address(node, Some(host)).await.unwrap();
         db::set_role(node, "app-dev", "active", now).await.unwrap();
         db::record_seal_key(node, &agent.seal_key(node))
             .await
@@ -77,6 +78,9 @@ async fn fleet(agent: &Agent) -> i64 {
             .await
             .unwrap();
     }
+    db::access::add_grant("sabre", crate::api::tests::SERVING_NODE, now)
+        .await
+        .unwrap();
     let id = crate::api::instances::tests::instance_on(
         "sabre",
         "shop",
@@ -93,12 +97,7 @@ async fn fleet(agent: &Agent) -> i64 {
 }
 
 async fn get(s: &TestState, from: IpAddr) -> (StatusCode, Value, Option<String>) {
-    let res = s
-        .app
-        .request(Method::GET, SESSION)
-        .token("t")
-        .with_ip(from)
-        .await;
+    let res = s.app.request(Method::GET, SESSION).with_ip(from).await;
     let cache = res
         .headers()
         .get(header::CACHE_CONTROL)
@@ -169,7 +168,6 @@ fn only_a_known_node_with_access_reads_a_held_session() {
         let res = s
             .app
             .request(Method::GET, "/api/v1/conn/environments/env-9/session")
-            .token("t")
             .with_ip(SABRE)
             .await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);

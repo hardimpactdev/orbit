@@ -46,6 +46,8 @@ pub enum ResourceKind {
     Capacity,
     /// One caller's idempotency key while its request is admitted.
     IdempotencyKey,
+    /// A node access edge through its transaction and any post-commit revoke.
+    NodeAccess,
     /// A websocket registry mutation and its KV publication.
     WebsocketRegistry,
     /// A claim scoped to an extension-owned resource.

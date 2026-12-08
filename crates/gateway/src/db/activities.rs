@@ -33,6 +33,8 @@ pub struct NewActivity {
     pub http_status: u16,
     pub error_code: Option<String>,
     pub message: Option<String>,
+    /// The node the caller's WireGuard address belongs to, if any.
+    pub caller_node: Option<String>,
     pub caller_ip: Option<String>,
     pub target_node: Option<String>,
     pub target_type: Option<String>,
@@ -126,8 +128,8 @@ pub async fn read_sampled(
 pub async fn insert(a: &NewActivity) -> Result<i64> {
     let id = sql(
         "INSERT INTO activities (request_id, command, method, path, status, http_status, error_code, message,
-             caller_ip, target_node, target_type, target_id, operation_id, duration_ms, properties, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) RETURNING id",
+             caller_ip, target_node, target_type, target_id, operation_id, duration_ms, properties, created_at, caller_node)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) RETURNING id",
     )?
     .bind(&a.request_id)
     .bind(&a.command)
@@ -145,6 +147,7 @@ pub async fn insert(a: &NewActivity) -> Result<i64> {
     .bind(a.duration_ms)
     .bind(a.properties.to_string())
     .bind(ts(a.created_at))
+    .bind(&a.caller_node)
     .scalar::<i64>()
     .await?
     .ok_or_else(|| laravel::Error::msg("INSERT RETURNING gave no id"))?;

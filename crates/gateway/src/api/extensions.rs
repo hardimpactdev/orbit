@@ -5,17 +5,12 @@
 //! routes sit behind [`RequireEnabledExtension`], which refuses them with 409 `extension.disabled` while the switch is
 //! off. The Gateway is the only gate: node agents run what the Gateway sends them and never read a switch.
 
-use std::net::SocketAddr;
-
-use axum::{
-    extract::{ConnectInfo, Path},
-    http::StatusCode,
-};
+use axum::{extract::Path, http::StatusCode};
 use laravel::{
     http::{Middleware, Next, Request, Response},
     routing::Router,
 };
-use orbit_extension::{Caller, Extension, SwitchError};
+use orbit_extension::{Extension, SwitchError};
 use serde_json::{Value, json};
 
 use super::{ApiError, ApiResult, data, transaction};
@@ -39,21 +34,9 @@ pub fn routes(route: &mut Router) {
 struct RequireEnabledExtension(&'static str);
 
 impl Middleware for RequireEnabledExtension {
-    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         Ok(match db::extensions::is_enabled(self.0).await {
-            Ok(true) => {
-                let identity = match request.extension::<ConnectInfo<SocketAddr>>() {
-                    Some(ConnectInfo(peer)) => crate::extension_host::caller(peer.ip()).await,
-                    None => Ok(Caller::Unidentified),
-                };
-                match identity {
-                    Ok(caller) => {
-                        request.extensions_mut().insert(caller);
-                        next.run(request).await
-                    }
-                    Err(err) => laravel::http::IntoResponse::into_response(err),
-                }
-            }
+            Ok(true) => next.run(request).await,
             Ok(false) => laravel::http::IntoResponse::into_response(disabled(self.0)),
             Err(err) => laravel::http::IntoResponse::into_response(ApiError::from(err)),
         })

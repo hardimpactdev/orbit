@@ -14,6 +14,9 @@ use laravel::http::middleware::{
 
 use crate::{AppState, Config, api, operations, presence};
 
+#[path = "../database/migrations/2026_12_07_000000_schema.rs"]
+mod schema_migration;
+
 /// The encryption settings, the only variables laravel-rust reads from the process. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
 /// values, so everything else is configured here from `ORBIT_*`.
@@ -49,6 +52,10 @@ pub(crate) fn sqlite(path: &str) -> ConnectionConfig {
     .max_connections(1)
 }
 
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Laravel registers the migration in a private module and startup reuses it for databases that already recorded it"
+)]
 fn migrations() -> laravel::db::Migrations {
     let mut migrations = laravel::db::migrations!("database/migrations");
     migrations.add(crate::extensions::registry().migrations());
@@ -112,7 +119,7 @@ pub(crate) fn check_key() -> laravel::Result<()> {
         .map_err(|err| laravel::Error::msg(format!("APP_KEY: {err}")))
 }
 
-/// Runs the migrations the database has not seen, as the Gateway does when it starts.
+/// Applies the Gateway schema before the serving application starts.
 pub(crate) async fn migrate() -> laravel::Result<()> {
     let migrations = migrations();
     let migrator = laravel_database::db::migrations::Migrator {
@@ -122,7 +129,8 @@ pub(crate) async fn migrate() -> laravel::Result<()> {
     migrator
         .migrate(|name| tracing::info!(migration = name, "applying migration"))
         .await?;
-    Ok(())
+    // The core migration may already be recorded even when an extension migration just ran.
+    crate::db::transaction(async |tx| schema_migration::migrate(tx).await).await
 }
 
 /// The application without the serving parts, for a one-off command on the Gateway's database
@@ -146,6 +154,7 @@ pub fn serve(config: Config) -> ApplicationBuilder {
     );
     let listen = config.listen.clone();
     let database = sqlite(&config.db_path);
+    let serving = config.serving.clone();
     let config = Arc::new(config);
     configure(&listen, env, database)
         .with_services(move |services| {
@@ -158,7 +167,7 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
             });
         })
-        .booted(async |app| {
+        .booted(async move |app| {
             check_key()?;
             migrate().await?;
             let rotated = crate::db::secrets::reencrypt().await?;
@@ -167,6 +176,9 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                     values = rotated,
                     "encrypted secrets again with the current APP_KEY"
                 );
+            }
+            if let Some(serving) = &serving {
+                crate::access::record_serving(serving).await?;
             }
             let state = app.resolve::<AppState>().await?;
             let callout = (*state).clone();
@@ -291,6 +303,7 @@ pub fn testing_with(change: fn(&mut AppState)) -> Application {
     .refresh_database()
     .with_services(move |services| {
         services.singleton(move |_| async move {
+            api::tests::seed_serving().await?;
             let mut state = AppState::offline().await;
             change(&mut state);
             Ok(state)
@@ -352,6 +365,7 @@ pub fn testing_on_changed(
             let bootstrap = Arc::clone(&bootstrap);
             let path = file.clone();
             async move {
+                api::tests::seed_serving().await?;
                 let mut state = AppState::offline().await;
                 state.bus = Arc::new(
                     crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
@@ -490,10 +504,26 @@ mod tests {
         ("record_route_updated", "AFTER UPDATE ON routes"),
     ];
 
+    async fn remove_access_schema() {
+        for statement in [
+            "DROP TABLE node_access",
+            "DROP INDEX nodes_wireguard_ip",
+            "ALTER TABLE nodes DROP COLUMN wireguard_ip",
+            "ALTER TABLE nodes DROP COLUMN agent",
+        ] {
+            crate::db::sql(statement)
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+        }
+    }
+
     /// As the earlier chain left a database: its extra columns (dev-server bookkeeping too), its record event outbox and
     /// triggers, its tables for running Operations' secrets and plans and for Caddy adoptions, no Fleet Root CA tables,
     /// and its migration records in place of the schema's.
     async fn as_the_earlier_chain_left_it(names: &[&str]) {
+        remove_access_schema().await;
         let mut statements = vec![
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
@@ -602,6 +632,72 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(nodes, 1);
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn upgrading_the_previous_schema_assigns_only_unique_ipv4_hosts() {
+        let (dir, app) = scratch("wireguard-upgrade");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db;
+            migrate().await.unwrap();
+            let fresh = schema().await;
+            remove_access_schema().await;
+            // An extension can add a pending migration while the core record is already present.
+            db::sql("DROP TABLE probe_project_settings")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("DELETE FROM migrations WHERE migration = '2026_12_08_990000_probe_project_settings'")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql(
+                "INSERT INTO nodes (name, host, created_at) VALUES
+                ('unique', '10.44.0.1', '2026-12-07T00:00:00Z'),
+                ('duplicate-a', '10.44.0.2', '2026-12-07T00:00:00Z'),
+                ('duplicate-b', '10.44.0.2', '2026-12-07T00:00:00Z'),
+                ('hostname', 'ssh.example.org', '2026-12-07T00:00:00Z'),
+                ('malformed', '10.44.300.2', '2026-12-07T00:00:00Z'),
+                ('unspecified', '0.0.0.0', '2026-12-07T00:00:00Z')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+            for (name, address) in [
+                ("unique", Some("10.44.0.1")),
+                ("duplicate-a", None),
+                ("duplicate-b", None),
+                ("hostname", None),
+                ("malformed", None),
+                ("unspecified", None),
+            ] {
+                let node = db::get_node(name).await.unwrap().unwrap();
+                assert!(node.agent, "{name}");
+                assert_eq!(node.wireguard_ip.as_deref(), address, "{name}");
+            }
+            let batch = db::sql(
+                "SELECT batch FROM migrations WHERE migration = '2026_12_07_000000_schema'",
+            )
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap();
+            assert_eq!(batch, Some(42));
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

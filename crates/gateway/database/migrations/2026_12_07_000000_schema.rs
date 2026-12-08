@@ -4,7 +4,11 @@
 //! this migration takes the database as it is: it drops what the schema no longer has and forgets the earlier
 //! migrations' records. A database that ran only some of them is refused, since its schema is incomplete.
 
+use std::net::Ipv4Addr;
+
 use laravel::db::AnyTransaction;
+
+const NAME: &str = "2026_12_07_000000_schema";
 
 /// The earlier migration chain, which built this same schema step by step.
 const EARLIER: &[&str] = &[
@@ -647,15 +651,64 @@ const SCHEMA: &[&str] = &[
 ];
 
 pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
-    if adopt(tx).await? {
+    let recorded = tx
+        .query("SELECT 1 FROM migrations WHERE migration = ?1")
+        .bind(NAME)
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if !recorded && !adopt(tx).await? {
+        for statement in SCHEMA.iter().chain(ADDED) {
+            tx.query(*statement).statement().await?;
+        }
+        tx.query("INSERT INTO websocket_registry VALUES (1, lower(hex(randomblob(16))), 1)")
+            .statement()
+            .await?;
+    }
+    ensure_node_access(tx).await
+}
+
+async fn ensure_node_access(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    // All access schema changes and the backfill commit together. This column marks completion.
+    let installed = tx
+        .query("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'wireguard_ip'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if installed {
         return Ok(());
     }
-    for statement in SCHEMA.iter().chain(ADDED) {
-        tx.query(*statement).statement().await?;
+    for statement in [
+        "ALTER TABLE nodes ADD COLUMN wireguard_ip TEXT",
+        "ALTER TABLE nodes ADD COLUMN agent INTEGER NOT NULL DEFAULT 1",
+        "CREATE UNIQUE INDEX nodes_wireguard_ip ON nodes (wireguard_ip)",
+        "CREATE TABLE node_access (
+            consumer TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE ON UPDATE CASCADE,
+            serving TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE ON UPDATE CASCADE,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (consumer, serving)
+        )",
+        "CREATE INDEX node_access_serving ON node_access (serving)",
+    ] {
+        tx.query(statement).statement().await?;
     }
-    tx.query("INSERT INTO websocket_registry VALUES (1, lower(hex(randomblob(16))), 1)")
-        .statement()
+    // Existing nodes enrolled over WireGuard used the address as their SSH host. Shared,
+    // non-IPv4 and unspecified hosts do not establish an identity.
+    let rows = tx
+        .query("SELECT host FROM nodes GROUP BY host HAVING count(*) = 1")
+        .select()
         .await?;
+    for row in rows {
+        let host: String = row.try_get(0)?;
+        if let Ok(ip) = host.parse::<Ipv4Addr>()
+            && !ip.is_unspecified()
+        {
+            tx.query("UPDATE nodes SET wireguard_ip = ?1 WHERE host = ?1")
+                .bind(&host)
+                .statement()
+                .await?;
+        }
+    }
     Ok(())
 }
 
@@ -671,7 +724,9 @@ async fn adopt(tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
     }
     let earlier = serde_json::to_string(EARLIER).map_err(|e| laravel::Error::msg(e.to_string()))?;
     let ran: Option<i64> = tx
-        .query("SELECT COUNT(*) FROM migrations WHERE migration IN (SELECT value FROM json_each(?1))")
+        .query(
+            "SELECT COUNT(*) FROM migrations WHERE migration IN (SELECT value FROM json_each(?1))",
+        )
         .bind(&earlier)
         .scalar()
         .await?;

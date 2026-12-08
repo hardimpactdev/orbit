@@ -476,7 +476,6 @@ mod tests {
         let res = s
             .app
             .request(Method::POST, "/mcp")
-            .token("t")
             .json(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
             .await;
         assert!(res.header("x-orbit-request-id").is_some());

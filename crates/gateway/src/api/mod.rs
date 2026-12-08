@@ -12,6 +12,7 @@ pub(crate) mod github;
 mod github_token;
 pub(crate) mod idempotency;
 pub(crate) mod instances;
+mod node_access;
 mod node_settings;
 pub(crate) mod nodes;
 pub(crate) mod operations;
@@ -28,6 +29,8 @@ pub(crate) mod websockets;
 mod conn_tests;
 #[cfg(test)]
 mod idempotency_tests;
+#[cfg(test)]
+mod node_access_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
@@ -50,16 +53,16 @@ use serde_json::json;
 
 use crate::AppState;
 
-/// Registers `/health` and every family's routes under `/api/v1`, behind the bearer token, and the GitHub App's
-/// browser and webhook routes without it.
+/// Registers `/health`, the peer-authenticated API and MCP, and the GitHub App callbacks.
 pub fn routes(route: &mut Router) {
     route.get("/health", async || Json(json!({"status": "ok"})));
-    // Opened by the operator's browser and by GitHub, which carry no bearer token.
+    // The GitHub callbacks verify their own state or webhook signature.
     route.prefix("/api/v1").group(github::public_routes);
     route
         .prefix("/api/v1")
+        .middleware(identify_caller)
         .middleware(audit::record_activity)
-        .middleware(require_token)
+        .middleware(admit_caller)
         .middleware(idempotency::handle)
         .group(|route| {
             activity::routes(route);
@@ -68,6 +71,7 @@ pub fn routes(route: &mut Router) {
             github::routes(route);
             github_token::routes(route);
             nodes::routes(route);
+            node_access::routes(route);
             node_settings::routes(route);
             firewall_rules::routes(route);
             conn::routes(route);
@@ -84,29 +88,108 @@ pub fn routes(route: &mut Router) {
             tools::routes(route);
             extensions::routes(route);
         });
-    route.middleware(require_token).group(crate::mcp::routes);
+    route
+        .middleware(identify_caller)
+        .middleware(admit_caller)
+        .group(crate::mcp::routes);
+}
+
+/// Resolves only the socket peer. Forwarded client headers are outside the identity boundary.
+#[middleware]
+async fn identify_caller(mut request: Request, next: Next) -> laravel::http::Response {
+    let peer = request
+        .extension::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    if let Some(peer) = peer {
+        match crate::access::caller(peer).await {
+            Ok(Some(caller)) => {
+                request
+                    .extensions_mut()
+                    .insert(orbit_extension::Caller::from(&caller));
+                request.extensions_mut().insert(caller);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return laravel::http::Response::from_http(ApiError::from(err).into_response());
+            }
+        }
+    }
+    next.run(request).await
 }
 
 #[middleware]
-async fn require_token(
+async fn admit_caller(
     state: Inject<AppState>,
     request: Request,
     next: Next,
 ) -> laravel::http::Response {
-    let given = request
-        .header(header::AUTHORIZATION.as_str())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    match given {
-        Some(token) if constant_time_eq(token.as_bytes(), state.token.as_bytes()) => {
-            next.run(request).await
-        }
-        _ => laravel::http::IntoResponse::into_response(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or invalid bearer token",
-        )),
+    match authorize_caller(&state, &request).await {
+        Ok(()) => next.run(request).await,
+        Err(err) => laravel::http::Response::from_http(err.into_response()),
     }
 }
+
+async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> {
+    use crate::access::{self, Caller};
+
+    let caller = request.extension::<Caller>().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "peer.identity_unknown",
+            "Active WireGuard peer identity required.",
+        )
+    })?;
+    // Even a simple cross-origin browser request can change records. Refuse it before dispatch.
+    if !browser_origin_allowed(request) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "peer.origin_forbidden",
+            "Cross-origin browser requests are forbidden.",
+        ));
+    }
+    let scope = request
+        .current_route()
+        .map_or(access::Scope::Gateway, |route| {
+            access::scope(request.method(), route.uri(), route.params())
+        });
+    access::admit(state, &caller.node, &scope)
+        .await?
+        .map_err(|refused| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "node_access.required",
+                "Node access is required.",
+            )
+            .with_details(json!({
+                "consumer_node": {"name": caller.node},
+                "serving_node": refused.serving.map(|name| json!({"name": name})),
+            }))
+        })
+}
+
+fn browser_origin_allowed(request: &Request) -> bool {
+    if request.headers().contains_key("sec-fetch-site")
+        && !matches!(
+            request.header("sec-fetch-site"),
+            Some("same-origin" | "none")
+        )
+    {
+        return false;
+    }
+    if !request.headers().contains_key(header::ORIGIN) {
+        return true;
+    }
+    let scheme = request.uri().scheme_str().unwrap_or("http");
+    let host = request
+        .header(header::HOST)
+        .or_else(|| request.uri().authority().map(|value| value.as_str()));
+    match (request.header(header::ORIGIN), host) {
+        (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(&format!("{scheme}://{host}")),
+        _ => false,
+    }
+}
+
+pub(crate) use nodes::valid_name as valid_node_name;
 
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0

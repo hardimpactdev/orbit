@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
 use data_encoding::HEXLOWER;
 use futures::StreamExt as _;
@@ -374,16 +374,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     HEXLOWER.encode(&Sha256::digest(bytes))
 }
 
-/// Caller scope derived from the authenticated bearer token, hashed so no token is ever stored.
-pub(crate) fn caller_scope(headers: &HeaderMap) -> String {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or_default();
-    sha256_hex(token.as_bytes())
-}
-
 /// Decodes JSON while rejecting duplicate top-level keys (ported from Orbit's `decode_unique_json`).
 fn decode_unique_json(content: &[u8]) -> Option<Value> {
     use serde::de::{Deserializer, MapAccess, Visitor};
@@ -642,7 +632,15 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
         Err(err) => return err.into_response(),
     };
 
-    let caller = caller_scope(http.headers());
+    let Some(caller) = http.extensions().get::<crate::access::Caller>() else {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "peer.identity_unknown",
+            "Active WireGuard peer identity required.",
+        )
+        .into_response();
+    };
+    let caller = caller.idempotency_scope.clone();
     let target: BTreeMap<String, String> = route.1.into_iter().collect();
     let query = sorted_query(http.uri().query());
 

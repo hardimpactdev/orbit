@@ -1,5 +1,6 @@
 //! The Orbit Gateway: HTTP API, MCP, SQLite state and auth. Runs on the gateway node's host.
 
+mod access;
 mod api;
 mod app;
 mod bootstrap;
@@ -42,7 +43,9 @@ pub struct Config {
     pub listen: String,
     /// Gateway and transport ports parsed from the configured addresses.
     pub firewall_ports: firewall::GatewayPorts,
+    /// Existing NATS client token, used only by the callout.
     pub token: String,
+    pub serving: Option<Serving>,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
     /// `ORBIT_CONN_PORTS`, `first-last`: the node ports the Instances' Conn Servers are published on.
@@ -57,6 +60,31 @@ pub struct Config {
     pub hibernation: operations::idle::Settings,
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
+}
+
+/// The name and WireGuard address configured for the host that serves the Gateway.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Serving {
+    pub node: String,
+    pub address: std::net::IpAddr,
+}
+
+impl Serving {
+    fn from_vars(node: Option<String>, address: Option<String>) -> anyhow::Result<Option<Self>> {
+        match (node, address) {
+            (None, None) => Ok(None),
+            (Some(node), Some(address)) => {
+                anyhow::ensure!(
+                    api::valid_node_name(&node),
+                    "ORBIT_SERVING_NODE must be 1 to 63 letters, digits, - or _"
+                );
+                let address = access::canonical_address(&address)
+                    .context("ORBIT_SERVING_ADDRESS must be the host's WireGuard address")?;
+                Ok(Some(Self { node, address }))
+            }
+            _ => anyhow::bail!("set both ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS, or neither"),
+        }
+    }
 }
 
 /// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
@@ -85,6 +113,10 @@ impl Config {
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
         let token = std::env::var("ORBIT_TOKEN").context("ORBIT_TOKEN is required")?;
         anyhow::ensure!(!token.is_empty(), "ORBIT_TOKEN must not be empty");
+        let serving = Serving::from_vars(
+            std::env::var("ORBIT_SERVING_NODE").ok(),
+            std::env::var("ORBIT_SERVING_ADDRESS").ok(),
+        )?;
         let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
         let subject_prefix = var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX);
         let prefix = var("ORBIT_NAME_PREFIX", orbit_proto::DEFAULT_NAME_PREFIX);
@@ -120,6 +152,7 @@ impl Config {
             listen,
             firewall_ports,
             token,
+            serving,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
                 .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
@@ -191,6 +224,10 @@ pub struct AppState {
     /// The NATS subject prefix shared with every agent.
     pub subject_prefix: Arc<str>,
     pub token: Arc<str>,
+    /// The serving host acts with control-plane authority.
+    pub serving_node: Option<Arc<str>>,
+    /// Services that stop when a node access grant ends.
+    pub access_hooks: access::AccessRemovalHooks,
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// How long node.add waits for the node's first presence put.
     pub node_add_timeout: chrono::TimeDelta,
@@ -246,6 +283,8 @@ impl AppState {
             nats,
             subject_prefix: config.subject_prefix.as_str().into(),
             token: config.token.as_str().into(),
+            serving_node: config.serving.as_ref().map(|s| s.node.as_str().into()),
+            access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
             process_admission_wait: PROCESS_ADMISSION_WAIT,
@@ -283,6 +322,8 @@ impl AppState {
             nats,
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
             token: "t".into(),
+            serving_node: Some(api::tests::SERVING_NODE.into()),
+            access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(600),
             process_admission_wait: PROCESS_ADMISSION_WAIT,

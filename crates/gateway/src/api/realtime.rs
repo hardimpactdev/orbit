@@ -41,7 +41,7 @@ mod tests {
                 .unwrap()
                 .contains(&serde_json::json!("instance.updated"))
         );
-        let refused = s.app.request(Method::GET, "/api/v1/realtime").await;
-        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let refused = s.app.get("/api/v1/realtime").with_ip([10, 44, 0, 99]).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     }
 }

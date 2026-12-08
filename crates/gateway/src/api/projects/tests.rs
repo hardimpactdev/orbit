@@ -533,7 +533,6 @@ async fn duplicate_keys_are_refused(app: Application) {
     let res = s
         .app
         .post(format!("{P}/orbit/processes"))
-        .token("t")
         .header("content-type", "application/json")
         .body(body)
         .await;

@@ -1,4 +1,4 @@
-//! `POST /mcp`: the Gateway's MCP endpoint, stateless JSON-RPC over HTTP behind the bearer token.
+//! `POST /mcp`: stateless JSON-RPC over HTTP with WireGuard identity and Gateway access.
 //!
 //! - `initialize` answers the client's protocol version when the Gateway speaks it, else the newest one.
 //! - `tools/list` lists the core tools and the tools of every extension that is on. A disabled extension's tools leave
@@ -13,7 +13,7 @@
 use std::{net::SocketAddr, time::Instant};
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::ConnectInfo,
     http::{HeaderMap, HeaderValue, StatusCode},
@@ -27,10 +27,13 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
+    access::Caller,
     api::{ApiError, ApiResult, audit, extensions as ext},
     db,
     extensions::registry,
 };
+
+const INSTRUCTIONS: &str = "You act as the node at your connection’s WireGuard address. An HTTP 403 peer.identity_unknown means the address belongs to no node. A 403 node_access.required means the caller lacks Gateway access.";
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
@@ -305,6 +308,7 @@ fn tool_path_and_target<'a>(
 async fn handle(
     state: Inject<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -341,6 +345,7 @@ async fn handle(
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {"name": "Orbit Gateway", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": INSTRUCTIONS,
                 }),
             )
         }
@@ -348,7 +353,7 @@ async fn handle(
             Ok(tools) => rpc_result(id, json!({ "tools": tools })),
             Err(err) => rpc_error(StatusCode::INTERNAL_SERVER_ERROR, id, -32603, &err.text()),
         },
-        "tools/call" => call(&state, id, params, &request_id, peer.ip()).await,
+        "tools/call" => call(&state, id, params, &request_id, &caller, peer.ip()).await,
         _ => rpc_error(StatusCode::NOT_FOUND, id, -32601, "Method not found."),
     };
     with_request_id(response, &request_id)
@@ -374,14 +379,9 @@ async fn list() -> ApiResult<Vec<Value>> {
         .collect())
 }
 
-async fn extension_call(
-    call: ToolCall,
-    peer: std::net::IpAddr,
-    arguments: Value,
-) -> ApiResult<Value> {
-    let caller = crate::extension_host::caller(peer).await?;
+async fn extension_call(call: ToolCall, caller: &Caller, arguments: Value) -> ApiResult<Value> {
     let host = laravel::container::resolve::<dyn Host>().await?;
-    call(host.into(), caller, arguments)
+    call(host.into(), caller.into(), arguments)
         .await
         .map_err(ApiError::from)
 }
@@ -391,6 +391,7 @@ async fn call(
     id: &Value,
     params: &Value,
     request_id: &str,
+    caller: &Caller,
     peer: std::net::IpAddr,
 ) -> Response {
     let started = Instant::now();
@@ -412,7 +413,7 @@ async fn call(
     let outcome = if let Some(slug) = entry.extension {
         match db::extensions::is_enabled(slug).await {
             Ok(true) => match entry.call {
-                Call::Extension(call) => extension_call(call, peer, arguments.clone()).await,
+                Call::Extension(call) => extension_call(call, caller, arguments.clone()).await,
                 _ => unreachable!("extension entries always use Call::Extension"),
             },
             Ok(false) => Err(ext::disabled(slug)),
@@ -441,6 +442,7 @@ async fn call(
         tool: entry.name,
         read_only: entry.read_only,
         path: &path,
+        caller,
         caller_ip: Some(&peer.to_canonical().to_string()),
         arguments: &arguments,
         target,

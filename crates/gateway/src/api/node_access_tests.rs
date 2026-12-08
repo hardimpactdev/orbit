@@ -1,0 +1,687 @@
+//! Caller identity by WireGuard address, access scopes, and `node:access:add` / `node:access:remove`.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use laravel::Application;
+use laravel::testing::MakesHttpRequests;
+use serde_json::{Value, json};
+
+use super::tests::{SERVING_NODE, call, record_serving, state};
+use crate::access::{self, AccessRemovalHook, HookFuture, Scope};
+use crate::{AppState, db};
+
+const MAC: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 6);
+
+/// A request from `ip`, with no bearer token.
+async fn from(
+    app: &Application,
+    ip: impl Into<IpAddr>,
+    method: Method,
+    uri: &str,
+) -> (StatusCode, Value) {
+    record_serving().await;
+    let res = app.request(method, uri).with_ip(ip.into()).await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+/// Records an operator node through node:add, as the serving host.
+async fn operator(app: &Application, name: &str, ip: &str, platform: &str) -> Value {
+    let s = state(app).await;
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": name, "wireguard_ip": ip, "agent": false, "platform": platform})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["data"].clone()
+}
+
+async fn grant(app: &Application, serving: &str, consumer: &str) -> Value {
+    let s = state(app).await;
+    let (status, body) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/nodes/{serving}/access/{consumer}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"].clone()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_unknown_address_is_refused_and_a_bearer_token_does_not_help(app: Application) {
+    record_serving().await;
+    let res = app
+        .request(Method::GET, "/api/v1/gateway/status")
+        .with_ip(IpAddr::V4(Ipv4Addr::new(10, 44, 0, 99)))
+        .token("t")
+        .header("x-forwarded-for", super::tests::SERVING_IP.to_string())
+        .header("forwarded", format!("for={}", super::tests::SERVING_IP))
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body: Value = serde_json::from_str(&res.text()).unwrap();
+    assert_eq!(body["error"]["code"], "peer.identity_unknown");
+    // A request whose peer the server does not know is no node either.
+    let res = app
+        .request(Method::GET, "/api/v1/gateway/status")
+        .with_ip(Ipv4Addr::UNSPECIFIED)
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // /health stays open.
+    let res = app
+        .request(Method::GET, "/health")
+        .with_ip(Ipv4Addr::new(10, 44, 0, 99))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_serving_host_reaches_everything_without_a_grant(app: Application) {
+    let (status, body) = from(
+        &app,
+        super::tests::SERVING_IP,
+        Method::GET,
+        "/api/v1/gateway/status",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_operator_node_needs_a_grant_to_the_gateway_node(app: Application) {
+    let mac = operator(&app, "nick", "10.44.0.6", "macos").await;
+    assert_eq!(mac["agent"], false);
+    assert_eq!(mac["wireguard_ip"], "10.44.0.6");
+    assert_eq!(mac["platform"], "macos");
+    let (status, body) = from(&app, MAC, Method::GET, "/api/v1/gateway/status").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "node_access.required");
+    assert_eq!(body["error"]["details"]["consumer_node"]["name"], "nick");
+    assert_eq!(
+        body["error"]["details"]["serving_node"]["name"],
+        SERVING_NODE
+    );
+    let added = grant(&app, SERVING_NODE, "nick").await;
+    assert_eq!(added["already_exists"], false);
+    let (status, _) = from(&app, MAC, Method::GET, "/api/v1/gateway/status").await;
+    assert_eq!(status, StatusCode::OK);
+    // A grant to the Gateway node reaches every node.
+    db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
+        .await
+        .unwrap();
+    let (status, _) = from(&app, MAC, Method::GET, "/api/v1/nodes/sabre").await;
+    assert_eq!(status, StatusCode::OK);
+    // An IPv4 address the server sees as IPv6 is the same caller.
+    let mapped = IpAddr::V6(MAC.to_ipv6_mapped());
+    let (status, _) = from(&app, mapped, Method::GET, "/api/v1/gateway/status").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) {
+    operator(&app, "mini", "10.44.0.9", "macos").await;
+    db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
+        .await
+        .unwrap();
+    db::insert_node("shark", "10.44.0.11", &[], Utc::now())
+        .await
+        .unwrap();
+    let mini = Ipv4Addr::new(10, 44, 0, 9);
+    let (status, _) = from(&app, mini, Method::GET, "/api/v1/nodes").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "no grant reaches no collection"
+    );
+    grant(&app, "sabre", "mini").await;
+    for (uri, expected) in [
+        ("/api/v1/nodes", StatusCode::OK),
+        ("/api/v1/nodes/sabre", StatusCode::OK),
+        ("/api/v1/nodes/shark", StatusCode::FORBIDDEN),
+        ("/api/v1/nodes/nope", StatusCode::FORBIDDEN),
+        ("/api/v1/gateway/status", StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = from(&app, mini, Method::GET, uri).await;
+        assert_eq!(status, expected, "{uri}: {body}");
+    }
+    let (_, body) = from(&app, mini, Method::GET, "/api/v1/nodes/shark").await;
+    assert_eq!(body["error"]["details"]["serving_node"]["name"], "shark");
+    // A grant to one serving node cannot widen the caller's authority.
+    let (status, _) = from(&app, mini, Method::PUT, "/api/v1/nodes/shark/access/mini").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let response = app
+        .post("/api/v1/nodes/sabre/roles")
+        .with_ip(mini)
+        .json(json!({"role": "gateway"}))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(response.text().contains("node_access.required"));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_node_with_an_active_gateway_role_has_control_plane_authority(app: Application) {
+    db::insert_node("gw", "10.44.0.2", &["gateway".into()], Utc::now())
+        .await
+        .unwrap();
+    db::access::insert_operator_node("polar", "10.44.0.8", "linux", Utc::now())
+        .await
+        .unwrap();
+    sqlx_set_wireguard("gw", "10.44.0.2").await;
+    let gw = Ipv4Addr::new(10, 44, 0, 2);
+    let (status, _) = from(&app, gw, Method::GET, "/api/v1/gateway/status").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a pending gateway role is no authority"
+    );
+    db::set_role("gw", "gateway", "active", Utc::now())
+        .await
+        .unwrap();
+    let (status, _) = from(&app, gw, Method::GET, "/api/v1/gateway/status").await;
+    assert_eq!(status, StatusCode::OK);
+    // With a gateway node, a grant must name it rather than the serving host.
+    let s = state(&app).await;
+    assert_eq!(
+        access::gateway_node(&s).await.unwrap().as_deref(),
+        Some("gw")
+    );
+    grant(&app, SERVING_NODE, "polar").await;
+    let polar = Ipv4Addr::new(10, 44, 0, 8);
+    let (status, _) = from(&app, polar, Method::GET, "/api/v1/gateway/status").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    grant(&app, "gw", "polar").await;
+    let (status, _) = from(&app, polar, Method::GET, "/api/v1/gateway/status").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+async fn sqlx_set_wireguard(node: &str, ip: &str) {
+    db::sql("UPDATE nodes SET wireguard_ip = ?2 WHERE name = ?1")
+        .unwrap()
+        .bind(node)
+        .bind(ip)
+        .statement()
+        .await
+        .unwrap();
+}
+
+#[test]
+fn scopes_follow_the_matched_route_and_its_parameters() {
+    let node = [("node".into(), "sabre".into())];
+    let instance = [("instance".into(), "7".into())];
+    let scope = access::scope;
+    assert_eq!(scope(&Method::GET, "/api/v1/nodes", &[]), Scope::Collection);
+    assert_eq!(
+        scope(&Method::GET, "/api/v1/instances", &[]),
+        Scope::Collection
+    );
+    assert_eq!(
+        scope(&Method::POST, "/api/v1/instances", &[]),
+        Scope::Gateway
+    );
+    assert_eq!(
+        scope(&Method::GET, "/api/v1/gateway/status", &[]),
+        Scope::Gateway
+    );
+    assert_eq!(
+        scope(&Method::GET, "/api/v1/nodes/{node}", &node),
+        Scope::Node("sabre".into())
+    );
+    assert_eq!(
+        scope(&Method::DELETE, "/api/v1/nodes/{node}/roles/{role}", &node),
+        Scope::Node("sabre".into())
+    );
+    for (method, route) in [
+        (Method::PUT, "/api/v1/nodes/{node}/access/{consumer}"),
+        (Method::POST, "/api/v1/nodes/{node}/credentials"),
+        (Method::POST, "/api/v1/nodes/converge"),
+        (Method::POST, "/api/v1/nodes/{node}/roles"),
+        (Method::POST, "/api/v1/nodes/{node}/roles/{role}/relocate"),
+    ] {
+        assert_eq!(scope(&method, route, &node), Scope::Gateway, "{route}");
+    }
+    assert_eq!(
+        scope(&Method::GET, "/api/v1/instances/{instance}", &instance),
+        Scope::Instance(7)
+    );
+    assert_eq!(
+        scope(
+            &Method::POST,
+            "/api/v1/instances/{instance}/transfer",
+            &instance
+        ),
+        Scope::Gateway
+    );
+    assert_eq!(
+        scope(&Method::GET, "/api/v1/instances/{instance}", &[]),
+        Scope::Gateway
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_instance_is_served_by_its_node(app: Application) {
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
+        .await
+        .unwrap();
+    let id = super::instances::tests::instance_on("sabre", "shop", "laravel-app", "active").await;
+    let uri = format!("/api/v1/instances/{id}");
+    let (status, _) = from(&app, MAC, Method::GET, &uri).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    grant(&app, "sabre", "nick").await;
+    let (status, body) = from(&app, MAC, Method::GET, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn grants_add_and_remove_idempotently(app: Application) {
+    let s = state(&app).await;
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    let first = grant(&app, SERVING_NODE, "nick").await;
+    assert_eq!(
+        first,
+        json!({"consumer_node": {"name": "nick"}, "serving_node": {"name": SERVING_NODE}, "already_exists": false})
+    );
+    assert_eq!(
+        grant(&app, SERVING_NODE, "nick").await["already_exists"],
+        true
+    );
+    let (_, shown) = call(&s, Method::GET, "/api/v1/nodes/nick", None).await;
+    assert_eq!(
+        shown["data"]["access"],
+        json!({"can_access": [SERVING_NODE], "accessible_by": []})
+    );
+    let uri = format!("/api/v1/nodes/{SERVING_NODE}/access/nick");
+    let (status, body) = call(&s, Method::DELETE, &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["already_absent"], false);
+    assert_eq!(
+        body["data"]["self_lockout"], false,
+        "the serving host removed it, not nick"
+    );
+    let (_, body) = call(&s, Method::DELETE, &uri, None).await;
+    assert_eq!(body["data"]["already_absent"], true);
+    let (status, body) = call(&s, Method::PUT, "/api/v1/nodes/nope/access/nick", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _) = call(&s, Method::DELETE, "/api/v1/nodes/nick/access/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A removed node takes its grants with it.
+    grant(&app, SERVING_NODE, "nick").await;
+    db::node_removal::delete("nick", true).await.unwrap();
+    assert!(!db::access::has_grant("nick", SERVING_NODE).await.unwrap());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn removing_your_own_grant_to_the_gateway_node_reports_self_lockout(app: Application) {
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    grant(&app, SERVING_NODE, "nick").await;
+    let uri = format!("/api/v1/nodes/{SERVING_NODE}/access/nick");
+    let (status, body) = from(&app, MAC, Method::DELETE, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["self_lockout"], true);
+    let (status, _) = from(&app, MAC, Method::GET, "/api/v1/gateway/status").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// What the recording hook saw, and how it should answer.
+#[derive(Default)]
+struct Seen {
+    removed: Vec<(String, String)>,
+    revoked: Vec<(String, String)>,
+    fail_removed: bool,
+    fail_revoke: bool,
+}
+
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+
+struct Recording;
+
+impl AccessRemovalHook for Recording {
+    fn removed<'a>(&'a self, consumer: &'a str, serving: &'a str) -> HookFuture<'a> {
+        Box::pin(async move {
+            // Inside the transaction the grant is already gone.
+            assert!(crate::locks::in_transaction());
+            assert!(!db::access::has_grant(consumer, serving).await?);
+            let mut seen = SEEN.lock().unwrap();
+            let seen = seen.as_mut().unwrap();
+            seen.removed.push((consumer.into(), serving.into()));
+            if seen.fail_removed {
+                return Err(laravel::Error::msg("hook refused"));
+            }
+            Ok(())
+        })
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        state: &'a AppState,
+        consumer: &'a str,
+        serving: &'a str,
+    ) -> HookFuture<'a> {
+        Box::pin(async move {
+            assert!(!crate::locks::in_transaction());
+            let key = crate::locks::Key::new(
+                crate::locks::ResourceKind::NodeAccess,
+                format!("{consumer}\0{serving}"),
+            );
+            assert!(state.locks.held(&key), "re-grants must wait for the revoke");
+            assert!(!db::access::has_grant(consumer, serving).await?);
+            let mut seen = SEEN.lock().unwrap();
+            let seen = seen.as_mut().unwrap();
+            seen.revoked.push((consumer.into(), serving.into()));
+            if seen.fail_revoke {
+                return Err(laravel::Error::msg("server unreachable"));
+            }
+            Ok(())
+        })
+    }
+}
+
+fn with_hook(s: &mut AppState) {
+    s.access_hooks = Arc::new(vec![Arc::new(Recording)]);
+}
+
+fn hooked() -> Application {
+    crate::app::testing_with(with_hook)
+}
+
+#[laravel::test(app = hooked)]
+async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Application) {
+    *SEEN.lock().unwrap() = Some(Seen::default());
+    let s = state(&app).await;
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    db::insert_node("sabre", "10.44.0.10", &[], Utc::now())
+        .await
+        .unwrap();
+    grant(&app, "sabre", "nick").await;
+    let uri = "/api/v1/nodes/sabre/access/nick";
+    let pair = ("nick".to_owned(), "sabre".to_owned());
+
+    // A hook that fails in the transaction rolls the removal back.
+    SEEN.lock().unwrap().as_mut().unwrap().fail_removed = true;
+    let (status, _) = call(&s, Method::DELETE, uri, None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(db::access::has_grant("nick", "sabre").await.unwrap());
+    assert!(SEEN.lock().unwrap().as_ref().unwrap().revoked.is_empty());
+
+    // A failed revoke answers 502, and the grant stays deleted.
+    {
+        let mut seen = SEEN.lock().unwrap();
+        let seen = seen.as_mut().unwrap();
+        seen.fail_removed = false;
+        seen.fail_revoke = true;
+    }
+    let (status, body) = call(&s, Method::DELETE, uri, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"]["code"], "node_access.revoke_failed");
+    assert!(!db::access::has_grant("nick", "sabre").await.unwrap());
+
+    // Running it again revokes again, though the grant is absent; `removed` does not run for an absent grant.
+    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = false;
+    let (status, body) = call(&s, Method::DELETE, uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["already_absent"], true);
+    let seen = SEEN.lock().unwrap().take().unwrap();
+    assert_eq!(seen.removed, vec![pair.clone(), pair.clone()]);
+    assert_eq!(seen.revoked, vec![pair.clone(), pair]);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_operator_node_is_a_record_only(app: Application) {
+    let s = state(&app).await;
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    assert!(
+        db::tools::list("nick").await.unwrap().is_empty(),
+        "no agent Tool"
+    );
+    let (_, ops) = call(&s, Method::GET, "/api/v1/operations", None).await;
+    assert_eq!(ops["data"], json!([]), "no Operation");
+    let add = |body: Value| {
+        let s = s.clone();
+        async move { call(&s, Method::POST, "/api/v1/nodes", Some(body)).await }
+    };
+    let (status, body) =
+        add(json!({"name": "mini", "wireguard_ip": "10.44.0.6", "agent": false})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "node.wireguard_ip_taken");
+    let (status, body) =
+        add(json!({"name": "nick", "wireguard_ip": "10.44.0.9", "agent": false})).await;
+    assert_eq!(body["error"]["code"], "node.exists", "{status}");
+    for refused in [
+        json!({"name": "a", "agent": false}),
+        json!({"name": "a", "wireguard_ip": "nope", "agent": false}),
+        json!({"name": "a", "wireguard_ip": "0.0.0.0", "agent": false}),
+        json!({"name": "a", "wireguard_ip": "10.44.0.20", "agent": false, "roles": ["app-dev"]}),
+        json!({"name": "a", "wireguard_ip": "10.44.0.20", "agent": false, "platform": "windows"}),
+        json!({"name": "a", "wireguard_ip": "10.44.0.20", "agent": false, "host": "10.44.0.21"}),
+        json!({"name": "a", "host": "10.44.0.20", "ssh_host_fingerprint": super::tests::FP, "platform": "macos"}),
+    ] {
+        let (status, body) = add(refused.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused}: {body}"
+        );
+    }
+    // An agent node may not take an operator node's address either.
+    let (status, body) =
+        add(json!({"name": "b", "host": "10.44.0.6", "ssh_host_fingerprint": super::tests::FP}))
+            .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "node.wireguard_ip_taken");
+    // No roles, no converge.
+    let (status, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes/nick/roles",
+        Some(json!({"role": "app-dev"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes/nick/converge",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_serving_host_must_match_its_record() {
+    record_serving().await;
+    let new_host = crate::Serving {
+        node: "another-host".into(),
+        address: Ipv4Addr::new(10, 44, 0, 29).into(),
+    };
+    access::record_serving(&new_host).await.unwrap();
+    access::record_serving(&new_host).await.unwrap();
+    let node = db::get_node("another-host").await.unwrap().unwrap();
+    assert!(!node.agent);
+    assert_eq!(node.wireguard_ip.as_deref(), Some("10.44.0.29"));
+    let other = crate::Serving {
+        node: "elsewhere".into(),
+        address: super::tests::SERVING_IP.into(),
+    };
+    assert!(
+        access::record_serving(&other).await.is_err(),
+        "the address is the serving host's"
+    );
+    let moved = crate::Serving {
+        node: SERVING_NODE.into(),
+        address: IpAddr::V4(Ipv4Addr::new(10, 44, 0, 253)),
+    };
+    assert!(
+        access::record_serving(&moved).await.is_err(),
+        "the node has another address"
+    );
+    let mapped = crate::Serving {
+        node: SERVING_NODE.into(),
+        address: IpAddr::V6(Ipv6Addr::LOCALHOST),
+    };
+    assert!(access::record_serving(&mapped).await.is_err());
+}
+
+#[test]
+fn the_serving_settings_come_in_pairs() {
+    use crate::Serving;
+    assert_eq!(Serving::from_vars(None, None).unwrap(), None);
+    let s = Serving::from_vars(Some("beast".into()), Some("::ffff:10.44.0.7".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.address, IpAddr::V4(Ipv4Addr::new(10, 44, 0, 7)));
+    assert!(Serving::from_vars(Some("beast".into()), None).is_err());
+    assert!(Serving::from_vars(None, Some("10.44.0.7".into())).is_err());
+    assert!(Serving::from_vars(Some("beast".into()), Some("0.0.0.0".into())).is_err());
+    assert!(Serving::from_vars(Some("bad name".into()), Some("10.44.0.7".into())).is_err());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn mcp_identifies_its_caller_the_same_way(app: Application) {
+    let rpc = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    record_serving().await;
+    let res = app
+        .request(Method::POST, "/mcp")
+        .with_ip(Ipv4Addr::new(10, 44, 0, 99))
+        .json(rpc.clone())
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(res.text().contains("peer.identity_unknown"));
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    let res = app
+        .request(Method::POST, "/mcp")
+        .with_ip(MAC)
+        .json(rpc.clone())
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(res.text().contains("node_access.required"));
+    grant(&app, SERVING_NODE, "nick").await;
+    let res = app
+        .request(Method::POST, "/mcp")
+        .with_ip(MAC)
+        .json(rpc)
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&res.text()).unwrap();
+    assert!(
+        body["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("peer.identity_unknown")
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_activity_names_the_calling_node(app: Application) {
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    grant(&app, SERVING_NODE, "nick").await;
+    let caller: Option<String> = db::sql(
+        "SELECT caller_node FROM activities WHERE path = '/api/v1/nodes/gateway-host/access/nick' ORDER BY id DESC LIMIT 1",
+    )
+    .unwrap()
+    .scalar::<Option<String>>()
+    .await
+    .unwrap()
+    .flatten();
+    assert_eq!(caller.as_deref(), Some(SERVING_NODE));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn cross_origin_browser_requests_cannot_use_the_peer_identity(app: Application) {
+    let s = state(&app).await;
+    let app = &s.app;
+    let path = "/api/v1/nodes";
+    let node = json!({"name": "browser", "agent": false, "wireguard_ip": "10.44.0.35"});
+    for (origin, fetch_site) in [
+        ("https://different.example", "cross-site"),
+        ("https://different.example", "same-origin"),
+        ("null", "same-origin"),
+        ("https://127.0.0.1:8080", "same-origin"),
+        ("http://127.0.0.1:8080", "same-site"),
+    ] {
+        let response = app
+            .post(path)
+            .header("origin", origin)
+            .header("x-forwarded-host", "different.example")
+            .header("x-forwarded-proto", "https")
+            .header("sec-fetch-site", fetch_site)
+            .json(node.clone())
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{}",
+            response.text()
+        );
+        assert!(
+            response.text().contains("peer.origin_forbidden"),
+            "{}",
+            response.text()
+        );
+    }
+    assert!(db::get_node("browser").await.unwrap().is_none());
+    let response = app
+        .post(path)
+        .header("origin", "http://127.0.0.1:8080")
+        .header("sec-fetch-site", "same-origin")
+        .json(node)
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        response.text()
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn serving_host_identity_cannot_be_removed_or_renamed(app: Application) {
+    let s = state(&app).await;
+    let path = format!("/api/v1/nodes/{SERVING_NODE}");
+    for (method, body) in [
+        (Method::PATCH, json!({"name": "renamed"})),
+        (Method::DELETE, json!({"offline": true, "force": true})),
+    ] {
+        let (status, body) = call(&s, method, &path, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "node.serving_host");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn agent_enrollment_uses_the_explicit_wireguard_address(app: Application) {
+    let s = state(&app).await;
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": "dev",
+            "host": "ssh.example.org",
+            "wireguard_ip": "::ffff:10.44.0.36",
+            "ssh_host_fingerprint": super::tests::FP,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let (status, node) = call(&s, Method::GET, "/api/v1/nodes/dev", None).await;
+    assert_eq!(status, StatusCode::OK, "{node}");
+    assert_eq!(node["data"]["host"], "ssh.example.org");
+    assert_eq!(node["data"]["wireguard_ip"], "10.44.0.36");
+    let (status, body) = from(&app, [10, 44, 0, 36], Method::GET, "/api/v1/nodes").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "node_access.required");
+    grant(&app, SERVING_NODE, "dev").await;
+    let (status, body) = from(&app, [10, 44, 0, 36], Method::GET, "/api/v1/nodes").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

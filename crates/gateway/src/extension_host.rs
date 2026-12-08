@@ -1,13 +1,13 @@
 //! Adapts the Gateway's typed services for extensions.
 
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
 use laravel::db::AnyConnection;
 use orbit_extension::{
-    Caller, DatabaseConnection, DockerProcess, Host, HostLock, HostResult, InstanceFacts,
-    NodeFacts, OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal, RouteCreate,
-    RouteFacts, Secret, live::PendingEvent,
+    DatabaseConnection, DockerProcess, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
+    OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal, RouteCreate, RouteFacts,
+    Secret, live::PendingEvent,
 };
 use uuid::Uuid;
 
@@ -26,13 +26,6 @@ impl GatewayHost {
     pub(crate) fn new(state: Arc<AppState>) -> Self {
         Self { state }
     }
-}
-
-/// Uses the same registered-address lookup as Conn's session admission.
-pub(crate) async fn caller(peer: IpAddr) -> api::ApiResult<Caller> {
-    Ok(api::conn::caller::node(peer)
-        .await?
-        .map_or(Caller::Unidentified, Caller::Node))
 }
 
 fn db_error(error: laravel::Error) -> Refusal {

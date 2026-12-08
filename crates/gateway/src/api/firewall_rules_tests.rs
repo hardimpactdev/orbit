@@ -234,6 +234,7 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
             caddy_https_port: Some(8443),
             ..Default::default()
         },
+        None,
         now,
     )
     .await
@@ -394,9 +395,16 @@ async fn protected_caddy_ports_follow_updated_and_cleared_node_settings(app: App
         ..Default::default()
     };
     let now = Utc::now();
-    db::insert_node_with_settings("web-fw", "10.0.0.50", &["app-dev".into()], &initial, now)
-        .await
-        .unwrap();
+    db::insert_node_with_settings(
+        "web-fw",
+        "10.0.0.50",
+        &["app-dev".into()],
+        &initial,
+        None,
+        now,
+    )
+    .await
+    .unwrap();
     db::set_role("web-fw", "app-dev", "active", now)
         .await
         .unwrap();
@@ -657,13 +665,14 @@ async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Applicat
         .iter()
         .map(|n| n["node"].as_str().unwrap())
         .collect();
-    assert_eq!(nodes, ["a", "b"]);
+    assert_eq!(nodes, ["a", "b", crate::api::tests::SERVING_NODE]);
     let rules = &res["data"][0]["rules"];
     // The narrower source is checked first.
     assert_eq!(rules[0]["source"], "10.0.0.0/8");
     assert_eq!(rules[1]["source"], "any");
     assert_eq!(rules[0]["drift"], "unverifiable");
     assert_eq!(res["data"][1]["rules"], json!([]));
+    assert_eq!(res["data"][2]["rules"], json!([]));
     assert!(res["data"][0].get("managed").is_none());
 
     for flag in ["managed", "live"] {

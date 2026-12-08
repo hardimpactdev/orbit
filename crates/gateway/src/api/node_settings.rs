@@ -304,6 +304,12 @@ async fn update(
     // A rename changes every record keyed by the name; nothing may run on the node meanwhile.
     let _claim = match name {
         Some(new) => {
+            if state.serving_node.as_deref() == Some(&node) {
+                return Err(ApiError::conflict(
+                    "node.serving_host",
+                    "The Gateway's serving host cannot be renamed.",
+                ));
+            }
             if current.seal_key.is_some() {
                 return Err(ApiError::conflict(
                     "node.rename_managed",

@@ -42,7 +42,6 @@ async fn github_token_returns_no_store_for_new_and_cached_read_tokens(app: Appli
         let res = s
             .app
             .request(Method::GET, "/api/v1/github/token?project=read-token")
-            .token("t")
             .await;
         assert_eq!(res.status(), StatusCode::OK, "{}", res.text());
         assert_eq!(res.header("cache-control"), Some("no-store"));
@@ -125,7 +124,7 @@ async fn github_token_limits_each_project_to_twelve_calls_including_cache_hits(a
         assert_eq!(status, StatusCode::OK, "call {call_number}: {body}");
         assert_eq!(body["data"]["token"], "ghs_test_1");
     }
-    let res = s.app.request(Method::GET, uri).token("t").await;
+    let res = s.app.request(Method::GET, uri).await;
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     let wait = res.header("retry-after").unwrap().parse::<u64>().unwrap();
     assert!((1..=3600).contains(&wait));

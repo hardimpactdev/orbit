@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::realtime::{self, Record};
 
+pub mod access;
 pub mod activities;
 pub mod capacity;
 pub mod conn;
@@ -121,6 +122,10 @@ pub struct Node {
     pub platform: String,
     /// The node's WireGuard public key (canonical base64 of 32 bytes), unique across nodes.
     pub wireguard_public_key: Option<String>,
+    /// The socket address that identifies this node on the API.
+    pub wireguard_ip: Option<String>,
+    /// Whether this node runs a managed agent.
+    pub agent: bool,
     /// Per-node role settings (Caddy ports, Incus project/pool, ZFS dataset/ARC cap, Mailpit ports).
     pub settings: orbit_proto::RoleSettings,
 }
@@ -145,7 +150,8 @@ impl Node {
     /// no agent has ever checked in, it holds no `active` role, it has no WireGuard key, and it is
     /// a Linux node.
     pub fn can_reenroll(&self) -> bool {
-        !self.has_checked_in()
+        self.agent
+            && !self.has_checked_in()
             && self.platform == "linux"
             && self.wireguard_public_key.is_none()
             && !self.roles.iter().any(|r| r.status == "active")
@@ -165,6 +171,7 @@ pub async fn insert_node(
         host,
         roles,
         &orbit_proto::RoleSettings::default(),
+        None,
         now,
     )
     .await
@@ -177,6 +184,7 @@ pub async fn insert_node_with_settings(
     host: &str,
     roles: &[String],
     settings: &orbit_proto::RoleSettings,
+    wireguard_ip: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<bool> {
     let now = ts(now);
@@ -184,11 +192,12 @@ pub async fn insert_node_with_settings(
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     crate::db::transaction(async |_| {
         let added = sql(
-            "INSERT INTO nodes (name, host, settings, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            "INSERT INTO nodes (name, host, settings, wireguard_ip, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (name) DO NOTHING",
         )?
         .bind(name)
         .bind(host)
         .bind(&settings_json)
+        .bind(wireguard_ip)
         .bind(&now)
         .update()
         .await?;
@@ -225,16 +234,18 @@ pub async fn reenroll_node_with_settings(
     host: &str,
     roles: &[String],
     settings: &orbit_proto::RoleSettings,
+    wireguard_ip: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let now = ts(now);
     let settings_json = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     crate::db::transaction(async |_| {
-        sql("UPDATE nodes SET host = ?2, nats_key = NULL, settings = ?3 WHERE name = ?1")?
+        sql("UPDATE nodes SET host = ?2, nats_key = NULL, settings = ?3, wireguard_ip = ?4 WHERE name = ?1")?
             .bind(name)
             .bind(host)
             .bind(&settings_json)
+            .bind(wireguard_ip)
             .update()
             .await?;
         sql("DELETE FROM node_roles WHERE node = ?1")?
@@ -312,11 +323,13 @@ fn node_row(r: &AnyRow) -> Result<Node> {
         platform: r.try_get(6)?,
         wireguard_public_key: r.try_get(7)?,
         settings: json(r, 8)?,
+        wireguard_ip: r.try_get(9)?,
+        agent: r.try_get::<i64>(10)? != 0,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -333,7 +346,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)

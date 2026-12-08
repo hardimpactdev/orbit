@@ -1,0 +1,149 @@
+//! Caller identity and access grants: the node at a WireGuard address, operator node records, and `node_access`.
+
+use chrono::{DateTime, Utc};
+
+use super::{Result, sql, ts};
+use crate::realtime::{self, Record};
+
+/// The node record bound to a WireGuard address.
+#[derive(Debug)]
+pub struct Peer {
+    pub name: String,
+    pub created_at: String,
+}
+
+/// The node whose WireGuard address is `address`, if any.
+pub async fn node_at(address: &str) -> Result<Option<Peer>> {
+    let row = sql("SELECT name, created_at FROM nodes WHERE wireguard_ip = ?1")?
+        .bind(address)
+        .select_one()
+        .await?;
+    row.map(|row| {
+        Ok(Peer {
+            name: row.try_get(0)?,
+            created_at: row.try_get(1)?,
+        })
+    })
+    .transpose()
+}
+
+/// Records a node that runs no agent: an operator node such as a Mac or an iPhone, or the machine the Gateway serves
+/// from. Its WireGuard address is also its `host`. It gets no roles and no agent Tool. Returns false when the name is
+/// taken.
+pub async fn insert_operator_node(
+    name: &str,
+    wireguard_ip: &str,
+    platform: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let added = sql(
+        "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, created_at) VALUES (?1, ?2, ?2, ?3, 0, ?4)
+         ON CONFLICT (name) DO NOTHING",
+    )?
+    .bind(name)
+    .bind(wireguard_ip)
+    .bind(platform)
+    .bind(ts(now))
+    .update()
+    .await?;
+    if added > 0 {
+        realtime::created(Record::Node(name)).await?;
+    }
+    Ok(added > 0)
+}
+
+/// Sets the identity of a test node.
+#[cfg(test)]
+pub async fn set_address(node: &str, address: Option<&str>) -> Result<()> {
+    sql("UPDATE nodes SET wireguard_ip = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(address)
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Whether `node` holds `role` and it is active.
+pub async fn has_active_role(node: &str, role: &str) -> Result<bool> {
+    Ok(
+        sql(
+            "SELECT 1 FROM node_roles WHERE node = ?1 AND role = ?2 AND status = 'active' LIMIT 1",
+        )?
+        .bind(node)
+        .bind(role)
+        .scalar::<i64>()
+        .await?
+        .is_some(),
+    )
+}
+
+/// The first node, by name, with an active `gateway` role.
+pub async fn gateway_node() -> Result<Option<String>> {
+    sql(
+        "SELECT node FROM node_roles WHERE role = 'gateway' AND status = 'active' ORDER BY node LIMIT 1",
+    )?
+    .scalar::<String>()
+    .await
+}
+
+/// Whether `consumer` holds a grant to `serving`.
+pub async fn has_grant(consumer: &str, serving: &str) -> Result<bool> {
+    Ok(
+        sql("SELECT 1 FROM node_access WHERE consumer = ?1 AND serving = ?2 LIMIT 1")?
+            .bind(consumer)
+            .bind(serving)
+            .scalar::<i64>()
+            .await?
+            .is_some(),
+    )
+}
+
+/// Whether `consumer` holds any grant.
+pub async fn has_any_grant(consumer: &str) -> Result<bool> {
+    Ok(
+        sql("SELECT 1 FROM node_access WHERE consumer = ?1 LIMIT 1")?
+            .bind(consumer)
+            .scalar::<i64>()
+            .await?
+            .is_some(),
+    )
+}
+
+/// Records a grant. Returns false when it exists already.
+pub async fn add_grant(consumer: &str, serving: &str, now: DateTime<Utc>) -> Result<bool> {
+    let added = sql(
+        "INSERT INTO node_access (consumer, serving, created_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+    )?
+    .bind(consumer)
+    .bind(serving)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(added > 0)
+}
+
+/// Deletes a grant. Returns false when there was none.
+pub async fn remove_grant(consumer: &str, serving: &str) -> Result<bool> {
+    let removed = sql("DELETE FROM node_access WHERE consumer = ?1 AND serving = ?2")?
+        .bind(consumer)
+        .bind(serving)
+        .delete()
+        .await?;
+    Ok(removed > 0)
+}
+
+/// The nodes `node` holds a grant to (`can_access`) and the nodes that hold one to it (`accessible_by`), by name.
+pub async fn grants_of(node: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let names = |rows: Vec<laravel::db::AnyRow>| -> Result<Vec<String>> {
+        rows.iter().map(|r| r.try_get(0)).collect()
+    };
+    let can = sql("SELECT serving FROM node_access WHERE consumer = ?1 ORDER BY serving")?
+        .bind(node)
+        .select()
+        .await?;
+    let by = sql("SELECT consumer FROM node_access WHERE serving = ?1 ORDER BY consumer")?
+        .bind(node)
+        .select()
+        .await?;
+    Ok((names(can)?, names(by)?))
+}

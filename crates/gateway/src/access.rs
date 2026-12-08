@@ -1,0 +1,231 @@
+//! Who calls, and what the caller may reach.
+//!
+//! A caller is the node whose WireGuard address the connection comes from. A dev Instance container reaches the Gateway
+//! through its host's address, so it acts as its host node. A node reaches another node (the serving node) through an
+//! access grant (`node_access`).
+//!
+//! Control-plane authority: a node with an active `gateway` role, or the Gateway's serving host (`ORBIT_SERVING_NODE`,
+//! the machine the Gateway runs on), acts on every node without a grant. Gateway authority: control-plane authority, or a
+//! grant to the Gateway node (the first node with an active `gateway` role, else the serving host); it too reaches every
+//! node. Otherwise a grant to the serving node itself is needed.
+
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use axum::http::Method;
+
+use crate::AppState;
+use crate::db::{self, access as adb};
+
+/// The node a request acts as, set by the admission middleware for every `/api/v1` handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    pub node: String,
+    pub idempotency_scope: String,
+}
+
+impl From<&Caller> for orbit_extension::Caller {
+    fn from(caller: &Caller) -> Self {
+        Self::Node(caller.node.clone())
+    }
+}
+
+/// Parses the single unicast address recorded as a node's identity.
+pub fn canonical_address(raw: &str) -> Option<IpAddr> {
+    let address = raw.trim().parse::<IpAddr>().ok()?.to_canonical();
+    (!address.is_unspecified() && !address.is_multicast()).then_some(address)
+}
+
+/// Looks up the node at the socket peer's canonical address.
+pub async fn caller(ip: IpAddr) -> db::Result<Option<Caller>> {
+    let ip = ip.to_canonical();
+    if ip.is_unspecified() {
+        return Ok(None);
+    }
+    Ok(adb::node_at(&ip.to_string()).await?.map(|peer| Caller {
+        node: peer.name,
+        // A rename keeps the same scope. A new node at this address starts a new scope.
+        idempotency_scope: format!("{ip} {}", peer.created_at),
+    }))
+}
+
+/// Whether `node` acts on every node without a grant: an active `gateway` role, or the serving host.
+pub async fn has_control_plane_authority(state: &AppState, node: &str) -> db::Result<bool> {
+    if state.serving_node.as_deref() == Some(node) {
+        return Ok(true);
+    }
+    adb::has_active_role(node, "gateway").await
+}
+
+/// The node a grant must name to reach the Gateway itself: the first node with an active `gateway` role, else the
+/// serving host.
+pub async fn gateway_node(state: &AppState) -> db::Result<Option<String>> {
+    Ok(match adb::gateway_node().await? {
+        Some(node) => Some(node),
+        None => state.serving_node.as_deref().map(str::to_owned),
+    })
+}
+
+/// Whether `consumer` reaches the Gateway, and through it every node.
+pub async fn has_gateway_authority(state: &AppState, consumer: &str) -> db::Result<bool> {
+    if has_control_plane_authority(state, consumer).await? {
+        return Ok(true);
+    }
+    match gateway_node(state).await? {
+        Some(gateway) => adb::has_grant(consumer, &gateway).await,
+        None => Ok(false),
+    }
+}
+
+/// What a request acts on, which decides the grant it needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// The Gateway itself: Gateway authority.
+    Gateway,
+    /// A collection read: any access.
+    Collection,
+    /// One node, named in the path: a grant to it.
+    Node(String),
+    /// One Instance: a grant to the node it lives on.
+    Instance(i64),
+}
+
+/// The top-level collections a `GET` lists.
+const COLLECTIONS: &[&str] = &[
+    "nodes",
+    "instances",
+    "projects",
+    "operations",
+    "processes",
+    "routes",
+    "schedules",
+    "tools",
+    "firewall-rules",
+    "database-servers",
+    "database-connections",
+];
+
+/// Access needed for the matched API route. Changing grants, issuing NATS credentials, assigning roles and moving
+/// resources across nodes require Gateway authority.
+pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope {
+    let path = route.strip_prefix("/api/v1/").unwrap_or(route);
+    let param = |name| {
+        params
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    };
+    match path {
+        collection
+            if matches!(*method, Method::GET | Method::HEAD)
+                && COLLECTIONS.contains(&collection) =>
+        {
+            Scope::Collection
+        }
+        "nodes/converge" | "nodes/{node}/roles" if method == Method::POST => Scope::Gateway,
+        "instances/{instance}/transfer"
+        | "nodes/{node}/access/{consumer}"
+        | "nodes/{node}/credentials"
+        | "nodes/{node}/roles/{role}/relocate" => Scope::Gateway,
+        path if path.starts_with("nodes/{node}") => {
+            param("node").cloned().map_or(Scope::Gateway, Scope::Node)
+        }
+        path if path.starts_with("instances/{instance}") => param("instance")
+            .and_then(|id| id.parse().ok())
+            .map_or(Scope::Gateway, Scope::Instance),
+        _ => Scope::Gateway,
+    }
+}
+
+/// Why a caller may not go on: the node it acts as, and the serving node it lacks a grant to (none when the scope has no
+/// single serving node).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub serving: Option<String>,
+}
+
+/// Admits `consumer` to `scope`. An Instance or node that does not exist needs Gateway authority, so the handler's
+/// 404 reaches only callers who could see it.
+pub async fn admit(
+    state: &AppState,
+    consumer: &str,
+    scope: &Scope,
+) -> db::Result<Result<(), Refused>> {
+    if has_gateway_authority(state, consumer).await? {
+        return Ok(Ok(()));
+    }
+    let serving = match scope {
+        Scope::Collection => {
+            return Ok(if adb::has_any_grant(consumer).await? {
+                Ok(())
+            } else {
+                Err(Refused { serving: None })
+            });
+        }
+        Scope::Gateway => None,
+        Scope::Node(node) => db::get_node(node).await?.map(|n| n.name),
+        Scope::Instance(id) => db::instances::get(*id).await?.map(|i| i.node),
+    };
+    match serving {
+        Some(serving) if adb::has_grant(consumer, &serving).await? => Ok(Ok(())),
+        Some(serving) => Ok(Err(Refused {
+            serving: Some(serving),
+        })),
+        None => Ok(Err(Refused {
+            serving: gateway_node(state).await?,
+        })),
+    }
+}
+
+/// Records the serving host at startup or verifies its existing identity.
+pub async fn record_serving(serving: &crate::Serving) -> laravel::Result<()> {
+    let address = serving.address.to_string();
+    db::transaction(async |_| {
+        let holder = adb::node_at(&address).await?.map(|peer| peer.name);
+        match (db::get_node(&serving.node).await?, holder) {
+            (None, None) => {
+                adb::insert_operator_node(&serving.node, &address, "linux", chrono::Utc::now())
+                    .await?;
+                Ok(())
+            }
+            (Some(_), Some(holder)) if holder == serving.node => Ok(()),
+            (_, Some(holder)) => Err(laravel::Error::msg(format!(
+                "ORBIT_SERVING_ADDRESS {address} belongs to node {holder}, not {}",
+                serving.node
+            ))),
+            (Some(node), None) => Err(laravel::Error::msg(format!(
+                "node {} has WireGuard address {}, not ORBIT_SERVING_ADDRESS {address}",
+                node.name,
+                node.wireguard_ip.as_deref().unwrap_or("(none)")
+            ))),
+        }
+    })
+    .await
+}
+
+/// A future a removal hook returns.
+pub type HookFuture<'a> = Pin<Box<dyn Future<Output = db::Result<()>> + Send + 'a>>;
+
+/// What else ends when a grant ends. `removed` runs inside the removal's transaction, right after the grant is deleted,
+/// so its writes commit or roll back with the deletion; an error rolls the removal back. Work that reaches another
+/// machine belongs after the commit, in `revoke`, which may fail without undoing the removal; running the removal again
+/// calls `revoke` again.
+///
+/// Conn can use this seam to end the consumer’s held sessions on the serving node.
+pub trait AccessRemovalHook: Send + Sync {
+    /// In the transaction: record what ends.
+    fn removed<'a>(&'a self, consumer: &'a str, serving: &'a str) -> HookFuture<'a>;
+
+    /// After the commit, also when the grant was already absent: tell the machines that hold what ended.
+    fn revoke<'a>(
+        &'a self,
+        state: &'a AppState,
+        consumer: &'a str,
+        serving: &'a str,
+    ) -> HookFuture<'a>;
+}
+
+/// The hooks a removal runs, in order.
+pub type AccessRemovalHooks = Arc<Vec<Arc<dyn AccessRemovalHook>>>;

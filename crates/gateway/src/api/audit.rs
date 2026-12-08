@@ -1,14 +1,13 @@
 //! Records one Activity row per API call, as Orbit's `RecordCommandActivity` does: the command (the docs page title of
 //! the matched route), the outcome, the error, the target, the Operation it started and the redacted input.
 //!
-//! - A failed call (status 400 or more) is always recorded, a refused token included.
+//! - A failed call (status 400 or more) is always recorded, refused callers included.
 //! - A successful read (`GET`, `HEAD`) is recorded once per command, caller address and path in each
 //!   [`READ_SAMPLE_SECONDS`](crate::db::activities::READ_SAMPLE_SECONDS) window, and never for `activity:*`.
 //! - Every call echoes its request id in `X-Orbit-Request-Id`: the caller's when it sent a UUID, else a new one.
 //!
 //! Ported from the old Rust Gateway's `read_audit.rs` and the PHP Gateway's `RecordCommandActivity`, with the
-//! sanitizer from `orbit-redact`. Left out: the WireGuard peer and node access checks (the bearer token stands for
-//! them) and PHP's input bounds.
+//! sanitizer from `orbit-redact`.
 
 use std::time::Instant;
 
@@ -120,6 +119,9 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     let started = Instant::now();
     let created_at = Utc::now();
     let caller_ip = Some(request.ip().to_string());
+    let caller_node = request
+        .extension::<crate::access::Caller>()
+        .map(|caller| caller.node.clone());
     let request_id = request_id(request.header(REQUEST_ID_HEADER));
     let route = request
         .current_route()
@@ -209,6 +211,7 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
             http_status: status.as_u16(),
             error_code: error["code"].as_str().map(str::to_owned),
             message: error["message"].as_str().map(orbit_redact::redact_text),
+            caller_node,
             caller_ip: caller_ip.clone(),
             target_node: node,
             target_type: target.as_ref().map(|(kind, _)| kind.clone()),
@@ -240,6 +243,7 @@ pub(crate) struct McpCall<'a> {
     pub tool: &'a str,
     pub read_only: bool,
     pub path: &'a str,
+    pub caller: &'a crate::access::Caller,
     pub caller_ip: Option<&'a str>,
     pub arguments: &'a Value,
     pub target: Option<(&'a str, &'a str)>,
@@ -305,6 +309,7 @@ pub(crate) async fn record_mcp(call: McpCall<'_>) {
             http_status: call.http_status,
             error_code,
             message,
+            caller_node: Some(call.caller.node.clone()),
             caller_ip: call.caller_ip.map(str::to_owned),
             target_node: node,
             target_type: call.target.map(|(kind, _)| kind.to_owned()),

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
@@ -11,7 +11,7 @@ use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 
 use super::idempotency::{
-    ENDPOINTS, HEADER, caller_scope, normalize, request_fingerprints, select_idempotency_key,
+    ENDPOINTS, HEADER, normalize, request_fingerprints, select_idempotency_key,
 };
 use super::tests::{TestState, call, finished, state};
 use crate::bus::fake::Agent;
@@ -24,11 +24,7 @@ async fn keyed(
     key: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut req = s
-        .app
-        .request(method, uri)
-        .token("t")
-        .header("Idempotency-Key", key);
+    let mut req = s.app.request(method, uri).header("Idempotency-Key", key);
     if let Some(body) = body {
         req = req.json(body);
     }
@@ -49,7 +45,6 @@ async fn keyed_raw(
     let res = s
         .app
         .request(method, uri)
-        .token("t")
         .header("Idempotency-Key", key)
         .header("content-type", "application/json")
         .body(raw_body.to_owned())
@@ -780,75 +775,78 @@ async fn reads_take_no_key_and_writes_replay_or_conflict(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn keys_are_scoped_per_caller_and_never_store_raw_tokens() {
-    let mut h1 = HeaderMap::new();
-    h1.insert(
-        "authorization",
-        HeaderValue::from_static("Bearer token-alpha"),
-    );
-    let mut h2 = HeaderMap::new();
-    h2.insert(
-        "authorization",
-        HeaderValue::from_static("Bearer token-beta"),
-    );
-    let caller_a = caller_scope(&h1);
-    let caller_b = caller_scope(&h2);
-    assert_ne!(caller_a, caller_b);
-    assert!(!caller_a.contains("token-alpha"));
-    assert_eq!(caller_a.len(), 64);
+async fn idempotency_keys_are_scoped_by_node_even_with_the_same_bearer_header(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    for (name, ip) in [("alpha", "10.44.0.40"), ("beta", "10.44.0.41")] {
+        db::access::insert_operator_node(name, ip, "linux", now)
+            .await
+            .unwrap();
+        db::access::add_grant(name, super::tests::SERVING_NODE, now)
+            .await
+            .unwrap();
+    }
+    let mut ids = Vec::new();
+    for (caller, ip, node, token) in [
+        ("alpha", [10, 44, 0, 40], "a", "ignored"),
+        ("beta", [10, 44, 0, 41], "b", "ignored"),
+        ("alpha", [10, 44, 0, 40], "a", "also-ignored"),
+    ] {
+        let response = s
+            .app
+            .post("/api/v1/nodes")
+            .with_ip(ip)
+            .token(token)
+            .header("Idempotency-Key", "shared-key")
+            .json(json!({"name": node, "host": "host", "ssh_host_fingerprint": super::tests::FP}))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::ACCEPTED,
+            "{}",
+            response.text()
+        );
+        let reply: Value = serde_json::from_str(&response.text()).unwrap();
+        let id = uuid::Uuid::parse_str(reply["data"]["id"].as_str().unwrap()).unwrap();
+        let identified = crate::access::caller(std::net::Ipv4Addr::from(ip).into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(identified.node, caller);
+        let stored = idb::find(&identified.idempotency_scope, "node.add", "shared-key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.operation_id, id);
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(ids[0], ids[2]);
 
-    let op_a = crate::operations::record("n1", "route.create", json!({}))
+    // Reusing the address for another registration does not replay the former node's receipt.
+    assert!(db::node_removal::delete("alpha", true).await.unwrap());
+    let replaced_at = now + chrono::TimeDelta::seconds(1);
+    db::access::insert_operator_node("alpha", "10.44.0.40", "linux", replaced_at)
         .await
         .unwrap();
-    let op_b = crate::operations::record("n1", "route.create", json!({}))
+    db::access::add_grant("alpha", super::tests::SERVING_NODE, replaced_at)
         .await
         .unwrap();
-    assert!(
-        idb::insert(
-            &idb::NewRecord {
-                caller: &caller_a,
-                scope: "route.create",
-                key: "shared-key",
-                fingerprint: "fp-a",
-                secret_verifier: None,
-                operation_id: op_a.id,
-            },
-            Utc::now()
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        idb::insert(
-            &idb::NewRecord {
-                caller: &caller_b,
-                scope: "route.create",
-                key: "shared-key",
-                fingerprint: "fp-b",
-                secret_verifier: None,
-                operation_id: op_b.id,
-            },
-            Utc::now()
-        )
-        .await
-        .unwrap()
-    );
+    let response = s
+        .app
+        .post("/api/v1/nodes")
+        .with_ip([10, 44, 0, 40])
+        .header("Idempotency-Key", "shared-key")
+        .json(json!({"name": "new-node", "host": "host", "ssh_host_fingerprint": super::tests::FP}))
+        .await;
     assert_eq!(
-        idb::find(&caller_a, "route.create", "shared-key")
-            .await
-            .unwrap()
-            .unwrap()
-            .operation_id,
-        op_a.id
+        response.status(),
+        StatusCode::ACCEPTED,
+        "{}",
+        response.text()
     );
-    assert_eq!(
-        idb::find(&caller_b, "route.create", "shared-key")
-            .await
-            .unwrap()
-            .unwrap()
-            .operation_id,
-        op_b.id
-    );
+    let reply: Value = serde_json::from_str(&response.text()).unwrap();
+    assert_ne!(reply["data"]["id"], json!(ids[0]));
 }
 
 #[test]

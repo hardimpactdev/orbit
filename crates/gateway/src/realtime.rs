@@ -196,6 +196,7 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
     'name', n.name, 'host', n.host, 'version', n.version,
     'checked_in', n.seal_key IS NOT NULL OR n.version IS NOT NULL,
     'created_at', n.created_at, 'platform', n.platform,
+    'wireguard_ip', n.wireguard_ip, 'agent', n.agent,
     'roles', json(COALESCE(
         (SELECT json_group_array(json_object('role', role, 'status', status, 'created_at', created_at))
          FROM (SELECT role, status, created_at FROM node_roles WHERE node = n.name ORDER BY role)),
@@ -391,6 +392,8 @@ struct StoredNode {
     checked_in: i64,
     created_at: String,
     platform: String,
+    wireguard_ip: Option<String>,
+    agent: i64,
     #[serde(default)]
     roles: Vec<StoredRole>,
 }
@@ -534,6 +537,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 seal_key: None,
                 platform: n.platform.clone(),
                 wireguard_public_key: None,
+                wireguard_ip: n.wireguard_ip.clone(),
+                agent: n.agent != 0,
                 settings: Default::default(),
             };
             let fresh = state
@@ -551,7 +556,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "roles": roles,
                 "online": liveness.is_online(),
                 "health": health,
-                "agent": liveness.agent_json(),
+                "agent": if db_node.agent { liveness.agent_json() } else { json!(false) },
+                "wireguard_ip": n.wireguard_ip,
                 "last_seen": state.presence.last_seen(&n.name),
                 "version": n.version,
                 "created_at": created_at,
@@ -921,6 +927,7 @@ mod tests {
             "10.0.0.6",
             &["app-dev".into()],
             &orbit_proto::RoleSettings::default(),
+            None,
             Utc::now(),
         )
         .await
@@ -952,6 +959,7 @@ mod tests {
                 "online",
                 "health",
                 "agent",
+                "wireguard_ip",
                 "last_seen",
                 "version",
                 "created_at",
@@ -1157,6 +1165,7 @@ mod tests {
             http_status: 200,
             error_code: None,
             message: None,
+            caller_node: None,
             caller_ip: None,
             target_node: Some("n2".into()),
             target_type: Some("node".into()),

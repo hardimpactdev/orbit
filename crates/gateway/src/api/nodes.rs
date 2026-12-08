@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
 use crate::{
-    AppState,
+    AppState, access,
     bootstrap::{self, Target},
     converge, db, nats_auth,
     operations::{self, kind},
@@ -55,7 +55,7 @@ pub(super) fn view(
         "roles": n.roles,
         "online": liveness.is_online(),
         "health": converge::health(liveness, &items),
-        "agent": liveness.agent_json(),
+        "agent": if n.agent { liveness.agent_json() } else { json!(false) },
         "last_seen": state.presence.last_seen(&n.name),
         "version": n.version,
         "created_at": n.created_at,
@@ -63,6 +63,7 @@ pub(super) fn view(
         "seal_key": n.seal_key,
         "platform": n.platform,
         "wireguard_public_key": n.wireguard_public_key,
+        "wireguard_ip": n.wireguard_ip,
         "settings": n.settings,
     });
     if detail {
@@ -93,7 +94,7 @@ pub(super) async fn find_node(name: &str) -> ApiResult<db::Node> {
 }
 
 /// Node names are one NATS subject token: letters, digits, `-` and `_`, at most 63.
-pub(super) fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name
             .bytes()
@@ -128,7 +129,7 @@ pub(super) fn check_role_mutable(role: &str) -> ApiResult<()> {
 /// Refuses role work on non-Linux operator devices (`macos`, `ipados`), matching Orbit's
 /// `ManagedNodeEligibility::allows` (`422 operation.kind_unavailable`).
 pub(super) fn check_managed_node_eligible(node: &db::Node, message: &str) -> ApiResult<()> {
-    if node.platform == "linux" {
+    if node.agent && node.platform == "linux" {
         Ok(())
     } else {
         Err(ApiError::new(
@@ -246,7 +247,11 @@ fn check_role_add_state(node: &str, role: &str, roles: &[db::Role]) -> ApiResult
 #[serde(deny_unknown_fields)]
 struct AddBody {
     name: String,
-    host: String,
+    host: Option<String>,
+    wireguard_ip: Option<String>,
+    #[serde(default = "default_agent")]
+    agent: bool,
+    platform: Option<String>,
     #[serde(default = "default_ssh_port")]
     ssh_port: u16,
     /// root on a fresh node, as in Orbit's node add.
@@ -255,7 +260,7 @@ struct AddBody {
     /// A key in the Gateway's key folder; never a key itself.
     #[serde(default = "default_ssh_key")]
     ssh_key: String,
-    ssh_host_fingerprint: String,
+    ssh_host_fingerprint: Option<String>,
     #[serde(default = "default_login_user")]
     login_user: String,
     #[serde(default)]
@@ -273,6 +278,10 @@ struct AddBody {
     settings: orbit_proto::RoleSettings,
     #[serde(default)]
     roles: Vec<String>,
+}
+
+fn default_agent() -> bool {
+    true
 }
 
 fn default_ssh_port() -> u16 {
@@ -323,7 +332,25 @@ async fn add(
             "name must be 1 to 63 letters, digits, - or _",
         ));
     }
-    let host = body.host.trim();
+    if !body.agent {
+        return add_without_agent(&state, body).await;
+    }
+    if body.platform.as_deref().is_some_and(|p| p != "linux") {
+        return Err(ApiError::validation(
+            "platform",
+            "A node with an agent runs Linux.",
+        ));
+    }
+    let host =
+        body.host.as_deref().map(str::trim).ok_or_else(|| {
+            ApiError::validation("host", "host is required for a node with an agent")
+        })?;
+    let wireguard_ip = match body.wireguard_ip.as_deref() {
+        Some(ip) => Some(wireguard_address(ip)?),
+        None => access::canonical_address(host),
+    }
+    .map(|ip| ip.to_string());
+    let ssh_host_fingerprint = body.ssh_host_fingerprint.take().unwrap_or_default();
     Endpoint::new(host, body.ssh_port, &body.ssh_user)
         .map_err(|m| ApiError::validation("host", m))?;
     if !bootstrap::valid_key_name(&body.ssh_key) {
@@ -332,7 +359,7 @@ async fn add(
             "ssh_key must name a key in the Gateway's key folder",
         ));
     }
-    if !ssh::valid_fingerprint(&body.ssh_host_fingerprint) {
+    if !ssh::valid_fingerprint(&ssh_host_fingerprint) {
         return Err(ApiError::validation(
             "ssh_host_fingerprint",
             "ssh_host_fingerprint must be SHA256:<base64>, as ssh-keygen -l prints it",
@@ -414,7 +441,7 @@ async fn add(
         ssh_port: body.ssh_port,
         ssh_user: body.ssh_user,
         ssh_key: body.ssh_key,
-        ssh_host_fingerprint: body.ssh_host_fingerprint,
+        ssh_host_fingerprint,
         login_user: body.login_user,
         http_port,
         https_port,
@@ -441,12 +468,37 @@ async fn add(
                 format!("node {name} already exists"),
             ));
         }
+        let existing_address = existing
+            .as_ref()
+            .and_then(|node| node.wireguard_ip.as_deref());
+        let wireguard_ip = wireguard_ip.as_deref().or(existing_address);
+        if state.serving_node.as_deref() == Some(&name) && existing_address != wireguard_ip {
+            return Err(ApiError::conflict(
+                "node.serving_host",
+                "The serving host's address is configured by the Gateway.",
+            ));
+        }
+        check_address_available(&name, wireguard_ip).await?;
         check_requested_roles_singleton(&name, &target.roles).await?;
         if existing.is_some() {
-            db::reenroll_node_with_settings(&name, host, &target.roles, &target.settings, now)
-                .await?;
-        } else if !db::insert_node_with_settings(&name, host, &target.roles, &target.settings, now)
-            .await?
+            db::reenroll_node_with_settings(
+                &name,
+                host,
+                &target.roles,
+                &target.settings,
+                wireguard_ip,
+                now,
+            )
+            .await?;
+        } else if !db::insert_node_with_settings(
+            &name,
+            host,
+            &target.roles,
+            &target.settings,
+            wireguard_ip,
+            now,
+        )
+        .await?
         {
             return Err(ApiError::conflict(
                 "node.exists",
@@ -462,6 +514,68 @@ async fn add(
         res
     });
     Ok(accepted(op))
+}
+
+fn wireguard_address(raw: &str) -> ApiResult<std::net::IpAddr> {
+    access::canonical_address(raw).ok_or_else(|| {
+        ApiError::validation("wireguard_ip", "Enter the node's WireGuard IP address.")
+    })
+}
+
+async fn check_address_available(node: &str, address: Option<&str>) -> ApiResult<()> {
+    if let Some(address) = address
+        && let Some(holder) = db::access::node_at(address).await?
+        && holder.name != node
+    {
+        return Err(ApiError::conflict(
+            "node.wireguard_ip_taken",
+            format!(
+                "WireGuard address {address} belongs to node {}",
+                holder.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn add_without_agent(state: &AppState, body: AddBody) -> ApiResult<Response> {
+    if !body.roles.is_empty() {
+        return Err(ApiError::validation(
+            "roles",
+            "A node without an agent takes no roles.",
+        ));
+    }
+    let ip = wireguard_address(body.wireguard_ip.as_deref().unwrap_or_default())?;
+    if body
+        .host
+        .as_deref()
+        .is_some_and(|host| access::canonical_address(host) != Some(ip))
+    {
+        return Err(ApiError::validation(
+            "host",
+            "A node without an agent is reached at its wireguard_ip.",
+        ));
+    }
+    let platform = body.platform.as_deref().unwrap_or("linux");
+    if !super::node_settings::PLATFORMS.contains(&platform) {
+        return Err(ApiError::validation(
+            "platform",
+            "Choose linux, macos or ipados.",
+        ));
+    }
+    let ip = ip.to_string();
+    let node = super::transaction(async || {
+        check_address_available(&body.name, Some(&ip)).await?;
+        if !db::access::insert_operator_node(&body.name, &ip, platform, Utc::now()).await? {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {} already exists", body.name),
+            ));
+        }
+        find_node(&body.name).await
+    })
+    .await?;
+    Ok((StatusCode::CREATED, data(view(state, node, &[], false))).into_response())
 }
 
 /// Refuses re-keying credentials on a node that is not an active, managed Linux node with a
@@ -540,7 +654,10 @@ async fn list(
 async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
     let n = find_node(&node).await?;
     let tools = db::tools::list(&n.name).await?;
-    Ok(data(view(&state, n, &tools, true)))
+    let (can_access, accessible_by) = db::access::grants_of(&n.name).await?;
+    let mut node = view(&state, n, &tools, true);
+    node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});
+    Ok(data(node))
 }
 
 /// What a node removal asks for, as Orbit's `RemoveNodeRequest` reads its optional body: `offline` removes the
@@ -575,6 +692,12 @@ async fn remove(
     Path(node): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    if state.serving_node.as_deref() == Some(&node) {
+        return Err(ApiError::conflict(
+            "node.serving_host",
+            "The Gateway's serving host cannot be removed.",
+        ));
+    }
     let Removal { offline, force } = removal(&body)?;
     find_node(&node).await?;
     let claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
@@ -591,7 +714,7 @@ async fn remove(
         if let Some(refused) = db::node_removal::refusal_for(&node, offline).await? {
             return Err(ApiError::conflict(refused.code, refused.message));
         }
-        if !offline && n.platform != "linux" {
+        if !offline && (!n.agent || n.platform != "linux") {
             return Err(ApiError::conflict(
                 "node.executor_unavailable",
                 "This Node runs no agent that can remove Orbit from it. Remove it with offline and force.",
