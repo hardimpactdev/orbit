@@ -256,14 +256,27 @@ fn websocket(
         .set_write_timeout(Some(left))
         .map_err(|error| failed(error.to_string()))?;
     let url = format!("ws://incus{operation}/websocket?secret={secret}");
-    let (socket, _) = tungstenite::client::client(url.as_str(), stream).map_err(|error| {
-        failed(match error {
-            tungstenite::HandshakeError::Failure(error) => scrub(&error.to_string(), secret),
-            tungstenite::HandshakeError::Interrupted(_) => {
-                "the handshake did not finish".to_owned()
+    // The stream reads within the deadline, so a handshake Incus has not answered by then stops as interrupted.
+    let (socket, _) =
+        tungstenite::client::client(url.as_str(), stream).map_err(|error| match error {
+            tungstenite::HandshakeError::Interrupted(_) => Failure::new(
+                TIMEOUT,
+                format!("{operation} websocket {fd}: the handshake did not finish by the deadline"),
+            ),
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                Failure::new(
+                    TIMEOUT,
+                    format!(
+                        "{operation} websocket {fd}: the handshake did not finish by the deadline"
+                    ),
+                )
             }
-        })
-    })?;
+            tungstenite::HandshakeError::Failure(error) => {
+                failed(scrub(&error.to_string(), secret))
+            }
+        })?;
     Ok(socket)
 }
 

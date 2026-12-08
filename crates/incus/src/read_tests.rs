@@ -20,6 +20,8 @@ struct Fake {
     requests: Arc<Mutex<Vec<(String, usize)>>>,
     /// How long the fake waits before each answer.
     pause: Arc<Mutex<std::time::Duration>>,
+    /// How many answers the fake has written.
+    answered: Arc<std::sync::atomic::AtomicUsize>,
     /// The raw answers to `GET /internal/ready`.
     ready: Arc<Mutex<Ready>>,
 }
@@ -89,6 +91,8 @@ impl Fake {
             then: is_ready(),
         }));
         let script = Arc::clone(&ready);
+        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let written = Arc::clone(&answered);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -120,6 +124,7 @@ impl Fake {
                 let delay = *wait.lock().expect("pause");
                 std::thread::sleep(delay);
                 let _ = stream.write_all(reply.as_bytes());
+                written.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
         Self {
@@ -128,6 +133,7 @@ impl Fake {
             requests,
             ready,
             pause,
+            answered,
         }
     }
 
@@ -273,7 +279,11 @@ fn a_long_snapshot_history_with_large_configs_reads_one_snapshot_at_a_time() {
         &json!({"name": "copy-1", "status": "Running", "config": {"volatile.uuid": "u"}}),
         &snapshots,
     );
-    let read = instance_read(&fake.order()).expect("a read");
+    // The deadline is not what this test checks: 20 answers of 600 KB in a debug build on a loaded Node may take longer than
+    // the usual 5 s.
+    let mut order = fake.order();
+    order["timeout_seconds"] = json!(600);
+    let read = instance_read(&order).expect("a read");
     let InstanceRead::Present { snapshots, .. } = read else {
         panic!("present: {read:?}")
     };
@@ -1304,26 +1314,28 @@ fn devices_takes_only_a_boolean() {
 fn devices_reads_within_one_deadline_of_at_most_60_seconds() {
     assert_eq!(crate::read::devices_budget(600), 60);
     assert_eq!(crate::read::devices_budget(30), 30);
-    // Each answer comes within the deadline, but the read's three answers together outlast it: one deadline spans the read.
+    // Each answer comes within the 2 s deadline, but two answers together outlast it: one deadline spans the read. A slow
+    // Node only makes the read reach its deadline sooner.
     let fake = Fake::instance(&devised(), &[("s1", "2026-11-30T09:00:00Z", json!({}))]);
-    *fake.pause.lock().expect("pause") = std::time::Duration::from_millis(350);
+    *fake.pause.lock().expect("pause") = std::time::Duration::from_millis(1_500);
     let mut order = fake.order();
-    order["timeout_seconds"] = json!(1);
+    order["timeout_seconds"] = json!(2);
     order["devices"] = json!(true);
-    let started = std::time::Instant::now();
+    let failure = instance_read(&order).expect_err("a timeout");
     assert_eq!(
-        instance_read(&order).map_err(|failure| failure.code),
-        Err("incus.operation_timeout")
+        failure.code, "incus.operation_timeout",
+        "{}",
+        failure.detail
     );
+    // The read ends at the deadline and does not wait for the answer it asked for: the fake writes a second answer 1.5 s
+    // after its request, at least 1 s after the deadline. On a Node slow enough that the first answer itself comes only at
+    // the deadline, the read ends on that first request.
+    let answered = fake.answered.load(std::sync::atomic::Ordering::SeqCst);
+    let targets = fake.targets();
     assert!(
-        started.elapsed() < std::time::Duration::from_millis(1_400),
-        "it ends at the deadline: {:?}",
-        started.elapsed()
-    );
-    assert_eq!(
-        fake.targets().len(),
-        3,
-        "the deadline ends the read at its third answer"
+        answered < targets.len() || targets.len() == 1,
+        "the read ended before the fake answered its last request: {answered} answers to {targets:?}; {}",
+        failure.detail
     );
 }
 

@@ -22,10 +22,12 @@ const OP: &str = "4f1e2b7c-1d6a-4c55-9a3e-0b2f6d8e9a10";
 enum Script {
     /// Echo standard input to standard output, write `warn` to standard error, exit 3.
     Echo,
-    /// Never end: the client's deadline must kill it.
+    /// Run until a signal comes on the control websocket: the client's deadline must kill it.
     Hang,
     /// Write more output than any test allows.
     Flood,
+    /// Never answer the handshake of the standard output websocket.
+    Mute,
 }
 
 #[derive(Default)]
@@ -78,6 +80,18 @@ impl Fake {
                 .to_str()
                 .expect("utf-8"),
         )
+    }
+
+    /// The control messages, once the first one arrived: the kill reaches the fake on its own thread after the exec ended.
+    fn control(&self) -> Vec<String> {
+        let given_up = Instant::now() + Duration::from_secs(30);
+        loop {
+            let control = self.seen.lock().expect("seen").control.clone();
+            if !control.is_empty() || Instant::now() > given_up {
+                return control;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn logs(&self) -> Vec<PathBuf> {
@@ -211,6 +225,10 @@ fn serve(
         );
         return;
     }
+    if matches!(script, Script::Mute) && path.ends_with("?secret=bb11") {
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
     let Some(key) = key else {
         reply(
             &mut stream,
@@ -259,8 +277,12 @@ fn serve(
                     *finished.lock().expect("finished") = Some(3);
                 }
                 Script::Hang => {
-                    thread::sleep(Duration::from_secs(3));
+                    let killed = Instant::now() + Duration::from_secs(60);
+                    while finished.lock().expect("finished").is_none() && Instant::now() < killed {
+                        thread::sleep(Duration::from_millis(10));
+                    }
                 }
+                Script::Mute => {}
                 Script::Flood => {
                     let _ = out.send(Message::binary(vec![b'x'; 4096]));
                     thread::sleep(Duration::from_secs(3));
@@ -370,16 +392,29 @@ fn a_command_past_the_deadline_is_killed() {
             "p",
             "instance-7",
             &command(&argv, None, 1024),
-            Instant::now() + Duration::from_millis(600),
+            Instant::now() + Duration::from_secs(2),
         )
         .expect_err("a timeout");
-    assert_eq!(failure.code, TIMEOUT);
-    thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        fake.seen.lock().expect("seen").control,
-        [r#"{"command":"signal","signal":9}"#]
-    );
+    assert_eq!(failure.code, TIMEOUT, "{}", failure.detail);
+    assert_eq!(fake.control(), [r#"{"command":"signal","signal":9}"#]);
     assert_eq!(fake.logs(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_websocket_handshake_past_the_deadline_is_a_timeout_and_kills() {
+    let fake = Fake::new(Script::Mute);
+    let argv = argv();
+    let failure = fake
+        .local()
+        .exec(
+            "p",
+            "instance-7",
+            &command(&argv, None, 1024),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect_err("a timeout");
+    assert_eq!(failure.code, TIMEOUT, "{}", failure.detail);
+    assert_eq!(fake.control(), [r#"{"command":"signal","signal":9}"#]);
 }
 
 #[test]
@@ -396,8 +431,7 @@ fn output_over_the_bound_fails_and_kills() {
         )
         .expect_err("over the bound");
     assert_eq!(failure.code, API_FAILED);
-    thread::sleep(Duration::from_millis(100));
-    assert_eq!(fake.seen.lock().expect("seen").control.len(), 1);
+    assert_eq!(fake.control().len(), 1);
 }
 
 #[test]
