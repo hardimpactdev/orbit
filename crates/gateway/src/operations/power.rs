@@ -186,3 +186,26 @@ pub async fn activate(state: &AppState, i: &Instance) -> Result<(), String> {
         .await
         .map_err(db_err)
 }
+
+/// Wakes a sleeping development Instance through the power path before an action that needs its container running
+/// (`deploy`, `setup`, `clone`, `rename`, or `destroy` with teardown steps) and updates its recorded `power` to
+/// `awake`. Sends `web: false` because the caller needs the container awake rather than an HTTP app readiness probe.
+/// When `step` is named, the wake uses a deterministic step id within the current Operation.
+pub async fn ensure_awake(
+    state: &AppState,
+    i: &Instance,
+    step: Option<&str>,
+) -> Result<(), String> {
+    if i.is_production() || i.power != power::ASLEEP {
+        return Ok(());
+    }
+    require_online(state, &i.node).await?;
+    let params = json!({"instance_id": i.id, "web": false});
+    match step {
+        Some(step) => send_step(state, &i.node, action::INSTANCE_WAKE, step, params).await?,
+        None => send_action(state, &i.node, action::INSTANCE_WAKE, params).await?,
+    };
+    idb::set_power(i.id, power::AWAKE, Utc::now())
+        .await
+        .map_err(db_err)
+}

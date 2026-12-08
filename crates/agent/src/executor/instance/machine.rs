@@ -635,35 +635,39 @@ impl Machine for Container<'_> {
 
     fn start_container(&mut self) -> Result<(), String> {
         let unshift = self.source.as_ref().map(|s| container_name(s.instance_id));
-        let stopped = incus::instance(&self.project, &self.name)?
-            .ok_or_else(|| format!("container {} not found", self.name))?
-            .status
-            != "Running";
-        // A copy and an adopted seed are still another container's machine: before the first start each gets its own
-        // machine id, starts none of the default's units at boot and keeps none of its credentials.
-        if (unshift.is_some() || self.seed_archive.is_some()) && stopped {
-            copy::disable_boot_units(
-                &mut copy::Container {
-                    project: &self.project,
-                    name: &self.name,
-                },
-                &self.ctx.roles.prefix,
-            )?;
-            copy::remove_credentials(
-                &mut copy::Container {
-                    project: &self.project,
-                    name: &self.name,
-                },
-                &super::github::token_path(&self.ctx.roles),
-                self.id,
-            )?;
-            own_machine_id(&self.project, &self.name)?;
-            // The seed holds its default's unit and proxy port; the copy starts with its own.
-            if let Some(conn) = &self.conn {
-                super::conn::prepare_copy(&self.project, &self.name, self.id, conn)?;
+        if unshift.is_some() || self.seed_archive.is_some() {
+            let stopped = incus::instance(&self.project, &self.name)?
+                .ok_or_else(|| format!("container {} not found", self.name))?
+                .status
+                != "Running";
+            // A copy and an adopted seed are still another container's machine: before the first start each gets its
+            // own machine id, starts none of the default's units at boot and keeps none of its credentials.
+            if stopped {
+                copy::disable_boot_units(
+                    &mut copy::Container {
+                        project: &self.project,
+                        name: &self.name,
+                    },
+                    &self.ctx.roles.prefix,
+                )?;
+                copy::remove_credentials(
+                    &mut copy::Container {
+                        project: &self.project,
+                        name: &self.name,
+                    },
+                    &super::github::token_path(&self.ctx.roles),
+                    self.id,
+                )?;
+                own_machine_id(&self.project, &self.name)?;
+                // The seed holds its default's unit and proxy port; the copy starts with its own.
+                if let Some(conn) = &self.conn {
+                    super::conn::prepare_copy(&self.project, &self.name, self.id, conn)?;
+                }
             }
+            start_container(&self.project, &self.name, unshift.as_deref())
+        } else {
+            super::power::ensure_awake(self.ctx, self.id)
         }
-        start_container(&self.project, &self.name, unshift.as_deref())
     }
 
     fn address(&mut self) -> Result<String, String> {

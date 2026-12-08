@@ -90,6 +90,7 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
         .ok_or("instance.candidate_unavailable: the candidate Instance was removed")?;
     require_online(state, &candidate.node).await?;
     require_online(state, &i.node).await?;
+    super::power::ensure_awake(state, &candidate, Some("candidate-wake")).await?;
     let mut phases = serde_json::Map::new();
     // Orbit's "Check candidate source": the tree can change after admission, and the release builds from it.
     let t = Instant::now();

@@ -664,3 +664,211 @@ async fn logs_check_lines_and_need_the_node(app: Application) {
         StatusCode::NOT_FOUND
     );
 }
+
+fn sleeping_lifecycle_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::INSTANCE_WAKE => Ok(json!({"wake": "resumed", "restore": "complete"})),
+            action::INSTANCE_DEPLOY => Ok(json!({
+                "deployed": true,
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "seed": {"snapshot": "seed-1"},
+                "steps": [],
+                "started": [],
+                "cleaned": false,
+                "phases": {},
+            })),
+            action::INSTANCE_SETUP => Ok(json!({"steps": [], "seconds": 0.1})),
+            action::INSTANCE_SOURCE_READ => Ok(json!({
+                "branch": "feature/awake",
+                "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "dirty": false,
+            })),
+            action::INSTANCE_CREATE if params["flavor"] == "production" => {
+                Ok(json!({"volume": "vol-1"}))
+            }
+            action::INSTANCE_DESTROY => Ok(json!({"container": "instance", "removed": true})),
+            action::ROUTE_CADDY_CONVERGE => Ok(json!({})),
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+#[laravel::test(app = sleeping_lifecycle_app)]
+async fn sleeping_dev_instance_wakes_through_power_for_deploy_setup_rename_clone_and_destroy(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    db::insert_node("prod", "10.9.0.6", &["app-prod".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("prod", "app-prod", "active", Utc::now())
+        .await
+        .unwrap();
+    db::record_heartbeat("prod", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    db::record_seal_key("prod", &agent.seal_key("prod"))
+        .await
+        .unwrap();
+
+    let id = instance_on("dev", "shop", "laravel-app", "active").await;
+    let project_id = idb::get(id).await.unwrap().unwrap().project_id;
+    db::sql("UPDATE instances SET container = 'instance-1' WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .update()
+        .await
+        .unwrap();
+    db::steps::save_teardown_steps(
+        project_id,
+        &[db::steps::TeardownStep {
+            name: "cleanup".into(),
+            command: "true".into(),
+            timeout_seconds: 30,
+        }],
+    )
+    .await
+    .unwrap();
+
+    // 1. instance:deploy on sleeping default wakes first and updates power to awake.
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/deploy"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+    let sent = agent.runs();
+    let wake_at = sent
+        .iter()
+        .position(|r| {
+            r.kind == action::INSTANCE_WAKE
+                && r.params["instance_id"] == id
+                && r.params["web"] == false
+        })
+        .expect("deploy must wake sleeping instance first");
+    let deploy_at = sent
+        .iter()
+        .position(|r| r.kind == action::INSTANCE_DEPLOY)
+        .unwrap();
+    assert!(wake_at < deploy_at);
+
+    // 2. instance:setup on sleeping dev Instance wakes first and updates power to awake.
+    let before = agent.runs().len();
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = post(&s, &format!("/api/v1/instances/{id}/setup"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+    let runs = agent.runs();
+    let sent = &runs[before..];
+    let wake_at = sent
+        .iter()
+        .position(|r| r.kind == action::INSTANCE_WAKE && r.params["instance_id"] == id)
+        .expect("setup must wake sleeping instance first");
+    let setup_at = sent
+        .iter()
+        .position(|r| r.kind == action::INSTANCE_SETUP)
+        .unwrap();
+    assert!(wake_at < setup_at);
+
+    // 3. instance:rename on sleeping dev Instance wakes first and updates power to awake.
+    let before = agent.runs().len();
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/rename"),
+        Some(json!({"branch": "feature/awake"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+    let runs = agent.runs();
+    let sent = &runs[before..];
+    let wake_at = sent
+        .iter()
+        .position(|r| r.kind == action::INSTANCE_WAKE && r.params["instance_id"] == id)
+        .expect("rename must wake sleeping instance first");
+    let read_at = sent
+        .iter()
+        .position(|r| r.kind == action::INSTANCE_SOURCE_READ)
+        .unwrap();
+    assert!(wake_at < read_at);
+
+    // 4. instance:clone from sleeping dev candidate wakes candidate first and updates power.
+    let before = agent.runs().len();
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/clone"),
+        Some(json!({"node": "prod", "name": "live", "domain": "shop-prod.orbit"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().power,
+        idb::power::AWAKE
+    );
+    let runs = agent.runs();
+    let sent = &runs[before..];
+    let wake_at = sent
+        .iter()
+        .position(|r| r.kind == action::INSTANCE_WAKE && r.params["instance_id"] == id)
+        .expect("clone must wake sleeping candidate first");
+    let read_at = sent
+        .iter()
+        .position(|r| r.kind == action::INSTANCE_SOURCE_READ)
+        .unwrap();
+    assert!(wake_at < read_at);
+
+    // 5. instance:destroy with teardown steps recovers a failed, asleep Instance.
+    let before = agent.runs().len();
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    idb::set_status(id, idb::status::FAILED, Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = call(&s, Method::DELETE, &format!("/api/v1/instances/{id}"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(idb::get(id).await.unwrap().is_none());
+    let runs = agent.runs();
+    let sent = &runs[before..];
+    let wake_at = sent
+        .iter()
+        .position(|r| r.kind == action::INSTANCE_WAKE && r.params["instance_id"] == id)
+        .expect("destroy with teardown must wake failed asleep instance first");
+    let destroy_at = sent
+        .iter()
+        .position(|r| r.kind == action::INSTANCE_DESTROY)
+        .unwrap();
+    assert!(wake_at < destroy_at);
+}

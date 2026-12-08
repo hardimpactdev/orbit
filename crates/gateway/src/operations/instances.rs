@@ -876,6 +876,7 @@ async fn deploy_default(
         Some(saved) => saved,
         None => {
             require_online(state, &i.node).await?;
+            super::power::ensure_awake(state, &i, Some("deploy-wake")).await?;
             let branch = i
                 .branch
                 .clone()
@@ -993,6 +994,14 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             let teardown = crate::db::steps::teardown_steps(p.id)
                 .await
                 .map_err(db_err)?;
+            if !teardown.is_empty() && i.power == idb::power::ASLEEP {
+                match super::power::ensure_awake(&state, &i, Some("destroy-wake")).await {
+                    Ok(()) => {}
+                    // A failed Instance's container may already be gone; let destroy finish cleaning up.
+                    Err(e) if e.contains("unknown_target") => {}
+                    Err(e) => return Err(e),
+                }
+            }
             json!({"instance_id": i.id, "teardown_steps": teardown})
         };
         send_action(&state, &i.node, action::INSTANCE_DESTROY, params).await

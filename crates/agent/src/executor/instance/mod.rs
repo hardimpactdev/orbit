@@ -800,9 +800,9 @@ fn check_teardown(steps: &[TeardownStep]) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs the teardown steps in the Instance's workspace as `agent`, in order, after starting a stopped container (Orbit:
-/// from the repository root). A container whose workspace was never checked out for this Instance runs none. Answers
-/// each step's seconds.
+/// Runs the teardown steps in the Instance's workspace as `agent`, in order, after waking a sleeping or stopped
+/// container through the power path (Orbit: from the repository root). A container whose workspace was never checked
+/// out for this Instance runs none. Answers each step's seconds.
 fn teardown(
     ctx: &Context,
     project: &str,
@@ -813,7 +813,7 @@ fn teardown(
     if steps.is_empty() {
         return Ok(json!([]));
     }
-    start_container(project, name, None)?;
+    power::ensure_awake(ctx, id)?;
     let mark = pull_file(
         project,
         name,

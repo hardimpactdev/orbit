@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::super::roles::{Settings, caddy};
-use super::{Context, address, container_name, parse, project, start_container};
+use super::{Context, address, container_name, parse, project, start_container, wait_systemd};
 
 /// The restore pool's size: the smallest the power family allows.
 const POOL_THREADS: usize = orbit_power::MIN_THREADS;
@@ -95,11 +95,66 @@ fn yes() -> bool {
     true
 }
 
+/// Brings an existing development container to Running through `orbit_power`: restores and unfreezes a Frozen
+/// container, or discards stale sleep state and boots a Stopped one, then finishes the wake to close swap limits and
+/// remove the asleep marker. Answers `("resumed"|"booted", receipt)`.
+fn wake_with<T>(
+    mut wake_once: impl FnMut() -> Result<T, String>,
+    mut boot: impl FnMut() -> Result<(), String>,
+) -> Result<(&'static str, T), String> {
+    match wake_once() {
+        Ok(receipt) => Ok(("resumed", receipt)),
+        // Sleep stopped a container whose memory did not fit in swap: boot it, then finish the wake.
+        Err(e) if e == "instance.container_stopped" => {
+            boot()?;
+            let receipt = wake_once()?;
+            Ok(("booted", receipt))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Wakes Instance `instance_id` through `orbit_power`, booting a Stopped container first when sleep stopped it.
+/// Waits for DHCP only when `probe` requires the web port.
+fn wake_container(
+    ctx: &Context,
+    instance_id: u64,
+    probe: WebProbe,
+    ready: Option<Duration>,
+) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
+    let id = checked_id(instance_id)?;
+    let power = power(&ctx.roles)?;
+    let lock = power.lock(&id);
+    let _held = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    wake_with(
+        || power.wake(&id, probe, ready).map_err(|e| e.to_string()),
+        || {
+            let project = project(&ctx.roles);
+            let name = container_name(instance_id);
+            start_container(&project, &name, None)?;
+            if probe == WebProbe::Required {
+                address(&project, &name)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Wakes an existing development container through `orbit_power` (unfreezing a Frozen container, or discarding stale
+/// sleep state, booting a Stopped one and removing its asleep marker) without requiring the app's HTTP port to answer,
+/// then waits until systemd inside the container is ready.
+pub fn ensure_awake(ctx: &Context, instance_id: u64) -> Result<(), String> {
+    let _ = wake_container(ctx, instance_id, WebProbe::NotConfigured, None)?;
+    wait_systemd(&project(&ctx.roles), &container_name(instance_id))
+}
+
 /// Params [`WakeParams`]. Answers `{wake: "resumed"|"booted", restore, reason, processes, pages_read, ...}`. A failed
 /// wake keeps the marker, so Caddy keeps visitors away from an app that does not answer.
 pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: WakeParams = parse(params)?;
-    let id = checked_id(p.instance_id)?;
+    let _ = checked_id(p.instance_id)?;
     if p.ready_seconds
         .is_some_and(|s| s == 0 || s > MAX_READY_SECONDS)
     {
@@ -111,24 +166,7 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         WebProbe::NotConfigured
     };
     let ready = p.ready_seconds.map(Duration::from_secs);
-    let power = power(&ctx.roles)?;
-    let lock = power.lock(&id);
-    let _held = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (how, receipt) = match power.wake(&id, probe, ready) {
-        Ok(receipt) => ("resumed", receipt),
-        // Sleep stopped a container whose memory did not fit in swap: boot it, then finish the wake.
-        Err(e) if e.to_string() == "instance.container_stopped" => {
-            let project = project(&ctx.roles);
-            let name = container_name(p.instance_id);
-            start_container(&project, &name, None)?;
-            address(&project, &name)?;
-            let receipt = power.wake(&id, probe, ready).map_err(|e| e.to_string())?;
-            ("booted", receipt)
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    let (how, receipt) = wake_container(ctx, p.instance_id, probe, ready)?;
     let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
     answer["wake"] = json!(how);
     Ok(answer)
@@ -288,5 +326,57 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_with_resumes_frozen_without_booting_and_boots_stopped_then_finishes_wake() {
+        // Frozen (or already Running): power.wake succeeds on the first call; boot is never called.
+        let mut boots = 0;
+        let (how, receipt) = wake_with(
+            || Ok("complete"),
+            || {
+                boots += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((how, receipt, boots), ("resumed", "complete", 0));
+
+        // Stopped-asleep: first wake discards stale plan and returns instance.container_stopped;
+        // boot starts the container, and the second wake clears the asleep marker.
+        let events = std::cell::RefCell::new(Vec::new());
+        let stopped = std::cell::Cell::new(true);
+        let (how, receipt) = wake_with(
+            || {
+                if stopped.get() {
+                    events.borrow_mut().push("wake:stopped");
+                    Err("instance.container_stopped".into())
+                } else {
+                    events.borrow_mut().push("wake:finish");
+                    Ok("not_needed")
+                }
+            },
+            || {
+                events.borrow_mut().push("boot");
+                stopped.set(false);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((how, receipt), ("booted", "not_needed"));
+        assert_eq!(*events.borrow(), ["wake:stopped", "boot", "wake:finish"]);
+
+        // Any other error propagates without attempting a boot.
+        let mut boots = 0;
+        let err = wake_with::<()>(
+            || Err("instance.container_frozen_unmanaged".into()),
+            || {
+                boots += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "instance.container_frozen_unmanaged");
+        assert_eq!(boots, 0);
     }
 }

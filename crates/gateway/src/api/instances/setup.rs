@@ -71,6 +71,7 @@ async fn job(state: AppState, operation: Uuid, id: i64) -> JobResult {
         );
     }
     require_online(&state, &i.node).await?;
+    operations::power::ensure_awake(&state, &i, Some("setup-wake")).await?;
     send_action(
         &state,
         &i.node,
