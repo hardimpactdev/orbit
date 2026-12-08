@@ -87,6 +87,8 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` (starts 
 - Runs inside whole-action `instance.create`, `instance.deploy`, and production release deploys (installing matching `systemd` Project processes, keeping Instance-owned Processes, and removing stale units on deploy); installing Docker Project processes onto Instances is not built yet (`process.target_unsupported`).
 </Accordion>
 
+The node has up to 25 minutes to pull the image and create a `docker` Process; a `systemd` Process has 5 minutes.
+
 ## Error codes
 
 | Status | Code | Meaning |
