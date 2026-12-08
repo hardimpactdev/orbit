@@ -4,8 +4,11 @@
 [Unit]
 Description=Orbit development mail: Mailpit ({{prefix}})
 Documentation=https://mailpit.axllent.org/docs/
+# Incus is socket-activated: Wants= puts it in the boot, so After= orders Mailpit behind the bridge.
 After=network-online.target incus.service
-Wants=network-online.target
+Wants=network-online.target incus.service
+# A late bridge address: Mailpit restarts until it binds, and no start limit ever stops those restarts.
+StartLimitIntervalSec=0
 
 [Service]
 User={{prefix}}-mailpit

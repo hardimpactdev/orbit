@@ -182,6 +182,18 @@ mod tests {
         assert!(unit.contains("ExecStart=/opt/orbit-omega/tools/bin/mailpit\n"));
         assert!(unit.contains("User=orbit-omega-mailpit\n"));
         assert!(unit.contains("EnvironmentFile=/etc/orbit-omega/mailpit.env\n"));
+        // SMTP binds the bridge's address: the unit pulls the socket-activated Incus into the boot and starts after
+        // it, and restarts should the address still come late.
+        assert!(
+            unit.contains("\nWants=network-online.target incus.service\n"),
+            "{unit}"
+        );
+        assert!(
+            unit.contains("\nAfter=network-online.target incus.service\n"),
+            "{unit}"
+        );
+        assert!(unit.contains("\nStartLimitIntervalSec=0\n"), "{unit}");
+        assert!(unit.contains("\nRestart=always\n"), "{unit}");
         // The service restarts when its settings or its binary change.
         assert!(steps.contains(&Step::Service {
             unit: "orbit-omega-mailpit.service".into(),

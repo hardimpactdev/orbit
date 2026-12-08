@@ -594,7 +594,8 @@ pub fn render_proxy_unit(cfg: &Config) -> String {
         "[Unit]\n\
          Description=Orbit Instance egress proxy\n\
          After=network-online.target incus.service {table_unit}\n\
-         Wants=network-online.target\n\
+         Wants=network-online.target incus.service\n\
+         StartLimitIntervalSec=0\n\
          BindsTo={table_unit}\n\
          PartOf={table_unit}\n\
          \n\
@@ -1076,6 +1077,16 @@ mod tests {
         let cfg = Config::from_settings(&s);
         let u = render_proxy_unit(&cfg);
         assert!(u.contains("BindsTo=orbit-omega-instance-egress-table.service"));
+        // Squid binds the bridge's address: Incus joins the boot and Squid starts after it.
+        assert!(
+            u.contains("\nWants=network-online.target incus.service\n"),
+            "{u}"
+        );
+        assert!(
+            u.contains("\nAfter=network-online.target incus.service "),
+            "{u}"
+        );
+        assert!(u.contains("\nStartLimitIntervalSec=0\n"), "{u}");
         assert!(u.contains("User=orbit-omega-egress"));
         assert!(
             u.contains("ExecStartPre=+/usr/sbin/nft list table inet orbit_omega_instance_egress")

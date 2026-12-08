@@ -454,11 +454,14 @@ mod tests {
 
     #[test]
     fn caddy_starts_after_incus_and_restarts_until_the_bridge_address_exists() {
-        // Reverb's listener for Instances binds the bridge's address; at boot Incus brings it up after Caddy would start.
+        // Reverb's listener for Instances binds the bridge's address, which Incus brings up. Incus is socket-activated, so
+        // at boot After= alone orders nothing: Wants= puts Incus in the boot so Caddy starts behind its bridge.
         for server in [caddy::server(&settings("orbit-omega")), adopted()] {
             let steps = install_for(&settings("orbit-omega"), &server);
             let dropin = file(&steps, &server.dropin("orbit-omega-websocket"));
+            assert!(dropin.contains("\nWants=incus.service\n"), "{dropin}");
             assert!(dropin.contains("\nAfter=incus.service\n"), "{dropin}");
+            assert!(dropin.contains("\nStartLimitIntervalSec=0\n"), "{dropin}");
             assert!(dropin.contains("\nRestart=on-failure\n"), "{dropin}");
             assert!(dropin.contains("\nRestartSec=2\n"), "{dropin}");
         }
