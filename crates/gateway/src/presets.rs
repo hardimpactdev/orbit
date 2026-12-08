@@ -7,8 +7,7 @@
 //!   container port 5173 under `--base=/__orbit/vite/`. Excluded from default Instances (Orbit's
 //!   `servesVite`).
 //! - `vp-dev`: `vp dev` on the same port under `/__orbit/vite/`. The agent resolves the bare `vp`
-//!   to the runtime folder's `current/bin/vp`. Runs on both default and copy Instances. A Project
-//!   process may keep a vp-dev preset it has, but a new one may name only `vite`.
+//!   to the runtime folder's `current/bin/vp`. Runs on both default and copy Instances.
 
 use serde_json::{Map, Value, json};
 

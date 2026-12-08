@@ -26,7 +26,7 @@ use super::{find_project, rules::Errors};
 use crate::{
     api::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit},
     db::projects::{self as pdb, ProjectProcess},
-    presets::{self, VITE, VP_DEV},
+    presets::{self, VITE},
 };
 
 pub const REDACTED: &str = "[REDACTED]";
@@ -648,13 +648,16 @@ fn validate_spec(
         }
     }
 
-    // A new project process may name only the vite preset; an edit keeps the preset it has.
+    // A new project process may name a known preset (vite or vp-dev); an edit keeps the preset
+    // it has. Omega has no capture step, so a vp-dev process is created like any other.
     let stored_preset = stored.and_then(|s| s.get("preset")).and_then(Value::as_str);
     if spec.contains_key("preset") || stored_preset.is_some() {
         let expected = if stored.is_some() {
             stored_preset
         } else {
-            Some(VITE)
+            spec.get("preset")
+                .and_then(Value::as_str)
+                .filter(|p| presets::is_known(p))
         };
         let version = |s: Option<&Map<String, Value>>| {
             s.and_then(|s| s.get("preset_version"))
@@ -676,11 +679,7 @@ fn validate_spec(
         {
             e.add(
                 "spec.preset",
-                if expected == Some(VITE) && spec.get("preset").and_then(Value::as_str) != Some(VP_DEV) {
-                    "a vite process must be a development-only systemd process with the canonical vite command"
-                } else {
-                    "only an existing captured vp-dev process with its canonical command and preset metadata can be edited"
-                },
+                "a preset process (vite or vp-dev) must be a development-only systemd process with the preset's canonical command, and an edit keeps its preset and version",
             );
         }
         if spec
@@ -1049,8 +1048,24 @@ mod tests {
         assert!(!check_edit(&stored, json!({"command": ["vp", "dev"]})).is_empty());
         assert!(!check_edit(&stored, json!({"preset": "vite"})).is_empty());
         assert!(!check_edit(&stored, json!({"preset_version": null})).is_empty());
-        // A new Project process may not name vp-dev.
-        assert!(!check(&["development"], Value::Object(stored)).is_empty());
+    }
+
+    #[test]
+    fn a_new_vp_dev_process_takes_its_canonical_command() {
+        // nckrtl's vp-dev comes over as a new Project process: Omega has no capture step.
+        assert_eq!(
+            check(&["development"], Value::Object(vp_dev_spec())),
+            Vec::<String>::new()
+        );
+        let mut other = vp_dev_spec();
+        other.insert("command".into(), json!(["vp", "dev"]));
+        assert!(!check(&["development"], Value::Object(other)).is_empty());
+        let mut production = vp_dev_spec();
+        production.remove("environment_file");
+        assert!(!check(&["development", "production"], Value::Object(production)).is_empty());
+        let mut unknown = vp_dev_spec();
+        unknown.insert("preset".into(), json!("next-dev"));
+        assert!(!check(&["development"], Value::Object(unknown)).is_empty());
     }
 
     #[test]

@@ -73,7 +73,7 @@ Values inside `spec.environment` are stored encrypted in the Gateway:
 
 ### Development presets
 
-A development-only `systemd` Project process can declare the `vite` preset (`preset: "vite"`, `preset_version: 1`) with the canonical command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`. Existing captured `vp-dev` templates, with the canonical command `["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}", "--strictPort", "--base=/__orbit/vite/"]`, can also be edited while keeping their preset metadata and command. Presets refuse `required_mount_paths` because the preset owns that configuration.
+A development-only `systemd` Project process can declare one of two presets, each with its canonical command: `vite` (`preset: "vite"`, `preset_version: 1`, command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`) or `vp-dev` (`preset: "vp-dev"`, `preset_version: 1`, command `["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}", "--strictPort", "--base=/__orbit/vite/"]`). An edit keeps the preset, its version and its command. Presets refuse `required_mount_paths` because the preset owns that configuration.
 
 In the Instance container a preset runs its own command and receives Orbit's development-server environment projection:
 
