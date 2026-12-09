@@ -22,6 +22,7 @@ use super::{
 };
 
 mod completion;
+mod production;
 
 const COMMIT: &str = "3299c4da37b3b40b0bda289a2a8b5f8087c36a7e";
 const OLD_ROOT: &str =
@@ -174,7 +175,8 @@ async fn plan_one_with_environment(
     let server = Server::start(move |call| {
         assert_eq!(call.method, Method::GET);
         match call.uri.as_str() {
-            "/api/v1/projects" => get(json!([{"id":10,"slug":"dlf"}])),
+            "/api/v1/projects" => get(json!([{"id":10,"slug":"dlf"},
+                {"id":11,"slug":crate::import::SKIPPED_PROJECT}])),
             "/api/v1/nodes" => get(json!([{"id":9,"name":"beast"},{"id":17,"name":"services"}])),
             "/api/v1/routes" => get(json!(routes)),
             "/api/v1/instances" => get(json!(instance.iter().collect::<Vec<_>>())),
@@ -201,9 +203,17 @@ async fn plan_one_with_environment(
             uri => panic!("unexpected source request {uri}"),
         }
     }).await;
-    plan::build(&server.http(), seeds, &["dlf".into(), "unlisted".into()])
-        .await
-        .unwrap()
+    plan::build(
+        &server.http(),
+        seeds,
+        &[
+            "dlf".into(),
+            "unlisted".into(),
+            crate::import::SKIPPED_PROJECT.into(),
+        ],
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
