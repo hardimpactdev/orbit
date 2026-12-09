@@ -526,6 +526,14 @@ pub fn run_server(
     Ok(changes > 0)
 }
 
+/// Reports whether the managed container `container` exists in Docker.
+pub fn container_exists(container: &str) -> Result<bool, String> {
+    docker::run(Duration::from_secs(30), async |client| {
+        Ok(client.inspect(container).await?.is_some())
+    })
+    .map_err(|error| error.to_string())
+}
+
 /// Removes the labelled server by immutable ID and preserves the volume.
 pub fn remove(server: &Server) -> Result<bool, String> {
     let owner = container_labels(server);

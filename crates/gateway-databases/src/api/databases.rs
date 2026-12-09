@@ -720,7 +720,8 @@ pub async fn rebind_server(state: &AppState, server: &ddb::Server) -> JobResult 
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {} has no admin password", server.slug))?;
-    let params = server_create_params(&server, address, password.as_str()).await?;
+    let mut params = server_create_params(&server, address, password.as_str()).await?;
+    params["rebind"] = json!(true);
     let step = format!("rebind-{}", server.id);
     let out = operations::send_step(
         state,
@@ -731,6 +732,9 @@ pub async fn rebind_server(state: &AppState, server: &ddb::Server) -> JobResult 
     )
     .await
     .map_err(|e| format!("database server {}: {e}", server.slug))?;
+    if out["rebound"].as_bool() == Some(false) {
+        return skipped("external_container");
+    }
     let bound = out["addresses"][0].as_str().unwrap_or(address);
     ddb::set_server_bindings(
         server.id,

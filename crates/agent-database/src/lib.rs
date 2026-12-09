@@ -181,7 +181,10 @@ pub fn server_create(
     };
     let path = database::active_servers_file(settings.state);
     let out = create_server(settings, params, bridge_gateway, &set_lan);
-    let recorded = record_create(&path, slug, out.is_ok());
+    let record_live = out
+        .as_ref()
+        .is_ok_and(|value| value["rebound"].as_bool() != Some(false));
+    let recorded = record_create(&path, slug, record_live);
     // The create's own failure names the cause; a failure to record comes second.
     let out = out?;
     recorded?;
@@ -234,6 +237,22 @@ fn create_server(
     if !admin_password_ok(password) {
         return Err(session::PASSWORD_ERROR.into());
     }
+    let server = database::server(settings.prefix, driver, slug, port.get());
+    if bool_param(params, "rebind")?
+        && !database::container_exists(&server.container)?
+        && std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from((address, port.get())),
+            std::time::Duration::from_secs(2),
+        )
+        .is_ok()
+    {
+        return Ok(json!({
+            "rebound": false,
+            "addresses": [address.to_string()],
+            "bridge_address": Value::Null,
+            "lan_address": Value::Null,
+        }));
+    }
     let bridge = bridge_gateway()?;
     let lan = match params.get("lan_address") {
         None => None,
@@ -249,7 +268,6 @@ fn create_server(
     let mut binds = vec![address];
     binds.extend(bridge.filter(|b| *b != address));
     binds.extend(lan.filter(|ip| *ip != address && Some(*ip) != bridge));
-    let server = database::server(settings.prefix, driver, slug, port.get());
 
     let (changed, version) = match driver {
         Driver::Pgsql => init::postgres(&server, &binds, password)?,
