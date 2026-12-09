@@ -3263,6 +3263,7 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-core",
  "orbit-extension",
+ "orbit-proto",
  "reqwest",
  "serde",
  "serde_json",

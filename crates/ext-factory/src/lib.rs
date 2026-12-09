@@ -1,11 +1,14 @@
 //! Factory Project settings and repository-scoped GitHub App API calls.
 
 pub mod github;
+mod merge;
 mod settings;
 
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
-use laravel::db::Migrations;
-use orbit_extension::{Extension, HostResult, Registry};
+use laravel::{container::Registrar, db::Migrations};
+use orbit_extension::{Extension, HostResult, Registry, task_merge::TaskMergeQueue};
 use serde_json::{Map, Value};
 
 laravel::db::migrations!(fn factory_migrations = "database/migrations");
@@ -27,6 +30,10 @@ impl Extension for Factory {
 
     fn migrations(&self) -> Migrations {
         factory_migrations()
+    }
+
+    fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn TaskMergeQueue>(Arc::new(merge::Queue));
     }
 
     fn project_settings(&self) -> &'static [&'static str] {

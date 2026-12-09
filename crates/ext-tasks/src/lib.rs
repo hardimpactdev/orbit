@@ -14,6 +14,7 @@ mod brief;
 mod check;
 mod deliverable;
 mod lifecycle;
+mod merge;
 mod metrics;
 mod model;
 mod pricing;
@@ -31,7 +32,10 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, body::Bytes};
 use chrono::Utc;
 use futures::future::BoxFuture;
-use laravel::{container::Inject, db::Migrations};
+use laravel::{
+    container::{Inject, Registrar},
+    db::Migrations,
+};
 use orbit_extension::{Api, Extension, Host, HostResult, Refusal, Registry};
 use serde_json::{Map, Value, json};
 
@@ -105,6 +109,12 @@ impl Extension for Tasks {
 
     fn migrations(&self) -> Migrations {
         tasks_migrations()
+    }
+
+    fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn orbit_extension::task_merge::TaskReviews>(std::sync::Arc::new(
+            merge::Reviews,
+        ));
     }
 
     fn project_settings(&self) -> &'static [&'static str] {

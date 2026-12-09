@@ -51,6 +51,7 @@ impl std::error::Error for Error {}
 #[derive(Debug, Clone)]
 pub struct RepositoryClient {
     http: Client,
+    api: Url,
     repository: Url,
     graphql: Url,
     authorization: HeaderValue,
@@ -103,6 +104,7 @@ impl RepositoryClient {
             .map_err(|_| Error::Transport)?;
         Ok(Self {
             http,
+            api,
             repository,
             graphql,
             authorization,
@@ -122,6 +124,19 @@ impl RepositoryClient {
             return Err(Error::Response);
         }
         Ok(pull)
+    }
+
+    pub(crate) async fn app_bot(&self, slug: &str) -> Result<Actor> {
+        if !valid_repository_part(slug) {
+            return Err(Error::Invalid("App slug"));
+        }
+        let login = format!("{slug}[bot]");
+        let url = path(&self.api, &["users", &login])?;
+        let (_, bot): (_, Actor) = read(self.request(Method::GET, url)).await?;
+        if bot.id == 0 || bot.kind != "Bot" || !bot.login.eq_ignore_ascii_case(&login) {
+            return Err(Error::Response);
+        }
+        Ok(bot)
     }
 
     /// Reads the latest check runs for a full head SHA. Requires Checks read.
@@ -308,6 +323,18 @@ pub struct Branch {
     pub name: String,
     /// The branch head commit SHA.
     pub sha: String,
+    /// The branch repository, absent when GitHub can no longer resolve it.
+    pub repo: Option<BranchRepository>,
+}
+
+/// The repository a pull request branch belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct BranchRepository {
+    /// GitHub's numeric repository ID.
+    pub id: u64,
+    /// The repository in owner/name form.
+    pub full_name: String,
 }
 
 /// A GitHub user or bot.

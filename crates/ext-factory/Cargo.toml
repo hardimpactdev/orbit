@@ -8,6 +8,7 @@ description = "Factory Project settings and GitHub App access for task pull requ
 
 [dependencies]
 orbit-extension = { path = "../extension" }
+orbit-proto = { path = "../proto" }
 futures.workspace = true
 laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
 laravel-rust.workspace = true

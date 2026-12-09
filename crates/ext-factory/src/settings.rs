@@ -6,6 +6,17 @@ pub(super) const AUTO_MERGE: &str = "auto_merge";
 pub(super) const MAINTENANCE: &str = "maintenance";
 const OFF: &str = "off";
 
+pub(super) async fn auto_merge(project: i64) -> HostResult<bool> {
+    let value = default_connection()
+        .map_err(database_error)?
+        .query("SELECT auto_merge FROM factory_project_settings WHERE project_id = ?1")
+        .bind(project)
+        .scalar::<String>()
+        .await
+        .map_err(database_error)?;
+    Ok(value.as_deref() == Some("on"))
+}
+
 pub(super) async fn show(project: i64) -> HostResult<Map<String, Value>> {
     let row = default_connection()
         .map_err(database_error)?

@@ -7,6 +7,9 @@ use serde_json::{Map, Value, json};
 
 use crate::api::tests::{TestState, call, state};
 
+#[path = "extensions_tests/factory_merge.rs"]
+mod factory_merge;
+
 const E: &str = "/api/v1/extensions";
 
 /// The switch of the extension `slug` in an `extension:list` answer.

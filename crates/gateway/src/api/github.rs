@@ -334,6 +334,7 @@ fn manifest(r: &Registration) -> Value {
             "contents": "write",
             "metadata": "read",
             "pull_requests": "write",
+            "statuses": "read",
             "workflows": "write",
         },
     });

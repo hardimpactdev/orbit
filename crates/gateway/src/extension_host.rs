@@ -9,9 +9,9 @@ use laravel::{
 };
 use orbit_extension::{
     ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
-    DatabaseCredentialTarget, DockerProcess, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
-    OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal, RestrictedClone,
-    RouteCreate, RouteFacts, Secret, live::PendingEvent,
+    DatabaseCredentialTarget, DockerProcess, GitHubQueueAccess, Host, HostLock, HostResult,
+    InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal,
+    RestrictedClone, RouteCreate, RouteFacts, Secret, live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -103,6 +103,39 @@ fn outside_transaction() -> HostResult<()> {
 impl Host for GatewayHost {
     fn database(&self) -> HostResult<Connection> {
         laravel::db::default_connection().map_err(db_error)
+    }
+
+    fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let repository = projects::get_project_by_id(project)
+                .await
+                .map_err(db_error)?
+                .as_ref()
+                .and_then(crate::github::token::project_repository)
+                .ok_or_else(|| {
+                    Refusal::conflict(
+                        "source.github_app_required",
+                        "The Project has no GitHub App repository.",
+                    )
+                })?;
+            let api = self.state.github_api.as_ref();
+            let (token, app_slug) = crate::github::token::merge_queue_token(api, &repository)
+                .await
+                .map_err(|error| {
+                    Refusal::new(
+                        502,
+                        "github.unavailable",
+                        format!("Could not get merge-queue access: {error}."),
+                    )
+                })?;
+            Ok(GitHubQueueAccess {
+                api: api.to_owned(),
+                repository: token.repository,
+                app_slug,
+                token: Secret::new(token.token),
+            })
+        })
     }
 
     fn nats(&self) -> HostResult<async_nats::Client> {

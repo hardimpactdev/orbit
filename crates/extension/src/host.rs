@@ -138,6 +138,19 @@ pub struct ProjectFacts {
     pub default_branch: Option<String>,
 }
 
+/// Access to the GitHub merge queue for one Project's source repository.
+#[derive(Debug)]
+pub struct GitHubQueueAccess {
+    /// The Gateway's GitHub API base.
+    pub api: String,
+    /// The Project's GitHub repository in owner/name form.
+    pub repository: String,
+    /// The installed Orbit GitHub App's slug.
+    pub app_slug: String,
+    /// A short-lived token scoped to this repository.
+    pub token: Secret,
+}
+
 /// An Instance's placement and lifecycle facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceFacts {
@@ -452,6 +465,8 @@ pub trait Host: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>>;
     /// A Project by slug.
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
+    /// Mints access to enqueue on a Project's GitHub App repository.
+    fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
     /// Submits a prompt to Conn on a restricted Instance and returns its accepted conversation and run.

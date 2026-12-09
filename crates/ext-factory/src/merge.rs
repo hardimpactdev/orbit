@@ -1,0 +1,210 @@
+use futures::future::BoxFuture;
+use orbit_extension::{
+    Host, HostResult, OperationFacts, Refusal,
+    task_merge::{TaskMergeQueue, TaskReviews},
+};
+use orbit_proto::instance_check::Commit;
+
+use crate::{
+    github::{CheckRun, CommitStatus, PullRequest, RepositoryClient},
+    settings,
+};
+
+const FACTORY: &str = "factory";
+const TASKS: &str = "tasks";
+
+pub(super) struct Queue;
+
+impl TaskMergeQueue for Queue {
+    fn start(&self, task: i64, pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            let host = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(service_error)?;
+            enabled(&*host).await?;
+            if pull_request == 0 {
+                return Err(outside_task());
+            }
+            let reviews = laravel::resolve::<dyn TaskReviews>()
+                .await
+                .map_err(service_error)?;
+            // Share the lifecycle lock so the task cannot be cancelled while admission is in flight.
+            let lock = host.try_lock(TASKS, &task.to_string())?;
+            let worker = host.clone();
+            host.start_internal_operation(
+                "tasks.pr_merge",
+                lock,
+                Box::pin(async move { enqueue(&*worker, &*reviews, task, pull_request).await }),
+            )
+            .await
+        })
+    }
+}
+
+async fn enqueue(
+    host: &dyn Host,
+    reviews: &dyn TaskReviews,
+    task: i64,
+    number: u64,
+) -> HostResult<()> {
+    let branch = reviews.branch(host, task).await?.ok_or_else(outside_task)?;
+    auto_merge_enabled(host, branch.project).await?;
+    let access = host.github_queue_access(branch.project).await?;
+    let github = RepositoryClient::new(&access.api, &access.repository, access.token.expose())
+        .map_err(github_error)?;
+    let pull = github.pull_request(number).await.map_err(github_error)?;
+    if pull.head.name != branch.name || !same_repository(&pull, &access.repository) {
+        return Err(outside_task());
+    }
+    let bot_login = format!("{}[bot]", access.app_slug);
+    if pull.user.kind != "Bot"
+        || !pull.user.login.eq_ignore_ascii_case(&bot_login)
+        || github
+            .app_bot(&access.app_slug)
+            .await
+            .map_err(github_error)?
+            .id
+            != pull.user.id
+    {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.outside_author",
+            "The Orbit GitHub App did not open this pull request.",
+        ));
+    }
+    if pull.state != "open" || pull.draft || pull.merged {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.not_ready",
+            "The pull request must be open and ready for review.",
+        ));
+    }
+
+    let head = Commit::parse(&pull.head.sha)
+        .ok_or_else(|| github_error(crate::github::Error::Response))?;
+    if !reviews.approved(task, &head).await? {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.review_required",
+            "The task has no approved review receipt for the pull request head.",
+        ));
+    }
+    let (runs, statuses) = futures::try_join!(
+        github.check_runs(head.as_str()),
+        github.commit_statuses(head.as_str()),
+    )
+    .map_err(github_error)?;
+    if !green_ci(&runs, &statuses) {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.ci_not_green",
+            "CI has not passed on the pull request head.",
+        ));
+    }
+    auto_merge_enabled(host, branch.project).await?;
+    // GitHub checks the expected head as part of the mutation, including pushes after the REST reads.
+    github
+        .enqueue(&pull.node_id, head.as_str())
+        .await
+        .map_err(github_error)?;
+    Ok(())
+}
+
+fn same_repository(pull: &PullRequest, repository: &str) -> bool {
+    match (&pull.head.repo, &pull.base.repo) {
+        (Some(head), Some(base)) => {
+            head.id != 0
+                && head.id == base.id
+                && head.full_name.eq_ignore_ascii_case(repository)
+                && base.full_name.eq_ignore_ascii_case(repository)
+        }
+        _ => false,
+    }
+}
+
+fn green_ci(runs: &[CheckRun], statuses: &[CommitStatus]) -> bool {
+    // GitHub accepts neutral and skipped jobs for branch protection. Still require a successful
+    // check or status so an untested commit cannot pass on an empty or entirely skipped CI run.
+    (runs
+        .iter()
+        .any(|run| run.conclusion.as_deref() == Some("success"))
+        || !statuses.is_empty())
+        && runs.iter().all(|run| {
+            run.status == "completed"
+                && matches!(
+                    run.conclusion.as_deref(),
+                    Some("success" | "neutral" | "skipped")
+                )
+        })
+        && statuses.iter().all(|status| status.state == "success")
+}
+
+async fn enabled(host: &dyn Host) -> HostResult<()> {
+    for extension in [FACTORY, TASKS] {
+        if !host.extension_enabled(extension).await? {
+            return Err(Refusal::conflict(
+                "extension.disabled",
+                format!("The {extension} extension is disabled."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn auto_merge_enabled(host: &dyn Host, project: i64) -> HostResult<()> {
+    enabled(host).await?;
+    if !settings::auto_merge(project).await? {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.auto_merge_off",
+            "The Project has auto_merge off.",
+        ));
+    }
+    Ok(())
+}
+
+fn outside_task() -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.outside_task",
+        "The pull request does not belong to a provisioned Orbit task.",
+    )
+}
+
+fn github_error(error: crate::github::Error) -> Refusal {
+    Refusal::new(502, "tasks.pr_merge.github", error.to_string())
+}
+
+fn service_error(_: laravel::Error) -> Refusal {
+    Refusal::new(500, "internal", "Could not resolve a task merge service.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn green_ci_requires_a_success_and_refuses_failed_or_unfinished_signals() {
+        let mut run = CheckRun {
+            name: "test".into(),
+            head_sha: "a".repeat(40),
+            status: "completed".into(),
+            conclusion: Some("skipped".into()),
+            app: None,
+        };
+        let mut status = CommitStatus {
+            context: "build".into(),
+            state: "success".into(),
+            target_url: None,
+        };
+        assert!(!green_ci(&[], &[]));
+        assert!(!green_ci(std::slice::from_ref(&run), &[]));
+        assert!(green_ci(
+            std::slice::from_ref(&run),
+            std::slice::from_ref(&status),
+        ));
+        run.conclusion = Some("success".into());
+        assert!(green_ci(std::slice::from_ref(&run), &[]));
+        status.state = "failure".into();
+        assert!(!green_ci(
+            std::slice::from_ref(&run),
+            std::slice::from_ref(&status),
+        ));
+        run.status = "in_progress".into();
+        assert!(!green_ci(&[run], &[]));
+    }
+}

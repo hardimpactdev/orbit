@@ -1,0 +1,68 @@
+use futures::future::BoxFuture;
+use orbit_extension::{
+    Host, HostResult,
+    task_merge::{TaskBranch, TaskReviews},
+};
+use orbit_proto::instance_check::Commit;
+
+use crate::{database_error, receipt, store};
+
+pub(super) struct Reviews;
+
+impl TaskReviews for Reviews {
+    fn branch<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        task: i64,
+    ) -> BoxFuture<'a, HostResult<Option<TaskBranch>>> {
+        Box::pin(async move {
+            let Some(group) = store::get(task)
+                .await?
+                .filter(|task| task.parent_id.is_none() && task.ended_at.is_none())
+            else {
+                return Ok(None);
+            };
+            let Some(binding) = store::task_instance(task).await? else {
+                return Ok(None);
+            };
+            let Some(instance) = binding.instance_id else {
+                return Ok(None);
+            };
+            // Restricted task copies use their reserved Instance name as their branch.
+            Ok(host.instance(instance).await?.and_then(|instance| {
+                (instance.project_id == group.project_id
+                    && instance.restricted
+                    && instance.status == "active"
+                    && instance.branch.as_deref() == Some(&binding.name))
+                .then_some(TaskBranch {
+                    project: group.project_id,
+                    name: binding.name,
+                })
+            }))
+        })
+    }
+
+    fn approved<'a>(&'a self, task: i64, commit: &'a Commit) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move {
+            let json = store::sql(
+                "SELECT h.receipt FROM task_handoffs h
+                 JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
+                 WHERE h.task_id = ?1 AND h.kind = 'review' AND h.commit_sha = ?2
+                   AND a.role = 'reviewer'
+                 ORDER BY h.id DESC LIMIT 1",
+            )?
+            .bind(task)
+            .bind(commit.as_str())
+            .scalar::<String>()
+            .await
+            .map_err(database_error)?;
+            let Some(json) = json else {
+                return Ok(false);
+            };
+            let review: receipt::Review = serde_json::from_str(&json)
+                .map_err(|error| database_error(laravel::Error::msg(error.to_string())))?;
+            Ok(review.commit == *commit
+                && matches!(review.verdict, receipt::Verdict::Approved { .. }))
+        })
+    }
+}

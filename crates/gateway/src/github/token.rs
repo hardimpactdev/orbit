@@ -152,6 +152,35 @@ pub async fn repository_token(
     mint(api, repository, &jwt, id, wanted(access, &installation)).await
 }
 
+/// Access for the internal merge driver. The installation identifies the App that mints the token.
+pub(crate) async fn merge_queue_token(
+    api: &str,
+    repository: &Repository,
+) -> Result<(Token, String), GitHubError> {
+    let credentials = Credentials::stored().await?;
+    let jwt = credentials.jwt()?;
+    let (id, installation) = installation(api, repository, &jwt).await?;
+    if installation["suspended_at"].is_string() {
+        return Err(GitHubError::NotInstalled);
+    }
+    let app_slug = installation["app_slug"]
+        .as_str()
+        .filter(|slug| {
+            !slug.is_empty() && installation["app_id"].as_i64() == Some(credentials.app_id)
+        })
+        .ok_or(GitHubError::Unavailable)?;
+    let permissions = [
+        ("checks", "read"),
+        ("contents", "write"),
+        ("pull_requests", "write"),
+        ("statuses", "read"),
+    ]
+    .map(|(name, level)| (name.to_owned(), level.to_owned()))
+    .into();
+    let token = mint(api, repository, &jwt, id, permissions).await?;
+    Ok((token, app_slug.to_owned()))
+}
+
 /// Reuse or mint a repository-scoped token for an on-demand Gateway caller.
 ///
 /// GitHub must confirm the current installation before a cached token can be returned.
