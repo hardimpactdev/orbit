@@ -29,6 +29,9 @@ pub struct Route {
     /// Whether the app-dev role owns this Route.
     #[serde(skip)]
     pub mailpit: bool,
+    /// Path filter and TLS identity for an extension-managed proxy.
+    #[serde(skip)]
+    pub restricted_proxy: Option<orbit_proto::ingress::RestrictedProxy>,
 }
 
 fn row(r: &Row) -> Result<Route> {
@@ -44,6 +47,11 @@ fn row(r: &Row) -> Result<Route> {
         created_at: time(r, 8)?,
         updated_at: time(r, 9)?,
         mailpit: r.try_get::<i64>(10)? != 0,
+        restricted_proxy: r
+            .try_get::<Option<String>>(11)?
+            .map(|value| serde_json::from_str(&value))
+            .transpose()
+            .map_err(|error| laravel::Error::msg(error.to_string()))?,
     })
 }
 
@@ -96,11 +104,23 @@ async fn insert_route(r: &NewRoute, now: DateTime<Utc>, mailpit: bool) -> Result
     Ok(id)
 }
 
+/// Stores the policy during the transaction that creates the proxy Route.
+pub async fn restrict_proxy(id: i64, policy: &orbit_proto::ingress::RestrictedProxy) -> Result<()> {
+    let encoded =
+        serde_json::to_string(policy).map_err(|error| laravel::Error::msg(error.to_string()))?;
+    sql("UPDATE routes SET restricted_proxy = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(encoded)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// Keeps the projections that decode a Route in the same column order.
 macro_rules! select_routes {
     ($tail:literal) => {
         concat!(
-            "SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit FROM routes ",
+            "SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, restricted_proxy FROM routes ",
             $tail
         )
     };

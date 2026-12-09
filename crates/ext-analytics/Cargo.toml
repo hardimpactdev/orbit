@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+futures.workspace = true
 laravel-rust.workspace = true
 orbit-extension = { path = "../extension" }
+reqwest.workspace = true
 serde.workspace = true
 uuid.workspace = true
 

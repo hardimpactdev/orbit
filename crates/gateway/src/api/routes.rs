@@ -503,7 +503,7 @@ async fn create(
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    let (_, operation) = create_operation(&state, body, None).await?;
+    let (_, operation) = create_operation(&state, body, None, None).await?;
     Ok(accepted(operation))
 }
 
@@ -511,9 +511,14 @@ pub(crate) async fn create_for_extension(
     state: &AppState,
     request: RouteCreate,
 ) -> ApiResult<(i64, db::Operation)> {
-    let (instance_id, node, upstream) = match request.target {
-        RouteTarget::Instance(id) => (Some(id), None, None),
-        RouteTarget::Proxy { node, upstream } => (None, Some(node), Some(upstream)),
+    let (instance_id, node, upstream, policy) = match request.target {
+        RouteTarget::Instance(id) => (Some(id), None, None, None),
+        RouteTarget::Proxy { node, upstream } => (None, Some(node), Some(upstream), None),
+        RouteTarget::RestrictedProxy {
+            node,
+            upstream,
+            policy,
+        } => (None, Some(node), Some(upstream), Some(policy)),
     };
     let (publication, extension) = match request.publication {
         RoutePublication::Private => ("private", None),
@@ -533,6 +538,7 @@ pub(crate) async fn create_for_extension(
             ingress_node_id: None,
         },
         extension,
+        policy,
     )
     .await
 }
@@ -541,6 +547,7 @@ async fn create_operation(
     state: &AppState,
     body: CreateBody,
     extension: Option<&str>,
+    policy: Option<orbit_proto::ingress::RestrictedProxy>,
 ) -> ApiResult<(i64, db::Operation)> {
     let mut new = validate_create(&body)?;
     if let Some(slug) = extension {
@@ -591,7 +598,7 @@ async fn create_operation(
         let now = Utc::now();
         let id = match rdb::by_domain(&new.domain).await? {
             Some(existing) if existing.status == "failed" => {
-                if !same_route_kind(&existing, &new) {
+                if !same_route_kind(&existing, &new) || existing.restricted_proxy != policy {
                     return Err(domain_conflict(&new.domain));
                 }
                 if !same_create_intent(&existing, &new) {
@@ -608,9 +615,13 @@ async fn create_operation(
                 if let Some(instance) = new.instance_id {
                     assert_assignable(instance, None).await?;
                 }
-                rdb::insert(&new, now)
+                let id = rdb::insert(&new, now)
                     .await?
-                    .ok_or_else(|| domain_conflict(&new.domain))?
+                    .ok_or_else(|| domain_conflict(&new.domain))?;
+                if let Some(policy) = &policy {
+                    rdb::restrict_proxy(id, policy).await?;
+                }
+                id
             }
         };
         ensure_route_free(state, id)?;
@@ -692,20 +703,29 @@ async fn destroy(
     body: Bytes,
 ) -> ApiResult<Response> {
     let body = optional_json(&body)?;
-    Ok(accepted(destroy_operation(&state, &id, body).await?))
+    Ok(accepted(destroy_operation(&state, &id, body, None).await?))
 }
 
 pub(crate) async fn destroy_for_extension(state: &AppState, id: i64) -> ApiResult<db::Operation> {
-    destroy_operation(state, &id.to_string(), DestroyBody::default()).await
+    destroy_operation(
+        state,
+        &id.to_string(),
+        DestroyBody::default(),
+        Some(ExtensionRoute),
+    )
+    .await
 }
+
+struct ExtensionRoute;
 
 async fn destroy_operation(
     state: &AppState,
     id: &str,
     DestroyBody { force }: DestroyBody,
+    extension: Option<ExtensionRoute>,
 ) -> ApiResult<db::Operation> {
     let route = find(id).await?;
-    assert_user_managed(&route)?;
+    assert_mutable(&route, extension.as_ref())?;
     if route.status == "removing" {
         return Err(ApiError::conflict(
             "operation.target_busy",
@@ -723,7 +743,7 @@ async fn destroy_operation(
     // and another Operation on the Route cannot slip past admission.
     let (route, previous, op) = super::transaction(async || {
         let route = find(id).await?;
-        assert_user_managed(&route)?;
+        assert_mutable(&route, extension.as_ref())?;
         if route.status == "removing" {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -773,6 +793,16 @@ async fn assert_detachable(route: &Route) -> ApiResult<()> {
 }
 
 fn assert_user_managed(route: &Route) -> ApiResult<()> {
+    assert_mutable(route, None)
+}
+
+fn assert_mutable(route: &Route, extension: Option<&ExtensionRoute>) -> ApiResult<()> {
+    if route.restricted_proxy.is_some() && extension.is_none() {
+        return Err(ApiError::conflict(
+            "route.extension_managed",
+            "Use the extension to change or remove this Route.",
+        ));
+    }
     if route.mailpit {
         return Err(ApiError::conflict(
             "route.target_conflict",
@@ -1354,6 +1384,9 @@ pub fn site(r: &Route, target: Option<&rdb::InstanceTarget>) -> Result<Option<Va
         // The node swaps the sites of a sleeping Instance by this id.
         site["instance_id"] = json!(id);
     }
+    if let Some(policy) = &r.restricted_proxy {
+        site["restricted_proxy"] = json!(policy);
+    }
     Ok(Some(site))
 }
 
@@ -1856,6 +1889,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             mailpit: false,
+            restricted_proxy: None,
         };
         let routes = vec![route(1, "active"), route(2, "pending"), route(3, "pending")];
         let ids = |rs: Vec<Route>| rs.into_iter().map(|r| r.id).collect::<Vec<_>>();
@@ -2085,6 +2119,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             mailpit: false,
+            restricted_proxy: None,
         };
         assert_eq!(
             site(&r, None).unwrap(),

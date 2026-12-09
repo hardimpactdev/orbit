@@ -46,6 +46,9 @@ mod analytics_tests;
 #[cfg(test)]
 #[path = "../tests/support/metrics.rs"]
 mod metrics_tests;
+#[cfg(test)]
+#[path = "../tests/support/private_https.rs"]
+mod private_https;
 
 #[cfg(test)]
 #[path = "../tests/support/vault.rs"]

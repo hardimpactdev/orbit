@@ -475,8 +475,14 @@ pub fn ingress_check_path(id: uuid::Uuid) -> String {
 
 fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     let application = match upstream(state, site) {
-        Some(dial) => proxy(&dial, base.authority.as_ref()),
-        None => Handler::StaticResponse {
+        Some(dial) if site.restricted_proxy.is_none() || base.authority.is_some() => proxy(
+            &dial,
+            base.authority.as_ref(),
+            site.restricted_proxy
+                .as_ref()
+                .map(|policy| policy.tls_server_name.as_str()),
+        ),
+        _ => Handler::StaticResponse {
             status_code: Some(503),
             abort: false,
             headers: BTreeMap::new(),
@@ -524,10 +530,31 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
             ..Route::default()
         });
     }
+    let matches = site
+        .restricted_proxy
+        .as_ref()
+        .map_or_else(Vec::new, |policy| {
+            vec![Matcher {
+                path: policy.paths.clone(),
+                ..Matcher::default()
+            }]
+        });
     routes.push(Route {
+        matches,
         handle: vec![application],
         ..Route::default()
     });
+    if site.restricted_proxy.is_some() {
+        routes.push(Route {
+            handle: vec![Handler::StaticResponse {
+                status_code: Some(404),
+                abort: false,
+                headers: BTreeMap::new(),
+                body: None,
+            }],
+            ..Route::default()
+        });
+    }
     routes
 }
 
@@ -569,9 +596,9 @@ fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
 }
 
 /// The streaming proxy every site uses: no buffering and long requests allowed.
-fn proxy(dial: &Dial, authority: Option<&Authority>) -> Handler {
+fn proxy(dial: &Dial, authority: Option<&Authority>, server_name: Option<&str>) -> Handler {
     let mut transport = transport(dial, true);
-    let headers = dial.production_host().map(|name| {
+    let headers = server_name.or_else(|| dial.production_host()).map(|name| {
         transport.tls = Some(TransportTls {
             server_name: Some(name.into()),
             ca: authority.map(|authority| FileCaPool {

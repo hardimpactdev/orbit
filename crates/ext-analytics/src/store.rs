@@ -76,6 +76,21 @@ pub(super) async fn credentials_configured(db: &Connection) -> HostResult<bool> 
         .is_some())
 }
 
+pub(super) async fn api_key(db: &Connection) -> HostResult<Secret> {
+    let row = db
+        .query("SELECT api_key FROM analytics_credentials WHERE id = 1")
+        .select_one()
+        .await
+        .map_err(|_| storage_error())?
+        .ok_or_else(|| {
+            Refusal::conflict(
+                "analytics.credentials_missing",
+                "Configure a Plausible API key with access to manage sites.",
+            )
+        })?;
+    secret(&row, 0)
+}
+
 pub(super) async fn set_credentials(db: &Connection, api_key: String) -> HostResult<()> {
     db.query(
         "INSERT INTO analytics_credentials (id, api_key) VALUES (1, ?1)
@@ -181,6 +196,80 @@ pub(super) async fn pin_image(
         .await
         .map_err(|_| storage_error())?;
     Ok(())
+}
+
+pub(super) struct Tracking {
+    pub domain: String,
+    pub host: String,
+    pub provisioned: bool,
+}
+
+pub(super) async fn tracking(db: &Connection, instance: i64) -> HostResult<Option<Tracking>> {
+    db.query("SELECT domain, host, provisioned FROM analytics_tracking WHERE instance_id = ?1")
+        .bind(instance)
+        .select_one()
+        .await
+        .map_err(|_| storage_error())?
+        .map(|row| {
+            Ok(Tracking {
+                domain: row.try_get(0).map_err(|_| storage_error())?,
+                host: row.try_get(1).map_err(|_| storage_error())?,
+                provisioned: row.try_get(2).map_err(|_| storage_error())?,
+            })
+        })
+        .transpose()
+}
+
+pub(super) async fn begin_tracking(
+    db: &Connection,
+    instance: i64,
+    tracking: &Tracking,
+) -> HostResult<()> {
+    let rows = db
+        .query(
+            "INSERT INTO analytics_tracking (instance_id, domain, host) VALUES (?1, ?2, ?3)
+         ON CONFLICT DO NOTHING",
+        )
+        .bind(instance)
+        .bind(&tracking.domain)
+        .bind(&tracking.host)
+        .statement()
+        .await
+        .map_err(|_| storage_error())?;
+    if rows.rows_affected() == 0 {
+        return Err(Refusal::conflict(
+            "analytics.host_taken",
+            "Another Instance already uses this tracking domain.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn mark_provisioned(db: &Connection, instance: i64) -> HostResult<()> {
+    db.query("UPDATE analytics_tracking SET provisioned = 1 WHERE instance_id = ?1")
+        .bind(instance)
+        .statement()
+        .await
+        .map_err(|_| storage_error())?;
+    Ok(())
+}
+
+pub(super) async fn remove_tracking(db: &Connection, instance: i64) -> HostResult<()> {
+    db.query("DELETE FROM analytics_tracking WHERE instance_id = ?1")
+        .bind(instance)
+        .statement()
+        .await
+        .map_err(|_| storage_error())?;
+    Ok(())
+}
+
+pub(super) async fn has_tracking(db: &Connection) -> HostResult<bool> {
+    Ok(db
+        .query("SELECT 1 FROM analytics_tracking LIMIT 1")
+        .select_one()
+        .await
+        .map_err(|_| storage_error())?
+        .is_some())
 }
 
 fn secret(row: &Row, index: usize) -> HostResult<Secret> {

@@ -13268,7 +13268,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Withdraws the private Route and removes the three Docker Processes. The selected node keeps its data volumes. The Gateway keeps the encrypted secrets needed for redeployment.",
+        "description": "Withdraws the private Route and removes the three Docker Processes. The selected node keeps its data volumes. The Gateway keeps the encrypted secrets needed for redeployment. Disable Instance tracking before removing the stack.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -13303,7 +13303,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Whether the fleet has a Plausible Stats API key.",
+            "description": "Whether the fleet has a Plausible API key.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13322,7 +13322,7 @@
       },
       "put": {
         "operationId": "analytics-credentials-set",
-        "summary": "Set the fleet Plausible Stats API key",
+        "summary": "Set the fleet Plausible API key",
         "tags": [
           "Extensions"
         ],
@@ -13350,7 +13350,7 @@
         },
         "responses": {
           "200": {
-            "description": "Whether the fleet has a Plausible Stats API key.",
+            "description": "Whether the fleet has a Plausible API key.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13372,13 +13372,13 @@
       },
       "delete": {
         "operationId": "analytics-credentials-unset",
-        "summary": "Remove the fleet Plausible Stats API key",
+        "summary": "Remove the fleet Plausible API key",
         "tags": [
           "Extensions"
         ],
         "responses": {
           "200": {
-            "description": "Whether the fleet has a Plausible Stats API key.",
+            "description": "Whether the fleet has a Plausible API key.",
             "content": {
               "application/json": {
                 "schema": {
@@ -17208,6 +17208,221 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/analytics": {
+      "get": {
+        "operationId": "instance-analytics-show",
+        "summary": "Show Instance analytics tracking",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Returns the tracked domain, tracking Route and install snippet. An Instance without tracking reports disabled with an empty host list.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Instance analytics tracking status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "instance_id",
+                        "enabled",
+                        "domain",
+                        "dashboard_url",
+                        "hosts",
+                        "snippet"
+                      ],
+                      "properties": {
+                        "instance_id": {
+                          "type": "integer"
+                        },
+                        "enabled": {
+                          "type": "boolean"
+                        },
+                        "domain": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "dashboard_url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "hosts": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "domain",
+                              "route_id",
+                              "node",
+                              "publication",
+                              "status",
+                              "script_url",
+                              "event_url"
+                            ],
+                            "properties": {
+                              "domain": {
+                                "type": "string"
+                              },
+                              "route_id": {
+                                "type": "integer"
+                              },
+                              "node": {
+                                "type": "string"
+                              },
+                              "publication": {
+                                "type": "string",
+                                "enum": [
+                                  "private",
+                                  "public"
+                                ]
+                              },
+                              "status": {
+                                "type": "string"
+                              },
+                              "script_url": {
+                                "type": "string"
+                              },
+                              "event_url": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "snippet": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The analytics extension is disabled (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "instance-analytics-enable",
+        "summary": "Enable tracking for a production Instance",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Starts an `instance_analytics.enable` Operation. It registers the Instance domain through the Plausible Sites API and publishes `analytics.<instance domain>` with the same publication as the active Instance Route. The tracking host serves only `/js/*` and `/api/event`. The Plausible deployment must expose the Sites API and its encrypted API key must allow site lookup, creation and deletion. The default Plausible Community Edition image does not expose this API.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The Operation was started. Read tracking status after it succeeds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is disabled (`extension.disabled`), the Instance or stack is unavailable for tracking, the host is already used, or there is a conflicting Operation or Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "instance-analytics-disable",
+        "summary": "Disable tracking for an Instance",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Starts an `instance_analytics.disable` Operation. It withdraws the tracking Route and deletes the site from Plausible, including its analytics data. Repeating the request after successful removal succeeds without another Plausible call.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The Operation was started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is disabled (`extension.disabled`) or there is a conflicting Operation or Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }

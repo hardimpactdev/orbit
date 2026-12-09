@@ -1393,3 +1393,92 @@ async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_roo
             .is_empty()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn analytics_tracking_route_serves_only_its_paths_and_is_withdrawn() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+
+    let root = include_str!("../../../gateway/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../../gateway/src/pki_fixtures/throwaway-root.pkcs8.key");
+    let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
+    let pair = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let certificate = ca.signed_by(&pair, &issuer).unwrap().pem();
+    let write = |name, content: &str| {
+        let path = live.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        path.display().to_string()
+    };
+    let mut base = live.caddy.base();
+    base.root_sha256 = Some(orbit_proto::pki::sha256_hex(root.as_bytes()));
+    base.authority = Some(Authority {
+        root: config::KeyPair {
+            certificate: write("fleet-root.crt", root),
+            private_key: None,
+            format: "pem_file".into(),
+        },
+        intermediate: Some(config::KeyPair {
+            certificate: write("intermediate.crt", &certificate),
+            private_key: Some(write("intermediate.key", &pair.serialize_pem())),
+            format: "pem_file".into(),
+        }),
+    });
+    let https = base.https_port;
+    live.caddy.set_base(base);
+    let plausible = custom(1, "analytics.orbit", backend("plausible").await);
+    let tracker = serde_json::from_value(json!({
+        "id": 2, "domain": "analytics.shop.orbit", "publication": "private",
+        "upstream": format!("https://127.0.0.1:{https}"),
+        "restricted_proxy": {"tls_server_name": "analytics.orbit", "paths": ["/js/*", "/api/event"]},
+    })).unwrap();
+    live.caddy
+        .reconcile(vec![plausible.clone(), tracker], &[])
+        .await
+        .unwrap();
+    let installed = live.caddy.admin().route("route-2").await.unwrap();
+    assert_eq!(installed.matches[0].host, ["analytics.shop.orbit"]);
+    tokio::time::timeout(SETTLE, live.certificate("analytics.orbit"))
+        .await
+        .unwrap();
+    #[expect(deprecated, reason = "Use the same provider as the agent")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = |method, path| {
+        http.request(method, format!("http://127.0.0.1:{}{path}", live.http))
+            .header("Host", "analytics.shop.orbit")
+    };
+    let script = request(reqwest::Method::GET, "/js/script.js")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        script.status(),
+        reqwest::StatusCode::OK,
+        "{:?}",
+        live.log.0.lock().unwrap()
+    );
+    assert_eq!(script.text().await.unwrap(), "plausible");
+    let event = request(reqwest::Method::POST, "/api/event")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(event.status(), reqwest::StatusCode::OK);
+    let management = request(reqwest::Method::GET, "/api/v1/sites")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(management.status(), reqwest::StatusCode::NOT_FOUND);
+    live.caddy.reconcile(vec![plausible], &[]).await.unwrap();
+    assert!(matches!(
+        live.caddy.admin().route("route-2").await,
+        Err(client::AdminError::Refused {
+            status: reqwest::StatusCode::NOT_FOUND,
+            ..
+        })
+    ));
+}

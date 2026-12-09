@@ -1,5 +1,5 @@
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -19,14 +19,10 @@ use laravel::{Application, crypt::Encrypted};
 use orbit_extension::{Host, OperationStatus};
 use orbit_proto::{action, rpc};
 use serde_json::{Value, json};
-use tokio::{
-    net::{TcpListener, TcpStream},
-    task::JoinHandle,
-};
+use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
-    server::TlsStream,
 };
 
 use crate::{
@@ -35,6 +31,7 @@ use crate::{
     },
     bus::{Bus, fake::Agent},
     db,
+    private_https::serve_https,
 };
 
 const NODE: &str = "services";
@@ -50,26 +47,6 @@ const EXPORTER_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 11);
 const EXPORTERS: &str = "/api/v1/metrics/exporters/app-dev";
 const METRICS_TEXT: &str = "# TYPE web_requests_total counter\nweb_requests_total 2\n";
 const PEER_HEADER: &str = orbit_extension::FORWARDED_PEER_HEADER;
-
-struct TlsListener(TcpListener, TlsAcceptor);
-
-impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (stream, address) = self.0.accept().await.unwrap();
-            if let Ok(stream) = self.1.accept(stream).await {
-                return (stream, address);
-            }
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()
-    }
-}
 
 struct Grafana {
     login: Arc<Mutex<String>>,
@@ -105,8 +82,7 @@ impl Grafana {
             .route("/api/user", get(Self::verify))
             .route("/api/user/password", put(Self::change))
             .with_state(Arc::clone(&login));
-        let listener = TlsListener(listener, TlsAcceptor::from(Arc::new(config)));
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let server = serve_https(listener, TlsAcceptor::from(Arc::new(config)), router);
         Self { login, server }
     }
 

@@ -803,6 +803,9 @@ impl Host for GatewayHost {
                     domain: r.domain,
                     node: r.node,
                     upstream: r.upstream,
+                    publication: r.publication,
+                    instance_id: r.instance_id,
+                    restricted_proxy: r.restricted_proxy,
                     status: r.status,
                 }))
         })

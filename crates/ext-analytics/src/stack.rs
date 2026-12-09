@@ -83,6 +83,12 @@ pub(super) async fn enable(host: &dyn Host, db: &Connection, placement: Stack) -
 }
 
 pub(super) async fn disable(host: &dyn Host, db: &Connection) -> HostResult<()> {
+    if store::has_tracking(db).await? {
+        return Err(Refusal::conflict(
+            "analytics.tracking_enabled",
+            "Disable Instance tracking before removing its Plausible stack.",
+        ));
+    }
     let Some(placement) = store::stack(db).await? else {
         return Ok(());
     };
@@ -116,7 +122,7 @@ pub(super) async fn update(
     settled(host, host.process_update_image(process, image).await?).await
 }
 
-async fn settled(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {
+pub(super) async fn settled(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {
     let outcome = host.wait_operation(operation.id, CHILD_TIMEOUT).await?;
     if outcome.status == OperationStatus::Succeeded {
         Ok(())

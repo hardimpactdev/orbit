@@ -290,6 +290,16 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "firewall.remove",
     ),
     // Instances
+    endpoint(
+        "POST",
+        "/api/v1/instances/{}/analytics",
+        "instance_analytics.enable",
+    ),
+    endpoint(
+        "DELETE",
+        "/api/v1/instances/{}/analytics",
+        "instance_analytics.disable",
+    ),
     endpoint("POST", "/api/v1/instances", "instance.create"),
     endpoint("DELETE", "/api/v1/instances/{}", "instance.destroy"),
     endpoint("POST", "/api/v1/instances/{}/deploy", "instance.deploy"),

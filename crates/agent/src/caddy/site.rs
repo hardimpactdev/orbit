@@ -21,6 +21,9 @@ pub struct Site {
     /// A Gateway check that must admit each request before it reaches a private proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<orbit_proto::ingress::Authorization>,
+    /// A proxy that exposes only selected paths of a fleet HTTPS service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted_proxy: Option<orbit_proto::ingress::RestrictedProxy>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +190,22 @@ impl Site {
             return Err(format!(
                 "site {domain}: invalid private Route authorization"
             ));
+        }
+        if let Some(policy) = &self.restricted_proxy
+            && (self.instance().is_some()
+                || self
+                    .upstream
+                    .as_ref()
+                    .is_none_or(|url| !url.starts_with("https://"))
+                || !valid_domain(&policy.tls_server_name)
+                || policy.tls_server_name.starts_with("*.")
+                || policy.paths.is_empty()
+                || policy
+                    .paths
+                    .iter()
+                    .any(|path| !path.starts_with('/') || path == "/*"))
+        {
+            return Err(format!("site {domain}: invalid restricted proxy"));
         }
         if let Some(id) = self.instance_id {
             if id == 0 || self.release.is_some() {

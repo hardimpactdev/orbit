@@ -24,4 +24,25 @@ pub struct Authorization {
     pub path: String,
 }
 
+/// A proxy that serves only the given paths and verifies its upstream against the fleet CA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RestrictedProxy {
+    /// Caddy paths. A trailing `*` matches the remainder of a path.
+    pub paths: Vec<String>,
+    /// The hostname of the upstream certificate and HTTP virtual host.
+    pub tls_server_name: String,
+}
+
+impl RestrictedProxy {
+    /// Configures the allowed paths and the upstream's TLS identity.
+    #[must_use]
+    pub fn new(paths: Vec<String>, tls_server_name: String) -> Self {
+        Self {
+            paths,
+            tls_server_name,
+        }
+    }
+}
+
 pub const FORWARDED_PEER_HEADER: &str = "X-Orbit-Forwarded-Peer";

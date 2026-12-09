@@ -22,6 +22,7 @@ const NEW_DIGEST: &str = "sha256:23d0ed514a52a026855a20e5a48786ea827d2ca81429161
 
 fn testing() -> Application {
     crate::app::testing_mcp_with(|state| {
+        state.node_http_address = Some((crate::api::tests::SERVING_IP, 8080).into());
         let agent = Agent::new(|kind, _| match kind {
             action::PROCESS_CREATE | action::PROCESS_UPDATE => Ok(json!({"state": "running"})),
             _ => Ok(json!({})),
@@ -302,4 +303,299 @@ async fn analytics_operations_publish_update_and_remove_the_docker_stack(app: Ap
         "public-registry-pull-token",
     ])
     .await;
+}
+
+#[derive(Default)]
+struct PlausibleSites {
+    domains: std::collections::BTreeSet<String>,
+    writes: Vec<(Method, String)>,
+    reject_create: bool,
+}
+
+async fn mock_plausible(
+    app: &Application,
+    sites: Arc<std::sync::Mutex<PlausibleSites>>,
+) -> tokio::task::JoinHandle<()> {
+    use axum::{
+        Json, Router,
+        extract::{Path, State},
+        http::{HeaderMap, StatusCode, header},
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+
+    type Sites = State<Arc<std::sync::Mutex<PlausibleSites>>>;
+    fn authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            == Some(concat!("Bearer ", "plausible-fixture-api-key"))
+    }
+    let router = Router::new()
+        .route(
+            "/api/v1/sites",
+            post(
+                async |State(sites): Sites, headers: HeaderMap, Json(body): Json<Value>| {
+                    assert!(authorized(&headers));
+                    let domain = body["domain"].as_str().unwrap().to_owned();
+                    let mut sites = sites.lock().unwrap();
+                    sites.writes.push((Method::POST, domain.clone()));
+                    if sites.reject_create {
+                        return (StatusCode::BAD_GATEWAY, API_KEY).into_response();
+                    }
+                    assert!(sites.domains.insert(domain));
+                    (StatusCode::CREATED, Json(body)).into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/sites/{site}",
+            get(
+                async |State(sites): Sites, headers: HeaderMap, Path(domain): Path<String>| {
+                    assert!(authorized(&headers));
+                    if sites.lock().unwrap().domains.contains(&domain) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                },
+            )
+            .delete(
+                async |State(sites): Sites, headers: HeaderMap, Path(domain): Path<String>| {
+                    assert!(authorized(&headers));
+                    let mut sites = sites.lock().unwrap();
+                    sites.writes.push((Method::DELETE, domain.clone()));
+                    if sites.domains.remove(&domain) {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                },
+            ),
+        )
+        .with_state(sites);
+    let certificate = rcgen::generate_simple_self_signed(vec!["analytics.orbit".into()]).unwrap();
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    db::pki::put_root(
+        &certificate.cert.pem(),
+        db::encrypt(certificate.signing_key.serialize_pem())
+            .await
+            .unwrap(),
+        "generated",
+        false,
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state(app)
+        .await
+        .test_private_route_destination
+        .set(listener.local_addr().unwrap())
+        .unwrap();
+    crate::private_https::serve_https(
+        listener,
+        tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        router,
+    )
+}
+
+#[laravel::test(app = testing)]
+async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: Application) {
+    use crate::api::instances::tests::instance_on;
+
+    const DOMAIN: &str = "shop.orbit";
+    const TRACKER: &str = "analytics.shop.orbit";
+    record_serving().await;
+    seed_stack_node(&app).await;
+    let dev = instance_on(NODE, "development", "laravel-app", "active").await;
+    let production = instance_on(NODE, "shop", "laravel-app", "active").await;
+    let url = format!("/api/v1/instances/{production}/analytics");
+    for method in [Method::GET, Method::POST, Method::DELETE] {
+        app.request(method, &url)
+            .await
+            .assert_status(409)
+            .assert_json_path("error.code", "extension.disabled");
+    }
+    assert_eq!(
+        tool(
+            &app,
+            "instance-analytics-enable",
+            json!({"instance": production})
+        )
+        .await["error"]["code"],
+        "extension.disabled"
+    );
+    app.post("/api/v1/extensions/analytics/enable")
+        .await
+        .assert_ok();
+    app.post(format!("/api/v1/instances/{dev}/analytics"))
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "analytics.production_required");
+    let now = Utc::now();
+    db::instances::set_production(production, dev, "main", "abc1234", now)
+        .await
+        .unwrap();
+    db::instances::set_domain(production, Some(DOMAIN), now)
+        .await
+        .unwrap();
+    let route = db::routes::insert(
+        &db::routes::NewRoute {
+            domain: DOMAIN.into(),
+            publication: "private".into(),
+            node: NODE.into(),
+            instance_id: Some(production),
+            web_root: None,
+            upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::routes::set_status(route, "active", now).await.unwrap();
+
+    app.request(Method::PUT, CREDENTIALS)
+        .json(json!({"api_key": API_KEY}))
+        .await
+        .assert_ok();
+    let started = app.post(STACK).json(json!({"node": NODE})).await;
+    started.assert_status(202);
+    wait_for(&app, &started.json()["data"], "analytics.enable").await;
+    let sites = Arc::new(std::sync::Mutex::new(PlausibleSites::default()));
+    let server = mock_plausible(&app, Arc::clone(&sites)).await;
+    let instance_args = json!({"instance": production});
+    let enable = || app.post(&url).header("Idempotency-Key", "track-shop");
+    let started = enable().await;
+    started.assert_status(202);
+    let op = started.json()["data"].clone();
+    wait_for(&app, &op, "instance_analytics.enable").await;
+    assert_eq!(enable().await.json()["data"]["id"], op["id"]);
+    assert!(sites.lock().unwrap().domains.contains(DOMAIN));
+
+    let tracker = db::routes::by_domain(TRACKER).await.unwrap().unwrap();
+    let agent = state(&app).await.bus.agent().unwrap().clone();
+    let recent_sites = || {
+        agent
+            .runs()
+            .into_iter()
+            .rev()
+            .find(|run| run.kind == action::ROUTE_CADDY_CONVERGE)
+            .unwrap()
+            .params["sites"]
+            .clone()
+    };
+    let projected = recent_sites();
+    let projected = projected
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|site| site["id"] == tracker.id)
+        .unwrap();
+    assert_eq!(projected["publication"], "private");
+    assert_eq!(
+        projected["restricted_proxy"],
+        json!({"paths": ["/js/*", "/api/event"], "tls_server_name": "analytics.orbit"})
+    );
+    app.request(Method::DELETE, format!("/api/v1/routes/{}", tracker.id))
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "route.extension_managed");
+
+    let shown = tool(&app, "instance-analytics-show", instance_args.clone()).await;
+    app.get(&url).await.assert_exact_json(shown.clone());
+    assert_eq!(shown["data"]["enabled"], true);
+    assert_eq!(shown["data"]["domain"], DOMAIN);
+    assert_eq!(
+        shown["data"]["dashboard_url"],
+        "https://analytics.orbit/shop.orbit"
+    );
+    let host = &shown["data"]["hosts"][0];
+    assert_eq!(host["route_id"], tracker.id);
+    assert_eq!(
+        host["script_url"],
+        "https://analytics.shop.orbit/js/script.js"
+    );
+    assert_eq!(host["event_url"], "https://analytics.shop.orbit/api/event");
+    assert!(
+        shown["data"]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("data-domain=\"shop.orbit\"")
+    );
+    assert!(!shown.to_string().contains(API_KEY));
+
+    for _ in 0..2 {
+        let disabled = tool(&app, "instance-analytics-disable", instance_args.clone()).await;
+        wait_for(&app, &disabled["operation"], "instance_analytics.disable").await;
+    }
+    assert_eq!(
+        sites.lock().unwrap().writes,
+        [
+            (Method::POST, DOMAIN.into()),
+            (Method::DELETE, DOMAIN.into())
+        ]
+    );
+    assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
+    assert!(
+        recent_sites()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|site| site["domain"] != TRACKER)
+    );
+    app.get(&url)
+        .await
+        .assert_ok()
+        .assert_json_path("data.enabled", false)
+        .assert_json_path("data.hosts", json!([]));
+
+    sites.lock().unwrap().reject_create = true;
+    let started = app.post(&url).await;
+    started.assert_status(202);
+    let id = started.json()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    assert_eq!(
+        host.wait_operation(id, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .status,
+        OperationStatus::Failed
+    );
+    let failed = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("analytics.plausible_refused")
+    );
+    assert!(!failed.error.unwrap().contains(API_KEY));
+    assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
+    sites.lock().unwrap().reject_create = false;
+
+    let started = app.post(&url).await;
+    started.assert_status(202);
+    wait_for(&app, &started.json()["data"], "instance_analytics.enable").await;
+    app.post("/api/v1/extensions/analytics/disable")
+        .await
+        .assert_ok();
+    let destroyed = app
+        .request(Method::DELETE, format!("/api/v1/instances/{production}"))
+        .await;
+    destroyed.assert_status(202);
+    wait_for(&app, &destroyed.json()["data"], "instance.destroy").await;
+    assert!(db::instances::get(production).await.unwrap().is_none());
+    assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
+    assert!(sites.lock().unwrap().domains.is_empty());
+    assert_operations_hold_none_of(&[API_KEY]).await;
+    server.abort();
 }

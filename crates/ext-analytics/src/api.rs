@@ -5,13 +5,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    SLUG,
+    SLUG, STACK_LOCK,
     image::{self, Version},
     stack, store,
     workload::Workload,
 };
-
-const LOCK: &str = "stack";
 
 #[derive(Serialize)]
 pub(super) struct CredentialsResponse {
@@ -90,7 +88,7 @@ pub(super) async fn enable(
         .ok()
         .filter(|input| !input.node.trim().is_empty())
         .ok_or_else(|| Refusal::new(422, "validation.failed", "Provide a node name."))?;
-    let lock = host.try_lock(SLUG, LOCK)?;
+    let lock = host.try_lock(SLUG, STACK_LOCK)?;
     let db = host.database()?;
     let placement = match store::stack(&db).await? {
         Some(placement) if placement.node == input.node => placement,
@@ -119,7 +117,7 @@ pub(super) async fn enable(
 }
 
 pub(super) async fn disable(host: Inject<dyn Host>) -> HostResult<Response> {
-    let lock = host.try_lock(SLUG, LOCK)?;
+    let lock = host.try_lock(SLUG, STACK_LOCK)?;
     let db = host.database()?;
     let job_host = host.clone();
     host.start_operation(
@@ -149,7 +147,7 @@ pub(super) async fn update(
                 "Provide a Plausible version in X.Y.Z format.",
             )
         })?;
-    let lock = host.try_lock(SLUG, LOCK)?;
+    let lock = host.try_lock(SLUG, STACK_LOCK)?;
     let db = host.database()?;
     let placement = store::stack(&db).await?.ok_or_else(|| {
         Refusal::conflict(

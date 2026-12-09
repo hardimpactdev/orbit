@@ -1,15 +1,20 @@
-//! Fleet Plausible credentials and Docker stack.
+//! Fleet Plausible stack, API credentials, and production Instance tracking.
 
 mod api;
 mod image;
+mod plausible;
 mod stack;
 mod store;
+mod tracking;
 mod workload;
 
+use futures::future::BoxFuture;
 use laravel::db::Migrations;
-use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, Registry};
+use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, HostResult, Registry};
 
 const SLUG: &str = "analytics";
+const STACK_LOCK: &str = "stack";
+const TRACKING_PATH: &str = "/instances/{instance}/analytics";
 const CREDENTIALS_PATH: &str = "/analytics/credentials";
 
 laravel::db::migrations!(fn analytics_migrations = "database/migrations");
@@ -22,7 +27,7 @@ impl Extension for Analytics {
     }
 
     fn description(&self) -> &'static str {
-        "Analytics manages the fleet's Plausible Community Edition stack and its Stats API key."
+        "Analytics manages the fleet's Plausible stack, API key, and production Instance tracking."
     }
 
     fn routes(&self, route: &mut Api<'_>) {
@@ -40,6 +45,17 @@ impl Extension for Analytics {
         route.post("analytics:enable", "/analytics", api::enable);
         route.delete("analytics:disable", "/analytics", api::disable);
         route.post("analytics:update", "/analytics/update", api::update);
+        route.get("instance:analytics:show", TRACKING_PATH, tracking::show);
+        route.post("instance:analytics:enable", TRACKING_PATH, tracking::enable);
+        route.delete(
+            "instance:analytics:disable",
+            TRACKING_PATH,
+            tracking::disable,
+        );
+    }
+
+    fn teardown_instance(&self, instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(tracking::teardown(instance_id))
     }
 
     fn reserved_route_labels(&self) -> &'static [&'static str] {

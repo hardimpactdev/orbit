@@ -320,6 +320,12 @@ pub struct RouteFacts {
     pub node: String,
     /// Its external upstream, if any.
     pub upstream: Option<String>,
+    /// Whether it is published on public ingress or the private fleet network.
+    pub publication: String,
+    /// The Instance the Route serves, when it is an app Route.
+    pub instance_id: Option<i64>,
+    /// The policy for a restricted proxy, if this Route is one.
+    pub restricted_proxy: Option<crate::RestrictedProxy>,
     /// Its lifecycle state.
     pub status: String,
 }
@@ -345,6 +351,15 @@ pub enum RouteTarget {
     /// An Instance's app server.
     Instance(i64),
     /// A URL proxied by the named node.
+    RestrictedProxy {
+        /// The serving node.
+        node: String,
+        /// The HTTPS upstream URL.
+        upstream: String,
+        /// The paths and TLS identity of the upstream.
+        policy: crate::RestrictedProxy,
+    },
+    /// A URL proxied by the named node without path restrictions.
     Proxy {
         /// The serving node.
         node: String,
