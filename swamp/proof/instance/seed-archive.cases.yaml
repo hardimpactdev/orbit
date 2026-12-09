@@ -1,0 +1,57 @@
+# Stream an Incus container backup archive into the Gateway's private seed-archive bucket
+# via POST /api/v1/seed-archives, rejecting empty or unrecognized payloads before storage.
+command: seed:archive:create
+chart: instance/seed-archive
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refuses-empty-and-non-archive-uploads
+    batch: fresh-fleet
+    read_only: true
+    covers:
+      - "POST /api/v1/seed-archives refuses an empty body with 422 validation.failed"
+      - "POST /api/v1/seed-archives refuses non-archive bytes before writing to JetStream object storage"
+    summary: Empty and plain-text uploads are refused with 422 validation.failed.
+    act:
+      - api:
+          method: POST
+          path: seed-archives
+          raw_body: ""
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: seed-archives
+          raw_body: "not a valid incus backup archive"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+    expect: []
+
+  - id: uploads-valid-seed-archive-header
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/seed-archives accepts a recognized archive stream and answers 201 with name, sha256, and bytes"
+    summary: Upload a minimal archive header payload and verify 201 response fields.
+    act:
+      - api:
+          method: POST
+          path: seed-archives
+          headers:
+            Content-Type: application/octet-stream
+          raw_body: "hsqs-proof-seed-archive-bytes"
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.name, matches: "^seed-[0-9a-f]{32}$"}
+              - {path: data.sha256, matches: "^[0-9a-f]{64}$"}
+              - {path: data.bytes, equals: 29}
+    expect: []

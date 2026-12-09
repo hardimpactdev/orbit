@@ -1,0 +1,114 @@
+# Swamp proof cases for `project` family CRUD: `project:create`, `project:list`, `project:show`, `project:update`, `project:destroy`.
+command: project:create
+commands:
+  - project:list
+  - project:show
+  - project:update
+  - project:destroy
+chart: project/manage
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: validation-and-not-found-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation, not-found]
+    summary: Invalid Project payloads return 422 validation.failed and missing Projects return 404 not_found with no Operation.
+    act:
+      - api:
+          method: POST
+          path: projects
+          body: {slug: "bad slug!", type: generic}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: projects
+          body: {slug: generic-with-repo, type: generic, repository_url: "https://github.com/laravel/prompts.git"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: projects/no-such-project
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: PATCH
+          path: projects/no-such-project
+          body: {name: Renamed}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: DELETE
+          path: projects/no-such-project
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: project-crud-and-duplicate-conflict
+    batch: fresh-fleet
+    covers: [main, succeeded, conflict, lifecycle]
+    summary: Creating, listing, showing, updating, rejecting duplicate slug (409 project.slug_conflict), and destroying a Project succeed with no Operation.
+    act:
+      - api:
+          method: POST
+          path: projects
+          body:
+            slug: proof-crud-proj
+            name: Proof CRUD Project
+            type: laravel-package
+            repository_url: https://github.com/laravel/prompts.git
+            default_branch: main
+            root: "."
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.slug, equals: proof-crud-proj}
+              - {path: data.name, equals: "Proof CRUD Project"}
+              - {path: data.type, equals: laravel-package}
+      - api:
+          method: POST
+          path: projects
+          body:
+            slug: proof-crud-proj
+            type: generic
+          expect: {status: 409, code: project.slug_conflict, request: none}
+      - api:
+          method: GET
+          path: projects
+          query: {limit: 50}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+      - api:
+          method: GET
+          path: projects/proof-crud-proj
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-crud-proj}
+      - api:
+          method: PATCH
+          path: projects/proof-crud-proj
+          body:
+            name: Proof CRUD Updated
+            instructions: "Keep proof fixtures clean."
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: "Proof CRUD Updated"}
+              - {path: data.instructions, equals: "Keep proof fixtures clean."}
+      - api:
+          method: DELETE
+          path: projects/proof-crud-proj
+          expect: {status: 200, request: none}
+    expect:
+      - api:
+          method: GET
+          path: projects/proof-crud-proj
+          expect: {status: 404, code: not_found, request: none}
+      - unchanged: {since: act, what: [operations]}

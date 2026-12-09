@@ -1,0 +1,172 @@
+# Swamp proof cases for Slice 6 production pipeline: `instance:clone`.
+# Ported from hardimpactdev/orbit swamp/proof/instance/clone.cases.yaml,
+# adapted to Orbit's Gateway -> NATS -> agent release-container pipeline (shared volume
+# and a private Caddy Route).
+command: instance:clone
+chart: instance/create-production
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: missing-candidate-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: POST /api/v1/instances/999999/clone returns 404 and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: instances/999999/clone
+          body: {node: app-prod, name: production, domain: missing-cand.orbit}
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-name-and-missing-domain-refused
+    batch: prod-fleet
+    read_only: true
+    covers: [refused, validation]
+    summary: Cloning with reserved name `default` or without `domain` returns 422 and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: instances/999999/clone
+          body: {node: app-prod, name: default, domain: bad-name.orbit}
+          expect: {status: 422, request: none}
+      - api:
+          method: POST
+          path: instances/999999/clone
+          body: {node: app-prod, name: production}
+          expect: {status: 422, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: non-prod-node-and-non-web-project-refused
+    batch: prod-fleet
+    exclusive: true
+    covers: [refused]
+    timeout: 600
+    summary: >-
+      Cloning a dev candidate to a node without active app-prod role returns 409 instance.host_unavailable;
+      cloning a non-web package Project returns 409 instance.candidate_unavailable.
+    setup:
+      - prod_candidate_fixture: {as: web}
+      - prod_candidate_fixture:
+          as: pkg
+          type: laravel-package
+          repository_url: "https://github.com/octocat/Hello-World.git"
+          default_branch: master
+          root: "."
+          install_app_step: false
+    act:
+      - api:
+          method: POST
+          path: "instances/${web.id}/clone"
+          body: {node: app-dev, name: production, domain: wrong-node.orbit}
+          expect: {status: 409, code: instance.host_unavailable, request: none}
+      - api:
+          method: POST
+          path: "instances/${pkg.id}/clone"
+          body: {node: app-prod, name: production, domain: pkg-prod.orbit}
+          expect: {status: 409, code: instance.candidate_unavailable, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: clone-from-candidate-prepares-volume-and-503-route
+    batch: prod-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 900
+    summary: >-
+      POST /api/v1/instances/{candidate}/clone reads the clean dev candidate on app-dev, creates the
+      shared volume instance-<id>-shared on app-prod, publishes the private
+      Caddy Route answering 503 "Orbit Route unavailable", records no live release yet, and refuses
+      a second production Instance of the same Project on app-prod with 409 instance.production_exists.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+    act:
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.clone}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.candidate_instance_id, equals: "${cand.id}"}
+              - {path: result.branch, equals: main}
+              - {path: result.commit, equals: "${cand.commit0}"}
+      - api:
+          method: GET
+          path: "instances/${prod_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.kind, equals: production}
+              - {path: data.status, equals: active}
+              - {path: data.domain, equals: "${cand.domain}"}
+              - {path: data.candidate_instance_id, equals: "${cand.id}"}
+              - {path: data.release.live, is_null: true}
+              - {path: data.release.old, is_null: true}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: second, domain: "second-${cand.domain}"}
+          expect: {status: 409, code: instance.production_exists, request: none}
+    expect:
+      - prod_route_probe:
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 503
+          contains: ["Orbit Route unavailable"]
+      - prod_release_facts:
+          on: app-prod
+          instance_id: "${prod_id}"
+          live_absent: true
+          old_absent: true
+          shared_volume: true
+
+  - id: dirty-candidate-fails-clone-and-withdraws-route
+    batch: prod-fleet
+    exclusive: true
+    covers: [failed, dirty]
+    timeout: 900
+    summary: >-
+      When the candidate's workspace has uncommitted changes, instance.clone fails with
+      instance.clone_source_dirty, records the production Instance as failed, and leaves no active
+      Route serving the domain.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - node_sh:
+          on: app-dev
+          cmd: "incus exec --project orbit-instances ${cand.container} -- sh -c 'echo dirty >> /srv/workspace/composer.json'"
+    act:
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error, contains: instance.clone_source_dirty}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${prod_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.status, equals: failed}
+              - {path: data.release.live, is_null: true}

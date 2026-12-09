@@ -1,0 +1,130 @@
+# Analytics extension (Plausible CE): encrypted API key lifecycle (read, set, unset),
+# stack enable/disable Operations, and version update admission checks.
+command: analytics:credentials
+commands:
+  - analytics:credentials:set
+  - analytics:credentials:unset
+  - analytics:enable
+  - analytics:disable
+  - analytics:update
+chart: analytics/manage
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: credentials-set-read-and-unset
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/analytics/credentials reports configured: false and driver: plausible_ce initially"
+      - "PUT /api/v1/analytics/credentials stores the encrypted Plausible API key without echoing it"
+      - "DELETE /api/v1/analytics/credentials clears the key and returns configured: false"
+      - "PUT /api/v1/analytics/credentials refuses short keys with 422 validation.failed"
+    summary: Store, verify, and clear Analytics credentials while validating key length bounds.
+    setup:
+      - api: {method: POST, path: extensions/analytics/enable, expect: {status: 200}}
+    stages:
+      - act:
+          - api:
+              method: GET
+              path: analytics/credentials
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.configured, equals: false}
+                  - {path: data.driver, equals: plausible_ce}
+          - api:
+              method: PUT
+              path: analytics/credentials
+              body: {api_key: short}
+              expect:
+                status: 422
+                code: validation.failed
+                request: none
+        expect: []
+      - act:
+          - api:
+              method: PUT
+              path: analytics/credentials
+              body: {api_key: proof-plausible-api-key-12345678}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.configured, equals: true}
+                  - {path: data.api_key, absent: true}
+        expect:
+          - api:
+              method: GET
+              path: analytics/credentials
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.configured, equals: true}
+      - act:
+          - api:
+              method: DELETE
+              path: analytics/credentials
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.configured, equals: false}
+        expect: []
+
+  - id: enable-disable-and-update-admission
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/analytics refuses an unknown node with 404 not_found and an empty node with 422 validation.failed"
+      - "POST /api/v1/analytics/update refuses invalid X.Y.Z versions with 422 and undeployed stacks with 409 analytics.assignment_missing"
+      - "DELETE /api/v1/analytics succeeds idempotently through Operation analytics.disable when no stack is deployed"
+    summary: Exercise Analytics stack enable/update validation and idempotent analytics.disable Operation.
+    setup:
+      - api: {method: POST, path: extensions/analytics/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: analytics
+          body: {node: ""}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: analytics
+          body: {node: no-such-node}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: not-semver}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: 2.1.4}
+          expect:
+            status: 409
+            code: analytics.assignment_missing
+            request: none
+      - api:
+          method: DELETE
+          path: analytics
+          expect:
+            status: 202
+            operation:
+              - {path: kind, equals: analytics.disable}
+              - {path: status, equals: succeeded}
+    expect: []

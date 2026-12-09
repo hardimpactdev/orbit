@@ -1,0 +1,66 @@
+# Swamp proof cases for `node` family: `node:settings` (`PATCH /api/v1/nodes/{node}/settings`).
+command: node:settings
+chart: node/settings
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-node-and-invalid-settings-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, not-found, validation]
+    summary: PATCH /api/v1/nodes/{node}/settings returns 404 for unknown nodes and 422 validation.failed for unknown or malformed setting fields.
+    act:
+      - api:
+          method: PATCH
+          path: nodes/no-such-node/settings
+          body: {caddy_http_port: 8080}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {unknown_setting: 123}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {caddy_http_port: "not-a-port"}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: update-mutable-settings-and-guard-active-app-dev-pool
+    batch: prod-fleet
+    exclusive: true
+    covers: [main, succeeded, conflict]
+    summary: >-
+      Changing instance_pool while app-dev role is active returns 409 node.role_active;
+      updating mutable ports (mailpit_ui_port) persists and can be cleared back to null.
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {instance_pool: other-pool}
+          expect: {status: 409, code: node.role_active, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {mailpit_ui_port: 18025}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.mailpit_ui_port, equals: 18025}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {mailpit_ui_port: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.settings.mailpit_ui_port, is_null: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}

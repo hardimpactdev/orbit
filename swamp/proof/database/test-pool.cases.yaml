@@ -1,0 +1,149 @@
+# Swamp proof cases for Slice 2 `database` family: test database pool lifecycle.
+# Verifies Instance-owned database creation with test_processes, show, lease, release, cleanup, and destroy guards.
+command: database:test-pool:show
+commands:
+  - database:test-pool:lease
+  - database:test-pool:release
+  - database:test-pool:cleanup
+chart: database/test-pool
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: missing-pool-and-invalid-lease-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation, conflict]
+    summary: Requesting a test pool on a connection without one returns 409 database.test_pool_missing; bad TTL returns 422 validation.failed.
+    act:
+      - api:
+          method: GET
+          path: database-connections/fixture-dev/test-pool
+          expect: {status: 409, code: database.test_pool_missing, request: none}
+      - api:
+          method: POST
+          path: database-connections/fixture-dev/test-pool/lease
+          body: {ttl_seconds: 5}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: database-connections/fixture-dev/test-pool/lease
+          body: {}
+          expect: {status: 409, code: database.test_pool_missing, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: instance-pool-create-lease-release-cleanup-and-destroy
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, pool, lease, release, cleanup, destroy]
+    timeout: 900
+    summary: Creating an Instance-owned PostgreSQL database provisions its test pool, allows leasing and releasing worker slots, blocks destroy while leased, and destroys cleanly after release.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pool-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: default}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: instances
+          query: {project: "${proj.slug}"}
+          save:
+            data.0.id: inst_id
+          expect:
+            status: 200
+            request: none
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body:
+            slug: proof-pool-db
+            server: proof-pool-pg
+            instance_id: "${inst_id}"
+            test_processes: 2
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.create}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: GET
+          path: database-connections/proof-pool-db/test-pool
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.total_slots, equals: 2}
+              - {path: data.free_slots, equals: 2}
+              - {path: data.active_leases, equals: 0}
+      - api:
+          method: POST
+          path: database-connections/proof-pool-db/test-pool/lease
+          body: {holder: proof-run-1, ttl_seconds: 300}
+          save:
+            data.id: lease_1
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.slot, equals: 1}
+              - {path: data.database, equals: proof_pool_db_test_test_1}
+              - {path: data.env, lacks_keys: [DB_PASSWORD]}
+      - api:
+          method: DELETE
+          path: database-connections/proof-pool-db
+          expect: {status: 409, code: database.test_pool_leased, request: none}
+      - api:
+          method: DELETE
+          path: "database-connections/proof-pool-db/test-pool/leases/${lease_1}"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.test_pool_release}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: database-connections/proof-pool-db/test-pool/cleanup
+          body: {}
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.test_pool_cleanup}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: DELETE
+          path: database-connections/proof-pool-db
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.destroy}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: database-connections/proof-pool-db
+          expect: {status: 404, code: not_found, request: none}

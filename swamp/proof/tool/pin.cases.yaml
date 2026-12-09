@@ -1,0 +1,72 @@
+# Swamp proof cases for `tool` family: `tool:pin` (`PATCH /api/v1/tools/{tool}`).
+command: tool:pin
+chart: tool/pin
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-tool-and-invalid-body-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation, not-found]
+    summary: PATCH /api/v1/tools/{tool} refuses invalid bodies with 422 validation.failed and unknown tools with 404 not_found.
+    act:
+      - api:
+          method: PATCH
+          path: tools/999999
+          body: {pinned: "yes"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: tools/999999
+          body: {pinned: true, extra: 1}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: tools/999999
+          body: {pinned: true}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pin-and-unpin-installed-tool
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [main, succeeded]
+    summary: PATCH /api/v1/tools/{tool} toggles the maintenance pin on a recorded Tool without starting an Operation.
+    act:
+      - api:
+          method: GET
+          path: tools
+          query: {node: app-dev}
+          save:
+            data.0.id: tool_id
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+      - api:
+          method: PATCH
+          path: "tools/${tool_id}"
+          body: {pinned: true}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${tool_id}"}
+              - {path: data.pinned, equals: true}
+      - api:
+          method: PATCH
+          path: "tools/${tool_id}"
+          body: {pinned: false}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${tool_id}"}
+              - {path: data.pinned, equals: false}
+    expect:
+      - unchanged: {since: act, what: [operations]}

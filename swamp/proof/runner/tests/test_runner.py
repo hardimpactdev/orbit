@@ -1,0 +1,489 @@
+"""Unit tests for the Orbit Swamp proof runner and all proof cases files."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+RUNNER_DIR = Path(__file__).resolve().parents[1]
+PROOF_ROOT = RUNNER_DIR.parent
+sys.path.insert(0, str(RUNNER_DIR))
+
+import fleet as fleet_module
+import runner
+import selection
+import spec as spec_module
+import steps
+
+
+class FakeFleet:
+    """In-memory stand-in for Fleet so runner & step logic run without Incus."""
+
+    def __init__(self, responses=None, sh_responses=None):
+        self.nodes = {
+            'gateway': {'instance': 'gateway', 'name': 'gateway', 'ip': '10.232.2.11'},
+            'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
+            'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
+        }
+        self.gateway_url = 'http://10.232.2.11:8080'
+        self.responses = list(responses or [])
+        self.sh_responses = list(sh_responses or [])
+        self.api_calls = []
+        self.sh_calls = []
+        self.ops = []
+        self.enrolled = []
+
+    def api(self, request, timeout=60):
+        self.api_calls.append(request)
+        if not self.responses:
+            return {'status': 200, 'headers': {}, 'request_id': None, 'body': {'data': {}}, 'text': None, 'secs': 0.01, 'operation': None, 'operation_error': None}
+        ans = self.responses.pop(0)
+        return ans(request) if callable(ans) else ans
+
+    def sh(self, node, command, timeout=60, stdin_text=None):
+        self.sh_calls.append((node, command, stdin_text))
+        if self.sh_responses:
+            ans = self.sh_responses.pop(0)
+            return ans(node, command, stdin_text) if callable(ans) else ans
+        return subprocess.CompletedProcess([], 0, '', '')
+
+    def operations(self, limit=200):
+        return list(self.ops)
+
+    def enroll_node(self, name, roles=(), harden_ssh=False, timeout=180):
+        self.enrolled.append((name, list(roles)))
+        return {'name': name, 'online': True}
+
+    def wait_gateway_ready(self, seconds=120):
+        return {'database_ok': True, 'nats_connected': True}
+
+    def reset(self, snapshot='base', ready_seconds=120):
+        return {'snapshot': snapshot, 'secs': 0.1}
+
+    def fingerprint(self):
+        return {'gateway_url': self.gateway_url, 'nodes': []}
+
+
+class CasesValidationTest(unittest.TestCase):
+    def test_slice5_shards_cover_every_manifest_entry_once(self):
+        files = [path for host in runner.SLICE5_HOSTS for path in runner.slice5_files(host)]
+        expected = (PROOF_ROOT / 'slice5.txt').read_text().splitlines()
+        self.assertCountEqual([str(path.relative_to(PROOF_ROOT)) for path in files], expected)
+        for path in files:
+            suite = spec_module.load(path, runner.BATCHES)
+            self.assertTrue(suite.cases, path)
+            self.assertFalse(suite.pending or suite.waiting, path)
+
+    def test_slice5_refuses_the_standing_fixture_before_discovery(self):
+        with patch.object(runner.socket, 'gethostname', return_value='omega-fixture'), \
+                patch.object(fleet_module, 'from_environment') as discover:
+            with self.assertRaisesRegex(spec_module.SpecError, 'disposable'):
+                runner.slice5_fleet('beast')
+        discover.assert_not_called()
+
+    def test_all_cases_files_load_and_plan(self):
+        report = runner.validate_suite(
+            PROOF_ROOT,
+            PROOF_ROOT / 'batches.yaml',
+            openapi_path=fleet_module.CHECKOUT / 'docs' / 'openapi.json',
+        )
+        self.assertTrue(report['ok'])
+        self.assertGreaterEqual(report['files'], 130)
+        self.assertEqual(report['openapi']['declared'], report['openapi']['operations'])
+        self.assertEqual(report['openapi']['exercised'], report['openapi']['operations'])
+        # Representative core & extension commands resolve cleanly to their cases files.
+        for cmd in (
+            'doctor', 'mcp:tools', 'conn:environment:register', 'conn:environment:session',
+            'conn:me', 'conn:profile:create', 'extension:list', 'extension:enable',
+            'activity:list', 'activity:show', 'cluster:create', 'cluster:activate',
+            'gateway:status', 'gateway:trust', 'gateway:openapi', 'gateway:release:deploy',
+            'node:add', 'node:action', 'node:credentials', 'node:maintenance:run', 'node:metrics',
+            'node:settings', 'realtime:show', 'realtime:auth',
+            'project:create', 'project:source', 'project:process:create',
+            'instance:create', 'instance:transfer', 'instance:rename', 'instance:logs',
+            'instance:update', 'instance:setup-step:create', 'instance:teardown-step:create',
+            'instance:database:add', 'instance:websocket:add', 'instance:analytics:disable',
+            'seed:archive:create', 'database:update', 'database:write', 'tool:pin', 'vpn:converge',
+            'github:app:show', 'github:token', 'github:webhook',
+            'ai-router:status', 'ai-router:task-guard', 'analytics:credentials',
+            'metrics:status', 'metrics:task-insights', 'vault:status',
+            'project:document-storage:show', 'project:document:create',
+            'task:create', 'model-price:create', 'ci:runners', 'task:insights',
+        ):
+            self.assertTrue(runner.cases_file_of(cmd).is_file(), cmd)
+
+    def test_validate_suite_refuses_missing_or_obsolete_openapi_operations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batches = root / 'batches.yaml'
+            batches.write_text('batches:\n  fresh-fleet:\n    summary: clean\n')
+            (root / 'gateway').mkdir()
+            (root / 'gateway' / 'status.cases.yaml').write_text(
+                'command: gateway:status\n'
+                'chart: gateway/status\n'
+                'target: gateway\n'
+                'sources: [gateway]\n'
+                'baseline: [operations]\n'
+                'cases:\n'
+                '  - id: ok\n'
+                '    batch: fresh-fleet\n'
+                '    read_only: true\n'
+                '    covers: [main]\n'
+                '    summary: ok\n'
+                '    act:\n'
+                '      - api: {method: GET, path: gateway/status, expect: {status: 200, request: none}}\n'
+                '    expect: []\n'
+            )
+            openapi = root / 'openapi.json'
+            openapi.write_text(json.dumps({
+                'paths': {
+                    '/api/v1/gateway/status': {'get': {'operationId': 'gateway-status'}},
+                    '/api/v1/missing': {'get': {'operationId': 'gateway-missing'}},
+                }
+            }))
+            with self.assertRaisesRegex(spec_module.SpecError, 'gateway-missing'):
+                runner.validate_suite(root, batches, openapi_path=openapi)
+
+    def test_pending_cases_load_and_skip_without_failing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cases_file = Path(tmp) / 'pending.cases.yaml'
+            cases_file.write_text(
+                'command: gateway:status\n'
+                'chart: gateway/status\n'
+                'target: gateway\n'
+                'sources: [gateway]\n'
+                'baseline: [operations]\n'
+                'cases:\n'
+                '  - id: deferred-check\n'
+                '    batch: fresh-fleet\n'
+                '    pending: requires live hardware\n'
+                '    covers: [deferred]\n'
+                '    summary: Deferred check\n'
+                '    act: []\n'
+                '    expect: []\n'
+            )
+            loaded = spec_module.load(cases_file, PROOF_ROOT / 'batches.yaml')
+            self.assertEqual(loaded.cases, [])
+            self.assertEqual(len(loaded.pending), 1)
+            fake = FakeFleet()
+            verdict, _ = runner.run_job(
+                'gateway:status',
+                cases_file,
+                PROOF_ROOT / 'batches.yaml',
+                read_only=True,
+                evidence=Path(tmp) / 'ev',
+                fleet=fake,
+            )
+            self.assertTrue(verdict['ok'])
+            self.assertEqual(verdict['summary']['total'], 0)
+            self.assertEqual(verdict['summary']['pending'], 1)
+            self.assertEqual(fake.api_calls, [])
+
+    def test_text_and_bare_array_json_assertions(self):
+        fake = FakeFleet(responses=[
+            {
+                'status': 200, 'headers': {'content-type': 'text/plain'}, 'request_id': None,
+                'body': None, 'text': '-----BEGIN CERTIFICATE-----\nABC\n',
+                'secs': 0.01, 'operation': None, 'operation_error': None,
+            },
+            {
+                'status': 200, 'headers': {'content-type': 'application/json'}, 'request_id': None,
+                'body': [], 'text': '[]',
+                'secs': 0.01, 'operation': None, 'operation_error': None,
+            },
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            run = runner.Run(fake, None, tmp, target='gateway')
+            self.assertEqual(steps.api(run, {
+                'method': 'GET', 'path': 'gateway/trust',
+                'expect': {'status': 200, 'text': {'contains': 'BEGIN CERTIFICATE'}},
+            }), [])
+            self.assertEqual(steps.api(run, {
+                'method': 'GET', 'path': 'metrics/discovery',
+                'expect': {'status': 200, 'json': [{'path': '', 'type': 'array', 'len': 0}]},
+            }), [])
+
+    def test_read_only_mode_skips_mutating_cases_and_never_resets(self):
+        class GuardedFleet(FakeFleet):
+            def reset(self, *a, **kw):
+                raise AssertionError('read_only must never call fleet.reset')
+
+            def enroll_node(self, *a, **kw):
+                raise AssertionError('read_only must never run batch setup')
+
+        fake = GuardedFleet(responses=[
+            {'status': 200, 'headers': {}, 'request_id': None, 'body': {'status': 'ok'}, 'text': None, 'secs': 0.01, 'operation': None, 'operation_error': None},
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            verdict, _ = runner.run_job(
+                'gateway:status',
+                PROOF_ROOT / 'gateway' / 'status.cases.yaml',
+                PROOF_ROOT / 'batches.yaml',
+                case_filter=['health-unauthenticated'],
+                read_only=True,
+                evidence=tmp,
+                fleet=fake,
+            )
+            self.assertTrue(verdict['ok'], verdict)
+            self.assertTrue(verdict['read_only'])
+            self.assertEqual(verdict['summary']['passed'], 1)
+
+    def test_yaml_12_on_key_not_boolean(self):
+        data = spec_module.read_yaml(PROOF_ROOT / 'env' / 'sync.cases.yaml')
+        self.assertEqual(data['command'], 'env:sync')
+
+
+class CheckJsonAndRedactionTest(unittest.TestCase):
+    def test_check_json_operators(self):
+        doc = {
+            'data': {
+                'id': 'op-1',
+                'count': 5,
+                'tags': ['a', 'b'],
+                'nested': {'k': 'hello world', 'empty': None},
+            }
+        }
+        failures = steps.check_json(doc, [
+            {'path': 'data.id', 'equals': 'op-1', 'matches': '^op-\\d+$'},
+            {'path': 'data.count', 'gte': 5, 'lte': 10, 'type': 'number'},
+            {'path': 'data.tags', 'len': 2, 'contains': 'a', 'not_contains': 'z'},
+            {'path': 'data.nested.k', 'contains': 'world'},
+            {'path': 'data.nested.empty', 'is_null': True},
+            {'path': 'data.missing_key', 'absent': True},
+            {'path': 'data', 'has_keys': ['id', 'count'], 'lacks_keys': ['secret']},
+        ])
+        self.assertEqual(failures, [])
+
+    def test_redaction_strips_credentials_from_evidence(self):
+        cleaned = steps.redacted({
+            'token': 'abc',
+            'access_token': 'xyz',
+            'headers': {'Authorization': 'Bearer test-credential'},
+            'data': {'credentials': {'nats_seed': 'test-seed'}},
+        })
+        self.assertEqual(cleaned['token'], '[REDACTED]')
+        self.assertEqual(cleaned['access_token'], '[REDACTED]')
+        self.assertEqual(cleaned['headers']['Authorization'], '[REDACTED]')
+        self.assertEqual(cleaned['data']['credentials']['nats_seed'], '[REDACTED]')
+
+
+    def test_failed_json_assertion_omits_credential_values(self):
+        failures = steps.check_json({'data': {'token': 'issued-proof-grant'}}, [
+            {'path': 'data.token', 'absent': True},
+            {'path': 'data.token', 'equals': 'expected-proof-grant'},
+        ])
+        self.assertEqual(len(failures), 2)
+        self.assertNotIn('proof-grant', ' '.join(failures))
+
+    def test_environment_value_is_checked_and_scrubbed_from_evidence(self):
+        value = 'proof-secret-value'
+        fleet = FakeFleet(responses=[{
+            'status': 202, 'body': {'data': {'id': 'operation-id'}},
+            'operation': {'status': 'succeeded', 'result': {'message': f'echoed {value}'}},
+        }])
+        with tempfile.TemporaryDirectory() as evidence:
+            run = runner.Run(fleet, None, evidence, target='app-dev')
+            failures = steps.api(run, {
+                'method': 'PUT', 'path': 'instances/1/environment/APP_NAME',
+                'body': {'value': value},
+                'expect': {'status': 202, 'lacks_value': True,
+                           'operation': [{'path': 'status', 'equals': 'succeeded'}]},
+            })
+            saved = (Path(evidence) / 'api-1.json').read_text()
+        self.assertIn('exposes the supplied environment value', failures[0])
+        self.assertNotIn(value, saved)
+        self.assertIn('[REDACTED]', saved)
+
+
+class FleetTransportTest(unittest.TestCase):
+    @staticmethod
+    def response(status, body):
+        stdout = json.dumps({'status': status, 'headers': {}, 'text': json.dumps(body), 'secs': 0.01})
+        return subprocess.CompletedProcess([], 0, stdout, '')
+
+    def assert_request(self, call, source, method, path):
+        argv = call.args[0]
+        self.assertEqual(argv[-6:-3], ['exec', source, '--'])
+        payload = json.loads(call.kwargs['input'])
+        self.assertEqual(payload['url'], 'http://10.232.2.11:8080' + path)
+        self.assertEqual(payload['method'], method)
+        self.assertNotIn('authorization', {name.lower() for name in payload['headers']})
+
+    def test_reset_restores_attached_custom_volumes_before_starting_guests(self):
+        transport = fleet_module.Fleet(FakeFleet().nodes)
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            result = 'app-dev-instance-pool\n' if 'list' in argv else ''
+            return subprocess.CompletedProcess(argv, 0, result, '')
+
+        with patch.object(fleet_module.subprocess, 'run', side_effect=run), \
+             patch.object(transport, 'wait_gateway_ready'), patch.object(transport, 'wait_nodes_online'):
+            transport.reset()
+        restore = ['incus', 'storage', 'volume', 'snapshot', 'restore', 'inner', 'app-dev-instance-pool', 'base']
+        self.assertIn(restore, calls)
+        self.assertLess(calls.index(restore), calls.index(['incus', 'start', 'app-dev']))
+
+    def test_default_request_runs_from_gateway_without_authorization_in_both_clone_modes(self):
+        for clone in ('', 'proof-clone'):
+            with self.subTest(clone=clone):
+                fleet = fleet_module.Fleet(FakeFleet().nodes, outer_clone=clone)
+                with patch.object(fleet_module.subprocess, 'run', return_value=self.response(200, {})) as run:
+                    fleet.api({'path': '/api/v1/gateway/status'})
+                self.assertEqual(run.call_count, 1)
+                self.assert_request(run.call_args, 'gateway', 'GET', '/api/v1/gateway/status')
+                if clone:
+                    self.assertIn(clone, run.call_args.args[0])
+
+    def test_operation_polls_preserve_the_calling_peer_address(self):
+        fleet = fleet_module.Fleet(FakeFleet().nodes, outer_clone='')
+        with patch.object(fleet_module.subprocess, 'run', side_effect=[
+            self.response(202, {'data': {'id': 'op-1'}}),
+            self.response(200, {'data': {'status': 'running'}}),
+            self.response(200, {'data': {'status': 'succeeded'}}),
+        ]) as run, patch.object(fleet_module.time, 'sleep'):
+            reply = fleet.api({'method': 'POST', 'path': '/api/v1/instances/5/setup', 'as': 'app-prod', 'follow': 'data.id'})
+        self.assertEqual(reply['operation'], {'status': 'succeeded'})
+        self.assertIsNone(reply['operation_error'])
+        start, first_poll, second_poll = run.call_args_list
+        self.assert_request(start, 'app-prod', 'POST', '/api/v1/instances/5/setup')
+        for poll in (first_poll, second_poll):
+            self.assert_request(poll, 'app-prod', 'GET', '/api/v1/operations/op-1')
+
+
+class RunnerExecutionTest(unittest.TestCase):
+    def test_project_fixture_destroys_dependents_before_releasing_repository(self):
+        slug = 'proof-cleanup'
+        instances = [
+            {'id': 1, 'project': slug, 'kind': 'development', 'default': True},
+            {'id': 2, 'project': slug, 'kind': 'development', 'default': False},
+            {'id': 3, 'project': slug, 'kind': 'production', 'default': False},
+        ]
+        destroyed = {'status': 202, 'operation': {'status': 'succeeded'}}
+        fleet = FakeFleet(responses=[
+            {'status': 201, 'body': {'data': {'slug': slug}}},
+            {'status': 200},
+            {'status': 200, 'body': {'data': instances}},
+            destroyed, destroyed, destroyed,
+            {'status': 200},
+        ])
+        with tempfile.TemporaryDirectory() as evidence:
+            run = runner.Run(fleet, None, evidence, target='app-dev')
+            self.assertEqual(steps.project_fixture(run, {'as': 'proj', 'slug': slug}), [])
+            steps.cleanup(run)
+            self.assertTrue((Path(evidence) / 'fixture-cleanup-7.json').exists())
+        deleted = [call['path'] for call in fleet.api_calls if call['method'] == 'DELETE']
+        self.assertEqual(deleted, [
+            '/api/v1/instances/3', '/api/v1/instances/2', '/api/v1/instances/1',
+            f'/api/v1/projects/{slug}',
+        ])
+
+    def test_mcp_and_api_case_execution(self):
+        fake = FakeFleet(responses=[
+            {
+                'status': 200,
+                'headers': {'content-type': 'application/json'},
+                'request_id': 'req-1',
+                'body': {'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}}},
+                'text': None, 'secs': 0.02, 'operation': None, 'operation_error': None,
+            },
+        ])
+        loaded = spec_module.load(PROOF_ROOT / 'mcp' / 'tools.cases.yaml', PROOF_ROOT / 'batches.yaml')
+        case = loaded.case('initialize-protocol')
+        with tempfile.TemporaryDirectory() as tmp:
+            result, receipt = runner.execute(case, fake, loaded, Path(tmp) / 'ev')
+            self.assertEqual(result['verdict'], 'passed', result)
+            self.assertEqual(fake.api_calls[0]['path'], '/mcp')
+            self.assertEqual(len(receipt['steps']), 2)
+
+    def test_env_file_step_never_records_values(self):
+        fake = FakeFleet(sh_responses=[
+            subprocess.CompletedProcess([], 0, 'orbit orbit 640 regular file\nabcdef0123456789\nAPP_ENV\nPROOF_KEY\n', ''),
+        ])
+        loaded = spec_module.load(PROOF_ROOT / 'env' / 'sync.cases.yaml', PROOF_ROOT / 'batches.yaml')
+        with tempfile.TemporaryDirectory() as tmp:
+            run = runner.Run(fake, loaded, Path(tmp) / 'ev')
+            failures = steps.env_file(run, {
+                'on': 'app-dev',
+                'path': '/srv/workspace/.env',
+                'expect': [
+                    {'path': 'mode', 'equals': '0640'},
+                    {'path': 'keys', 'equals': ['APP_ENV', 'PROOF_KEY']},
+                    {'path': 'has.PROOF_KEY', 'equals': True},
+                ],
+            })
+            self.assertEqual(failures, [])
+            saved = json.loads((Path(tmp) / 'ev' / 'env-file-1.json').read_text())
+            self.assertEqual(saved['keys'], ['APP_ENV', 'PROOF_KEY'])
+
+    def test_enroll_node_removes_offline_existing_node_with_offline_force(self):
+        nodes = {
+            'gateway': {'instance': 'gateway', 'name': 'gateway', 'ip': '10.232.2.11'},
+            'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
+            'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
+        }
+        fleet = fleet_module.Fleet(nodes, gateway_url='http://10.232.2.11:8080')
+        calls = []
+        responses = [
+            {'status': 200, 'body': {'data': {'name': 'app-prod', 'online': False}}},
+            {'status': 202, 'body': {'data': {'id': 'op-rem'}}, 'operation': {'status': 'succeeded'}},
+            {'status': 202, 'body': {'data': {'id': 'op-add'}}, 'operation': {'status': 'succeeded'}},
+            {'status': 200, 'body': {'data': {'name': 'app-prod', 'online': True, 'roles': []}}},
+        ]
+        fleet.api = lambda req, timeout=60: (calls.append(req), responses.pop(0))[1]
+        sh_replies = [
+            subprocess.CompletedProcess([], 0, 'SHA256:abc123\n', ''),
+            subprocess.CompletedProcess([], 0, '', ''),
+            subprocess.CompletedProcess([], 0, '', ''),
+        ]
+        fleet.sh = lambda node, cmd, timeout=60, stdin_text=None: sh_replies.pop(0)
+        old_mono = fleet_module.time.monotonic
+        ticks = iter([0.0, 30.0, 0.0, 1.0])
+        fleet_module.time.monotonic = lambda: next(ticks)
+        try:
+            fleet.enroll_node('app-prod')
+        finally:
+            fleet_module.time.monotonic = old_mono
+        delete_calls = [c for c in calls if c['method'] == 'DELETE']
+        self.assertEqual(len(delete_calls), 1)
+        self.assertEqual(delete_calls[0]['body'], {'offline': True, 'force': True})
+        self.assertEqual(calls[2]['body']['wireguard_ip'], '10.232.2.13')
+
+    def test_wait_nodes_online_waits_for_agents_and_ignores_the_serving_record(self):
+        fleet = fleet_module.Fleet(FakeFleet().nodes)
+        gateway = {'name': 'gateway', 'agent': {'state': 'agentless', 'since': None}, 'online': False}
+        responses = [
+            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {'state': 'offline', 'since': None}, 'online': False}]}},
+            {'status': 200, 'body': {'data': [gateway, {'name': 'app-dev', 'agent': {'state': 'online', 'since': None}, 'online': True}]}},
+        ]
+        with patch.object(fleet, 'api', side_effect=responses) as api, patch.object(fleet_module.time, 'sleep') as sleep:
+            fleet.wait_nodes_online(seconds=5)
+        self.assertEqual(api.call_count, 2)
+        sleep.assert_called_once()
+
+
+    def test_reset_restores_the_instance_pools_with_the_guests(self):
+        fleet = fleet_module.Fleet(FakeFleet().nodes)
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            out = 'app-dev-instance-pool\napp-prod-release-pool\n' if argv[1:4] == ['storage', 'volume', 'list'] else ''
+            return subprocess.CompletedProcess(argv, 0, out, '')
+
+        with patch.object(fleet_module.subprocess, 'run', side_effect=run), \
+                patch.object(fleet, 'wait_gateway_ready', return_value={}), patch.object(fleet, 'wait_nodes_online'):
+            fleet.reset()
+        restores = [c[1:] for c in calls if c[1:3] in (['snapshot', 'restore'], ['storage', 'volume'])]
+        self.assertIn(['storage', 'volume', 'snapshot', 'restore', 'inner', 'app-dev-instance-pool', 'base'], restores)
+        self.assertIn(['storage', 'volume', 'snapshot', 'restore', 'inner', 'app-prod-release-pool', 'base'], restores)
+        starts = [i for i, c in enumerate(calls) if c[1] == 'start']
+        pools = [i for i, c in enumerate(calls) if c[1:5] == ['storage', 'volume', 'snapshot', 'restore']]
+        self.assertLess(max(pools), min(starts))
+
+
+if __name__ == '__main__':
+    unittest.main()

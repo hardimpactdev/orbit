@@ -1,0 +1,52 @@
+# Swamp proof cases for `instance:node-service:attach` and `instance:node-service:list`.
+# GET/POST /api/v1/instances/{instance}/node-service-targets manages an Instance's explicit
+# dependencies on standalone Docker Processes owned by a Node.
+command: instance:node-service:attach
+commands:
+  - instance:node-service:list
+chart: instance/node-service-attach
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-instance-or-process-and-validation-refused
+    batch: service-fleet
+    timeout: 600
+    covers: [refused, not-found, validation]
+    summary: Listing or attaching node services for an unknown Instance returns 404; invalid env keys or non-docker/unknown process returns 422/404 with no Operation.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - api:
+          method: GET
+          path: instances/999999/node-service-targets
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: "instances/${inst.id}/node-service-targets"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: []}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/node-service-targets"
+          body:
+            process_id: 999999
+            host_env_key: "bad-key!"
+            port_env_key: SVC_PORT
+          expect: {status: 422, request: none}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/node-service-targets"
+          body:
+            process_id: 999999
+            host_env_key: SVC_HOST
+            port_env_key: SVC_PORT
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

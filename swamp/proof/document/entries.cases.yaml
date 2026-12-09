@@ -1,0 +1,183 @@
+# Project Documents tree lifecycle: create, list, show, rename/update, search, archive, restore,
+# and destroy entries, plus file-only content/version/download guards and unconfigured S3 refusals.
+command: project:document:list
+commands:
+  - project:document:create
+  - project:document:show
+  - project:document:update
+  - project:document:read
+  - project:document:write
+  - project:document:download
+  - project:document:search
+  - project:document:archive
+  - project:document:restore
+  - project:document:version:list
+  - project:document:restore-version
+  - project:document:destroy
+chart: document/entries
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: folder-lifecycle-and-file-guards
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST, GET, PATCH /api/v1/projects/{project}/documents manage folder entries with monotonic revisions"
+      - "GET /api/v1/projects/{project}/documents/search finds active entries by name"
+      - "POST /archive and /restore toggle archived state under optimistic expected_revision"
+      - "Content, write, download, versions, and restore-version refuse folder entries with 422 project_documents.not_file"
+      - "Creating a file before S3 storage is configured refuses 409 project_documents.storage_not_configured"
+      - "DELETE /api/v1/projects/{project}/documents/{entry} removes the entry cleanly"
+    summary: Exercise full Project Documents folder CRUD, search, archive/restore, file-only guards, and destroy.
+    setup:
+      - api: {method: POST, path: extensions/documents/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-docs-proj}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/documents"
+              body: {kind: folder, name: Architecture}
+              save:
+                data.id: folder_id
+                data.revision: rev1
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.kind, equals: folder}
+                  - {path: data.name, equals: Architecture}
+                  - {path: data.revision, equals: 1}
+                  - {path: data.is_archived, equals: false}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/documents"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 1}
+                  - {path: data.0.id, equals: "${folder_id}"}
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/documents/${folder_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: Architecture}
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/documents/search"
+              query: {q: Arch}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, min_len: 1}
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}/documents/${folder_id}"
+              body: {expected_revision: "${rev1}", name: Design}
+              save:
+                data.revision: rev2
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: Design}
+                  - {path: data.revision, equals: 2}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/documents/${folder_id}/content"
+              expect:
+                status: 422
+                code: project_documents.not_file
+                request: none
+          - api:
+              method: PUT
+              path: "projects/${proj.slug}/documents/${folder_id}/content"
+              body: {expected_version: 1, content_text: hello}
+              expect:
+                status: 422
+                code: project_documents.not_file
+                request: none
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/documents/${folder_id}/download"
+              expect:
+                status: 422
+                code: project_documents.not_file
+                request: none
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/documents/${folder_id}/versions"
+              expect:
+                status: 422
+                code: project_documents.not_file
+                request: none
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/documents/${folder_id}/restore-version"
+              body: {version_id: 1, expected_revision: "${rev2}"}
+              expect:
+                status: 422
+                code: project_documents.not_file
+                request: none
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/documents"
+              body: {kind: file, name: notes.md, content_text: "# Notes", media_type: text/markdown}
+              expect:
+                status: 409
+                code: project_documents.storage_not_configured
+                request: none
+      - act:
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/documents/${folder_id}/archive"
+              body: {expected_revision: "${rev2}"}
+              save:
+                data.revision: rev3
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.is_archived, equals: true}
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/documents/${folder_id}/restore"
+              body: {expected_revision: "${rev3}"}
+              save:
+                data.revision: rev4
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.is_archived, equals: false}
+        expect: []
+      - act:
+          - api:
+              method: DELETE
+              path: "projects/${proj.slug}/documents/${folder_id}"
+              body: {expected_revision: "${rev4}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${folder_id}"}
+                  - {path: data.removed, equals: true}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/documents/${folder_id}"
+              expect:
+                status: 404
+                code: project_documents.not_found
+                request: none

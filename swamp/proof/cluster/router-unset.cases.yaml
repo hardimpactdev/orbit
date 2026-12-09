@@ -1,0 +1,59 @@
+command: cluster:router:unset
+chart: cluster/router-unset
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: force-clears-inactive-router-and-replays
+    batch: prod-fleet
+    exclusive: true
+    covers: [force, unset, repeat]
+    summary: Clearing an inactive Cluster's Router requires explicit force and repeats without another Operation.
+    setup:
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-router-unset}
+          save: {data.id: cluster}
+          expect: {status: 201}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-prod'
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/router/app-prod'
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: DELETE
+          path: 'clusters/${cluster}/router'
+          body: {force: false}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: DELETE
+          path: 'clusters/${cluster}/router'
+          body: {force: true}
+          expect:
+            status: 202
+            json: [{path: data.kind, equals: cluster.router_unset}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.router, is_null: true}
+    expect:
+      - api:
+          method: GET
+          path: 'clusters/${cluster}'
+          expect:
+            status: 200
+            json: [{path: data.router, is_null: true}]
+      - api:
+          method: DELETE
+          path: 'clusters/${cluster}/router'
+          body: {force: true}
+          expect:
+            status: 200
+            request: none
+            json: [{path: meta.skipped, equals: cluster.router_unchanged}]

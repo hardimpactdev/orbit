@@ -1,0 +1,262 @@
+# Managed database server creation on a disposable clone.
+command: database:server:create
+commands:
+  - database:server:list
+  - database:server:show
+chart: database/server-create
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-and-show-servers
+    batch: service-fleet
+    covers: [read, list, show]
+    summary: GET /api/v1/database-servers and GET /api/v1/database-servers/{slug} return active PostgreSQL server facts without secrets.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-read-pg, node: app-dev, port: 15431}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: GET
+          path: database-servers
+          save:
+            data.0.slug: srv_slug
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0, has_keys: [id, slug, driver, node, tag, port, status, address, bridge_address, databases_count]}
+              - {path: data.0, lacks_keys: [password, admin_password]}
+              - {path: data.0.driver, equals: pgsql}
+      - api:
+          method: GET
+          path: "database-servers/${srv_slug}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: "${srv_slug}"}
+              - {path: data.status, equals: active}
+              - {path: data, lacks_keys: [password, admin_password]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-server-and-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, not-found]
+    summary: Unknown server show and creating a server on an unknown node return 404 not_found with no Operation.
+    act:
+      - api:
+          method: GET
+          path: database-servers/no-such-server
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-no-node, node: no-such-node}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-slug-driver-port-and-unknown-field-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation]
+    summary: Invalid slug, unsupported driver, port 0, or unknown field returns 422 validation.failed with no Operation.
+    act:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: "BAD_SLUG", node: app-dev}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-oracle, node: app-dev, driver: oracle}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-bad-port, node: app-dev, port: 0}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-extra, node: app-dev, unknown_field: 1}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: missing-database-role-and-slug-conflict-refused
+    batch: service-fleet
+    covers: [refused, conflict]
+    summary: Creating on a node without the active database role or reusing a slug with a different port returns 409.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-duplicate-pg, node: app-dev, port: 15432}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-on-prod, node: app-prod}
+          expect: {status: 409, code: database.node_role_missing, request: none}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-duplicate-pg, node: app-dev, port: 15433}
+          expect: {status: 409, code: database.server_slug_conflict, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pgsql-create-on-fresh-database-node
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 600
+    summary: POST /api/v1/database-servers creates a PostgreSQL 18 server on app-dev over NATS and marks it active.
+    act:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database_server.create}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: database-servers/proof-pg
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-pg}
+              - {path: data.driver, equals: pgsql}
+              - {path: data.status, equals: active}
+              - {path: data.node, equals: app-dev}
+
+  - id: mysql-and-valkey-server-create
+    batch: service-fleet
+    exclusive: true
+    covers: [mysql, valkey, succeeded]
+    timeout: 600
+    summary: POST /api/v1/database-servers creates MySQL 8.4 and Valkey 8.1 servers on app-dev over NATS and marks both active.
+    act:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-mysql, node: app-dev, driver: mysql}
+          operation_seconds: 300
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database_server.create}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-valkey, node: app-dev, driver: redis}
+          operation_seconds: 300
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database_server.create}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: database-servers/proof-mysql
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-mysql}
+              - {path: data.driver, equals: mysql}
+              - {path: data.tag, equals: "8.4"}
+              - {path: data.port, equals: 3306}
+              - {path: data.status, equals: active}
+              - {path: data.node, equals: app-dev}
+      - api:
+          method: GET
+          path: database-servers/proof-valkey
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-valkey}
+              - {path: data.driver, equals: redis}
+              - {path: data.tag, equals: "8.1"}
+              - {path: data.port, equals: 6379}
+              - {path: data.status, equals: active}
+              - {path: data.default_open, equals: false}
+              - {path: data.node, equals: app-dev}
+
+  - id: postgres-kept-volume-resets-admin-password
+    batch: service-fleet
+    exclusive: true
+    covers: [pgsql, kept-volume, password-reset]
+    timeout: 600
+    summary: Recreating the PostgreSQL server keeps the data and replaces the previous admin login with the Gateway's new password.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-kept-pg, node: app-dev, port: 15434}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-dev
+          cmd: docker exec -i --user postgres orbit-db-proof-kept-pg psql -X -v ON_ERROR_STOP=1 -d postgres
+          stdin: |
+            CREATE TABLE proof_keep (id integer PRIMARY KEY);
+            INSERT INTO proof_keep VALUES (9342);
+            ALTER ROLE postgres PASSWORD 'slice5-fixture-only';
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            docker exec -i orbit-db-proof-kept-pg sh -c 'read -r PGPASSWORD; export PGPASSWORD;
+            exec psql -h 127.0.0.1 -U postgres -At -c "SELECT id FROM proof_keep"'
+          stdin: "slice5-fixture-only\n"
+          contains: ['9342']
+    act:
+      - api:
+          method: DELETE
+          path: database-servers/proof-kept-pg
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-kept-pg, node: app-dev, port: 15434}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: docker exec --user postgres orbit-db-proof-kept-pg psql -X -At -d postgres -c 'SELECT id FROM proof_keep'
+          contains: ['9342']
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            docker exec -i orbit-db-proof-kept-pg sh -c 'read -r PGPASSWORD; export PGPASSWORD;
+            exec psql -h 127.0.0.1 -U postgres -At -c "SELECT 1"'
+          stdin: "slice5-fixture-only\n"
+          expect_exit: 2
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-new-login, server: proof-kept-pg}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}

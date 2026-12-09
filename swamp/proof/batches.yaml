@@ -1,0 +1,58 @@
+# Shared batches for Orbit Swamp proofs.
+# Runs against Orbit's inner fleet (`gateway`, `app-dev`, `app-prod`) inside a fan-out clone.
+#
+# Each batch starts from a clean restore of the inner fleet's `base` snapshot (or --no-reset when reusing
+# an already-clean clone). Cases in a batch share the batch's setup state.
+
+batches:
+  fresh-fleet:
+    summary: Clean inner fleet restored to `base` (Gateway + NATS healthy, no test Projects or Instances).
+    budget_seconds: 1800
+  enrolled-nodes:
+    summary: Clean inner fleet with `app-dev` and `app-prod` enrolled through POST /api/v1/nodes and online.
+    budget_seconds: 2400
+    setup:
+      - node_enroll: {nodes: [app-dev, app-prod]}
+  no-grant:
+    summary: Enrolled inner fleet where `app-prod` has no node-access grant to `app-dev`.
+    budget_seconds: 1800
+    setup:
+      - node_enroll: {nodes: [app-dev, app-prod]}
+      - api: {method: DELETE, path: nodes/gateway/access/app-prod, expect: {status: 200}}
+      - api: {method: DELETE, path: nodes/app-dev/access/app-prod, expect: {status: 200}}
+  prod-fleet:
+    summary: Enrolled inner fleet with active `app-dev` role on app-dev and `app-prod` role on app-prod.
+    budget_seconds: 3600
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev]
+            app-prod: [app-prod]
+  service-fleet:
+    summary: Enrolled inner fleet with active `app-dev`, `database`, `websocket` on app-dev and `app-prod` on app-prod.
+    budget_seconds: 3600
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev, database, websocket]
+            app-prod: [app-prod]
+  standing-fixture:
+    summary: "Standing fixture fleet (enrolled nodes with fixture Project, Instances, databases, websocket apps, Routes, Processes); read-only cases run without reset or setup."
+    budget_seconds: 1800
+  core-canary:
+    summary: Enrolled clone nodes with their application roles removed for the core agent rollout.
+    budget_seconds: 900
+    setup:
+      - node_enroll: {nodes: [app-dev, app-prod]}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/roles/app-dev
+          body: {force: true}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: DELETE
+          path: nodes/app-prod/roles/app-prod
+          body: {force: true}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}

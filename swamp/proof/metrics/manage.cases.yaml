@@ -1,0 +1,142 @@
+# Metrics extension (Prometheus & Grafana stack, node exporters, service discovery,
+# Grafana auth check, web scrape relay, and Prometheus task-insights exposition).
+command: metrics:status
+commands:
+  - metrics:enable
+  - metrics:disable
+  - metrics:credentials
+  - metrics:credentials:reset
+  - metrics:exporter:enable
+  - metrics:exporter:disable
+  - metrics:discovery
+  - metrics:grafana:authorize
+  - metrics:scrape
+  - metrics:task-insights
+chart: metrics/manage
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: status-discovery-auth-and-task-insights-when-unconfigured
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/metrics/status reports enabled: false and missing Prometheus/Grafana before deployment"
+      - "GET /api/v1/metrics/discovery returns an empty target group array when unconfigured"
+      - "GET /api/v1/metrics/grafana/authorize returns 204 for a caller with Gateway access"
+      - "GET /api/v1/metrics/task-insights returns 200 Prometheus text exposition for a Gateway-authorized caller"
+      - "GET /api/v1/metrics/credentials, POST /api/v1/metrics/credentials/reset, and GET /api/v1/metrics/scrape/{node}/{source} refuse cleanly before stack deployment"
+    summary: Verify all Metrics read/auth/scrape endpoints in the unconfigured state.
+    setup:
+      - api: {method: POST, path: extensions/metrics/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: GET
+          path: metrics/status
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.enabled, equals: false}
+              - {path: data.prometheus, equals: missing}
+              - {path: data.grafana, equals: missing}
+              - {path: data.exporters, equals: []}
+      - api:
+          method: GET
+          path: metrics/discovery
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: "", type: array, len: 0}
+      - api:
+          method: GET
+          path: metrics/grafana/authorize
+          expect:
+            status: 204
+            request: none
+      - api:
+          method: GET
+          path: metrics/task-insights
+          expect:
+            status: 200
+            request: none
+            headers:
+              content-type: {contains: text/plain}
+      - api:
+          method: GET
+          path: metrics/credentials
+          expect:
+            status: 409
+            code: metrics.assignment_missing
+            request: none
+      - api:
+          method: POST
+          path: metrics/credentials/reset
+          expect:
+            status: 409
+            code: metrics.assignment_missing
+            request: none
+      - api:
+          method: GET
+          path: metrics/scrape/app-dev/caddy
+          expect:
+            status: 404
+            code: not_found
+            request: none
+    expect: []
+
+  - id: enable-disable-and-exporter-admission
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/metrics refuses unknown nodes with 404 not_found and empty node with 422 validation.failed"
+      - "DELETE /api/v1/metrics runs idempotent Operation metrics.disable when no stack is deployed"
+      - "PUT /api/v1/metrics/exporters/{node} refuses unknown nodes with 404 not_found"
+      - "DELETE /api/v1/metrics/exporters/{node} runs idempotent Operation metrics.exporter_disable"
+    summary: Verify Metrics stack and node exporter admission rules and idempotent disable Operations.
+    setup:
+      - api: {method: POST, path: extensions/metrics/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: metrics
+          body: {node: ""}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: metrics
+          body: {node: no-such-node}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+      - api:
+          method: DELETE
+          path: metrics
+          expect:
+            status: 202
+            operation:
+              - {path: kind, equals: metrics.disable}
+              - {path: status, equals: succeeded}
+      - api:
+          method: PUT
+          path: metrics/exporters/no-such-node
+          expect:
+            status: 404
+            code: not_found
+            request: none
+      - api:
+          method: DELETE
+          path: metrics/exporters/app-dev
+          expect:
+            status: 202
+            operation:
+              - {path: kind, equals: metrics.exporter_disable}
+              - {path: status, equals: succeeded}
+    expect: []

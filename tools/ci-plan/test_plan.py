@@ -95,6 +95,12 @@ class PlannerTests(unittest.TestCase):
         result = plan(self.workspace, None, {"dev/fanout/proof.sh"})
         self.assertTrue(result.proof)
         self.assertEqual(result.packages, [PROOF])
+        result = plan(self.workspace, None, {"swamp/proof/gateway/status.cases.yaml"})
+        self.assertTrue(result.swamp)
+        self.assertEqual(result.packages, [])
+        self.assertEqual(result.releases, [])
+        result = plan(self.workspace, None, {"docs/openapi.json"})
+        self.assertTrue(result.swamp)
 
     def test_diff_reports_both_rename_paths_and_deletions(self):
         repo = self.root / "repo"

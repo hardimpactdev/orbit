@@ -1,0 +1,119 @@
+# Proof cases for Slice 5 `tool` family: `tool:install` (`tool.install`).
+# Ported from archived Orbit contract specs and aligned with
+# crates/gateway/src/api/tools.rs and dev/agent-tool-contract.md.
+command: tool:install
+chart: tool/install
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: install-apt-tool-with-constraint-and-conflict-guard
+    batch: enrolled-nodes
+    covers: [main, install, constraint]
+    timeout: 300
+    summary: >-
+      POST /api/v1/tools installs an apt Tool via tool.install, marks it owned and installed, refuses a conflicting
+      version_constraint on the same Tool with 409 tool.constraint_conflict, and cleans up via tool:remove.
+    act:
+      - api:
+          method: POST
+          path: tools
+          body: {node: app-dev, manager: apt, package: tree, version_constraint: ">=1.0"}
+          save: {data.input.tool_id: tool_id}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: tool.install}
+              - {path: data.input.package, equals: tree}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: GET
+          path: "tools/${tool_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.status, equals: installed}
+              - {path: data.owned, equals: true}
+              - {path: data.version_constraint, equals: ">=1.0"}
+              - {path: data.installed_version, not_null: true}
+      - api:
+          method: POST
+          path: tools
+          body: {node: app-dev, manager: apt, package: tree, version_constraint: ">=2.0"}
+          expect: {status: 409, code: tool.constraint_conflict, request: none}
+    expect:
+      - api:
+          method: DELETE
+          path: "tools/${tool_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: core-and-reserved-packages-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, reserved, core]
+    variants:
+      - {name: disable-agent, body: {node: app-dev, manager: agent, package: orbit-agent, enabled: false}, code: tool.core}
+      - {name: protected-openssh-server, body: {node: app-dev, manager: apt, package: openssh-server}, code: tool.package_protected}
+      - {name: role-owned-caddy, body: {node: app-dev, manager: apt, package: caddy}, code: tool.package_role_owned}
+    summary: Disabling the core agent Tool or installing a protected or role-owned apt package returns 409 with no Operation.
+    act:
+      - api:
+          method: POST
+          path: tools
+          body: "${body}"
+          expect: {status: 409, code: "${code}", request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: validation-guards-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, validation]
+    variants:
+      - {name: unsupported-manager, body: {node: app-dev, manager: brew, package: jq}, code: tool.manager_unsupported}
+      - {name: invalid-package, body: {node: app-dev, manager: apt, package: BAD_PKG}, code: tool.package_invalid}
+      - {name: release-missing-pin, body: {node: app-dev, manager: release, package: conn-server}, code: tool.release_invalid}
+      - {name: agent-missing-pin, body: {node: app-dev, manager: agent, package: orbit-agent}, code: tool.release_invalid}
+      - name: release-non-https-url
+        body:
+          node: app-dev
+          manager: release
+          package: conn-server
+          desired_version: "1.0.0"
+          release:
+            url: "http://example.com/conn-server.tar.gz"
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            source: conn-server
+        code: tool.release_invalid
+      - {name: constraint-on-release, body: {node: app-dev, manager: release, package: conn-server, desired_version: "1.0.0", version_constraint: "^1.0", release: {url: "https://example.com/c.tar.gz", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", source: conn-server}}, code: tool.constraint_invalid}
+      - {name: desired-version-outside-constraint, body: {node: app-dev, manager: apt, package: slice5-constraint-test, desired_version: "1.0.0", version_constraint: ">=2.0"}, code: tool.version_constraint_blocked}
+      - {name: missing-apt-repository, body: {node: app-dev, manager: apt, package: gh, repository: no-such-repo}, code: tool.repository_missing}
+    summary: Invalid manager, package, release pin, constraint, or missing apt repository returns 422 with no Operation.
+    act:
+      - api:
+          method: POST
+          path: tools
+          body: "${body}"
+          expect: {status: 422, code: "${code}", request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Installing a Tool on a nonexistent node returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: POST
+          path: tools
+          body: {node: no-such-node, manager: apt, package: tree}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

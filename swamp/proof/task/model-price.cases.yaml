@@ -1,0 +1,85 @@
+# Manage effective-dated USD model pricing entries via GET and POST /api/v1/model-prices,
+# enforcing unique (model, effective_from) pairs and rate validation.
+command: model-price:list
+commands:
+  - model-price:create
+chart: task/model-price
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: create-list-and-deduplicate-model-prices
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/model-prices returns 201 and stores effective-dated USD rates"
+      - "GET /api/v1/model-prices filters by model and returns newest effective_from first"
+      - "POST /api/v1/model-prices refuses a duplicate (model, effective_from) with 409 model_price.exists"
+      - "POST /api/v1/model-prices refuses negative rates with 422 validation_failed"
+    summary: Create a model price entry, read it back filtered by model, and verify duplicate and negative-rate refusals.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: model-prices
+              body:
+                model: proof-claude-sonnet
+                effective_from: "2026-01-01T00:00:00Z"
+                input: 3.0
+                cached_input: 0.3
+                cache_creation: 3.75
+                output: 15.0
+                source_url: "https://example.test/pricing"
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.model, equals: proof-claude-sonnet}
+                  - {path: data.input, equals: 3.0}
+                  - {path: data.output, equals: 15.0}
+        expect:
+          - api:
+              method: GET
+              path: model-prices
+              query: {model: proof-claude-sonnet}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 1}
+                  - {path: data.0.model, equals: proof-claude-sonnet}
+      - act:
+          - api:
+              method: POST
+              path: model-prices
+              body:
+                model: proof-claude-sonnet
+                effective_from: "2026-01-01T00:00:00Z"
+                input: 3.0
+                cached_input: 0.3
+                cache_creation: 3.75
+                output: 15.0
+              expect:
+                status: 409
+                code: model_price.exists
+                request: none
+          - api:
+              method: POST
+              path: model-prices
+              body:
+                model: proof-bad-rate
+                effective_from: "2026-01-01T00:00:00Z"
+                input: -1.0
+                cached_input: 0.0
+                cache_creation: 0.0
+                output: 1.0
+              expect:
+                status: 422
+                code: validation_failed
+                request: none
+        expect: []

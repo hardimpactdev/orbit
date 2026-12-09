@@ -1,0 +1,138 @@
+# Host-node Conn Server registration (POST /api/v1/conn/environments), held bearer session read,
+# and idempotent unregistration (DELETE /api/v1/conn/environments/{environment}).
+command: conn:environment:register
+commands:
+  - conn:environment:unregister
+chart: conn/environment-register
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: register-read-session-and-unregister-host
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/conn/environments verifies the host Conn Server, stores the environment, and answers its view"
+      - "GET /api/v1/conn/environments/{environment}/session mints and caches a held bearer session for the host node"
+      - "DELETE /api/v1/conn/environments/{environment} revokes held sessions, logs out the admin session, and removes the row"
+    summary: Register a stub host Conn Server on the gateway node, mint a held bearer session, then unregister it cleanly.
+    setup:
+      - http_stub:
+          as: conn_stub
+          on: gateway
+          routes:
+            "GET /.well-known/t3/environment":
+              status: 200
+              body: {environmentId: env-proof-host-1, label: Proof Host Conn}
+            "GET /api/auth/session":
+              status: 200
+              body: {authenticated: true, expiresAt: "2027-01-01T00:00:00Z"}
+            "GET /api/auth/clients":
+              status: 200
+              body:
+                - sessionId: admin-current
+                  subject: cli-session
+                  current: true
+                  client: {label: Orbit Gateway}
+            "POST /api/auth/pairing-token":
+              status: 200
+              body: {token: pair-proof-1}
+            "POST /oauth/token":
+              status: 200
+              body: {access_token: held-proof-token-1, session_id: held-session-1}
+            "POST /api/auth/clients/revoke":
+              status: 200
+              body: {ok: true}
+            "POST /api/auth/logout":
+              status: 200
+              body: {ok: true}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: conn/environments
+              body:
+                environment_id: env-proof-host-1
+                label: Proof Host Conn
+                url: "http://${gateway.ip}:${conn_stub.port}"
+                admin_session: proof-admin-session-1
+                is_primary_agent: true
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.node, equals: gateway}
+                  - {path: data.environment_id, equals: env-proof-host-1}
+                  - {path: data.label, equals: Proof Host Conn}
+                  - {path: data.is_primary_agent, equals: true}
+                  - {path: data.admin_session, absent: true}
+        expect:
+          - api:
+              method: GET
+              path: conn/environments/env-proof-host-1/session
+              expect:
+                status: 200
+                request: none
+                headers:
+                  cache-control: {contains: no-store}
+                json:
+                  - {path: data.environment_id, equals: env-proof-host-1}
+                  - {path: data.token_type, equals: Bearer}
+                  - {path: data.access_token, equals: held-proof-token-1}
+      - act:
+          - api:
+              method: DELETE
+              path: conn/environments/env-proof-host-1
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.removed, equals: true}
+        expect:
+          - api:
+              method: GET
+              path: conn/environments/env-proof-host-1/session
+              expect:
+                status: 404
+                code: not_found
+                request: none
+
+  - id: register-refuses-foreign-host-url
+    batch: fresh-fleet
+    read_only: true
+    covers:
+      - "POST /api/v1/conn/environments refuses a URL whose host does not match the calling node's registered address"
+    summary: Registering a Conn environment pointing to another host fails validation without contacting the host.
+    act:
+      - api:
+          method: POST
+          path: conn/environments
+          body:
+            environment_id: env-foreign-host
+            label: Foreign Host
+            url: "https://not-this-node.example.test"
+            admin_session: proof-admin-session
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+    expect: []
+
+  - id: unregister-unknown-environment-is-idempotent
+    batch: fresh-fleet
+    read_only: true
+    covers:
+      - "DELETE /api/v1/conn/environments/{environment} answers removed: false when no host environment matches"
+    summary: Unregistering a non-existent host Conn environment succeeds idempotently with removed false.
+    act:
+      - api:
+          method: DELETE
+          path: conn/environments/env-does-not-exist
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.removed, equals: false}
+    expect: []

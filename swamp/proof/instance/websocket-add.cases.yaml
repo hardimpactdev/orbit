@@ -1,0 +1,86 @@
+# Swamp proof cases for `instance:websocket:add` and `instance:websocket:remove`.
+command: instance:websocket:add
+commands:
+  - instance:websocket:remove
+chart: instance/websocket-add
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-instance-or-websocket-app-not-found
+    batch: service-fleet
+    timeout: 600
+    covers: [refused, not-found]
+    summary: Attaching or detaching an unknown Instance or unknown WebSocket app returns 404 not_found with no Operation.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - api:
+          method: PUT
+          path: instances/999999/websocket-apps/fixture-dev
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/websocket-apps/no-such-ws-app"
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: DELETE
+          path: instances/999999/websocket-apps/fixture-dev
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: attach-and-detach-websocket-app-on-dev-instance
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, websocket]
+    timeout: 900
+    summary: Attaching a WebSocket app runs instance.websocket_add, updates instance_ids, detaching runs instance.websocket_remove, and a repeat detach returns 404 websocket.attachment_missing.
+    setup:
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: proof-attach-ws}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", name: default}
+    act:
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/websocket-apps/proof-attach-ws"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.websocket_add}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: GET
+          path: websocket-apps/proof-attach-ws
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.instance_ids, len: 1}
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/websocket-apps/proof-attach-ws"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.websocket_remove}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/websocket-apps/proof-attach-ws"
+          expect: {status: 404, code: websocket.attachment_missing, request: none}

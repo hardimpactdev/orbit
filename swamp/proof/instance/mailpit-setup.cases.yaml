@@ -1,0 +1,43 @@
+command: instance:mailpit:setup
+chart: instance/mail-update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: repairs-smtp-and-replays-without-restarts
+    batch: service-fleet
+    exclusive: true
+    covers: [smtp, repair, replay]
+    timeout: 900
+    summary: Mailpit setup starts a stopped service, restores the Instance mail path, and replays without restarts.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: '${proj.slug}', node: app-dev}
+      - node_sh:
+          on: app-dev
+          cmd: systemctl stop orbit-mailpit.service
+    act:
+      - api:
+          method: POST
+          path: 'instances/${inst.id}/mailpit/setup'
+          expect:
+            status: 202
+            json: [{path: data.kind, equals: instance.mailpit_setup}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.mailpit.state, equals: started}
+              - {path: result.proxy.status, in: [applied, unchanged]}
+      - api:
+          method: POST
+          path: 'instances/${inst.id}/mailpit/setup'
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.mailpit.state, equals: running}
+              - {path: result.proxy.status, equals: unchanged}
+              - {path: result.restarted, equals: []}
+    expect:
+      - node_sh: {on: app-dev, cmd: systemctl is-active orbit-mailpit.service, contains: [active]}

@@ -1,0 +1,148 @@
+# Tasks extension lifecycle: create, list, show, update, agent listing, start/complete/cancel
+# state machine guards, and destroy via /api/v1/tasks.
+command: task:create
+commands:
+  - task:list
+  - task:show
+  - task:update
+  - task:destroy
+  - task:start
+  - task:complete
+  - task:cancel
+  - task:agent:list
+chart: task/lifecycle
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: backlog-task-crud-lifecycle-guards-and-cancel
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks creates a backlog task with 201 and todo_readiness metadata"
+      - "GET /api/v1/tasks, /tasks/{task}, and /tasks/{task}/agents return task and agent records"
+      - "PATCH /api/v1/tasks/{task} updates title and brief while in backlog"
+      - "POST /tasks/{task}/start refuses a backlog task with 409 tasks.not_ready and /complete refuses with 409 tasks.not_completable"
+      - "POST /tasks/{task}/cancel runs Operation tasks.cancel and transitions the task to cancelled"
+      - "DELETE /api/v1/tasks/{task} removes a backlog task cleanly"
+    summary: Exercise backlog task create, list, show, update, agent list, lifecycle refusals, cancel, and destroy.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-proj}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof backlog task
+                brief: Verify task CRUD and lifecycle guards on a clean fleet.
+              save:
+                data.id: task_id
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.title, equals: Proof backlog task}
+                  - {path: data.status, equals: backlog}
+                  - {path: data.project.id, equals: "${proj.id}"}
+        expect:
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, min_len: 1}
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${task_id}"}
+          - api:
+              method: GET
+              path: "tasks/${task_id}/agents"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array}
+      - act:
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {title: Updated proof task}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.title, equals: Updated proof task}
+          - api:
+              method: POST
+              path: "tasks/${task_id}/start"
+              expect:
+                status: 409
+                code: tasks.not_ready
+                request: none
+          - api:
+              method: POST
+              path: "tasks/${task_id}/complete"
+              expect:
+                status: 409
+                code: tasks.not_completable
+                request: none
+        expect: []
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Disposable backlog task
+                brief: Created solely to prove task:destroy.
+              save:
+                data.id: disposable_id
+              expect:
+                status: 201
+                request: none
+          - api:
+              method: DELETE
+              path: "tasks/${disposable_id}"
+              expect:
+                status: 200
+                request: none
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${disposable_id}"
+              expect:
+                status: 404
+                code: not_found
+                request: none

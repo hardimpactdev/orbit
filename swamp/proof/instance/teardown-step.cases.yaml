@@ -1,0 +1,140 @@
+# Manage a Project's ordered development Instance teardown steps: list, create, update, reorder, and destroy
+# via /api/v1/projects/{project}/teardown-steps and MCP.
+command: instance:teardown-step:list
+commands:
+  - instance:teardown-step:create
+  - instance:teardown-step:update
+  - instance:teardown-step:destroy
+chart: instance/teardown-step
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: crud-and-reorder-teardown-steps
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/projects/{project}/teardown-steps returns 201 and stores the teardown step"
+      - "GET /api/v1/projects/{project}/teardown-steps lists steps in execution order"
+      - "PATCH /api/v1/projects/{project}/teardown-steps/{step} updates command, timeout, and order"
+      - "DELETE /api/v1/projects/{project}/teardown-steps/{step} removes the step and refuses a repeat with 404 teardown_step.not_found"
+      - "MCP instance-teardown-step-list omits the secret command field"
+    summary: Create, list, update, reorder, and delete Project teardown steps across HTTP and MCP.
+    setup:
+      - project_fixture: {as: proj, slug: proof-teardown-steps}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/teardown-steps"
+              body:
+                name: flush-cache
+                command: php artisan cache:clear
+                timeout_seconds: 60
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.name, equals: flush-cache}
+                  - {path: data.timeout_seconds, equals: 60}
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/teardown-steps"
+              body:
+                name: release-lock
+                command: rm -f /tmp/proof.lock
+                after: flush-cache
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.name, equals: release-lock}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/teardown-steps"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 2}
+                  - {path: data.0.name, equals: flush-cache}
+                  - {path: data.1.name, equals: release-lock}
+          - mcp:
+              tool: instance-teardown-step-list
+              arguments: {project: "${proj.slug}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 2}
+                  - {path: data.0.command, absent: true}
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}/teardown-steps/release-lock"
+              body:
+                timeout_seconds: 45
+                before: flush-cache
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: release-lock}
+                  - {path: data.timeout_seconds, equals: 45}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/teardown-steps"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.name, equals: release-lock}
+                  - {path: data.1.name, equals: flush-cache}
+      - act:
+          - api:
+              method: DELETE
+              path: "projects/${proj.slug}/teardown-steps/release-lock"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: release-lock}
+        expect:
+          - api:
+              method: DELETE
+              path: "projects/${proj.slug}/teardown-steps/release-lock"
+              expect:
+                status: 404
+                code: teardown_step.not_found
+                request: none
+
+  - id: teardown-step-validates-inputs
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/projects/{project}/teardown-steps refuses invalid names and empty commands with 422 validation.failed"
+    summary: Invalid teardown step payloads fail validation cleanly.
+    setup:
+      - project_fixture: {as: proj, slug: proof-teardown-val}
+    act:
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/teardown-steps"
+          body: {name: Bad_Step, command: "echo hi"}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/teardown-steps"
+          body: {name: empty-cmd, command: ""}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+    expect: []

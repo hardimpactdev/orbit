@@ -1,0 +1,70 @@
+# Swamp proof cases for Slice 4 `node` family: `node:access:add`.
+# Ported from archived Orbit contract specs & scripts/check/endpoints/node_access_add.ts,
+# aligned with Slice 4 decisions (data/slice-4.json).
+command: node:access:add
+chart: node/access-add
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Adding a node-access grant for an unknown serving or consumer node returns 404 with no Operation.
+    act:
+      - api:
+          method: PUT
+          path: nodes/no-such-serving/access/no-such-consumer
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: access-add-and-idempotent-repeat
+    batch: no-grant
+    covers: [main, idempotent]
+    summary: PUT /api/v1/nodes/{serving}/access/{consumer} grants access and a repeat is idempotent with no Operation.
+    act:
+      - api:
+          method: PUT
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, request: none, json: [{path: data.already_exists, equals: false}]}
+      - api:
+          method: PUT
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, request: none, json: [{path: data.already_exists, equals: true}]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: access-grant-enables-peer-request
+    batch: no-grant
+    covers: [enforcement, peer-identity]
+    summary: Without a grant app-prod cannot read app-dev; after node:access:add app-prod reads app-dev cleanly.
+    setup:
+      - api: {method: DELETE, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+      - api: {method: DELETE, path: nodes/gateway/access/app-prod, expect: {status: 200, request: none}}
+    stages:
+      - act:
+          - api:
+              method: GET
+              path: nodes/app-dev
+              as: app-prod
+              expect: {status: 403, code: node_access.required, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: PUT
+              path: nodes/app-dev/access/app-prod
+              expect: {status: 200, request: none, json: [{path: data.already_exists, equals: false}]}
+        expect:
+          - api:
+              method: GET
+              path: nodes/app-dev
+              as: app-prod
+              expect:
+                status: 200
+                json:
+                  - {path: data.name, equals: app-dev}

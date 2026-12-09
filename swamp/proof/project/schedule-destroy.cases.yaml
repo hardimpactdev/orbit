@@ -1,0 +1,37 @@
+# Proof cases for Slice 5 `project` family: `project:schedule:destroy`.
+# Ported from archived Orbit contract specs
+# and aligned with crates/gateway/src/api/projects/schedules.rs.
+command: project:schedule:destroy
+chart: project-schedule/destroy
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: destroy-deletes-project-schedule
+    batch: fresh-fleet
+    covers: [main]
+    summary: DELETE /api/v1/projects/{project}/schedules/{schedule} removes the Project schedule and returns 404 on repeat.
+    setup:
+      - project_fixture: {as: proj, type: generic}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/schedules"
+          body: {name: cleanup, environments: [development], spec: {command: "true", calendar: daily, timeout_seconds: 60}}
+          expect: {status: 201}
+    act:
+      - api:
+          method: DELETE
+          path: "projects/${proj.slug}/schedules/cleanup"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: cleanup}
+      - api:
+          method: DELETE
+          path: "projects/${proj.slug}/schedules/cleanup"
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

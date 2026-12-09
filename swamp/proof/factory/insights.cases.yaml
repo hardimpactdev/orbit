@@ -1,0 +1,85 @@
+# Factory delivery insights (GET /api/v1/task-insights) and Project/Instance dependency
+# inventories (GET /api/v1/projects/{project}/dependencies, GET /api/v1/instances/{instance}/dependencies).
+command: task:insights
+commands:
+  - project:dependencies:show
+  - instance:dependencies:show
+chart: factory/insights
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: task-insights-and-dependency-guards
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "GET /api/v1/task-insights answers a delivery summary array for valid period filters (24h, 7d, 30d)"
+      - "GET /api/v1/task-insights refuses invalid period or non-positive project_id with 422 validation_failed"
+      - "GET /api/v1/projects/{project}/dependencies returns 404 project.not_found for an unknown Project"
+      - "GET /api/v1/instances/{instance}/dependencies returns 404 instance.not_found for an unknown Instance"
+    summary: Query Factory task insights, verify query validation, and verify dependency 404 boundaries.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 7d}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 99d}
+          expect:
+            status: 422
+            code: validation_failed
+            request: none
+      - api:
+          method: GET
+          path: projects/no-such-project/dependencies
+          expect:
+            status: 404
+            code: project.not_found
+            request: none
+      - api:
+          method: GET
+          path: instances/999999/dependencies
+          expect:
+            status: 404
+            code: instance.not_found
+            request: none
+    expect: []
+
+  - id: instance-dependencies-reads-active-dev-instance
+    batch: prod-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/instances/{instance}/dependencies inspects lockfiles in an active Instance and returns source, lockfiles, and packages"
+    summary: Read dependency inventory from a live development Instance.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-deps}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: deps-dev}
+    act:
+      - api:
+          method: GET
+          path: "instances/${inst.id}/dependencies"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.source.type, equals: instance}
+              - {path: data.source.instance_id, equals: "${inst.id}"}
+              - {path: data.lockfiles, type: array}
+              - {path: data.packages, type: array}
+    expect: []

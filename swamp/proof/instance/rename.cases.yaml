@@ -1,0 +1,76 @@
+# Update a development Instance's tracked branch (verified live against its container checkout)
+# and/or replace its Route domain via POST /api/v1/instances/{instance}/rename.
+command: instance:rename
+chart: instance/rename
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: rename-domain-updates-instance-route
+    batch: prod-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/instances/{instance}/rename with a new domain starts a route.update Operation and updates the Instance's domain"
+      - "POST /api/v1/instances/{instance}/rename with a branch not checked out in the container refuses 409 instance.branch_not_checked_out"
+    summary: Rename an active development Instance's Route domain and verify branch checkout enforcement.
+    setup:
+      - project_fixture: {as: proj, slug: proof-rename}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: rename-dev}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "instances/${inst.id}/rename"
+              body: {branch: branch-not-checked-out}
+              expect:
+                status: 409
+                code: instance.branch_not_checked_out
+                request: none
+        expect: []
+      - act:
+          - api:
+              method: POST
+              path: "instances/${inst.id}/rename"
+              body: {domain: "renamed-proof.${gateway.domain_suffix}"}
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: route.update}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${inst.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.domain, equals: "renamed-proof.${gateway.domain_suffix}"}
+
+  - id: rename-validates-body-and-missing-instance
+    batch: enrolled-nodes
+    read_only: true
+    covers:
+      - "POST /api/v1/instances/{instance}/rename refuses an empty body with 422 validation.failed"
+      - "POST /api/v1/instances/{instance}/rename returns 404 not_found for an unknown Instance"
+    summary: Empty rename bodies fail validation and unknown Instances return 404.
+    act:
+      - api:
+          method: POST
+          path: instances/999999/rename
+          body: {}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: instances/999999/rename
+          body: {domain: "missing-rename.${gateway.domain_suffix}"}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+    expect: []

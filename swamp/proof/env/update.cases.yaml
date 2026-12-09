@@ -1,0 +1,84 @@
+# Swamp proof cases for Slice 4 `env` family: `env:update`.
+# Ported from archived Orbit contract specs & scripts/check/endpoints/env_update.ts,
+# aligned with Slice 4 decision (data/slice-4.json): env:update stores the encrypted value and runs sync so
+# the Instance's .env is written at once.
+command: env:update
+chart: env/update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: missing-instance-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: env:update on a nonexistent Instance returns 404 and starts no Operation.
+    act:
+      - api:
+          method: PUT
+          path: instances/999999/environment/APP_NAME
+          body: {value: proof}
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-key-refused
+    batch: enrolled-nodes
+    covers: [refused, validation]
+    timeout: 600
+    summary: An invalid environment key name is refused with 422 before writing anything.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+    act:
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/environment/not-a-valid-key"
+          body: {value: bad}
+          expect: {status: 422, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: update-stores-encrypted-and-writes-dotenv
+    batch: enrolled-nodes
+    covers: [main, succeeded]
+    timeout: 600
+    summary: >-
+      PUT /api/v1/instances/{id}/environment/{key} stores the value encrypted (never echoed in HTTP or plaintext in SQLite)
+      and syncs that line into the Instance container's .env at once.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+    act:
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/environment/PROOF_SLICE4_KEY"
+          body: {value: "proof-secret-val-938471"}
+          expect:
+            status: 202
+            lacks_value: true
+            json:
+              - {path: data.kind, equals: instance.sync_environment}
+              - {path: data.input.keys, equals: [PROOF_SLICE4_KEY]}
+              - {path: data.value, absent: true}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.keys, equals: [PROOF_SLICE4_KEY]}
+    expect:
+      - env_file:
+          on: app-dev
+          container: "${inst.container}"
+          path: /srv/workspace/.env
+          expect:
+            - {path: state, equals: present}
+            - {path: has.PROOF_SLICE4_KEY, equals: true}
+      - node_sh:
+          on: app-dev
+          cmd: "incus exec --project orbit-instances ${inst.container} -- grep -qx PROOF_SLICE4_KEY=proof-secret-val-938471 /srv/workspace/.env"
+      - sqlite_facts:
+          query: "SELECT value FROM instance_environment WHERE instance_id = ${inst.id} AND key = 'PROOF_SLICE4_KEY'"
+          lacks_substring: ["proof-secret-val-938471"]
+          expect:
+            - {path: count, equals: 1}

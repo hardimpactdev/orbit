@@ -1,0 +1,70 @@
+# Swamp proof cases for `database` family: `database:update`.
+# Managed database connection settings are fixed; valid update requests receive 409 database.server_connection_managed.
+command: database:update
+chart: database/update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: validation-and-not-found-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation, not-found]
+    summary: Empty body, unknown fields, and invalid ports return 422 validation.failed; unknown database returns 404 not_found.
+    act:
+      - api:
+          method: PATCH
+          path: database-connections/no-such-db
+          body: {}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: database-connections/no-such-db
+          body: {unknown_field: 1}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: database-connections/no-such-db
+          body: {port: 0}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: database-connections/no-such-db
+          body: {host: "127.0.0.1"}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: managed-connection-update-refused
+    batch: service-fleet
+    exclusive: true
+    timeout: 600
+    covers: [main, refused, conflict]
+    summary: PATCH /api/v1/database-connections/{slug} on a managed database returns 409 database.server_connection_managed with no Operation.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-upd-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-upd-db, server: proof-upd-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: PATCH
+          path: database-connections/proof-upd-db
+          body: {port: 5433}
+          expect: {status: 409, code: database.server_connection_managed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

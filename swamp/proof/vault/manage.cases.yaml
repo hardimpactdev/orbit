@@ -1,0 +1,65 @@
+# Vault extension (Vaultwarden credential publication): status read, setup validation,
+# sync refusal when unconfigured, and idempotent vault.teardown Operation.
+command: vault:status
+commands:
+  - vault:setup
+  - vault:sync
+  - vault:destroy
+chart: vault/manage
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: status-validation-sync-refusal-and-idempotent-destroy
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/vault reports configured: false and items: 0 initially"
+      - "PUT /api/v1/vault refuses nil collection_id or invalid URLs with 422 validation.failed"
+      - "POST /api/v1/vault/sync refuses 409 vault.not_configured before setup"
+      - "DELETE /api/v1/vault succeeds idempotently through Operation vault.teardown when unconfigured"
+    summary: Exercise Vault status, setup validation, unconfigured sync refusal, and idempotent teardown.
+    setup:
+      - api: {method: POST, path: extensions/vault/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: GET
+          path: vault
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.configured, equals: false}
+              - {path: data.items, equals: 0}
+      - api:
+          method: PUT
+          path: vault
+          body:
+            url: "ftp://invalid.example.test"
+            account: vault@example.test
+            client_id: user.proof
+            client_secret: proof-client-secret
+            master_password: proof-master-password
+            collection_id: "00000000-0000-0000-0000-000000000000"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: vault/sync
+          expect:
+            status: 409
+            code: vault.not_configured
+            request: none
+      - api:
+          method: DELETE
+          path: vault
+          expect:
+            status: 202
+            operation:
+              - {path: kind, equals: vault.teardown}
+              - {path: status, equals: succeeded}
+    expect: []

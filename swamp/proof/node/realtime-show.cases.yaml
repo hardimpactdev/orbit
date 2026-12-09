@@ -1,0 +1,35 @@
+# Swamp proof cases for `realtime` family: `realtime:show` (`GET /api/v1/realtime`).
+command: realtime:show
+chart: node/realtime-show
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: discovery-shape-and-access-refusal
+    batch: no-grant
+    read_only: true
+    covers: [main, succeeded, auth, refused]
+    summary: >-
+      GET /api/v1/realtime returns the fleet event subject, auth_endpoint, and event types without starting an Operation,
+      and refuses a peer without a Gateway grant with 403 node_access.required.
+    act:
+      - api:
+          method: GET
+          path: realtime
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.subject, matches: "\\.events\\.>$"}
+              - {path: data.subjects.fleet, matches: "\\.events\\.>$"}
+              - {path: data.auth_endpoint, equals: "/api/v1/realtime/auth"}
+              - {path: data.events, contains: instance.updated}
+      - api:
+          method: GET
+          path: realtime
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

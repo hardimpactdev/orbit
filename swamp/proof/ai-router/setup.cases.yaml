@@ -1,0 +1,196 @@
+# AI Router extension lifecycle (status, setup, destroy), provider/model snapshot reads,
+# account enable/disable switches, and the legacy /usage collector snapshot endpoint.
+command: ai-router:status
+commands:
+  - ai-router:setup
+  - ai-router:destroy
+  - ai-router:provider:list
+  - ai-router:provider:show
+  - ai-router:model:list
+  - ai-router:account:enable
+  - ai-router:account:disable
+  - ai-router:collector:snapshot
+chart: ai-router/setup
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unconfigured-status-and-refusals
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/ai-router answers enabled: false before setup"
+      - "GET /api/v1/ai-router/providers, /providers/{provider}, /models, and /usage refuse 409 ai_router.disabled before setup"
+      - "POST /api/v1/ai-router/accounts/{account}/enable and /disable refuse 409 ai_router.disabled before setup"
+    summary: Before setup, status reports enabled false and snapshot/account endpoints refuse 409 ai_router.disabled.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: GET
+          path: ai-router
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.enabled, equals: false}
+              - {path: data.hostname, equals: "collector.ai-router.${gateway.domain_suffix}"}
+      - api:
+          method: GET
+          path: ai-router/providers
+          expect:
+            status: 409
+            code: ai_router.disabled
+            request: none
+      - api:
+          method: GET
+          path: ai-router/providers/openai
+          expect:
+            status: 409
+            code: ai_router.disabled
+            request: none
+      - api:
+          method: GET
+          path: ai-router/models
+          expect:
+            status: 409
+            code: ai_router.disabled
+            request: none
+      - api:
+          method: GET
+          path: usage
+          expect:
+            status: 409
+            code: ai_router.disabled
+            request: none
+      - api:
+          method: POST
+          path: ai-router/accounts/acc-missing/enable
+          expect:
+            status: 409
+            code: ai_router.disabled
+            request: none
+      - api:
+          method: POST
+          path: ai-router/accounts/acc-missing/disable
+          expect:
+            status: 409
+            code: ai_router.disabled
+            request: none
+    expect: []
+
+  - id: setup-snapshot-reads-and-destroy
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/ai-router configures the CLIProxyAPI upstream and creates the JetStream KV snapshot bucket"
+      - "GET /api/v1/ai-router/providers, /models, and /usage succeed once configured; unknown provider or account returns 404 resource.not_found"
+      - "DELETE /api/v1/ai-router tears down the setup and returns enabled: false"
+    summary: Configure AI Router against a local stub, verify snapshot reads and 404s, then tear down cleanly.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - http_stub:
+          as: cliproxy
+          on: gateway
+          routes:
+            "*": {status: 200, body: {}}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: ai-router
+              body:
+                cliproxy_url: "${cliproxy.url}"
+                cliproxy_management_key: proof-management-key
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.enabled, equals: true}
+        expect:
+          - api:
+              method: GET
+              path: ai-router/providers
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array}
+          - api:
+              method: GET
+              path: ai-router/models
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array}
+          - api:
+              method: GET
+              path: usage
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: providers, type: array}
+          - api:
+              method: GET
+              path: ai-router/providers/no-such-provider
+              expect:
+                status: 404
+                code: resource.not_found
+                request: none
+          - api:
+              method: POST
+              path: ai-router/accounts/no-such-account/enable
+              expect:
+                status: 404
+                code: resource.not_found
+                request: none
+          - api:
+              method: POST
+              path: ai-router/accounts/no-such-account/disable
+              expect:
+                status: 404
+                code: resource.not_found
+                request: none
+      - act:
+          - api:
+              method: DELETE
+              path: ai-router
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.enabled, equals: false}
+        expect:
+          - api:
+              method: GET
+              path: ai-router
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.enabled, equals: false}
+
+  - id: setup-rejects-credentials-in-url
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/ai-router refuses URLs with embedded credentials with 422 validation_failed"
+    summary: Setup rejects URLs carrying embedded credentials.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "https://user:secret@router.example.test"
+            cliproxy_management_key: proof-management-key
+          expect:
+            status: 422
+            code: validation_failed
+            request: none
+    expect: []

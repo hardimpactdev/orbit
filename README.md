@@ -8,6 +8,7 @@ crates/agent     orbit-agent: observer/ and executor/ in one binary
 crates/proto     NATS subjects (<prefix>.agent.<node>.*) and shared message types
 crates/incus, crates/host, crates/git, crates/docker
                  executor libraries that the agent's actions call
+swamp/           declarative operation & endpoint proofs (Swamp does not operate the fleet)
 node/            files the agent installs on a node
 docs/            Mintlify docs site
 dev/             sync, build and restart scripts

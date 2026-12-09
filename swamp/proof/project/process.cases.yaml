@@ -1,0 +1,98 @@
+# Swamp proof cases for `project:process:*` template CRUD: list, create, show, update, destroy.
+command: project:process:list
+commands:
+  - project:process:create
+  - project:process:show
+  - project:process:update
+  - project:process:destroy
+chart: project/process
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: project-process-crud-duplicate-conflict-and-secret-encryption
+    batch: fresh-fleet
+    covers: [main, succeeded, refused, conflict, secret]
+    summary: >-
+      Creating, listing, showing, updating, and destroying Project process templates enforce unique names
+      (409 project_process.name_taken), return 404 for unknown processes, and store environment secrets encrypted in SQLite.
+    setup:
+      - project_fixture: {as: proj}
+    act:
+      - api:
+          method: GET
+          path: "projects/${proj.slug}/processes"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: []}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/processes"
+          body:
+            name: proof-worker
+            runtime: systemd
+            command: ["/usr/bin/php", "artisan", "queue:work"]
+            environment: {WORKER_TOKEN: "PROC_SECRET_VALUE_88312"}
+          save:
+            data.id: pp_id
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.name, equals: proof-worker}
+              - {path: data.runtime, equals: systemd}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/processes"
+          body:
+            name: proof-worker
+            runtime: systemd
+            command: ["/usr/bin/php", "artisan", "queue:work"]
+          expect: {status: 409, code: project_process.name_taken, request: none}
+      - api:
+          method: GET
+          path: "projects/${proj.slug}/processes/${pp_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${pp_id}"}
+              - {path: data.name, equals: proof-worker}
+      - api:
+          method: PUT
+          path: "projects/${proj.slug}/processes/${pp_id}"
+          body:
+            name: proof-worker
+            runtime: systemd
+            command: ["/usr/bin/php", "artisan", "queue:work", "--tries=3"]
+            restart_on_deploy: true
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.restart_on_deploy, equals: true}
+      - api:
+          method: GET
+          path: "projects/${proj.slug}/processes"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 1}
+      - api:
+          method: DELETE
+          path: "projects/${proj.slug}/processes/${pp_id}"
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: "projects/${proj.slug}/processes/${pp_id}"
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - sqlite_facts:
+          query: "SELECT spec FROM project_processes"
+          lacks_substring: ["PROC_SECRET_VALUE_88312"]
+      - unchanged: {since: act, what: [operations]}

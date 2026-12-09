@@ -1,0 +1,64 @@
+# Proof cases for Slice 5 `project` family: `project:dev-deploy-step:update`.
+# Ported from archived Orbit contract specs
+# and aligned with crates/gateway/src/api/projects/dev_deploy_steps.rs.
+command: project:dev-deploy-step:update
+chart: project/dev-deploy-step-update
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: update-fields-and-clear-inputs
+    batch: fresh-fleet
+    covers: [main, update]
+    summary: >-
+      PATCH /api/v1/projects/{project}/dev-deploy-steps/{step} updates timeout, required flag, and clears inputs when
+      passed null.
+    setup:
+      - project_fixture: {as: proj, type: generic}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/dev-deploy-steps"
+          body: {name: build, command: "npm run build", timeout_seconds: 300, inputs: [package-lock.json]}
+          expect: {status: 201}
+    act:
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}/dev-deploy-steps/build"
+          body: {timeout_seconds: 900, required: false, inputs: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: build}
+              - {path: data.timeout_seconds, equals: 900}
+              - {path: data.required, equals: false}
+              - {path: data.inputs, equals: []}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: empty-update-and-missing-step-refused
+    batch: fresh-fleet
+    covers: [refused, validation]
+    summary: An empty update body returns 422 validation.failed and an unknown step returns 404 development_deploy_step.not_found.
+    setup:
+      - project_fixture: {as: proj, type: generic}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/dev-deploy-steps"
+          body: {name: build, command: "npm run build"}
+          expect: {status: 201}
+    act:
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}/dev-deploy-steps/build"
+          body: {}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}/dev-deploy-steps/no-such-step"
+          body: {timeout_seconds: 60}
+          expect: {status: 404, code: development_deploy_step.not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
