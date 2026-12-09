@@ -799,9 +799,13 @@ fn install_definitions<P: Programs, F: Files>(
         let mut written_envs = Vec::with_capacity(placed.len());
         for (p, files) in placed.iter().zip(&rendered) {
             let wrote = match &files.environment {
-                Some((path, content)) => {
-                    write_environment_file(&mut node.files, environment_dir, p.spec.id, path, content)?
-                }
+                Some((path, content)) => write_environment_file(
+                    &mut node.files,
+                    environment_dir,
+                    p.spec.id,
+                    path,
+                    content,
+                )?,
                 None => false,
             };
             written_envs.push(wrote);
@@ -840,9 +844,7 @@ fn install_definitions<P: Programs, F: Files>(
                 }
                 Err(error) => {
                     for ((wrote, files), _) in written_envs.iter().zip(&rendered).zip(&placed) {
-                        if *wrote
-                            && let Some((path, _)) = &files.environment
-                        {
+                        if *wrote && let Some((path, _)) = &files.environment {
                             drop_unreferenced(node, &files.unit, path);
                         }
                     }
@@ -851,9 +853,7 @@ fn install_definitions<P: Programs, F: Files>(
             }
         } else {
             for ((wrote, files), _) in written_envs.iter().zip(&rendered).zip(&placed) {
-                if *wrote
-                    && let Some((path, _)) = &files.environment
-                {
+                if *wrote && let Some((path, _)) = &files.environment {
                     drop_unreferenced(node, &files.unit, path);
                 }
             }

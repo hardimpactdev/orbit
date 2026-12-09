@@ -277,13 +277,19 @@ exec systemctl is-active -- "$2"
                 for p in &staged_paths {
                     let _ = node.files.remove(p);
                 }
-                return Some(Err(file_failure("stage-unit", io::Error::other("non-UTF-8 path"))));
+                return Some(Err(file_failure(
+                    "stage-unit",
+                    io::Error::other("non-UTF-8 path"),
+                )));
             };
             let Ok(inst_str) = path_text(&installed).map(str::to_owned) else {
                 for p in &staged_paths {
                     let _ = node.files.remove(p);
                 }
-                return Some(Err(file_failure("stage-unit", io::Error::other("non-UTF-8 path"))));
+                return Some(Err(file_failure(
+                    "stage-unit",
+                    io::Error::other("non-UTF-8 path"),
+                )));
             };
             args.push(cand_str);
             args.push(inst_str);
@@ -696,9 +702,10 @@ fn changing_a_container_process_uses_one_exec() {
     let files_a = super::render::render(&spec_a, "orbit", env).unwrap();
     let files_b = super::render::render(&spec_b, "orbit", env).unwrap();
     let before = calls.load(Ordering::Relaxed);
-    let batch = Container::create_stopped_batch(&mut node, &[(&spec_a, &files_a), (&spec_b, &files_b)])
-        .expect("batch path used")
-        .expect("batch succeeded");
+    let batch =
+        Container::create_stopped_batch(&mut node, &[(&spec_a, &files_a), (&spec_b, &files_b)])
+            .expect("batch path used")
+            .expect("batch succeeded");
     assert_eq!(batch.len(), 2);
     assert_eq!(
         calls.load(Ordering::Relaxed) - before,

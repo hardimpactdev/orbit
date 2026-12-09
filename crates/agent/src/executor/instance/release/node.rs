@@ -810,9 +810,9 @@ impl<'a> Node<'a> {
         let p = self.plan()?;
         let mirror = mirror(self.s(), self.id);
         let fetched = match pending_fetch {
-            Some(handle) => handle
-                .join()
-                .map_err(|_| ActionError::coded("deployment.fetch_failed", "fetch thread panicked"))?,
+            Some(handle) => handle.join().map_err(|_| {
+                ActionError::coded("deployment.fetch_failed", "fetch thread panicked")
+            })?,
             None => fetch(
                 &mirror,
                 &p.repository_url,
@@ -3172,9 +3172,12 @@ mod tests {
         run("git", &["commit", "-q", "-m", "init"]);
 
         let digest = || {
-            run("bash", &["-euc", DIGEST_SCRIPT, "bash", ws.to_str().unwrap(), ""])
-                .trim()
-                .to_owned()
+            run(
+                "bash",
+                &["-euc", DIGEST_SCRIPT, "bash", ws.to_str().unwrap(), ""],
+            )
+            .trim()
+            .to_owned()
         };
         let d1 = digest();
         assert_eq!(d1.len(), 64, "{d1}");
@@ -3228,7 +3231,10 @@ mod tests {
             PrepGitState::Head(sha)
         );
         assert_eq!(parse_prep_git_state("HEAD:\n"), PrepGitState::Fresh);
-        assert_eq!(parse_prep_git_state("HEAD:not-a-sha\n"), PrepGitState::Fresh);
+        assert_eq!(
+            parse_prep_git_state("HEAD:not-a-sha\n"),
+            PrepGitState::Fresh
+        );
         assert_eq!(parse_prep_git_state("FRESH\n"), PrepGitState::Fresh);
         assert_eq!(parse_prep_git_state(""), PrepGitState::Fresh);
     }
@@ -3274,7 +3280,14 @@ mod tests {
 
         run(
             "bash",
-            &["-euc", checkout_script(false), "bash", "main", &sha, "apps/web"],
+            &[
+                "-euc",
+                checkout_script(false),
+                "bash",
+                "main",
+                &sha,
+                "apps/web",
+            ],
         );
         assert!(ws.join("apps/web/vendor/pkg/a.php").exists());
         assert!(ws.join("apps/web/node_modules/pkg/a.js").exists());

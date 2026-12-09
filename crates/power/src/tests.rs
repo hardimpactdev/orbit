@@ -1344,7 +1344,10 @@ fn a_missing_address_is_read_again_until_the_bound() {
 fn preparation_targets_freeze_wake_and_fall_back_to_stopped_when_swap_is_full() {
     assert_eq!(container_name("prepare-58"), "prepare-instance-58");
     assert_eq!(container_name("58"), "instance-58");
-    assert_eq!(container_name("58-012345abcdef"), "instance-58-012345abcdef");
+    assert_eq!(
+        container_name("58-012345abcdef"),
+        "instance-58-012345abcdef"
+    );
     assert!(valid_id("prepare-58"));
     assert!(!valid_id("prepare-0"));
     assert!(!valid_id("prepare-abc"));
@@ -1439,7 +1442,12 @@ fn tcp_ready_probe_accepts_listening_port_without_http_request_and_rejects_close
     drop(closed);
     assert_eq!(
         power
-            .wake_checked(&api, "2", WebProbe::TcpReady, Some(Duration::from_millis(120)))
+            .wake_checked(
+                &api,
+                "2",
+                WebProbe::TcpReady,
+                Some(Duration::from_millis(120))
+            )
             .expect_err("closed port")
             .to_string(),
         "instance.web_unready"
@@ -1467,7 +1475,12 @@ fn frozen_unfreeze_issues_only_one_incus_instance_read_when_change_succeeds() {
         reads: AtomicUsize::new(0),
     };
     power
-        .wake_checked(&counting, "2", WebProbe::TcpReady, Some(Duration::from_secs(2)))
+        .wake_checked(
+            &counting,
+            "2",
+            WebProbe::TcpReady,
+            Some(Duration::from_secs(2)),
+        )
         .expect("wake");
     assert_eq!(counting.reads.load(Ordering::SeqCst), 1);
 }
@@ -1541,7 +1554,11 @@ fn two_phase_wake_restores_priority_before_unfreeze_and_background_after() {
     let buffer = vec![1_u8; 4096 * 9];
     plant_self(&power, &api, &buffer, 8);
     let pid = std::process::id();
-    fs::write(power.proc.join(pid.to_string()).join("comm"), "frankenphp\n").expect("comm");
+    fs::write(
+        power.proc.join(pid.to_string()).join("comm"),
+        "frankenphp\n",
+    )
+    .expect("comm");
     let slept = power.sleep_with(&api, "2", "op1").expect("sleep");
     assert_eq!(slept.plan, "ready");
 
@@ -1634,7 +1651,12 @@ fn tcp_ready_upgrades_to_http_required_when_container_already_running() {
     fs::write(api.root.join("cgroup.events"), "frozen 0").expect("unfrozen");
     assert_eq!(
         power
-            .wake_checked(&api, "2", WebProbe::TcpReady, Some(Duration::from_millis(120)))
+            .wake_checked(
+                &api,
+                "2",
+                WebProbe::TcpReady,
+                Some(Duration::from_millis(120))
+            )
             .expect_err("already running container must pass full HTTP readiness")
             .to_string(),
         "instance.web_unready"
@@ -1721,7 +1743,12 @@ fn instance_light_omits_recursion_and_verifies_init_pid_via_cgroup() {
     .expect("cgroup");
     power.sleep_with(&api, "2", "op1").expect("sleep");
     let woke = power
-        .wake_checked(&LightApi(&api), "2", WebProbe::TcpReady, Some(Duration::from_secs(2)))
+        .wake_checked(
+            &LightApi(&api),
+            "2",
+            WebProbe::TcpReady,
+            Some(Duration::from_secs(2)),
+        )
         .expect("light wake");
     assert_eq!(woke.restore, "complete");
 }

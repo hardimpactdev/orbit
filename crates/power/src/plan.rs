@@ -131,10 +131,7 @@ fn capture_process(proc: &Path, pid: u32, page: u64, deadline: Instant) -> io::R
     let base = proc.join(pid.to_string());
     let comm = read(&base.join("comm")).unwrap_or_default();
     let cmdline = fs::read(base.join("cmdline"))
-        .map(|bytes| {
-            String::from_utf8_lossy(&bytes)
-                .replace('\0', " ")
-        })
+        .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
         .unwrap_or_default();
     let priority = is_web_priority(&comm, &cmdline);
     let maps = read(&base.join("maps"))?;

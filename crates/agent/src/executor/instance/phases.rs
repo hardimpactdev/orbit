@@ -1704,7 +1704,9 @@ mod tests {
         // If an input changed on the copy's branch, that step runs while unchanged ones still skip.
         let mut branch_copy = fresh();
         branch_copy.records = default.records.clone();
-        branch_copy.inputs.insert("package.json".into(), "pkg2".into());
+        branch_copy
+            .inputs
+            .insert("package.json".into(), "pkg2".into());
         let out = create(&mut branch_copy, &copy_plan).unwrap();
         let states: Vec<_> = out["steps"]
             .as_array()

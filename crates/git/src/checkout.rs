@@ -429,7 +429,15 @@ pub fn checkout(system: &NodeSystem, input: &CheckoutInput) -> Result<CheckedOut
     let expected = reset.or_else(|| recreated.as_ref().map(|plan| plan.commit.as_str()));
     let changes = match &recreated {
         Some(plan) => recreate(system, &tree, wanted, plan, disk.as_ref(), reset)?,
-        None => switch(system, &tree, wanted, start, rename_from, disk.as_ref(), reset)?,
+        None => switch(
+            system,
+            &tree,
+            wanted,
+            start,
+            rename_from,
+            disk.as_ref(),
+            reset,
+        )?,
     };
     after_switch(system, &tree, wanted, reset, expected, input, changes)
 }
@@ -564,9 +572,8 @@ fn switch(
     } else {
         None
     };
-    let already_guarded = guarded_commit.is_some_and(|guarded| {
-        resolved_start.as_deref() == Some(guarded) || target == guarded
-    });
+    let already_guarded = guarded_commit
+        .is_some_and(|guarded| resolved_start.as_deref() == Some(guarded) || target == guarded);
     if !already_guarded {
         guard_tree(system, tree, &target, disk)?;
     }
@@ -1114,7 +1121,10 @@ mod lock_tests {
         git(&tree, &["init", "--quiet", "-b", "main"]);
         let system = crate::NodeSystem::new();
         let path = tree.to_str().expect("utf8");
-        assert_eq!(super::head_commit(&system, path, None).expect("unborn"), None);
+        assert_eq!(
+            super::head_commit(&system, path, None).expect("unborn"),
+            None
+        );
         std::fs::write(tree.join("a.txt"), "one\n").expect("write");
         git(&tree, &["add", "a.txt"]);
         git(&tree, &["commit", "--quiet", "-m", "c1"]);

@@ -445,15 +445,22 @@ impl Power {
                         // unfrozen so app-adjacent helpers warm up before idle system daemons.
                         bg.sort_by_key(|(_, p)| {
                             std::cmp::Reverse(
-                                p.ranges.iter().map(|r| r.length).fold(0_u64, u64::saturating_add),
+                                p.ranges
+                                    .iter()
+                                    .map(|r| r.length)
+                                    .fold(0_u64, u64::saturating_add),
                             )
                         });
                         deferred_bg = items(
-                            bg.into_iter().map(|(t, p)| (t, p.ranges.as_slice())).collect(),
+                            bg.into_iter()
+                                .map(|(t, p)| (t, p.ranges.as_slice()))
+                                .collect(),
                             self.reader,
                         );
                         items(
-                            fg.into_iter().map(|(t, p)| (t, p.ranges.as_slice())).collect(),
+                            fg.into_iter()
+                                .map(|(t, p)| (t, p.ranges.as_slice()))
+                                .collect(),
                             self.reader,
                         )
                     } else {
@@ -467,9 +474,9 @@ impl Power {
                     };
                     // A stalled reader outlives this call, harmlessly (see Pool::restore); the target's readers keep a later
                     // sleep or discard of it waiting until the reader returns.
-                    let restored =
-                        self.pool
-                            .restore(fg_work, restore_deadline, &self.readers(id));
+                    let restored = self
+                        .pool
+                        .restore(fg_work, restore_deadline, &self.readers(id));
                     receipt.pages_read = restored.pages;
                     receipt.pages_failed = targets
                         .iter()

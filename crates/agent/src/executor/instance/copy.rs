@@ -463,7 +463,10 @@ mod tests {
         prepare_boot_units(&mut fake, "orbit").unwrap();
         assert_eq!(
             fake.dirs["/etc/systemd/system"],
-            ["orbit-process-9-foreign.service", "orbit-frankenphp.service"]
+            [
+                "orbit-process-9-foreign.service",
+                "orbit-frankenphp.service"
+            ]
         );
         assert!(!fake.dirs.contains_key("/etc/orbit/processes/7"));
     }

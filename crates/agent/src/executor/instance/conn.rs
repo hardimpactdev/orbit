@@ -421,7 +421,8 @@ fn install(ctx: &Context, client: &Local, project: &str, name: &str) -> Result<S
         exec(project, name, 15, &["chmod", "-R", "go-w", STAGE])?;
         exec(project, name, 15, &["mv", "-T", STAGE, &release])?;
     }
-    let current_link = FilePath::new(project, name, "/opt/conn-server/current").map_err(incus_error)?;
+    let current_link =
+        FilePath::new(project, name, "/opt/conn-server/current").map_err(incus_error)?;
     let already_linked = client
         .read_symlink(current_link, Instant::now() + Duration::from_secs(15))
         .map_err(incus_error)?
@@ -1045,7 +1046,8 @@ mod tests {
         );
         assert_eq!(old, ["systemctl restart -- conn-server.service"]);
 
-        let not_loaded = run_start_script(false, pinned, "not-found", "inactive", "0", "", true, false);
+        let not_loaded =
+            run_start_script(false, pinned, "not-found", "inactive", "0", "", true, false);
         assert_eq!(
             not_loaded,
             [

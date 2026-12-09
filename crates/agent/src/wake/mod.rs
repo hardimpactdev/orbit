@@ -133,17 +133,14 @@ impl Backend for Node {
             tokio::spawn(async move {
                 let notify_ctx = Arc::clone(&local);
                 let finished = tokio::task::spawn_blocking(move || {
-                    let outcome = crate::executor::instance::wake_on_visit(
-                        &local,
-                        instance_id,
-                        |address| {
+                    let outcome =
+                        crate::executor::instance::wake_on_visit(&local, instance_id, |address| {
                             let guard = ready.insert(instance_id, address.clone());
                             if let Some(sender) = tx.take() {
                                 let _ = sender.send(Ok(address));
                             }
                             guard
-                        },
-                    );
+                        });
                     if let Err(error) = &outcome {
                         if let Some(sender) = tx.take() {
                             let _ = sender.send(Err(error.clone()));

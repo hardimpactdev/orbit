@@ -149,10 +149,7 @@ fn check(p: &mut ReleaseParams) -> Result<(), String> {
     }
     for step in &mut p.steps {
         if !super::machine::valid_step_name(&step.name) {
-            return Err(format!(
-                "step {}: step name is not valid",
-                step.name
-            ));
+            return Err(format!("step {}: step name is not valid", step.name));
         }
         if step.inputs.len() > MAX_SETUP_INPUTS {
             return Err(format!(
@@ -161,12 +158,13 @@ fn check(p: &mut ReleaseParams) -> Result<(), String> {
             ));
         }
         for i in 0..step.inputs.len() {
-            let path = normalize_input(&step.inputs[i], MAX_SETUP_INPUT_BYTES).ok_or_else(|| {
-                format!(
-                    "step {}: inputs must be workspace paths without . or ..",
-                    step.name
-                )
-            })?;
+            let path =
+                normalize_input(&step.inputs[i], MAX_SETUP_INPUT_BYTES).ok_or_else(|| {
+                    format!(
+                        "step {}: inputs must be workspace paths without . or ..",
+                        step.name
+                    )
+                })?;
             if step.inputs[..i].iter().any(|prior| prior == path) {
                 return Err(format!("step {}: duplicate input {path}", step.name));
             }
@@ -176,10 +174,7 @@ fn check(p: &mut ReleaseParams) -> Result<(), String> {
     }
     for step in &p.after_steps {
         if !super::machine::valid_step_name(&step.name) {
-            return Err(format!(
-                "step {}: step name is not valid",
-                step.name
-            ));
+            return Err(format!("step {}: step name is not valid", step.name));
         }
     }
     if p.after_steps.iter().any(|s| !s.inputs.is_empty()) {

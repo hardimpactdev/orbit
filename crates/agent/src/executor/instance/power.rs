@@ -239,9 +239,7 @@ pub(super) fn discard_release(settings: &Settings, name: &str) -> Result<(), Str
     let id = live_power_id(name)?;
     let power = power(settings)?;
     locked(power, id, || {
-        power
-            .discard_stopped(id)
-            .map_err(|error| error.to_string())
+        power.discard_stopped(id).map_err(|error| error.to_string())
     })?;
     match std::fs::remove_dir(format!("{}/power/{id}", settings.state)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -1264,8 +1262,14 @@ mod tests {
     fn check_address_from_verifies_matching_pinned_address_without_incus() {
         let ip = "10.253.2.2".parse().unwrap();
         assert!(
-            check_address_from("orbit-instances", "instance-11", "10.253.2.2", Some(ip), Some("10.253.2.2"))
-                .is_ok()
+            check_address_from(
+                "orbit-instances",
+                "instance-11",
+                "10.253.2.2",
+                Some(ip),
+                Some("10.253.2.2")
+            )
+            .is_ok()
         );
         let mismatch = check_address_from(
             "orbit-instances",
@@ -1275,7 +1279,10 @@ mod tests {
             Some("10.253.2.2"),
         )
         .unwrap_err();
-        assert!(mismatch.starts_with("instance.address_changed"), "{mismatch}");
+        assert!(
+            mismatch.starts_with("instance.address_changed"),
+            "{mismatch}"
+        );
         let bad_pin = check_address_from(
             "orbit-instances",
             "instance-11",

@@ -1254,8 +1254,7 @@ mod tests {
         // Now cancel remaining unstarted background items via `wait_idle` on a separate thread
         // before opening the gate: items 1 and 2 must never run, and wait_idle must wait for item 0.
         let bg_wait = Arc::clone(&bg_readers);
-        let wait_handle =
-            std::thread::spawn(move || bg_wait.wait_idle(Duration::from_secs(2)));
+        let wait_handle = std::thread::spawn(move || bg_wait.wait_idle(Duration::from_secs(2)));
         let cancel_start = Instant::now();
         while !pool.shared.lock().bg_queue.is_empty() {
             assert!(cancel_start.elapsed() < Duration::from_secs(1));
@@ -1269,7 +1268,13 @@ mod tests {
         }
         assert!(wait_handle.join().expect("wait_idle"));
         let fg_result = fg_handle.join().expect("fg");
-        assert_eq!(fg_result, Restored { pages: 1, shortfall: None });
+        assert_eq!(
+            fg_result,
+            Restored {
+                pages: 1,
+                shortfall: None
+            }
+        );
         assert_eq!(*order.lock().expect("order"), ["fg"]);
         assert_eq!(bg_readers.active(), 0);
         // Cancelled items never ran and no job entries leaked.

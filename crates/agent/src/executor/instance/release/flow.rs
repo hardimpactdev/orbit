@@ -508,7 +508,12 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
             production_step_digest(step, &ids)
         };
         if digest.is_some() && m.step_record(&step.name)? == digest {
-            crate::executor::progress::report(&format!("step:{}", step.name), "skipped", None, None);
+            crate::executor::progress::report(
+                &format!("step:{}", step.name),
+                "skipped",
+                None,
+                None,
+            );
             j.completed_steps.push(key);
             save(m, j)?;
             continue;

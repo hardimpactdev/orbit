@@ -1223,8 +1223,14 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let short_script = WAIT_ACTIVE_SCRIPT.replace("seq 1 600", "seq 1 2").replace("0.05", "0.01");
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let short_script = WAIT_ACTIVE_SCRIPT
+            .replace("seq 1 600", "seq 1 2")
+            .replace("0.05", "0.01");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
 
         // Single active unit succeeds.
         let ok = std::process::Command::new("sh")
@@ -1232,7 +1238,11 @@ mod tests {
             .env("PATH", &path)
             .output()
             .unwrap();
-        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
 
         // Active + inactive unit MUST fail (not pass because `a.service` is active).
         let fail = std::process::Command::new("sh")
