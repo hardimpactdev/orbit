@@ -468,6 +468,7 @@ mod tests {
 
     fn observed() -> NodeState {
         NodeState {
+            wireguard_peer: None,
             instance_power: Default::default(),
             node: "n1".into(),
             observed_at: Utc::now(),

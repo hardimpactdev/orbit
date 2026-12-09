@@ -871,7 +871,7 @@ async fn add_node(
     db::transaction(async |_| crate::vpn::adopt_peer(&name).await)
         .await
         .map_err(db_err)?;
-    let vpn = crate::vpn::converge_node(state, &name).await?;
+    let vpn = crate::vpn::converge_node(state, &name, crate::vpn::PeerConverge::Full).await?;
     let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
     Ok(json!({
         "version": node.version,

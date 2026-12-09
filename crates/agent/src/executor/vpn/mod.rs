@@ -22,6 +22,7 @@ mod zone;
 use std::{net::IpAddr, path::Path};
 
 use orbit_proto::firewall::TransportPorts;
+use orbit_proto::state::{WireGuardPeerState, wireguard_peer_input_digest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -113,7 +114,14 @@ pub fn node_converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     if host.is_system() {
         roles::run(&[roles::Step::Packages(vec!["wireguard-tools".into()])])?;
     }
-    locked(&host, || peer::converge(&host, &input))
+    let digest = wireguard_peer_input_digest(params)
+        .map_err(|_| "wireguard.input_invalid: could not hash the peer input")?;
+    locked(&host, || peer::converge(&host, &input, digest))
+}
+
+/// Reads the peer input currently applied on this node.
+pub(crate) fn observe(prefix: &str) -> Option<WireGuardPeerState> {
+    peer::observe(&Host::system(prefix))
 }
 
 /// After `role.remove` of `vpn`: stops the hub and its DNS and deletes their files. The key stays unless `purge`.

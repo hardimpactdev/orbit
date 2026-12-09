@@ -518,16 +518,31 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
 
 /// Inserts the role or updates its status. A no-op when the node is gone.
 pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) -> Result<()> {
-    sql("INSERT INTO node_roles (node, role, status, created_at)
+    crate::db::transaction(async |_| {
+        let dns = crate::vpn::zone::role_answer(node, role);
+        let was_active = dns.is_some()
+            && get_role(node, role)
+                .await?
+                .is_some_and(|r| r.status == "active");
+        let changed = sql("INSERT INTO node_roles (node, role, status, created_at)
          SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM nodes WHERE name = ?1)
          ON CONFLICT (node, role) DO UPDATE SET status = excluded.status")?
-    .bind(node)
-    .bind(role)
-    .bind(status)
-    .bind(ts(now))
-    .statement()
-    .await?;
-    realtime::updated(Record::Node(node)).await
+        .bind(node)
+        .bind(role)
+        .bind(status)
+        .bind(ts(now))
+        .update()
+        .await?;
+        if let Some((kind, name)) = dns
+            && changed > 0
+            && was_active != (status == "active")
+        {
+            vpn::retire_role_answer(node, kind, name).await?;
+            crate::vpn::refresh_after_commit().await?;
+        }
+        realtime::updated(Record::Node(node)).await
+    })
+    .await
 }
 
 /// Marks each `pending` role of `node` in `roles` as `failed`.
@@ -606,6 +621,14 @@ pub async fn fail_role_removal(node: &str, role: &str, now: DateTime<Utc>) -> Re
 /// listener (`websocket_nodes`), so no Instance is pointed at a listener that is gone.
 pub async fn delete_role(node: &str, role: &str) -> Result<()> {
     crate::db::transaction(async |_| {
+        if let Some((kind, name)) = crate::vpn::zone::role_answer(node, role)
+            && get_role(node, role)
+                .await?
+                .is_some_and(|r| r.status == "active")
+        {
+            vpn::retire_role_answer(node, kind, name).await?;
+            crate::vpn::refresh_after_commit().await?;
+        }
         sql("DELETE FROM node_roles WHERE node = ?1 AND role = ?2")?
             .bind(node)
             .bind(role)

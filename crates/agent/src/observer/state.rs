@@ -99,6 +99,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
+        wireguard_peer: crate::executor::vpn::observe(&s.prefix),
         apt_repositories: super::packages::apt_repositories(&s.prefix),
         instance_power: match instance_power(s) {
             Ok(power) => power,
@@ -196,6 +197,7 @@ fn content(state: &NodeState) -> String {
         &state.apt_repositories,
         &state.role_settings,
         &state.firewall,
+        &state.wireguard_peer,
         &state.instance_power,
     ))
     .expect("state serializes");

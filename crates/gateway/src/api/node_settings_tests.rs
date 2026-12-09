@@ -30,6 +30,22 @@ async fn patch(state: &TestState, node: &str, body: Value) -> (StatusCode, Value
     .await
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn managed_linux_address_cannot_be_changed_with_node_update(app: Application) {
+    let state = state(&app).await;
+    node("managed", &[]).await;
+    db::access::set_address("managed", Some("10.44.0.5"))
+        .await
+        .unwrap();
+    let (status, reply) = patch(&state, "managed", json!({"wireguard_ip": "10.44.0.6"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.wireguard_ip_managed");
+    let (status, reply) = patch(&state, "managed", json!({"wireguard_ip": "10.44.0.5"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["meta"]["skipped"], "node.unchanged");
+    assert_eq!(reply["data"]["wireguard_ip"], "10.44.0.5");
+}
+
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn both_settings_entry_points_share_patches_and_the_node_operation_lock(app: Application) {
     let state = state(&app).await;
@@ -643,6 +659,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         transport_ports: None,
     };
     let mut observed = orbit_proto::state::NodeState {
+        wireguard_peer: None,
         instance_power: Default::default(),
         node: "beast".into(),
         observed_at: Utc::now(),
@@ -765,6 +782,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         // Even if the node's last state report still claims the old 8480 digest and in-sync role,
         // drift detection and converge planning must see a mismatch against the empty digest.
         let old_state = orbit_proto::state::NodeState {
+            wireguard_peer: None,
             instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),
@@ -873,6 +891,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         assert_eq!(res["data"]["settings"], json!({"caddy_http_port": 8480}));
 
         let prev_both_state = orbit_proto::state::NodeState {
+            wireguard_peer: None,
             instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),

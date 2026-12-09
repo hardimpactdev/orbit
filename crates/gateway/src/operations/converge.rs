@@ -302,6 +302,11 @@ async fn apply(
         work,
         observed_at,
     } = p;
+    let vpn_mode = if full {
+        crate::vpn::PeerConverge::Full
+    } else {
+        crate::vpn::PeerConverge::IfChanged
+    };
     check_singleton_roles(&target.node, &target.roles).await?;
     let mut out = json!({
         "status": "unchanged",
@@ -333,7 +338,7 @@ async fn apply(
     settle_tools(&target.node, &work.met_tools).await?;
     if work.is_empty() && !websocket && rebind.is_empty() {
         if state.presence.is_online(&target.node) {
-            out["vpn"] = crate::vpn::converge_node(state, &target.node).await?;
+            out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
         }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
         return Ok(out);
@@ -392,7 +397,7 @@ async fn apply(
         let tools = tools::tools_by_id(&target.node, &ids).await?;
         out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
     }
-    out["vpn"] = crate::vpn::converge_node(state, &target.node).await?;
+    out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
 }

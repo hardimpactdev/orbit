@@ -908,7 +908,7 @@ async fn legacy_nodes_can_recover_their_wireguard_identity(app: Application) {
         assert_eq!(recovered.host, "ssh.example.org");
     }
 
-    db::insert_node("lan", "192.168.3.4", &[], Utc::now())
+    db::access::insert_operator_node("lan", "10.44.0.29", "macos", Utc::now())
         .await
         .unwrap();
     let s = state(&app).await;
@@ -938,7 +938,7 @@ async fn legacy_nodes_can_recover_their_wireguard_identity(app: Application) {
     .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["data"]["wireguard_ip"], "10.44.0.30");
-    assert_eq!(updated["data"]["host"], "192.168.3.4");
+    assert_eq!(updated["data"]["host"], "10.44.0.30");
     let caller = access::wireguard_caller(Ipv4Addr::new(10, 44, 0, 30).into())
         .await
         .unwrap()

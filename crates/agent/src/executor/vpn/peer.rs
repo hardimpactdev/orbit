@@ -7,14 +7,15 @@
 
 use std::fs;
 
-use serde::Deserialize;
+use orbit_proto::state::WireGuardPeerState;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::host::{self, Host, is_key, remove};
 use super::net::Cidr;
 use super::peer_dns::{self, Policy};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Hub {
     pub public_key: String,
     /// `host:port` the node reaches the hub at.
@@ -23,7 +24,7 @@ pub struct Hub {
     pub allowed_ips: Cidr,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Input {
     /// The node's WireGuard address with the subnet's prefix, such as `10.6.0.5/24`.
     pub address: Cidr,
@@ -94,8 +95,14 @@ fn network(cidr: Cidr) -> Cidr {
 }
 
 /// `node.wireguard_converge`.
-pub fn converge(host: &Host, input: &Input) -> Result<Value, String> {
+pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Value, String> {
     input.validate()?;
+    if let Some(owner) = host.address_owner(input.address.ip)? {
+        return Err(format!(
+            "wireguard.address_in_use: {} is already assigned to {owner}",
+            input.address.ip,
+        ));
+    }
     let (public_key, key_created) = host::ensure_key(host).map_err(String::from)?;
     if public_key == input.hub.public_key {
         return Err("wireguard.input_invalid: hub.public_key is this node's own key".into());
@@ -185,14 +192,52 @@ pub fn converge(host: &Host, input: &Input) -> Result<Value, String> {
     {
         return Err("wireguard.peer_key_mismatch".into());
     }
+    let applied = WireGuardPeerState {
+        input_digest,
+        public_key,
+    };
+    // The hub still needs the public key if the local state record cannot be saved.
+    let saved = serde_json::to_vec(&(&applied, input))
+        .map_err(std::io::Error::other)
+        .and_then(|record| host.publish_private(&host.peer_input(), &record));
+    if let Err(error) = saved {
+        tracing::warn!(%error, "could not save applied WireGuard peer input");
+    }
     Ok(json!({
         "interface": host.interface,
-        "public_key": public_key,
+        "public_key": applied.public_key,
         "key_created": key_created,
         "config_changed": config_changed,
         "restarted": restarted,
         "dns": dns,
     }))
+}
+
+/// Reports an applied input while the files, tunnel and resolver still agree with it.
+pub(super) fn observe(host: &Host) -> Option<WireGuardPeerState> {
+    let record = fs::read(host.peer_input()).ok()?;
+    let (applied, input): (WireGuardPeerState, Input) = serde_json::from_slice(&record).ok()?;
+    input.validate().ok()?;
+    let config = fs::read(host.config()).ok()?;
+    if config != render(host, &input).as_bytes()
+        || !host.key().is_file()
+        || host.address().ok().flatten() != Some(input.address)
+    {
+        return None;
+    }
+    let device = host.device()?;
+    let allowed = network(input.hub.allowed_ips).to_string();
+    if device.public_key.as_deref() != Some(&applied.public_key)
+        || device.peers.len() != 1
+        || device.peers.get(&input.hub.public_key) != Some(&allowed)
+        || input
+            .dns
+            .as_ref()
+            .is_some_and(|dns| !peer_dns::live_matches(host, dns))
+    {
+        return None;
+    }
+    Some(applied)
 }
 
 /// Puts the previous peer file back after a failed start.

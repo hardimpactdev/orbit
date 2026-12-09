@@ -117,13 +117,11 @@ fn ip(family: u8, bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// One address of an `RTM_GETADDR` dump, when it belongs to `index`. `ifaddrmsg`: family, prefix length, flags, scope, index
+/// One address of an `RTM_GETADDR` dump with its link index. `ifaddrmsg`: family, prefix length, flags, scope, index
 /// (u32); then `IFA_ADDRESS` 1 and `IFA_LOCAL` 2, the local address of a point-to-point link.
-fn address(payload: &[u8], index: u32) -> Result<Option<Address>, &'static str> {
+fn address(payload: &[u8]) -> Result<Option<(u32, Address)>, &'static str> {
     let header = payload.get(..8).ok_or("short ifaddrmsg")?;
-    if u32::from_ne_bytes(header[4..8].try_into().map_err(|_| "short ifaddrmsg")?) != index {
-        return Ok(None);
-    }
+    let index = ne32(&header[4..]).ok_or("short ifaddrmsg")?;
     let Some(family) = family_name(header[0]) else {
         return Ok(None);
     };
@@ -131,10 +129,15 @@ fn address(payload: &[u8], index: u32) -> Result<Option<Address>, &'static str> 
     let local = nl::find(&attrs, 2)
         .or_else(|| nl::find(&attrs, 1))
         .and_then(|bytes| ip(header[0], bytes));
-    Ok(local.map(|address| Address {
-        family,
-        address,
-        prefix: header[1],
+    Ok(local.map(|address| {
+        (
+            index,
+            Address {
+                family,
+                address,
+                prefix: header[1],
+            },
+        )
     }))
 }
 
@@ -196,7 +199,11 @@ pub fn link_from<P: AsRef<[u8]>>(
     };
     let mut owned = Vec::new();
     for payload in addresses {
-        owned.extend(address(payload.as_ref(), index)?);
+        if let Some((owner, address)) = address(payload.as_ref())?
+            && owner == index
+        {
+            owned.push(address);
+        }
     }
     let mut through = Vec::new();
     for payload in routes {
@@ -385,11 +392,12 @@ pub fn device_from<P: AsRef<[u8]>>(payloads: &[P]) -> Result<DeviceRead, &'stati
 
 #[cfg(target_os = "linux")]
 mod kernel {
+    use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use zeroize::Zeroizing;
 
-    use super::{DeviceRead, LinkRead, device_from, interface_name, link_from};
+    use super::{DeviceRead, LinkRead, address, device_from, interface_name, link, link_from};
     use crate::Failure;
     use crate::nl::{self, Socket, Writer};
 
@@ -512,6 +520,35 @@ mod kernel {
         link_from(name, &links, &addresses, &routes).map_err(|e| failed("network.read_failed", e))
     }
 
+    /// Finds a link other than `except` that owns this IPv4 address, regardless of prefix.
+    ///
+    /// # Errors
+    ///
+    /// `network.read_failed` for a failed or malformed dump.
+    pub fn ipv4_address_owner(ip: Ipv4Addr, except: &str) -> Result<Option<String>, Failure> {
+        let ip = ip.to_string();
+        let mut owners = Vec::new();
+        for payload in route_dump(RTM_GETADDR, &[libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0])? {
+            if let Some((index, address)) =
+                address(&payload).map_err(|e| failed("network.read_failed", e))?
+                && address.family == "inet"
+                && address.address == ip
+            {
+                owners.push(index);
+            }
+        }
+        if owners.is_empty() {
+            return Ok(None);
+        }
+        for payload in route_dump(RTM_GETLINK, &[0u8; 16])? {
+            let (index, name, ..) = link(&payload).map_err(|e| failed("network.read_failed", e))?;
+            if name != except && owners.contains(&index) {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+
     /// The generic netlink family id of `name`, or None when the kernel has no such family.
     fn family(name: &str) -> Result<Option<u16>, Failure> {
         const GENL_ID_CTRL: u16 = 0x10;
@@ -571,7 +608,7 @@ mod kernel {
 }
 
 #[cfg(target_os = "linux")]
-pub use kernel::{device_read, link_read};
+pub use kernel::{device_read, ipv4_address_owner, link_read};
 
 #[cfg(test)]
 mod tests {

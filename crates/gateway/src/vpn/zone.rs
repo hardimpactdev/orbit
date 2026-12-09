@@ -68,6 +68,16 @@ pub struct Zone {
 pub const PLATFORM_NAMES: &[(&str, &str)] =
     &[("gateway.orbit", "gateway"), ("reverb.orbit", "websocket")];
 
+/// The zone entry managed by a Node role.
+pub(crate) fn role_answer<'a>(node: &'a str, role: &str) -> Option<(&'static str, &'a str)> {
+    match role {
+        "app-dev" => Some(("suffix", node)),
+        _ => PLATFORM_NAMES
+            .iter()
+            .find_map(|&(name, owner)| (role == owner).then_some(("record", name))),
+    }
+}
+
 /// Lowercase, without the final dot.
 pub fn normalize(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()

@@ -7,7 +7,7 @@
 use std::{net::IpAddr, sync::LazyLock};
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::host::Host;
 use super::net::valid_domain;
@@ -15,7 +15,7 @@ use super::net::valid_domain;
 /// Orbit's limit, so systemd's 1,024 routing domains keep headroom (`PeerDnsPolicy`).
 pub const MAX_DOMAINS: usize = 512;
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Policy {
     /// The private DNS server: the hub's WireGuard address.
     pub server: IpAddr,
@@ -26,7 +26,7 @@ pub struct Policy {
     pub check: Option<Check>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Check {
     /// Must resolve through the WireGuard link, such as `gateway.orbit`.
     pub private: String,

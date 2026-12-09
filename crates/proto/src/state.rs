@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// How often the observer reads the node again and republishes its state when nothing changed.
 pub const STATE_INTERVAL_SECS: u64 = 30;
@@ -47,9 +48,32 @@ pub struct NodeState {
     /// The host firewall policy, its external owner probe, and its transport floor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firewall: Option<crate::firewall::FirewallState>,
+    /// The peer tunnel and split DNS currently matching a successful WireGuard converge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard_peer: Option<WireGuardPeerState>,
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
+}
+
+/// Evidence that this node is running the WireGuard peer input it last applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGuardPeerState {
+    /// SHA-256 of the canonical order parameters.
+    pub input_digest: String,
+    /// The public key on the active peer interface.
+    pub public_key: String,
+}
+
+/// Hashes the WireGuard peer order parameters independent of JSON object key order.
+///
+/// # Errors
+///
+/// Returns the serialization error if the parameters cannot be encoded as JSON.
+pub fn wireguard_peer_input_digest(input: &serde_json::Value) -> Result<String, serde_json::Error> {
+    let mut input = input.clone();
+    input.sort_all_objects();
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&input)?)))
 }
 
 /// Observed source and signing key for a managed apt repository.
@@ -123,6 +147,7 @@ mod tests {
 
     fn state() -> NodeState {
         NodeState {
+            wireguard_peer: None,
             node: "n1".into(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),

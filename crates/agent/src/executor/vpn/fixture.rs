@@ -86,6 +86,10 @@ case "$1" in
 esac"#;
 
 const IP: &str = r#"log ip "$@"
+if [ "$#" = 4 ]; then
+    [ ! -e "$S/other-addresses" ] || cat "$S/other-addresses"
+    [ -e "$S/active" ] || exit 0
+fi
 [ -e "$S/active" ] || exit 1
 printf '9: %s    inet %s scope global %s\n' "$IF" "$(cat "$S/address")" "$IF""#;
 

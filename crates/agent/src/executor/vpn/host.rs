@@ -5,6 +5,7 @@
 use std::{
     fs,
     io::{self, Write},
+    net::Ipv4Addr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
@@ -92,6 +93,11 @@ impl Host {
     /// `<interface>.dns-link`: the peer DNS marker (link, server, routing domains).
     pub fn dns_link(&self) -> PathBuf {
         self.path(&format!("{}.dns-link", self.interface))
+    }
+
+    /// Evidence of the peer input last applied to this interface.
+    pub fn peer_input(&self) -> PathBuf {
+        self.path(&format!("{}.peer-input.json", self.interface))
     }
 
     pub fn service(&self) -> String {
@@ -225,6 +231,21 @@ impl Host {
             &["-4", "-o", "address", "show", "dev", &self.interface],
         );
         Ok(listing.as_deref().and_then(parse_address))
+    }
+
+    /// Finds another interface that owns the address before a peer tunnel can claim it.
+    pub fn address_owner(&self, ip: Ipv4Addr) -> Result<Option<String>, String> {
+        if self.is_system() {
+            return orbit_firewall::netread::ipv4_address_owner(ip, &self.interface)
+                .map_err(|_| "wireguard.address_read_failed".into());
+        }
+        let listing = self
+            .read("ip", &["-4", "-o", "address", "show"])
+            .ok_or("wireguard.address_read_failed")?;
+        Ok(listing.lines().find_map(|line| {
+            let name = line.split_whitespace().nth(1)?;
+            (name != self.interface && parse_address(line)?.ip == ip).then(|| name.to_owned())
+        }))
     }
 
     /// Makes `/etc/wireguard` exist, owned by its creator, mode 0700.

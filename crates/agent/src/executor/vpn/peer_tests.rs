@@ -17,17 +17,58 @@ fn input(dns: bool) -> Input {
     .unwrap()
 }
 
+fn apply(host: &Host, input: &Input) -> Result<Value, String> {
+    let params = serde_json::to_value(input).unwrap();
+    let digest = orbit_proto::state::wireguard_peer_input_digest(&params).unwrap();
+    converge(host, input, digest)
+}
+
+#[test]
+fn refuses_an_address_owned_by_another_interface_before_creating_a_key() {
+    let f = Fixture::new("orbit-omega");
+    f.write(
+        "state/other-addresses",
+        "3: orbit    inet 10.6.0.4/24 scope global orbit\n3: orbit    inet 10.6.0.5/32 scope global secondary orbit\n",
+    );
+    assert_eq!(
+        apply(&f.host, &input(true)).unwrap_err(),
+        "wireguard.address_in_use: 10.6.0.5 is already assigned to orbit"
+    );
+    assert!(!f.host.key().exists());
+    assert!(!f.host.config().exists());
+    assert!(!f.exists("state/active"));
+}
+
+#[test]
+fn reports_the_applied_input_until_the_peer_drifts() {
+    let f = Fixture::new("orbit");
+    let input = input(true);
+    let params = serde_json::to_value(&input).unwrap();
+    let digest = orbit_proto::state::wireguard_peer_input_digest(&params).unwrap();
+    assert!(observe(&f.host).is_none());
+    apply(&f.host, &input).unwrap();
+    assert_eq!(
+        observe(&f.host),
+        Some(WireGuardPeerState {
+            input_digest: digest,
+            public_key: PUBLIC.to_owned(),
+        })
+    );
+    f.write("state/resolver/domain", "~orbit\n");
+    assert!(observe(&f.host).is_none());
+}
+
 #[test]
 fn a_new_node_makes_its_key_once_and_reports_only_the_public_key() {
     let f = Fixture::new("orbit");
-    let out = converge(&f.host, &input(true)).unwrap();
+    let out = apply(&f.host, &input(true)).unwrap();
     assert_eq!(out["public_key"], PUBLIC);
     assert_eq!(out["key_created"], true);
     assert!(
         !out.to_string().contains("BBBB"),
         "no private key in the output"
     );
-    let again = converge(&f.host, &input(true)).unwrap();
+    let again = apply(&f.host, &input(true)).unwrap();
     assert_eq!(again["key_created"], false);
     assert_eq!(again["config_changed"], false);
     assert_eq!(again["restarted"], false);
@@ -40,7 +81,7 @@ fn a_new_node_makes_its_key_once_and_reports_only_the_public_key() {
 #[test]
 fn renders_the_tunnel_and_the_dns_hook() {
     let f = Fixture::new("orbit");
-    converge(&f.host, &input(true)).unwrap();
+    apply(&f.host, &input(true)).unwrap();
     let conf = f.read("wireguard/orbit.conf");
     assert_eq!(
         conf,
@@ -56,7 +97,7 @@ fn renders_the_tunnel_and_the_dns_hook() {
 #[test]
 fn sets_split_dns_on_the_link_and_writes_the_marker() {
     let f = Fixture::new("orbit");
-    let out = converge(&f.host, &input(true)).unwrap();
+    let out = apply(&f.host, &input(true)).unwrap();
     assert_eq!(out["dns"]["domains"], json!(["orbit", "test"]));
     assert_eq!(f.read("state/resolver/dns").trim(), "10.6.0.1");
     assert_eq!(f.read("state/resolver/domain").trim(), "~orbit ~test");
@@ -80,10 +121,10 @@ fn routing_domains_that_match_accounts_never_expand_to_home_directories() {
 #[test]
 fn repairs_live_dns_drift_without_restarting_the_tunnel() {
     let f = Fixture::new("orbit");
-    converge(&f.host, &input(true)).unwrap();
+    apply(&f.host, &input(true)).unwrap();
     f.write("state/resolver/domain", "\n");
     f.clear_log();
-    let out = converge(&f.host, &input(true)).unwrap();
+    let out = apply(&f.host, &input(true)).unwrap();
     assert_eq!(out["dns"]["changed"], true);
     assert_eq!(out["restarted"], false);
     assert_eq!(f.read("state/resolver/domain").trim(), "~orbit ~test");
@@ -92,11 +133,11 @@ fn repairs_live_dns_drift_without_restarting_the_tunnel() {
 #[test]
 fn a_node_that_lost_its_config_gets_it_back() {
     let f = Fixture::new("orbit");
-    converge(&f.host, &input(true)).unwrap();
+    apply(&f.host, &input(true)).unwrap();
     let conf = f.read("wireguard/orbit.conf");
     fs::remove_file(f.host.config()).unwrap();
     f.unflag("active");
-    let out = converge(&f.host, &input(true)).unwrap();
+    let out = apply(&f.host, &input(true)).unwrap();
     assert_eq!(out["config_changed"], true);
     assert_eq!(out["restarted"], true);
     assert_eq!(out["key_created"], false);
@@ -110,11 +151,11 @@ fn a_node_that_lost_its_key_gets_a_new_pair() {
     f.host.ensure_directory().unwrap();
     fs::write(f.host.key(), format!("{OTHER_PRIVATE}\n")).unwrap();
     assert_eq!(
-        converge(&f.host, &input(true)).unwrap()["public_key"],
+        apply(&f.host, &input(true)).unwrap()["public_key"],
         OTHER_PUBLIC
     );
     fs::remove_file(f.host.key()).unwrap();
-    let out = converge(&f.host, &input(true)).unwrap();
+    let out = apply(&f.host, &input(true)).unwrap();
     assert_eq!(out["key_created"], true);
     assert_eq!(out["public_key"], PUBLIC);
     assert_eq!(
@@ -133,19 +174,19 @@ fn refuses_split_dns_without_an_uplink_server() {
     let f = Fixture::new("orbit");
     f.write("state/uplink", "");
     assert_eq!(
-        converge(&f.host, &input(true)).unwrap_err(),
+        apply(&f.host, &input(true)).unwrap_err(),
         "wireguard.peer_dns_uplink_missing"
     );
     assert!(!f.exists("wireguard/orbit.conf"));
     // Without a policy the uplink does not matter.
-    assert!(converge(&f.host, &input(false)).is_ok());
+    assert!(apply(&f.host, &input(false)).is_ok());
 }
 
 #[test]
 fn a_node_without_a_policy_drops_the_marker_and_the_link_settings() {
     let f = Fixture::new("orbit");
-    converge(&f.host, &input(true)).unwrap();
-    let out = converge(&f.host, &input(false)).unwrap();
+    apply(&f.host, &input(true)).unwrap();
+    let out = apply(&f.host, &input(false)).unwrap();
     assert_eq!(out["dns"], json!(null));
     assert!(!f.exists("wireguard/orbit.dns-link"));
     assert!(!f.read("wireguard/orbit.conf").contains("resolvectl"));
@@ -163,17 +204,14 @@ fn checks_that_only_orbit_names_go_through_the_link() {
         private: "gateway.orbit".into(),
         public: "example.com".into(),
     });
-    assert_eq!(
-        converge(&f.host, &with_check).unwrap()["dns"]["checked"],
-        true
-    );
+    assert_eq!(apply(&f.host, &with_check).unwrap()["dns"]["checked"], true);
 
     with_check.dns.as_mut().unwrap().check = Some(Check {
         private: "gateway.orbit".into(),
         public: "shop.test".into(),
     });
     assert_eq!(
-        converge(&f.host, &with_check).unwrap_err(),
+        apply(&f.host, &with_check).unwrap_err(),
         "dns.public_on_link: shop.test"
     );
     with_check.dns.as_mut().unwrap().check = Some(Check {
@@ -181,7 +219,7 @@ fn checks_that_only_orbit_names_go_through_the_link() {
         public: "example.com".into(),
     });
     assert_eq!(
-        converge(&f.host, &with_check).unwrap_err(),
+        apply(&f.host, &with_check).unwrap_err(),
         "dns.private_not_on_link: gateway.elsewhere"
     );
 }
@@ -189,13 +227,13 @@ fn checks_that_only_orbit_names_go_through_the_link() {
 #[test]
 fn a_failed_restart_puts_the_previous_file_back() {
     let f = Fixture::new("orbit");
-    converge(&f.host, &input(true)).unwrap();
+    apply(&f.host, &input(true)).unwrap();
     let before = f.read("wireguard/orbit.conf");
     f.flag("start-failure");
     let mut moved = input(true);
     moved.hub.endpoint = "vpn2.example.net:51820".into();
     assert_eq!(
-        converge(&f.host, &moved).unwrap_err(),
+        apply(&f.host, &moved).unwrap_err(),
         "wireguard.peer_start_failed"
     );
     assert_eq!(f.read("wireguard/orbit.conf"), before);
@@ -221,7 +259,7 @@ fn refuses_bad_input_before_any_change() {
         *raw.pointer_mut(path).unwrap() = value;
         let parsed: Result<Input, _> = serde_json::from_value(raw);
         let err = match parsed {
-            Ok(input) => converge(&f.host, &input).unwrap_err(),
+            Ok(input) => apply(&f.host, &input).unwrap_err(),
             Err(e) => e.to_string(),
         };
         assert!(

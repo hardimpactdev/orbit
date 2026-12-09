@@ -11,6 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use chrono::Utc;
 use futures::future::join_all;
 use orbit_proto::action;
+use orbit_proto::state::wireguard_peer_input_digest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -405,8 +406,15 @@ fn digest(input: &serde_json::Value) -> Result<String, JobError> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-/// Node converge repairs the tunnel even when its roles and Tools already match.
-pub(crate) async fn converge_node(state: &AppState, node: &str) -> JobResult {
+/// Whether peer convergence can use a fresh report to skip applying the desired input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerConverge {
+    IfChanged,
+    Full,
+}
+
+/// Converges the tunnel independently of the node's roles and Tools.
+pub(crate) async fn converge_node(state: &AppState, node: &str, mode: PeerConverge) -> JobResult {
     let Some(hub) = hub().await.map_err(db_err)? else {
         return Ok(json!({"skipped": "vpn.inactive"}));
     };
@@ -416,14 +424,17 @@ pub(crate) async fn converge_node(state: &AppState, node: &str) -> JobResult {
     if hub.node.name == node {
         return publish(state, Push::Repair).await;
     }
-    let mut out = converge_peer(state, node).await?;
+    let mut out = converge_peer(state, node, mode).await?;
     if out.get("skipped").is_none() {
         out["hub_update"] = publish(state, Push::Changed).await?;
+    } else if out["skipped"] == "vpn.unchanged" {
+        // A prior converge may have saved the peer's key before its hub update failed.
+        out["hub_update"] = publish_hub(state, Push::Changed).await?;
     }
     Ok(out)
 }
 
-async fn converge_peer(state: &AppState, node: &str) -> JobResult {
+async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobResult {
     let _peer = state
         .locks
         .claim(
@@ -462,6 +473,24 @@ async fn converge_peer(state: &AppState, node: &str) -> JobResult {
         address: format!("{address}/{}", hub.address.subnet.prefix_len()),
         policy: peer_policy(&hub).await?,
     })?;
+    let input_digest = wireguard_peer_input_digest(&input).map_err(|_| {
+        JobError::coded(
+            "vpn.input_invalid",
+            "Could not hash the desired WireGuard peer input.",
+        )
+    })?;
+    if mode == PeerConverge::IfChanged
+        && state
+            .node_states
+            .fresh(node, Utc::now())
+            .and_then(|state| state.wireguard_peer)
+            .is_some_and(|applied| {
+                applied.input_digest == input_digest
+                    && n.wireguard_public_key.as_deref() == Some(&applied.public_key)
+            })
+    {
+        return Ok(json!({"skipped": "vpn.unchanged"}));
+    }
     let step = format!(
         "{:x}",
         Sha256::digest(format!("{node}/{}", digest(&input)?))
@@ -520,7 +549,12 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
         })
         .map(|n| n.name.as_str())
         .collect();
-    let results = join_all(targets.iter().map(|n| converge_peer(state, n))).await;
+    let mode = if push == Push::Explicit {
+        PeerConverge::Full
+    } else {
+        PeerConverge::IfChanged
+    };
+    let results = join_all(targets.iter().map(|n| converge_peer(state, n, mode))).await;
     if results
         .iter()
         .any(|r| r.as_ref().is_ok_and(|o| o.get("skipped").is_none()))

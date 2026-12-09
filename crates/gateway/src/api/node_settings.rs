@@ -310,6 +310,15 @@ async fn update_node(
             "The serving host's address is configured by the Gateway.",
         ));
     }
+    if address.is_some()
+        && current.agent
+        && (current.platform == "linux" || platform == Some("linux"))
+    {
+        return Err(ApiError::conflict(
+            "node.wireguard_ip_managed",
+            format!("The agent on node {node} manages its WireGuard address."),
+        ));
+    }
     let settings = match body.get("settings") {
         None => None,
         Some(raw) => {
