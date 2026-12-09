@@ -575,7 +575,9 @@ async fn ensure_create_route(
     }
     let route = NewRoute {
         domain: domain.to_owned(),
-        publication: if domain.ends_with(&format!(".{}", state.domain_suffix)) {
+        publication: if crate::api::routes::private_domain(domain, &state.domain_suffix, node)
+            .await?
+        {
             "private"
         } else {
             "public"

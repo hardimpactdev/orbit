@@ -637,6 +637,53 @@ fn default_names_resolve() {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn create_classifies_instance_routes_using_the_nodes_cluster_tld(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    let now = Utc::now();
+    let cluster = db::clusters::insert(
+        &db::clusters::Fields {
+            name: "dev".into(),
+            tld: Some("test".into()),
+            old_orbit_upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::clusters::add_member(cluster, "dev", now).await.unwrap();
+    db::clusters::set_router(
+        cluster,
+        Some("dev"),
+        Some("active"),
+        None,
+        db::clusters::State::Active,
+        now,
+    )
+    .await
+    .unwrap();
+
+    for (slug, domain, publication) in [
+        ("public-site", "orbit.example.com", "public"),
+        ("orbit", "orbit.test", "private"),
+    ] {
+        project(&s, slug, "laravel-app").await;
+        let (status, body) = create(
+            &s,
+            json!({"project": slug, "node": "dev", "name": "default", "domain": domain}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+        let routes = db::routes::for_instance(id).await.unwrap();
+        assert_eq!(routes.len(), 1, "{domain}");
+        assert_eq!(routes[0].domain, domain);
+        assert_eq!(routes[0].publication, publication, "{domain}");
+        settle(&s, &body["data"]).await;
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn create_reserves_the_instance_route_with_its_domain(app: Application) {
     let s = state(&app).await;
     nodes().await;
