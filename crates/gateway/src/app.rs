@@ -15,11 +15,12 @@ use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, pr
 /// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
 /// values, so everything else is configured here from `ORBIT_*`.
-const PASSED_THROUGH: [&str; 4] = [
+const PASSED_THROUGH: [&str; 5] = [
     "APP_KEY",
     "APP_CIPHER",
     "APP_PREVIOUS_KEYS",
     orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV,
+    "ORBIT_FACTORY_OSV_QUERY_URL",
 ];
 
 #[cfg(test)]

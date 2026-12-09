@@ -22,10 +22,10 @@ pub const CADDY_DEB: Artifact = Artifact {
 
 /// PHP minor version, as the runtime folder names its part (`php/8.5`).
 pub const PHP_VERSION: &str = orbit_proto::DEV_PHP_VERSION;
-/// The static glibc PHP 8.5.13 build with FrankenPHP 1.13.5 (`bin/php`, `bin/frankenphp`).
+/// The static glibc PHP 8.5.13 build with mbregex and FrankenPHP 1.13.5 (`bin/php`, `bin/frankenphp`).
 pub const STATIC_PHP: Artifact = Artifact {
-    url: "https://github.com/hardimpactdev/orbit/releases/download/static-php-8.5.13-d69ff4238198/static-php-8.5.13-d69ff4238198-linux-x86_64.tar.gz",
-    sha256: "d164b4031250e4d08fef5be9d94da22ff72d65b9f21e84c9450a713140dac450",
+    url: "https://github.com/hardimpactdev/orbit-omega/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-x86_64.tar.gz",
+    sha256: "2fce2fdae7021d3a441b544e9c9bfec33183ab3db023b2564e4d7d34006faa57",
 };
 
 /// Composer 2.9.5.

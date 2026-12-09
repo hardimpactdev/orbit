@@ -156,6 +156,8 @@ struct PhpBuild {
 #[derive(Deserialize)]
 struct PhpRelease {
     extensions: Vec<String>,
+    #[cfg(test)]
+    url: String,
 }
 
 enum RuntimeFile {
@@ -418,6 +420,13 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("pdo_pgsql"));
+    }
+
+    #[test]
+    fn pinned_static_php_url_matches_definition() {
+        let build: PhpBuild = serde_json::from_str(PHP_DEFINITION).unwrap();
+        let release = build.versions.get(pins::PHP_VERSION).unwrap();
+        assert_eq!(pins::STATIC_PHP.url, release.url);
     }
 
     fn tar(args: &[&str], archive: &Path, dir: &Path, member: &str) {
