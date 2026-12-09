@@ -163,7 +163,10 @@ impl Live {
             eprintln!("no Caddy binary: set ORBIT_TEST_CADDY to run the live Caddy tests");
             return None;
         };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("orbit-caddy-")
+            .tempdir_in("/tmp")
+            .unwrap();
         let http = free_port();
         let base = Base {
             admin_socket: dir.path().join("admin.sock").display().to_string(),
@@ -171,6 +174,7 @@ impl Live {
             http_port: http,
             https_port: free_port(),
             authority: None,
+            root_sha256: None,
         };
         let config = serde_json::to_vec(&build::config(&base, &State::default())).unwrap();
         std::fs::write(dir.path().join("base.json"), config).unwrap();
@@ -1123,6 +1127,7 @@ async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
             http_port: 80,
             https_port: 443,
             authority: None,
+            root_sha256: None,
         },
         &path,
     );
@@ -1137,4 +1142,120 @@ async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
 
     assert!(caddy.set_listener(None).await.is_err());
     assert_eq!(State::read(&path).unwrap(), before);
+}
+
+/// Configure two managed Caddies with distinct intermediates under the imported RSA root.
+/// The second Caddy has a certificate and Route for legacy.test only, so Host and SNI must both be rewritten.
+#[tokio::test]
+async fn cluster_wildcard_forwards_with_the_original_host_under_the_imported_root() {
+    use orbit_proto::cluster::{Config, Configure, Proxy};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+
+    let Some(router) = Live::start().await else {
+        return;
+    };
+    let old = Live::start().await.unwrap();
+    let root = include_str!("../../../gateway/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../../gateway/src/pki_fixtures/throwaway-root.pkcs8.key");
+    let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
+    for live in [&router, &old] {
+        let pair = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let certificate = ca.signed_by(&pair, &issuer).unwrap().pem();
+        let write = |name, content: &str| {
+            let path = live.dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            path.display().to_string()
+        };
+        let mut base = live.caddy.base();
+        base.root_sha256 = Some(orbit_proto::pki::sha256_hex(root.as_bytes()));
+        base.authority = Some(Authority {
+            root: config::KeyPair {
+                certificate: write("fleet-root.crt", root),
+                private_key: None,
+                format: "pem_file".into(),
+            },
+            intermediate: Some(config::KeyPair {
+                certificate: write("intermediate.crt", &certificate),
+                private_key: Some(write("intermediate.key", &pair.serialize_pem())),
+                format: "pem_file".into(),
+            }),
+        });
+        live.caddy.set_base(base);
+        live.caddy.bootstrap(true).await.unwrap();
+    }
+    let backend = backend("older Orbit").await;
+    old.caddy
+        .reconcile(vec![dev(1, "legacy.test", backend)], &[])
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        old.certificate("legacy.test"),
+    )
+    .await
+    .unwrap();
+    let input = Configure {
+        cluster_id: 1,
+        config: Some(Config {
+            member_sources: vec![],
+            router_sources: vec!["10.44.0.0/24".into()],
+            proxies: vec![Proxy {
+                domain: "*.old.test".into(),
+                upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
+                forward_tld: Some("test".into()),
+            }],
+        }),
+    };
+    router.caddy.configure_cluster(input).await.unwrap();
+    // Ordinary Route convergence preserves the Router's forwarding rules.
+    router.caddy.reconcile(vec![], &[]).await.unwrap();
+    let port = router.caddy.base().https_port;
+    let answer = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--noproxy",
+            "*",
+            "--max-time",
+            "10",
+            "--cacert",
+        ])
+        .arg(router.dir.path().join("fleet-root.crt"))
+        .args([
+            "--resolve",
+            &format!("legacy.old.test:{port}:127.0.0.1"),
+            &format!("https://legacy.old.test:{port}/"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        answer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&answer.stderr)
+    );
+    assert_eq!(answer.stdout, b"older Orbit");
+
+    router
+        .caddy
+        .configure_cluster(Configure {
+            cluster_id: 1,
+            config: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        router
+            .caddy
+            .hold()
+            .await
+            .unwrap()
+            .state()
+            .clusters
+            .is_empty()
+    );
 }

@@ -7,6 +7,7 @@ use axum::{
     body::Bytes,
     extract::{Extension, Path},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use laravel::container::Inject;
@@ -21,6 +22,7 @@ use crate::{
         idempotency::ClusterKey,
     },
     locks::{Claim, Key, ResourceKind},
+    operations::{self, clusters as jobs},
     realtime::{self, ClusterChange},
 };
 
@@ -45,6 +47,16 @@ pub(super) fn routes(route: &mut Api<'_>) {
         "cluster:node:remove",
         "/clusters/{cluster}/nodes/{node}",
         node_remove,
+    );
+    route.put(
+        "cluster:router:set",
+        "/clusters/{cluster}/router/{node}",
+        router_set,
+    );
+    route.delete(
+        "cluster:router:unset",
+        "/clusters/{cluster}/router",
+        router_unset,
     );
 }
 
@@ -238,6 +250,13 @@ async fn update(
     let _held = claim(&state, id, None)?;
     mutate(receipt, async || {
         let cluster = find(id).await?;
+        if cluster
+            .router_status
+            .as_deref()
+            .is_some_and(|status| status != "active")
+        {
+            return Err(transition_conflict());
+        }
         let body = object(&body, FIELDS)?;
         if body.is_empty() {
             return Err(ApiError::new(
@@ -323,7 +342,7 @@ async fn activate(
     state: Inject<AppState>,
     Path(id): Path<String>,
     receipt: Option<Extension<ClusterKey>>,
-) -> ApiResult {
+) -> ApiResult<Response> {
     set_state(&state, cluster_id(&id)?, State::Active, receipt).await
 }
 
@@ -331,7 +350,7 @@ async fn deactivate(
     state: Inject<AppState>,
     Path(id): Path<String>,
     receipt: Option<Extension<ClusterKey>>,
-) -> ApiResult {
+) -> ApiResult<Response> {
     set_state(&state, cluster_id(&id)?, State::Inactive, receipt).await
 }
 
@@ -340,25 +359,182 @@ async fn set_state(
     id: i64,
     desired: State,
     receipt: Option<Extension<ClusterKey>>,
-) -> ApiResult {
-    let _held = claim(state, id, None)?;
-    mutate(receipt, async || {
-        let cluster = find(id).await?;
-        if cluster.state == desired {
-            return Ok(skipped(cluster, "cluster.state_unchanged"));
-        }
-        refuse_router_change(&cluster)?;
+) -> ApiResult<Response> {
+    let claim = claim(state, id, None)?;
+    let cluster = find(id).await?;
+    let status = cluster.router_status.as_deref();
+    let allowed = match desired {
+        State::Active => matches!(status, None | Some("active" | "staging" | "activating")),
+        State::Inactive => matches!(status, None | Some("active" | "deactivating")),
+    };
+    if cluster.retiring_router.is_some() || !allowed {
+        return Err(transition_conflict());
+    }
+    if cluster.state == desired && matches!(status, None | Some("active")) {
+        return skip_with_receipt(receipt, cluster, "cluster.state_unchanged").await;
+    }
+    if let Some(router) = cluster.router.clone() {
+        let change = match desired {
+            State::Active => jobs::Change::Activate,
+            State::Inactive => jobs::Change::Deactivate,
+        };
+        return start_router(state, claim, cluster, router, change, receipt).await;
+    }
+    let response = mutate(receipt, async || {
         if desired == State::Active {
             require_no_tld(cluster.tld.as_deref())?;
             require_no_private_routes(id, None).await?;
         }
         clusters::set_state(id, desired, Utc::now()).await?;
-        if desired == State::Inactive {
-            db::vpn::delete_cluster_answer(id).await?;
-        }
         changed(id, ClusterChange::Updated).await
     })
-    .await
+    .await?;
+    Ok(response.into_response())
+}
+
+async fn skip_with_receipt(
+    receipt: Option<Extension<ClusterKey>>,
+    cluster: Cluster,
+    code: &str,
+) -> ApiResult<Response> {
+    let reply = mutate(receipt, async || Ok(skipped(cluster, code))).await?;
+    Ok(reply.into_response())
+}
+
+fn transition_conflict() -> ApiError {
+    ApiError::conflict(
+        "cluster.router_transition_conflict",
+        "Retry the unfinished Router change before starting another change.",
+    )
+}
+
+async fn router_set(
+    state: Inject<AppState>,
+    Path((id, node)): Path<(String, String)>,
+    receipt: Option<Extension<ClusterKey>>,
+) -> ApiResult<Response> {
+    let id = cluster_id(&id)?;
+    let claim = claim(&state, id, None)?;
+    let cluster = find(id).await?;
+    let router = super::nodes::find_node(&node).await?;
+    if !cluster.nodes.contains(&node)
+        || !router.agent
+        || router.platform != "linux"
+        || !router
+            .wireguard_ip
+            .as_deref()
+            .is_some_and(|ip| ip.parse::<Ipv4Addr>().is_ok())
+    {
+        return Err(ApiError::conflict(
+            "cluster.router_node_invalid",
+            "The Router must be a managed Linux member with a WireGuard IPv4 address.",
+        ));
+    }
+    let same = cluster.router.as_deref() == Some(&node);
+    let allowed = match cluster.router_status.as_deref() {
+        Some("staging") => cluster.retiring_router.as_deref() == Some(&node),
+        Some("activating") => same,
+        None | Some("active") => true,
+        _ => false,
+    };
+    if !allowed {
+        return Err(transition_conflict());
+    }
+    if same
+        && cluster.router_status.as_deref() == Some("active")
+        && cluster.retiring_router.is_none()
+    {
+        return skip_with_receipt(receipt, cluster, "cluster.router_unchanged").await;
+    }
+    start_router(&state, claim, cluster, node, jobs::Change::Set, receipt).await
+}
+
+async fn router_unset(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+    receipt: Option<Extension<ClusterKey>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    if object(&body, &["force"])?.get("force") != Some(&Value::Bool(true)) {
+        return Err(ApiError::validation(
+            "force",
+            "The force field must be true.",
+        ));
+    }
+    let id = cluster_id(&id)?;
+    let claim = claim(&state, id, None)?;
+    let cluster = find(id).await?;
+    if cluster.retiring_router.is_some()
+        || !matches!(cluster.router_status.as_deref(), None | Some("active"))
+    {
+        return Err(transition_conflict());
+    }
+    let Some(router) = cluster.router.clone() else {
+        return skip_with_receipt(receipt, cluster, "cluster.router_unchanged").await;
+    };
+    if cluster.state == State::Active && cluster.tld.is_some() {
+        return Err(ApiError::conflict(
+            "cluster.active_router_required",
+            "Deactivate the Cluster before clearing its Router.",
+        ));
+    }
+    if cluster.state == State::Active && clusters::has_private_routes(id, None).await? {
+        return Err(ApiError::conflict(
+            "cluster.routes_require_router",
+            "Deactivate the Cluster before clearing the Router for its private Routes.",
+        ));
+    }
+    start_router(&state, claim, cluster, router, jobs::Change::Unset, receipt).await
+}
+
+async fn start_router(
+    state: &AppState,
+    claim: Claim,
+    cluster: Cluster,
+    node: String,
+    change: jobs::Change,
+    receipt: Option<Extension<ClusterKey>>,
+) -> ApiResult<Response> {
+    let candidate = super::nodes::find_node(&node).await?;
+    super::require_online_at_request(state, &candidate, || {
+        ApiError::conflict("node.unreachable", "The Router Node is offline.")
+    })?;
+    let nodes = super::nodes::claim_node_operation(state, &cluster.nodes)?;
+    let id = cluster.id;
+    let op = transaction(async || {
+        for member in &cluster.nodes {
+            super::nodes::ensure_no_running_node_operation(member).await?;
+            if db::node_removal::claimed(member).await? {
+                return Err(ApiError::conflict(
+                    "node.removing",
+                    "A member Node is being removed.",
+                ));
+            }
+        }
+        if clusters::routing_busy(id).await? {
+            return Err(ApiError::conflict(
+                "cluster.router_busy",
+                "A member's private Route publication is in progress.",
+            ));
+        }
+        let op = operations::record(
+            &node,
+            change.kind(),
+            json!({"cluster_id": id, "node": node}),
+        )
+        .await?;
+        if let Some(Extension(key)) = receipt {
+            key.save(&json!({"data": super::operations::view(op.clone())}))
+                .await?;
+        }
+        Ok(op)
+    })
+    .await?;
+    operations::run(state, op.clone(), move |state| async move {
+        let (_cluster, _nodes) = (claim, nodes);
+        jobs::job(state, id, node, change).await
+    });
+    Ok(super::accepted(op))
 }
 
 async fn node_add(
@@ -370,6 +546,13 @@ async fn node_add(
     let _held = claim(&state, id, Some(&node))?;
     mutate(receipt, async || {
         let cluster = find(id).await?;
+        if cluster
+            .router_status
+            .as_deref()
+            .is_some_and(|status| status != "active")
+        {
+            return Err(transition_conflict());
+        }
         let member = find_node(&node).await?;
         if let Some(other) = member.cluster_id {
             if other == id {
@@ -415,6 +598,13 @@ async fn node_remove(
     let _held = claim(&state, id, Some(&node))?;
     mutate(receipt, async || {
         let cluster = find(id).await?;
+        if cluster
+            .router_status
+            .as_deref()
+            .is_some_and(|status| status != "active")
+        {
+            return Err(transition_conflict());
+        }
         if object(&body, &["force"])?.get("force") != Some(&Value::Bool(true)) {
             return Err(ApiError::validation(
                 "force",

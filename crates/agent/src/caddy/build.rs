@@ -11,9 +11,10 @@
 use std::collections::BTreeMap;
 
 use super::config::{
-    Admin, AdminConfig, Apps, Automation, CertificateAuthority, Config, Handler, Http, Issuer, Log,
-    Logging, Matcher, Metrics, NetworkProxy, Pki, Policy, RemoteIp, ReverseProxy, Route, Server,
-    Storage, Tls, Transport, TransportTls, TrustedProxies, Upstream,
+    Admin, AdminConfig, Apps, Automation, CertificateAuthority, Config, FileCaPool, Handler,
+    HeaderOperations, Http, Issuer, KeepAlive, Log, Logging, Matcher, Metrics, NetworkProxy, Pki,
+    Policy, ProxyHeaders, RemoteIp, ReverseProxy, Route, Server, Storage, Tls, Transport,
+    TransportTls, TrustedProxies, Upstream,
 };
 use super::site::{Dial, Publication, Site};
 use super::state::{Authority, Listener, State};
@@ -43,6 +44,7 @@ pub struct Base {
     /// The Fleet Root CA and the node's intermediate, as files Caddy reads. Without them Caddy makes its own
     /// [`AUTHORITY`].
     pub authority: Option<Authority>,
+    pub root_sha256: Option<String>,
 }
 
 impl Base {
@@ -83,6 +85,10 @@ pub fn config(base: &Base, state: &State) -> Config {
     let mut loopback = Vec::new();
     let mut private = Vec::new();
     let mut public = Vec::new();
+    let authority = base.root_sha256.as_ref().map_or_else(
+        || AUTHORITY.to_owned(),
+        |hash| format!("{AUTHORITY}-{hash}"),
+    );
     for site in &sites {
         let inner = site_routes(state, site);
         https.push(Route {
@@ -110,7 +116,8 @@ pub fn config(base: &Base, state: &State) -> Config {
                     ..Matcher::default()
                 }],
                 handle: vec![Handler::StaticResponse {
-                    status_code: 301,
+                    status_code: Some(301),
+                    abort: false,
                     headers: BTreeMap::from([(
                         "Location".to_owned(),
                         vec!["https://{http.request.host}{http.request.uri}".to_owned()],
@@ -129,6 +136,25 @@ pub fn config(base: &Base, state: &State) -> Config {
             });
         }
     }
+    for (id, cluster) in &state.clusters {
+        for (index, proxy) in cluster.proxies.iter().enumerate() {
+            if let Some(authority) = &base.authority {
+                https.push(cluster_route(
+                    *id,
+                    index,
+                    proxy,
+                    &cluster.router_sources,
+                    authority,
+                ));
+                private.push(proxy.domain.clone());
+            }
+        }
+    }
+    // A concrete host takes precedence over a wildcard, including Cluster proxies.
+    https.sort_by(|a, b| {
+        let domain = |route: &Route| route.matches[0].host[0].starts_with("*.");
+        domain(a).cmp(&domain(b))
+    });
     let trusted = base.behind_front().then(|| TrustedProxies {
         source: "static",
         ranges: vec!["127.0.0.1/32".into(), "::1/128".into()],
@@ -162,14 +188,16 @@ pub fn config(base: &Base, state: &State) -> Config {
         policies.push(Policy {
             subjects: public,
             issuers: Vec::new(),
+            on_demand: false,
         });
     }
     if !private.is_empty() {
         policies.push(Policy {
             subjects: private,
             issuers: vec![Issuer::Internal {
-                ca: AUTHORITY.to_owned(),
+                ca: authority.clone(),
             }],
+            on_demand: !state.clusters.is_empty(),
         });
     }
 
@@ -195,7 +223,7 @@ pub fn config(base: &Base, state: &State) -> Config {
             },
             pki: Some(Pki {
                 certificate_authorities: BTreeMap::from([(
-                    AUTHORITY.to_owned(),
+                    authority,
                     CertificateAuthority {
                         name: "Orbit",
                         install_trust: false,
@@ -205,6 +233,80 @@ pub fn config(base: &Base, state: &State) -> Config {
                 )]),
             }),
         },
+    }
+}
+
+fn cluster_route(
+    id: i64,
+    index: usize,
+    proxy: &orbit_proto::cluster::Proxy,
+    sources: &[String],
+    authority: &Authority,
+) -> Route {
+    let name = proxy.upstream_name();
+    let mut ranges = sources.to_vec();
+    ranges.extend(["127.0.0.0/8".into(), "::1".into()]);
+    let upstream = Handler::ReverseProxy(Box::new(ReverseProxy {
+        upstreams: vec![Upstream {
+            dial: proxy.upstream.clone(),
+        }],
+        headers: Some(ProxyHeaders {
+            request: HeaderOperations {
+                set: BTreeMap::from([("Host".into(), vec![name.clone()])]),
+            },
+        }),
+        transport: Some(Transport {
+            protocol: "http".into(),
+            network_proxy: NetworkProxy {
+                from: "none".into(),
+            },
+            read_timeout: Some(HOUR),
+            response_header_timeout: Some(HOUR),
+            // A wildcard can change SNI on every request to the same address.
+            keep_alive: name.contains('{').then_some(KeepAlive { enabled: false }),
+            tls: Some(TransportTls {
+                server_name: Some(name),
+                ca: Some(FileCaPool {
+                    provider: "file".into(),
+                    pem_files: vec![authority.root.certificate.clone()],
+                }),
+            }),
+        }),
+        flush_interval: Some(-1),
+    }));
+    Route {
+        id: Some(format!("cluster-{id}-{index}")),
+        matches: vec![host(&proxy.domain)],
+        handle: vec![Handler::Subroute {
+            routes: vec![
+                refuse_sources(ranges, None),
+                Route {
+                    handle: vec![upstream],
+                    ..Route::default()
+                },
+            ],
+        }],
+        terminal: true,
+        ..Route::default()
+    }
+}
+
+fn refuse_sources(ranges: Vec<String>, status_code: Option<u16>) -> Route {
+    Route {
+        matches: vec![Matcher {
+            not: vec![Matcher {
+                remote_ip: Some(RemoteIp { ranges }),
+                ..Matcher::default()
+            }],
+            ..Matcher::default()
+        }],
+        handle: vec![Handler::StaticResponse {
+            status_code,
+            abort: status_code.is_none(),
+            headers: BTreeMap::new(),
+            body: None,
+        }],
+        ..Route::default()
     }
 }
 
@@ -272,12 +374,22 @@ fn site_routes(state: &State, site: &Site) -> Vec<Route> {
     let application = match upstream(state, site) {
         Some(dial) => proxy(&dial),
         None => Handler::StaticResponse {
-            status_code: 503,
+            status_code: Some(503),
+            abort: false,
             headers: BTreeMap::new(),
             body: Some(UNAVAILABLE.to_owned()),
         },
     };
     let mut routes = Vec::new();
+    if site.publication == Publication::Private
+        && let Some(sources) = state
+            .clusters
+            .values()
+            .map(|c| &c.member_sources)
+            .find(|s| !s.is_empty())
+    {
+        routes.push(refuse_sources(sources.clone(), Some(421)));
+    }
     if let Some(check) = state.ingress_checks.get(&site.id) {
         routes.push(Route {
             matches: vec![Matcher {
@@ -285,7 +397,8 @@ fn site_routes(state: &State, site: &Site) -> Vec<Route> {
                 ..Matcher::default()
             }],
             handle: vec![Handler::StaticResponse {
-                status_code: 204,
+                status_code: Some(204),
+                abort: false,
                 headers: BTreeMap::from([
                     ("Cache-Control".into(), vec!["no-store".into()]),
                     (INGRESS_CHECK_HEADER.into(), vec![check.to_string()]),
@@ -311,6 +424,7 @@ fn proxy(dial: &Dial) -> Handler {
         }],
         transport: Some(transport(dial, true)),
         flush_interval: Some(-1),
+        headers: None,
     }))
 }
 
@@ -322,7 +436,8 @@ fn transport(dial: &Dial, long: bool) -> Transport {
         },
         read_timeout: long.then_some(HOUR),
         response_header_timeout: long.then_some(HOUR),
-        tls: dial.tls.then_some(TransportTls {}),
+        tls: dial.tls.then(TransportTls::default),
+        keep_alive: None,
     }
 }
 
@@ -347,7 +462,8 @@ fn listener_server(listener: &Listener) -> Server {
                             ..Matcher::default()
                         }],
                         handle: vec![Handler::StaticResponse {
-                            status_code: 403,
+                            status_code: Some(403),
+                            abort: false,
                             headers: BTreeMap::new(),
                             body: None,
                         }],

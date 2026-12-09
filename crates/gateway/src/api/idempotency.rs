@@ -135,7 +135,7 @@ const fn cluster_endpoint(
     }
 }
 
-/// Cluster mutations return records synchronously. Their receipts commit with those records.
+/// Cluster receipts commit with the corresponding record or Operation.
 pub(crate) const CLUSTER_ENDPOINTS: &[Endpoint] = &[
     cluster_endpoint(
         "POST",
@@ -177,6 +177,18 @@ pub(crate) const CLUSTER_ENDPOINTS: &[Endpoint] = &[
         "DELETE",
         "/api/v1/clusters/{}/nodes/{}",
         "cluster.node_remove",
+        StatusCode::OK,
+    ),
+    cluster_endpoint(
+        "PUT",
+        "/api/v1/clusters/{}/router/{}",
+        "cluster.router_set",
+        StatusCode::OK,
+    ),
+    cluster_endpoint(
+        "DELETE",
+        "/api/v1/clusters/{}/router",
+        "cluster.router_unset",
         StatusCode::OK,
     ),
 ];
@@ -783,6 +795,14 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
         };
         match receipt.find().await {
             Ok(Some((saved, response))) if saved == receipt.fingerprint => {
+                if let Some(id) =
+                    super::accepted_operation_id(&response).and_then(|id| id.parse().ok())
+                {
+                    return match replay_operation(id).await {
+                        Ok(response) => laravel::http::Response::from_http(response),
+                        Err(err) => err.into_response(),
+                    };
+                }
                 return (status, axum::Json(response)).into_response();
             }
             Ok(Some(_)) => {

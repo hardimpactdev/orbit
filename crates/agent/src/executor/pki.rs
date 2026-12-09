@@ -19,16 +19,33 @@ const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "ingress", "websocket"];
 /// Params `{"pki": {root, intermediate, key}}`.
 pub fn renew(ctx: &Context, params: &Value) -> Result<Value, String> {
     let pki = role::parse_pki(params)?.ok_or("params.pki is required")?;
+    apply(ctx, pki, false)
+}
+
+pub fn prepare(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let pki = role::parse_pki(params)?.ok_or("params.pki is required")?;
+    apply(ctx, pki, true)
+}
+
+fn apply(ctx: &Context, pki: orbit_proto::pki::NodePki, prepare: bool) -> Result<Value, String> {
     let _lock = role::lock(&ctx.roles)?;
     let before = ctx.roles.effective();
     let installed = role::installed_roles(&before.role_marks());
-    if !installed.iter().any(|r| CADDY_ROLES.contains(&r.as_str())) {
+    let serving_role = installed.iter().any(|r| CADDY_ROLES.contains(&r.as_str()));
+    if !prepare
+        && !serving_role
+        && !std::path::Path::new(&roles::caddy::base_config(&before)).exists()
+    {
         return Err("pki.no_caddy: no role on this node runs Caddy".into());
     }
     let in_sync = in_sync_roles(&before, &installed);
     let mut after = before.clone();
     after.pki = Some(pki);
-    let steps = roles::caddy::renew(&after).ok_or("the settings hold no PKI")?;
+    let steps = if prepare && !serving_role {
+        roles::caddy::install(&after)
+    } else {
+        roles::caddy::renew(&after).ok_or("the settings hold no PKI")?
+    };
     let report = roles::run(&steps)?;
     let after = after.with_pki(after.pki.clone())?;
     for r in &in_sync {

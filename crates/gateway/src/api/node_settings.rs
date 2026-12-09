@@ -8,7 +8,7 @@
 //!
 //! Ported from Orbit's `UpdateNodeRequest`, `UpdateNodeAction::record`, `SetNodeWireGuardKeyRequest` and
 //! `SetNodeWireGuardKeyAction`, `RelocateNodeRoleRequest` and `NodeRoleRelocateInput::prepare`. Left out with their
-//! features: `lan_ip`, `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
+//! features: `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
 
 use axum::{Extension, Json, body::Bytes, extract::Path, http::StatusCode, response::Response};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -230,6 +230,7 @@ async fn update(
             "name",
             "platform",
             "wireguard_ip",
+            "lan_ip",
             "wireguard_public_key",
             "settings",
         ],
@@ -262,7 +263,7 @@ async fn update_node(
     if body.is_empty() {
         return Err(ApiError::validation(
             "body",
-            "The request body must contain at least one of name, platform, wireguard_ip, wireguard_public_key, or settings.",
+            "The request body must contain at least one of name, platform, lan_ip, wireguard_ip, wireguard_public_key, or settings.",
         ));
     }
     let requested_name = string(&body, "name")?;
@@ -319,6 +320,26 @@ async fn update_node(
             format!("The agent on node {node} manages its WireGuard address."),
         ));
     }
+    let lan_ip = match body.get("lan_ip") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => {
+            let ip = value
+                .as_str()
+                .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok())
+                .filter(|ip| {
+                    !ip.is_unspecified()
+                        && !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && !ip.is_broadcast()
+                })
+                .ok_or_else(|| {
+                    ApiError::validation("lan_ip", "Enter a unicast IPv4 address or null.")
+                })?;
+            Some(Some(ip.to_string()))
+        }
+    }
+    .filter(|ip| ip != &current.lan_ip);
     let settings = match body.get("settings") {
         None => None,
         Some(raw) => {
@@ -411,6 +432,23 @@ async fn update_node(
             ));
         }
     }
+    let caddy_ports_changed = settings.as_ref().is_some_and(|next| {
+        next.caddy_http_port != current.settings.caddy_http_port
+            || next.caddy_https_port != current.settings.caddy_https_port
+    });
+    if (lan_ip.is_some() || address.is_some() || caddy_ports_changed)
+        && let Some(cluster) = db::clusters::for_member(&current.name).await?
+        && ((cluster.state == db::clusters::State::Active && cluster.has_router())
+            || cluster
+                .router_status
+                .as_deref()
+                .is_some_and(|status| status != "active"))
+    {
+        return Err(ApiError::conflict(
+            "cluster.router_change_required",
+            "Deactivate the Cluster and finish its Router changes before changing a member's addresses or Caddy ports.",
+        ));
+    }
     if name.is_some() || address.is_some() {
         if db::node_removal::claimed(&current.name).await? {
             return Err(ApiError::conflict(
@@ -427,7 +465,8 @@ async fn update_node(
         && platform.is_none()
         && key.is_none()
         && settings.is_none()
-        && address.is_none();
+        && address.is_none()
+        && lan_ip.is_none();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
         if name.is_some() || platform.is_some() {
@@ -458,6 +497,20 @@ async fn update_node(
         if let Some(address) = &address {
             check_address_available(&current.name, address).await?;
             sdb::set_wireguard_address(&current.name, address).await?;
+        }
+        if let Some(ip) = &lan_ip {
+            if let Some(ip) = ip
+                && let Some(cluster) = db::clusters::for_member(&current.name).await?
+                && db::clusters::lan_ip_holder(cluster.id, &current.name, ip)
+                    .await?
+                    .is_some()
+            {
+                return Err(ApiError::conflict(
+                    "cluster.lan_ip_conflict",
+                    "Another member of the Cluster has the same LAN address.",
+                ));
+            }
+            sdb::set_lan_ip(&current.name, ip.as_deref()).await?;
         }
         if let Some(new) = name {
             sdb::rename(&current.name, new).await?;

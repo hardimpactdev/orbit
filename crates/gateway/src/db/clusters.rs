@@ -24,8 +24,8 @@ impl State {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OldOrbit {
-    domain: String,
-    upstream: String,
+    pub domain: String,
+    pub upstream: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -260,4 +260,62 @@ pub async fn remove_member(id: i64, node: &str, now: DateTime<Utc>) -> Result<()
         .statement()
         .await?;
     touch(id, now).await
+}
+
+pub async fn for_member(node: &str) -> Result<Option<Cluster>> {
+    match membership(node).await?.and_then(|m| m.cluster_id) {
+        Some(id) => get(id).await,
+        None => Ok(None),
+    }
+}
+
+pub async fn set_router(
+    id: i64,
+    router: Option<&str>,
+    status: Option<&str>,
+    retiring: Option<&str>,
+    state: State,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql(
+        "UPDATE clusters SET router = ?2, router_status = ?3, retiring_router = ?4,
+            state = ?5, updated_at = ?6 WHERE id = ?1",
+    )?
+    .bind(id)
+    .bind(router)
+    .bind(status)
+    .bind(retiring)
+    .bind(state.as_str())
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
+    sql(
+        "SELECT r.domain, r.node FROM routes r JOIN cluster_nodes m ON m.node = r.node
+         WHERE m.cluster_id = ?1 AND r.status = 'active' AND r.publication = 'private'
+         ORDER BY r.domain",
+    )?
+    .bind(id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
+pub async fn routing_busy(id: i64) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM cluster_nodes m
+         WHERE m.cluster_id = ?1 AND (
+           EXISTS (SELECT 1 FROM routes r WHERE r.node = m.node AND r.status = 'pending'
+                   AND r.publication = 'private')
+           OR EXISTS (SELECT 1 FROM operations o WHERE o.status = 'running' AND (
+                (o.node = m.node AND o.kind IN ('route.create', 'route.update', 'route.destroy', 'instance.destroy'))
+                OR (o.kind = 'instance.transfer'
+                    AND (o.node = m.node OR json_extract(o.params, '$.destination') = m.node))
+           ))
+         ) LIMIT 1")?
+        .bind(id).scalar::<i64>().await?.is_some())
 }

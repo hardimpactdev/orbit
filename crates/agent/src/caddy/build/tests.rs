@@ -11,6 +11,7 @@ fn base(http_port: u16, https_port: u16) -> Base {
         http_port,
         https_port,
         authority: None,
+        root_sha256: None,
     }
 }
 

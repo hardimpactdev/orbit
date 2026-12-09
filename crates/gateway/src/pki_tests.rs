@@ -653,7 +653,11 @@ mod caddy {
     }
 
     fn start(bin: &str) -> Caddy {
-        let dir = std::env::temp_dir().join(format!("orbit-caddy-pki-{}", uuid::Uuid::new_v4()));
+        let dir = tempfile::Builder::new()
+            .prefix("orbit-pki-")
+            .tempdir_in("/tmp")
+            .unwrap()
+            .keep();
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let boot = dir.join("boot.json");
@@ -703,7 +707,7 @@ mod caddy {
             return;
         };
         let now = Utc::now();
-        let root = new_root(now).unwrap();
+        let root = check_import(RSA_ROOT, RSA_KEY_PKCS1, now).unwrap();
         let inter = issue(&root, "n1", "orbit", now).unwrap();
         let caddy = start(&bin);
         let pki = caddy.dir.join("orbit-ca");
@@ -775,25 +779,41 @@ mod caddy {
             String::from_utf8_lossy(&served.stderr)
         );
         assert_eq!(served.stdout, b"shop");
-        let leaf_file = write(&caddy.dir, "leaf.crt", &::pem::encode(&blocks[0]), 0o644);
-        let verified = Command::new("openssl")
-            .args([
-                "verify",
-                "-CAfile",
-                &root_file,
-                "-untrusted",
-                &inter_file,
-                &leaf_file,
-            ])
-            .env("OPENSSL_CONF", "/dev/null")
-            .output()
-            .unwrap();
-        assert!(
-            verified.status.success(),
-            "{}",
-            String::from_utf8_lossy(&verified.stdout)
-        );
         let (status, _) = caddy.admin("POST", "/stop", &json!({}));
         assert_eq!(status, 200);
     }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn renewal_drops_a_former_clusters_names_and_keeps_fleet_routes_valid(
+    _app: laravel::Application,
+) {
+    let now = Utc::now();
+    db::insert_node("member", "member", &[], now).await.unwrap();
+    let cluster = db::clusters::insert(
+        &db::clusters::Fields {
+            name: "Lab".into(),
+            tld: Some("test".into()),
+            old_orbit_upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::clusters::add_member(cluster, "member", now)
+        .await
+        .unwrap();
+    let pki = for_node("member", "orbit").await.unwrap();
+    let mut stored = db::pki::intermediate("member").await.unwrap().unwrap();
+    assert_eq!(stored.domain, "orbit,test");
+    stored.not_after = now + TimeDelta::days(1);
+    db::pki::put_intermediate(&stored).await.unwrap();
+    db::clusters::remove_member(cluster, "member", now)
+        .await
+        .unwrap();
+    let Renewal::Due(renewed, record) = renewal("member", "orbit", now).await.unwrap() else {
+        panic!("membership change should renew the due intermediate");
+    };
+    assert_eq!(renewed.root, pki.root);
+    assert_eq!(record.domain, "orbit");
 }

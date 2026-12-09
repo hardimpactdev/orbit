@@ -59,6 +59,7 @@ const INPUT_FIELDS: &[(&str, &[&str])] = &[
     ("cluster:create", &["name", "tld"]),
     ("cluster:update", &["name", "tld"]),
     ("cluster:node:remove", &["force"]),
+    ("cluster:router:unset", &["force"]),
     ("node:add", &["name", "platform"]),
     ("node:update", &["name", "platform"]),
     ("node:action", &["kind"]),

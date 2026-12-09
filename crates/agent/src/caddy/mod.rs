@@ -152,6 +152,26 @@ impl Caddy {
         held.commit(state, &touched).await
     }
 
+    pub async fn configure_cluster(
+        &self,
+        input: orbit_proto::cluster::Configure,
+    ) -> Result<Applied, String> {
+        let mut held = self.hold().await?;
+        let mut next = held.state().clone();
+        if let Some(config) = input.config {
+            if self.base().authority.is_none() {
+                return Err("pki.no_caddy: no Fleet Root CA on the Node".into());
+            }
+            next.clusters.insert(input.cluster_id, config);
+        } else {
+            next.clusters.remove(&input.cluster_id);
+        }
+        if let Some(twice) = duplicate_domain(&next) {
+            return Err(format!("route.input_invalid: domain {twice} is sent twice"));
+        }
+        held.commit(next, &[]).await
+    }
+
     /// Applies changes to named sites and preserves the rest of the node's configuration.
     pub async fn change_sites(
         &self,
@@ -422,8 +442,15 @@ fn duplicate_domain(state: &State) -> Option<String> {
     state
         .sites
         .values()
-        .find(|s| !seen.insert(s.domain.as_str()))
-        .map(|s| s.domain.clone())
+        .map(|s| s.domain.as_str())
+        .chain(
+            state
+                .clusters
+                .values()
+                .flat_map(|c| c.proxies.iter().map(|p| p.domain.as_str())),
+        )
+        .find(|domain| !seen.insert(*domain))
+        .map(str::to_owned)
 }
 
 /// The node's Caddy for these settings. The agent runs one, so there is one admin mutex per process.

@@ -82,6 +82,7 @@ pub fn base(s: &Settings) -> Base {
         http_port: s.http_port,
         https_port: s.https_port,
         authority: authority(&s),
+        root_sha256: s.pki.as_ref().map(orbit_proto::pki::NodePki::root_sha256),
     }
 }
 

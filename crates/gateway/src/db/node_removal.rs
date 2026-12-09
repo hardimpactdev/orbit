@@ -159,6 +159,24 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
             .await?
             .unwrap_or(0)
             > 0;
+        if !others
+            && super::clusters::for_member(node)
+                .await?
+                .is_some_and(|cluster| {
+                    (cluster.state == super::clusters::State::Active
+                        || cluster
+                            .router_status
+                            .as_deref()
+                            .is_some_and(|status| status != "active"))
+                        && (cluster.router.as_deref() == Some(node)
+                            || cluster.retiring_router.as_deref() == Some(node))
+                })
+        {
+            return Ok(Some(refusal(
+                "node.has_cluster",
+                "The last Caddy role serves the Cluster Router. Deactivate the Cluster first.",
+            )));
+        }
         if routes && !others {
             return Ok(Some(refusal(
                 "node.has_routes",

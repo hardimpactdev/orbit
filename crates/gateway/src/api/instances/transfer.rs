@@ -66,6 +66,14 @@ async fn start(
                 "Transfer requires a distinct destination Node.",
             ));
         }
+        if crate::db::routes::for_instance(i.id)
+            .await?
+            .iter()
+            .any(|route| route.publication == "private" && route.status == "active")
+        {
+            crate::api::routes::guard_private_routing(&state, &i.node).await?;
+            crate::api::routes::guard_private_routing(&state, &body.node).await?;
+        }
         app_dev(&state, &i.node, "source").await?;
         app_dev(&state, &body.node, "destination").await?;
         if i.is_default() && idb::copies(i.id).await? > 0 {

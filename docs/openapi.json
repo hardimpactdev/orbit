@@ -1646,7 +1646,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Changes a node's name, platform, operator-device WireGuard public key, or per-node role settings. Answers at once; no Operation runs.",
+        "description": "Changes a node's name, platform, LAN address, operator-device WireGuard public key, or per-node role settings. Answers at once; no Operation runs.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -1685,6 +1685,14 @@
                   "settings": {
                     "$ref": "#/components/schemas/NodeRoleSettings",
                     "description": "Patch of per-node role settings; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`."
+                  },
+                  "lan_ip": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "ipv4",
+                    "description": "The Node's LAN address. Use null to clear it."
                   }
                 }
               }
@@ -1725,7 +1733,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). Platform and name changes can be refused with `node.platform_managed` or `node.rename_managed`. WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`.",
+            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). Platform and name changes can be refused with `node.platform_managed` or `node.rename_managed`. WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`. A duplicate LAN address within a Cluster returns `cluster.lan_ip_conflict`. Deactivate a Cluster that has a Router before changing a member's addresses or Caddy ports.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2649,7 +2657,7 @@
         "tags": [
           "Clusters"
         ],
-        "description": "Activates a Cluster without a TLD or private Routes on its members. Activating a Cluster that has either requires Router coordination. A Cluster already in the requested state returns meta.skipped. Requires Gateway authority.",
+        "description": "Activates the Cluster. A TLD or private Routes require an assigned Router and a converged VPN. When the Cluster has a Router, an Operation configures members and the Router, verifies HTTPS, and switches private DNS. Requires Gateway authority.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ClusterId"
@@ -2685,6 +2693,16 @@
               }
             }
           },
+          "202": {
+            "description": "Accepted. Returns the `cluster.activate` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
@@ -2692,7 +2710,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `cluster.router_required`, `route.router_required`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. Activation without an assigned Router can return `cluster.router_required` or `route.router_required`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2714,7 +2732,7 @@
         "tags": [
           "Clusters"
         ],
-        "description": "Marks a Cluster without a Router inactive. A Cluster already in the requested state returns meta.skipped. Requires Gateway authority.",
+        "description": "Deactivates the Cluster. For a routed Cluster, an Operation opens direct member access, restores private DNS, waits for cached answers to expire, then withdraws Router sites. The Cluster keeps its Router assignment. Requires Gateway authority.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ClusterId"
@@ -2750,6 +2768,16 @@
               }
             }
           },
+          "202": {
+            "description": "Accepted. Returns the `cluster.deactivate` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
@@ -2757,7 +2785,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2897,6 +2925,180 @@
           },
           "409": {
             "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/router/{node}": {
+      "put": {
+        "operationId": "cluster-router-set",
+        "summary": "Set the Cluster Router",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Assigns a managed Linux member with a WireGuard IPv4 address as the Router. When the Cluster is active, Orbit prepares managed Caddy, stages member access and Router sites, verifies TLS, switches private DNS, and waits for the DNS cache before withdrawing the previous Router. A configured wildcard under `old.<tld>` forwards to the configured Orbit upstream with the original hostname. Requires Gateway authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Router assignment is unchanged. Returns the Cluster with `meta.skipped` set to `cluster.router_unchanged`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the `cluster.router_set` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes include `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/router": {
+      "delete": {
+        "operationId": "cluster-router-unset",
+        "summary": "Clear the Cluster Router",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Clears the Router assignment and withdraws its Cluster sites. Deactivate the Cluster first if it has a TLD or private Routes. Requires Gateway authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "force"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "description": "Must be true.",
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The Router assignment is unchanged. Returns the Cluster with `meta.skipped` set to `cluster.router_unchanged`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the `cluster.router_unset` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes include `cluster.active_router_required` or `cluster.routes_require_router`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5798,7 +6000,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5979,7 +6181,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict`, `route.executor_unavailable`, `operation.target_busy` when the Route is already being removed or another Operation holds the Route or its Instance, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_conflict`, `route.executor_unavailable`, `operation.target_busy` when the Route is already being removed or another Operation holds the Route or its Instance, or `operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6057,7 +6259,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`).",
+            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), the Route is not `active` (`route.target_conflict`), another Operation holds the Route or its Instance (`operation.target_busy`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`). Deactivate a Cluster before changing which private hostnames its members serve (`route.router_required`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -17385,10 +17587,10 @@
               "null"
             ],
             "enum": [
-              "pending",
               "active",
-              "retiring",
-              "failed",
+              "staging",
+              "activating",
+              "deactivating",
               null
             ]
           },
@@ -17869,7 +18071,8 @@
           "agent",
           "platform",
           "wireguard_public_key",
-          "settings"
+          "settings",
+          "lan_ip"
         ],
         "properties": {
           "name": {
@@ -18018,6 +18221,14 @@
           "settings": {
             "$ref": "#/components/schemas/NodeRoleSettings",
             "description": "Stored per-node role settings overrides (`{}` when every field uses its default)."
+          },
+          "lan_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "ipv4",
+            "description": "The Node's LAN address. Use null to clear it."
           }
         }
       },

@@ -87,6 +87,13 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_SETUP => node_setup::node_setup(ctx, &req.params).map_err(ActionError::from),
         action::NODE_CONVERGE => converge::converge(ctx, &req.params).map_err(ActionError::from),
         action::PKI_RENEW => pki::renew(ctx, &req.params).map_err(ActionError::from),
+        action::CLUSTER_ROUTER_PREPARE => pki::prepare(ctx, &req.params).map_err(ActionError::from),
+        action::CLUSTER_CADDY_CONFIGURE => {
+            route::configure_cluster(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::CLUSTER_ROUTER_PROBE => {
+            route::probe_cluster(ctx, &req.params).map_err(ActionError::from)
+        }
         action::ROUTE_CADDY_CONVERGE => {
             route::converge(ctx, &req.params).map_err(ActionError::from)
         }

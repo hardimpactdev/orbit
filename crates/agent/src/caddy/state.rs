@@ -16,6 +16,9 @@ pub struct State {
     /// The Gateway's sites, by Route id.
     #[serde(default)]
     pub sites: BTreeMap<i64, Site>,
+    /// Cluster proxies and source rules survive ordinary Route convergence and agent restarts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub clusters: BTreeMap<i64, orbit_proto::cluster::Config>,
     /// The transient public cutover check on each staged ingress Route.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ingress_checks: BTreeMap<i64, uuid::Uuid>,

@@ -161,23 +161,31 @@ pub fn build(facts: &Facts) -> Zone {
     }
     for c in &facts.clusters {
         let tld = c.tld.as_deref().map(normalize);
-        let names: BTreeSet<_> = c.names.iter().map(|name| normalize(name)).collect();
-        let claimed = |name: &str| {
-            names.contains(name)
-                || tld.as_deref().is_some_and(|tld| {
-                    name == tld
-                        || name
-                            .strip_suffix(tld)
-                            .is_some_and(|prefix| prefix.ends_with('.'))
-                })
+        let (wildcards, exact): (Vec<_>, Vec<_>) =
+            c.names.iter().partition(|name| name.starts_with("*."));
+        let names: BTreeSet<_> = exact.into_iter().map(|name| normalize(name)).collect();
+        let suffixes: BTreeSet<_> = wildcards
+            .into_iter()
+            .map(|name| normalize(name.trim_start_matches("*.")))
+            .chain(tld)
+            .collect();
+        let covered = |name: &str| {
+            suffixes.iter().any(|suffix| {
+                name == suffix
+                    || name
+                        .strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
         };
-        // The Router owns these names until withdrawal, including exact answers left by the import.
+        let claimed = |name: &str| covered(name) || names.contains(name);
+        // The Router owns these names until withdrawal, including more specific imported suffixes.
         zone.records.retain(|name, _| !claimed(name));
+        zone.suffixes.retain(|name, _| !covered(name));
         for overrides in zone.overrides.values_mut() {
             overrides.retain(|name, _| !claimed(name));
         }
-        if let Some(tld) = &tld {
-            zone.suffixes.insert(tld.clone(), c.router_address);
+        for suffix in &suffixes {
+            zone.suffixes.insert(suffix.clone(), c.router_address);
         }
         for name in &names {
             zone.records.insert(name.clone(), c.router_address);
@@ -185,7 +193,7 @@ pub fn build(facts: &Facts) -> Zone {
         if let Some(lan) = c.router_lan {
             for member in &c.lan_members {
                 let answers = zone.overrides.entry(member.clone()).or_default();
-                for name in tld.iter().chain(&names) {
+                for name in suffixes.iter().chain(&names) {
                     answers.insert(name.clone(), lan);
                 }
             }

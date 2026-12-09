@@ -69,7 +69,14 @@ async fn renew_held(state: &AppState, node: &str) -> Result<Outcome, String> {
         .roles
         .iter()
         .any(|r| r.status == "active" && SERVING_ROLES.contains(&r.role.as_str()));
-    if !serves {
+    if !serves
+        && !db::clusters::for_member(node)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some_and(|c| {
+                c.router.as_deref() == Some(node) || c.retiring_router.as_deref() == Some(node)
+            })
+    {
         return Ok(Outcome::NotDue);
     }
     if !state.presence.is_online(node) {

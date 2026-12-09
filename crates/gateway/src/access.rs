@@ -75,6 +75,10 @@ impl WireGuardNetwork {
         *laravel::config().section::<Self>()
     }
 
+    pub(crate) fn cidr(self) -> String {
+        self.0.to_string()
+    }
+
     pub(crate) fn matches_vpn_subnet(self, subnet: ipnet::Ipv4Net) -> bool {
         self.0 == IpNet::V4(subnet)
     }

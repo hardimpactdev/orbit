@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::net::valid_domain;
 
 /// TTL of every answer (`PrivateDnsAnswerExpiry`).
-pub const TTL: u32 = 30;
+pub const TTL: u32 = orbit_proto::cluster::DNS_TTL;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Zone {

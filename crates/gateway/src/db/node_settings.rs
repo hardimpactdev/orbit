@@ -37,6 +37,15 @@ pub async fn set_wireguard_address(node: &str, address: &str) -> Result<()> {
     realtime::updated(Record::Node(node)).await
 }
 
+pub async fn set_lan_ip(node: &str, address: Option<&str>) -> Result<()> {
+    sql("UPDATE nodes SET lan_ip = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(address)
+        .statement()
+        .await?;
+    realtime::updated(Record::Node(node)).await
+}
+
 pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> Result<()> {
     let raw = serde_json::to_string(settings)
         .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;

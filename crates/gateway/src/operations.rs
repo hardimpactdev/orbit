@@ -4,6 +4,7 @@
 pub mod attach;
 pub mod auto_deploy;
 pub(crate) mod cancel;
+pub mod clusters;
 pub mod conn;
 pub mod converge;
 pub mod deployments;
@@ -119,6 +120,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::TOOL_UPDATE
         | action::TOOL_REMOVE
         | action::TOOL_APT_REPOSITORY_ADD
+        | action::CLUSTER_ROUTER_PREPARE
         | action::VPN_CONVERGE
         | action::NODE_WIREGUARD_CONVERGE => ROLE_ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY

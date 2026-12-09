@@ -8,6 +8,7 @@ mod action_error;
 pub use action_error::{ACTION_FAILED, ActionError};
 
 pub mod apt_repository;
+pub mod cluster;
 mod development_mail;
 pub mod docker;
 pub use development_mail::DevelopmentMail;
@@ -325,6 +326,12 @@ pub mod action {
     /// container's FrankenPHP, which proxies `/__orbit/vite` to the dev server itself.
     pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
     pub const ROUTE_CADDY_CHANGE: &str = "route.caddy_change";
+    /// Installs managed Caddy on a candidate and applies its sealed Fleet PKI.
+    pub const CLUSTER_ROUTER_PREPARE: &str = "cluster.router_prepare";
+    /// Applies Cluster routing and source rules to managed Caddy.
+    pub const CLUSTER_CADDY_CONFIGURE: &str = "cluster.caddy_configure";
+    /// Checks the candidate's and the members' HTTPS listeners under the Fleet Root CA.
+    pub const CLUSTER_ROUTER_PROBE: &str = "cluster.router_probe";
     /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
     /// Params `{"driver", "slug", ...}`. Creates a database and its owner (SQL) or ACL user (Valkey).
@@ -520,6 +527,9 @@ pub mod action {
         NODE_SETUP,
         NODE_CONVERGE,
         PKI_RENEW,
+        CLUSTER_ROUTER_PREPARE,
+        CLUSTER_CADDY_CONFIGURE,
+        CLUSTER_ROUTER_PROBE,
         ROUTE_CADDY_CONVERGE,
         DATABASE_SERVER_CREATE,
         DATABASE_CREATE,

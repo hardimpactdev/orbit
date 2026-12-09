@@ -87,6 +87,83 @@ pub fn change(ctx: &Context, p: &Value) -> Result<Value, String> {
     Ok(answer(applied, &ids))
 }
 
+/// Saves a Cluster's routing and source rules alongside the node's ordinary Routes.
+pub fn configure_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
+    let config: orbit_proto::cluster::Configure = params(p)?;
+    let caddy = caddy::node(&ctx.roles);
+    let applied = caddy::block_on(caddy.configure_cluster(config))??;
+    Ok(json!({"applied": applied}))
+}
+
+/// Verifies each listener using only the installed Fleet Root CA and the requested SNI.
+pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
+    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    use std::sync::Arc;
+    use tokio_rustls::TlsConnector;
+
+    let orbit_proto::cluster::Probes { probes } = params(p)?;
+    let settings = ctx.roles.effective();
+    let pki = settings
+        .pki
+        .ok_or("pki.no_caddy: no Fleet Root CA on the Router")?;
+    let root = CertificateDer::from_pem_slice(pki.root.as_bytes())
+        .map_err(|_| "pki.certificate_invalid: invalid Fleet Root CA")?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(root)
+        .map_err(|_| "pki.certificate_invalid: invalid Fleet Root CA")?;
+    #[expect(
+        deprecated,
+        reason = "Use the same ring provider as the agent's database clients"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "pki.certificate_invalid: cannot configure TLS")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let client = TlsConnector::from(Arc::new(config));
+    caddy::block_on(async {
+        let count = probes.len();
+        let checks = futures::stream::iter(probes)
+            .map(|probe| {
+                let client = &client;
+                async move {
+                    let name = ServerName::try_from(probe.domain.clone())
+                        .map_err(|_| "route.input_invalid: invalid probe name")?;
+                    tokio::time::timeout(Duration::from_secs(8), async {
+                        let stream = tokio::net::TcpStream::connect(&probe.address).await?;
+                        let source = stream.local_addr()?.ip().to_canonical();
+                    if !probe.allowed_sources.is_empty() && !probe.allowed_sources.contains(&source) {
+                        return Err(std::io::Error::other(format!("the Router uses {source}, which is outside its recorded LAN and WireGuard addresses")));
+                    }
+                    client.connect(name, stream).await?;
+                        Ok::<_, std::io::Error>(())
+                    })
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "route.probe_failed: {} at {} timed out",
+                            probe.domain, probe.address
+                        )
+                    })?
+                    .map_err(|e| {
+                        format!(
+                            "route.probe_failed: {} at {}: {e}",
+                            probe.domain, probe.address
+                        )
+                    })
+                }
+            })
+            .buffer_unordered(16);
+        tokio::pin!(checks);
+        while let Some(result) = checks.next().await {
+            result?;
+        }
+        Ok(json!({"probed": count}))
+    })?
+}
+
 fn ingress_client() -> Result<reqwest::Client, String> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // Another thread may install the same process-wide provider first.

@@ -619,30 +619,7 @@ pub(crate) async fn refresh_after_commit() -> db::Result<()> {
     .await
 }
 
-/// Synchronous hook used after the candidate Router serves its sites, before the DNS grace period.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Cluster Router Operation calls this hook when it lands"
-    )
-)]
-pub(crate) async fn cluster_dns_switch(
-    state: &AppState,
-    answer: &zone::ClusterAnswer,
-) -> JobResult {
-    if answer
-        .tld
-        .iter()
-        .chain(&answer.names)
-        .any(|n| !zone::valid_name(n))
-    {
-        return Err(JobError::coded(
-            "cluster.dns_invalid",
-            "The Cluster has an invalid DNS name.",
-        ));
-    }
-    let _claim = claim(state).await;
+pub(crate) async fn cluster_dns_ready() -> Result<(), JobError> {
     if hub()
         .await
         .map_err(db_err)?
@@ -653,6 +630,27 @@ pub(crate) async fn cluster_dns_switch(
             "Converge the VPN before switching Cluster DNS.",
         ));
     }
+    Ok(())
+}
+
+/// Synchronous hook used after the candidate Router serves its sites, before the DNS grace period.
+pub(crate) async fn cluster_dns_switch(
+    state: &AppState,
+    answer: &zone::ClusterAnswer,
+) -> JobResult {
+    if answer
+        .tld
+        .iter()
+        .chain(&answer.names)
+        .any(|n| !zone::valid_name(n.strip_prefix("*.").unwrap_or(n)))
+    {
+        return Err(JobError::coded(
+            "cluster.dns_invalid",
+            "The Cluster has an invalid DNS name.",
+        ));
+    }
+    let _claim = claim(state).await;
+    cluster_dns_ready().await?;
     store::set_cluster_answer(answer, Utc::now())
         .await
         .map_err(db_err)?;
@@ -660,15 +658,9 @@ pub(crate) async fn cluster_dns_switch(
 }
 
 /// Synchronous hook used to restore member answers before withdrawing a Cluster Router.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Cluster Router Operation calls this hook when it lands"
-    )
-)]
 pub(crate) async fn cluster_dns_withdraw(state: &AppState, cluster: i64) -> JobResult {
     let _claim = claim(state).await;
+    cluster_dns_ready().await?;
     store::delete_cluster_answer(cluster)
         .await
         .map_err(db_err)?;

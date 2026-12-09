@@ -279,6 +279,32 @@ async fn ensure_ingress_free(node: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// Keep the Router's private hostname and member set consistent with the Cluster record.
+pub(crate) async fn guard_private_routing(state: &AppState, node: &str) -> ApiResult<()> {
+    if let Some(cluster) = db::clusters::for_member(node).await? {
+        if state
+            .locks
+            .held(&Key::new(ResourceKind::Cluster, cluster.id.to_string()))
+            || cluster
+                .router_status
+                .as_deref()
+                .is_some_and(|status| status != "active")
+        {
+            return Err(ApiError::conflict(
+                "cluster.router_busy",
+                "The Cluster is changing.",
+            ));
+        }
+        if cluster.state == db::clusters::State::Active {
+            return Err(ApiError::conflict(
+                "route.router_required",
+                "Deactivate the Cluster before changing which private hostnames its members serve.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn route_key(id: i64) -> Key {
     Key::new(ResourceKind::Route, id.to_string())
 }
@@ -486,6 +512,9 @@ async fn create_operation(state: &AppState, body: CreateBody) -> ApiResult<db::O
     serving_node(state, &new.node).await?;
     let (id, op) = super::transaction(async || {
         ensure_ingress_free(&new.node).await?;
+        if new.publication == "private" {
+            guard_private_routing(state, &new.node).await?;
+        }
         if let Some(instance) = new.instance_id {
             ensure_instances_free(&[instance]).await?;
             let target = rdb::instance_target(instance)
@@ -649,6 +678,9 @@ async fn destroy_operation(
             ));
         }
         assert_detachable(&route).await?;
+        if route.publication == "private" && route.status == "active" {
+            guard_private_routing(state, &route.node).await?;
+        }
         ensure_ingress_free(&route.node).await?;
         ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
@@ -801,6 +833,11 @@ pub(crate) async fn start_update(
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
         assert_user_managed(&route)?;
         require_active(&route)?;
+        if (route.publication == "private" || publication == "private")
+            && (route.domain != domain || route.publication != publication)
+        {
+            guard_private_routing(state, &route.node).await?;
+        }
         ensure_ingress_free(&route.node).await?;
         ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;

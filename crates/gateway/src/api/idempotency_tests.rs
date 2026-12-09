@@ -917,6 +917,7 @@ fn openapi_and_middleware_cover_every_operation_starting_endpoint() {
         assert!(
             ENDPOINTS
                 .iter()
+                .chain(super::idempotency::CLUSTER_ENDPOINTS)
                 .any(|e| e.method == method && e.path == path),
             "api::idempotency::ENDPOINTS is missing {method} {path}"
         );

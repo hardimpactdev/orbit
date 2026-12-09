@@ -45,12 +45,14 @@ async-trait = "0.1"
 http-body-util = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 orbit-incus = { path = "../incus", features = ["test-util"] }
 tempfile.workspace = true
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 
 # The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]

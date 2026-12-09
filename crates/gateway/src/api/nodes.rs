@@ -73,6 +73,7 @@ pub(super) fn view(
         "platform": n.platform,
         "wireguard_public_key": n.wireguard_public_key,
         "wireguard_ip": n.wireguard_ip,
+        "lan_ip": n.lan_ip,
         "settings": n.settings,
     });
     if detail {

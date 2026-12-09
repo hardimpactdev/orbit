@@ -126,7 +126,10 @@ pub enum Handler {
     },
     ReverseProxy(Box<ReverseProxy>),
     StaticResponse {
-        status_code: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status_code: Option<u16>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        abort: bool,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,6 +145,18 @@ pub struct ReverseProxy {
     pub transport: Option<Transport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flush_interval: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<ProxyHeaders>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProxyHeaders {
+    pub request: HeaderOperations,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeaderOperations {
+    pub set: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +176,8 @@ pub struct Transport {
     pub response_header_timeout: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<TransportTls>,
+    #[serde(rename = "keep_alive", skip_serializing_if = "Option::is_none")]
+    pub keep_alive: Option<KeepAlive>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -168,9 +185,25 @@ pub struct NetworkProxy {
     pub from: String,
 }
 
-/// TLS to the upstream, with the system's trust.
+/// TLS to the upstream, using the system trust store or the configured CA pool.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TransportTls {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca: Option<FileCaPool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TransportTls {}
+pub struct FileCaPool {
+    pub provider: String,
+    pub pem_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeepAlive {
+    pub enabled: bool,
+}
 
 /// The TLS app's managed certificates and their issuers.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -189,6 +222,8 @@ pub struct Policy {
     pub subjects: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub issuers: Vec<Issuer>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_demand: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

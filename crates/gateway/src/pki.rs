@@ -268,7 +268,10 @@ pub fn issue(
         KeyUsagePurpose::DigitalSignature,
     ];
     params.name_constraints = Some(NameConstraints {
-        permitted_subtrees: vec![GeneralSubtree::DnsName(domain.to_owned())],
+        permitted_subtrees: domain
+            .split(',')
+            .map(|name| GeneralSubtree::DnsName(name.to_owned()))
+            .collect(),
         excluded_subtrees: Vec::new(),
     });
     params.use_authority_key_identifier_extension = true;
@@ -393,7 +396,33 @@ pub async fn summary() -> Result<Option<Summary>, Error> {
 
 /// The PKI `node` gets in `role.add` and `node.converge`: the root and the node's intermediate for names under `domain`.
 /// Issues the intermediate when the node has none or [`current`] says it no longer serves.
+/// The fleet suffix plus the names this node can serve as a Cluster member or Router.
+async fn node_domains(node: &str, domain: &str) -> Result<String, Error> {
+    let Some(cluster) = db::clusters::for_member(node).await.map_err(failed)? else {
+        return Ok(domain.to_owned());
+    };
+    let mut names = std::collections::BTreeSet::from([domain.to_owned()]);
+    names.extend(cluster.tld);
+    for (name, _) in db::clusters::private_routes(cluster.id)
+        .await
+        .map_err(failed)?
+    {
+        let name = name.strip_prefix("*.").unwrap_or(&name);
+        if !names.iter().any(|suffix| {
+            name == suffix
+                || name
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        }) {
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names.into_iter().collect::<Vec<_>>().join(","))
+}
+
 pub async fn for_node(node: &str, domain: &str) -> Result<NodePki, Error> {
+    let domain = node_domains(node, domain).await?;
+    let domain = domain.as_str();
     let root = root().await?;
     let root_sha256 = sha256_der(&der_of(&root.certificate)?);
     let now = Utc::now();
@@ -459,13 +488,16 @@ pub async fn renewal(node: &str, domain: &str, now: DateTime<Utc>) -> Result<Ren
         return Ok(Renewal::NotDue);
     };
     let root = root().await?;
-    if stored.root_sha256 != sha256_der(&der_of(&root.certificate)?) || stored.domain != domain {
+    if stored.root_sha256 != sha256_der(&der_of(&root.certificate)?)
+        || !stored.domain.split(',').any(|name| name == domain)
+    {
         return Ok(Renewal::Moved);
     }
     if renew_at(stored.not_after) > now {
         return Ok(Renewal::NotDue);
     }
-    let (pki, record) = fresh(&root, node, domain, now).await?;
+    let names = node_domains(node, domain).await?;
+    let (pki, record) = fresh(&root, node, &names, now).await?;
     Ok(Renewal::Due(pki, Box::new(record)))
 }
 
