@@ -7,9 +7,7 @@
 //! the same start (a unit's main process start and restart count, a container's start time), and then its own health
 //! check, when it has one, passes within its timeout.
 //!
-//! Ported from Orbit's `swamp/ansible/operation-process-upgrade.yml` (ADR 0273, hardimpactdev/orbit `main`): its
-//! `restart`, `verify` and `rollback` phases and `tasks/process-upgrade-verify.yml` (active, and still active with the
-//! same `NRestarts` after the wait). The switch itself (a link, a package, a container) stays with its owner.
+//! The restart, verify and rollback phases follow Orbit ADR 0273. The owner switches the link, package or container.
 
 use std::time::Duration;
 

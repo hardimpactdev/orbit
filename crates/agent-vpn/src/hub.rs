@@ -1,6 +1,5 @@
 //! The WireGuard hub on the node with the `vpn` role. Port of the old agent's `wireguard.project-hub`
-//! (`apps/agent/src/commands/wireguard.rs`) and the hub steps of Orbit's Swamp converge
-//! (`swamp/ansible/tasks/node-converge-hub*.yml`), with the hub file rendered as `WireGuardServerConfigRenderer` does.
+//! (`apps/agent/src/commands/wireguard.rs`). The hub file follows `WireGuardServerConfigRenderer`.
 //!
 //! The Gateway sends the whole peer list. The agent keeps its own private key, writes the persisted configuration
 //! (every peer, so a reboot brings them back), keeps IPv4 forwarding on, and changes the running interface with

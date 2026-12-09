@@ -1,11 +1,10 @@
 //! The `apt` Tool Manager: one Debian package of a Tool, its candidate version, its write and its removal, and the
 //! preference file of the apt repository it comes from.
 //!
-//! Ported from Orbit's Swamp tool programs (`swamp/extensions/behaviors/operations/tools/{native,write,remove}.ts` on
-//! hardimpactdev/orbit `main`): the fixed `apt-get`, `apt-cache` and `dpkg` argument lists, the decision before any write
-//! (`before`), the candidate read from `apt-cache policy` or `madison`, the removal plan that may remove only the package,
-//! and the repository preferences (priority 990 for owned packages, 1 for every other package of its origins). The package
-//! write and removal call [`orbit_host::package_ensure`], ported from the old executor's `package.ensure`.
+//! The manager uses fixed arguments for `apt-get`, `apt-cache` and `dpkg`. It reads the candidate from
+//! `apt-cache policy` or `madison` and decides what to change before writing. Repository preferences give owned
+//! packages priority 990 and other packages from those origins priority 1. Writes and removals call
+//! [`orbit_host::package_ensure`].
 
 use std::path::PathBuf;
 

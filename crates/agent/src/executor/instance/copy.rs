@@ -6,8 +6,6 @@
 //!
 //! The seed can also hold the default's Conn Server state, with the sessions that server issued. They go too,
 //! so the copy holds only what its own create gives it.
-//!
-//! Ported from Orbit's `swamp/ansible/tasks/instance-container-phase.yml` ("Prepare the copy before its first start").
 
 use std::time::{Duration, Instant};
 

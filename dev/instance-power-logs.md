@@ -1,6 +1,6 @@
 # Slice 5 agent work: sleep, wake, transfer and logs (contracts for the Gateway)
 
-The agent side is built and proven; the Gateway endpoints come after the laravel-rust move (`dev/laravel-rust-move.md`). Every action below is a normal `ActionRequest` on `<prefix>.agent.<node>.action` (`{id, kind, params}`) and answers an `ActionResult` (`{id, ok, output, error}`). Errors are strings; a stable code, when there is one, starts the string (`instance.container_stopped: ...`).
+Every action below is a normal `ActionRequest` on `<prefix>.agent.<node>.action` (`{id, kind, params}`) and answers an `ActionResult` (`{id, ok, output, error}`). Errors are strings; a stable code, when there is one, starts the string (`instance.container_stopped: ...`).
 
 ## Sleep and wake
 

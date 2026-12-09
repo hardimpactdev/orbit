@@ -92,7 +92,7 @@ impl AgentBinary {
 }
 
 impl Settings {
-    /// The system user the agent's Swamp bootstrap creates; it owns role processes.
+    /// The default user for node Processes. With default settings, the Gateway's SSH `node:add` bootstrap creates it.
     pub fn user(&self) -> &str {
         &self.prefix
     }

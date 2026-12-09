@@ -4,13 +4,13 @@
 //!
 //! - The mail path is Orbit's two loopback socket proxies (`DevelopmentMail::units`): `<prefix>-mail-1025.socket` and
 //!   `<prefix>-mail-2525.socket` listen on the container's `127.0.0.1`, and their `systemd-socket-proxyd` services
-//!   forward to Mailpit's SMTP on the bridge's own address. [`proxy`] is `swamp/ansible/instance_mail.py`: it reads
-//!   first and refuses a unit Orbit did not write (`mail_unit_conflict`) or a port another program holds
+//!   forward to Mailpit's SMTP on the bridge's own address. [`proxy`] refuses a unit Orbit did not write
+//!   (`mail_unit_conflict`) or a port another program holds
 //!   (`mail_port_in_use`), records the units it must activate before it writes one (so a run cut short activates them
 //!   next time), then writes, reloads, restarts the changed services and enables or starts the sockets.
-//! - The mailer line is `swamp/ansible/instance_mail_line.py`: only the one exact stock line `MAIL_MAILER=log` (bare,
-//!   double- or single-quoted) becomes `smtp`; any other mailer, a second `MAIL_MAILER`, or a line above it that Orbit
-//!   cannot read for certain leaves the file as written ([`mailer_line`]).
+//! - The mailer rule changes only the exact stock line `MAIL_MAILER=log` (bare, double- or single-quoted) to `smtp`.
+//!   Any other mailer, a second `MAIL_MAILER`, or an ambiguous preceding line leaves the file as written
+//!   ([`mailer_line`]).
 //!
 //! Left out: Orbit's staged `.env` publication that also kept ACLs and xattrs (the file is written through Incus with
 //! its owner and mode, as `instance.connection_environment` writes it). Incus NIC guard ACLs and Orbit's netlink
@@ -858,8 +858,6 @@ mod tests {
         assert_eq!(prefix_guard_line(&[b"A=1", b"B=x\ry"]), Some(2));
         assert_eq!(prefix_guard_line(&[b"A=two words"]), Some(1));
     }
-
-    // The cases of Orbit's `swamp/tests/ansible_instance_mail_line_test.py` (`feat/gateway-rust-migration`).
 
     fn left(lines: &[usize], guard: Option<usize>) -> Value {
         let mut v = json!({"status": "left_as_written", "lines": lines});

@@ -11,7 +11,7 @@ Orbit sources read:
 - `docs/cli/instance/container/create-default.mmd` (the chart copied here)
 - `docs/cli/instance/container/create-engine.mmd`, `docs/reference/gateway-engine.md#instancecreate` (how a Swamp create
   became small orders)
-- `swamp/ansible/tasks/instance-container-phase.yml` (phases `container`, `workspace`, `processes`, `php_index`, `seed`)
+- The original `instance-container-phase.yml` playbook (phases `container`, `workspace`, `processes`, `php_index`, `seed`)
 - `apps/agent/crates/executor-core/src/action.rs` and `docs/reference/executor.md` on main (the primitives named below)
 - `/Users/nckrtl/apps/orbit-omega-panel-old/charts/target/instance/create.mmd` (target shape: orders over NATS, receipts
   per phase, HTTP/MCP caller)

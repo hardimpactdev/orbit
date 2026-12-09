@@ -1,15 +1,13 @@
 //! Signed apt repositories of Tools: publish one (`tool.apt_repository_add`, and each one a `tool.converge` names) and
 //! remove one (`tool.apt_repository_remove`).
 //!
-//! Ported from Orbit's `swamp/ansible/tasks/node-converge-tool-repository.yml` and the removal in
-//! `node-converge-tools.yml` (hardimpactdev/orbit `main`). The publication reads and verifies the signing key before it
-//! writes anything, so a key that fails to fetch or verify leaves the preference, keyring and source as they were. It
-//! then holds the repository's preference to the packages Orbit owns, writes the keyring and the `.sources` file, and
-//! reads the repository's package index. The key is downloaded in-process and apt logins are stored in a root-only
-//! `auth.conf.d` file. A downloaded keyring
-//! may hold more primary keys than the recorded one (a vendor publishes the next key next to the current one), and only
-//! the recorded key is exported into the keyring apt trusts; and `Architectures` is written only when the Gateway names
-//! them, so apt uses the node's own architecture otherwise.
+//! Publication verifies the signing key before writing. A failed fetch or verification leaves the preference,
+//! keyring and source as they were. Publication limits the preference to the packages Orbit owns, writes the keyring
+//! and the `.sources` file, and reads the repository's package index. It downloads the key in-process and stores
+//! apt logins in a root-only `auth.conf.d` file. A downloaded keyring may hold more primary keys than the recorded one
+//! when a vendor publishes the next key alongside the current one. The agent exports only the recorded key into the
+//! keyring apt trusts. The agent sets `Architectures` from the Gateway's list when present. Otherwise apt uses the
+//! node's architecture.
 
 use std::fs;
 use std::io::Read as _;
