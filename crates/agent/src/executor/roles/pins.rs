@@ -51,10 +51,10 @@ pub const VP_CLI: Artifact = Artifact {
 
 /// The Conn Server every development Instance runs: its release archive holds `conn-server-<version>-linux-x64/` with the
 /// `conn-server` binary and the `sdk-host` it runs Claude's Agent SDK with.
-pub const CONN_SERVER_VERSION: &str = "0.7.2";
+pub const CONN_SERVER_VERSION: &str = "0.7.3";
 pub const CONN_SERVER: Artifact = Artifact {
-    url: "https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.2/conn-server-0.7.2-linux-x64.tar.gz",
-    sha256: "4e6861f8d0da90e5795b207f5c3cc9daef6881752cf9d97e50b02cf2d68118ab",
+    url: "https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.3/conn-server-0.7.3-linux-x64.tar.gz",
+    sha256: "9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08",
 };
 
 pub const REVERB_IMAGE: &str = "ghcr.io/hardimpactdev/orbit-reverb@sha256:74a33f0b4f0a48a54dfbaaabb83887f6646963a25b98dda42de10a0503f7e05b";
