@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use orbit_agent_database::server as database_server;
-use orbit_host::{FileEnsure, ManagerEnsure, NodeSystem, Owner, UnitEnsure, UnitState};
+use orbit_host::{FileEnsure, ManagerEnsure, NodeSystem, Owner, System, UnitEnsure, UnitState};
 use orbit_proto::ActionError;
 use serde_json::{Value, json};
 
@@ -275,7 +275,7 @@ impl Run {
                 Ok(changed)
             }
             Step::Caddy(change) => change.apply(&self.changed),
-            Step::RemoveUnit { unit } => self.remove_unit(unit),
+            Step::RemoveUnit { unit } => self.remove_unit(&NodeSystem::new(), unit),
             Step::Remove { path } => {
                 let changed = ensure(FileEnsure::Absent {
                     path: path.clone(),
@@ -289,13 +289,11 @@ impl Run {
                 }
                 Ok(changed)
             }
-            Step::RemoveUser { name } => {
-                if !exists_user(name) {
-                    return Ok(false);
-                }
-                command(&["userdel", name])?;
-                Ok(true)
-            }
+            Step::RemoveUser { name } => match crate::executor::accounts::user(name) {
+                Ok(Some(user)) => remove_user(&NodeSystem::new(), name, user.uid).map(|()| true),
+                Ok(None) => Ok(false),
+                Err(error) => Err(format!("read user {name}: {error}")),
+            },
         };
         result.map_err(ActionError::from)
     }
@@ -405,13 +403,10 @@ impl Run {
         }
     }
 
-    fn remove_unit(&mut self, unit: &str) -> Result<bool, String> {
+    fn remove_unit(&mut self, system: &impl System, unit: &str) -> Result<bool, String> {
         let path = format!("/etc/systemd/system/{unit}");
-        if !Path::new(&path).exists() {
-            return Ok(false);
-        }
-        orbit_host::unit_ensure(
-            &orbit_host::NodeSystem::new(),
+        let stopped = orbit_host::unit_ensure(
+            system,
             &UnitEnsure {
                 unit: unit.into(),
                 enabled: false,
@@ -419,12 +414,20 @@ impl Run {
                 budget_ms: 60_000,
             },
         )
+        .map_err(host_error)?
+        .changed();
+        if !system.path(&path).exists() {
+            return Ok(stopped);
+        }
+        orbit_host::file_ensure(
+            system,
+            FileEnsure::Absent {
+                path,
+                recursive: false,
+            },
+        )
         .map_err(host_error)?;
-        ensure(FileEnsure::Absent {
-            path,
-            recursive: false,
-        })?;
-        manager()?;
+        reload_manager(system)?;
         Ok(true)
     }
 }
@@ -599,12 +602,13 @@ pub(super) fn sysctl_live(key: &str) -> Option<String> {
 
 /// systemd has loaded the unit files on disk (`daemon-reload` once when a unit needs it).
 pub(super) fn manager() -> Result<(), String> {
-    orbit_host::manager_ensure(
-        &orbit_host::NodeSystem::new(),
-        &ManagerEnsure { budget_ms: 60_000 },
-    )
-    .map(drop)
-    .map_err(host_error)
+    reload_manager(&NodeSystem::new())
+}
+
+fn reload_manager(system: &impl System) -> Result<(), String> {
+    orbit_host::manager_ensure(system, &ManagerEnsure { budget_ms: 60_000 })
+        .map(drop)
+        .map_err(host_error)
 }
 
 fn exists_user(name: &str) -> bool {
@@ -627,6 +631,25 @@ fn user(name: &str, home: &str) -> Result<bool, String> {
         name,
     ])?;
     Ok(true)
+}
+
+fn remove_user(system: &impl System, name: &str, uid: u32) -> Result<(), String> {
+    let uid = uid.to_string();
+    let wait = system.exec(10, &["pidwait", "--uid", &uid].map(str::to_owned), None)?;
+    if !matches!(wait.code, Some(0 | 1 | 124)) {
+        return Err(format!("pidwait failed with status {:?}", wait.code));
+    }
+    // pidwait waits on its initial snapshot. Check for processes still present before deletion.
+    let check = system.exec(5, &["pgrep", "--uid", &uid].map(str::to_owned), None)?;
+    match check.code {
+        Some(1) => {}
+        Some(0) => return Err(format!("processes still running as {name}")),
+        code => return Err(format!("pgrep failed with status {code:?}")),
+    }
+    system
+        .change(60, &["userdel".into(), "--".into(), name.into()])
+        .map(drop)
+        .map_err(|stderr| format!("userdel: {}", orbit_redact::redact_tail(&stderr, 5)))
 }
 
 /// Writes `content` with its owner and mode when any of them differs. `check` runs first on a staged copy beside the
@@ -815,6 +838,92 @@ fn command_result(program: &str, out: Output) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    struct RemovalHost<'a> {
+        root: &'a Path,
+        replies: RefCell<VecDeque<(&'static str, i32, &'static str)>>,
+    }
+
+    impl RemovalHost<'_> {
+        fn answer(&self, command: &str) -> orbit_host::Exit {
+            let (expected, code, stdout) = self.replies.borrow_mut().pop_front().unwrap();
+            assert_eq!(command, expected);
+            orbit_host::Exit {
+                code: Some(code),
+                stdout: stdout.as_bytes().to_vec(),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl System for RemovalHost<'_> {
+        fn root(&self) -> &Path {
+            self.root
+        }
+
+        fn change(&self, _: u32, argv: &[String]) -> Result<String, String> {
+            assert_eq!(argv, ["userdel", "--", "orbit-test"]);
+            Ok(self.answer(&argv[0]).stdout())
+        }
+
+        fn run_clean(&self, _: Duration, argv: &[String]) -> Result<String, String> {
+            Err(format!("unexpected command {argv:?}"))
+        }
+
+        fn run_for(&self, _: Duration, argv: &[String]) -> Result<orbit_host::Exit, String> {
+            assert_eq!(argv.last().map(String::as_str), Some("orbit-test.service"));
+            Ok(self.answer(&argv[1]))
+        }
+
+        fn exec(
+            &self,
+            secs: u32,
+            argv: &[String],
+            _: Option<&[u8]>,
+        ) -> Result<orbit_host::Exit, String> {
+            assert!(secs > 0);
+            assert_eq!(argv[1..], ["--uid", "1234"]);
+            Ok(self.answer(&argv[0]))
+        }
+    }
+
+    #[test]
+    fn remove_unit_stops_a_loaded_service_without_its_unit_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = RemovalHost {
+            root: dir.path(),
+            replies: RefCell::new(VecDeque::from([
+                ("show", 0, "LoadState=loaded\nActiveState=active\n"),
+                ("stop", 0, ""),
+                ("show", 0, "LoadState=not-found\nActiveState=inactive\n"),
+            ])),
+        };
+        assert_eq!(
+            Run::default().remove_unit(&system, "orbit-test.service"),
+            Ok(true)
+        );
+        assert!(system.replies.borrow().is_empty());
+    }
+
+    #[test]
+    fn remove_user_deletes_only_after_its_processes_exit() {
+        for remaining in [true, false] {
+            let replies = if remaining {
+                VecDeque::from([("pidwait", 124, ""), ("pgrep", 0, "42\n")])
+            } else {
+                VecDeque::from([("pidwait", 0, ""), ("pgrep", 1, ""), ("userdel", 0, "")])
+            };
+            let system = RemovalHost {
+                root: Path::new("/"),
+                replies: RefCell::new(replies),
+            };
+            let result = remove_user(&system, "orbit-test", 1234);
+            assert_eq!(result.is_err(), remaining, "{result:?}");
+            assert!(system.replies.borrow().is_empty());
+        }
+    }
 
     #[test]
     fn prerequisite_install_refuses_removals_in_the_apt_plan() {
