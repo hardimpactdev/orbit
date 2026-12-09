@@ -48,6 +48,26 @@ pub async fn database_credentials_changed(targets: &[DatabaseCredentialTarget]) 
     }
 }
 
+/// Reconciles runtime state of enabled extensions after node roles change.
+pub async fn reconcile_enabled_runtimes() {
+    let enabled = match crate::db::extensions::enabled().await {
+        Ok(enabled) => enabled,
+        Err(_) => {
+            tracing::warn!("could not read enabled extensions for runtime reconciliation");
+            return;
+        }
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.reconcile_runtime().await {
+            tracing::warn!(
+                extension = extension.slug(),
+                code = error.code,
+                "extension runtime could not be reconciled"
+            );
+        }
+    }
+}
+
 /// The refusal of a disabled extension's route or MCP tool.
 pub fn disabled(slug: &str) -> crate::api::ApiError {
     crate::api::ApiError::conflict(

@@ -279,6 +279,9 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
     db::set_role(node, role, status, Utc::now())
         .await
         .map_err(db_err)?;
+    if outcome.is_ok() && role == "app-dev" {
+        orbit_gateway_core::extensions::reconcile_enabled_runtimes().await;
+    }
     outcome
 }
 

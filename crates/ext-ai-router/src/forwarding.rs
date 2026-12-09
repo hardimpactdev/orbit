@@ -180,8 +180,8 @@ impl GuardResponder {
             let _ = worker.stop.send(());
             let _ = worker.done.await;
         }
-        // Subscribe first on enable and unsubscribe first on disable. Agents query the
-        // current state after this notification and again when their NATS connection returns.
+        // Subscribe first on enable and unsubscribe first on disable. Only app-dev agents
+        // query or receive activation replies; non-app-dev nodes ignore this notification.
         nats.publish(
             orbit_ai_forwarder::activation_changed(host.subject_prefix()),
             Bytes::new(),
@@ -313,14 +313,14 @@ async fn answer(
     let Some((node, reply)) = node_reply(&request) else {
         return Ok(());
     };
+    if !host
+        .node(node)
+        .await?
+        .is_some_and(|node| node.roles.iter().any(|role| role == "app-dev"))
+    {
+        return Ok(());
+    }
     let payload = if let Some(store) = store {
-        if !host
-            .node(node)
-            .await?
-            .is_some_and(|node| node.roles.iter().any(|role| role == "app-dev"))
-        {
-            return Ok(());
-        }
         let guards = store
             .snapshot(node)
             .await
@@ -332,8 +332,6 @@ async fn answer(
         .map_err(|_| guard_unavailable())?
         .into()
     } else {
-        // The activation reply carries no policy or credentials. All managed nodes can
-        // discover it so adding app-dev uses the current desired state on its first install.
         Bytes::new()
     };
     nats.publish(reply, payload)

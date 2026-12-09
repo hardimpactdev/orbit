@@ -25,6 +25,7 @@ use super::*;
 use crate::{api::tests::GatewayRequests as _, db, nats_auth::tests::Live};
 
 const NODE: &str = "model-node";
+const PROD_NODE: &str = "prod-node";
 const KEY: &str = "fixture-cliproxy-client";
 const GROK: &str = "grok-build";
 const OTHER: &str = "other-model";
@@ -78,7 +79,8 @@ async fn expect_operation(app: &laravel::Application, operation: &Value, kind: &
 #[tokio::test]
 async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
     let key = nkeys::KeyPair::new_user();
-    let Some(live) = Live::start(&[(NODE, &key)]).await else {
+    let prod_key = nkeys::KeyPair::new_user();
+    let Some(live) = Live::start(&[(NODE, &key), (PROD_NODE, &prod_key)]).await else {
         return;
     };
     // The test auth callout expects omega, and the HTTP relay checks the application's prefix.
@@ -107,6 +109,11 @@ async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
         db::set_nats_key(NODE, &key.public_key()).await.unwrap();
         crate::presence::test_seen(NODE, "0.1.0", now).await.unwrap();
         db::record_seal_key(NODE, &state.bus.agent().unwrap().seal_key(NODE)).await.unwrap();
+        db::insert_node(PROD_NODE, "10.44.0.43", &["app-prod".into()], now).await.unwrap();
+        db::access::set_address(PROD_NODE, Some("10.44.0.43")).await.unwrap();
+        db::set_role(PROD_NODE, "app-prod", "active", now).await.unwrap();
+        db::set_nats_key(PROD_NODE, &prod_key.public_key()).await.unwrap();
+        crate::presence::test_seen(PROD_NODE, "0.1.0", now).await.unwrap();
         let instance_id = orbit_gateway_test_support::instance_on(NODE, "task-guard", "laravel-app", "active").await;
         let container = format!("instance-{instance_id}");
 
@@ -154,6 +161,20 @@ async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
         crate::api::extensions::enable("ai-router").await.unwrap();
         timeout(LIMIT, updates.next()).await.unwrap().unwrap();
         config_client.request(activation_subject(prefix, NODE), Bytes::new()).await.unwrap();
+        let prod_client = async_nats::ConnectOptions::with_nkey(prod_key.seed().unwrap())
+            .custom_inbox_prefix(orbit_proto::subject::inbox(PROD_NODE))
+            .connect(&live.url).await.unwrap();
+        for topic in [
+            activation_subject(prefix, PROD_NODE),
+            snapshot_subject(prefix, PROD_NODE),
+        ] {
+            assert!(
+                timeout(Duration::from_millis(400), prod_client.request(topic, Bytes::new()))
+                    .await
+                    .is_err(),
+                "non-app-dev node must not receive AI Router activation or guard snapshots"
+            );
+        }
 
         let mut requested = live.gateway.subscribe(snapshot_subject(prefix, NODE)).await.unwrap();
         live.gateway.flush().await.unwrap();

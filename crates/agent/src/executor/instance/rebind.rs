@@ -11,7 +11,14 @@ use super::{AGENT_UID, bridge_gateway, incus, mail};
 use crate::{credentials, executor::Context};
 
 pub(super) fn sync_model_env(ctx: &Context, project: &str, name: &str) -> Result<bool, String> {
-    let config = if super::super::roles::ai_forwarder::enabled(&ctx.roles) {
+    let s = ctx.roles.effective();
+    if !super::super::role::installed_roles(&s.role_marks())
+        .iter()
+        .any(|role| role == "app-dev")
+    {
+        return Ok(false);
+    }
+    let config = if super::super::roles::ai_forwarder::enabled(&s) {
         let seed =
             credentials::nats_seed(&ctx.nats_credentials).map_err(|error| error.to_string())?;
         let gateway = bridge_gateway(&ctx.roles)?

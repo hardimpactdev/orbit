@@ -67,39 +67,56 @@ pub(crate) async fn watch_activation(
     let topic = activation_subject(&ctx.subject_prefix, &ctx.node);
     loop {
         connected.wait_for(|(_, online)| *online).await?;
-        let sync = async {
-            client.flush().await?;
-            client
-                .request(topic.clone(), Default::default())
-                .await
-                .map_or_else(
-                    |error| {
-                        if error.kind() == async_nats::RequestErrorKind::NoResponders {
-                            Ok(Activation::Disabled)
-                        } else {
-                            Err(error.into())
-                        }
-                    },
-                    |_| Ok(Activation::Enabled),
-                )
+        let has_app_dev = {
+            let s = ctx.roles.effective();
+            crate::executor::role::installed_roles(&s.role_marks())
+                .iter()
+                .any(|role| role == "app-dev")
         };
-        let activation: anyhow::Result<_> = tokio::select! {
-            biased;
-            update = connected.changed() => { update?; continue; }
-            activation = sync => activation,
-        };
-        match activation {
-            Ok(activation) => {
-                let node = ctx.clone();
-                if let Err(error) = tokio::task::spawn_blocking(move || {
-                    roles::ai_forwarder::reconcile(&node, activation)
-                })
-                .await?
-                {
-                    tracing::warn!(%error, "reconcile model forwarding");
+        if has_app_dev {
+            let sync = async {
+                client.flush().await?;
+                client
+                    .request(topic.clone(), Default::default())
+                    .await
+                    .map_or_else(
+                        |error| {
+                            if error.kind() == async_nats::RequestErrorKind::NoResponders {
+                                Ok(Activation::Disabled)
+                            } else {
+                                Err(error.into())
+                            }
+                        },
+                        |_| Ok(Activation::Enabled),
+                    )
+            };
+            let activation: anyhow::Result<_> = tokio::select! {
+                biased;
+                update = connected.changed() => { update?; continue; }
+                activation = sync => activation,
+            };
+            match activation {
+                Ok(activation) => {
+                    let node = ctx.clone();
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        roles::ai_forwarder::reconcile(&node, activation)
+                    })
+                    .await?
+                    {
+                        tracing::warn!(%error, "reconcile model forwarding");
+                    }
                 }
+                Err(error) => tracing::warn!(%error, "read model forwarding state"),
             }
-            Err(error) => tracing::warn!(%error, "read model forwarding state"),
+        } else {
+            let node = ctx.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                roles::ai_forwarder::reconcile(&node, Activation::Disabled)
+            })
+            .await?
+            {
+                tracing::warn!(%error, "clear model forwarding marker");
+            }
         }
         tokio::select! {
             update = connected.changed() => update?,
