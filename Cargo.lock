@@ -3270,8 +3270,11 @@ name = "orbit-core-yaml"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "semver",
  "serde",
+ "serde_json",
  "serde_yaml_ng",
+ "tempfile",
 ]
 
 [[package]]

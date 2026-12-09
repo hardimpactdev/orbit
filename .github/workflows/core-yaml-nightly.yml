@@ -1,0 +1,31 @@
+name: Nightly Core YAML upgrade
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orbit-core-yaml-nightly
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    # Enable only after Slice 7 and installation of the isolated task runner.
+    if: github.ref == 'refs/heads/main' && vars.ORBIT_CORE_YAML_NIGHTLY == 'enabled'
+    runs-on: [self-hosted, "${{ vars.ORBIT_CORE_YAML_RUNNER_LABEL }}"]
+    timeout-minutes: 90
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          token: ${{ secrets.ORBIT_CORE_YAML_GITHUB_TOKEN }}
+      - name: Compare pins and prove the candidate in an Orbit task copy
+        env:
+          GH_TOKEN: ${{ secrets.ORBIT_CORE_YAML_GITHUB_TOKEN }}
+          ORBIT_CORE_YAML_TASK_RUNNER: ${{ vars.ORBIT_CORE_YAML_TASK_RUNNER }}
+        run: cargo run --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly
