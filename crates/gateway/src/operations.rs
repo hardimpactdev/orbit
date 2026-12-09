@@ -525,7 +525,7 @@ async fn finish(op: &mut Operation, outcome: JobResult) {
 
 /// The release and its Operation settle together, including the swap outcome when it failed.
 async fn finish_gateway_release(op: &mut Operation, outcome: JobResult) -> db::Result<()> {
-    use crate::gateway_release::{Outcome, ResultRecord, records};
+    use crate::gateway_release::{Outcome, ResultRecord, automation, records};
 
     let (result, job_error) = match outcome {
         Ok(value) => (
@@ -559,6 +559,9 @@ async fn finish_gateway_release(op: &mut Operation, outcome: JobResult) -> db::R
     let finished = op.finished_at.unwrap_or_else(Utc::now);
     db::transaction(async |_| {
         records::finish(op.id, &result, finished).await?;
+        if let Some(record) = records::by_operation(op.id).await? {
+            automation::settled(&op.node, &record).await?;
+        }
         db::finish_operation_in_tx(op).await
     })
     .await
@@ -667,7 +670,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             Box::pin(async move { transfer::transfer(s, plan).await })
         }
         kind::NODE_CONVERGE => return converge::resume(state, op),
-        crate::gateway_release::KIND => crate::gateway_release::job(s.release, op.id),
+        crate::gateway_release::KIND => crate::gateway_release::job(&s, op),
         _ => return None,
     })
 }
@@ -1861,47 +1864,56 @@ mod resume_tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn gateway_release_failure_settles_the_record_and_operation_together(
-        _app: laravel::Application,
+    async fn gateway_release_failure_settles_the_record_operation_and_pause_together(
+        app: laravel::Application,
     ) {
-        use crate::gateway_release::{KIND, Outcome, records};
+        use crate::gateway_release::{KIND, Outcome, ResultRecord, automation, records};
+        let gateway = crate::api::tests::state(&app).await;
         let commit = "b".repeat(40);
         let previous = "a".repeat(40);
-        let (mut op, _) = records::admit(
-            "gateway",
-            records::Admission {
-                commit: &commit,
-                previous: &previous,
-                trigger: records::Trigger::Deploy,
-                restore_from: None,
-            },
-        )
-        .await
-        .unwrap();
-        finish_gateway_release(
-            &mut op,
-            Ok(json!({
-                "outcome": "switched_back",
-                "error_code": "gateway.release_switched_back",
-                "message": "The previous Gateway is serving again.",
-                "snapshot": "/test/backup",
-            })),
-        )
-        .await
-        .unwrap();
+        for (outcome, code) in [
+            (Outcome::Failed, "gateway.release_prepare_failed"),
+            (Outcome::SwitchedBack, "gateway.release_switched_back"),
+        ] {
+            let (mut op, _) = records::admit(
+                "gateway",
+                records::Admission {
+                    commit: &commit,
+                    previous: &previous,
+                    trigger: records::Trigger::Auto,
+                    restore_from: None,
+                },
+            )
+            .await
+            .unwrap();
+            let result = ResultRecord {
+                outcome,
+                error_code: Some(code.into()),
+                message: Some("The release failed".into()),
+                snapshot: None,
+            };
+            finish_gateway_release(&mut op, Ok(json!(result)))
+                .await
+                .unwrap();
 
-        let record = records::by_operation(op.id).await.unwrap().unwrap();
-        let operation = db::get_operation(op.id).await.unwrap().unwrap();
-        assert_eq!(operation.kind, KIND);
-        assert_eq!(record.outcome, Outcome::SwitchedBack);
-        assert_eq!(operation.status, Status::Failed);
-        assert_eq!(
-            record.error_code.as_deref(),
-            Some("gateway.release_switched_back")
-        );
-        assert_eq!(operation.error_code, record.error_code);
-        assert_eq!(operation.result.unwrap()["outcome"], "switched_back");
-        assert_eq!(Some(record.updated_at), operation.finished_at);
+            let record = records::by_operation(op.id).await.unwrap().unwrap();
+            let operation = db::get_operation(op.id).await.unwrap().unwrap();
+            assert_eq!(operation.kind, KIND);
+            assert_eq!(record.outcome, outcome);
+            assert_eq!(operation.status, Status::Failed);
+            assert_eq!(record.error_code.as_deref(), Some(code));
+            assert_eq!(operation.error_code, record.error_code);
+            assert_eq!(operation.result.unwrap()["outcome"], outcome.as_str());
+            assert_eq!(Some(record.updated_at), operation.finished_at);
+            let status = json!(automation::state().await.unwrap().status(&gateway));
+            assert_eq!(status["paused"], true);
+            assert_eq!(status["pause"]["reason"], "release_failed");
+            assert_eq!(status["pause"]["record"], record.id);
+            assert_eq!(status["pause"]["error_code"], code);
+            automation::change(automation::Change::Resume)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

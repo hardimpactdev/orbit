@@ -63,6 +63,7 @@ pub struct Config {
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
     release_keep: usize,
+    release_source: github::release::Settings,
 }
 
 /// The name and WireGuard address configured for the host that serves the Gateway.
@@ -205,6 +206,17 @@ impl Config {
             hibernation: operations::idle::Settings::from_env(|name| std::env::var(name).ok())?,
             github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
             release_keep,
+            release_source: github::release::Settings::new(
+                &var(
+                    "ORBIT_GATEWAY_RELEASE_REPOSITORY",
+                    github::release::DEFAULT_REPOSITORY,
+                ),
+                var(
+                    "ORBIT_GATEWAY_RELEASE_CHECK",
+                    github::release::DEFAULT_CHECK,
+                ),
+            )
+            .context("invalid ORBIT_GATEWAY_RELEASE_REPOSITORY or ORBIT_GATEWAY_RELEASE_CHECK")?,
         })
     }
 
@@ -297,6 +309,7 @@ pub struct AppState {
     /// Configured ports used by the deny guard and managed list.
     pub firewall_ports: firewall::GatewayPorts,
     pub(crate) release: gateway_release::Settings,
+    pub(crate) release_source: github::release::Settings,
 }
 
 impl AppState {
@@ -342,6 +355,7 @@ impl AppState {
                 &config.listen,
                 config.release_keep,
             )?,
+            release_source: config.release_source.clone(),
         })
     }
 }
@@ -389,6 +403,11 @@ impl AppState {
             firewall_ports: firewall::GatewayPorts::default(),
             release: gateway_release::Settings::from_config("unused.db", "127.0.0.1:8080", 3)
                 .unwrap(),
+            release_source: github::release::Settings::new(
+                github::release::DEFAULT_REPOSITORY,
+                github::release::DEFAULT_CHECK.into(),
+            )
+            .unwrap(),
         }
     }
 }

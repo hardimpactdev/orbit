@@ -1,6 +1,7 @@
 //! Native Gateway releases. The SQLite record admits one Operation, and the old binary's
 //! transient unit owns the switch until it publishes a durable result.
 
+pub(crate) mod automation;
 mod backup;
 mod install;
 pub(crate) mod records;
@@ -12,9 +13,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-use crate::operations::{Job, JobError, db_err};
+use crate::{
+    AppState, db,
+    operations::{self, Job, JobError, db_err},
+};
 
 pub(crate) use install::{Version, is_hex, release_id};
 
@@ -158,7 +161,7 @@ async fn prepare(settings: &Settings, rec: &records::Record) -> Result<swap::Pla
     let sha = rec.sha.clone();
     let trigger = rec.trigger;
     tokio::task::spawn_blocking(move || match trigger {
-        records::Trigger::Deploy => install::stage(&root, &sha),
+        records::Trigger::Deploy | records::Trigger::Auto => install::stage(&root, &sha),
         records::Trigger::Rollback => {
             let version = install::read_version(&root, release_id(&sha))?;
             ensure!(version.commit == sha, "the rollback version changed");
@@ -247,16 +250,52 @@ async fn retain(settings: &Settings, rec: &records::Record, outcome: Outcome) ->
     install::prune(&settings.root, pinned, &installed, settings.keep)
 }
 
-pub(crate) fn job(settings: Settings, id: Uuid) -> Job {
+pub(crate) fn start(state: &AppState, operation: db::Operation) {
+    let job = job(state, &operation);
+    operations::run(state, operation, |_| job);
+}
+
+pub(crate) fn job(state: &AppState, operation: &db::Operation) -> Job {
+    let state = state.clone();
+    let id = operation.id;
+    let node = operation.node.clone();
     Box::pin(async move {
         let rec = records::by_operation(id)
             .await
             .map_err(|err| JobError::coded(FAILED, db_err(err)))?
             .ok_or_else(|| JobError::coded(FAILED, "Gateway release record is missing"))?;
-        records::mark_running(id)
+        begin(&rec, &node, async {
+            tokio::time::timeout(
+                crate::github::release::CHECK_TIMEOUT,
+                state
+                    .release_source
+                    .manual_is_older(&state.github_api, &rec.sha, &rec.previous),
+            )
             .await
-            .map_err(|err| JobError::coded(FAILED, db_err(err)))?;
-        let result = release(&settings, &rec).await;
+            .unwrap_or(Err(crate::github::GitHubError::Unavailable))
+        })
+        .await
+        .map_err(|err| JobError::coded(FAILED, db_err(err)))?;
+        let result = release(&state.release, &rec).await;
         serde_json::to_value(result).map_err(|err| JobError::coded(FAILED, err))
     })
+}
+
+async fn begin<F>(record: &records::Record, node: &str, older: F) -> db::Result<()>
+where
+    F: Future<Output = crate::github::Result<bool>> + Send,
+{
+    if record.outcome != Outcome::Queued {
+        return Ok(());
+    }
+    // If GitHub cannot tell whether this is a pin, require an explicit resume.
+    let manual_pin =
+        record.trigger == records::Trigger::Deploy && !matches!(older.await, Ok(false));
+    db::transaction(async move |_| {
+        if manual_pin {
+            automation::pause(node, record, automation::PauseReason::ManualDeploy).await?;
+        }
+        records::mark_running(record.operation_id).await
+    })
+    .await
 }

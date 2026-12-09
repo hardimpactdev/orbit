@@ -24,7 +24,7 @@ laravel::db::migrations!(fn gateway_migrations = "database/migrations");
     reason = "Laravel registers the migration in a private module and startup reuses it for databases that already recorded it"
 )]
 #[path = "../database/migrations/2026_12_07_000000_schema.rs"]
-mod schema_migration;
+pub(crate) mod schema_migration;
 
 /// The encryption settings, the only variables laravel-rust reads from the process. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
@@ -298,6 +298,7 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
             operations::resume(&state).await?;
+            laravel::task::spawn(crate::gateway_release::automation::run((*state).clone()));
             // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
             laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
             let runs = (*state).clone();
@@ -704,6 +705,7 @@ mod tests {
             "DROP TABLE fleet_ca".to_owned(),
             "DROP TABLE node_pki".to_owned(),
             "DROP TABLE gateway_releases".to_owned(),
+            "DROP TABLE gateway_release_automation".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
             "DROP TABLE probe_project_settings".to_owned(),
@@ -864,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn cluster_schema_is_added_to_an_already_migrated_database() {
+    fn additive_schema_is_installed_on_an_already_migrated_database() {
         let (dir, app) = scratch("cluster-upgrade");
         laravel::testing::__run(app.scope(async || {
             use crate::db;
@@ -878,13 +880,31 @@ mod tests {
                 "DROP TABLE cluster_idempotency_keys",
                 "DROP TABLE cluster_nodes",
                 "DROP TABLE clusters",
+                "DROP TABLE gateway_release_automation",
                 "ALTER TABLE nodes DROP COLUMN lan_ip",
                 "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
             ] {
                 db::sql(statement).unwrap().statement().await.unwrap();
             }
             migrate().await.unwrap();
+            let initial = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap();
+            assert_eq!(initial, Some(0));
+            crate::gateway_release::automation::change(
+                crate::gateway_release::automation::Change::Enable,
+            )
+            .await
+            .unwrap();
             migrate().await.unwrap();
+            let enabled = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap();
+            assert_eq!(enabled, Some(1));
             assert_eq!(schema().await, fresh);
             assert!(db::get_node("existing").await.unwrap().is_some());
             let batch = db::sql(

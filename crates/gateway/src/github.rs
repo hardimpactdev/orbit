@@ -7,6 +7,7 @@
 
 pub mod checks;
 pub(crate) mod credentials;
+pub(crate) mod release;
 pub mod repository;
 
 pub mod token;

@@ -14,11 +14,12 @@ use super::{ApiError, ApiResult, audit::RequestId, optional_json};
 use crate::{
     AppState, access,
     gateway_release::{
-        self as release, Outcome, is_hex,
+        self as release, Outcome,
+        automation::{self, Change},
+        is_hex,
         records::{self, Record, Trigger},
         release_id,
     },
-    operations,
 };
 
 pub(super) fn routes(route: &mut super::Api<'_>) {
@@ -30,6 +31,26 @@ pub(super) fn routes(route: &mut super::Api<'_>) {
         "/gateway/releases/{release}/rollback",
         rollback,
     );
+    route.get(
+        "gateway:auto-release:status",
+        "/gateway/release-automation",
+        automation_status,
+    );
+    route.post(
+        "gateway:auto-release:enable",
+        "/gateway/release-automation/enable",
+        enable,
+    );
+    route.post(
+        "gateway:auto-release:disable",
+        "/gateway/release-automation/disable",
+        disable,
+    );
+    route.post(
+        "gateway:auto-release:resume",
+        "/gateway/release-automation/resume",
+        resume,
+    );
 }
 
 fn view(rec: Record) -> Value {
@@ -39,7 +60,7 @@ fn view(rec: Record) -> Value {
         "release": release_id(&rec.sha),
         "sha": rec.sha,
         "requested": match rec.trigger {
-            Trigger::Deploy => rec.sha.as_str(),
+            Trigger::Deploy | Trigger::Auto => rec.sha.as_str(),
             Trigger::Rollback => release_id(&rec.sha),
         },
         "trigger": rec.trigger,
@@ -69,12 +90,58 @@ fn view(rec: Record) -> Value {
     })
 }
 
-fn response(data: Value, request_id: &RequestId, status: StatusCode) -> Response {
+fn response(data: impl serde::Serialize, request_id: &RequestId, status: StatusCode) -> Response {
     (
         status,
         Json(json!({"data": data, "meta": {"request_id": request_id.0}})),
     )
         .into_response()
+}
+
+async fn automation_status(
+    state: Inject<AppState>,
+    Extension(request_id): Extension<RequestId>,
+) -> ApiResult<Response> {
+    let status = automation::state().await?.status(&state);
+    Ok(response(status, &request_id, StatusCode::OK))
+}
+
+async fn change_automation(
+    state: &AppState,
+    request_id: &RequestId,
+    change: Change,
+) -> ApiResult<Response> {
+    let status = automation::change(change)
+        .await?
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "gateway.release_not_paused",
+                "Automatic Gateway releases are not paused.",
+            )
+        })?
+        .status(state);
+    Ok(response(status, request_id, StatusCode::OK))
+}
+
+async fn enable(
+    state: Inject<AppState>,
+    Extension(request_id): Extension<RequestId>,
+) -> ApiResult<Response> {
+    change_automation(&state, &request_id, Change::Enable).await
+}
+
+async fn disable(
+    state: Inject<AppState>,
+    Extension(request_id): Extension<RequestId>,
+) -> ApiResult<Response> {
+    change_automation(&state, &request_id, Change::Disable).await
+}
+
+async fn resume(
+    state: Inject<AppState>,
+    Extension(request_id): Extension<RequestId>,
+) -> ApiResult<Response> {
+    change_automation(&state, &request_id, Change::Resume).await
 }
 
 pub(super) async fn replay(id: Uuid, request_id: &RequestId) -> ApiResult<Response> {
@@ -89,8 +156,8 @@ pub(super) async fn replay(id: Uuid, request_id: &RequestId) -> ApiResult<Respon
 }
 
 async fn list(Extension(request_id): Extension<RequestId>) -> ApiResult<Response> {
-    let items = records::list().await?.into_iter().map(view).collect();
-    Ok(response(Value::Array(items), &request_id, StatusCode::OK))
+    let items: Vec<_> = records::list().await?.into_iter().map(view).collect();
+    Ok(response(items, &request_id, StatusCode::OK))
 }
 
 async fn show(
@@ -259,8 +326,7 @@ pub(super) struct Admitted {
 
 impl Admitted {
     pub fn start(self) {
-        let job = release::job(self.state.release.clone(), self.operation.id);
-        operations::run(&self.state, self.operation, |_| job);
+        release::start(&self.state, self.operation);
     }
 }
 
@@ -303,6 +369,69 @@ mod tests {
     const PATH: &str = "/api/v1/gateway/releases";
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     const PREVIOUS: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rollback_pause_survives_enable_and_disable_until_resume(app: laravel::Application) {
+        const AUTOMATION: &str = "/api/v1/gateway/release-automation";
+        record_serving().await;
+        app.get(AUTOMATION)
+            .await
+            .assert_ok()
+            .assert_json_path("data.enabled", false)
+            .assert_json_path("data.paused", false);
+        app.post(format!("{AUTOMATION}/enable"))
+            .await
+            .assert_ok()
+            .assert_json_path("data.enabled", true);
+        let (_, record) = crate::db::transaction(async |_| {
+            records::admit(
+                SERVING_NODE,
+                records::Admission {
+                    commit: PREVIOUS,
+                    trigger: Trigger::Rollback,
+                    previous: SHA,
+                    restore_from: None,
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        app.get(AUTOMATION)
+            .await
+            .assert_ok()
+            .assert_json_path("data.pause.reason", "rollback")
+            .assert_json_path("data.pause.record", record.id);
+        app.post(format!("{AUTOMATION}/disable"))
+            .await
+            .assert_ok()
+            .assert_json_path("data.enabled", false)
+            .assert_json_path("data.paused", true);
+        app.post(format!("{AUTOMATION}/enable"))
+            .await
+            .assert_ok()
+            .assert_json_path("data.enabled", true)
+            .assert_json_path("data.paused", true);
+        app.post(format!("{AUTOMATION}/resume"))
+            .await
+            .assert_ok()
+            .assert_json_path("data.enabled", true)
+            .assert_json_path("data.paused", false);
+        app.post(format!("{AUTOMATION}/resume"))
+            .await
+            .assert_status(StatusCode::CONFLICT)
+            .assert_json_path("error.code", "gateway.release_not_paused");
+        let activity = crate::db::activities::list(
+            &crate::db::activities::Filter {
+                command: Some("gateway:auto-release:resume"),
+                ..Default::default()
+            },
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(activity.len(), 2);
+    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn release_routes_use_the_record_contract_and_refuse_a_second_release(

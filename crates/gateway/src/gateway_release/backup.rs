@@ -144,6 +144,30 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
     conn.execute("ATTACH DATABASE ? AS live", [format!("{source}?mode=ro")])?;
     let tx = conn.transaction()?;
     replace_release_records(&tx)?;
+    if tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM live.sqlite_schema WHERE name = 'gateway_release_automation')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(crate::app::schema_migration::GATEWAY_RELEASE_AUTOMATION)?;
+        tx.execute_batch(
+            "DELETE FROM gateway_release_automation;
+             INSERT INTO gateway_release_automation (id, enabled, revision, pause, last_tick, branch_head)
+             SELECT id, enabled, revision, pause, last_tick, branch_head FROM live.gateway_release_automation;
+             INSERT INTO activities (
+                 request_id, command, method, path, status, http_status, error_code, message, caller_node,
+                 caller_ip, target_node, target_type, target_id, operation_id, duration_ms, exit_code, properties, created_at
+             )
+             SELECT a.request_id, a.command, a.method, a.path, a.status, a.http_status, a.error_code, a.message,
+                 a.caller_node, a.caller_ip, a.target_node, a.target_type, a.target_id, a.operation_id, a.duration_ms,
+                 a.exit_code, a.properties, a.created_at
+             FROM live.activities a
+             WHERE a.command GLOB 'gateway:auto-release:*'
+               AND NOT EXISTS (
+                   SELECT 1 FROM activities b WHERE b.request_id = a.request_id AND b.command = a.command
+               );",
+        )?;
+    }
     tx.commit()?;
     conn.close().map_err(|(_, err)| err)?;
     Ok(())
@@ -292,6 +316,11 @@ mod tests {
                 snapshot_with_keys(&target, ["test app key", "test seed"])
                     .await
                     .unwrap();
+                open_database(&target.join(DATABASE))
+                    .unwrap()
+                    .execute_batch("DROP TABLE gateway_release_automation")
+                    .unwrap();
+                crate::gateway_release::automation::change(crate::gateway_release::automation::Change::Enable).await?;
                 records::finish(
                     old_op.id,
                     &super::super::ResultRecord::failed("gateway.release_prepare_failed", "bad artifact".into()),
@@ -335,6 +364,23 @@ mod tests {
         assert_eq!(id, operation.to_string());
         assert_eq!(status, "running");
         assert_eq!(outcome, "queued");
+        let (enabled, reason): (bool, String) = db
+            .query_row(
+                "SELECT enabled, json_extract(pause, '$.reason') FROM gateway_release_automation",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(enabled);
+        assert_eq!(reason, "rollback");
+        let activity: String = db
+            .query_row(
+                "SELECT operation_id FROM activities WHERE command = 'gateway:auto-release:pause'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(activity, operation.to_string());
         let stale: (String, String) = db
             .query_row(
                 "SELECT status, error_code FROM operations WHERE kind = 'node.add'",

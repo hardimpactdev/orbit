@@ -13,18 +13,17 @@
 //! Gateway has no GitHub CLI login), cannot be read. No token reaches a log or an error.
 
 use laravel::http::client;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::db::projects::Project;
 use crate::github::{
     self, GitHubError,
     checks::{RequiredCheck, RequiredCheckState},
-    repository::Repository,
+    repository::{Commit as GitHubCommit, Repository, first_parents},
 };
 
-/// The most commits a candidate list holds, and the most a read scans (Orbit's `CandidateLimit` and page size).
-pub const CANDIDATES: usize = 20;
+/// The most commits a read scans (GitHub's page size).
 const SCAN: usize = 100;
 
 /// Why a source read failed, with Orbit's codes.
@@ -185,19 +184,8 @@ pub struct Commits {
     pub truncated: bool,
 }
 
-#[derive(Deserialize)]
-struct Row {
-    sha: String,
-    parents: Vec<Parent>,
-}
-
-#[derive(Deserialize)]
-struct Parent {
-    sha: String,
-}
-
-/// The branch's first-parent commits from its head back to `base` (exclusive), at most [`CANDIDATES`], each checked to
-/// descend from `base`.
+/// The branch's first-parent commits from its head back to `base` (exclusive), at most
+/// [`crate::github::repository::CANDIDATES`], each checked to descend from `base`.
 pub async fn commits(
     api: &str,
     p: &Project,
@@ -206,7 +194,7 @@ pub async fn commits(
 ) -> Result<Commits, SourceError> {
     let repository = repository(p)?;
     let repo = format!("{}/{}", repository.owner, repository.name);
-    let rows: Vec<Row> = serde_json::from_value(
+    let rows: Vec<GitHubCommit> = serde_json::from_value(
         get_ok(
             api,
             &repository,
@@ -216,25 +204,16 @@ pub async fn commits(
         .await?,
     )
     .map_err(|_| SourceError::GateUnavailable("GitHub answered unexpected commits".into()))?;
-    let head = rows.first().map(|r| r.sha.clone()).ok_or_else(|| {
+    let walk = first_parents(&rows, base).ok_or_else(|| {
         SourceError::GateUnavailable("the deployment branch has no commits".into())
     })?;
     let mut out = Commits {
-        head: head.clone(),
-        commits: Vec::new(),
-        reached_base: head == base,
-        truncated: false,
+        head: walk.head.to_owned(),
+        commits: Vec::with_capacity(walk.candidates.len()),
+        reached_base: walk.reached_base,
+        truncated: walk.truncated,
     };
-    let mut at = rows.first();
-    while let Some(row) = at {
-        if row.sha == base {
-            out.reached_base = true;
-            break;
-        }
-        if out.commits.len() == CANDIDATES {
-            out.truncated = true;
-            break;
-        }
+    for row in walk.candidates {
         let compare = get_ok(
             api,
             &repository,
@@ -248,17 +227,6 @@ pub async fn commits(
             parents: row.parents.iter().map(|p| p.sha.clone()).collect(),
             descends,
         });
-        let Some(parent) = row.parents.first() else {
-            break;
-        };
-        if parent.sha == base {
-            out.reached_base = true;
-            break;
-        }
-        at = rows.iter().find(|r| r.sha == parent.sha);
-        if at.is_none() {
-            out.truncated = true;
-        }
     }
     Ok(out)
 }

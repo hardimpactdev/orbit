@@ -649,9 +649,23 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ensure_conn_held_sessions(tx).await?;
     ensure_operation_error_code(tx).await?;
     ensure_gateway_releases(tx).await?;
+    tx.query(GATEWAY_RELEASE_AUTOMATION).statement().await?;
+    tx.query("INSERT OR IGNORE INTO gateway_release_automation (id) VALUES (1)")
+        .statement()
+        .await?;
     ensure_clusters(tx).await?;
     ensure_audit_scrub(tx).await
 }
+
+pub(crate) const GATEWAY_RELEASE_AUTOMATION: &str =
+    "CREATE TABLE IF NOT EXISTS gateway_release_automation (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+        revision INTEGER NOT NULL DEFAULT 0,
+        pause TEXT,
+        last_tick TEXT,
+        branch_head TEXT
+    )";
 
 /// Adds Cluster records to both new Gateways and databases with the schema already recorded.
 async fn ensure_clusters(tx: &mut Transaction<'_>) -> laravel::Result<()> {

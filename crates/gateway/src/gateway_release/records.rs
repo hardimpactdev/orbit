@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
@@ -7,19 +7,21 @@ use uuid::Uuid;
 
 use crate::db::{self, Result};
 
-use super::{KIND, Outcome, ResultRecord};
+use super::{KIND, Outcome, ResultRecord, automation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Trigger {
     Deploy,
+    Auto,
     Rollback,
 }
 
 impl Trigger {
-    pub fn as_str(self) -> &'static str {
+    // Keep the journal readable by a retained Gateway. The Operation records the auto trigger.
+    fn journal_trigger(self) -> &'static str {
         match self {
-            Self::Deploy => "deploy",
+            Self::Deploy | Self::Auto => "deploy",
             Self::Rollback => "rollback",
         }
     }
@@ -41,7 +43,9 @@ pub(crate) struct Record {
 }
 
 const SELECT: &str = "SELECT id, operation_id, sha, trigger, previous, restore_from, outcome,
-    snapshot, error_code, message, created_at, updated_at FROM gateway_releases";
+    snapshot, error_code, message, created_at, updated_at,
+    (SELECT json_extract(params, '$.trigger') FROM operations WHERE id = gateway_releases.operation_id)
+    FROM gateway_releases";
 
 fn row(row: &Row) -> Result<Record> {
     let invalid = |field| laravel::Error::msg(format!("invalid stored Gateway release {field}"));
@@ -53,6 +57,9 @@ fn row(row: &Row) -> Result<Record> {
             .map_err(|_| invalid("operation"))?,
         sha: row.try_get(2)?,
         trigger: match row.try_get::<String>(3)?.as_str() {
+            "deploy" if row.try_get::<Option<String>>(12)?.as_deref() == Some("auto") => {
+                Trigger::Auto
+            }
             "deploy" => Trigger::Deploy,
             "rollback" => Trigger::Rollback,
             _ => return Err(invalid("trigger")),
@@ -92,7 +99,7 @@ pub(crate) async fn admit(node: &str, input: Admission<'_>) -> Result<(db::Opera
     )?
     .bind(op.id.to_string())
     .bind(input.commit)
-    .bind(input.trigger.as_str())
+    .bind(input.trigger.journal_trigger())
     .bind(input.previous)
     .bind(input.restore_from.as_ref().map(|p| p.to_string_lossy().into_owned()))
     .bind(db::ts(op.created_at))
@@ -101,6 +108,9 @@ pub(crate) async fn admit(node: &str, input: Admission<'_>) -> Result<(db::Opera
     let record = by_operation(op.id)
         .await?
         .ok_or_else(|| laravel::Error::msg("Gateway release admission returned no record"))?;
+    if input.trigger == Trigger::Rollback {
+        automation::pause(node, &record, automation::PauseReason::Rollback).await?;
+    }
     Ok((op, record))
 }
 
@@ -115,6 +125,16 @@ pub(crate) async fn active() -> Result<bool> {
             .await?
             .is_some(),
     )
+}
+
+pub(super) async fn failed_commits() -> Result<HashSet<String>> {
+    db::sql("SELECT sha FROM gateway_releases WHERE id IN (SELECT MAX(id) FROM gateway_releases GROUP BY sha)
+        AND outcome IN ('failed', 'switched_back')")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect()
 }
 
 pub(crate) async fn list() -> Result<Vec<Record>> {

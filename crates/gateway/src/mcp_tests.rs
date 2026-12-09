@@ -20,7 +20,7 @@ use crate::{
     mcp::{MAX_RESPONSE_BYTES, response_result, route_input, tool},
 };
 
-/// Maps (method, normalized path) to the documented command name.
+/// Maps (method, normalized path) to the documented MCP tool name.
 fn documented_commands() -> BTreeMap<(String, String), String> {
     let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
     let openapi: Value = serde_json::from_str(
@@ -31,10 +31,7 @@ fn documented_commands() -> BTreeMap<(String, String), String> {
     for (path, item) in openapi["paths"].as_object().expect("openapi paths") {
         for (method, op) in item.as_object().expect("openapi path item") {
             if let Some(id) = op["operationId"].as_str() {
-                commands.insert(
-                    (method.to_uppercase(), path_shape(path)),
-                    id.replace('-', ":"),
-                );
+                commands.insert((method.to_uppercase(), path_shape(path)), id.to_owned());
             }
         }
     }
@@ -55,7 +52,10 @@ fn documented_commands() -> BTreeMap<(String, String), String> {
             };
             let mut parts = openapi.split_whitespace().skip(1);
             if let (Some(method), Some(path)) = (parts.next(), parts.next()) {
-                commands.insert((method.to_uppercase(), path_shape(path)), title);
+                commands.insert(
+                    (method.to_uppercase(), path_shape(path)),
+                    title.replace(':', "-"),
+                );
             }
         }
     }
@@ -158,8 +158,8 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
     for op in operations.iter().filter(|op| op.extension.is_none()) {
         let route = (op.method.to_string(), path_shape(&op.path));
         assert_eq!(
-            documented.get(&route).map(String::as_str),
-            Some(op.name),
+            documented.get(&route),
+            Some(&crate::mcp::tool_name(op)),
             "{} {}",
             op.method,
             op.path
@@ -618,6 +618,26 @@ async fn tool_calls_keep_the_http_activity_policy_and_request_id(app: Applicatio
             "query": {}, "input": {"name": "worker", "owner": "example"},
         })
     );
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn gateway_auto_release_tools_use_the_http_controls(app: Application) {
+    let (_, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "gateway-auto-release-enable", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(tool_body(&reply)["data"]["enabled"], true);
+    let (_, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "gateway-auto-release-status", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(tool_body(&reply)["data"]["enabled"], true);
 }
 
 #[test]

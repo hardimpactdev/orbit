@@ -6,6 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use laravel::http::client;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Credentials, GitHubError, Result, ok_json, request, send};
@@ -43,6 +44,62 @@ impl Repository {
     pub(super) fn path(&self) -> String {
         format!("/repos/{}/{}", self.owner, self.name)
     }
+}
+
+pub(crate) const CANDIDATES: usize = 20;
+
+#[derive(Deserialize)]
+pub(crate) struct Commit {
+    pub sha: String,
+    pub parents: Vec<Parent>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Parent {
+    pub sha: String,
+}
+
+pub(crate) struct FirstParents<'a> {
+    pub head: &'a str,
+    pub candidates: Vec<&'a Commit>,
+    pub reached_base: bool,
+    pub truncated: bool,
+}
+
+/// Walk the first-parent links in one GitHub commits page, stopping before the base.
+pub(crate) fn first_parents<'a>(rows: &'a [Commit], base: &str) -> Option<FirstParents<'a>> {
+    let head = rows.first()?;
+    let mut walk = FirstParents {
+        head: &head.sha,
+        candidates: Vec::new(),
+        reached_base: false,
+        truncated: false,
+    };
+    let mut at = head;
+    loop {
+        if at.sha == base {
+            walk.reached_base = true;
+            break;
+        }
+        if walk.candidates.len() == CANDIDATES {
+            walk.truncated = true;
+            break;
+        }
+        walk.candidates.push(at);
+        let Some(parent) = at.parents.first() else {
+            break;
+        };
+        if parent.sha == base {
+            walk.reached_base = true;
+            break;
+        }
+        let Some(next) = rows.iter().find(|row| row.sha == parent.sha) else {
+            walk.truncated = true;
+            break;
+        };
+        at = next;
+    }
+    Some(walk)
 }
 
 /// The App's installation on `repository` (`GET /repos/{owner}/{name}/installation`).
