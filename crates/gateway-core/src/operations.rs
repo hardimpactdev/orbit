@@ -1,0 +1,1215 @@
+//! Operations: recorded, async units of work.
+
+pub mod instances {
+    pub use super::kinds::instances::*;
+    pub use crate::validation::instance::*;
+}
+pub mod attach;
+pub mod cancel;
+pub mod conn;
+pub mod interrupt;
+pub mod kinds;
+pub mod power;
+pub mod progress;
+
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
+
+use chrono::Utc;
+use orbit_proto::{Order, action, rpc};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    db::{self, Operation, Status},
+    presence::Liveness,
+};
+
+/// How long the Gateway waits for an agent to answer an action.
+pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the Gateway waits for `role.add` and `role.remove`, which download and install software.
+pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How long the Gateway waits for a whole Instance action that runs no step list: a rollback, a transfer's restore, the
+/// Process definitions.
+pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long the Gateway waits for an Instance action that runs a step list (`instance.create`, `instance.setup`,
+/// `instance.deploy`, `instance.destroy`): its steps alone may take an hour together
+/// ([`orbit_proto::step_limits::MAX_TOTAL_SECONDS`]), besides the container, checkout, Processes and seed.
+pub const STEPS_ACTION_TIMEOUT: Duration = Duration::from_secs(90 * 60);
+/// How long the Gateway waits for `instance.transfer_export` and `instance.transfer_import`: the agent gives the Incus
+/// export or import and the object store copy up to an hour each.
+pub const TRANSFER_ACTION_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long the Gateway waits for a Process unit change: systemd may wait out a unit's stop
+/// timeout before it starts it again.
+pub const PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long the Gateway waits for a Docker Process create or update: up to 600 s image pull,
+/// 180 s container change, 155 s readiness and health check, and on a failed update up to 180 s
+/// rollback plus 155 s restored-container check (1300 s worst case).
+pub const DOCKER_PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(25 * 60);
+
+/// How long the Gateway waits for `instance.connection_environment`: a device change, a `.env` edit and unit restarts.
+pub const ATTACH_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// The room a production `instance.release_environment` gets above its agent's command waits
+/// ([`orbit_proto::release_limits::environment_worst_case`]): the release inventory, the `.env` write and the
+/// configuration-cache check.
+pub const RELEASE_ENVIRONMENT_MARGIN: Duration = Duration::from_secs(2 * 60);
+
+/// How long the Gateway waits for `database_server.create`: an image pull, the first start, a login and the restart
+/// without the password.
+pub const DATABASE_SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The longest node RPC: a database login and up to five 25-second statements, plus time to deliver the reply.
+/// The node's reply permission uses the same budget, and the HTTP routes allow extra time around the RPC.
+pub const DATABASE_READ_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// How long the Gateway waits for a `database.write` order.
+pub const DATABASE_SQL_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long the Gateway waits for a `database.import` order: the load's hard limit
+/// ([`orbit_proto::database_limits::IMPORT_LOAD`], its rollback and recount included) and two minutes to pull the
+/// order and send the receipt.
+pub const DATABASE_IMPORT_ACTION_TIMEOUT: Duration =
+    orbit_proto::database_limits::IMPORT_LOAD.saturating_add(Duration::from_secs(120));
+
+/// How long the Gateway waits for `database_user.create`: three logins and the role, grant and
+/// check statements, each at its 30 s limit.
+pub const DATABASE_USER_ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How long the Gateway waits for `database_server.destroy` to remove its Docker containers.
+pub const DATABASE_SERVER_DESTROY_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// The part of a `database.create`, `database.register`, `database.test_clean` or
+/// `database.destroy` budget that does not grow with the databases and logins it touches.
+pub const DATABASE_POOL_ACTION_BASE: Duration = Duration::from_secs(15 * 60);
+
+/// What each database or login a `database.create`, `database.register`, `database.test_clean`
+/// or `database.destroy` touches adds to its budget: a login and its statements, each at its 30 s
+/// limit.
+pub const DATABASE_POOL_ACTION_PER_NAME: Duration = Duration::from_secs(5 * 60);
+
+/// How long the Gateway waits for the agent to bind the Instance listener through Caddy.
+pub const WEBSOCKET_LISTENER_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long instance.sleep or instance.wake may take: a sleep reclaims the container's memory, and a wake waits up to
+/// 300 s for the web to answer.
+pub const POWER_ACTION_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+
+/// The answer timeout for an action kind.
+pub fn action_timeout(kind: &str) -> Duration {
+    match kind {
+        // node.setup waits for its locks, apt's dpkg lock (up to 300 s) and the package update and install.
+        action::NODE_SETUP
+        | action::ROLE_ADD
+        | action::ROLE_REMOVE
+        | action::NODE_CONVERGE
+        | action::TOOL_CONVERGE
+        | action::TOOL_INSTALL
+        | action::TOOL_UPDATE
+        | action::TOOL_REMOVE
+        | action::TOOL_APT_REPOSITORY_ADD
+        | action::CLUSTER_ROUTER_PREPARE
+        | action::VPN_CONVERGE
+        | action::NODE_WIREGUARD_CONVERGE => ROLE_ACTION_TIMEOUT,
+        action::INSTANCE_DEPLOY
+        | action::INSTANCE_CREATE
+        | action::INSTANCE_SETUP
+        | action::INSTANCE_DESTROY => STEPS_ACTION_TIMEOUT,
+        action::INSTANCE_CHECK => orbit_proto::instance_check::TIMEOUT + ACTION_TIMEOUT,
+        action::PROJECT_SOURCE
+        | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
+        | action::INSTANCE_ROLLBACK
+        | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
+        action::INSTANCE_TASK_EXPORT => orbit_proto::instance_publish::EXPORT_TIMEOUT,
+        action::INSTANCE_TASK_MERGE_BASE => Duration::from_mins(5),
+        action::INSTANCE_TRANSFER_EXPORT | action::INSTANCE_TRANSFER_IMPORT => {
+            TRANSFER_ACTION_TIMEOUT
+        }
+        action::PROCESS_CREATE
+        | action::PROCESS_START
+        | action::PROCESS_STOP
+        | action::PROCESS_RESTART
+        | action::PROCESS_DESTROY
+        | action::SCHEDULE_CREATE
+        | action::SCHEDULE_ENABLE
+        | action::SCHEDULE_DISABLE
+        | action::SCHEDULE_DESTROY
+        | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => PROCESS_ACTION_TIMEOUT,
+        action::PROCESS_UPDATE => DOCKER_PROCESS_ACTION_TIMEOUT,
+        action::INSTANCE_SLEEP | action::INSTANCE_WAKE => POWER_ACTION_TIMEOUT,
+        // Restarting the Instance's units may take up to 2 minutes.
+        action::INSTANCE_CONNECTION_ENVIRONMENT
+        | action::INSTANCE_SYNC_ENVIRONMENT
+        | action::INSTANCE_MAILPIT_SETUP => ATTACH_ACTION_TIMEOUT,
+        action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
+        action::DATABASE_WRITE => DATABASE_SQL_ACTION_TIMEOUT,
+        action::DATABASE_IMPORT => DATABASE_IMPORT_ACTION_TIMEOUT,
+        action::DATABASE_USER_CREATE => DATABASE_USER_ACTION_TIMEOUT,
+        action::DATABASE_SERVER_DESTROY => DATABASE_SERVER_DESTROY_ACTION_TIMEOUT,
+        action::DATABASE_CREATE
+        | action::DATABASE_REGISTER
+        | action::DATABASE_TEST_CLEAN
+        | action::DATABASE_DESTROY => database_pool_timeout(1),
+        action::WEBSOCKET_LISTENER => WEBSOCKET_LISTENER_TIMEOUT,
+        _ => ACTION_TIMEOUT,
+    }
+}
+
+/// How long the Gateway waits for the answer to a call ([`orbit_proto::rpc`]).
+pub fn call_timeout(kind: &str) -> Duration {
+    match kind {
+        rpc::kind::WEBSOCKET_HEALTH | rpc::kind::DOCKER_PROCESS_STATE => Duration::from_secs(4),
+        rpc::kind::NODE_METRICS => Duration::from_millis(800),
+        rpc::kind::WEB_METRICS => Duration::from_secs(8),
+        <rpc::DependencyScan as rpc::Call>::KIND => Duration::from_secs(10),
+        rpc::kind::DATABASE_TABLES | rpc::kind::DATABASE_SCHEMA | rpc::kind::DATABASE_QUERY => {
+            DATABASE_READ_TIMEOUT
+        }
+        _ => ACTION_TIMEOUT,
+    }
+}
+
+/// The budget of a `database.create`, `database.register`, `database.test_clean` or
+/// `database.destroy` that touches `names` databases and logins.
+fn database_pool_timeout(names: usize) -> Duration {
+    let names = u32::try_from(names.max(1)).unwrap_or(u32::MAX);
+    DATABASE_POOL_ACTION_BASE + DATABASE_POOL_ACTION_PER_NAME * names
+}
+
+/// The databases and extra logins a database order touches: its `databases` list (at least the
+/// one database) and its `users` list.
+fn database_names(params: &Value) -> usize {
+    let len = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    len("databases").max(1) + len("users")
+}
+
+/// The answer timeout for an order of `kind` with `params`. Docker `process.create` pulls an image
+/// and creates the container on the agent, so it uses [`DOCKER_PROCESS_ACTION_TIMEOUT`] while
+/// systemd `process.create` keeps [`PROCESS_ACTION_TIMEOUT`]. A database create, register, test
+/// clean or destroy grows with the databases and logins it touches.
+pub fn order_timeout(kind: &str, params: &Value) -> Duration {
+    match kind {
+        action::INSTANCE_CREATE
+            if params
+                .get("seed_archive")
+                .is_some_and(|archive| !archive.is_null()) =>
+        {
+            STEPS_ACTION_TIMEOUT + TRANSFER_ACTION_TIMEOUT
+        }
+        action::PROCESS_CREATE
+            if params.get("runtime").and_then(Value::as_str) == Some("docker") =>
+        {
+            DOCKER_PROCESS_ACTION_TIMEOUT
+        }
+        action::DATABASE_CREATE
+        | action::DATABASE_REGISTER
+        | action::DATABASE_TEST_CLEAN
+        | action::DATABASE_DESTROY => database_pool_timeout(database_names(params)),
+        action::INSTANCE_RELEASE_ENVIRONMENT => release_environment_timeout(params),
+        action::ROUTE_INGRESS_WATCH => orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT,
+        _ => action_timeout(kind),
+    }
+}
+
+/// The budget of a production `instance.release_environment`: the agent's longest wait for the Processes in its
+/// `restart` list, plus [`RELEASE_ENVIRONMENT_MARGIN`].
+fn release_environment_timeout(params: &Value) -> Duration {
+    let units = params
+        .get("restart")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    orbit_proto::release_limits::environment_worst_case(units) + RELEASE_ENVIRONMENT_MARGIN
+}
+
+/// Operation kinds.
+pub mod kind {
+    pub const NODE_ADD: &str = "node.add";
+    pub const NODE_REMOVE: &str = "node.remove";
+    pub const ROLE_ADD: &str = "node.role_add";
+    pub const ROLE_REMOVE: &str = "node.role_remove";
+    pub const ACTION: &str = "node.action";
+    pub const NODE_CONVERGE: &str = "node.converge";
+    pub const PROCESS_CREATE: &str = "process.create";
+    pub const PROCESS_START: &str = "process.start";
+    pub const PROCESS_STOP: &str = "process.stop";
+    pub const PROCESS_RESTART: &str = "process.restart";
+    pub const PROCESS_DESTROY: &str = "process.destroy";
+    pub const PROCESS_UPDATE: &str = "process.update";
+    /// Every kind that changes a Process. An Instance's Process names its Instance as `instance_id` in the input.
+    pub const PROCESS: [&str; 6] = [
+        PROCESS_CREATE,
+        PROCESS_UPDATE,
+        PROCESS_START,
+        PROCESS_STOP,
+        PROCESS_RESTART,
+        PROCESS_DESTROY,
+    ];
+}
+
+pub use orbit_proto::ActionError as JobError;
+
+pub type JobResult = Result<Value, JobError>;
+
+/// A job, boxed so a resumed Operation can pick its kind's job at run time.
+pub type Job = Pin<Box<dyn Future<Output = JobResult> + Send>>;
+
+/// The orders of the Operation a job runs for. Each order's id names its Operation, its action kind and its step:
+/// `<operation>.<kind>.<step>`. A job that sends one kind more than once in a varying set names each send's step
+/// ([`send_step`]); otherwise the step is the count of that kind's earlier sends in the run ([`send_action`]). A job
+/// that runs again after a Gateway restart sends the same ids, so the agent's journal answers what already ran, the
+/// action in flight is waited for, not run twice, and a journal answer is never another action's result.
+struct Steps {
+    operation: Uuid,
+    sent: Mutex<HashMap<String, u32>>,
+    run: std::sync::Arc<cancel::Run>,
+}
+
+tokio::task_local! {
+    static STEPS: Steps;
+}
+
+/// The Operation the current job runs for; none outside an Operation.
+pub fn current_operation() -> Option<Uuid> {
+    STEPS.try_with(|s| s.operation).ok()
+}
+
+/// The result of `step` previously recorded for the current Operation, if it already finished.
+pub async fn load_step(step: &str) -> Result<Option<Value>, String> {
+    let Some(op) = current_operation() else {
+        return Ok(None);
+    };
+    Ok(db::operation_step(op, step)
+        .await
+        .map_err(db_err)?
+        .map(|done| done.result))
+}
+
+/// Records that the current Operation finished `step` with `result`, so a resumed job skips it
+/// or continues an already-started rollback. Never pass secrets in `result`.
+pub async fn record_step(step: &str, result: &Value) -> Result<(), String> {
+    if let Some(op) = current_operation() {
+        db::put_operation_step(op, step, result, Utc::now())
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// The order id of `kind`'s send named `step`, or of its next counted send; a random one outside an Operation.
+fn order_id(kind: &str, step: Option<&str>) -> String {
+    STEPS
+        .try_with(|s| {
+            let step = step.map_or_else(
+                || {
+                    let mut sent = s.sent.lock().expect("sent orders");
+                    let n = sent.entry(kind.to_owned()).or_default();
+                    *n += 1;
+                    (*n - 1).to_string()
+                },
+                str::to_owned,
+            );
+            let id = format!("{}.{}.{step}", s.operation, kind.replace('_', "-"));
+            debug_assert!(orbit_proto::is_order_id(&id), "invalid order id {id}");
+            id
+        })
+        .unwrap_or_else(|_| Uuid::new_v4().to_string())
+}
+
+/// The id of the order of `kind` the current job sends as its step `step`, taken now: for a job that takes its ids before
+/// it knows which orders it sends, or sends them concurrently. `step` names the order (letters, digits and `-`, not a
+/// number, which [`send_action`]'s count uses), so a resumed job gives each order the id it had before a restart.
+pub fn step_order_id(kind: &str, step: &str) -> String {
+    order_id(kind, Some(step))
+}
+
+/// Records a running Operation and spawns `job` for it.
+pub async fn start<Fut>(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    input: Value,
+    job: impl FnOnce(AppState) -> Fut,
+) -> crate::db::Result<Operation>
+where
+    Fut: Future<Output = JobResult> + Send + 'static,
+{
+    let op = record(node, kind, input).await?;
+    run(state, op.clone(), job);
+    Ok(op)
+}
+
+/// Records a running Operation, so a caller can check and record in one transaction. [`run`]
+/// then starts its job, after the transaction commits.
+pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<Operation> {
+    record_with_status(node, kind, input, Status::Running).await
+}
+
+/// Holds the Instance as soon as its deploy is admitted, leaving it open to supersession until claimed.
+pub async fn record_queued_deploy(node: &str, input: Value) -> crate::db::Result<Operation> {
+    record_with_status(node, kinds::instances::DEPLOY, input, Status::Queued).await
+}
+
+async fn record_with_status(
+    node: &str,
+    kind: &str,
+    input: Value,
+    status: Status,
+) -> crate::db::Result<Operation> {
+    let op = Operation {
+        id: Uuid::new_v4(),
+        node: node.into(),
+        kind: kind.into(),
+        input,
+        status,
+        result: None,
+        error: None,
+        error_code: None,
+        created_at: Utc::now(),
+        finished_at: None,
+    };
+    db::insert_operation(&op).await?;
+    Ok(op)
+}
+
+/// The resources a running Operation holds. The input also supplies the keys when durable jobs resume.
+pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
+    use crate::locks::{Key, ResourceKind};
+
+    let mut keys = kinds::instances::held_instances(kind, input);
+    keys.extend(kinds::routes::held_route(kind, input));
+    if kind::PROCESS.contains(&kind) || kind == kinds::NODE_SERVICE_ATTACH {
+        keys.extend(input["process"].as_i64().map(kinds::process_key));
+    }
+    if kinds::schedules::ALL.contains(&kind) {
+        keys.extend(input["schedule_id"].as_str().map(kinds::schedules::key));
+    }
+    let database_key = |slug: &str| Key::new(ResourceKind::DatabaseConnection, slug);
+    match kind {
+        kinds::ROLE_RELOCATE => keys.extend(kinds::relocate_keys(input)),
+        attach::kind::DATABASE_ADD => {
+            keys.extend(input["slug"].as_str().map(database_key));
+        }
+        kinds::instances::CREATE => {
+            if let Some(databases) = input["databases"].as_array() {
+                keys.extend(
+                    databases
+                        .iter()
+                        .filter_map(|d| d["slug"].as_str())
+                        .map(database_key),
+                );
+            }
+        }
+        _ => {}
+    }
+    keys
+}
+
+/// Registers what running `op` holds ([`held_keys`]) in the lock map, right away so the next
+/// admission sees them. A rollback of the transaction that records `op` drops them; its end releases them
+/// ([`db::finish_operation`]).
+pub async fn hold(op: &Operation) -> crate::db::Result<()> {
+    if !op.status.is_open() {
+        return Ok(());
+    }
+    let keys = held_keys(&op.kind, &op.input);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    // A tool run of the Gateway binary has no state and runs no Operation.
+    let Ok(state) = laravel::container::resolve::<AppState>().await else {
+        return Ok(());
+    };
+    state.locks.hold(op.id, &op.kind, &keys);
+    let pending = PendingHold {
+        locks: state.locks.clone(),
+        id: op.id,
+        kept: false,
+    };
+    laravel::db::after_commit(move || {
+        let mut pending = pending;
+        pending.kept = true;
+        std::future::ready(Ok(()))
+    })
+    .await
+}
+
+/// The holds of an Operation whose record has not committed yet: dropped unkept (the transaction rolled back and
+/// discarded the after-commit work holding it), it releases them.
+struct PendingHold {
+    locks: crate::locks::Locks,
+    id: Uuid,
+    kept: bool,
+}
+
+impl Drop for PendingHold {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.locks.release(self.id);
+        }
+    }
+}
+
+/// Spawns the job of an Operation [`record`] stored.
+pub fn run<Fut>(state: &AppState, op: Operation, job: impl FnOnce(AppState) -> Fut)
+where
+    Fut: Future<Output = JobResult> + Send + 'static,
+{
+    drop(spawn(state, op, job(state.clone())));
+}
+
+/// Runs a recorded short Operation for a request that returns its completed result.
+pub async fn run_and_wait<Fut>(
+    state: &AppState,
+    op: Operation,
+    job: impl FnOnce(AppState) -> Fut,
+) -> Result<Operation, tokio::task::JoinError>
+where
+    Fut: Future<Output = JobResult> + Send + 'static,
+{
+    spawn(state, op, job(state.clone())).await
+}
+
+/// Runs a local job whose external effects must finish before the lock can be released.
+/// It has no cancellable agent orders or steps to resume.
+pub fn run_local(
+    state: &AppState,
+    mut op: Operation,
+    job: impl Future<Output = JobResult> + Send + 'static,
+    lock: orbit_extension::HostLock,
+) {
+    let settle_release = state.hooks.settle_release;
+    laravel::task::spawn(async move {
+        let _lock = lock;
+        finish(&mut op, job.await, settle_release).await;
+    });
+}
+
+/// Runs an internal job with the normal order and cancellation context.
+pub fn run_internal(
+    state: &AppState,
+    mut op: Operation,
+    job: impl Future<Output = JobResult> + Send + 'static,
+    lock: orbit_extension::HostLock,
+) {
+    let settle_release = state.hooks.settle_release;
+    spawn_job(state, op.id, async move {
+        let _lock = lock;
+        finish(&mut op, job.await, settle_release).await;
+    });
+}
+
+fn spawn(
+    state: &AppState,
+    mut op: Operation,
+    job: impl Future<Output = JobResult> + Send + 'static,
+) -> tokio::task::JoinHandle<Operation> {
+    let id = op.id;
+    let settle_release = state.hooks.settle_release;
+    spawn_job(state, id, async move {
+        if op.status == Status::Queued {
+            match db::claim_operation(id).await {
+                Ok(true) => op.status = Status::Running,
+                Ok(false) => return op,
+                Err(err) => {
+                    finish(&mut op, Err(db_err(err).into()), settle_release).await;
+                    return op;
+                }
+            }
+        }
+        finish(&mut op, job.await, settle_release).await;
+        op
+    })
+}
+
+/// Runs node work first, then commits the candidate records and the Operation's success together.
+pub fn run_committing<T, Job, Commit>(
+    state: &AppState,
+    mut op: Operation,
+    job: impl FnOnce(AppState) -> Job,
+    commit: impl FnOnce(T) -> Commit + Send + 'static,
+) where
+    T: Send + 'static,
+    Job: Future<Output = Result<T, JobError>> + Send + 'static,
+    Commit: Future<Output = db::Result<Value>> + Send + 'static,
+{
+    let job = job(state.clone());
+    let settle_release = state.hooks.settle_release;
+    drop(spawn_job(state, op.id, async move {
+        let error = match job.await {
+            Ok(candidate) => {
+                let result = db::transaction(async |_| {
+                    let result = commit(candidate).await?;
+                    conclude(&mut op, Ok(result));
+                    db::finish_operation_in_tx(&op).await
+                })
+                .await;
+                match result {
+                    Ok(()) => return,
+                    Err(error) => {
+                        if let Err(release) = interrupt::release(&op).await {
+                            tracing::error!(%release, id = %op.id, "release records after commit failed");
+                        }
+                        db_err(error).into()
+                    }
+                }
+            }
+            Err(error) => error,
+        };
+        finish(&mut op, Err(error), settle_release).await;
+    }));
+}
+
+fn spawn_job<T: Send + 'static>(
+    state: &AppState,
+    operation: Uuid,
+    job: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let guard = state.operation_runs.register(operation);
+    let steps = Steps {
+        operation,
+        sent: Mutex::default(),
+        run: std::sync::Arc::clone(&guard.run),
+    };
+    // laravel's task carries the application context, so the job's queries reach the database.
+    laravel::task::spawn(STEPS.scope(steps, async move {
+        let _guard = guard;
+        job.await
+    }))
+}
+
+async fn finish(
+    op: &mut Operation,
+    outcome: JobResult,
+    settle_release: Option<crate::state::SettleRelease>,
+) {
+    if op.kind == crate::operations::kinds::GATEWAY_RELEASE
+        && let Some(settle_release) = settle_release
+    {
+        if let Err(err) = settle_release(op, outcome).await {
+            tracing::error!(%err, id = %op.id, "store Gateway release outcome");
+        }
+        return;
+    }
+    conclude(op, outcome);
+    if let Err(err) = db::finish_operation(op).await {
+        tracing::error!(%err, id = %op.id, "store operation outcome");
+    }
+}
+
+/// Ends `op` with its job's outcome and logs it. Failure text and the named command-output fields in
+/// `Ok` results ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]) are redacted with
+/// [`orbit_redact::redact_credentials`], so a secret in a failed step's output (an agent's stderr,
+/// an SSH bootstrap error, or a converge step error) reaches neither the log, the store, nor
+/// `operation:show`. Data results (such as `database.read` rows) stay intact.
+pub fn conclude(op: &mut Operation, outcome: JobResult) {
+    let outcome = if outcome.is_ok() && cancel::stopped() {
+        Err(rpc::cancelled())
+    } else {
+        outcome
+    };
+    match outcome {
+        Ok(mut result) => {
+            let kind = if op.kind == kind::ACTION {
+                op.input["kind"].as_str().unwrap_or(&op.kind)
+            } else {
+                &op.kind
+            };
+            orbit_redact::redact_command_output(kind, &mut result);
+            op.status = Status::Succeeded;
+            op.result = (!result.is_null()).then_some(result);
+            op.error = None;
+            op.error_code = None;
+        }
+        Err(error) => {
+            op.status = if error.code() == rpc::CANCELLED {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            };
+            op.result = None;
+            op.error = Some(orbit_redact::redact_credentials(error.message()));
+            op.error_code = Some(error.code().into());
+        }
+    }
+    op.finished_at = Some(Utc::now());
+    tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, status = op.status.as_str(), error = ?op.error, "operation finished");
+}
+
+/// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
+/// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
+/// Every other kind ends at restart as `failed` ([`interrupt`]).
+pub const DURABLE: [&str; 7] = [
+    kind::NODE_ADD,
+    kinds::instances::CREATE,
+    kinds::instances::DEPLOY,
+    kinds::INSTANCE_TRANSFER,
+    kind::NODE_CONVERGE,
+    kinds::ROLE_RELOCATE,
+    kinds::GATEWAY_RELEASE,
+];
+
+/// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
+/// every other one ends `failed` with [`interrupt::ERROR`], and its records take the state its failure path leaves
+/// ([`interrupt::release`]), so its caller runs it again.
+pub async fn resume(
+    state: &AppState,
+    resumable: fn(&AppState, &Operation) -> Option<Job>,
+) -> crate::db::Result<()> {
+    let running = db::running_operations().await?;
+    // Every running Operation holds its resources again before any job starts; one that cannot resume releases them
+    // when it is marked failed.
+    for op in &running {
+        state
+            .locks
+            .hold(op.id, &op.kind, &held_keys(&op.kind, &op.input));
+    }
+    for mut op in running {
+        let job = if DURABLE.contains(&op.kind.as_str()) {
+            resumable(state, &op)
+        } else {
+            None
+        };
+        if let Some(job) = job {
+            tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
+            drop(spawn(state, op, job));
+        } else {
+            tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
+            op.status = Status::Failed;
+            op.error = Some(interrupt::ERROR.into());
+            op.error_code = Some(interrupt::CODE.into());
+            op.finished_at = Some(Utc::now());
+            // Keep the Operation eligible for recovery until its records are out of their in-progress states.
+            interrupt::release(&op).await?;
+            db::finish_operation(&op).await?;
+        }
+    }
+    db::processes::fail_unfinished(Utc::now()).await?;
+    Ok(())
+}
+
+/// Point-in-time liveness of `node` from the Gateway's single liveness rule; `None` when no node
+/// has that name.
+pub async fn node_liveness(state: &AppState, node: &str) -> Result<Option<Liveness>, String> {
+    Ok(load_node(node).await?.map(|n| state.presence.of(&n)))
+}
+
+pub fn db_err(err: laravel::Error) -> String {
+    tracing::error!(%err, "database error in operation");
+    "database error".into()
+}
+
+pub async fn load_node(name: &str) -> Result<Option<db::Node>, String> {
+    db::get_node(name).await.map_err(db_err)
+}
+
+/// node.action (debugging): sends any other action kind and returns its output.
+pub async fn node_action(state: AppState, node: String, kind: String, params: Value) -> JobResult {
+    send_action(&state, &node, &kind, params).await
+}
+
+/// Whether the node is online by the presence view; None when it is not known.
+pub async fn online(state: &AppState, node: &str) -> Result<Option<bool>, String> {
+    Ok(node_liveness(state, node).await?.map(Liveness::is_online))
+}
+
+pub async fn require_online(
+    state: &AppState,
+    node: &str,
+) -> Result<(), crate::operations::JobError> {
+    match online(state, node).await? {
+        None => Err(JobError::from(format!("node {node} not found")).with_code("node.not_found")),
+        Some(false) => {
+            Err(JobError::from(format!("node {node} is offline")).with_code("node.offline"))
+        }
+        Some(true) => Ok(()),
+    }
+}
+
+/// Sends one action to a node over NATS and returns its output.
+pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {
+    send_order(state, node, kind, params, order_id(kind, None)).await
+}
+
+/// Sends one action as the job's step `step` (letters, digits and `-`): its order id stays the same however many sends
+/// of `kind` the job skips on a later run.
+pub async fn send_step(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    step: &str,
+    params: Value,
+) -> JobResult {
+    send_order(state, node, kind, params, order_id(kind, Some(step))).await
+}
+
+/// Asks `node` one call ([`orbit_proto::rpc`]) and returns its reply, within [`call_timeout`]. The call is sealed to the
+/// node's key, as an order is.
+pub async fn call<C: rpc::Call>(
+    state: &AppState,
+    node: &str,
+    call: &C,
+) -> Result<C::Reply, String> {
+    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
+        None => return Err(format!("node {node} not found")),
+        Some(None) => {
+            return Err(format!(
+                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+            ));
+        }
+        Some(Some(key)) => key,
+    };
+    state
+        .bus
+        .call(node, &recipient, call, call_timeout(C::KIND))
+        .await
+}
+
+/// Sends one action as order `id` ([`step_order_id`]) and returns its output.
+pub async fn send_order(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    mut params: Value,
+    id: String,
+) -> JobResult {
+    // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
+    if !orbit_proto::is_order_id(&id) {
+        return Err(JobError::coded(
+            "operation.order_id_invalid",
+            format_args!("order id {id} is not 1 to 100 letters, digits, '-' or '.'"),
+        ));
+    }
+    state.firewall_ports.configure_order(kind, &mut params)?;
+    let timeout = order_timeout(kind, &params);
+    // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
+    let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
+        None => return Err(format!("node {node} not found").into()),
+        Some(None) => {
+            return Err(format!(
+                "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+            )
+            .into());
+        }
+        Some(Some(key)) => key,
+    };
+    let order = Order::sealed(
+        id,
+        kind.into(),
+        node,
+        &params,
+        Utc::now() + timeout,
+        &recipient,
+    )
+    .map_err(|err| format!("seal the order for node {node}: {err}"))?;
+    // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
+    Box::pin(cancel::send(&state.bus, node, &recipient, &order, timeout))
+        .await?
+        .into_result()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The agent's worst case for a database action touching `names` databases and logins: the sum
+    /// of the bounded waits on its longest path, each at its limit
+    /// (`orbit_proto::database_limits`). Logins and statements are counted from the agent's
+    /// `executor/database*` code and rounded up. Valkey changes use native ACL commands.
+    fn database_worst_case(kind: &str, names: u32) -> Duration {
+        use orbit_proto::database_limits as l;
+        let sql = |connects: u32, statements: u32, limit: Duration| {
+            l::CONNECT * connects + limit * statements
+        };
+        // Valkey user creation is the longest ACL change: two connects, two AUTHs, CONFIG GET,
+        // ACL SETUSER, ACL SAVE and, on save failure, ACL LOAD. Each command reads and writes.
+        let valkey_change = l::VALKEY_IO * 14;
+        match kind {
+            // Session setup, BEGIN, prepare, the statement and the rollback.
+            rpc::kind::DATABASE_TABLES
+            | rpc::kind::DATABASE_SCHEMA
+            | rpc::kind::DATABASE_QUERY
+            | action::DATABASE_WRITE => sql(1, 5, l::SQL_STATEMENT),
+            action::DATABASE_IMPORT => l::IMPORT_LOAD,
+            // Admin login, wrong-password probe and the user's own login; role, grants, checks.
+            action::DATABASE_USER_CREATE => sql(3, 16, l::ADMIN_STATEMENT),
+            // One Docker deadline covers both the server and its init container.
+            action::DATABASE_SERVER_DESTROY => l::CONTAINER_REMOVE,
+            // Owner phase (logins, lock, role, verifier, commit, probe, owner login), then per
+            // database its ownership check, create or drop, grants, its own login and checks.
+            action::DATABASE_CREATE
+            | action::DATABASE_REGISTER
+            | action::DATABASE_TEST_CLEAN
+            | action::DATABASE_DESTROY => (sql(3, 16, l::ADMIN_STATEMENT)
+                + sql(1, 8, l::ADMIN_STATEMENT) * names)
+                .max(valkey_change),
+            _ => unreachable!("{kind} is no database action"),
+        }
+    }
+
+    #[test]
+    fn every_database_action_waits_longer_than_the_agent_can_take() {
+        for kind in [
+            rpc::kind::DATABASE_TABLES,
+            rpc::kind::DATABASE_SCHEMA,
+            rpc::kind::DATABASE_QUERY,
+        ] {
+            assert!(call_timeout(kind) > database_worst_case(kind, 1), "{kind}");
+        }
+        for kind in [
+            action::DATABASE_WRITE,
+            action::DATABASE_IMPORT,
+            action::DATABASE_USER_CREATE,
+            action::DATABASE_SERVER_DESTROY,
+        ] {
+            let budget = order_timeout(kind, &serde_json::json!({}));
+            assert!(budget > database_worst_case(kind, 1), "{kind}");
+        }
+        for kind in [
+            action::DATABASE_CREATE,
+            action::DATABASE_REGISTER,
+            action::DATABASE_TEST_CLEAN,
+            action::DATABASE_DESTROY,
+        ] {
+            // Up to 34 databases (the database, its test database and 32 workers) and its logins.
+            for databases in 1..=34_u32 {
+                for users in [0_u32, 3] {
+                    let params = serde_json::json!({
+                        "databases": vec!["db"; databases as usize],
+                        "users": vec![serde_json::json!({"name": "u"}); users as usize],
+                    });
+                    let budget = order_timeout(kind, &params);
+                    let worst = database_worst_case(kind, databases + users);
+                    assert!(
+                        budget > worst,
+                        "{kind} {databases} {users}: {budget:?} {worst:?}"
+                    );
+                }
+            }
+            assert!(order_timeout(kind, &serde_json::json!({})) > database_worst_case(kind, 1));
+        }
+    }
+
+    /// A writer the log test reads back.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_operation_is_logged_and_kept_redacted() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let mut op = Operation {
+            id: Uuid::new_v4(),
+            kind: kind::ACTION.into(),
+            node: "n".into(),
+            input: json!({}),
+            status: Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        let stderr = crate::api::tests::SECRET_SHAPES
+            .map(|(line, _)| line)
+            .join("\n");
+        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr.into())));
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let error = op.error.unwrap();
+        assert!(log.contains("operation finished"), "{log}");
+        assert_eq!(op.status, Status::Failed);
+        for (_, secret) in crate::api::tests::SECRET_SHAPES {
+            assert!(!log.contains(secret), "{log}");
+            assert!(!error.contains(secret), "{error}");
+        }
+        assert!(log.contains(orbit_redact::REDACTED), "{log}");
+    }
+
+    #[test]
+    pub fn conclude_redacts_colored_tokens_pem_tails_and_ok_results() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let token = "ghp_0123456789abcdefghijABCDEFGHIJ";
+        let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+        let mut op = Operation {
+            id: Uuid::new_v4(),
+            kind: kind::ACTION.into(),
+            node: "n".into(),
+            input: json!({}),
+            status: Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        let stderr =
+            format!("{pem_body}\n-----END PRIVATE KEY-----\nremote: \x1b[31m{token}\x1b[0m denied");
+        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr.into())));
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let error = op.error.unwrap();
+        assert!(!log.contains(token), "{log}");
+        assert!(!log.contains(pem_body), "{log}");
+        assert!(!error.contains(token), "{error}");
+        assert!(!error.contains(pem_body), "{error}");
+        assert!(error.contains(orbit_redact::REDACTED), "{error}");
+
+        let mut ok_op = Operation {
+            id: Uuid::new_v4(),
+            kind: kind::NODE_CONVERGE.into(),
+            node: "n".into(),
+            input: json!({}),
+            status: Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        let url_secret = "s3cr3t-converge-url";
+        conclude(
+            &mut ok_op,
+            Ok(json!({
+                "nodes": {
+                    "n": {
+                        "roles": {
+                            "app-dev": {
+                                "status": "failed",
+                                "error": format!("https://x-access-token:{url_secret}@github.com/o/r.git \x1b[31m{token}\x1b[0m")
+                            }
+                        }
+                    }
+                }
+            })),
+        );
+        let stored = serde_json::to_string(&ok_op.result).unwrap();
+        assert!(!stored.contains(url_secret), "{stored}");
+        assert!(!stored.contains(token), "{stored}");
+        assert!(
+            stored.contains("https://[REDACTED]@github.com/o/r.git"),
+            "{stored}"
+        );
+    }
+
+    #[test]
+    fn role_actions_wait_longer() {
+        assert_eq!(action_timeout(action::ROLE_ADD), ROLE_ACTION_TIMEOUT);
+        // The agent's own waits in node.setup: its locks, apt's dpkg lock and the package update and install.
+        assert_eq!(action_timeout(action::NODE_SETUP), ROLE_ACTION_TIMEOUT);
+        assert!(action_timeout(action::NODE_SETUP) > Duration::from_secs(60 + 300 + 300 + 60));
+        assert_eq!(action_timeout(action::ROLE_REMOVE), ROLE_ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::NODE_CONVERGE), ROLE_ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::TOOL_CONVERGE), ROLE_ACTION_TIMEOUT);
+        for kind in [
+            action::TOOL_INSTALL,
+            action::TOOL_UPDATE,
+            action::TOOL_REMOVE,
+            action::TOOL_APT_REPOSITORY_ADD,
+        ] {
+            assert_eq!(action_timeout(kind), ROLE_ACTION_TIMEOUT, "{kind}");
+        }
+        assert_eq!(action_timeout(action::PING), ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::NODE_REMOVE), ACTION_TIMEOUT);
+        // An action that runs a step list waits out an hour of steps and more.
+        for kind in [
+            action::INSTANCE_DEPLOY,
+            action::INSTANCE_CREATE,
+            action::INSTANCE_SETUP,
+            action::INSTANCE_DESTROY,
+        ] {
+            assert_eq!(action_timeout(kind), STEPS_ACTION_TIMEOUT, "{kind}");
+            assert!(
+                action_timeout(kind).as_secs() > orbit_proto::step_limits::MAX_TOTAL_SECONDS,
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            action_timeout(action::SCHEDULE_CREATE),
+            PROCESS_ACTION_TIMEOUT
+        );
+        assert_eq!(call_timeout(rpc::kind::SCHEDULE_LOGS), ACTION_TIMEOUT);
+        assert_eq!(
+            action_timeout(action::PROCESS_RESTART),
+            PROCESS_ACTION_TIMEOUT
+        );
+        assert_eq!(call_timeout(rpc::kind::PROCESS_LOGS), ACTION_TIMEOUT);
+        assert_eq!(
+            action_timeout(action::PROCESS_UPDATE),
+            DOCKER_PROCESS_ACTION_TIMEOUT
+        );
+        assert_eq!(action_timeout(action::INSTANCE_WAKE), POWER_ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::INSTANCE_SLEEP), POWER_ACTION_TIMEOUT);
+        for kind in [
+            action::INSTANCE_TRANSFER_EXPORT,
+            action::INSTANCE_TRANSFER_IMPORT,
+        ] {
+            assert_eq!(action_timeout(kind), TRANSFER_ACTION_TIMEOUT, "{kind}");
+        }
+        assert_eq!(
+            action_timeout(action::INSTANCE_TRANSFER_RESTORE),
+            INSTANCE_ACTION_TIMEOUT
+        );
+        assert_eq!(
+            action_timeout(action::DATABASE_SERVER_CREATE),
+            DATABASE_SERVER_ACTION_TIMEOUT
+        );
+        assert_eq!(
+            action_timeout(action::WEBSOCKET_LISTENER),
+            WEBSOCKET_LISTENER_TIMEOUT
+        );
+    }
+
+    /// A production `env:update` or `env:sync` waits for the agent's config cache, web reload and every Process
+    /// restart under the release lock; its budget grows with the Processes it restarts.
+    #[test]
+    fn release_environment_waits_longer_than_agent_worst_case() {
+        for units in [0, 1, 4, 40] {
+            let restart: Vec<Value> = (0..units)
+                .map(|i| json!({"process_id": i + 1, "name": format!("worker-{i}")}))
+                .collect();
+            let budget = order_timeout(
+                action::INSTANCE_RELEASE_ENVIRONMENT,
+                &json!({"flavor": "production", "restart": restart}),
+            );
+            let worst = orbit_proto::release_limits::environment_worst_case(units);
+            assert!(
+                budget > worst,
+                "{units} restarts: budget {budget:?} must exceed agent worst case {worst:?}"
+            );
+        }
+        // One restart costs at least the agent's unit check and restart wait.
+        assert!(
+            orbit_proto::release_limits::environment_worst_case(1)
+                >= Duration::from_secs(60 + 120 + 60 + 30 + 120)
+        );
+    }
+
+    #[test]
+    fn docker_process_actions_wait_longer_than_agent_worst_case() {
+        // Agent worst case for Docker update: read (30 s) + pull (600 s) + apply (180 s)
+        // + forward check (30 + 5 + 120 = 155 s) + restore (180 s) + rollback check (155 s).
+        let worst_case = Duration::from_secs(30 + 600 + 180 + 155 + 180 + 155);
+        assert!(
+            action_timeout(action::PROCESS_UPDATE) > worst_case,
+            "process.update timeout {:?} must exceed agent worst case {:?}",
+            action_timeout(action::PROCESS_UPDATE),
+            worst_case
+        );
+        assert_eq!(
+            order_timeout(action::PROCESS_CREATE, &json!({"runtime": "docker"})),
+            DOCKER_PROCESS_ACTION_TIMEOUT
+        );
+        assert!(order_timeout(action::PROCESS_CREATE, &json!({"runtime": "docker"})) > worst_case);
+        // Systemd process.create keeps PROCESS_ACTION_TIMEOUT (5 min).
+        assert_eq!(
+            order_timeout(action::PROCESS_CREATE, &json!({"command": ["/bin/true"]})),
+            PROCESS_ACTION_TIMEOUT
+        );
+        assert_eq!(
+            action_timeout(action::PROCESS_CREATE),
+            PROCESS_ACTION_TIMEOUT
+        );
+    }
+}
+
+pub mod cluster_routes;
+pub mod environment;
+
+#[cfg(test)]
+mod order_id_tests {
+    use super::*;
+    use serde_json::json;
+    /// An id the agent cannot journal fails the send at once instead of waiting out the order's timeout.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_order_id_the_agent_would_drop_is_refused_before_sending(app: laravel::Application) {
+        let s = crate::api::tests::state(&app).await;
+        let operation = Uuid::new_v4();
+        for id in [
+            format!("{operation}.instance-connection-environment.attach-db-ANALYTICS_DB"),
+            format!("{operation}.{}", "x".repeat(100)),
+        ] {
+            let err = send_order(
+                &s,
+                "n1",
+                action::INSTANCE_CONNECTION_ENVIRONMENT,
+                json!({}),
+                id,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.code() == "operation.order_id_invalid", "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_sends_the_same_order_ids_each_time_it_runs() {
+        let operation = Uuid::new_v4();
+        let run = |skip_first_role: bool| async move {
+            STEPS
+                .scope(
+                    Steps {
+                        operation,
+                        sent: Mutex::default(),
+                        run: Default::default(),
+                    },
+                    async move {
+                        let mut ids = vec![order_id(action::NODE_SETUP, None)];
+                        if !skip_first_role {
+                            ids.push(order_id(action::ROLE_ADD, Some("app-dev")));
+                        }
+                        ids.push(order_id(action::ROLE_ADD, Some("database")));
+                        ids.push(order_id(action::PROCESS_INSTALL_INSTANCE_DEFINITIONS, None));
+                        ids.push(order_id(action::PROCESS_INSTALL_INSTANCE_DEFINITIONS, None));
+                        ids
+                    },
+                )
+                .await
+        };
+        let first = run(false).await;
+        assert_eq!(
+            first,
+            [
+                format!("{operation}.node.setup.0"),
+                format!("{operation}.role.add.app-dev"),
+                format!("{operation}.role.add.database"),
+                format!("{operation}.process.install-instance-definitions.0"),
+                format!("{operation}.process.install-instance-definitions.1"),
+            ]
+        );
+        assert!(first.iter().all(|id| orbit_proto::is_order_id(id)));
+        assert_eq!(run(false).await, first);
+        // A run that skips a step it finished gives every later step the id it had before.
+        let mut resumed = first.clone();
+        resumed.remove(1);
+        assert_eq!(run(true).await, resumed);
+        // Outside an Operation every order is new.
+        assert_ne!(order_id("ping", None), order_id("ping", None));
+    }
+}

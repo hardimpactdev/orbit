@@ -237,8 +237,8 @@ fn vault_sync_uses_no_polling_timers() {
 fn factory_auto_merge_uses_no_polling_timers() {
     let mut files = Vec::new();
     sources(&crates_dir().join("ext-factory/src"), &mut files);
-    files.push(crates_dir().join("gateway/src/api/github.rs"));
-    files.push(crates_dir().join("gateway/src/api/github/merge_events.rs"));
+    files.push(crates_dir().join("gateway-projects/src/api/github.rs"));
+    files.push(crates_dir().join("gateway-projects/src/api/github/merge_events.rs"));
     assert_no_polling_timers(&files);
 }
 

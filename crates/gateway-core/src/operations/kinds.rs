@@ -1,0 +1,227 @@
+//! Operation identities and the resources claimed across families.
+use crate::locks::{Key, ResourceKind};
+use serde_json::Value;
+
+pub const INSTANCE_CLONE: &str = "instance.clone";
+pub const INSTANCE_ROLLBACK: &str = "instance.rollback";
+/// `env:sync` of a production Instance.
+pub const ENV_SYNC: &str = "env.sync";
+pub const INSTANCE_SLEEP: &str = "instance.sleep";
+pub const INSTANCE_WAKE: &str = "instance.wake";
+pub const INSTANCE_TRANSFER: &str = "instance.transfer";
+/// The Operation kind of `env:update` and `env:sync`.
+pub const INSTANCE_ENVIRONMENT: &str = "instance.sync_environment";
+pub const ROLE_RELOCATE: &str = "node.role_relocate";
+/// The Operation kind.
+pub const INSTANCE_SETUP: &str = "instance.setup";
+pub const NODE_SERVICE_ATTACH: &str = "instance.node_service_attach";
+pub const NODE_SERVICE_DETACH: &str = "instance.node_service_detach";
+pub const GATEWAY_RELEASE: &str = "gateway.release";
+/// The `node` an Operation over several nodes records; no node can have this name.
+pub const CONVERGE_MANY: &str = "*";
+
+/// Lock key held by a running Process Operation.
+pub fn process_key(id: i64) -> crate::locks::Key {
+    crate::locks::Key::new(crate::locks::ResourceKind::Process, id.to_string())
+}
+
+fn ids(input: &Value, field: &str) -> Vec<i64> {
+    input[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .collect()
+}
+
+pub fn relocate_keys(input: &Value) -> impl Iterator<Item = Key> {
+    ids(input, "instance_ids")
+        .into_iter()
+        .map(instances::instance_key)
+        .chain(ids(input, "route_ids").into_iter().map(routes::route_key))
+}
+
+/// Operation kinds.
+pub mod databases {
+    pub const SERVER_CREATE: &str = "database_server.create";
+    pub const CREATE: &str = "database.create";
+    pub const REGISTER: &str = "database.register";
+    pub const DESTROY: &str = "database.destroy";
+    pub const USER_CREATE: &str = "database_user.create";
+    pub const SERVER_DESTROY: &str = "database_server.destroy";
+    pub const WRITE: &str = "database.write";
+    pub const IMPORT: &str = "database.import";
+    pub const TEST_POOL_RELEASE: &str = "database.test_pool_release";
+    pub const TEST_POOL_CLEANUP: &str = "database.test_pool_cleanup";
+
+    /// Every kind that holds its server's `database_server:{id}` fence while it runs. A new
+    /// Operation on the server is refused while one of these runs. A read is a call, not an
+    /// Operation: it holds no server fence and never holds up a server Operation.
+    pub const SERVER_FENCED: &[&str] = &[
+        SERVER_CREATE,
+        SERVER_DESTROY,
+        CREATE,
+        REGISTER,
+        DESTROY,
+        USER_CREATE,
+        TEST_POOL_RELEASE,
+        TEST_POOL_CLEANUP,
+        WRITE,
+        IMPORT,
+    ];
+}
+
+pub mod routes {
+    use super::{Key, ResourceKind, Value};
+
+    pub fn route_key(id: i64) -> Key {
+        Key::new(ResourceKind::Route, id.to_string())
+    }
+
+    /// The Route a running Operation of `kind` changes, which it holds: its input's `route_id`, for each Route kind.
+    pub fn held_route(kind: &str, input: &Value) -> Option<Key> {
+        HOLDING_KINDS
+            .contains(&kind)
+            .then(|| input["route_id"].as_i64())
+            .flatten()
+            .map(route_key)
+    }
+
+    /// The Route kinds that hold the Instances named by their input's `instance_id` and `previous_instance_id` while they
+    /// run: a deploy, rollback or another Instance change waits for them or is refused, as each Route change rewrites the
+    /// Instance's domain, `APP_URL`, `.env` and dev-server units, and converges its node's Caddy.
+    pub const HOLDING_KINDS: [&str; 4] = [CREATE, UPDATE, TARGET_SET, DESTROY];
+
+    pub const CREATE: &str = "route.create";
+    pub const DESTROY: &str = "route.destroy";
+    pub const TARGET_SET: &str = "route.target_set";
+    pub const CADDY_CONVERGE: &str = "route.caddy_converge";
+    pub const UPDATE: &str = "route.update";
+}
+pub mod schedules {
+    use orbit_proto::action;
+
+    pub const CREATE: &str = "schedule.create";
+
+    pub const ENABLE: &str = "schedule.enable";
+
+    pub const DISABLE: &str = "schedule.disable";
+
+    pub const RUN: &str = "schedule.run";
+
+    pub const DESTROY: &str = "schedule.destroy";
+
+    pub const INSTALL: &str = action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS;
+
+    /// Every kind that changes or runs a Schedule. Each records `instance_id` in its Operation input.
+    pub const ALL: [&str; 6] = [CREATE, ENABLE, DISABLE, RUN, DESTROY, INSTALL];
+
+    pub fn key(id: &str) -> crate::locks::Key {
+        crate::locks::Key::new(crate::locks::ResourceKind::Schedule, id)
+    }
+}
+pub mod instances {
+    use super::{Key, ResourceKind, Value};
+    use crate::AppState;
+    use orbit_proto::action;
+    pub const CREATE: &str = "instance.create";
+    pub const DEPLOY: &str = "instance.deploy";
+    pub const DESTROY: &str = "instance.destroy";
+    /// Every Operation kind that holds an Instance while it runs: a deploy, rollback or another lifecycle change waits.
+    /// A Route change holds the Instance it serves.
+    pub fn holding_kinds() -> Vec<&'static str> {
+        let mut kinds = vec![
+            CREATE,
+            DEPLOY,
+            DESTROY,
+            super::INSTANCE_CLONE,
+            super::INSTANCE_ROLLBACK,
+            super::ENV_SYNC,
+            super::INSTANCE_SLEEP,
+            super::INSTANCE_WAKE,
+            super::INSTANCE_TRANSFER,
+            super::INSTANCE_ENVIRONMENT,
+            super::ROLE_RELOCATE,
+            super::INSTANCE_SETUP,
+            action::INSTANCE_MAILPIT_SETUP,
+            super::NODE_SERVICE_ATTACH,
+            super::NODE_SERVICE_DETACH,
+        ];
+        kinds.extend(crate::operations::attach::kind::ALL);
+        kinds.extend(super::schedules::ALL);
+        kinds.extend(super::routes::HOLDING_KINDS);
+        kinds
+    }
+
+    /// Every Operation kind that holds an Instance at admission: its lifecycle changes and Schedule
+    /// Operations ([`holding_kinds`]) and the changes of its Processes. A change of an Instance's
+    /// Process or Schedule waits for the same kinds (Orbit's Process admission lock is one per Instance).
+    pub fn busy_kinds() -> Vec<&'static str> {
+        let mut kinds = holding_kinds();
+        kinds.extend(crate::operations::kind::PROCESS);
+        kinds
+    }
+
+    /// The lock key of Instance `id`, which running Operations of [`busy_kinds`] hold.
+    pub fn instance_key(id: i64) -> Key {
+        Key::new(ResourceKind::Instance, id.to_string())
+    }
+
+    /// The Instances an Operation of `kind` holds while it runs, from its input: the Instance it works on, a production
+    /// Instance's candidate (an `instance.clone` holds it until it ends), and the Instance a Route moves away from
+    /// (`route.target_set` rewrites its domain, `APP_URL` and units). None for a kind that holds no Instance.
+    pub fn held_instances(kind: &str, input: &Value) -> Vec<Key> {
+        if !busy_kinds().contains(&kind) {
+            return Vec::new();
+        }
+        [
+            "instance_id",
+            "candidate_instance_id",
+            "previous_instance_id",
+        ]
+        .iter()
+        .filter_map(|field| input[*field].as_i64())
+        .map(instance_key)
+        .collect()
+    }
+
+    /// Whether a running Operation of `kinds` holds Instance `id`, for code that has no [`AppState`] at hand. Inside an
+    /// admission transaction it answers with the holds of every Operation recorded before.
+    pub async fn busy(id: i64, kinds: &[&str]) -> bool {
+        laravel::container::resolve::<AppState>()
+            .await
+            .is_ok_and(|state| state.locks.held_by(&instance_key(id), kinds))
+    }
+
+    /// Orbit's Process admission lock: waits while a running Operation of `kinds` holds Instance `id`, up to `wait`, on the
+    /// lock map itself. Answers whether the Instance came free. The caller checks again inside the transaction that
+    /// records its Operation.
+    pub async fn wait_until_free(
+        state: &AppState,
+        id: i64,
+        kinds: &[&str],
+        wait: std::time::Duration,
+    ) -> bool {
+        state.locks.wait_free(&instance_key(id), kinds, wait).await
+    }
+}
+pub const PROCESS_RUNNING: &str = "running";
+
+pub mod tools {
+    pub const APT_REPOSITORY_REMOVE: &str = "tool.apt_repository_remove";
+
+    pub const APT_REPOSITORY_ADD: &str = "tool.apt_repository_add";
+
+    pub const CONVERGE: &str = "tool.converge";
+
+    /// Operation kinds.
+    pub const INSTALL: &str = "tool.install";
+    pub const UPDATE: &str = "tool.update";
+    pub const REMOVE: &str = "tool.remove";
+}
+
+pub mod firewall {
+    pub const ALLOW: &str = "firewall.allow";
+    pub const DENY: &str = "firewall.deny";
+    pub const REMOVE: &str = "firewall.remove";
+}

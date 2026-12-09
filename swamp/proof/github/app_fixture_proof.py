@@ -8,7 +8,7 @@ sync, the signed webhook, destroy and adopt. The Gateway must run with ORBIT_GIT
 
     python3 app_fixture_proof.py --key test_app_key.pem [--api http://10.232.2.11:8080] [--env /etc/orbit/gateway.env]
 
-The key is the throwaway test key committed under crates/gateway/src/github/. The Gateway must recognize its own
+The key is the throwaway test key committed under crates/gateway-test-support/fixtures/. The Gateway must recognize its own
 serving address. Before running, assign an unused local address in the clone's WireGuard CIDR, for example
 `ip address add 10.232.2.99/32 dev lo`. Pass `--peer-address` if it differs from 10.232.2.99. The proof first calls
 from this address as an unknown peer, then enrolls it without a Gateway grant. Exit 0 when every step passes.

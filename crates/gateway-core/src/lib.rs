@@ -1,0 +1,47 @@
+//! Shared Gateway state, persistence, transport, and operation runner.
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::dbg_macro,
+        clippy::todo,
+        clippy::undocumented_unsafe_blocks,
+        clippy::panic_in_result_fn
+    )
+)]
+
+pub mod api;
+pub mod app;
+pub mod extensions;
+pub mod operations;
+pub mod state;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod testing;
+pub mod validation;
+pub use state::{AppState, Config, Serving};
+pub mod access;
+pub mod bootstrap;
+pub mod bus;
+pub mod conn_relay;
+pub mod converge;
+pub mod db;
+pub mod extension_host;
+pub mod firewall;
+pub mod lan;
+pub mod locks;
+pub mod logs;
+pub mod nats_auth;
+pub mod nats_config;
+pub mod node_metrics;
+pub mod objects;
+pub mod pki;
+pub mod power_notices;
+pub mod presence;
+pub mod presets;
+pub mod realtime;
+pub mod redact;
+pub mod release_alerts;
+pub mod secret;
+pub mod ssh;
+pub mod vpn_zone;

@@ -98,19 +98,14 @@ fn response(data: impl serde::Serialize, request_id: &RequestId, status: StatusC
         .into_response()
 }
 
-async fn automation_status(
-    state: Inject<AppState>,
-    Extension(request_id): Extension<RequestId>,
-) -> ApiResult<Response> {
-    let status = automation::state().await?.status(&state);
+async fn automation_status(Extension(request_id): Extension<RequestId>) -> ApiResult<Response> {
+    let status = automation::state()
+        .await?
+        .status(&*crate::gateway_release::service().await?);
     Ok(response(status, &request_id, StatusCode::OK))
 }
 
-async fn change_automation(
-    state: &AppState,
-    request_id: &RequestId,
-    change: Change,
-) -> ApiResult<Response> {
+async fn change_automation(request_id: &RequestId, change: Change) -> ApiResult<Response> {
     let status = automation::change(change)
         .await?
         .ok_or_else(|| {
@@ -119,29 +114,20 @@ async fn change_automation(
                 "Automatic Gateway releases are not paused.",
             )
         })?
-        .status(state);
+        .status(&*crate::gateway_release::service().await?);
     Ok(response(status, request_id, StatusCode::OK))
 }
 
-async fn enable(
-    state: Inject<AppState>,
-    Extension(request_id): Extension<RequestId>,
-) -> ApiResult<Response> {
-    change_automation(&state, &request_id, Change::Enable).await
+async fn enable(Extension(request_id): Extension<RequestId>) -> ApiResult<Response> {
+    change_automation(&request_id, Change::Enable).await
 }
 
-async fn disable(
-    state: Inject<AppState>,
-    Extension(request_id): Extension<RequestId>,
-) -> ApiResult<Response> {
-    change_automation(&state, &request_id, Change::Disable).await
+async fn disable(Extension(request_id): Extension<RequestId>) -> ApiResult<Response> {
+    change_automation(&request_id, Change::Disable).await
 }
 
-async fn resume(
-    state: Inject<AppState>,
-    Extension(request_id): Extension<RequestId>,
-) -> ApiResult<Response> {
-    change_automation(&state, &request_id, Change::Resume).await
+async fn resume(Extension(request_id): Extension<RequestId>) -> ApiResult<Response> {
+    change_automation(&request_id, Change::Resume).await
 }
 
 pub(super) async fn replay(id: Uuid, request_id: &RequestId) -> ApiResult<Response> {
@@ -252,6 +238,7 @@ enum Request {
 }
 
 async fn start(state: &AppState, request_id: &RequestId, request: Request) -> ApiResult<Response> {
+    let release = crate::gateway_release::service().await?;
     let (op, record) = super::transaction(async || {
         if records::active().await? {
             return Err(ApiError::conflict(
@@ -259,7 +246,7 @@ async fn start(state: &AppState, request_id: &RequestId, request: Request) -> Ap
                 "Another Gateway release is queued or running.",
             ));
         }
-        let current = state.release.current().map_err(|err| {
+        let current = release.settings.current().map_err(|err| {
             tracing::debug!(%err, "Gateway release layout unavailable");
             not_adopted()
         })?;
@@ -281,7 +268,7 @@ async fn start(state: &AppState, request_id: &RequestId, request: Request) -> Ap
                 if id != release_id(&last.previous) {
                     return Err(not_prepared());
                 }
-                let target = state.release.version(&id).map_err(|_| not_prepared())?;
+                let target = release.settings.version(&id).map_err(|_| not_prepared())?;
                 if target.commit != last.previous {
                     return Err(not_prepared());
                 }

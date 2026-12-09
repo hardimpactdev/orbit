@@ -25,8 +25,7 @@ use crate::{
     operations::{self, converge::Target, kind},
 };
 
-/// The `node` an Operation over several nodes records; no node can have this name.
-pub const MANY: &str = "*";
+pub use orbit_gateway_core::operations::kinds::CONVERGE_MANY as MANY;
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.post("node:converge", "/nodes/{node}/converge", node_converge);
@@ -769,7 +768,7 @@ mod tests {
         node("n1", &[("websocket", "active")]).await;
         node("n2", &[("app-dev", "active"), ("database", "active")]).await;
         node("n3", &[("database", "active")]).await;
-        crate::api::routes::mailpit::seed_ready_route(&state, "n2").await;
+        crate::api::resource_tests::mailpit::seed_ready_route(&state, "n2").await;
         report(&state, "n1", &[("websocket", true)]).await;
         report(&state, "n2", &[("app-dev", true), ("database", true)]).await;
 
@@ -824,7 +823,7 @@ mod tests {
             // `first` failed without checking in; `second` holds the active singleton.
             node(&first, &[(singleton, "failed"), ("app-dev", "active")]).await;
             node(&second, &[(singleton, "active")]).await;
-            crate::api::routes::mailpit::seed_ready_route(&state, &first).await;
+            crate::api::resource_tests::mailpit::seed_ready_route(&state, &first).await;
             report(&state, &first, &[(singleton, true), ("app-dev", true)]).await;
             report(&state, &second, &[(singleton, true)]).await;
 

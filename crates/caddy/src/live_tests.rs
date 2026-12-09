@@ -940,8 +940,8 @@ async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_roo
         return;
     };
     let old = Live::start().await.unwrap();
-    let root = include_str!("../../gateway/src/pki_fixtures/throwaway-root.crt");
-    let key = include_str!("../../gateway/src/pki_fixtures/throwaway-root.pkcs8.key");
+    let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.pkcs8.key");
     let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
     for live in [&router, &old] {
         let pair = KeyPair::generate().unwrap();
@@ -1075,8 +1075,8 @@ async fn analytics_tracking_route_serves_only_its_paths_and_is_withdrawn() {
     };
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 
-    let root = include_str!("../../gateway/src/pki_fixtures/throwaway-root.crt");
-    let key = include_str!("../../gateway/src/pki_fixtures/throwaway-root.pkcs8.key");
+    let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.pkcs8.key");
     let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
     let pair = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::default();

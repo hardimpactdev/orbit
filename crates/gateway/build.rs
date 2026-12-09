@@ -7,7 +7,6 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 fn main() {
-    println!("cargo::rerun-if-changed=database/migrations");
     let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
     println!(
         "cargo::rerun-if-changed={}",

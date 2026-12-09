@@ -1,3 +1,4 @@
+use orbit_gateway_test_support::github::{TEST_KEY, store_app, store_app_with_secret};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -23,10 +24,6 @@ use crate::{
     api::tests::{SERVING_NODE, assert_operations_hold_none_of, record_serving},
     bus,
     db::{self, instances},
-    github::{
-        tests::TEST_KEY,
-        token::cache_tests::{store_app, store_app_with_secret},
-    },
 };
 
 #[path = "factory_merge/webhook.rs"]

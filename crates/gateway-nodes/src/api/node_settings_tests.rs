@@ -1,0 +1,404 @@
+//! `node:update` and `node:role:relocate` handler tests. NATS is not running, so a relocate's role actions fail as for
+//! an offline node; the agent paths are proven end to end.
+
+use axum::http::{Method, StatusCode};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::Utc;
+use laravel::Application;
+use serde_json::{Value, json};
+
+use crate::api::tests::{TestState, call, state};
+use crate::db::{self, firewall as fdb};
+
+async fn node(name: &str, roles: &[&str]) {
+    let roles: Vec<String> = roles.iter().map(|r| (*r).to_owned()).collect();
+    db::insert_node(name, "10.0.0.5", &roles, Utc::now())
+        .await
+        .unwrap();
+    for r in &roles {
+        db::set_role(name, r, "active", Utc::now()).await.unwrap();
+    }
+}
+
+async fn patch(state: &TestState, node: &str, body: Value) -> (StatusCode, Value) {
+    call(
+        state,
+        Method::PATCH,
+        &format!("/api/v1/nodes/{node}"),
+        Some(body),
+    )
+    .await
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn managed_linux_address_cannot_be_changed_with_node_update(app: Application) {
+    let state = state(&app).await;
+    node("managed", &[]).await;
+    db::access::set_address("managed", Some("10.44.0.5"))
+        .await
+        .unwrap();
+    let (status, reply) = patch(&state, "managed", json!({"wireguard_ip": "10.44.0.6"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.wireguard_ip_managed");
+    let (status, reply) = patch(&state, "managed", json!({"wireguard_ip": "10.44.0.5"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["meta"]["skipped"], "node.unchanged");
+    assert_eq!(reply["data"]["wireguard_ip"], "10.44.0.5");
+}
+
+fn key(byte: u8) -> String {
+    STANDARD.encode([byte; 32])
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_operator_device_takes_a_platform_a_key_and_a_new_name(app: Application) {
+    let state = state(&app).await;
+    node("ipad", &[]).await;
+    fdb::insert(
+        &fdb::NewRule {
+            node: "ipad",
+            action: "allow",
+            port: "8443",
+            protocol: "tcp",
+            source: "any",
+            label: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let (status, res) = patch(
+        &state,
+        "ipad",
+        json!({"platform": "ipados", "wireguard_public_key": key(1), "name": "nicks-ipad"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["name"], "nicks-ipad");
+    assert_eq!(res["data"]["platform"], "ipados");
+    assert_eq!(res["data"]["wireguard_public_key"], key(1));
+    // Every record keyed by the name follows it.
+    assert!(db::get_node("ipad").await.unwrap().is_none());
+    assert_eq!(fdb::list(Some("nicks-ipad")).await.unwrap().len(), 1);
+    assert_eq!(db::tools::list("nicks-ipad").await.unwrap().len(), 1);
+    let (status, _) = call(&state, Method::GET, "/api/v1/nodes/ipad", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A repeat of the same values writes nothing and says so.
+    let (status, res) = patch(
+        &state,
+        "nicks-ipad",
+        json!({"name": "nicks-ipad", "platform": "ipados", "wireguard_public_key": key(1)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["meta"]["skipped"], "node.unchanged");
+    let (_, res) = patch(&state, "nicks-ipad", json!({"platform": "macos"})).await;
+    assert!(res.get("meta").is_none(), "{res}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn only_an_unmanaged_node_takes_a_platform(app: Application) {
+    let state = state(&app).await;
+    node("web", &["app-dev"]).await;
+    node("n1", &[]).await;
+    crate::presence::test_heartbeat("n1", Utc::now())
+        .await
+        .unwrap();
+    for name in ["web", "n1"] {
+        let (status, res) = patch(&state, name, json!({"platform": "macos"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{name}: {res}");
+        assert_eq!(res["error"]["code"], "node.platform_managed");
+    }
+    // Its own platform again is no change, so it is not refused.
+    let (status, res) = patch(&state, "web", json!({"platform": "linux"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["meta"]["skipped"], "node.unchanged");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn update_validates_its_fields(app: Application) {
+    let state = state(&app).await;
+    node("n1", &[]).await;
+    node("n2", &[]).await;
+    for body in [
+        json!({}),
+        json!({"lan_ip": "::1"}),
+        json!({"lan_ip": "203.0.113.1"}),
+        json!({"name": "bad name"}),
+        json!({"name": 5}),
+        json!({"name": "n2"}),
+        json!({"platform": "windows"}),
+        json!({"platform": "macos", "wireguard_public_key": "abc"}),
+        json!({"platform": "macos", "wireguard_public_key": STANDARD.encode([1u8; 31])}),
+    ] {
+        let (status, res) = patch(&state, "n1", body.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+    }
+    let (status, _) = patch(&state, "zz", json!({"platform": "linux"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_managed_node_keeps_its_name_and_its_own_key(app: Application) {
+    let state = state(&app).await;
+    node("n1", &[]).await;
+    crate::presence::test_heartbeat("n1", Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = patch(&state, "n1", json!({"name": "n9"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.rename_managed");
+    let (status, res) = patch(&state, "n1", json!({"wireguard_public_key": key(2)})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.wireguard_key_managed");
+    assert!(db::get_node("n1").await.unwrap().is_some());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_managed_node_after_credential_rotation_keeps_its_name_and_platform(app: Application) {
+    let state = state(&app).await;
+    node("n1", &[]).await;
+    let (nats_key, _) = crate::nats_auth::issue_node_key();
+    db::set_nats_key("n1", &nats_key).await.unwrap();
+    crate::presence::test_heartbeat("n1", Utc::now())
+        .await
+        .unwrap();
+    let (status, _) = call(&state, Method::POST, "/api/v1/nodes/n1/credentials", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated = db::get_node("n1").await.unwrap().unwrap();
+    assert!(rotated.seal_key.is_none());
+    assert_eq!(rotated.version.as_deref(), Some("0.1.0"));
+
+    for (body, code) in [
+        (json!({"platform": "macos"}), "node.platform_managed"),
+        (json!({"name": "n9"}), "node.rename_managed"),
+    ] {
+        let (status, res) = patch(&state, "n1", body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], code);
+    }
+    let current = db::get_node("n1").await.unwrap().unwrap();
+    assert_eq!(current.nats_key, rotated.nats_key);
+    assert_eq!(current.platform, "linux");
+    assert!(db::get_node("n9").await.unwrap().is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_wireguard_key_is_unique_and_never_the_hubs(app: Application) {
+    let state = state(&app).await;
+    node("hub", &["vpn"]).await;
+    node("mac", &[]).await;
+    node("ipad", &[]).await;
+    db::node_settings::set_wireguard_key("hub", &key(9))
+        .await
+        .unwrap();
+    let (status, res) = patch(
+        &state,
+        "mac",
+        json!({"platform": "macos", "wireguard_public_key": key(9)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.wireguard_key_hub");
+    let (status, res) = patch(
+        &state,
+        "mac",
+        json!({"platform": "macos", "wireguard_public_key": key(3)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let (status, res) = patch(
+        &state,
+        "ipad",
+        json!({"platform": "ipados", "wireguard_public_key": key(3)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.wireguard_key_taken");
+    // Nothing of a refused request is written.
+    assert_eq!(
+        db::get_node("ipad").await.unwrap().unwrap().platform,
+        "linux"
+    );
+    db::node_settings::set_platform("hub", "macos")
+        .await
+        .unwrap();
+    let (status, res) = patch(&state, "hub", json!({"wireguard_public_key": key(4)})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "node.wireguard_key_hub");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: Application) {
+    let state = state(&app).await;
+    node("beast", &[]).await;
+
+    // Setting Beast's role settings succeeds before app-dev is added.
+    let (status, res) = patch(
+        &state,
+        "beast",
+        json!({
+            "settings": {
+                "caddy_http_port": 8480,
+                "caddy_https_port": 8444,
+                "instance_project": "omega-instances",
+                "instance_pool": "omega-instances",
+                "zfs_parent_dataset": "fast",
+                "zfs_arc_max": 16_466_888_192_u64,
+                "mailpit_smtp_port": 1125,
+                "mailpit_ui_port": 8125
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["settings"]["caddy_http_port"], 8480);
+    assert_eq!(res["data"]["settings"]["caddy_https_port"], 8444);
+    assert_eq!(
+        res["data"]["settings"]["instance_project"],
+        "omega-instances"
+    );
+    assert_eq!(res["data"]["settings"]["zfs_parent_dataset"], "fast");
+    assert_eq!(res["data"]["settings"]["zfs_arc_max"], 16_466_888_192_u64);
+
+    // Repeating the same values reports unchanged.
+    let (status, res) = patch(
+        &state,
+        "beast",
+        json!({"settings": {"caddy_http_port": 8480}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["meta"]["skipped"], "node.unchanged");
+
+    // Invalid fields are refused with 422.
+    for bad in [
+        json!({"settings": {"unknown_key": 1}}),
+        json!({"settings": {"caddy_http_port": 8444}}),
+        json!({"settings": {"instance_project": "default"}}),
+        json!({"settings": {"zfs_parent_dataset": "/fast"}}),
+        json!({"settings": {"zfs_arc_max": 100}}),
+    ] {
+        let (status, res) = patch(&state, "beast", bad.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {res}");
+    }
+
+    // Once app-dev is active, changing project/pool/zfs_parent_dataset refuses with 409 node.role_active.
+    db::set_role("beast", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    for locked in [
+        json!({"settings": {"instance_project": "other-instances"}}),
+        json!({"settings": {"instance_pool": "other-pool"}}),
+        json!({"settings": {"zfs_parent_dataset": "tank"}}),
+    ] {
+        let (status, res) = patch(&state, "beast", locked.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{locked}: {res}");
+        assert_eq!(res["error"]["code"], "node.role_active");
+    }
+
+    // Live-tunable settings (Caddy ports, ZFS ARC cap, null to clear) still update while app-dev is active.
+    let (status, res) = patch(
+        &state,
+        "beast",
+        json!({"settings": {"caddy_http_port": 8481, "zfs_arc_max": null}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["settings"]["caddy_http_port"], 8481);
+    assert!(res["data"]["settings"].get("zfs_arc_max").is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn converge_plan_detects_changed_role_settings(app: Application) {
+    let _ = app;
+    let rs = orbit_proto::RoleSettings {
+        caddy_http_port: Some(8480),
+        ..Default::default()
+    };
+    let desired = crate::converge::Desired {
+        roles: vec!["app-dev".into()],
+        tools: vec![],
+        role_settings: rs.digest(),
+        pki: None,
+        transport_ports: None,
+    };
+    let mut observed = orbit_proto::state::NodeState {
+        wireguard_peer: None,
+        instance_power: Default::default(),
+        metrics: None,
+        node: "beast".into(),
+        observed_at: Utc::now(),
+        roles: std::collections::BTreeMap::from([(
+            "app-dev".into(),
+            orbit_proto::state::RoleState {
+                planned: "a".into(),
+                applied: Some("a".into()),
+                drift: vec![],
+            },
+        )]),
+        tools: std::collections::BTreeMap::new(),
+        settings: "s".into(),
+        reserved: std::collections::BTreeMap::new(),
+        role_settings: None,
+        pki: None,
+        bridge_address: None,
+        apt_repositories: Default::default(),
+        firewall: None,
+    };
+    // Observed node has not yet applied the new role settings -> converge plans app-dev.
+    let p = crate::converge::plan(&desired, Some(&observed), None, false);
+    assert_eq!(p.roles, vec!["app-dev"]);
+    // Once observed reports the matching digest -> unchanged.
+    observed.role_settings = Some(rs.digest());
+    let p = crate::converge::plan(&desired, Some(&observed), None, false);
+    assert!(p.roles.is_empty());
+    assert_eq!(p.unchanged, vec!["role:app-dev"]);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn lan_address_can_be_set_read_and_cleared(app: Application) {
+    let state = state(&app).await;
+    node("local", &[]).await;
+    let (status, res) = patch(&state, "local", json!({"lan_ip": "192.168.6.10"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["lan_ip"], "192.168.6.10");
+    assert_eq!(
+        db::get_node("local")
+            .await
+            .unwrap()
+            .unwrap()
+            .lan_ip
+            .as_deref(),
+        Some("192.168.6.10")
+    );
+    let (status, res) = patch(&state, "local", json!({"lan_ip": null})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert!(res["data"]["lan_ip"].is_null());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_and_show_round_trip_an_explicit_lan_ip(app: Application) {
+    let state = state(&app).await;
+    let (status, added) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": "local-lan-operator", "wireguard_ip": "10.44.0.200", "agent": false,
+            "lan_ip": "192.168.6.10"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    let (status, shown) = call(
+        &state,
+        Method::GET,
+        "/api/v1/nodes/local-lan-operator",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["data"]["lan_ip"], "192.168.6.10");
+}

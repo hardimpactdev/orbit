@@ -11,8 +11,11 @@ use std::fs;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 
+use crate::operations::JobResult;
 use anyhow::{Context as _, Result, ensure};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
     AppState, db,
@@ -21,7 +24,7 @@ use crate::{
 
 pub(crate) use install::{Version, is_hex, release_id};
 
-pub(crate) const KIND: &str = "gateway.release";
+pub use orbit_gateway_core::operations::kinds::GATEWAY_RELEASE as KIND;
 pub(crate) const FAILED: &str = "gateway.release_failed";
 pub(crate) const SWAP_ARG: &str = swap::ARG;
 pub(crate) use swap::main as run_helper;
@@ -250,6 +253,26 @@ async fn retain(settings: &Settings, rec: &records::Record, outcome: Outcome) ->
     install::prune(&settings.root, pinned, &installed, settings.keep)
 }
 
+#[derive(Clone)]
+pub(crate) struct Service {
+    pub settings: Settings,
+    pub source: crate::github::release::Settings,
+}
+
+pub(crate) async fn service() -> db::Result<laravel::container::Inject<Service>> {
+    laravel::container::resolve::<Service>().await
+}
+
+pub(crate) fn source_from_env() -> Result<crate::github::release::Settings> {
+    use crate::github::release::{DEFAULT_CHECK, DEFAULT_REPOSITORY, Settings};
+    Settings::new(
+        &std::env::var("ORBIT_GATEWAY_RELEASE_REPOSITORY")
+            .unwrap_or_else(|_| DEFAULT_REPOSITORY.into()),
+        std::env::var("ORBIT_GATEWAY_RELEASE_CHECK").unwrap_or_else(|_| DEFAULT_CHECK.into()),
+    )
+    .context("invalid ORBIT_GATEWAY_RELEASE_REPOSITORY or ORBIT_GATEWAY_RELEASE_CHECK")
+}
+
 pub(crate) fn start(state: &AppState, operation: db::Operation) {
     let job = job(state, &operation);
     operations::run(state, operation, |_| job);
@@ -260,6 +283,9 @@ pub(crate) fn job(state: &AppState, operation: &db::Operation) -> Job {
     let id = operation.id;
     let node = operation.node.clone();
     Box::pin(async move {
+        let release_service = service()
+            .await
+            .map_err(|err| JobError::coded(FAILED, db_err(err)))?;
         let rec = records::by_operation(id)
             .await
             .map_err(|err| JobError::coded(FAILED, db_err(err)))?
@@ -267,8 +293,8 @@ pub(crate) fn job(state: &AppState, operation: &db::Operation) -> Job {
         begin(&rec, &node, async {
             tokio::time::timeout(
                 crate::github::release::CHECK_TIMEOUT,
-                state
-                    .release_source
+                release_service
+                    .source
                     .manual_is_older(&state.github_api, &rec.sha, &rec.previous),
             )
             .await
@@ -276,7 +302,7 @@ pub(crate) fn job(state: &AppState, operation: &db::Operation) -> Job {
         })
         .await
         .map_err(|err| JobError::coded(FAILED, db_err(err)))?;
-        let result = release(&state.release, &rec).await;
+        let result = release(&release_service.settings, &rec).await;
         serde_json::to_value(result).map_err(|err| JobError::coded(FAILED, err))
     })
 }
@@ -296,6 +322,50 @@ where
             automation::pause(node, record, automation::PauseReason::ManualDeploy).await?;
         }
         records::mark_running(record.operation_id).await
+    })
+    .await
+}
+
+/// The release and its Operation settle together, including the swap outcome when it failed.
+pub async fn finish_gateway_release(op: &mut db::Operation, outcome: JobResult) -> db::Result<()> {
+    use crate::operations::{JobError, conclude};
+
+    let (result, job_error) = match outcome {
+        Ok(value) => (
+            serde_json::from_value::<ResultRecord>(value)
+                .map_err(|err| laravel::Error::msg(err.to_string()))?,
+            None,
+        ),
+        Err(err) => (
+            ResultRecord::failed(err.code(), err.message().to_owned()),
+            Some(err),
+        ),
+    };
+    let value = json!(result);
+    if result.outcome == Outcome::Verified {
+        conclude(op, Ok(value));
+    } else {
+        let error = job_error.unwrap_or_else(|| {
+            let code = result
+                .error_code
+                .as_deref()
+                .unwrap_or(crate::gateway_release::FAILED);
+            let message = result
+                .message
+                .as_deref()
+                .unwrap_or("Gateway release failed.");
+            JobError::coded(code, message)
+        });
+        conclude(op, Err(error));
+        op.result = Some(value);
+    }
+    let finished = op.finished_at.unwrap_or_else(Utc::now);
+    db::transaction(async |_| {
+        records::finish(op.id, &result, finished).await?;
+        if let Some(record) = records::by_operation(op.id).await? {
+            automation::settled(&op.node, &record).await?;
+        }
+        db::finish_operation_in_tx(op).await
     })
     .await
 }

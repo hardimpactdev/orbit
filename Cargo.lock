@@ -3502,7 +3502,6 @@ dependencies = [
  "data-encoding",
  "futures",
  "hmac 0.12.1",
- "ipnet",
  "laravel-rust",
  "laravel-rust-core",
  "laravel-rust-database",
@@ -3520,19 +3519,28 @@ dependencies = [
  "orbit-ext-tasks",
  "orbit-ext-vault",
  "orbit-extension",
+ "orbit-gateway-core",
+ "orbit-gateway-databases",
+ "orbit-gateway-instances",
+ "orbit-gateway-nodes",
+ "orbit-gateway-processes",
+ "orbit-gateway-projects",
+ "orbit-gateway-routes",
+ "orbit-gateway-schedules",
+ "orbit-gateway-test-support",
+ "orbit-gateway-tools",
+ "orbit-gateway-websockets",
  "orbit-incus",
  "orbit-proto",
  "orbit-redact",
  "pem",
  "rcgen",
  "reqwest",
- "ring",
  "rusqlite",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
  "serde_json",
- "sha1_smol",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -3548,6 +3556,257 @@ dependencies = [
  "x509-parser",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "orbit-gateway-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "data-encoding",
+ "futures",
+ "hmac 0.12.1",
+ "ipnet",
+ "laravel-rust",
+ "laravel-rust-database",
+ "nkeys",
+ "orbit-ai-forwarder",
+ "orbit-extension",
+ "orbit-proto",
+ "orbit-redact",
+ "pem",
+ "rcgen",
+ "reqwest",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "orbit-gateway-databases"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "orbit-extension",
+ "orbit-gateway-core",
+ "orbit-gateway-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "sha1_smol",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "orbit-gateway-instances"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "orbit-extension",
+ "orbit-gateway-core",
+ "orbit-gateway-databases",
+ "orbit-gateway-processes",
+ "orbit-gateway-projects",
+ "orbit-gateway-routes",
+ "orbit-gateway-schedules",
+ "orbit-gateway-test-support",
+ "orbit-gateway-websockets",
+ "orbit-proto",
+ "orbit-redact",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "orbit-gateway-nodes"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "futures",
+ "ipnet",
+ "laravel-rust",
+ "orbit-gateway-core",
+ "orbit-gateway-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "orbit-gateway-processes"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "laravel-rust",
+ "orbit-extension",
+ "orbit-gateway-core",
+ "orbit-gateway-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+]
+
+[[package]]
+name = "orbit-gateway-projects"
+version = "0.1.0"
+dependencies = [
+ "async-nats",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "data-encoding",
+ "hmac 0.12.1",
+ "laravel-rust",
+ "nkeys",
+ "orbit-extension",
+ "orbit-gateway-core",
+ "orbit-gateway-test-support",
+ "orbit-proto",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "orbit-gateway-routes"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "data-encoding",
+ "futures",
+ "laravel-rust",
+ "orbit-extension",
+ "orbit-gateway-core",
+ "orbit-gateway-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orbit-gateway-schedules"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "nkeys",
+ "orbit-gateway-core",
+ "orbit-gateway-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "orbit-gateway-test-support"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "orbit-gateway-core",
+ "orbit-proto",
+ "serde_json",
+ "time",
+]
+
+[[package]]
+name = "orbit-gateway-tools"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "laravel-rust",
+ "orbit-gateway-core",
+ "orbit-gateway-test-support",
+ "orbit-proto",
+ "orbit-redact",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "orbit-gateway-websockets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "orbit-gateway-core",
+ "orbit-gateway-test-support",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]

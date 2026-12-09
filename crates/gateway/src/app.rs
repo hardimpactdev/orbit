@@ -2,29 +2,15 @@
 //! serves with.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use laravel::Application;
 use laravel::config::{
     Env,
-    database::{ConnectionConfig, SqliteJournalMode, SqliteOptions, SqliteSynchronous},
-    logging::LogLevel,
+    database::{ConnectionConfig, SqliteOptions},
 };
 use laravel::foundation::{ApplicationBuilder, StartupError};
-use laravel::http::middleware::{
-    ConvertEmptyStringsToNull, HandleCors, SpoofMethods, TrimStrings, TrustHosts,
-};
 
 use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, presence};
-
-laravel::db::migrations!(fn gateway_migrations = "database/migrations");
-
-#[expect(
-    clippy::duplicate_mod,
-    reason = "Laravel registers the migration in a private module and startup reuses it for databases that already recorded it"
-)]
-#[path = "../database/migrations/2026_12_07_000000_schema.rs"]
-pub(crate) mod schema_migration;
 
 /// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
@@ -36,103 +22,38 @@ const PASSED_THROUGH: [&str; 4] = [
     orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV,
 ];
 
-/// The name of the Gateway's SQLite connection, the default one.
-const CONNECTION: &str = "gateway";
+#[cfg(test)]
+use orbit_gateway_core::app::migrations;
+pub use orbit_gateway_core::app::schema_migration;
+pub use orbit_gateway_core::app::{check_key, listen_address, migrate, sqlite};
 
-/// Splits `ORBIT_LISTEN` (`host:port`) into the server's host and port.
-pub fn listen_address(listen: &str) -> anyhow::Result<(String, u16)> {
-    let (host, port) = listen
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow::anyhow!("ORBIT_LISTEN must be host:port"))?;
-    let port = port
-        .parse()
-        .map_err(|_| anyhow::anyhow!("ORBIT_LISTEN must end in a port number"))?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    anyhow::ensure!(!host.is_empty(), "ORBIT_LISTEN must name a host");
-    Ok((host.to_owned(), port))
-}
-
-/// `ORBIT_DB` in WAL mode. One connection: the Gateway's writes stay serial, as they were behind
-/// one rusqlite connection, and a transaction never waits on another writer.
-pub(crate) fn sqlite(path: &str) -> ConnectionConfig {
-    ConnectionConfig::sqlite(
-        SqliteOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(Duration::from_secs(5)),
-    )
-    .max_connections(1)
-}
-
-fn migrations() -> laravel::db::Migrations {
-    let mut migrations = gateway_migrations();
-    migrations.add(crate::extensions::registry().migrations());
-    migrations
-}
-
-fn without_nats_wire_trace(level: &LogLevel) -> LogLevel {
-    // Transport traces include auth callout payloads, which carry reusable grants.
-    format!("{},async_nats::connection=off", level.as_str())
-        .parse()
-        .expect("a valid log filter with the NATS transport target disabled")
-}
-
-/// The application without services: configuration, database, middleware and routes. `listen` is
-/// `ORBIT_LISTEN`, already checked by [`listen_address`].
 pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> ApplicationBuilder {
-    let (host, port) = listen_address(listen).expect("ORBIT_LISTEN is checked at startup");
-    let url = format!("http://{listen}");
-    let level = std::env::var("RUST_LOG").ok();
-    Application::configure()
-        .replace_env(env)
-        .with_config(move |config, env| {
-            #[cfg(test)]
-            config.set(WireGuardNetwork::testing());
-            for extension in crate::extensions::registry().iter() {
-                extension.configure(config, env);
-            }
-            config.app.url = url;
-            config.server.host = host;
-            config.server.port = port;
-            if let Some(level) = level.and_then(|l| l.parse().ok()) {
-                config.logging.level = level;
-            }
-            config.logging.level = without_nats_wire_trace(&config.logging.level);
-            for channel in &mut config.logging.channels {
-                channel.level = channel.level.as_ref().map(without_nats_wire_trace);
-            }
-            config.database.add_connection(CONNECTION, database);
-            config.database.default = CONNECTION.into();
-        })
-        .with_migrations(migrations())
+    crate::extensions::registry();
+    orbit_gateway_core::app::configure(listen, env, database)
         .with_services(|services| {
+            #[cfg(test)]
+            services.singleton(|_| async {
+                use crate::{
+                    gateway_release::{Service, Settings},
+                    github::release,
+                };
+                Ok(Service {
+                    settings: Settings::from_config("unused.db", "127.0.0.1:8080", 3)
+                        .expect("valid Gateway release test settings"),
+                    source: release::Settings::new(
+                        release::DEFAULT_REPOSITORY,
+                        release::DEFAULT_CHECK.into(),
+                    )
+                    .expect("valid Gateway release test source"),
+                })
+            });
+            services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
             for extension in crate::extensions::registry().iter() {
                 extension.services(services);
             }
             services.singleton_as(|app| async move {
                 let state = app.resolve::<AppState>().await?;
-                Ok(Arc::new(crate::extension_host::GatewayHost::new(state))
-                    as Arc<dyn orbit_extension::Host>)
-            });
-        })
-        .with_middleware(|middleware, _| {
-            // The API answers any Host it is reached on, takes JSON as sent, and has no browser clients.
-            middleware
-                .remove::<TrustHosts>()
-                .remove::<HandleCors>()
-                .remove::<SpoofMethods>()
-                .remove::<TrimStrings>()
-                .remove::<ConvertEmptyStringsToNull>();
-        })
-        .with_errors(|errors, _| {
-            // Errors the framework raises itself (no route, wrong method, a panic) answer with the
-            // Gateway's envelope too, never an HTML page.
-            errors.respond(|response, _error, _request| {
-                laravel::http::IntoResponse::into_response(api::ApiError::from_status(
-                    response.status(),
-                ))
+                Ok(Arc::new(crate::extension_host::host(state)) as Arc<dyn orbit_extension::Host>)
             });
         })
         .with_routing(|routing, _| {
@@ -156,28 +77,6 @@ pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, Start
         .try_create()?;
     dispatch.install(&app);
     Ok(app)
-}
-
-/// The Gateway needs `APP_KEY` to read and write every stored secret, so it does not start without
-/// a valid one.
-pub(crate) fn check_key() -> laravel::Result<()> {
-    laravel::crypt::encrypt_string("")
-        .map(|_| ())
-        .map_err(|err| laravel::Error::msg(format!("APP_KEY: {err}")))
-}
-
-/// Applies the Gateway schema before the serving application starts.
-pub(crate) async fn migrate() -> laravel::Result<()> {
-    let migrations = migrations();
-    let migrator = laravel_database::db::migrations::Migrator {
-        connection: laravel::db::default_connection()?,
-        migrations: &migrations,
-    };
-    migrator
-        .migrate(|name| tracing::info!(migration = name, "applying migration"))
-        .await?;
-    // The core migration may already be recorded even when an extension migration just ran.
-    crate::db::transaction(async |tx| schema_migration::migrate(tx).await).await
 }
 
 /// The application without the serving parts, for a one-off command on the Gateway's database
@@ -211,7 +110,10 @@ fn tool_with_database(
 
 /// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
 /// the presence and node state view.
-pub fn serve(config: Config) -> Result<Application, StartupError> {
+pub fn serve(
+    config: Config,
+    release_source: crate::github::release::Settings,
+) -> Result<Application, StartupError> {
     let env = Env::from_iter(
         PASSED_THROUGH
             .into_iter()
@@ -227,6 +129,22 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
             config.set(network);
         })
         .with_services(move |services| {
+            let release_config = Arc::clone(&config);
+            services.singleton(move |_| {
+                let config = Arc::clone(&release_config);
+                let source = release_source.clone();
+                async move {
+                    Ok(crate::gateway_release::Service {
+                        settings: crate::gateway_release::Settings::from_config(
+                            &config.db_path,
+                            &config.listen,
+                            config.release_keep,
+                        )
+                        .map_err(|err| laravel::Error::msg(format!("{err:#}")))?,
+                        source,
+                    })
+                }
+            });
             services.singleton(move |_| {
                 let config = Arc::clone(&config);
                 async move {
@@ -251,6 +169,7 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 crate::access::record_serving(serving).await?;
             }
             let state = app.resolve::<AppState>().await?;
+            let release = app.resolve::<crate::gateway_release::Service>().await?;
             // Agents can request a snapshot as soon as the auth callout admits them.
             let requests = crate::websocket_apps::start(&state)
                 .await
@@ -280,7 +199,12 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
             let relay = (*state).clone();
             laravel::task::spawn(async move {
                 // The relay serves node object reads and GitHub credentials. Systemd restarts the Gateway if it ends.
-                if let Err(err) = crate::objects::serve_node_requests(relay).await {
+                if let Err(err) =
+                    crate::objects::serve_node_requests(relay, |api, node, request| {
+                        Box::pin(crate::github::credentials::answer(api, node, request))
+                    })
+                    .await
+                {
                     tracing::error!(%err, "node relay ended");
                 }
                 std::process::exit(1);
@@ -329,7 +253,10 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 }
                 std::process::exit(1);
             });
-            laravel::task::spawn(crate::gateway_release::automation::run((*state).clone()));
+            laravel::task::spawn(crate::gateway_release::automation::run(
+                (*state).clone(),
+                (*release).clone(),
+            ));
             // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
             laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
             let runs = (*state).clone();
@@ -368,6 +295,29 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
 }
 
 fn with_access_hooks(mut state: AppState) -> AppState {
+    state.hooks = orbit_gateway_core::state::Hooks {
+        refresh_cluster_routes: Some(|state, members| {
+            Box::pin(operations::clusters::refresh_routes(state, members))
+        }),
+        refresh_vpn: Some(|state| Box::pin(crate::vpn::refresh(state))),
+        settle_release: Some(|op, outcome| {
+            Box::pin(crate::gateway_release::finish_gateway_release(op, outcome))
+        }),
+        apply_websocket: Some(|state, node| {
+            Box::pin(crate::api::websockets::apply_on(state, node))
+        }),
+        rebind_bridge: Some(|state, node| Box::pin(operations::rebind_bridge(state, node))),
+        publish_mailpit: Some(|state, node| {
+            Box::pin(async move {
+                crate::api::routes::mailpit::Desired::new(state, node)?
+                    .publish(state, "mailpit-publish")
+                    .await
+            })
+        }),
+        withdraw_mailpit: Some(|state, node, out| {
+            Box::pin(crate::api::routes::mailpit::withdraw(state, node, out))
+        }),
+    };
     state.access_hooks = Arc::new(vec![Arc::new(operations::conn::AccessRemoval)]);
     state
 }
@@ -642,7 +592,8 @@ mod tests {
 
     /// The earlier migration chain's names, as the schema migration lists them.
     fn earlier() -> Vec<&'static str> {
-        let source = include_str!("../database/migrations/2026_12_07_000000_schema.rs");
+        let source =
+            include_str!("../../gateway-core/database/migrations/2026_12_07_000000_schema.rs");
         let list = source
             .split("const EARLIER: &[&str] = &[")
             .nth(1)

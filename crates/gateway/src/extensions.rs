@@ -2,58 +2,20 @@
 //! appears here on exactly one line, `<crate>::register(&mut registry);`. No other Gateway code names an extension;
 //! `tests/extension_boundary.rs` fails the build when one does.
 
-use std::sync::LazyLock;
+use orbit_extension::Registry;
+pub use orbit_gateway_core::extensions::realtime_profile;
 
-use orbit_extension::{DatabaseCredentialTarget, Registry};
+pub fn registry() -> &'static Registry {
+    orbit_gateway_core::extensions::register(compose)
+}
 
 pub(crate) mod schedule;
-
-static REGISTRY: LazyLock<Registry> = LazyLock::new(compose);
-
-/// Every extension the Gateway knows, in registration order.
-pub fn registry() -> &'static Registry {
-    &REGISTRY
-}
 
 pub async fn reconcile_runtime(slug: &str) {
     if let Some(extension) = registry().find(slug)
         && let Err(error) = extension.reconcile_runtime().await
     {
         tracing::warn!(extension = slug, code = %error.code, "extension runtime could not be reconciled");
-    }
-}
-
-/// Resolves a node's realtime profile through the enabled extensions that own profile data.
-pub(crate) async fn realtime_profile(node: &str) -> crate::api::ApiResult<Option<i64>> {
-    let enabled = crate::db::extensions::enabled().await?;
-    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
-        if let Some(profile) = extension.realtime_profile(node).await? {
-            return Ok(Some(profile));
-        }
-    }
-    Ok(None)
-}
-
-/// Dispatches database credential invalidations after the SQLite write has committed.
-pub async fn database_credentials_changed(targets: &[DatabaseCredentialTarget]) {
-    if targets.is_empty() {
-        return;
-    }
-    let enabled = match crate::db::extensions::enabled().await {
-        Ok(enabled) => enabled,
-        Err(_) => {
-            tracing::warn!("could not read enabled extensions for a database credential change");
-            return;
-        }
-    };
-    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
-        if let Err(error) = extension.database_credentials_changed(targets).await {
-            tracing::warn!(
-                extension = extension.slug(),
-                code = error.code,
-                "database credential hook failed"
-            );
-        }
     }
 }
 

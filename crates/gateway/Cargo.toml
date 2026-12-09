@@ -5,6 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+orbit-gateway-core = { path = "../gateway-core" }
+orbit-gateway-routes = { path = "../gateway-routes" }
+orbit-gateway-processes = { path = "../gateway-processes" }
+orbit-gateway-schedules = { path = "../gateway-schedules" }
+orbit-gateway-databases = { path = "../gateway-databases" }
+orbit-gateway-websockets = { path = "../gateway-websockets" }
+orbit-gateway-projects = { path = "../gateway-projects" }
+orbit-gateway-tools = { path = "../gateway-tools" }
+orbit-gateway-nodes = { path = "../gateway-nodes" }
+orbit-gateway-instances = { path = "../gateway-instances" }
 orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
@@ -32,23 +42,16 @@ chrono.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha1_smol = "1"
 sha2.workspace = true
-# A pinned known_hosts file per SSH session (node:add).
 tempfile.workspace = true
 data-encoding = "2"
 hmac.workspace = true
-ipnet = "2"
-# RS256 for the GitHub App JWT; already in the tree through rustls.
-ring = "0.17"
 nkeys.workspace = true
-# The Fleet Root CA and the node intermediates (crate::pki): generate, import, sign.
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 x509-parser = "0.18"
 pem = "4"
 time = "0.3"
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
-# Streams a seed archive's upload into the transfer object store.
 tokio-util = { version = "0.7", features = ["io"] }
 # Runs MCP tool calls through the same HTTP router.
 tower = { version = "0.5", features = ["util"] }
@@ -61,6 +64,11 @@ tar = "0.4"
 zstd = "0.13"
 
 [dev-dependencies]
+orbit-gateway-nodes = { path = "../gateway-nodes", features = ["test-fixtures"] }
+orbit-gateway-websockets = { path = "../gateway-websockets", features = ["test-fixtures"] }
+orbit-gateway-instances = { path = "../gateway-instances", features = ["test-fixtures"] }
+orbit-gateway-projects = { path = "../gateway-projects", features = ["test-fixtures"] }
+orbit-gateway-test-support = { path = "../gateway-test-support" }
 orbit-agent = { path = "../agent" }
 async-nats = { workspace = true, features = ["websockets"] }
 # Checks a node intermediate's chain to the Fleet Root CA, name constraints included.

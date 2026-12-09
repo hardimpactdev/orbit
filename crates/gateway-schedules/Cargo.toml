@@ -1,0 +1,25 @@
+[package]
+name = "orbit-gateway-schedules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orbit-gateway-core = { path = "../gateway-core" }
+orbit-proto = { path = "../proto" }
+anyhow.workspace = true
+async-nats.workspace = true
+laravel-rust.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+orbit-gateway-test-support = { path = "../gateway-test-support" }
+nkeys.workspace = true
+
+[lints]

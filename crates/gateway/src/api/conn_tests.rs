@@ -119,7 +119,7 @@ async fn fleet(agent: &Agent) -> i64 {
             .await
             .unwrap();
     }
-    let id = crate::api::instances::tests::instance_on(
+    let id = orbit_gateway_test_support::instance_on(
         "sabre",
         "shop",
         "laravel-app",
@@ -582,7 +582,7 @@ fn removing_a_self_grant_preserves_the_instances_own_session() {
 fn removal_revokes_reachable_sessions_when_another_instance_is_asleep() {
     with_agent(one_conn_server_is_unavailable, async |s, agent| {
         let unavailable = fleet(&agent).await;
-        let active = crate::api::instances::tests::instance_on(
+        let active = orbit_gateway_test_support::instance_on(
             "sabre",
             "other",
             "laravel-app",

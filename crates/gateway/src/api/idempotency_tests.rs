@@ -596,7 +596,7 @@ async fn secret_inputs_stay_encrypted_at_rest_and_still_detect_changes(app: Appl
     crate::presence::test_heartbeat("dev", Utc::now())
         .await
         .unwrap();
-    let inst = crate::api::instances::tests::instance_on(
+    let inst = orbit_gateway_test_support::instance_on(
         "dev",
         "shop",
         "laravel-app",

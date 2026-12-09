@@ -1,0 +1,645 @@
+//! The GitHub App family: `github:app:install`, `register`, `callback`, `show`, `sync`, `destroy` and `adopt`, and
+//! the App's webhook.
+//!
+//! Ported from Orbit's `GitHubAppController`, `InstallGitHubAppAction`, `CompleteGitHubAppRegistrationAction`,
+//! `ShowGitHubAppAction`, `SyncGitHubAppAction`, `DestroyGitHubAppAction`, `GitHubAppData`, `GitHubAppInstallData`,
+//! `GitHubAppManifestPage` and `InstallGitHubAppRequest`. The operator opens `register` and `callback` in a browser,
+//! and GitHub calls the webhook.
+//! The registration's single-use state and the webhook's HMAC guard these routes outside the WireGuard peer check.
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Query, rejection::QueryRejection},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use chrono::{DateTime, TimeDelta, Utc};
+use laravel::container::Inject;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{ApiError, ApiResult, data};
+use crate::AppState;
+use crate::db::github::{self as gdb, App, Registration};
+use crate::github::{self, Credentials, GitHubError};
+
+mod merge_events;
+
+/// How long a registration waits for GitHub's redirect: GitHub's one-time code is good for an hour.
+const REGISTRATION_LIFETIME: TimeDelta = TimeDelta::hours(1);
+
+/// An installation list older than this reads as `stale`.
+const CURRENT_FOR: TimeDelta = TimeDelta::minutes(5);
+
+/// The page the manifest names as the App's homepage.
+const HOMEPAGE: &str = "https://orbit.nckrtl.com";
+
+/// The routes behind WireGuard caller admission.
+pub fn routes(route: &mut super::Api<'_>) {
+    route.post("github:app:install", "/github/app/install", install);
+    route.post("github:app:adopt", "/github/app/adopt", adopt);
+    route.http_only("github:app:adopt");
+    route.get("github:app:show", "/github/app", show);
+    route.post("github:app:sync", "/github/app/sync", sync);
+    route.delete("github:app:destroy", "/github/app", destroy);
+}
+
+/// The routes whose browser state or webhook signature identifies the caller.
+pub fn public_routes(route: &mut super::Api<'_>) {
+    route.get("github:app:register", "/github/app/register", register);
+    route.get("github:app:callback", "/github/app/callback", callback);
+    route.post("github:webhook", "/github/webhook", webhook);
+    route.http_only("github:app:register");
+    route.http_only("github:app:callback");
+    route.http_only("github:webhook");
+}
+
+fn github_error(err: GitHubError) -> ApiError {
+    match err {
+        GitHubError::Missing => app_missing(),
+        GitHubError::Key => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "github.key_invalid",
+            "the stored GitHub App key is not a usable RSA key",
+        ),
+        GitHubError::NotInstalled => ApiError::new(
+            StatusCode::CONFLICT,
+            "github.not_installed",
+            "the GitHub App is not installed on the repository",
+        ),
+        GitHubError::Invalid(what) => ApiError::validation(what, format!("invalid {what}")),
+        GitHubError::Unavailable => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github.unavailable",
+            "the Gateway could not read the App from GitHub",
+        ),
+    }
+}
+
+fn app_missing() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "github.app_missing",
+        "the Gateway has no GitHub App; run github:app:install",
+    )
+}
+
+fn registration_invalid(message: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "github.registration_invalid",
+        message,
+    )
+}
+
+/// The GitHub page where the owner deletes the App registration.
+fn settings_url(identity: &gdb::Identity) -> String {
+    match identity.owner_type {
+        gdb::OwnerType::Organization => format!(
+            "https://github.com/organizations/{}/settings/apps/{}",
+            identity.owner, identity.slug
+        ),
+        gdb::OwnerType::User => format!("https://github.com/settings/apps/{}", identity.slug),
+    }
+}
+
+fn install_url(identity: &gdb::Identity) -> String {
+    format!(
+        "https://github.com/apps/{}/installations/new",
+        identity.slug
+    )
+}
+
+/// `unknown` before the first sync, then `current` for five minutes and `stale` after.
+fn installations_status(observed_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> &'static str {
+    match observed_at {
+        None => "unknown",
+        Some(t) if t > now - CURRENT_FOR => "current",
+        Some(_) => "stale",
+    }
+}
+
+fn observed(t: Option<DateTime<Utc>>) -> Value {
+    t.map_or(Value::Null, |t| {
+        json!(t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    })
+}
+
+/// The public view `show`, `sync`, `adopt` and `callback` answer with. It never holds the key, the webhook secret or a
+/// token.
+fn view(app: Option<&App>, now: DateTime<Utc>) -> Value {
+    let Some(app) = app else {
+        return json!({
+            "status": "pending",
+            "name": null, "slug": null, "app_id": null, "owner": null, "url": null, "settings_url": null,
+            "webhook_configured": false,
+            "installations": [], "installations_status": "unknown", "observed_at": null,
+        });
+    };
+    let id = &app.identity;
+    json!({
+        "status": "registered",
+        "name": id.name,
+        "slug": id.slug,
+        "app_id": id.app_id,
+        "owner": id.owner,
+        "url": id.url,
+        "settings_url": settings_url(id),
+        "webhook_configured": app.webhook_secret.is_some(),
+        "installations": app.installations.clone().unwrap_or_default(),
+        "installations_status": installations_status(app.observed_at, now),
+        "observed_at": observed(app.observed_at),
+    })
+}
+
+async fn stored_app() -> ApiResult<Option<App>> {
+    Ok(gdb::app().await?)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallBody {
+    name: Option<String>,
+    owner: Option<String>,
+    gateway_url: Option<String>,
+    webhook_url: Option<String>,
+}
+
+/// Orbit's App name rule: 1-34 letters, digits, spaces, `.`, `_` or `-`, starting and ending with a letter or digit.
+fn valid_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=34).contains(&b.len())
+        && b.first().is_some_and(u8::is_ascii_alphanumeric)
+        && b.last().is_some_and(u8::is_ascii_alphanumeric)
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b'.' | b'_' | b'-'))
+}
+
+/// A GitHub organization login: 1-39 letters, digits or `-`, starting and ending with a letter or digit.
+fn valid_owner(owner: &str) -> bool {
+    let b = owner.as_bytes();
+    (1..=39).contains(&b.len())
+        && b.first().is_some_and(u8::is_ascii_alphanumeric)
+        && b.last().is_some_and(u8::is_ascii_alphanumeric)
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+}
+
+/// An absolute http(s) URL with a host and no query, fragment or credentials, without its trailing `/`.
+fn base_url(url: &str, https_only: bool) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| (!https_only).then(|| url.strip_prefix("http://")).flatten())?;
+    let host = rest.split('/').next().unwrap_or_default();
+    let ok = !host.is_empty()
+        && url.len() <= 2048
+        && !url.contains(|c: char| {
+            c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '@' | '"' | '<' | '>')
+        });
+    ok.then(|| url.trim_end_matches('/').to_owned())
+}
+
+/// The address the caller reached the Gateway at, which the operator's browser reaches it at too.
+fn request_url(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let scheme = match headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("https") => "https",
+        _ => "http",
+    };
+    base_url(&format!("{scheme}://{host}"), false)
+}
+
+fn state_hash(state: &str) -> String {
+    data_encoding::HEXLOWER.encode(&Sha256::digest(state.as_bytes()))
+}
+
+/// `github:app:install`: without an App, starts a registration and answers the Gateway page that sends the manifest to
+/// GitHub; with one, answers the App's install page and the accounts that had installed it when the step was issued.
+async fn install(headers: HeaderMap, body: Bytes) -> ApiResult {
+    let body: InstallBody = if body.is_empty() {
+        InstallBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::validation("body", e.to_string()))?
+    };
+    Ok(data(install_data(body, request_url(&headers)).await?))
+}
+
+/// `github:app:install`'s answer. `reached_at` is the address the caller reached the Gateway at, the registration's
+/// default `gateway_url`.
+pub async fn install_data(body: InstallBody, reached_at: Option<String>) -> ApiResult<Value> {
+    let now = Utc::now();
+    if let Some(app) = stored_app().await? {
+        let view = view(Some(&app), now);
+        let accounts: Vec<&str> = app
+            .installations
+            .iter()
+            .flatten()
+            .map(|i| i.account.as_str())
+            .collect();
+        return Ok(json!({
+            "step": "install",
+            "url": install_url(&app.identity),
+            "accounts": accounts,
+            "accounts_status": view["installations_status"],
+            "observed_at": view["observed_at"],
+        }));
+    }
+    let name = body.name.unwrap_or_else(|| "orbit".into());
+    if !valid_name(&name) {
+        return Err(ApiError::validation(
+            "name",
+            "name must be 1-34 letters, digits, spaces, '.', '_' or '-', starting and ending with a letter or digit",
+        ));
+    }
+    if let Some(owner) = &body.owner
+        && !valid_owner(owner)
+    {
+        return Err(ApiError::validation(
+            "owner",
+            "owner must be a GitHub organization login",
+        ));
+    }
+    let gateway_url = match &body.gateway_url {
+        Some(url) => base_url(url, false).ok_or_else(|| {
+            ApiError::validation("gateway_url", "gateway_url must be an http or https URL")
+        })?,
+        None => reached_at.ok_or_else(|| {
+            ApiError::validation(
+                "gateway_url",
+                "the request has no usable Host; pass gateway_url",
+            )
+        })?,
+    };
+    let webhook_url = body
+        .webhook_url
+        .as_deref()
+        .map(|url| {
+            base_url(url, true).ok_or_else(|| {
+                ApiError::validation("webhook_url", "webhook_url must be an https URL")
+            })
+        })
+        .transpose()?;
+    let state = crate::secret::random(64).map_err(|err| {
+        tracing::error!(%err, "random state");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "no random source",
+        )
+    })?;
+    gdb::begin_registration(&Registration {
+        state_hash: state_hash(&state),
+        name,
+        owner: body.owner,
+        gateway_url: gateway_url.clone(),
+        webhook_url,
+        expires_at: now + REGISTRATION_LIFETIME,
+    })
+    .await?;
+    Ok(json!({
+        "step": "register",
+        "url": format!("{gateway_url}/api/v1/github/app/register?state={state}"),
+        "accounts": [],
+        "accounts_status": "unknown",
+        "observed_at": null,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct StateQuery {
+    state: Option<String>,
+    code: Option<String>,
+}
+
+/// The App manifest: read access for clones and deployments, write access for task pull requests, a public App other
+/// accounts can install, and the webhook and its subscriptions when the registration names one.
+fn manifest(r: &Registration) -> Value {
+    let mut manifest = json!({
+        "name": r.name,
+        "url": HOMEPAGE,
+        "description": "Lets this Orbit Gateway read repositories for clones and deployments.",
+        "redirect_url": format!("{}/api/v1/github/app/callback", r.gateway_url),
+        "public": true,
+        "default_permissions": {
+            "actions": "read",
+            "administration": "read",
+            "checks": "read",
+            "contents": "write",
+            "metadata": "read",
+            "pull_requests": "write",
+            "statuses": "read",
+            "workflows": "write",
+        },
+    });
+    if let Some(url) = &r.webhook_url {
+        manifest["hook_attributes"] = json!({"url": url, "active": true});
+        manifest["default_permissions"]["issues"] = json!("read");
+        manifest["default_permissions"]["merge_queues"] = json!("read");
+        manifest["default_events"] = json!(merge_events::EVENTS);
+    }
+    manifest
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn manifest_page(r: &Registration, state: &str) -> String {
+    let base = match &r.owner {
+        Some(owner) => format!("https://github.com/organizations/{owner}/settings/apps/new"),
+        None => "https://github.com/settings/apps/new".into(),
+    };
+    let action = html_escape(&format!("{base}?state={state}"));
+    let manifest = html_escape(&manifest(r).to_string());
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Register the Orbit GitHub App</title></head>
+<body>
+<form id="manifest" action="{action}" method="post">
+<input type="hidden" name="manifest" value="{manifest}">
+<p>Orbit sends the App definition to GitHub. Confirm it there.</p>
+<button type="submit">Continue to GitHub</button>
+</form>
+<script>document.getElementById('manifest').submit();</script>
+</body>
+</html>
+"#
+    )
+}
+
+/// The browser's state, when it is the pending registration's: hashed, compared in constant time, not expired.
+async fn pending(state: &str, now: DateTime<Utc>) -> ApiResult<Option<Registration>> {
+    let Some(r) = gdb::registration().await? else {
+        return Ok(None);
+    };
+    let matches = r.expires_at > now
+        && super::constant_time_eq(r.state_hash.as_bytes(), state_hash(state).as_bytes());
+    Ok(matches.then_some(r))
+}
+
+/// `github:app:register`: the page that posts the App manifest from the operator's browser to GitHub.
+async fn register(query: Result<Query<StateQuery>, QueryRejection>) -> ApiResult<Response> {
+    let Query(q) = query?;
+    let invalid = || {
+        registration_invalid(
+            "the request does not match a pending GitHub App registration; run github:app:install again",
+        )
+    };
+    let state = q.state.filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+    if stored_app().await?.is_some() {
+        return Err(invalid());
+    }
+    let r = pending(&state, Utc::now()).await?.ok_or_else(invalid)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        manifest_page(&r, &state),
+    )
+        .into_response())
+}
+
+/// `github:app:callback`: GitHub's redirect after the operator confirmed the App. The Gateway consumes the
+/// registration once, exchanges the one-time code itself and stores the key and webhook secret encrypted; neither
+/// leaves the Gateway.
+async fn callback(
+    state: Inject<AppState>,
+    query: Result<Query<StateQuery>, QueryRejection>,
+) -> ApiResult<Response> {
+    let Query(q) = query?;
+    let invalid =
+        || registration_invalid("the redirect does not match an unused GitHub App registration");
+    let (Some(given), Some(code)) = (q.state, q.code) else {
+        return Err(invalid());
+    };
+    if !github::valid_code(&code) {
+        return Err(invalid());
+    }
+    // A state is good for one exchange; a retried redirect starts over with github:app:install.
+    gdb::take_registration(&state_hash(&given), Utc::now())
+        .await?
+        .ok_or_else(invalid)?;
+    let registered = github::convert_manifest(&state.github_api, &code)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "github.registration_failed",
+                "GitHub refused to exchange the one-time code; run github:app:install again",
+            )
+        })?;
+    let stored = gdb::insert_app(
+        &registered.identity,
+        &registered.private_key,
+        registered.webhook_secret.as_deref(),
+        Utc::now(),
+    )
+    .await?;
+    if !stored {
+        return Err(registration_invalid("the Gateway already has a GitHub App"));
+    }
+    let app = stored_app().await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        data(view(app.as_ref(), Utc::now())),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptBody {
+    app_id: i64,
+    private_key: String,
+    webhook_secret: Option<String>,
+}
+
+/// A webhook secret as an operator sets it on GitHub: 16-256 printable characters without spaces.
+fn valid_webhook_secret(s: &str) -> bool {
+    (16..=256).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// `github:app:adopt`: takes over an App that already exists with its current key, without rotating it. The Gateway
+/// signs a JWT with the key and reads the App from GitHub (`GET /app`), so only a key GitHub accepts for that App ID is
+/// stored. The answer is `show`'s; run `github:app:sync` for the installations.
+async fn adopt(state: Inject<AppState>, body: Bytes) -> ApiResult {
+    let body: AdoptBody = serde_json::from_slice(&body)
+        // The body holds the key: name the problem without echoing the input.
+        .map_err(|_| {
+            ApiError::validation(
+                "body",
+                "body must be {app_id, private_key, webhook_secret?}",
+            )
+        })?;
+    if body.app_id <= 0 {
+        return Err(ApiError::validation(
+            "app_id",
+            "app_id must be a positive App ID",
+        ));
+    }
+    if github::rsa_key(&body.private_key).is_none() {
+        return Err(ApiError::validation(
+            "private_key",
+            "private_key must be the App's RSA private key in PEM",
+        ));
+    }
+    if let Some(secret) = &body.webhook_secret
+        && !valid_webhook_secret(secret)
+    {
+        return Err(ApiError::validation(
+            "webhook_secret",
+            "webhook_secret must be 16-256 printable characters without spaces",
+        ));
+    }
+    if stored_app().await?.is_some() {
+        return Err(ApiError::conflict(
+            "github.app_exists",
+            "the Gateway already has a GitHub App; run github:app:destroy first",
+        ));
+    }
+    let credentials = Credentials::new(body.app_id, body.private_key);
+    let identity = github::app_identity(&state.github_api, &credentials)
+        .await
+        .map_err(github_error)?;
+    let key = credentials.into_key();
+    if !gdb::insert_app(&identity, &key, body.webhook_secret.as_deref(), Utc::now()).await? {
+        return Err(ApiError::conflict(
+            "github.app_exists",
+            "the Gateway already has a GitHub App; run github:app:destroy first",
+        ));
+    }
+    Ok(data(view(stored_app().await?.as_ref(), Utc::now())))
+}
+
+/// `github:app:show`: the stored public state; `pending` while a registration waits for GitHub's redirect.
+async fn show() -> ApiResult {
+    Ok(data(show_data().await?))
+}
+
+pub async fn show_data() -> ApiResult<Value> {
+    let app = stored_app().await?;
+    if app.is_none() && gdb::registration().await?.is_none() {
+        return Err(app_missing());
+    }
+    Ok(view(app.as_ref(), Utc::now()))
+}
+
+/// Reads the App's installations from GitHub and stores them. The last list stays when GitHub fails.
+async fn refresh(state: &AppState) -> Result<usize, ApiError> {
+    // Repository membership can change even when the list of installation IDs stays the same.
+    github::read_cache::resolve()
+        .await
+        .map_err(github_error)?
+        .clear();
+    let credentials = Credentials::stored().await.map_err(github_error)?;
+    let installations = github::installations(&state.github_api, &credentials)
+        .await
+        .map_err(github_error)?;
+    gdb::observe(credentials.app_id, &installations, Utc::now()).await?;
+    Ok(installations.len())
+}
+
+/// `github:app:sync`: reads the installations now and answers like `show`.
+async fn sync(state: Inject<AppState>) -> ApiResult {
+    Ok(data(sync_data(&state).await?))
+}
+
+pub async fn sync_data(state: &AppState) -> ApiResult<Value> {
+    refresh(state).await?;
+    Ok(view(stored_app().await?.as_ref(), Utc::now()))
+}
+
+/// `github:app:destroy`: deletes the App's identity, key, webhook secret and installation list from the Gateway.
+/// GitHub offers no API that deletes an App registration, so the answer carries the page where the owner deletes it.
+async fn destroy() -> ApiResult {
+    Ok(data(destroy_data().await?))
+}
+
+pub async fn destroy_data() -> ApiResult<Value> {
+    let app = gdb::delete_app().await?.ok_or_else(app_missing)?;
+    github::read_cache::resolve()
+        .await
+        .map_err(github_error)?
+        .clear();
+    let mut view = view(Some(&app), Utc::now());
+    view["installations"] = json!([]);
+    view["installations_status"] = json!("unknown");
+    view["observed_at"] = Value::Null;
+    Ok(view)
+}
+
+/// The events that change the App's installations.
+const INSTALLATION_EVENTS: [&str; 3] = [
+    "installation",
+    "installation_repositories",
+    "installation_target",
+];
+
+/// The App's webhook. Every delivery must carry `X-Hub-Signature-256` under the stored webhook secret. Installation
+/// events refresh the installations, `ping` is answered, and task PR events can start merges or fix-ups.
+async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
+    let secret = stored_app()
+        .await?
+        .and_then(|app| app.webhook_secret)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "github.webhook_unconfigured",
+                "the Gateway has no GitHub App webhook secret",
+            )
+        })?;
+    let signature = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok());
+    if !github::signature_valid(secret.as_str().as_bytes(), &body, signature) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "github.signature_invalid",
+            "the delivery's signature does not match the webhook secret",
+        ));
+    }
+    let event = headers
+        .get("x-github-event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    if event == "ping" {
+        return Ok(data(json!({"event": event, "handled": "pong"})).into_response());
+    }
+    if INSTALLATION_EVENTS.contains(&event.as_str()) {
+        let count = refresh(&state).await?;
+        return Ok(
+            data(json!({"event": event, "handled": "synced", "installations": count}))
+                .into_response(),
+        );
+    }
+    let started = merge_events::handle(&event, &body).await?;
+    let handled = if started > 0 { "scheduled" } else { "ignored" };
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"data": {"event": event, "handled": handled}})),
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+#[path = "github_tests.rs"]
+mod tests;

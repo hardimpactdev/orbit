@@ -9,17 +9,17 @@ use laravel::{
     http::client,
     testing::MakesHttpRequests,
 };
+use orbit_gateway_test_support::{
+    github::{TEST_KEY, store_app},
+    instance_on,
+};
 use orbit_proto::action;
 use serde_json::{Value, json};
 
 use crate::{
-    api::{
-        instances::tests::instance_on,
-        tests::{SERVING_IP, SERVING_NODE, TestState, state},
-    },
+    api::tests::{SERVING_IP, SERVING_NODE, TestState, state},
     bus::fake::Agent,
     db::{self, conn, instances},
-    github::{tests::TEST_KEY, token::cache_tests::store_app},
 };
 
 const DEV: &str = "dev";

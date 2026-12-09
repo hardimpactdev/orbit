@@ -1,0 +1,327 @@
+//! Orbit's node removal policy: the records that refuse a node's removal, the claim a removal holds while its agent
+//! stops, and the delete that ends it. The schema enforces the same guards (`nodes` refuses a delete while one of its
+//! records is there, and a claimed node takes no new ones), so no removal can take a record along.
+
+use chrono::{DateTime, Utc};
+
+use super::{Result, sql, ts};
+use crate::realtime::{self, Record};
+
+/// Why a node cannot be removed: an Orbit error code and its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+const fn refusal(code: &'static str, message: &'static str) -> Refusal {
+    Refusal { code, message }
+}
+
+/// The first guard `node` fails, in Orbit's order, or None. An `offline` removal deletes the node's own Processes
+/// (none of an Instance's: the node can own no Instance) with the node, so they do not refuse it.
+pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
+    let owns = async |query: &'static str| -> Result<bool> {
+        Ok(sql(query)?.bind(node).scalar::<i64>().await?.unwrap_or(0) > 0)
+    };
+    if owns("SELECT EXISTS (SELECT 1 FROM instances WHERE node = ?1)").await? {
+        return Ok(Some(refusal(
+            "node.has_instances",
+            "The Node still owns Instances.",
+        )));
+    }
+    if owns("SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = ?1)").await? {
+        return Ok(Some(refusal(
+            "node.has_database_servers",
+            "Remove the Node Database servers first.",
+        )));
+    }
+    // Protected roles (`gateway`, `vpn`) forbid removal when the role is `active` or the node has
+    // ever checked in (`Node::has_checked_in`). A failed enrollment on a node that never checked in
+    // can still be cleaned up with `offline` and `force`.
+    if owns(
+        "SELECT EXISTS (
+             SELECT 1 FROM node_roles r JOIN nodes n ON n.name = r.node
+             WHERE r.node = ?1 AND r.role = 'gateway'
+               AND (
+                 r.status = 'active'
+                 OR n.seal_key IS NOT NULL
+                 OR n.version IS NOT NULL
+               )
+         )",
+    )
+    .await?
+    {
+        return Ok(Some(refusal(
+            "node.gateway_removal_forbidden",
+            "The gateway Node cannot be removed.",
+        )));
+    }
+    if owns(
+        "SELECT EXISTS (
+             SELECT 1 FROM node_roles r JOIN nodes n ON n.name = r.node
+             WHERE r.node = ?1 AND r.role = 'vpn'
+               AND (
+                 r.status = 'active'
+                 OR n.seal_key IS NOT NULL
+                 OR n.version IS NOT NULL
+               )
+         )",
+    )
+    .await?
+    {
+        return Ok(Some(refusal(
+            "node.vpn_removal_forbidden",
+            "The vpn Node cannot be removed.",
+        )));
+    }
+    if owns("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND mailpit = 0)").await? {
+        return Ok(Some(refusal(
+            "node.has_routes",
+            "The Node is still referenced by Routes.",
+        )));
+    }
+    if owns("SELECT EXISTS (SELECT 1 FROM firewall_rules WHERE node = ?1)").await? {
+        return Ok(Some(refusal(
+            "node.has_firewall_rules",
+            "The Node still owns firewall rules.",
+        )));
+    }
+    if owns("SELECT EXISTS (SELECT 1 FROM schedules WHERE node = ?1)").await? {
+        return Ok(Some(refusal(
+            "node.has_schedules",
+            "Remove the Node's Schedules first.",
+        )));
+    }
+    if owns("SELECT EXISTS (SELECT 1 FROM instance_node_service_targets WHERE node = ?1)").await? {
+        return Ok(Some(refusal(
+            "node.has_attached_services",
+            "Detach the Node's services from their Instances first.",
+        )));
+    }
+    if !offline && owns("SELECT EXISTS (SELECT 1 FROM processes WHERE node = ?1)").await? {
+        return Ok(Some(refusal(
+            "node.has_processes",
+            "The Node still owns Processes.",
+        )));
+    }
+    if !super::clusters::referencing_node(node).await?.is_empty() {
+        return Ok(Some(refusal(
+            "node.has_cluster",
+            "Detach the Node from its Cluster and clear any Router assignment first.",
+        )));
+    }
+    Ok(None)
+}
+
+/// The roles whose removal takes Caddy off the node when no other of them stays (the agent's shared Caddy part).
+const CADDY_ROLES: &[&str] = &["app-dev", "app-prod", "websocket", "ingress"];
+
+/// The first guard removing `role` from `node` fails, or None: Orbit's role removal refusals. An app role refuses while
+/// the node owns Instances of its kind, the database role while its database server is recorded, and the last Caddy role
+/// while the node serves Routes.
+pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
+    let kind = match role {
+        "app-dev" => Some("development"),
+        "app-prod" => Some("production"),
+        _ => None,
+    };
+    if let Some(kind) = kind
+        && sql("SELECT EXISTS (SELECT 1 FROM instances WHERE node = ?1 AND kind = ?2)")?
+            .bind(node)
+            .bind(kind)
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0)
+            > 0
+    {
+        return Ok(Some(refusal(
+            "instance.host_busy",
+            "The role cannot be removed while its Node owns Instances.",
+        )));
+    }
+    if role == "database"
+        && sql("SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = ?1)")?
+            .bind(node)
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0)
+            > 0
+    {
+        return Ok(Some(refusal(
+            "node.has_database_servers",
+            "Remove the Node Database servers first.",
+        )));
+    }
+    if CADDY_ROLES.contains(&role) {
+        let others = sql(
+            "SELECT EXISTS (SELECT 1 FROM node_roles WHERE node = ?1 AND role <> ?2
+                AND status = 'active'
+                AND role IN ('app-dev', 'app-prod', 'websocket', 'ingress'))",
+        )?
+        .bind(node)
+        .bind(role)
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0)
+            > 0;
+        let routes = sql("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND mailpit = 0)")?
+            .bind(node)
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0)
+            > 0;
+        if !others
+            && super::clusters::for_member(node)
+                .await?
+                .is_some_and(|cluster| {
+                    (cluster.state == super::clusters::State::Active
+                        || cluster
+                            .router_status
+                            .as_deref()
+                            .is_some_and(|status| status != "active"))
+                        && (cluster.router.as_deref() == Some(node)
+                            || cluster.retiring_router.as_deref() == Some(node))
+                })
+        {
+            return Ok(Some(refusal(
+                "node.has_cluster",
+                "The last Caddy role serves the Cluster Router. Deactivate the Cluster first.",
+            )));
+        }
+        if routes && !others {
+            return Ok(Some(refusal(
+                "node.has_routes",
+                "The role serves the Node's Routes. Remove them first.",
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Checks the guards again and, when they pass, claims `node` for its removal, in one transaction: from then on no
+/// record can be placed on it, so the delete that ends the removal cannot fail. Claiming a node already claimed (a
+/// removal that ran before and stopped) holds it on.
+pub async fn claim(node: &str, offline: bool, now: DateTime<Utc>) -> Result<Option<Refusal>> {
+    crate::db::transaction(async |_| {
+        if let Some(refused) = refusal_for(node, offline).await? {
+            return Ok(Some(refused));
+        }
+        sql("INSERT INTO node_removals (node, created_at) VALUES (?1, ?2) ON CONFLICT (node) DO NOTHING")?
+            .bind(node)
+            .bind(ts(now))
+            .statement()
+            .await?;
+        Ok(None)
+    })
+    .await
+}
+
+/// Frees `node` from its removal claim, when the removal fails before the node is deleted.
+pub async fn release(node: &str) -> Result<()> {
+    sql("DELETE FROM node_removals WHERE node = ?1")?
+        .bind(node)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Whether `node` is claimed by a removal.
+pub async fn claimed(node: &str) -> Result<bool> {
+    Ok(
+        sql("SELECT EXISTS (SELECT 1 FROM node_removals WHERE node = ?1)")?
+            .bind(node)
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0)
+            > 0,
+    )
+}
+
+/// Deletes `node` with its own configuration (including its Mailpit Route), and for an
+/// `offline` removal its own Processes, in one transaction. Any other record it still owns refuses the delete.
+pub async fn delete(node: &str, offline: bool) -> Result<bool> {
+    crate::db::transaction(async |_| {
+        if offline {
+            let gone = sql(concat!(
+                "DELETE FROM processes WHERE node = ?1",
+                realtime::process_deleted_returning!()
+            ))?
+            .bind(node)
+            .select()
+            .await?;
+            realtime::processes_deleted_rows(&gone).await?;
+        }
+        if let Some(route) = super::routes::mailpit_on(node).await? {
+            super::routes::delete(route.id).await?;
+        }
+        // A rollback (a record the node still owns) drops the queued event with the delete.
+        realtime::deleted(Record::Node(node)).await?;
+        Ok(sql("DELETE FROM nodes WHERE name = ?1")?
+            .bind(node)
+            .delete()
+            .await?
+            > 0)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn exec(query: &'static str) -> Result<()> {
+        sql(query)?.statement().await?;
+        Ok(())
+    }
+
+    const RULE: &str = "INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
+         VALUES ('n', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')";
+
+    /// The schema refuses a node's delete while it owns a record, so nothing goes by cascade.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_node_with_records_cannot_be_deleted() {
+        crate::db::insert_node("n", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        exec(RULE).await.unwrap();
+        let refused = exec("DELETE FROM nodes WHERE name = 'n'").await;
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("node.has_firewall_rules")
+        );
+        assert!(crate::db::get_node("n").await.unwrap().is_some());
+    }
+
+    /// A claimed node takes no new record, placed or moved there, so the delete that ends its removal cannot fail.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_claimed_node_takes_no_record() {
+        for name in ["n", "m"] {
+            crate::db::insert_node(name, "h", &[], Utc::now())
+                .await
+                .unwrap();
+        }
+        assert_eq!(claim("n", false, Utc::now()).await.unwrap(), None);
+        assert!(claimed("n").await.unwrap());
+        let refused = exec(RULE).await;
+        assert!(refused.unwrap_err().to_string().contains("node.removing"));
+        exec("INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)
+              VALUES ('m', 'allow', '22', 'tcp', 'any', 'active', 'in_sync', 't', 't')")
+            .await
+            .unwrap();
+        let moved = exec("UPDATE firewall_rules SET node = 'n'").await;
+        assert!(moved.unwrap_err().to_string().contains("node.removing"));
+        // A second claim, as a resumed removal makes, holds on.
+        assert_eq!(claim("n", false, Utc::now()).await.unwrap(), None);
+        assert!(delete("n", false).await.unwrap());
+        assert!(!claimed("n").await.unwrap());
+        // A node that owns a record is not claimed.
+        assert_eq!(
+            claim("m", false, Utc::now()).await.unwrap().unwrap().code,
+            "node.has_firewall_rules"
+        );
+        assert!(!claimed("m").await.unwrap());
+    }
+}

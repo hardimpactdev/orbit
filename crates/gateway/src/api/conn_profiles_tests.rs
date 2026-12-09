@@ -273,7 +273,7 @@ async fn conn_settings_check_registered_environments_and_direct_access(app: Appl
     db::insert_node("edge", "192.168.6.10", &[], now)
         .await
         .unwrap();
-    let id = super::instances::tests::instance_on("edge", "shop", "laravel-app", "active").await;
+    let id = orbit_gateway_test_support::instance_on("edge", "shop", "laravel-app", "active").await;
     conn::reserve(id, "edge", "10.44.0.10", (3800, 3999), now)
         .await
         .unwrap()

@@ -1,0 +1,26 @@
+[package]
+name = "orbit-gateway-routes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orbit-gateway-core = { path = "../gateway-core" }
+orbit-proto = { path = "../proto" }
+orbit-extension = { path = "../extension" }
+laravel-rust.workspace = true
+axum.workspace = true
+chrono.workspace = true
+data-encoding = "2"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+orbit-gateway-test-support = { path = "../gateway-test-support" }
+futures.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
