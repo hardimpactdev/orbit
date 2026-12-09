@@ -7,7 +7,7 @@
 //! reply subject of a request it received, within a minute ([`crate::subject::rpc`]); it has no other way to reach
 //! another inbox.
 //!
-//! Calls read node state or signal order cancellation. Whole actions run through JetStream.
+//! Calls read node state, signal cancellation or hand a prompt to Conn. Whole host actions run through JetStream.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -320,8 +320,50 @@ impl Call for WebsocketHealth {
     type Reply = bool;
 }
 
+/// A prompt accepted by Conn on a task Instance. The caller owns the role-to-thread binding.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TaskTurn {
+    pub instance_id: u64,
+    /// Identifies the submit within the Conn session.
+    pub request_id: uuid::Uuid,
+    pub target: TaskTurnTarget,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TaskTurnTarget {
+    Existing { thread_id: String },
+    New { title: String, model: TaskTurnModel },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskTurnModel {
+    pub instance_id: String,
+    pub model: String,
+    pub options: std::collections::BTreeMap<String, ModelOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ModelOption {
+    Text(String),
+    Enabled(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskTurnReply {
+    pub thread_id: String,
+}
+
+impl Call for TaskTurn {
+    const KIND: &'static str = kind::TASK_TURN;
+    type Reply = TaskTurnReply;
+}
+
 /// The call kinds.
 pub mod kind {
+    pub const TASK_TURN: &str = "task:turn";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const PROCESS_LOGS: &str = "process.logs";
@@ -333,6 +375,7 @@ pub mod kind {
 
     /// Every call kind.
     pub const ALL: &[&str] = &[
+        TASK_TURN,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         PROCESS_LOGS,
@@ -344,8 +387,12 @@ pub mod kind {
     ];
 }
 
-/// What the agent does for each call. Each method blocks; [`serve`] runs it on a blocking thread.
+/// What the agent does for each call. Synchronous methods run on a blocking thread.
 pub trait Handler: Send + Sync + 'static {
+    fn task_turn(&self, _: TaskTurn) -> impl Future<Output = Result<TaskTurnReply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no task:turn handler".into()))
+    }
+
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
         Err("rpc.unknown: no operation.cancel handler".into())
     }
@@ -421,7 +468,16 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
     };
     macro_rules! run {
         ($call:ty, $method:ident) => {{
-            let call: $call = match serde_json::from_value(params) {
+            let call: $call = decode!($call);
+            let result = tokio::task::spawn_blocking(move || handler.$method(call))
+                .await
+                .unwrap_or_else(|_| Err("rpc.failed: the call panicked".to_owned()));
+            encode(&Answer::from(result))
+        }};
+    }
+    macro_rules! decode {
+        ($call:ty) => {
+            match serde_json::from_value::<$call>(params) {
                 Ok(call) => call,
                 Err(err) => {
                     return refused(&format!(
@@ -429,14 +485,15 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
                         <$call>::KIND
                     ));
                 }
-            };
-            let result = tokio::task::spawn_blocking(move || handler.$method(call))
-                .await
-                .unwrap_or_else(|_| Err("rpc.failed: the call panicked".to_owned()));
-            encode(&Answer::from(result))
-        }};
+            }
+        };
     }
     match order.kind.as_str() {
+        kind::TASK_TURN => {
+            let call = decode!(TaskTurn);
+            encode(&Answer::from(handler.task_turn(call).await))
+        }
+
         CancelOrder::KIND => run!(CancelOrder, cancel_order),
         kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),

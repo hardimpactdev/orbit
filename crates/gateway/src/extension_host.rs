@@ -293,6 +293,16 @@ impl Host for GatewayHost {
         })
     }
 
+    fn task_turn(
+        &self,
+        call: orbit_proto::rpc::TaskTurn,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskTurnReply>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::turn(&self.state, &call).await
+        })
+    }
+
     fn restricted_instance<'a>(
         &'a self,
         project: i64,

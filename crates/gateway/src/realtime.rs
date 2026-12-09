@@ -788,6 +788,19 @@ pub async fn run(state: AppState) {
         while let Ok(more) = rx.try_recv() {
             batch.push(more);
         }
+        if batch
+            .iter()
+            .any(|event| matches!(event.kind, "instance.updated" | "instance.deleted"))
+            && let Err(error) = state
+                .nats
+                .publish(
+                    orbit_proto::conn::inventory_changed(&state.subject_prefix),
+                    Default::default(),
+                )
+                .await
+        {
+            tracing::warn!(%error, "Conn inventory notification failed");
+        }
         for event in &batch {
             let Some(envelope) = envelope(&state, event) else {
                 continue;

@@ -736,15 +736,54 @@ fn revoke_each(at: SocketAddrV4, token: &str, ids: &[String]) -> Result<(), Stri
     Ok(())
 }
 
+/// Issues a short-lived session directly on a restricted guest, with scopes for this one purpose.
+pub(crate) fn relay_session(
+    project: &str,
+    name: &str,
+    id: u64,
+    access: orbit_agent::conn_relay::Access,
+) -> Result<orbit_agent::conn_relay::Session, String> {
+    use orbit_agent::conn_relay::{Access, Session};
+    let read = incus::read(project, name)?
+        .filter(super::github::restricted)
+        .ok_or("conn.environment_missing: no restricted Instance on this node")?;
+    let address = published_address(&read)
+        .ok_or("conn.environment_missing: the Instance publishes no Conn Server")?;
+    let (subject, ttl) = match access {
+        Access::Observe => ("orbit-agent-conn-observe", "1h"),
+        Access::Prompt => ("orbit-agent-conn-prompt", "2m"),
+    };
+    let mut args = vec![
+        "--subject",
+        subject,
+        "--label",
+        "Orbit agent",
+        "--ttl",
+        ttl,
+        "--scope",
+        "orchestration:read",
+    ];
+    if matches!(access, Access::Prompt) {
+        args.extend(["--scope", "orchestration:operate"]);
+    }
+    let Issued { token, .. } = issue(project, name, id, &args)?;
+    Ok(Session::new(format!("http://{address}"), token))
+}
+
 /// Where the container's proxy device publishes the server on the node.
 fn published(project: &str, name: &str) -> Result<SocketAddrV4, String> {
     let read = incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
-    read.expanded_devices
-        .get(DEVICE)
-        .and_then(|device| device.get("listen"))
-        .and_then(|l| l.strip_prefix("tcp:"))
-        .and_then(|l| l.parse().ok())
+    published_address(&read)
         .ok_or_else(|| format!("conn.environment_missing: {name} publishes no Conn Server"))
+}
+
+fn published_address(read: &incus::ExpandedInstance) -> Option<SocketAddrV4> {
+    read.expanded_devices
+        .get(DEVICE)?
+        .get("listen")?
+        .strip_prefix("tcp:")?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]

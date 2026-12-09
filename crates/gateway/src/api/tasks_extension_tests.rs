@@ -882,3 +882,6 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
     })
     .await;
 }
+
+#[path = "tasks_conn_relay_tests.rs"]
+mod conn_relay;

@@ -190,6 +190,11 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Instance IDs for which this enabled extension needs Conn observations.
+    fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Registers the extension's API routes, relative to `/api/v1`. They always register; the Gateway refuses them
     /// with 409 `extension.disabled` while the switch is off.
     fn routes(&self, _route: &mut Api<'_>) {}

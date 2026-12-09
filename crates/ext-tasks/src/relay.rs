@@ -1,0 +1,78 @@
+use orbit_extension::{Host, HostResult, Refusal};
+use orbit_proto::rpc::{TaskTurn, TaskTurnReply, TaskTurnTarget};
+use uuid::Uuid;
+
+use crate::{model::TaskStatus, store, tasks};
+
+/// Sends a prompt on the role's existing Conn thread, or starts its first turn.
+/// The caller owns the role-to-thread binding.
+///
+/// # Errors
+///
+/// Refuses when Tasks is disabled, the task lacks an active Instance or Conn cannot accept the prompt.
+pub async fn turn(
+    host: &dyn Host,
+    task: i64,
+    request_id: Uuid,
+    target: TaskTurnTarget,
+    prompt: String,
+) -> HostResult<TaskTurnReply> {
+    if !host.extension_enabled(crate::SLUG).await? {
+        return Err(Refusal::conflict(
+            "extension.disabled",
+            "Tasks is disabled.",
+        ));
+    }
+    let task = tasks::find(task).await?;
+    let group = match task.parent_id {
+        Some(parent) => tasks::find(parent).await?,
+        None => task,
+    };
+    if !matches!(
+        tasks::status_of(&group)?,
+        TaskStatus::Running | TaskStatus::Reviewing | TaskStatus::WaitingForReview
+    ) {
+        return Err(unavailable());
+    }
+    let instance_id = store::task_instance(group.id)
+        .await?
+        .and_then(|binding| binding.instance_id)
+        .and_then(|id| u64::try_from(id).ok())
+        .ok_or_else(unavailable)?;
+    host.task_turn(TaskTurn {
+        instance_id,
+        request_id,
+        target,
+        prompt,
+    })
+    .await
+}
+
+fn unavailable() -> Refusal {
+    Refusal::conflict(
+        "tasks.instance_unavailable",
+        "The task has no active Instance.",
+    )
+}
+
+pub(crate) async fn invalidate(host: &dyn Host) -> HostResult<()> {
+    host.nats()?
+        .publish(
+            orbit_proto::conn::inventory_changed(host.subject_prefix()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .map_err(|_| {
+            Refusal::new(
+                503,
+                "conn.inventory_unavailable",
+                "Could not notify the node agents.",
+            )
+        })
+}
+
+pub(crate) async fn changed(host: &dyn Host) {
+    if let Err(error) = invalidate(host).await {
+        tracing::warn!(code = error.code, "Conn inventory notification failed");
+    }
+}

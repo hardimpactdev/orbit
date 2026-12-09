@@ -345,6 +345,18 @@ async fn serve() -> anyhow::Result<()> {
         Err(err) => tracing::warn!(%err, "journal prune failed"),
     }
     let ctx = std::sync::Arc::new(ctx);
+    let conn_relay = std::sync::Arc::new(orbit_agent::conn_relay::Relay::new(
+        observer::conn::Guests(ctx.roles.clone()),
+        executor::roles::instances::WORKSPACE,
+    )?);
+    let conn_events = {
+        let relay = conn_relay.clone();
+        let client = client.clone();
+        let prefix = config.subject_prefix.clone();
+        let node = config.node.clone();
+        let connection = connected.clone();
+        tokio::spawn(async move { relay.follow(client, &prefix, &node, connection).await })
+    };
     let model_forwarding = tokio::spawn(ai_forwarder::watch_activation(
         client.clone(),
         std::sync::Arc::clone(&ctx),
@@ -362,7 +374,8 @@ async fn serve() -> anyhow::Result<()> {
             journal.clone(),
         );
         tokio::spawn(async move {
-            let handler = std::sync::Arc::new(executor::calls::Calls(ctx, running, journal));
+            let handler =
+                std::sync::Arc::new(executor::calls::Calls(ctx, running, journal, conn_relay));
             orbit_proto::rpc::serve(client, &prefix, &node, seal, handler).await?;
             Err::<(), _>(anyhow::anyhow!("the call subscription ended"))
         })
@@ -396,6 +409,7 @@ async fn serve() -> anyhow::Result<()> {
 
     let result = tokio::select! {
         res = executor => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = conn_events => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = model_forwarding => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = calls => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = wake => res.map_err(anyhow::Error::from).and_then(|res| res),

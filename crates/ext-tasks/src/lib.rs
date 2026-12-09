@@ -13,6 +13,7 @@ mod brief;
 mod deliverable;
 mod lifecycle;
 mod model;
+mod relay;
 mod store;
 mod tasks;
 
@@ -28,6 +29,7 @@ use orbit_extension::{Api, Extension, Host, HostResult, Refusal, Registry};
 use serde_json::{Map, Value, json};
 
 pub use model::{AgentScope, AttentionReason, TaskOrchestration};
+pub use relay::turn;
 
 const SLUG: &str = "tasks";
 
@@ -58,6 +60,19 @@ impl Extension for Tasks {
         route.post("task:start", "/tasks/{task}/start", start_route);
         route.post("task:cancel", "/tasks/{task}/cancel", cancel_route);
         route.post("task:complete", "/tasks/{task}/complete", complete_route);
+    }
+
+    fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        Box::pin(async { Ok(store::conn_instances().await?) })
+    }
+
+    fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async {
+            let host = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?;
+            relay::invalidate(&*host).await
+        })
     }
 
     fn migrations(&self) -> Migrations {

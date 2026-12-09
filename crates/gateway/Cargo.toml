@@ -58,6 +58,7 @@ tar = "0.4"
 zstd = "0.13"
 
 [dev-dependencies]
+orbit-agent = { path = "../agent" }
 async-nats = { workspace = true, features = ["websockets"] }
 # Checks a node intermediate's chain to the Fleet Root CA, name constraints included.
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }

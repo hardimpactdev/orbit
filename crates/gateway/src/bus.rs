@@ -112,6 +112,19 @@ impl Bus {
             ))
             .await
             .map_err(|e| anyhow::anyhow!("orders stream: {e}"))?;
+        self.js
+            .get_or_create_stream(js_stream::Config {
+                name: stream::conn_observations(&self.prefix),
+                subjects: vec![orbit_proto::conn::observation_subject(&self.prefix, "*")],
+                retention: js_stream::RetentionPolicy::Limits,
+                storage: js_stream::StorageType::File,
+                max_age: ORDER_AGE,
+                max_bytes: 256 * 1024 * 1024,
+                duplicate_window: Duration::from_secs(15 * 60),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Conn observations stream: {e}"))?;
         let receipts = self
             .js
             .get_or_create_stream(work_queue(

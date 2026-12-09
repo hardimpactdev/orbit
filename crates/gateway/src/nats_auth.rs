@@ -192,6 +192,8 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         subject::progress(prefix, node),
         subject::schedule_runs(prefix, node),
         subject::power(prefix, node),
+        orbit_proto::conn::observation_subject(prefix, node),
+        orbit_proto::conn::inventory_subject(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
     publish.push(format!(
@@ -205,6 +207,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
     let mut subscribe = vec![
         format!("{}.>", subject::inbox(node)),
         subject::rpc(prefix, node),
+        orbit_proto::conn::inventory_changed(prefix),
         orbit_ai_forwarder::guard_subject(prefix, ">"),
         orbit_ai_forwarder::activation_changed(prefix),
     ];

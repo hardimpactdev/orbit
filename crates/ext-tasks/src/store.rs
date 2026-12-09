@@ -452,3 +452,15 @@ pub(crate) async fn end(
         .await?;
     Ok(())
 }
+
+/// Task groups that still own a running workflow's Instance.
+pub(crate) async fn conn_instances() -> Result<Vec<i64>> {
+    sql("SELECT b.instance_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.instance_id IS NOT NULL AND t.status IN ('running', 'reviewing', 'waiting_for_review')
+         ORDER BY b.instance_id")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get(0).map_err(Error::from))
+        .collect()
+}

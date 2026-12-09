@@ -128,6 +128,7 @@ async fn provision(host: &dyn Host, id: i64, policy: TaskPolicy) -> HostResult<i
         Ok(())
     })
     .await?;
+    crate::relay::changed(host).await;
     Ok(instance)
 }
 
@@ -199,7 +200,9 @@ pub(crate) async fn end(
                 store::end(id, end.status(), Utc::now()).await?;
                 Ok(())
             })
-            .await
+            .await?;
+            crate::relay::changed(&*worker).await;
+            Ok(())
         }),
     )
     .await

@@ -6,19 +6,28 @@ use std::sync::Arc;
 use orbit_proto::rpc::{
     CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables, FirewallList,
     Handler, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply,
-    SchemaTables, TableNames, ToolScan, ToolScanReply, WebsocketHealth,
+    SchemaTables, TableNames, TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
 
 /// Answers calls with the agent's [`Context`].
-pub struct Calls(pub Arc<Context>, pub Running, pub Journal);
+pub(crate) struct Calls(
+    pub Arc<Context>,
+    pub Running,
+    pub Journal,
+    pub Arc<orbit_agent::conn_relay::Relay<crate::observer::conn::Guests>>,
+);
 
 fn redacted<T>(result: Result<T, String>) -> Result<T, String> {
     result.map_err(|error| orbit_redact::redact_credentials(&error))
 }
 
 impl Handler for Calls {
+    async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
+        self.3.task_turn(call).await
+    }
+
     fn cancel_order(&self, call: CancelOrder) -> Result<CancelOrderReply, String> {
         self.1.cancel(&self.2, call)
     }
@@ -64,10 +73,17 @@ mod tests {
     #[test]
     fn each_call_reaches_its_read() {
         let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(crate::executor::tests::ctx());
+        let relay = orbit_agent::conn_relay::Relay::new(
+            crate::observer::conn::Guests(ctx.roles.clone()),
+            crate::executor::roles::instances::WORKSPACE,
+        )
+        .unwrap();
         let calls = Calls(
-            Arc::new(crate::executor::tests::ctx()),
+            ctx,
             Running::default(),
             Journal::open(dir.path()).unwrap(),
+            Arc::new(relay),
         );
         let login = DatabaseLogin {
             driver: SqlDriver::Pgsql,

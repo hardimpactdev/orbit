@@ -259,6 +259,11 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 tracing::error!("websocket snapshot subscription ended");
                 std::process::exit(1);
             });
+            let requests = crate::conn_relay::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("Conn relay inventory: {error:#}")))?;
+            let conn = (*state).clone();
+            laravel::task::spawn(crate::conn_relay::serve(conn, requests));
             let callout = (*state).clone();
             laravel::task::spawn(async move {
                 // Without the callout no agent can connect; systemd restarts the Gateway.

@@ -23,7 +23,7 @@ function receiptDirectory(gitDir) {
 
 function main() {
   const [turn] = process.argv.slice(2);
-  if (process.argv.length !== 3 || !/^[a-zA-Z0-9_-]{1,128}$/.test(turn)) {
+  if (process.argv.length !== 3 || !/^[a-zA-Z0-9_:-]{1,192}$/.test(turn)) {
     throw new Error("Usage: orbit-receipt <turn-id> < receipt.json");
   }
 

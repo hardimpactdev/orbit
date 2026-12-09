@@ -5,6 +5,7 @@ mod api;
 mod app;
 mod bootstrap;
 mod bus;
+mod conn_relay;
 mod converge;
 mod db;
 mod extension_host;

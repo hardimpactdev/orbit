@@ -421,6 +421,11 @@ pub trait Host: Send + Sync + 'static {
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
+    /// Submits a prompt to Conn on a restricted Instance and returns the thread ID after acceptance.
+    fn task_turn(
+        &self,
+        call: orbit_proto::rpc::TaskTurn,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskTurnReply>>;
     /// Looks up a restricted clone by its Project and reserved name.
     fn restricted_instance<'a>(
         &'a self,

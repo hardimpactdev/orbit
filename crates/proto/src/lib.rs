@@ -9,6 +9,7 @@ pub use action_error::{ACTION_FAILED, ActionError};
 
 pub mod apt_repository;
 pub mod cluster;
+pub mod conn;
 mod development_mail;
 pub mod docker;
 pub use development_mail::DevelopmentMail;
@@ -759,6 +760,11 @@ pub mod stream {
     /// The receipts stream: work queue, kept until the Gateway acknowledges each receipt.
     pub fn receipts(prefix: &str) -> String {
         name(prefix, "RECEIPTS")
+    }
+
+    /// Limits-retained Conn observations. Tasks and Conn can use separate consumers.
+    pub fn conn_observations(prefix: &str) -> String {
+        name(prefix, "CONN_OBSERVATIONS")
     }
 
     /// The durable consumer one node's agent pulls its orders from.

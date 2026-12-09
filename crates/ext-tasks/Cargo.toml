@@ -7,6 +7,8 @@ publish = false
 description = "The tasks extension: task and subtask records, the todo brief contract, needs_attention and the task_orchestration Project setting."
 
 [dependencies]
+orbit-proto = { path = "../proto" }
+tracing.workspace = true
 orbit-extension = { path = "../extension" }
 orbit-ext-ai-router = { path = "../ext-ai-router" }
 axum.workspace = true

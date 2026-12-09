@@ -116,7 +116,7 @@ pub(super) fn restrict(project: &str, name: &str) -> Result<(), String> {
     .map_err(incus_error)
 }
 
-fn restricted(instance: &super::incus::ExpandedInstance) -> bool {
+pub(super) fn restricted(instance: &super::incus::ExpandedInstance) -> bool {
     instance
         .config
         .get(RESTRICTED)
