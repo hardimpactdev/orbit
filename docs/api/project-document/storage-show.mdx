@@ -1,0 +1,25 @@
+---
+title: "project:document-storage:show"
+sidebarTitle: "project:document-storage:show"
+openapi: "/openapi.json GET /api/v1/project-document-storage"
+description: "Show private S3 storage settings for Project Documents without returning secrets."
+---
+
+Inspect the configured S3 endpoint, bucket, region, and prefix for Project Documents. Secret keys are never returned.
+
+```bash
+curl -s "$GATEWAY/api/v1/project-document-storage"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-storage-show` when `documents` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `documents` extension switch is off. |

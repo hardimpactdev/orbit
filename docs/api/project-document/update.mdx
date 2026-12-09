@@ -1,0 +1,29 @@
+---
+title: "project:document:update"
+sidebarTitle: "project:document:update"
+openapi: "/openapi.json PATCH /api/v1/projects/{project}/documents/{entry}"
+description: "Rename, move, or update metadata on a Project Document folder or file."
+---
+
+Rename a folder or file or move it to another parent folder within the same Project.
+
+```bash
+curl -s -X PATCH "$GATEWAY/api/v1/projects/acme/documents/12" \
+  -H "Content-Type: application/json" \
+  -d '{ "name": "design-notes.md" }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-update` when `documents` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Project, entry, or target parent folder not found. |
+| `409` | `extension.disabled` or name conflict | The `documents` extension switch is off, or the target name collides in the destination folder. |
+| `422` | `validation.failed` | Invalid rename or move (such as moving a folder into itself). |

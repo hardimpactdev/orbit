@@ -1,0 +1,32 @@
+---
+title: "project:document:restore-version"
+sidebarTitle: "project:document:restore-version"
+openapi: "/openapi.json POST /api/v1/projects/{project}/documents/{entry}/restore-version"
+description: "Restore an earlier version of a Project Document file as a new latest version."
+---
+
+Restore an earlier version of a file by creating a new latest version pointing to the restored content, preserving full version history without overwriting past versions.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/projects/acme/documents/12/restore-version" \
+  -H "Content-Type: application/json" \
+  -d '{ "version": 1 }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
+- **History preserved**: Creates a new version number rather than deleting or mutating earlier versions.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-restore-version` when `documents` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Project, document entry, or requested version not found. |
+| `409` | `extension.disabled` or version conflict | The `documents` extension switch is off, or a concurrent write conflicted. |
+| `413` | `payload_too_large` | Restored content exceeds limit. |
+| `422` | `validation.failed` | Entry is a folder or version number is invalid. |
+| `502` / `503` | `bad_gateway` / `service_unavailable` | Private S3 read/write failed or storage is not configured. |

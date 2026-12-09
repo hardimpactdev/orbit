@@ -1,0 +1,35 @@
+---
+title: "project:document:write"
+sidebarTitle: "project:document:write"
+openapi: "/openapi.json PUT /api/v1/projects/{project}/documents/{entry}/content"
+description: "Write a new immutable version of a Project Document file with optimistic concurrency."
+---
+
+Upload new content as an immutable versioned object in private S3 and advance the file's current version in SQLite.
+
+```bash
+curl -s -X PUT "$GATEWAY/api/v1/projects/acme/documents/12/content" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "expected_version": 1,
+    "content": "# Updated notes\n"
+  }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
+- **Optimistic concurrency**: Requires `expected_version` (or matching ETag). If another write advanced the version first, returns `409` and cleans up the orphaned S3 upload without overwriting history.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-write` when `documents` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Project or document entry not found. |
+| `409` | `extension.disabled` or version conflict | The `documents` extension switch is off, or `expected_version` does not match the current version. |
+| `413` | `payload_too_large` | Content exceeds the upload limit. |
+| `422` | `validation.failed` | Entry is a folder or payload is invalid. |
+| `502` / `503` | `bad_gateway` / `service_unavailable` | Private S3 write failed or storage is not configured. |

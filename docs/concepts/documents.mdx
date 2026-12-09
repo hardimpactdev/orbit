@@ -1,0 +1,49 @@
+---
+title: "Project Documents"
+description: "Gateway extension providing versioned Project folders and files backed by private S3 storage, FTS5 search, optimistic concurrency, and archive lifecycle."
+---
+
+**Project Documents** (`documents`) is an Orbit [extension](/concepts/extensions) that gives each Project a hierarchy of folders and versioned files stored in private S3. Documents are purely for Project notes, designs, reports, and files—Project agent instructions live on a dedicated core Project field, not in Documents.
+
+## Switch and private S3 storage
+
+- **Extension switch:** Enable `documents` with [`extension:enable`](/api/extension/enable). While off, every `project:document-storage:*` and `project:document:*` HTTP route returns `409 extension.disabled` and its MCP tools are omitted from `tools/list`.
+- **Pure-Rust SigV4 S3 client:** The Gateway talks directly to private S3 over a pure-Rust SigV4 HTTP client (`reqwest`). No `aws` CLI or node agent is involved.
+- **Encrypted credentials and `APP_KEY` rotation:** Configure the S3 bucket, endpoint, region, and keys with [`project:document-storage:update`](/api/project-document/storage-update). S3 credentials are stored encrypted in SQLite, never returned in responses or Activity records, and remain covered by `APP_KEY` rotation even while the extension is disabled (`Extension::encrypted_tables()`).
+
+## Folders, files, and immutable versioning
+
+- **Folders and files:** Organize entries under any Project with [`project:document:create`](/api/project-document/create), [`project:document:list`](/api/project-document/list), [`project:document:show`](/api/project-document/show), and [`project:document:update`](/api/project-document/update). Deleting a Project queues cleanup of its S3 objects via the `destroying_project` hook.
+- **Immutable versions and SHA-256 integrity:** Every content write ([`project:document:write`](/api/project-document/write)) uploads a new immutable object to private S3 with its SHA-256 digest before committing a short SQLite version-bump transaction. Historical version objects are never overwritten.
+- **Optimistic concurrency:** Writes accept `expected_version` / ETag and fail with `409` on concurrent edits, cleaning up the orphaned S3 upload so silent last-write-wins overwrites never happen.
+- **History and restore:** Inspect past versions with [`project:document:version:list`](/api/project-document/version-list) and restore an earlier version with [`project:document:restore-version`](/api/project-document/restore-version), which creates a new latest version pointing to the restored content while preserving full history.
+
+## Search, archive, and destroy
+
+- **Project-scoped FTS5 search:** [`project:document:search`](/api/project-document/search) queries a SQLite FTS5 index over document metadata and text content scoped to one Project, excluding archived entries by default.
+- **Archive and restore:** [`project:document:archive`](/api/project-document/archive) hides an entry from default listings and search without deleting its S3 objects; [`project:document:restore`](/api/project-document/restore) restores it and re-indexes it.
+- **Permanent removal:** [`project:document:destroy`](/api/project-document/destroy) deletes the database rows and version records and queues removal of all versioned S3 objects outside the SQLite transaction.
+
+## Importing existing documents
+
+Use the built-in `orbit-gateway import-documents` subcommand (with `--dry-run` to preview) to copy document and version metadata rows into the Gateway's SQLite database pointing at an existing private S3 bucket—with zero S3 byte copying. It verifies row counts and SHA-256 content hashes against the bucket and builds the FTS5 search index atomically.
+
+## Endpoints
+
+| Endpoint | MCP tool | Purpose |
+| --- | --- | --- |
+| [`project:document-storage:show`](/api/project-document/storage-show) | `project-document-storage-show` | Show private S3 storage configuration (redacted). |
+| [`project:document-storage:update`](/api/project-document/storage-update) | `project-document-storage-update` | Configure or update private S3 storage credentials. |
+| [`project:document:list`](/api/project-document/list) | `project-document-list` | List folders and files in a Project folder. |
+| [`project:document:show`](/api/project-document/show) | `project-document-show` | Show metadata for one folder or file. |
+| [`project:document:read`](/api/project-document/read) | `project-document-read` | Read a text document's current content. |
+| [`project:document:download`](/api/project-document/download) | `project-document-download` | Stream a document's current bytes from private S3. |
+| [`project:document:search`](/api/project-document/search) | `project-document-search` | Search a Project's documents with FTS5. |
+| [`project:document:create`](/api/project-document/create) | `project-document-create` | Create a folder or file in a Project. |
+| [`project:document:write`](/api/project-document/write) | `project-document-write` | Write a new immutable version with optimistic concurrency. |
+| [`project:document:update`](/api/project-document/update) | `project-document-update` | Rename, move, or update metadata on an entry. |
+| [`project:document:archive`](/api/project-document/archive) | `project-document-archive` | Archive a folder or file. |
+| [`project:document:restore`](/api/project-document/restore) | `project-document-restore` | Restore an archived folder or file. |
+| [`project:document:destroy`](/api/project-document/destroy) | `project-document-destroy` | Permanently delete an entry and its S3 version objects. |
+| [`project:document:version:list`](/api/project-document/version-list) | `project-document-version-list` | List version history for a file. |
+| [`project:document:restore-version`](/api/project-document/restore-version) | `project-document-restore-version` | Restore an earlier version as a new latest version. |

@@ -85,7 +85,8 @@
               "concepts/live-events",
               "concepts/extensions",
               "concepts/ai-router",
-              "concepts/vault"
+              "concepts/vault",
+              "concepts/documents"
             ]
           },
           {
@@ -374,6 +375,26 @@
               "api/vault/status",
               "api/vault/sync",
               "api/vault/destroy"
+            ]
+          },
+          {
+            "group": "Project Documents",
+            "pages": [
+              "api/project-document/storage-show",
+              "api/project-document/storage-update",
+              "api/project-document/list",
+              "api/project-document/show",
+              "api/project-document/read",
+              "api/project-document/download",
+              "api/project-document/search",
+              "api/project-document/create",
+              "api/project-document/write",
+              "api/project-document/update",
+              "api/project-document/archive",
+              "api/project-document/restore",
+              "api/project-document/destroy",
+              "api/project-document/version-list",
+              "api/project-document/restore-version"
             ]
           },
           {

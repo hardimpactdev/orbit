@@ -1,0 +1,36 @@
+---
+title: "project:document-storage:update"
+sidebarTitle: "project:document-storage:update"
+openapi: "/openapi.json PUT /api/v1/project-document-storage"
+description: "Configure or update private S3 storage settings and encrypted credentials for Project Documents."
+---
+
+Store private S3 bucket and SigV4 credentials for Project Documents. Credentials are encrypted in SQLite and covered by `APP_KEY` rotation even while `documents` is disabled.
+
+```bash
+curl -s -X PUT "$GATEWAY/api/v1/project-document-storage" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "endpoint": "https://s3.example.com",
+    "bucket": "orbit-documents",
+    "region": "us-east-1",
+    "access_key_id": "AKIA...",
+    "secret_access_key": "secret"
+  }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
+- **Pure-Rust S3**: Verified directly from the Gateway using its built-in SigV4 client; no node agent is involved.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-storage-update` when `documents` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `documents` extension switch is off. |
+| `422` | `validation.failed` | Invalid or missing S3 storage fields. |
+| `503` | `service_unavailable` | Private S3 endpoint is unreachable. |

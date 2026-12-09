@@ -1,0 +1,27 @@
+---
+title: "project:document:show"
+sidebarTitle: "project:document:show"
+openapi: "/openapi.json GET /api/v1/projects/{project}/documents/{entry}"
+description: "Show metadata for one Project Document folder or file."
+---
+
+Return metadata for a single folder or file, including its current version number, SHA-256 digest, size, and archive state.
+
+```bash
+curl -s "$GATEWAY/api/v1/projects/acme/documents/12"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-show` when `documents` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Project or document entry not found. |
+| `409` | `extension.disabled` | The `documents` extension switch is off. |
+| `422` | `validation.failed` | Invalid path identifier. |

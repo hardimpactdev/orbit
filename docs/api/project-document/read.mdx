@@ -1,0 +1,29 @@
+---
+title: "project:document:read"
+sidebarTitle: "project:document:read"
+openapi: "/openapi.json GET /api/v1/projects/{project}/documents/{entry}/content"
+description: "Read the current text content of a Project Document file."
+---
+
+Fetch the current version's text content from private S3 and verify its SHA-256 digest.
+
+```bash
+curl -s "$GATEWAY/api/v1/projects/acme/documents/12/content"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `documents` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `project-document-read` when `documents` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Project or document entry not found. |
+| `409` | `extension.disabled` | The `documents` extension switch is off. |
+| `413` | `payload_too_large` | File exceeds the inline text read limit (use [`project:document:download`](/api/project-document/download)). |
+| `422` | `validation.failed` | Entry is a folder or not readable as text. |
+| `502` / `503` | `bad_gateway` / `service_unavailable` | Private S3 read failed or storage is not configured. |
