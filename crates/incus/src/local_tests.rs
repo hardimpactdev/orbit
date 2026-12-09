@@ -417,6 +417,31 @@ fn live_exec_delivers_output_before_exit_and_kills_a_cancelled_reader() {
 }
 
 #[test]
+fn cancelling_exec_with_a_stdout_reader_kills_the_command() {
+    let fake = Fake::new(Script::Follow);
+    let cancel = Arc::new(crate::local::OutputCancel::default());
+    let signal = Arc::clone(&cancel);
+    fake.local()
+        .exec_read_stdout_cancellable(
+            "p",
+            "instance-7",
+            &command(&argv(), None, 1024),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+            move |reader| {
+                let mut line = Vec::new();
+                reader.read_until(b'\n', &mut line)?;
+                assert_eq!(line, b"new entry\n");
+                signal.cancel();
+                reader.read_to_end(&mut line)?;
+                Ok(line)
+            },
+        )
+        .expect_err("exec was cancelled");
+    assert_eq!(fake.control(), [r#"{"command":"signal","signal":9}"#]);
+}
+
+#[test]
 fn a_command_past_the_deadline_is_killed() {
     let fake = Fake::new(Script::Hang);
     let argv = argv();

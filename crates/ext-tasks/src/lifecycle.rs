@@ -10,7 +10,7 @@ use orbit_extension::{
 use serde::Deserialize;
 
 use crate::{
-    SLUG,
+    SLUG, check,
     model::TaskStatus,
     store::{self, Row},
     tasks, workflow,
@@ -79,7 +79,7 @@ pub(crate) async fn start(
         lock,
         Box::pin(async move {
             provision(&*worker, id, policy).await?;
-            workflow::start(&*worker, id).await
+            workflow::start(&worker, id).await
         }),
     )
     .await
@@ -181,6 +181,9 @@ pub(crate) async fn end(
         Box::pin(async move {
             let task = group(id).await?;
             end.check(&task)?;
+            if matches!(end, End::Cancel) {
+                check::cancel(&*worker, id).await?;
+            }
             if let Some(binding) = store::task_instance(id).await? {
                 // Recover a clone created just before a Gateway restart, even if its ID was never recorded here.
                 let instance = match binding.instance_id {

@@ -437,6 +437,13 @@ pub trait Host: Send + Sync + 'static {
         &self,
         call: orbit_proto::rpc::TaskTurn,
     ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>>;
+    /// Runs a candidate check on the node owning an active restricted Instance.
+    fn instance_check(
+        &self,
+        instance: i64,
+        candidate: orbit_proto::instance_check::Commit,
+        command: Option<String>,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::instance_check::Checked>>;
     /// Looks up a restricted clone by its Project and reserved name.
     fn restricted_instance<'a>(
         &'a self,
@@ -476,6 +483,15 @@ pub trait Host: Send + Sync + 'static {
         lock: HostLock,
         job: BoxFuture<'static, HostResult<()>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>>;
+    /// Starts an in-flight internal Operation whose node orders can be cancelled.
+    fn start_internal_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<()>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Requests cancellation of a running internal Operation.
+    fn cancel_operation(&self, id: Uuid);
     /// Waits on the Gateway's completion notification until the Operation settles or the deadline expires.
     fn wait_operation(
         &self,
@@ -488,7 +504,8 @@ pub trait Host: Send + Sync + 'static {
     ///
     /// Returns `extension.busy` if another caller holds the key.
     fn try_lock(&self, extension: &'static str, key: &str) -> HostResult<HostLock>;
-    /// Waits for an extension-scoped claim. Call outside a SQLite transaction.
+    /// Waits for an extension-scoped claim. Internal Operations can cancel this wait.
+    /// Call outside a SQLite transaction.
     fn lock<'a>(
         &'a self,
         extension: &'static str,

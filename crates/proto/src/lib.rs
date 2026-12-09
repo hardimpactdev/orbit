@@ -17,6 +17,7 @@ pub mod firewall;
 pub mod github_credentials;
 pub mod health_check;
 pub mod instance;
+pub mod instance_check;
 pub mod kv;
 pub mod object;
 pub mod pki;
@@ -381,6 +382,8 @@ pub mod action {
     /// in preparation, clones and checks a candidate, switches the Route's upstream to it, checks the public site and
     /// drains the old live; destroy removes every release container, the volume and the node's files.
     pub const INSTANCE_DESTROY: &str = "instance.destroy";
+    /// Verify a candidate and run a Project check in a restricted Instance.
+    pub const INSTANCE_CHECK: &str = "instance.check";
     /// A production Instance's retained `old` serves again through the same switch, checks and retire as a deploy.
     pub const INSTANCE_ROLLBACK: &str = "instance.rollback";
     /// Params `{"instance_id"}`. What serves a production Instance (`live`, `old`, address, artifact), checked against
@@ -546,6 +549,7 @@ pub mod action {
         INSTANCE_MAILPIT_SETUP,
         INSTANCE_DEPLOY,
         INSTANCE_DESTROY,
+        INSTANCE_CHECK,
         INSTANCE_ROLLBACK,
         INSTANCE_RELEASE_READ,
         INSTANCE_RELEASE_ENVIRONMENT,

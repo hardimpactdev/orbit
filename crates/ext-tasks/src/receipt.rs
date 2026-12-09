@@ -1,29 +1,8 @@
 //! Typed receipts carried by Conn turn completion.
 
 use orbit_proto::conn::ReceiptFile;
+use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Deserializer, Serialize, de};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub(crate) struct Commit(String);
-
-impl Commit {
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        (matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| Self(text.to_ascii_lowercase()))
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl<'de> Deserialize<'de> for Commit {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Self::parse(&text).ok_or_else(|| de::Error::custom("expected a full Git commit SHA"))
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Delivery {

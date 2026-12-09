@@ -13,6 +13,7 @@ use orbit_extension::{
     OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal, RestrictedClone,
     RouteCreate, RouteFacts, Secret, live::PendingEvent,
 };
+use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
 
 use crate::{
@@ -69,6 +70,23 @@ fn operation_facts(op: db::Operation) -> OperationFacts {
         },
         error: op.error,
     }
+}
+
+fn operation_refusal(error: orbit_proto::ActionError) -> Refusal {
+    let code = match error.code() {
+        orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
+        "instance.check_candidate_unavailable" => "instance.check_candidate_unavailable",
+        _ => "instance.check_failed",
+    };
+    Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
+}
+
+async fn extension_job(job: BoxFuture<'static, HostResult<()>>) -> crate::operations::JobResult {
+    job.await
+        .map(|()| serde_json::Value::Null)
+        .map_err(|error| {
+            crate::operations::JobError::from_parts(error.message, Some(error.code.into()), None)
+        })
 }
 
 fn outside_transaction() -> HostResult<()> {
@@ -303,6 +321,57 @@ impl Host for GatewayHost {
         })
     }
 
+    fn instance_check(
+        &self,
+        id: i64,
+        candidate_commit: Commit,
+        command: Option<String>,
+    ) -> BoxFuture<'_, HostResult<Checked>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let unavailable = || {
+                Refusal::conflict(
+                    "instance.check_unavailable",
+                    "The check needs an active restricted Instance.",
+                )
+            };
+            let (instance, project) = crate::operations::instances::load(id)
+                .await
+                .map_err(|_| unavailable())?;
+            if instance.is_production()
+                || instance.status != instances::status::ACTIVE
+                || instance.power != instances::power::AWAKE
+                || !instances::restricted_guest(id).await.map_err(db_error)?
+            {
+                return Err(unavailable());
+            }
+            crate::operations::require_online(&self.state, &instance.node)
+                .await
+                .map_err(operation_refusal)?;
+            let check = Check {
+                instance_id: u64::try_from(id).map_err(|_| unavailable())?,
+                candidate_commit,
+                application: crate::operations::instances::application(&instance, &project),
+                command,
+            };
+            let output = crate::operations::send_action(
+                &self.state,
+                &instance.node,
+                orbit_proto::action::INSTANCE_CHECK,
+                serde_json::json!(check),
+            )
+            .await
+            .map_err(operation_refusal)?;
+            serde_json::from_value(output).map_err(|_| {
+                Refusal::new(
+                    502,
+                    "instance.check_reply_invalid",
+                    "The node returned an invalid check result.",
+                )
+            })
+        })
+    }
+
     fn restricted_instance<'a>(
         &'a self,
         project: i64,
@@ -435,23 +504,35 @@ impl Host for GatewayHost {
             let op = crate::operations::record(&node, kind, serde_json::json!({}))
                 .await
                 .map_err(db_error)?;
-            crate::operations::run_local(
-                op.clone(),
-                async move {
-                    job.await
-                        .map(|()| serde_json::Value::Null)
-                        .map_err(|error| {
-                            crate::operations::JobError::from_parts(
-                                error.message,
-                                Some(error.code.to_owned()),
-                                None,
-                            )
-                        })
-                },
-                lock,
-            );
+            crate::operations::run_local(op.clone(), extension_job(job), lock);
             Ok(api::accepted(op))
         })
+    }
+
+    fn start_internal_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<()>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let node = crate::access::gateway_node(&self.state)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| {
+                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                })?;
+            let op = crate::operations::record(&node, kind, serde_json::json!({}))
+                .await
+                .map_err(db_error)?;
+            crate::operations::run_internal(&self.state, op.clone(), extension_job(job), lock);
+            Ok(operation_facts(op))
+        })
+    }
+
+    fn cancel_operation(&self, id: Uuid) {
+        self.state.operation_runs.request(id);
     }
 
     fn wait_operation(
@@ -501,12 +582,16 @@ impl Host for GatewayHost {
         let key = Key::new(ResourceKind::Extension(extension), key);
         Box::pin(async move {
             outside_transaction()?;
-            let claim = self
-                .state
-                .locks
-                .claim([key], None)
-                .await
-                .expect("an untimed extension claim waits until free");
+            let claim = crate::operations::cancel::wait(async {
+                Ok(self
+                    .state
+                    .locks
+                    .claim([key], None)
+                    .await
+                    .expect("an untimed extension claim waits until free"))
+            })
+            .await
+            .map_err(operation_refusal)?;
             Ok(HostLock::new(claim))
         })
     }

@@ -14,13 +14,13 @@
 //! acknowledgement, well above the slots.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_nats::jetstream::{self, AckKind};
 use chrono::Utc;
 use futures::StreamExt as _;
+use orbit_incus::OutputCancel;
 use orbit_proto::seal::SealKey;
 use orbit_proto::{
     ActionRequest, ActionResult, Order, Progress, Receipt, action, rpc, stream, subject,
@@ -70,7 +70,7 @@ pub struct Bus {
 
 /// The ids of the orders this agent runs now.
 #[derive(Clone, Debug, Default)]
-pub struct Running(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
+pub struct Running(Arc<Mutex<HashMap<String, Arc<OutputCancel>>>>);
 
 impl Running {
     fn claim<'a>(&'a self, order: &'a str) -> Option<RunningOrder<'a>> {
@@ -106,7 +106,7 @@ impl Running {
             return Ok(Finished);
         }
         if let Some(signal) = running.get(&call.id) {
-            signal.store(true, Ordering::Release);
+            signal.cancel();
             return Ok(Signaled);
         }
         if entry.is_some() {
@@ -123,7 +123,7 @@ impl Running {
 struct RunningOrder<'a> {
     running: &'a Running,
     order: &'a str,
-    signal: Arc<AtomicBool>,
+    signal: Arc<OutputCancel>,
     resuming: bool,
 }
 

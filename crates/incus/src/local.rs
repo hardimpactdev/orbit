@@ -56,7 +56,7 @@ pub struct OutputCancel(Mutex<OutputState>);
 #[derive(Debug, Default)]
 struct OutputState {
     cancelled: bool,
-    socket: Option<UnixStream>,
+    sockets: Vec<UnixStream>,
 }
 
 impl OutputCancel {
@@ -67,9 +67,18 @@ impl OutputCancel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.cancelled = true;
-        if let Some(socket) = state.socket.take() {
+        for socket in state.sockets.drain(..) {
             let _ = socket.shutdown(Shutdown::Both);
         }
+    }
+
+    /// Whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancelled
     }
 
     fn attach(&self, socket: &UnixStream) -> io::Result<()> {
@@ -80,7 +89,7 @@ impl OutputCancel {
         if state.cancelled {
             return Err(io::Error::other("exec was cancelled"));
         }
-        state.socket = Some(socket.try_clone()?);
+        state.sockets.push(socket.try_clone()?);
         Ok(())
     }
 }
@@ -260,7 +269,7 @@ impl Local {
         command: &LocalCommand<'_>,
         deadline: Instant,
     ) -> Result<Executed, Failure> {
-        self.exec_with(project, name, command, deadline, None)
+        self.exec_with(project, name, command, deadline, None, None)
     }
 
     /// Runs an exec and streams stdout through a bounded reader. When the reader returns before
@@ -278,7 +287,30 @@ impl Local {
         deadline: Instant,
         read: impl FnOnce(&mut dyn BufRead) -> io::Result<Vec<u8>> + Send + 'static,
     ) -> Result<Executed, Failure> {
-        self.exec_with(project, name, command, deadline, Some(Box::new(read)))
+        self.exec_with(project, name, command, deadline, None, Some(Box::new(read)))
+    }
+
+    /// Streams stdout like [`Self::exec_read_stdout`] with an interruptible output read.
+    ///
+    /// # Errors
+    /// Returns an error for the same failures as [`Self::exec_read_stdout`] or when cancelled.
+    pub fn exec_read_stdout_cancellable(
+        &self,
+        project: &str,
+        name: &str,
+        command: &LocalCommand<'_>,
+        deadline: Instant,
+        cancel: &OutputCancel,
+        read: impl FnOnce(&mut dyn BufRead) -> io::Result<Vec<u8>> + Send + 'static,
+    ) -> Result<Executed, Failure> {
+        self.exec_with(
+            project,
+            name,
+            command,
+            deadline,
+            Some(cancel),
+            Some(Box::new(read)),
+        )
     }
 
     fn exec_with(
@@ -287,8 +319,12 @@ impl Local {
         name: &str,
         command: &LocalCommand<'_>,
         deadline: Instant,
+        cancel: Option<&OutputCancel>,
         read_stdout: Option<ReadOutput>,
     ) -> Result<Executed, Failure> {
+        if cancel.is_some_and(OutputCancel::is_cancelled) {
+            return Err(output_error(&io::Error::other("exec was cancelled")));
+        }
         let Connected {
             operation,
             mut control,
@@ -296,6 +332,13 @@ impl Local {
             stdout,
             stderr,
         } = self.connect_exec(project, name, command, deadline)?;
+        if let Err(error) = cancel.map_or(Ok(()), |cancel| {
+            cancel.attach(stdout.get_ref())?;
+            cancel.attach(stderr.get_ref())
+        }) {
+            kill(&mut control);
+            return Err(output_error(&error));
+        }
         let max = command.max_output;
         // Each reader reports once; the first failure kills the command at once, and a reader still blocked ends by the deadline.
         let (sender, results) = std::sync::mpsc::channel();
@@ -312,7 +355,12 @@ impl Local {
         }
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         for _ in 0..2 {
-            match results.recv() {
+            let result = results.recv();
+            if cancel.is_some_and(OutputCancel::is_cancelled) {
+                kill(&mut control);
+                return Err(output_error(&io::Error::other("exec was cancelled")));
+            }
+            match result {
                 Ok((1, Ok((bytes, false)))) => {
                     kill(&mut control);
                     return Ok(Executed {

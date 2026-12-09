@@ -127,6 +127,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_CREATE
         | action::INSTANCE_SETUP
         | action::INSTANCE_DESTROY => STEPS_ACTION_TIMEOUT,
+        action::INSTANCE_CHECK => orbit_proto::instance_check::TIMEOUT + ACTION_TIMEOUT,
         action::PROJECT_SOURCE
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
         | action::INSTANCE_ROLLBACK
@@ -492,6 +493,19 @@ pub(crate) fn run_local(
     lock: orbit_extension::HostLock,
 ) {
     laravel::task::spawn(async move {
+        let _lock = lock;
+        finish(&mut op, job.await).await;
+    });
+}
+
+/// Runs an internal job with the normal order and cancellation context.
+pub(crate) fn run_internal(
+    state: &AppState,
+    mut op: Operation,
+    job: impl Future<Output = JobResult> + Send + 'static,
+    lock: orbit_extension::HostLock,
+) {
+    spawn_job(state, op.id, async move {
         let _lock = lock;
         finish(&mut op, job.await).await;
     });

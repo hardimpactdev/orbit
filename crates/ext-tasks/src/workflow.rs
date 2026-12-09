@@ -3,6 +3,7 @@
 mod store;
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use chrono::Utc;
 use orbit_extension::{
@@ -11,6 +12,7 @@ use orbit_extension::{
 };
 use orbit_proto::{
     conn::{Event, Observation},
+    instance_check::{Checked, Commit},
     rpc::{ModelOption, TaskTurnModel, TaskTurnTarget},
 };
 use serde::{Deserialize, Serialize};
@@ -19,9 +21,9 @@ use uuid::Uuid;
 
 use self::store::Receipt;
 use crate::{
-    SLUG,
+    SLUG, check,
     model::{AgentScope, AttentionReason, TaskOrchestration, TaskStatus},
-    receipt::{self, Commit, Delivery, Finding, Review, Verdict},
+    receipt::{self, Delivery, Finding, Review, Verdict},
     relay,
     store::{self as tasks_store, Row},
     tasks,
@@ -181,13 +183,20 @@ impl Agent {
 struct Workflow {
     work: i64,
     orchestration: TaskOrchestration,
+    #[serde(default)]
+    check_failures: u8,
     step: Step,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Step {
     Agent(ActiveAgent),
-    Checking { handoff: i64, commit: Commit },
+    Checking {
+        handoff: i64,
+        commit: Commit,
+        #[serde(default)]
+        operation: Option<Uuid>,
+    },
     Approved(Commit),
 }
 
@@ -405,11 +414,12 @@ async fn queue(
     Ok(Workflow {
         work: work.id,
         orchestration,
+        check_failures: 0,
         step,
     })
 }
 
-pub(crate) async fn start(host: &dyn Host, task: i64) -> HostResult<()> {
+pub(crate) async fn start(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     // The provisioning Operation owns the task lock until this handoff finishes.
     tasks::transaction(async || {
         if store::workflow(task).await?.is_none() {
@@ -432,7 +442,11 @@ pub(crate) async fn start(host: &dyn Host, task: i64) -> HostResult<()> {
         Ok(())
     })
     .await?;
-    dispatch(host, task).await
+    if let Some(pending) = pending_check(task).await? {
+        check::start(host, task, pending).await
+    } else {
+        dispatch(&**host, task).await
+    }
 }
 
 async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
@@ -490,7 +504,7 @@ async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
     .await
 }
 
-pub(crate) async fn observe(host: &dyn Host, observation: &Observation) -> HostResult<()> {
+pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> HostResult<()> {
     let Ok(instance) = i64::try_from(observation.instance_id) else {
         return Ok(());
     };
@@ -519,8 +533,13 @@ pub(crate) async fn observe(host: &dyn Host, observation: &Observation) -> HostR
         }) if id == observation.event_id))
     })
     .await?;
-    if dispatch_pending {
-        dispatch(host, task).await?;
+    if let Some(pending) = pending_check(task)
+        .await?
+        .filter(|pending| pending.operation.is_none())
+    {
+        check::start(&host, task, pending).await?;
+    } else if dispatch_pending {
+        dispatch(&*host, task).await?;
     }
     Ok(())
 }
@@ -572,6 +591,7 @@ async fn advance(task: i64, observation: &Observation) -> HostResult<bool> {
             workflow.step = Step::Checking {
                 handoff,
                 commit: receipt.candidate_commit,
+                operation: None,
             };
         }
         Transition::Review(receipt) => {
@@ -684,30 +704,36 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
     Ok(())
 }
 
-/// The validated delivery currently waiting for the Project check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingCheck {
-    /// The delivery handoff that requested the check.
+pub(crate) struct PendingCheck {
     pub handoff_id: i64,
-    /// The exact commit to check.
-    pub commit: String,
+    pub commit: Commit,
+    pub operation: Option<Uuid>,
 }
 
-/// Reads the Gateway's current check request for a task.
-///
-/// # Errors
-///
-/// Propagates database failures.
-pub async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>> {
+pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>> {
     Ok(
         match store::workflow(task).await?.map(|workflow| workflow.step) {
-            Some(Step::Checking { handoff, commit }) => Some(PendingCheck {
+            Some(Step::Checking {
+                handoff,
+                commit,
+                operation,
+            }) => Some(PendingCheck {
                 handoff_id: handoff,
-                commit: commit.as_str().to_owned(),
+                commit,
+                operation,
             }),
             _ => None,
         },
     )
+}
+
+pub(crate) async fn record_check(task: i64, id: Uuid) -> HostResult<()> {
+    let mut workflow = store::workflow(task).await?.ok_or_else(stale_check)?;
+    let Step::Checking { operation, .. } = &mut workflow.step else {
+        return Err(stale_check());
+    };
+    *operation = Some(id);
+    store::save(task, &workflow).await
 }
 
 fn stale_check() -> Refusal {
@@ -717,12 +743,13 @@ fn stale_check() -> Refusal {
     )
 }
 
-/// Advances a delivery after the Gateway's Project check has passed on its exact commit.
-///
-/// # Errors
-///
-/// Refuses a stale check result or an unavailable task, and propagates database errors.
-pub async fn check_passed(host: &dyn Host, task: i64, checked: &PendingCheck) -> HostResult<()> {
+pub(crate) async fn check_finished(
+    host: &dyn Host,
+    task: i64,
+    handoff: i64,
+    commit: Commit,
+    result: HostResult<Checked>,
+) -> HostResult<()> {
     let _lock = host.lock(SLUG, &task.to_string()).await?;
     if !host.extension_enabled(SLUG).await? {
         return Err(Refusal::conflict(
@@ -730,19 +757,55 @@ pub async fn check_passed(host: &dyn Host, task: i64, checked: &PendingCheck) ->
             "Tasks is disabled.",
         ));
     }
-    tasks::transaction(async || {
-        checked_delivery(task, checked).await?;
+    let failure = tasks::transaction(async || {
+        let workflow = checking(task, handoff, &commit).await?;
+        let failure = match result {
+            Ok(Checked { exit_code: 0, .. }) => {
+                checked_delivery(task, workflow, commit).await?;
+                None
+            }
+            Ok(checked) => {
+                let message = format!("The Project check on {} exited with code {}.", commit.as_str(), checked.exit_code);
+                // ADR 0223 gives the implementer three consecutive repair attempts per subtask.
+                if workflow.check_failures < 3 {
+                    let group = tasks::find(task).await?;
+                    let work = tasks::find(workflow.work).await?;
+                    let prompt = format!("{message}\n\nCheck output (tail):\n{}\n\nFix the failure and send a new delivery receipt.", checked.output);
+                    let mut next = queue(&group, &work, workflow.orchestration, Role::Implementer, None, &prompt).await?;
+                    next.check_failures = workflow.check_failures + 1;
+                    store::save(task, &next).await?;
+                } else {
+                    check_attention(task, &message).await?;
+                }
+                Some(Refusal::conflict("tasks.check_failed", message))
+            }
+            Err(error) => {
+                check_attention(task, &error.message).await?;
+                Some(error)
+            }
+        };
         changed(task).await
-    })
-    .await?;
-    dispatch(host, task).await
+            .map(|()| failure)
+    }).await?;
+    dispatch(host, task).await?;
+    failure.map_or(Ok(()), Err)
 }
 
-async fn checked_delivery(task: i64, checked: &PendingCheck) -> HostResult<()> {
-    let commit = Commit::parse(&checked.commit).ok_or_else(stale_check)?;
+async fn check_attention(task: i64, message: &str) -> HostResult<()> {
+    tasks_store::flag(
+        task,
+        AttentionReason::CheckFailed,
+        Some(message),
+        Utc::now(),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn checking(task: i64, handoff: i64, commit: &Commit) -> HostResult<Workflow> {
     let workflow = store::workflow(task).await?.ok_or_else(stale_check)?;
-    if !matches!(&workflow.step, Step::Checking { handoff, commit: candidate }
-        if *handoff == checked.handoff_id && *candidate == commit)
+    if !matches!(&workflow.step, Step::Checking { handoff: delivery, commit: candidate, .. }
+        if *delivery == handoff && candidate == commit)
     {
         return Err(stale_check());
     }
@@ -750,6 +813,11 @@ async fn checked_delivery(task: i64, checked: &PendingCheck) -> HostResult<()> {
     if tasks::status_of(&group)? != TaskStatus::Running {
         return Err(stale_check());
     }
+    Ok(workflow)
+}
+
+async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> HostResult<()> {
+    let group = tasks::find(task).await?;
     let work = tasks::find(workflow.work).await?;
     let instruction = format!(
         "Independently review checked commit {}. Use the review receipt to record your verdict.",

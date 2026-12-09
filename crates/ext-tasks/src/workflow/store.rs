@@ -1,11 +1,12 @@
 use chrono::Utc;
 use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
+use orbit_proto::instance_check::Commit;
 use serde::Serialize;
 
 use super::{Agent, AgentState, Role, Workflow};
 use crate::{
     model::{AgentScope, TaskStatus},
-    receipt::{Commit, Delivery, Review},
+    receipt::{Delivery, Review},
     store::{sql, ts},
 };
 

@@ -33,6 +33,7 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
     let changes = matches!(
         kind,
         action::INSTANCE_CREATE
+            | action::INSTANCE_CHECK
             | action::INSTANCE_DEPLOY
             | action::INSTANCE_DESTROY
             | action::INSTANCE_ROLLBACK

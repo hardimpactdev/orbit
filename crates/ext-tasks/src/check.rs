@@ -1,0 +1,123 @@
+//! Project check configuration and the Gateway-owned check Operation.
+
+use std::{sync::Arc, time::Duration};
+
+use orbit_extension::{Host, HostResult, OperationStatus, Refusal};
+use orbit_proto::rpc;
+use serde_json::Value;
+
+use crate::{
+    SLUG, store, tasks,
+    workflow::{self, PendingCheck},
+};
+
+pub(crate) const SETTING: &str = "task_check";
+const MAX_COMMAND_BYTES: usize = 8192;
+
+pub(crate) async fn command(project: i64) -> store::Result<Option<String>> {
+    Ok(
+        store::sql("SELECT command FROM task_project_checks WHERE project_id = ?1")?
+            .bind(project)
+            .scalar::<String>()
+            .await?,
+    )
+}
+
+pub(crate) async fn set_command(project: i64, value: &Value) -> HostResult<()> {
+    match value {
+        Value::Null => {
+            store::sql("DELETE FROM task_project_checks WHERE project_id = ?1")?
+                .bind(project)
+                .statement()
+                .await
+                .map_err(crate::database_error)?;
+        }
+        Value::String(command)
+            if !command.trim().is_empty()
+                && command.len() <= MAX_COMMAND_BYTES
+                && !command.contains('\0') =>
+        {
+            store::sql(
+                "INSERT INTO task_project_checks (project_id, command) VALUES (?1, ?2)
+                        ON CONFLICT (project_id) DO UPDATE SET command = excluded.command",
+            )?
+            .bind(project)
+            .bind(command)
+            .statement()
+            .await
+            .map_err(crate::database_error)?;
+        }
+        _ => {
+            return Err(Refusal::new(
+                422,
+                "validation.failed",
+                "Set task_check to a nonblank command of at most 8192 bytes, or null to clear it.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Called with the task lock. The Operation holds a separate claim while the node runs the check.
+pub(crate) async fn start(
+    host: &Arc<dyn Host>,
+    task: i64,
+    pending: PendingCheck,
+) -> HostResult<()> {
+    if let Some(id) = pending.operation
+        && host
+            .operation(id)
+            .await?
+            .is_some_and(|op| op.status == OperationStatus::Running)
+    {
+        return Ok(());
+    }
+    let group = tasks::find(task).await?;
+    let command = command(group.project_id).await?;
+    let instance = store::task_instance(task)
+        .await?
+        .and_then(|binding| binding.instance_id)
+        .ok_or_else(|| {
+            Refusal::conflict(
+                "tasks.instance_unavailable",
+                "The task has no active Instance.",
+            )
+        })?;
+    let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
+    let worker = Arc::clone(host);
+    let PendingCheck {
+        handoff_id, commit, ..
+    } = pending;
+    let op = host
+        .start_internal_operation(
+            "tasks.check",
+            lock,
+            Box::pin(async move {
+                let result = worker
+                    .instance_check(instance, commit.clone(), command)
+                    .await;
+                if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
+                    return result.map(|_| ());
+                }
+                workflow::check_finished(&*worker, task, handoff_id, commit, result).await
+            }),
+        )
+        .await?;
+    workflow::record_check(task, op.id).await
+}
+
+/// Called with the task lock before destroying its Instance.
+pub(crate) async fn cancel(host: &dyn Host, task: i64) -> HostResult<()> {
+    if let Some(id) = workflow::pending_check(task)
+        .await?
+        .and_then(|check| check.operation)
+    {
+        host.cancel_operation(id);
+        host.wait_operation(
+            id,
+            orbit_proto::instance_check::TIMEOUT + Duration::from_secs(60),
+        )
+        .await?;
+    }
+    Ok(())
+}

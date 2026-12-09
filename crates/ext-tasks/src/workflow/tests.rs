@@ -273,25 +273,27 @@ async fn observe_receipt(task: i64, turn: &(i64, String), run: &str, receipt: &V
 
 async fn check(task: i64) {
     let candidate = pending_check(task).await.unwrap().unwrap();
-    let wrong = PendingCheck {
-        handoff_id: candidate.handoff_id,
-        commit: OTHER.into(),
-    };
+    let wrong = Commit::parse(OTHER).unwrap();
     assert_eq!(
-        checked_delivery(task, &wrong).await.unwrap_err().code,
+        checking(task, candidate.handoff_id, &wrong)
+            .await
+            .unwrap_err()
+            .code,
         "tasks.stale_check"
     );
-    let wrong = PendingCheck {
-        handoff_id: candidate.handoff_id - 1,
-        commit: HEAD.into(),
-    };
     assert_eq!(
-        checked_delivery(task, &wrong).await.unwrap_err().code,
+        checking(task, candidate.handoff_id - 1, &candidate.commit)
+            .await
+            .unwrap_err()
+            .code,
         "tasks.stale_check"
     );
-    tasks::transaction(async || checked_delivery(task, &candidate).await)
-        .await
-        .unwrap();
+    tasks::transaction(async || {
+        let workflow = checking(task, candidate.handoff_id, &candidate.commit).await?;
+        checked_delivery(task, workflow, candidate.commit).await
+    })
+    .await
+    .unwrap();
 }
 
 #[laravel::test(app = app)]

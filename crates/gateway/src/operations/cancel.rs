@@ -81,7 +81,7 @@ async fn requested(mut rx: watch::Receiver<bool>) {
 }
 
 /// A wait that makes no changes can stop as soon as cancellation is requested.
-pub(super) async fn wait<T>(
+pub(crate) async fn wait<T>(
     future: impl Future<Output = Result<T, JobError>>,
 ) -> Result<T, JobError> {
     let Ok(run) = STEPS.try_with(|s| Arc::clone(&s.run)) else {

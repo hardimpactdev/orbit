@@ -345,6 +345,7 @@ pub fn redact_tail_bytes(text: &str, max_bytes: usize) -> String {
 /// [`redact_credentials`]. Every other `Ok` result field is structured data and keeps its own rules
 /// (for example, database reads redact only the connection password plus [`redact_text`]).
 pub const COMMAND_OUTPUT_FIELDS: &[(&str, &[&str])] = &[
+    ("instance.check", &["output"]),
     // Agent `node.converge` action: per-role failed-step error.
     ("node.converge", &["roles", "*", "error"]),
     // Gateway `node.converge` Operation: per-node role and tool failed-step errors.

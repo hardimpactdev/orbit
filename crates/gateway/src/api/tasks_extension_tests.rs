@@ -12,6 +12,7 @@ use crate::db;
 const T: &str = "/api/v1/tasks";
 
 const READY: &str = "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes.";
+static CHECK_CANCELLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
@@ -518,6 +519,35 @@ async fn task_orchestration_is_a_project_setting_of_the_extension(app: Applicati
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn tasks_check_is_internal_but_its_project_command_can_be_set_and_cleared(app: Application) {
+    let (s, _) = ready(&app).await;
+    let project = "/api/v1/projects/shop";
+    let (_, body) = call(&s, Method::GET, project, None).await;
+    assert_eq!(body["data"].get("task_check"), Some(&Value::Null));
+    for (command, expected) in [
+        (json!("composer check"), StatusCode::OK),
+        (json!(" "), StatusCode::UNPROCESSABLE_ENTITY),
+        (Value::Null, StatusCode::OK),
+    ] {
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            project,
+            Some(json!({"task_check": command})),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+        if status == StatusCode::OK {
+            assert_eq!(body["data"].get("task_check"), Some(&command));
+        }
+    }
+    for path in ["check", "check/cancel"] {
+        let (status, body) = call(&s, Method::POST, &format!("{T}/1/{path}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn a_project_with_open_tasks_stays_and_one_without_takes_its_history(app: Application) {
     let (s, project) = ready(&app).await;
     let (_, body) = create(
@@ -619,6 +649,201 @@ async fn lifecycle_done(
         .unwrap()
 }
 
+async fn last_check() -> uuid::Uuid {
+    db::sql("SELECT id FROM operations WHERE kind = 'tasks.check' ORDER BY rowid DESC LIMIT 1")
+        .unwrap()
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+async fn settle_check(app: &Application, id: uuid::Uuid) -> db::Operation {
+    app.resolve::<dyn orbit_extension::Host>()
+        .await
+        .wait_operation(id, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    db::get_operation(id).await.unwrap().unwrap()
+}
+
+async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: &str) {
+    use orbit_proto::{
+        action,
+        conn::{Event, Observation, ReceiptFile},
+        rpc::{self, Call},
+    };
+
+    const CANDIDATE: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    let agent = s.bus.agent().unwrap();
+    for (command, expected) in [
+        ("composer check", db::Status::Succeeded),
+        ("exit 7", db::Status::Failed),
+        ("missing candidate", db::Status::Failed),
+        ("sleep 600", db::Status::Cancelled),
+    ] {
+        let (status, config) = call(
+            s,
+            Method::PATCH,
+            "/api/v1/projects/shop",
+            Some(json!({"task_check": command})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{config}");
+        assert_eq!(config["data"]["task_check"], command);
+        let (status, body) = create(s, json!({
+            "project_id": project, "title": "Checked delivery", "status": "todo", "brief": READY,
+            "deliverables": self::command(),
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let task = &body["data"]["id"];
+        let (status, start) = call(s, Method::POST, &format!("{T}/{task}/start"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
+        assert_eq!(
+            lifecycle_done(app, &start["data"], "tasks.provision")
+                .await
+                .status,
+            orbit_extension::OperationStatus::Succeeded
+        );
+        let instance = show(s, task).await["instance_id"].as_u64().unwrap();
+        let turns = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|r| r.kind == rpc::kind::TASK_TURN && r.params["instance_id"] == instance)
+                .collect::<Vec<_>>()
+        };
+        let initial = turns().pop().unwrap();
+        let delivery = Observation {
+            instance_id: instance,
+            event_id: format!("delivery-{instance}"),
+            thread_id: format!("agent-{instance}"),
+            project_id: "project".into(),
+            delegated: false,
+            occurred_at: chrono::Utc::now(),
+            initial: false,
+            event: Event::TurnFinished {
+                run_id: initial.params["request_id"].as_str().unwrap().into(),
+                receipt: ReceiptFile::Present(
+                    json!({
+                        "candidate_commit": CANDIDATE,
+                        "check_results": [{"command": "echo self-report", "status": "passed"}],
+                        "verification_summary": "The implementer reports success.",
+                    })
+                    .to_string(),
+                ),
+            },
+        };
+        agent.hold_kind(action::INSTANCE_CHECK);
+        for _ in 0..2 {
+            crate::conn_relay::observed(node, &delivery).await.unwrap();
+        }
+        agent.wait_for_held_receipt().await;
+        let check_id = last_check().await;
+        assert_eq!(
+            db::get_operation(check_id).await.unwrap().unwrap().status,
+            db::Status::Running
+        );
+        let orders: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::INSTANCE_CHECK && r.params["instance_id"] == instance)
+            .collect();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].node, node);
+        assert_eq!(
+            orders[0].params,
+            json!({
+                "instance_id": instance, "candidate_commit": CANDIDATE,
+                "application": "/srv/workspace", "command": command,
+            })
+        );
+        assert_eq!(turns().len(), 1);
+        assert_eq!(show(s, task).await["status"], "running");
+
+        let path = format!("{T}/{task}/cancel");
+        if expected == db::Status::Cancelled {
+            let (status, cancel) = call(s, Method::POST, &path, None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{cancel}");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                CHECK_CANCELLED.notified(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                db::instances::get(i64::try_from(instance).unwrap())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(agent.runs().last().unwrap().kind, rpc::CancelOrder::KIND);
+            assert_eq!(
+                agent.runs().last().unwrap().params,
+                json!({"id": orders[0].order, "kind": action::INSTANCE_CHECK})
+            );
+            s.bus.release_held();
+            assert_eq!(settle_check(app, check_id).await.status, expected);
+            assert_eq!(
+                lifecycle_done(app, &cancel["data"], "tasks.cancel")
+                    .await
+                    .status,
+                orbit_extension::OperationStatus::Succeeded
+            );
+            assert_eq!(show(s, task).await["status"], "cancelled");
+            assert_eq!(turns().len(), 1);
+            continue;
+        }
+
+        s.bus.release_held();
+        let check = settle_check(app, check_id).await;
+        assert_eq!(check.status, expected);
+        let turns = turns();
+        let shown = show(s, task).await;
+        match command {
+            "composer check" => {
+                assert_eq!(shown["status"], "reviewing");
+                assert_eq!(turns.len(), 2);
+                assert_eq!(turns[1].params["target"]["type"], "new");
+                let (_, agents) = call(s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+                assert!(agents["data"].as_array().unwrap().iter().any(|agent| {
+                    agent["role"] == "reviewer"
+                        && agent["conn"]["thread_id"] == format!("reviewer-{instance}")
+                }));
+                let prompt = turns[1].params["prompt"].as_str().unwrap();
+                assert!(
+                    prompt.contains(&format!("Independently review checked commit {CANDIDATE}"))
+                );
+            }
+            "exit 7" => {
+                assert_eq!(shown["status"], "running");
+                assert_eq!(check.error_code.as_deref(), Some("tasks.check_failed"));
+                assert_eq!(turns.len(), 2);
+                assert_eq!(turns[1].params["target"]["thread_id"], delivery.thread_id);
+                let prompt = turns[1].params["prompt"].as_str().unwrap();
+                assert!(
+                    prompt.contains("exited with code 7") && prompt.contains("assertion failed")
+                );
+            }
+            "missing candidate" => {
+                assert_eq!(turns.len(), 1);
+                assert_eq!(shown["attention"]["reason"], "check_failed");
+            }
+            _ => unreachable!(),
+        }
+        let (status, cancel) = call(s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{cancel}");
+        assert_eq!(
+            lifecycle_done(app, &cancel["data"], "tasks.cancel")
+                .await
+                .status,
+            orbit_extension::OperationStatus::Succeeded
+        );
+    }
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn task_lifecycle_checks_admission_and_retries_cancellation_without_a_container(
     app: Application,
@@ -679,7 +904,7 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
     use orbit_proto::{
         action,
         conn::{self, Event, Observation, ReceiptFile},
-        rpc,
+        rpc::{self, Call},
     };
     use std::{sync::Arc, time::Duration};
 
@@ -692,10 +917,18 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
         let agent = crate::bus::fake::Agent::new(|kind, params| {
+            if kind == rpc::CancelOrder::KIND {
+                CHECK_CANCELLED.notify_one();
+                return Ok(json!(rpc::CancelOrderReply::Signaled));
+            }
             let id = params["instance_id"].as_i64().unwrap();
             Ok(match kind {
                 rpc::kind::TASK_TURN => json!({
-                    "thread_id": format!("agent-{id}"),
+                    "thread_id": if params["target"]["title"].as_str().is_some_and(|title| title.starts_with("Reviewer agent")) {
+                        format!("reviewer-{id}")
+                    } else {
+                        format!("agent-{id}")
+                    },
                     "run_id": params["request_id"],
                 }),
                 action::INSTANCE_CREATE => json!({
@@ -707,6 +940,17 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                     "started": [],
                     "phases": {},
                 }),
+                action::INSTANCE_CHECK => match params["command"].as_str() {
+                    Some("exit 7") => json!({"exit_code": 7, "output": "assertion failed"}),
+                    Some("missing candidate") => {
+                        return Err(orbit_proto::ActionError::coded(
+                            "instance.check_candidate_unavailable",
+                            "Commit is absent.",
+                        ));
+                    }
+                    Some("sleep 600") => return Err(rpc::cancelled()),
+                    _ => json!({"exit_code": 0, "output": "ok"}),
+                },
                 action::INSTANCE_DESTROY | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
                     json!({})
                 }
@@ -1030,6 +1274,7 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                 ),
             );
             crate::conn_relay::observed(NODE, &valid).await.unwrap();
+            assert_eq!(settle_check(&app, last_check().await).await.status, db::Status::Succeeded);
             assert_eq!(show(&s, task).await["needs_attention"], false);
             if ending == "complete" {
                 db::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1")
@@ -1078,9 +1323,9 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                 })
                 .count();
             assert_eq!(destroys, 1);
-            for sql in [
-                "SELECT COUNT(*) FROM task_handoffs WHERE task_id = ?1",
-                "SELECT COUNT(*) FROM task_agents WHERE task_id = ?1",
+            for (sql, count) in [
+                ("SELECT COUNT(*) FROM task_handoffs WHERE task_id = ?1", 1),
+                ("SELECT COUNT(*) FROM task_agents WHERE task_id = ?1", 2),
             ] {
                 assert_eq!(
                     db::sql(sql)
@@ -1089,10 +1334,11 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                         .scalar::<i64>()
                         .await
                         .unwrap(),
-                    Some(1)
+                    Some(count)
                 );
             }
         }
+        tasks_check_gate(&app, &s, project, NODE).await;
         assert!(db::instances::get(seed.id).await.unwrap().is_some());
         observer.abort();
         publisher.abort();

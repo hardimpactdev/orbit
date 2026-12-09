@@ -11,6 +11,7 @@
 //!   history goes with it.
 
 mod brief;
+mod check;
 mod deliverable;
 mod lifecycle;
 mod model;
@@ -32,7 +33,6 @@ use orbit_extension::{Api, Extension, Host, HostResult, Refusal, Registry};
 use serde_json::{Map, Value, json};
 
 pub use model::{AgentScope, AttentionReason, TaskOrchestration};
-pub use workflow::{PendingCheck, check_passed, pending_check};
 
 const SLUG: &str = "tasks";
 
@@ -85,7 +85,7 @@ impl Extension for Tasks {
             let host = laravel::resolve::<dyn Host>()
                 .await
                 .map_err(database_error)?;
-            workflow::observe(&*host, observation).await
+            workflow::observe(host.into(), observation).await
         })
     }
 
@@ -103,16 +103,19 @@ impl Extension for Tasks {
     }
 
     fn project_settings(&self) -> &'static [&'static str] {
-        &[TaskOrchestration::NAME]
+        &[TaskOrchestration::NAME, check::SETTING]
     }
 
     fn show_project_settings(&self, project: i64) -> BoxFuture<'_, HostResult<Map<String, Value>>> {
         Box::pin(async move {
             let current = store::orchestration(project).await?;
-            Ok(Map::from_iter([(
-                TaskOrchestration::NAME.to_owned(),
-                current.view(),
-            )]))
+            Ok(Map::from_iter([
+                (TaskOrchestration::NAME.to_owned(), current.view()),
+                (
+                    check::SETTING.to_owned(),
+                    json!(check::command(project).await?),
+                ),
+            ]))
         })
     }
 
@@ -125,6 +128,9 @@ impl Extension for Tasks {
             if let Some(value) = changes.get(TaskOrchestration::NAME) {
                 let next = store::orchestration(project).await?.changed(value)?;
                 store::set_orchestration(project, next, Utc::now()).await?;
+            }
+            if let Some(value) = changes.get(check::SETTING) {
+                check::set_command(project, value).await?;
             }
             Ok(())
         })
