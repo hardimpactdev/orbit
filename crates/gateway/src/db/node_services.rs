@@ -81,14 +81,3 @@ pub async fn required_ports(process: i64) -> Result<Vec<u16>> {
     sql("SELECT DISTINCT port FROM instance_node_service_targets WHERE process_id = ?1 ORDER BY port")?
         .bind(process).select().await?.iter().map(|row| row.try_get(0)).collect()
 }
-
-/// Any attached service may need to reach a routed development Instance later.
-pub async fn never_sleep(instance: i64) -> Result<bool> {
-    Ok(
-        sql("SELECT 1 FROM instance_node_service_targets WHERE instance_id = ?1 LIMIT 1")?
-            .bind(instance)
-            .scalar::<i64>()
-            .await?
-            .is_some(),
-    )
-}

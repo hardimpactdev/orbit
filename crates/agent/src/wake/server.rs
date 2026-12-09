@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::time::Instant;
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
@@ -34,16 +35,6 @@ pub enum Flavor {
     Prod,
 }
 
-impl Flavor {
-    /// How long a visit of this flavor waits for the wake; `None` waits until it ends.
-    pub const fn hold(self) -> Option<Duration> {
-        match self {
-            Self::Dev => None,
-            Self::Prod => Some(PROD_HOLD),
-        }
-    }
-}
-
 /// The Instance a visit's site serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
@@ -62,48 +53,77 @@ pub trait Backend: Send + Sync + 'static {
 
 type Wake = Shared<BoxFuture<'static, Result<String, String>>>;
 
+enum Attempt {
+    Running(Wake),
+    Failed { retry_at: Instant, error: String },
+}
+
 /// One wake per Instance at a time, shared by every visit that arrives while it runs.
 pub struct Waker<B> {
     backend: Arc<B>,
-    running: Arc<Mutex<HashMap<u64, Wake>>>,
-    /// The hold of each flavor; tests shorten it.
-    hold: fn(Flavor) -> Option<Duration>,
+    attempts: Arc<Mutex<HashMap<u64, Attempt>>>,
 }
 
 impl<B: Backend> Waker<B> {
     pub fn new(backend: Arc<B>) -> Self {
         Self {
             backend,
-            running: Arc::default(),
-            hold: Flavor::hold,
+            attempts: Arc::default(),
         }
     }
 
-    /// The wake of Instance `instance_id` that runs now, or a new one. Its task removes it once it ended, so a visit
-    /// after that starts the next wake, which finds the Instance awake.
-    fn wake(&self, instance_id: u64) -> Wake {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        running
-            .entry(instance_id)
-            .or_insert_with(|| {
-                let work = self.backend.wake(instance_id);
-                let running = Arc::clone(&self.running);
-                let task = tokio::spawn(async move {
-                    let result = work.await;
-                    running
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&instance_id);
-                    result
-                });
-                async move {
-                    task.await
-                        .unwrap_or_else(|_| Err("instance.wake_failed: the wake stopped".into()))
+    /// Joins the current wake or starts one. A failed production wake waits 30 seconds before another attempt.
+    pub(super) fn wake(
+        &self,
+        Target {
+            instance_id,
+            flavor,
+        }: Target,
+    ) -> Wake {
+        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        attempts.retain(|_, attempt| match attempt {
+            Attempt::Running(_) => true,
+            Attempt::Failed { retry_at, .. } => *retry_at > now,
+        });
+        if let Some(attempt) = attempts.get(&instance_id) {
+            return match attempt {
+                Attempt::Running(wake) => wake.clone(),
+                Attempt::Failed { error, .. } => {
+                    futures::future::ready(Err(error.clone())).boxed().shared()
                 }
-                .boxed()
-                .shared()
-            })
-            .clone()
+            };
+        }
+        let task = tokio::spawn(self.backend.wake(instance_id));
+        let state = Arc::clone(&self.attempts);
+        let task = tokio::spawn(async move {
+            let result = task
+                .await
+                .unwrap_or_else(|_| Err("instance.wake_failed: the wake stopped".into()));
+            let mut attempts = state.lock().unwrap_or_else(PoisonError::into_inner);
+            attempts.remove(&instance_id);
+            if let Err(error) = &result {
+                tracing::warn!(instance = instance_id, %error, "local wake failed");
+                if flavor == Flavor::Prod {
+                    attempts.insert(
+                        instance_id,
+                        Attempt::Failed {
+                            retry_at: Instant::now() + Duration::from_secs(RETRY_AFTER),
+                            error: error.clone(),
+                        },
+                    );
+                }
+            }
+            result
+        });
+        let wake = async move {
+            task.await
+                .unwrap_or_else(|_| Err("instance.wake_failed: the wake stopped".into()))
+        }
+        .boxed()
+        .shared();
+        attempts.insert(instance_id, Attempt::Running(wake.clone()));
+        wake
     }
 }
 
@@ -154,24 +174,29 @@ pub async fn handle<B: Backend>(
     waker: Arc<Waker<B>>,
     request: Request<Incoming>,
 ) -> Response<Body> {
-    let Some(target) = (match host(&request) {
-        Some(host) => waker.backend.resolve(&host).await,
-        None => None,
-    }) else {
+    let deadline = Instant::now() + PROD_HOLD;
+    let Some(host) = host(&request) else {
         return text(StatusCode::BAD_GATEWAY, "No Instance serves this host.");
     };
-    let wake = waker.wake(target.instance_id);
-    let woken = match (waker.hold)(target.flavor) {
-        None => wake.await,
-        Some(bound) => match tokio::time::timeout(bound, wake).await {
+    let target = match tokio::time::timeout_at(deadline, waker.backend.resolve(&host)).await {
+        Ok(Some(target)) => target,
+        Ok(None) => return text(StatusCode::BAD_GATEWAY, "No Instance serves this host."),
+        Err(_) => return retry_later("The Instance is unavailable. Try again shortly."),
+    };
+    let wake = waker.wake(target);
+    let woken = match target.flavor {
+        Flavor::Dev => wake.await,
+        Flavor::Prod => match tokio::time::timeout_at(deadline, wake).await {
             Ok(result) => result,
             Err(_) => return retry_later("The Instance is waking. Try again shortly."),
         },
     };
     match woken {
         Ok(address) => proxy(&address, request).await,
+        Err(_) if target.flavor == Flavor::Prod => {
+            retry_later("The Instance could not wake. Try again shortly.")
+        }
         Err(error) => {
-            tracing::warn!(instance = target.instance_id, %error, "wake on a visit failed");
             let code = error
                 .split_once(':')
                 .map_or(error.as_str(), |(code, _)| code);

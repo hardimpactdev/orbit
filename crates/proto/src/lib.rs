@@ -923,7 +923,7 @@ pub struct ScheduleRunReply {
     pub ok: bool,
 }
 
-/// A node's notice that it slept an idle development Instance or woke one on a visit to `wake.sock`.
+/// A node's notice that it slept an idle Instance or woke one on a visit to `wake.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerNotice {
     pub instance_id: u64,
@@ -932,14 +932,14 @@ pub struct PowerNotice {
     pub observed_at: DateTime<Utc>,
 }
 
-/// A Node checks registry dependencies before automatically sleeping an idle Instance.
+/// A node checks an Instance's idle sleep policy before automatically sleeping it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdleSleepRequest {
     pub idle_instance_id: u64,
 }
 
-/// Whether the attached services permit an idle sleep.
+/// Whether the Instance is eligible for idle sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleSleepReply {
     pub eligible: bool,
@@ -953,8 +953,7 @@ pub enum PowerState {
     Asleep,
 }
 
-/// The Gateway's answer to a [`PowerNotice`]: `ok` once its record follows, or when it never can (another node's
-/// Instance, an unknown one).
+/// The Gateway's answer to a [`PowerNotice`]. `ok` means the notice was handled or needs no record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerNoticeReply {
     pub ok: bool,

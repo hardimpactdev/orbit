@@ -1315,6 +1315,14 @@ impl Releases for Node<'_> {
                 format_args!("release {name} is gone"),
             )),
             Some("Running") => Ok(()),
+            Some("Frozen") => super::super::power::resume_release(
+                self.s(),
+                &name,
+                orbit_power::WebProbe::NotConfigured,
+                None,
+            )
+            .map(drop)
+            .map_err(Into::into),
             Some(_) => self.start(&name),
         }
     }

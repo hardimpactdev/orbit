@@ -3,7 +3,6 @@ sequenceDiagram
   %% command: instance:update
   %% kind: instance.update
   %% deviation: enforces cloning/active production Instance guard (409 deployment_config.unavailable), validates Git branch syntax and Orbit shared path rules (422 validation.failed), and removes the PHP/Rust proxy contrast
-  %% not built yet: never_sleep flag on Instances (idle sleep override)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -11,28 +10,25 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
-  C->>G: Update deployment settings<br/>PATCH /api/v1/instances/{instance}
+  C->>G: Update Instance settings<br/>PATCH /api/v1/instances/{instance}
   %%> Request:
-  %%> - `PATCH /api/v1/instances/{instance}` and JSON body holding at least one of `branch` or `shared_paths`
+  %%> - `PATCH /api/v1/instances/{instance}` and JSON body holding at least one of `branch`, `shared_paths`, or `never_sleep`
   %%> - unknown fields are refused with `422 validation.failed`
   %%> - MCP: `tools/call instance-update`
-  Note over G: Authenticate, validate, and check Instance<br/>WireGuard peer · branch · shared_paths · production
+  Note over G: Authenticate, validate, and check Instance<br/>WireGuard peer · deployment settings · idle sleep
   %%> Guards:
   %%> - WireGuard peer identity and node access (`403`) and numeric Instance ID (`404 not_found`)
   %%> - `branch`: valid Git branch name up to 255 bytes (remote existence is checked at deploy time)
   %%> - `shared_paths`: up to 32 distinct, non-overlapping relative directory paths, `[]` to disable sharing, or `null` to restore the Project-type default (`422 validation.failed`)
-  %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
+  %%> - `never_sleep`: boolean or `null` to follow the default
+  %%> - deployment settings require a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
   alt allowed
-    G->>D: Update deployment_branch and shared_paths<br/>instances (one transaction)
+    G->>D: Update the supplied fields<br/>instances (one transaction)
     %%> What it does:
     %%> - stores the new `deployment_branch` override and/or `shared_paths` override for the next `instance:deploy`
     %%> - leaves `selected_branch`, deploy steps, and automatic deployment settings untouched
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order
-    opt Not built yet (idle sleep override)
-      %% not built yet: never_sleep flag on Instances (idle sleep override)
-      Note over G: never_sleep field<br/>not built yet
-    end
     D-->>G: Updated Instance
     G-->>C: 200 Instance<br/>data
   else refused

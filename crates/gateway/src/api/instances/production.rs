@@ -93,6 +93,8 @@ struct UpdateBody {
     branch: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     shared_paths: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    never_sleep: Option<Value>,
 }
 
 /// A member that may be `null`: absent stays `None`, `null` becomes `Some(Value::Null)`.
@@ -150,10 +152,10 @@ async fn update(
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> ApiResult {
     let Json(b) = body?;
-    if b.branch.is_none() && b.shared_paths.is_none() {
+    if b.branch.is_none() && b.shared_paths.is_none() && b.never_sleep.is_none() {
         return Err(ApiError::validation(
             "body",
-            "provide branch or shared_paths",
+            "provide branch, shared_paths, or never_sleep",
         ));
     }
     let branch = match &b.branch {
@@ -177,12 +179,28 @@ async fn update(
             Some(Some(list))
         }
     };
+    let never_sleep = match b.never_sleep {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Bool(value)) => Some(Some(value)),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "never_sleep",
+                "must be a boolean or null",
+            ));
+        }
+    };
     crate::api::transaction(async move || {
         let i = find(&id).await?;
-        super::deploy_steps::deployable(&i)?;
-        let branch = branch.or_else(|| i.deployment_branch.clone());
-        let shared = shared.unwrap_or_else(|| i.shared_paths.clone());
-        idb::set_deployment(i.id, branch.as_deref(), shared.as_deref(), Utc::now()).await?;
+        if branch.is_some() || shared.is_some() {
+            super::deploy_steps::deployable(&i)?;
+            let branch = branch.or_else(|| i.deployment_branch.clone());
+            let shared = shared.unwrap_or_else(|| i.shared_paths.clone());
+            idb::set_deployment(i.id, branch.as_deref(), shared.as_deref(), Utc::now()).await?;
+        }
+        if let Some(value) = never_sleep {
+            idb::set_never_sleep(i.id, value, Utc::now()).await?;
+        }
         let i = idb::get(i.id).await?.expect("the Instance exists");
         let p = project_of(&i).await?;
         let conn = crate::db::conn::get(i.id).await?;

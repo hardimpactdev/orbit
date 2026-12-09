@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use serde::Serialize;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 
 pub use build::Base;
 pub use client::Admin;
@@ -54,6 +54,7 @@ pub struct Caddy {
     base: std::sync::Mutex<Base>,
     state_path: PathBuf,
     cache: Mutex<Cache>,
+    pub(crate) calendar_changed: Notify,
 }
 
 #[derive(Debug, Default)]
@@ -83,6 +84,7 @@ impl Caddy {
             base: std::sync::Mutex::new(base),
             state_path: state_path.into(),
             cache: Mutex::default(),
+            calendar_changed: Notify::new(),
         }
     }
 
@@ -231,6 +233,10 @@ impl Caddy {
         let mut held = self.hold().await?;
         let mut next = held.state().clone();
         let serving = release.is_some();
+        if next.releases.get(&instance_id) != release.as_ref() {
+            next.sleeping.remove(&instance_id);
+            next.wake_at.remove(&instance_id);
+        }
         match release {
             Some(dial) => next.releases.insert(instance_id, dial),
             None => next.releases.remove(&instance_id),
@@ -286,6 +292,9 @@ impl Caddy {
             }
             return Err(error);
         }
+        if held.state().wake_at != next.wake_at {
+            self.calendar_changed.notify_one();
+        }
         held.guard.state = Some(next);
         // A release switch only verifies its own objects, so it cannot initialize the whole-config cache.
         if cached.is_some() {
@@ -299,18 +308,23 @@ impl Caddy {
     }
 
     /// Swaps Instance `instance_id`'s sites to `upstream` while it sleeps (`Some`), or back to their own (`None`). It
-    /// patches each affected development site. A full load keeps the swap until it is undone.
+    /// patches each affected site. A full load keeps the swap until it is undone.
     /// The sleeping set is `hold().await?.state().sleeping`.
     pub async fn swap_upstream(
         &self,
         instance_id: u64,
         upstream: Option<Dial>,
+        wake_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Applied, String> {
         let mut held = self.hold().await?;
         let mut state = held.state().clone();
         match upstream {
             Some(dial) => state.sleeping.insert(instance_id, dial),
             None => state.sleeping.remove(&instance_id),
+        };
+        match wake_at {
+            Some(at) => state.wake_at.insert(instance_id, at),
+            None => state.wake_at.remove(&instance_id),
         };
         let touched = state.sites_of(instance_id);
         held.commit(state, &touched).await
@@ -351,6 +365,9 @@ impl Held<'_> {
         let applied = self.apply_config(&after, touched, reread).await?;
         if self.state() != &next {
             next.write(&self.caddy.state_path)?;
+            if self.state().wake_at != next.wake_at {
+                self.caddy.calendar_changed.notify_one();
+            }
             self.guard.state = Some(next);
         }
         self.guard.applied = Some(after);
@@ -418,6 +435,7 @@ impl Held<'_> {
         }
         self.guard.state = Some(State::default());
         self.guard.applied = None;
+        self.caddy.calendar_changed.notify_one();
         Ok(())
     }
 }

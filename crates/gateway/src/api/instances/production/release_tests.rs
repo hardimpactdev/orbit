@@ -20,6 +20,36 @@ use crate::db::{
 
 const GIB: u64 = 1 << 30;
 
+#[laravel::test(app = crate::app::testing)]
+async fn instance_update_sets_and_clears_the_idle_sleep_override(app: Application) {
+    let s = state(&app).await;
+    db::insert_node("dev", "h", &[], Utc::now()).await.unwrap();
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let path = format!("/api/v1/instances/{id}");
+    for (value, effective) in [(json!(true), true), (Value::Null, false)] {
+        let (status, response) = call(
+            &s,
+            Method::PATCH,
+            &path,
+            Some(json!({"never_sleep": value})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["data"]["never_sleep"], effective);
+        let (status, response) = call(&s, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["data"]["never_sleep"], effective);
+    }
+    let (status, _) = call(
+        &s,
+        Method::PATCH,
+        &path,
+        Some(json!({"never_sleep": "yes"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 /// The agent's answers, as far as the Gateway reads them. The node has 15 GiB of its pool free: one release reserves
 /// 10 GiB of it (a tenth of the pool beside the release).
 fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {

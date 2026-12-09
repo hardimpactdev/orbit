@@ -380,7 +380,7 @@ mod tests {
     }
 
     #[laravel::test(app = test_app)]
-    async fn a_powersync_target_holds_its_port_and_prevents_idle_sleep_until_detached(
+    async fn a_node_service_holds_its_port_and_prevents_idle_sleep_until_detached(
         app: Application,
     ) {
         let s = state(&app).await;
@@ -403,10 +403,10 @@ mod tests {
                 node: "services".into(),
                 instance_id: None,
                 project_process_id: None,
-                name: "powersync".into(),
+                name: "service".into(),
                 runtime: "docker".into(),
                 desired_state: "running".into(),
-                spec: json!({"image": format!("powersync@sha256:{}", "a".repeat(64)),
+                spec: json!({"image": format!("service@sha256:{}", "a".repeat(64)),
                 "ports": ["10.44.0.71:8080:80", "10.44.0.71:8081:81"]})
                 .as_object()
                 .unwrap()
@@ -425,7 +425,7 @@ mod tests {
             .unwrap();
 
         let path = format!("/api/v1/instances/{id}/node-service-targets");
-        let body = json!({"process_id": process, "host_env_key": "POWERSYNC_HOST", "port_env_key": "POWERSYNC_PORT"});
+        let body = json!({"process_id": process, "host_env_key": "SERVICE_HOST", "port_env_key": "SERVICE_PORT"});
         let (status, response) = call(&s, Method::POST, &path, Some(body.clone())).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
         assert_eq!(

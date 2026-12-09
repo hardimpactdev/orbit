@@ -681,6 +681,7 @@ fn check_container_running(status: Option<&str>) -> Result<(), ScheduleError> {
 fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, ActionError> {
     let (project, name, live) = if production {
         let live = instance::live(ctx, instance_id)?.ok_or(ScheduleError::TargetUnavailable {})?;
+        instance::ensure_live_awake(ctx, instance_id, &live)?;
         (live.project.clone(), live.name.clone(), Some(live))
     } else {
         (

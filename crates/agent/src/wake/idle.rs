@@ -1,4 +1,4 @@
-//! Each app-dev agent sleeps its own idle development Instances from Caddy's per-host counters.
+//! Each agent sleeps its routed idle Instances from Caddy's per-host counters.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -15,7 +15,7 @@ use crate::{
 /// Maximum slow freezes started in one sweep.
 const SLEEPS_PER_RUN: usize = 5;
 
-/// When development containers sleep.
+/// When Instance containers sleep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// `ORBIT_HIBERNATION_CONTAINER_SLEEP` (`true` or `false`, default `false`): whether idle containers sleep.
@@ -97,7 +97,7 @@ impl Settings {
 struct Watch {
     http: Activity,
     /// An Instance must have had a local site for an entire idle window.
-    routed_since: BTreeMap<u64, i64>,
+    routed_since: BTreeMap<u64, (String, i64)>,
 }
 
 impl Watch {
@@ -107,30 +107,36 @@ impl Watch {
         state: &State,
         counts: &BTreeMap<String, u64>,
         now: i64,
-    ) -> Vec<(u64, String)> {
+    ) -> Vec<(u64, String, bool)> {
         self.http.sample(counts, now);
-        let mut routes = BTreeMap::<u64, (&str, Vec<&str>)>::new();
+        let mut routes = BTreeMap::<u64, (&str, bool, Vec<&str>)>::new();
         for site in state.sites.values() {
-            if let Some(id) = site.instance_id
-                && let Some(address) = site.dev_address(id)
+            if let Some(id) = site.instance()
+                && let Some(address) = state.idle_address(site)
             {
                 routes
                     .entry(id)
-                    .or_insert_with(|| (address, Vec::new()))
-                    .1
+                    .or_insert_with(|| (address, site.release.is_some(), Vec::new()))
+                    .2
                     .push(&site.domain);
             }
         }
         self.routed_since.retain(|id, _| routes.contains_key(id));
         let mut idle = Vec::new();
-        for (id, (address, hosts)) in routes {
-            let since = *self.routed_since.entry(id).or_insert(now);
-            let last = self.http.last_visit(hosts).unwrap_or(now).max(since);
+        for (id, (address, production, hosts)) in routes {
+            let watch = self
+                .routed_since
+                .entry(id)
+                .or_insert_with(|| (address.to_owned(), now));
+            if watch.0 != address {
+                *watch = (address.to_owned(), now);
+            }
+            let last = self.http.last_visit(hosts).unwrap_or(now).max(watch.1);
             if now.saturating_sub(last) >= settings.idle_seconds
                 && !state.sleeping.contains_key(&id)
                 && !settings.never_sleep.contains(&id)
             {
-                idle.push((id, address.to_owned()));
+                idle.push((id, address.to_owned(), production));
             }
         }
         idle
@@ -176,7 +182,7 @@ pub async fn run(ctx: Arc<Context>, settings: Settings) {
                 .state()
                 .sites
                 .values()
-                .any(|site| site.instance_id.is_some())
+                .any(|site| site.instance().is_some())
             {
                 watch = Watch::default();
                 return Ok(Vec::new());
@@ -198,19 +204,19 @@ pub async fn run(ctx: Arc<Context>, settings: Settings) {
             Ok(candidates) => candidates,
             Err(error) => {
                 watch = Watch::default();
-                tracing::warn!(%error, "read development Instance activity");
+                tracing::warn!(%error, "read Instance activity");
                 continue;
             }
         };
         let mut slept = 0;
         let idle = Duration::from_secs(settings.idle_seconds.unsigned_abs());
-        for (id, address) in candidates {
+        for (id, address, production) in candidates {
             if !eligible(&ctx, id).await {
                 continue;
             }
             let local = Arc::clone(&ctx);
             match tokio::task::spawn_blocking(move || {
-                instance::sleep_idle(&local, id, idle, address)
+                instance::sleep_idle(&local, id, idle, address, production)
             })
             .await
             {
@@ -256,6 +262,7 @@ mod tests {
                 (5, site(5, "asleep.orbit", Some(5))),
             ]),
             sleeping: BTreeMap::from([(5, Dial::unix("/run/orbit/wake.sock"))]),
+            releases: BTreeMap::from([(99, Dial::http("10.0.4.99:8080"))]),
             ..State::default()
         };
         let settings = Settings {
@@ -273,7 +280,10 @@ mod tests {
         assert!(watch.candidates(&settings, &state, &visits, 109).is_empty());
         assert_eq!(
             watch.candidates(&settings, &state, &visits, 110),
-            [(1, "10.0.4.2".into())]
+            [
+                (1, "10.0.4.2".into(), false),
+                (99, "10.0.4.99:8080".into(), true)
+            ]
         );
     }
 }

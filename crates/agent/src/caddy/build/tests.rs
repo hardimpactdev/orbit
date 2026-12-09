@@ -202,6 +202,13 @@ fn the_merge_keeps_a_sleeping_swap_and_a_live_release() {
     };
     assert_eq!(dials(&by_id("route-1")), vec!["unix//run/orbit/wake.sock"]);
     assert_eq!(dials(&by_id("route-2")), vec!["10.0.4.2:8080"]);
+    let mut sleeping_live = st.clone();
+    let dial = Dial::unix("/run/orbit/wake.sock");
+    sleeping_live.sleeping.insert(12, dial.clone());
+    assert_eq!(
+        upstream(&sleeping_live, &sleeping_live.sites[&2]),
+        Some(dial)
+    );
     assert_eq!(dials(&by_id("route-4")), vec!["10.0.9.9:80"]);
     let mut st_awake = st.clone();
     st_awake.sleeping.clear();
