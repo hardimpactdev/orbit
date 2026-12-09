@@ -383,13 +383,13 @@ fn a_first_deploy_builds_clones_switches_and_parks_preparation() {
             "clone_candidate",
             "seal_deleted",
             "candidate_access:c1",
-            "park_preparation",
             "ready:c1:true",
             "route_switch:c1",
             "enable:c1",
             "public_probe",
             "units_stable:c1",
             "save_inventory",
+            "park_preparation",
         ]
     );
     assert_eq!(
@@ -986,4 +986,24 @@ fn rollback_switch_back_drains_retained_release_only_after_route_switch() {
     assert!(at("disable_web:c1") < at("route_switch:c2"));
     assert!(at("route_switch:c2") < at("stop_web:c1"));
     assert!(at("stop_web:c1") < at("retire:c1"));
+}
+
+/// Parking preparation after public verification keeps it off the switch critical path; a park failure
+/// after verification never reverses the new live release, and a retry/retire parks preparation cleanly.
+#[test]
+fn park_runs_after_public_and_its_failure_never_reverses_a_verified_release() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.calls.clear();
+    m.fail_at = Some("park_preparation".into());
+    let err = deploy(&mut m, "op2", "c2").unwrap_err();
+    assert!(err.message().contains("park_preparation broke"), "{err}");
+    assert_eq!(m.inventory.live.as_deref(), Some("c2"));
+    assert_eq!(m.link.as_deref(), Some("c2"));
+    assert_eq!(
+        m.prep,
+        Some(false),
+        "retire parks preparation on its second attempt"
+    );
+    assert!(!m.releases["c1"].running, "previous live still retired");
 }

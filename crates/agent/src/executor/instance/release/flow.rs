@@ -343,8 +343,6 @@ fn forward(
                 j.cloned = true;
                 save(m, j).map(Outcome::Done)
             })?;
-            // Orbit parks preparation beside the readiness check; preparation stops here, so it runs first.
-            phases.run("park", || park(m, j))?;
         }
         Action::Rollback => phases.run("wake", || {
             if j.built {
@@ -380,6 +378,11 @@ fn forward(
     }
     phases.run("switch", || switch(m, j))?;
     phases.run("public", || public_ready(m, j))?;
+    // Park preparation only after the candidate is serving and verified, keeping it off the switch critical path
+    // and ensuring a park failure never reverses a verified release.
+    if j.action() == Action::Deploy {
+        phases.run("park", || park(m, j))?;
+    }
     if j.action() == Action::Deploy && !plan.after_steps.is_empty() {
         phases.run("after", || after(m, plan, j))?;
     }
@@ -672,6 +675,7 @@ fn retire(m: &mut impl Releases, j: &mut Journal) -> Result<(), ActionError> {
     {
         m.discard(&old)?;
     }
+    park(m, j)?;
     j.retired = true;
     save(m, j)
 }

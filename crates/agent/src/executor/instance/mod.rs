@@ -463,8 +463,14 @@ fn start_container(project: &str, name: &str, unshift: Option<&str>) -> Result<(
     wait_systemd(project, name)
 }
 
+/// Whether `systemctl is-system-running --wait` reported a booted systemd ready for unit control.
+fn systemd_state_ready(output: &str) -> bool {
+    matches!(output.trim(), "running" | "degraded")
+}
+
 /// Waits until the container's systemd has booted; `degraded` still counts as up. Right after a start its bus may not
-/// exist yet, and `systemctl` then fails at once instead of waiting: that is retried for up to 90 seconds.
+/// exist yet, and `systemctl is-system-running --wait` then exits immediately with `offline` or a bus connect error:
+/// retry until it reports `running` or `degraded`, or the 90-second deadline expires.
 fn wait_systemd(project: &str, name: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
@@ -472,14 +478,23 @@ fn wait_systemd(project: &str, name: &str) -> Result<(), String> {
             project,
             name,
             90,
-            &["systemctl", "is-system-running", "--wait"],
+            &[
+                "sh",
+                "-c",
+                "state=$(systemctl is-system-running --wait 2>&1 || true); printf '%s' \"$state\"",
+            ],
         ) {
-            Ok(_) => return Ok(()),
-            Err(e) if !e.contains("Failed to connect") => return Ok(()),
+            Ok(state) if systemd_state_ready(&state) => return Ok(()),
+            Ok(state) if Instant::now() >= deadline => {
+                return Err(format!(
+                    "systemd in {name} did not come up within 90s ({})",
+                    state.trim()
+                ));
+            }
             Err(e) if Instant::now() >= deadline => {
                 return Err(format!("systemd in {name} did not come up within 90s: {e}"));
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
 }
@@ -1186,5 +1201,18 @@ mod tests {
                 .teardown_steps
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn systemd_state_ready_accepts_only_running_or_degraded() {
+        assert!(systemd_state_ready("running\n"));
+        assert!(systemd_state_ready("degraded\n"));
+        assert!(!systemd_state_ready("offline\n"));
+        assert!(!systemd_state_ready("initializing\n"));
+        assert!(!systemd_state_ready("starting\n"));
+        assert!(!systemd_state_ready(
+            "Failed to connect to system scope bus via local transport: No such file or directory\n"
+        ));
+        assert!(!systemd_state_ready(""));
     }
 }
