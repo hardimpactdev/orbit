@@ -1,8 +1,8 @@
 //! Each site's last visit, from Caddy's request counters.
 //!
 //! Caddy counts the requests of every host it serves (`metrics.per_host`, [`super::build`]) and serves the counters
-//! on its admin socket at `GET /metrics`. The agent reads them when the Gateway's idle check asks
-//! ([`Activity::sample`]); that read, once per sleep interval, is the only periodic one. Between two reads a host whose
+//! on its admin socket at `GET /metrics`. The agent reads them once per idle sweep
+//! ([`Activity::sample`]). Between two reads a host whose
 //! count grew had a visit, so its last visit is the time of the read that saw the growth; a host that first appears
 //! grew from zero. A count that dropped (Caddy restarted) is a new baseline, never a negative change. An agent that
 //! starts begins its watch at its first read: nothing proves an older visit, and nothing proves there was none.
@@ -72,7 +72,7 @@ fn label(labels: &str, name: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
     count: u64,
-    /// When a read last saw the count grow (Unix seconds), or the watch's start.
+    /// When a read last saw the count grow, or the watch's start.
     last: i64,
 }
 
@@ -85,7 +85,7 @@ pub struct Activity {
 }
 
 impl Activity {
-    /// Records one read of Caddy's counters, taken at `now` (Unix seconds).
+    /// Records one read of Caddy's counters, taken at `now` (monotonic seconds).
     pub fn sample(&mut self, counts: &BTreeMap<String, u64>, now: i64) {
         self.started.get_or_insert(now);
         for (host, &count) in counts {
@@ -122,46 +122,6 @@ impl Activity {
         }
         Some(last)
     }
-}
-
-/// The node's watch, kept for the agent's life.
-fn watch() -> &'static std::sync::Mutex<Activity> {
-    static WATCH: std::sync::OnceLock<std::sync::Mutex<Activity>> = std::sync::OnceLock::new();
-    WATCH.get_or_init(std::sync::Mutex::default)
-}
-
-/// Reads the counters of `caddy` and answers the last visit of each of `instance_ids` that has a site on the node,
-/// and the Instances whose sites point at `wake.sock`.
-pub async fn read(
-    caddy: &super::Caddy,
-    instance_ids: &[u64],
-) -> Result<orbit_proto::rpc::ActivityReply, String> {
-    let text = caddy.admin().metrics().await.map_err(|e| e.to_string())?;
-    let counts = requests_per_host(&text);
-    let state = caddy.hold().await?.state().clone();
-    let mut watch = watch()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    watch.sample(&counts, chrono::Utc::now().timestamp());
-    let mut reply = orbit_proto::rpc::ActivityReply {
-        sleeping: state.sleeping.keys().copied().collect(),
-        ..Default::default()
-    };
-    for &id in instance_ids {
-        let domains: Vec<&str> = state
-            .sites
-            .values()
-            .filter(|s| s.instance() == Some(id))
-            .map(|s| s.domain.as_str())
-            .collect();
-        if domains.is_empty() {
-            continue;
-        }
-        if let Some(last) = watch.last_visit(domains) {
-            reply.last_visit.insert(id, last);
-        }
-    }
-    Ok(reply)
 }
 
 /// Whether site domain `domain` serves request host `host`: the same name, or one label under a `*.` wildcard.

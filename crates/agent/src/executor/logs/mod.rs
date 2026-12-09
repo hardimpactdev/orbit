@@ -49,7 +49,10 @@ pub enum Source {
         forbidden: Vec<u32>,
     },
     /// A Process's journal unit on this node.
-    Journal { unit: String },
+    Journal {
+        unit: String,
+        guest: Option<journal::Guest>,
+    },
     /// A docker Process's container on this node.
     Docker { container: String, process_id: u64 },
 }
@@ -83,7 +86,13 @@ enum Named {
         flavor: Flavor,
     },
     /// A Process's journal.
-    Process { process_id: u64, name: String },
+    Process {
+        process_id: u64,
+        name: String,
+        instance_id: Option<u64>,
+        #[serde(default)]
+        production: bool,
+    },
     /// A docker Process's container output.
     Docker { process_id: u64, name: String },
 }
@@ -110,9 +119,16 @@ fn resolve(ctx: &Context, named: Named) -> Result<Source, String> {
                 forbidden: at.forbidden,
             })
         }
-        Named::Process { process_id, name } => Ok(Source::Journal {
-            unit: super::processes::owned_unit(ctx, process_id, &name)?,
-        }),
+        Named::Process {
+            process_id,
+            name,
+            instance_id,
+            production,
+        } => {
+            let (unit, guest) =
+                super::processes::owned_journal(ctx, process_id, &name, instance_id, production)?;
+            Ok(Source::Journal { unit, guest })
+        }
         Named::Docker { process_id, name } => Ok(Source::Docker {
             container: super::processes::docker::owned_container(
                 &super::processes::docker::Docker,

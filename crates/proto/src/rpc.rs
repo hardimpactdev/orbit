@@ -103,29 +103,6 @@ pub fn cancelled() -> crate::ActionError {
     crate::ActionError::coded(CANCELLED, "The Operation was cancelled.")
 }
 
-/// `instance.activity`: the last visit of each development Instance the node serves, from its Caddy's request
-/// counters, and the Instances that sleep on the node. The Gateway's idle check sends it once per sleep interval; the
-/// read is the agent's only periodic look at the counters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstanceActivity {
-    pub instance_ids: Vec<u64>,
-}
-
-impl Call for InstanceActivity {
-    const KIND: &'static str = kind::INSTANCE_ACTIVITY;
-    type Reply = ActivityReply;
-}
-
-/// The answer to [`InstanceActivity`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ActivityReply {
-    /// Each asked Instance's last visit in Unix seconds, or the start of the agent's watch when no read saw one. An
-    /// Instance without a site on the node is left out.
-    pub last_visit: std::collections::BTreeMap<u64, i64>,
-    /// The Instances whose sites point at the agent's `wake.sock`.
-    pub sleeping: Vec<u64>,
-}
-
 /// `process.logs`: the newest `lines` journal lines of a Process's unit, or its container's log for a docker Process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessLogs {
@@ -347,7 +324,6 @@ impl Call for WebsocketHealth {
 pub mod kind {
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
-    pub const INSTANCE_ACTIVITY: &str = "instance.activity";
     pub const PROCESS_LOGS: &str = "process.logs";
     pub const SCHEDULE_LOGS: &str = "schedule.logs";
     pub const TOOL_SCAN: &str = "tool.scan";
@@ -359,7 +335,6 @@ pub mod kind {
     pub const ALL: &[&str] = &[
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
-        INSTANCE_ACTIVITY,
         PROCESS_LOGS,
         SCHEDULE_LOGS,
         TOOL_SCAN,
@@ -383,7 +358,6 @@ pub trait Handler: Send + Sync + 'static {
         Err("rpc.unknown: no firewall.list handler".into())
     }
 
-    fn instance_activity(&self, call: InstanceActivity) -> Result<ActivityReply, String>;
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
     fn schedule_logs(&self, call: ScheduleLogs) -> Result<ScheduleLogsReply, String>;
     fn tool_scan(&self, call: ToolScan) -> Result<ToolScanReply, String>;
@@ -466,7 +440,6 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         CancelOrder::KIND => run!(CancelOrder, cancel_order),
         kind::WEBSOCKET_HEALTH => run!(WebsocketHealth, websocket_health),
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
-        kind::INSTANCE_ACTIVITY => run!(InstanceActivity, instance_activity),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
         kind::SCHEDULE_LOGS => run!(ScheduleLogs, schedule_logs),
         kind::TOOL_SCAN => run!(ToolScan, tool_scan),

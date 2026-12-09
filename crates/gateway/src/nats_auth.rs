@@ -1472,12 +1472,6 @@ pub(crate) mod tests {
     struct Answers;
 
     impl orbit_proto::rpc::Handler for Answers {
-        fn instance_activity(
-            &self,
-            _: orbit_proto::rpc::InstanceActivity,
-        ) -> Result<orbit_proto::rpc::ActivityReply, String> {
-            Err("not here".into())
-        }
         fn process_logs(
             &self,
             call: orbit_proto::rpc::ProcessLogs,
@@ -1703,7 +1697,6 @@ pub(crate) mod tests {
             orbit_proto::rpc::kind::DATABASE_TABLES,
             orbit_proto::rpc::kind::DATABASE_SCHEMA,
             orbit_proto::rpc::kind::DATABASE_QUERY,
-            orbit_proto::rpc::kind::INSTANCE_ACTIVITY,
             orbit_proto::rpc::kind::PROCESS_LOGS,
             orbit_proto::rpc::kind::TOOL_SCAN,
         ] {

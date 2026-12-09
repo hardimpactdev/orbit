@@ -38,8 +38,8 @@ impl Programs for Fake {
         }
     }
 
-    fn journalctl(&self) -> std::process::Command {
-        std::process::Command::new("/bin/false")
+    fn read_journal(&self, _: &str, _: usize, _: usize) -> std::io::Result<Vec<u8>> {
+        Ok(Vec::new())
     }
 }
 

@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::Path;
+#[cfg(test)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,13 @@ impl Container {
             client: Local::default(),
             #[cfg(test)]
             runner: None,
+        }
+    }
+
+    pub fn journal(&self) -> crate::executor::logs::journal::Guest {
+        crate::executor::logs::journal::Guest {
+            project: self.project.clone(),
+            name: self.name.clone(),
         }
     }
 
@@ -224,20 +232,8 @@ exec systemctl is-active -- "$2"
         })
     }
 
-    /// `journalctl` streams through the `incus` command, as a Schedule's journal does: the bounded
-    /// read (`journal::read_newest_with`) stops it once it has enough or after
-    /// `journal::READ_TIMEOUT`.
-    fn journalctl(&self) -> Command {
-        let mut command = Command::new("incus");
-        command.args([
-            "exec",
-            "--project",
-            &self.project,
-            &self.name,
-            "--",
-            super::journal::JOURNALCTL,
-        ]);
-        command
+    fn read_journal(&self, unit: &str, lines: usize, max_bytes: usize) -> io::Result<Vec<u8>> {
+        self.journal().snapshot(unit, lines, max_bytes)
     }
 }
 

@@ -93,7 +93,7 @@ pub use instance::{
     Input as InstanceRequest, Socket, Source as SnapshotSource, State as InstanceState,
     Unshift as UnshiftSource,
 };
-pub use local::{Local, LocalCommand};
+pub use local::{Local, LocalCommand, OutputCancel};
 pub use network::network_ensure;
 pub use network::Input as NetworkRequest;
 pub use pool::{pool_ensure, pool_read, PoolRead};

@@ -12,11 +12,8 @@
 //!   release) is one `PATCH /id/route-<id>` per touched route. Any other change (a new or removed Route, a new domain,
 //!   another publication) is one `POST /load` of the whole configuration, since it also changes the TLS policies or
 //!   the server list. [`Caddy::bootstrap`] always loads the whole configuration.
-//! - A sleep, a wake, a development Instance's new address and a switch between releases change no configuration:
-//!   Caddy reads an Instance's upstream per request from its file ([`build::upstream_files`]), which the change
-//!   replaces under the mutex. When a change also needs an admin write, the files are ready before Caddy serves the
-//!   new configuration and restored if the write fails. A reload closes connections the old servers accepted but
-//!   had yet to read, so a swap that reloaded would drop requests.
+//! - Development power and address changes patch the affected routes. Caddy reads a production release's upstream
+//!   from its file ([`build::upstream_files`]), so a switch between releases only replaces that file.
 //!
 //! Caddy saves every applied configuration and starts from the last one (`caddy run --resume`), so a reboot serves
 //! the same routes before the agent runs.
@@ -185,7 +182,7 @@ impl Caddy {
     }
 
     /// Swaps Instance `instance_id`'s sites to `upstream` while it sleeps (`Some`), or back to their own (`None`). It
-    /// replaces each site's upstream file and changes no configuration. A full load keeps the swap until it is undone.
+    /// patches each affected development site. A full load keeps the swap until it is undone.
     /// The sleeping set is `hold().await?.state().sleeping`.
     pub async fn swap_upstream(
         &self,

@@ -7,9 +7,19 @@ use super::{
     laravel::Unavailable,
     limits::{FIRST_LINES_BYTES, LineSink},
 };
-use crate::executor::processes::journal::{EntryCut, JOURNALCTL, Line, MAX_LINE_READ, TEXT_FORMAT};
+use crate::executor::processes::journal::{
+    EntryCut, JOURNALCTL, Line, MAX_LINE_READ, READ_TIMEOUT, TEXT_FORMAT, newest_args, newest_cut,
+    next_line,
+};
+use orbit_incus::{Local, LocalCommand, OutputCancel};
 use serde_json::Value;
-use std::{path::Path, process::Stdio};
+use std::{
+    io::{self, Read as _},
+    path::Path,
+    process::Stdio,
+    sync::Arc,
+    time::Instant,
+};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, ChildStdout, Command},
@@ -23,6 +33,133 @@ const READ_BUFFER: usize = 64 * 1024;
 /// Runs a `journal` source until `journalctl` cannot start or ends.
 pub async fn run(unit: String, sink: &mut LineSink) -> Result<(), Unavailable> {
     run_with(Path::new(JOURNALCTL), &unit, sink).await
+}
+
+/// The container whose journal the agent follows over the Incus exec socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guest {
+    pub project: String,
+    pub name: String,
+}
+
+struct CancelGuest(Arc<OutputCancel>);
+
+impl Drop for CancelGuest {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Reads the journal inside the container. Aborting the stream interrupts an idle journalctl too.
+pub async fn run_guest(guest: Guest, unit: String, mut sink: LineSink) -> Result<(), Unavailable> {
+    let cancel = CancelGuest(Arc::default());
+    let output = Arc::clone(&cancel.0);
+    let done = tokio::task::spawn_blocking(move || guest.follow(&unit, &mut sink, &output)).await;
+    drop(cancel);
+    done.map_err(|_| Unavailable("guest journal reader"))?
+}
+
+impl Guest {
+    pub fn snapshot(&self, unit: &str, lines: usize, max_bytes: usize) -> io::Result<Vec<u8>> {
+        let argv = std::iter::once(JOURNALCTL.to_owned())
+            .chain(newest_args(unit, lines))
+            .collect::<Vec<_>>();
+        self.read(&argv, None, |reader| newest_cut(reader, max_bytes))
+            .map_err(|Unavailable(what)| io::Error::other(what))
+    }
+
+    fn command(unit: &str, options: &[&str]) -> Vec<String> {
+        [JOURNALCTL, "--no-pager", "--quiet"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(std::iter::once(format!("--unit={unit}")))
+            .chain(options.iter().map(|option| (*option).to_owned()))
+            .collect()
+    }
+
+    fn read<T>(
+        &self,
+        argv: &[String],
+        cancel: Option<&OutputCancel>,
+        read: impl FnOnce(&mut dyn io::BufRead) -> io::Result<T>,
+    ) -> Result<T, Unavailable> {
+        Local::default()
+            .exec_stdout(
+                &self.project,
+                &self.name,
+                &LocalCommand {
+                    argv,
+                    uid: 0,
+                    gid: 0,
+                    cwd: "/",
+                    stdin: None,
+                    max_output: MAX_CURSOR_OUTPUT as usize,
+                },
+                Instant::now() + READ_TIMEOUT,
+                cancel,
+                read,
+            )
+            .map_err(|_| Unavailable("guest journalctl"))
+    }
+
+    fn follow(
+        &self,
+        unit: &str,
+        sink: &mut LineSink,
+        cancel: &OutputCancel,
+    ) -> Result<(), Unavailable> {
+        let output = self.read(
+            &Self::command(
+                unit,
+                &["--lines=1", "--output=json", "--output-fields=__CURSOR"],
+            ),
+            None,
+            |reader| {
+                let mut output = Vec::new();
+                reader
+                    .take(MAX_CURSOR_OUTPUT + 1)
+                    .read_to_end(&mut output)?;
+                Ok(output)
+            },
+        )?;
+        let cursor = parse_cursor(&output)?;
+        let first = match &cursor {
+            Some(cursor) => {
+                let mut history = History::new(sink.lines());
+                let options = history_options(cursor, sink.lines());
+                let argv = Self::command(unit, &options.each_ref().map(String::as_str));
+                self.read(&argv, None, |reader| {
+                    while let Some(line) = next_line(reader)? {
+                        if history.push(&line) {
+                            return Ok(());
+                        }
+                    }
+                    history.finish_entry();
+                    Ok(())
+                })?;
+                history.into_lines()
+            }
+            None => Vec::new(),
+        };
+        sink.first(first);
+        let from = follow_from(cursor.as_deref());
+        self.read(
+            &Self::command(unit, &["--follow", &from, TEXT_FORMAT[0], TEXT_FORMAT[1]]),
+            Some(cancel),
+            |reader| {
+                let mut cut = EntryCut::default();
+                let mut lines = Vec::new();
+                while let Some(line) = next_line(reader)? {
+                    cut.push(&line, &mut lines);
+                    for line in lines.drain(..) {
+                        sink.line(&line);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Err(Unavailable("guest journalctl output"))
+    }
 }
 
 /// Sends the first lines, then follows. The newest entry's cursor splits the two: the first lines end
@@ -90,10 +227,17 @@ async fn newest_cursor(program: &Path, unit: &str) -> Result<Option<String>, Una
         return Err(Unavailable("journalctl output"));
     }
     finish(child).await?;
+    parse_cursor(&output)
+}
+
+fn parse_cursor(output: &[u8]) -> Result<Option<String>, Unavailable> {
+    if output.len() as u64 > MAX_CURSOR_OUTPUT {
+        return Err(Unavailable("journal cursor"));
+    }
     if output.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
-    serde_json::from_slice::<Value>(&output)
+    serde_json::from_slice::<Value>(output)
         .ok()
         .and_then(|entry| entry.get("__CURSOR")?.as_str().map(str::to_owned))
         .filter(|cursor| {
@@ -105,6 +249,16 @@ async fn newest_cursor(program: &Path, unit: &str) -> Result<Option<String>, Una
         .ok_or(Unavailable("journal cursor"))
 }
 
+fn history_options(cursor: &str, lines: usize) -> [String; 5] {
+    [
+        "--reverse".into(),
+        format!("--lines={lines}"),
+        format!("--cursor={cursor}"),
+        TEXT_FORMAT[0].into(),
+        TEXT_FORMAT[1].into(),
+    ]
+}
+
 /// The unit's newest lines, oldest first: the entries from the one at `cursor` backwards, until they
 /// make `lines` lines or 256 KiB. `journalctl` is stopped there, so a long history is not read to its
 /// end.
@@ -114,39 +268,28 @@ async fn first_lines(
     cursor: &str,
     lines: usize,
 ) -> Result<Vec<String>, Unavailable> {
-    let (child, stdout) = start(
-        program,
-        unit,
-        &[
-            "--reverse",
-            &format!("--lines={lines}"),
-            &format!("--cursor={cursor}"),
-            TEXT_FORMAT[0],
-            TEXT_FORMAT[1],
-        ],
-    )?;
+    let options = history_options(cursor, lines);
+    let (child, stdout) = start(program, unit, &options.each_ref().map(String::as_str))?;
     let mut reader = LineReader(stdout);
     let mut history = History::new(lines);
-    let mut cut = EntryCut::default();
-    let mut entry = Vec::new();
     loop {
         let Some(line) = reader.next().await? else {
-            history.add(entry);
+            history.finish_entry();
             finish(child).await?;
             return Ok(history.into_lines());
         };
-        // A first line completes the entry before it.
-        let mut full = !line.continues() && history.add(std::mem::take(&mut entry));
-        if !full {
-            cut.push(&line, &mut entry);
-            // A cut entry takes no more lines, so it is complete too.
-            full = cut.cut && history.add(std::mem::take(&mut entry));
-        }
-        if full {
+        if history.push(&line) {
             stop(child).await;
             return Ok(history.into_lines());
         }
     }
+}
+
+fn follow_from(cursor: Option<&str>) -> String {
+    cursor.map_or_else(
+        || "--lines=all".to_owned(),
+        |cursor| format!("--after-cursor={cursor}"),
+    )
 }
 
 /// Follows the unit after the entry at `cursor`, or from its first entry when it had none. Returns when
@@ -157,10 +300,7 @@ async fn follow(
     cursor: Option<&str>,
     sink: &mut LineSink,
 ) -> Result<(), Unavailable> {
-    let from = cursor.map_or_else(
-        || "--lines=all".to_owned(),
-        |cursor| format!("--after-cursor={cursor}"),
-    );
+    let from = follow_from(cursor);
     let (child, stdout) = start(
         program,
         unit,
@@ -185,6 +325,8 @@ struct History {
     want: usize,
     lines: usize,
     bytes: usize,
+    cut: EntryCut,
+    entry: Vec<String>,
 }
 impl History {
     fn new(want: usize) -> Self {
@@ -193,17 +335,28 @@ impl History {
             want,
             lines: 0,
             bytes: 0,
+            cut: EntryCut::default(),
+            entry: Vec::new(),
         }
     }
 
     /// Adds a complete entry and tells whether the history is full.
-    fn add(&mut self, entry: Vec<String>) -> bool {
+    fn finish_entry(&mut self) -> bool {
+        let entry = std::mem::take(&mut self.entry);
         if !entry.is_empty() {
             self.lines += entry.len();
             self.bytes += entry.iter().map(String::len).sum::<usize>();
             self.entries.push(entry);
         }
         self.lines >= self.want || self.bytes >= FIRST_LINES_BYTES
+    }
+
+    fn push(&mut self, line: &Line) -> bool {
+        if !line.continues() && self.finish_entry() {
+            return true;
+        }
+        self.cut.push(line, &mut self.entry);
+        self.cut.cut && self.finish_entry()
     }
 
     fn into_lines(self) -> Vec<String> {

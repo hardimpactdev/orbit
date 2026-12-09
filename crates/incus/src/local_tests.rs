@@ -24,6 +24,8 @@ enum Script {
     Echo,
     /// Run until a signal comes on the control websocket: the client's deadline must kill it.
     Hang,
+    /// Writes a line in two frames, then waits for cancellation.
+    Follow,
     /// Write more output than any test allows.
     Flood,
     /// Never answer the handshake of the standard output websocket.
@@ -279,7 +281,11 @@ fn serve(
                     let _ = err.flush();
                     *finished.lock().expect("finished") = Some(3);
                 }
-                Script::Hang => {
+                Script::Hang | Script::Follow => {
+                    if matches!(script, Script::Follow) {
+                        let _ = out.send(Message::binary(b"new ".to_vec()));
+                        let _ = out.send(Message::binary(b"entry\n".to_vec()));
+                    }
                     let killed = Instant::now() + Duration::from_secs(60);
                     while finished.lock().expect("finished").is_none() && Instant::now() < killed {
                         thread::sleep(Duration::from_millis(10));
@@ -383,6 +389,31 @@ fn exec_streams_output_in_memory_and_records_nothing() {
         "nothing in the host's log folder: {:?}",
         fake.logs()
     );
+}
+
+#[test]
+fn live_exec_delivers_output_before_exit_and_kills_a_cancelled_reader() {
+    let fake = Fake::new(Script::Follow);
+    let cancel = crate::local::OutputCancel::default();
+    fake.local()
+        .exec_stdout(
+            "p",
+            "instance-7",
+            &command(&argv(), None, 1024),
+            Instant::now() + Duration::from_secs(5),
+            Some(&cancel),
+            |reader| {
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                assert_eq!(line, "new entry\n");
+                cancel.cancel();
+                assert_eq!(reader.read_line(&mut line)?, 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(fake.control(), [r#"{"command":"signal","signal":9}"#]);
+    assert_eq!(fake.logs(), Vec::<PathBuf>::new());
 }
 
 #[test]

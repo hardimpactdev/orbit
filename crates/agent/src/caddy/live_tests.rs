@@ -1,6 +1,5 @@
 //! Tests against a real Caddy 2.11.7: a throwaway `caddy run --resume` on a temporary admin socket, with its home,
-//! config and data folders in a temporary directory. The binary is `ORBIT_TEST_CADDY`, or the one a node role
-//! installed; without one the tests say so and pass.
+//! config and data folders in a temporary directory. Set `ORBIT_TEST_CADDY` to opt in.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,15 +16,7 @@ use super::*;
 fn binary() -> Option<PathBuf> {
     std::env::var_os("ORBIT_TEST_CADDY")
         .map(PathBuf::from)
-        .into_iter()
-        .chain(
-            [
-                "/opt/orbit-omega/caddy/2.11.7/caddy",
-                "/opt/orbit/caddy/2.11.7/caddy",
-            ]
-            .map(PathBuf::from),
-        )
-        .find(|p| p.is_file())
+        .filter(|path| path.is_file())
 }
 
 /// A port nothing listens on, never the same twice in this process. Caddy binds its ports with `SO_REUSEPORT`, so two
@@ -179,11 +170,9 @@ impl Live {
             storage: dir.path().join("storage").display().to_string(),
             http_port: http,
             https_port: free_port(),
-            upstreams: dir.path().join("upstreams").display().to_string(),
             production: dir.path().join("production").display().to_string(),
             authority: None,
         };
-        std::fs::create_dir_all(&base.upstreams).unwrap();
         let config = serde_json::to_vec(&build::config(&base, &State::default())).unwrap();
         std::fs::write(dir.path().join("base.json"), config).unwrap();
         let socket = base.admin_socket.clone();
@@ -350,7 +339,6 @@ async fn failed_admin_changes_restore_existing_files_and_remove_new_ones() {
             .await
             .is_err()
     );
-    assert!(!Path::new(&build::site_file(&base, 3)).exists());
     serves(live.http, "a.orbit", 200, "a").await;
 
     // A fresh agent has no cached admin config, so its sleep would require a load.
@@ -425,13 +413,13 @@ async fn a_new_target_patches_only_its_route() {
         .await
         .unwrap();
     assert_eq!(applied, Applied::Patched);
-    // A development Instance's new address is a new file: Caddy's configuration does not change.
+    // A development Instance's new address patches only its route.
     let moved = live
         .caddy
         .reconcile(vec![custom(1, "a.orbit", c), dev(2, "b.orbit", a)], &[])
         .await
         .unwrap();
-    assert_eq!(moved, Applied::Unchanged);
+    assert_eq!(moved, Applied::Patched);
     serves(live.http, "b.orbit", 200, "a").await;
     live.caddy
         .reconcile(vec![custom(1, "a.orbit", c), dev(2, "b.orbit", b)], &[])
@@ -461,8 +449,6 @@ async fn a_new_target_patches_only_its_route() {
         .await
         .unwrap();
     assert_eq!(removed, Applied::Loaded);
-    // Caddy no longer reads the file of the gone site.
-    assert!(!Path::new(&build::site_file(&live.caddy.base(), 3)).exists());
     assert_ne!(answer(live.http, "d.orbit", |_, b| b != "a").await.1, "a");
 }
 
@@ -594,13 +580,13 @@ async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
         .switch_release(12, Some(Dial::http(format!("127.0.0.1:{release}"))))
         .await
         .unwrap();
-    // The sleep's swap changes the site's file only: Caddy's configuration stays as it is.
+    // Sleep patches the development site to the local socket.
     let swapped = live
         .caddy
         .swap_upstream(7, Some(Dial::unix(wake.to_str().unwrap())))
         .await
         .unwrap();
-    assert_eq!(swapped, Applied::Unchanged);
+    assert_eq!(swapped, Applied::Patched);
     serves(live.http, "dev.orbit", 200, "waker").await;
     // The Gateway converges the node while the Instance sleeps; neither the swap nor the release goes back.
     assert_eq!(
@@ -619,80 +605,82 @@ async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
     serves(live.http, "dev.orbit", 200, "waker").await;
     serves(live.http, "shop.orbit", 200, "release").await;
     assert!(next.hold().await.unwrap().state().sleeping.contains_key(&7));
-    assert_eq!(
-        next.swap_upstream(7, None).await.unwrap(),
-        Applied::Unchanged
-    );
+    assert_eq!(next.swap_upstream(7, None).await.unwrap(), Applied::Patched);
     serves(live.http, "dev.orbit", 200, "app").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sleep_and_wake_swap_drops_no_request() {
+async fn the_first_caddy_visit_wakes_the_instance_and_reaches_the_app() {
+    use crate::wake::server::{self, Backend, Flavor, Target, Waker};
+    use futures::{FutureExt as _, future::BoxFuture};
+
+    struct LocalWake {
+        caddy: Arc<Caddy>,
+        address: String,
+        count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Backend for LocalWake {
+        fn resolve(&self, host: &str) -> BoxFuture<'_, Option<Target>> {
+            let target = (host == "dev.orbit").then_some(Target {
+                instance_id: 7,
+                flavor: Flavor::Dev,
+            });
+            async move { target }.boxed()
+        }
+
+        fn wake(&self, id: u64) -> BoxFuture<'static, Result<String, String>> {
+            self.count.fetch_add(1, Ordering::Relaxed);
+            let caddy = Arc::clone(&self.caddy);
+            let address = self.address.clone();
+            async move {
+                assert_eq!(caddy.swap_upstream(id, None).await?, Applied::Patched);
+                Ok(address)
+            }
+            .boxed()
+        }
+    }
+
     let Some(live) = Live::start().await else {
         return;
     };
-    let Ok(curl) = which("curl") else {
-        eprintln!("no curl: skipping the swap loop");
-        return;
-    };
     let app = backend("app").await;
-    let wake = live.path().join("wake.sock");
-    unix_backend(&wake, "waker").await;
-    live.caddy
+    let caddy = Arc::new(Caddy::new(
+        live.caddy.admin().socket(),
+        live.caddy.base(),
+        live.path().join("agent/caddy.json"),
+    ));
+    caddy
         .reconcile(vec![dev(7, "dev.orbit", app)], &[])
         .await
         .unwrap();
-    let done = Arc::new(AtomicBool::new(false));
-    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let url = format!("http://127.0.0.1:{}/", live.http);
-    let looping = {
-        let (done, sent) = (Arc::clone(&done), Arc::clone(&sent));
-        std::thread::spawn(move || {
-            let mut answers = Vec::new();
-            while !done.load(Ordering::Relaxed) {
-                let out = std::process::Command::new(&curl)
-                    .args([
-                        "-s",
-                        "-w",
-                        " %{http_code}%{errormsg}",
-                        "-H",
-                        "Host: dev.orbit",
-                        &url,
-                    ])
-                    .output()
-                    .unwrap();
-                answers.push(String::from_utf8_lossy(&out.stdout).into_owned());
-                sent.fetch_add(1, Ordering::Relaxed);
-            }
-            answers
-        })
-    };
-    // Sleep and wake back and forth until the loop sent at least 300 requests across the swaps.
-    let mut round = 0;
-    while round < 20 || sent.load(Ordering::Relaxed) < 300 {
-        round += 1;
-        let to = (round % 2 == 1).then(|| Dial::unix(wake.to_str().unwrap()));
-        assert_eq!(
-            live.caddy.swap_upstream(7, to).await.unwrap(),
-            Applied::Unchanged
-        );
-    }
-    done.store(true, Ordering::Relaxed);
-    let answers = looping.join().unwrap();
-    let failed: Vec<&String> = answers
-        .iter()
-        .filter(|a| *a != "app 200" && *a != "waker 200")
-        .collect();
-    eprintln!(
-        "swap loop: {} requests across {round} swaps, {} failed",
-        answers.len(),
-        failed.len()
+    let socket = live.path().join("wake.sock");
+    let listener = crate::wake::bind(socket.to_str().unwrap()).unwrap();
+    let power = Arc::new(LocalWake {
+        caddy: Arc::clone(&caddy),
+        address: format!("127.0.0.1:{app}"),
+        count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let wake = tokio::spawn(server::serve(
+        listener,
+        Arc::new(Waker::new(Arc::clone(&power))),
+    ));
+    assert_eq!(
+        caddy
+            .swap_upstream(7, Some(Dial::unix(socket.to_str().unwrap())))
+            .await
+            .unwrap(),
+        Applied::Patched,
     );
-    assert!(
-        failed.is_empty(),
-        "requests failed during the swaps: {failed:?}"
-    );
-    assert!(answers.iter().any(|a| a == "app 200") && answers.iter().any(|a| a == "waker 200"));
+    let response = answer(live.http, "dev.orbit", |_, _| {
+        power.count.load(Ordering::Relaxed) == 1
+    })
+    .await;
+    assert_eq!(response, (200, "app".into()));
+    assert_eq!(power.count.load(Ordering::Relaxed), 1);
+    serves(live.http, "dev.orbit", 200, "app").await;
+    assert_eq!(power.count.load(Ordering::Relaxed), 1);
+    wake.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

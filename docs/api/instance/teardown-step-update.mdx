@@ -14,6 +14,8 @@ description: "Change a teardown step."
   - `timeout_seconds`: optional integer from `1` to `900`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds, the limit every step list keeps.
   - `before` / `after`: optional name of another existing step to move this step before or after (mutually exclusive). When both are omitted, the step keeps its current position.
 
+MCP returns the step metadata. Use the HTTP API to read the command.
+
 ## Flow
 
 <div className="flow-at" data-chart="instance/teardown-step-update"></div>

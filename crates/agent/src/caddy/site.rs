@@ -15,8 +15,7 @@ pub struct Site {
     /// The production Instance whose live release serves the site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<u64>,
-    /// The development Instance an app Route serves. Caddy reads the site's upstream from its file, which holds the
-    /// agent's `wake.sock` while the Instance sleeps.
+    /// The development Instance an app Route serves. Its upstream is set to the agent's `wake.sock` during sleep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<u64>,
 }
@@ -133,6 +132,19 @@ impl Site {
     /// The Instance whose state (a sleeping swap, a live release) may change this site's upstream.
     pub fn instance(&self) -> Option<u64> {
         self.release.or(self.instance_id)
+    }
+
+    /// The development container's IPv4 address, for reserving it before an idle sleep.
+    pub fn dev_address(&self, id: u64) -> Option<&str> {
+        if self.instance_id != Some(id) {
+            return None;
+        }
+        let address = self
+            .upstream
+            .as_deref()?
+            .strip_prefix("http://")?
+            .strip_suffix(":8080")?;
+        address.parse::<std::net::Ipv4Addr>().ok().map(|_| address)
     }
 
     /// Refuses a site the node cannot serve as sent.

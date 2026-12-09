@@ -33,6 +33,18 @@ pub const RENEW: Duration = Duration::from_secs(15);
 #[derive(Clone, Default)]
 pub struct Streams(Arc<Mutex<HashMap<String, BTreeMap<String, Value>>>>);
 
+struct Viewer {
+    streams: Streams,
+    node: String,
+    id: String,
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.streams.remove(&self.node, &self.id);
+    }
+}
+
 impl Streams {
     fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, BTreeMap<String, Value>>) -> T) -> T {
         f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
@@ -124,21 +136,27 @@ pub async fn follow(
         &id,
         json!({"id": id, "lines": lines, "source": source}),
     );
-    let refused = |m: String| {
-        state.log_streams.remove(node, &id);
-        ApiError::new(StatusCode::BAD_GATEWAY, failed, m)
+    let viewer = Viewer {
+        streams: state.log_streams.clone(),
+        node: node.to_owned(),
+        id: id.clone(),
     };
     let out = apply(state, node)
         .await
-        .map_err(|error| refused(error.to_string()))?;
+        .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, failed, error.to_string()))?;
     if let Some(r) = out["refused"]
         .as_array()
         .and_then(|r| r.iter().find(|r| r["id"] == id.as_str()))
     {
-        return Err(refused(format!(
-            "the node refused the stream: {}",
-            r["reason"].as_str().unwrap_or("unknown")
-        )));
+        let reason = r["reason"].as_str().unwrap_or("unknown");
+        if let Some(detail) = reason.strip_prefix("process.target_inactive: ") {
+            return Err(ApiError::conflict("process.target_inactive", detail));
+        }
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            failed,
+            format!("the node refused the stream: {reason}"),
+        ));
     }
 
     let (tx, rx) = mpsc::channel::<Bytes>(64);
@@ -163,7 +181,7 @@ pub async fn follow(
                 () = tx.closed() => break,
             }
         }
-        relay.log_streams.remove(&node, &id);
+        drop(viewer);
         if let Err(err) = apply(&relay, &node).await {
             tracing::warn!(%err, %node, stream = %id, "log stream close failed");
         }

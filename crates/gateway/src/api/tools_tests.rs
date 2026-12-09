@@ -30,6 +30,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
     map.entry("apt".into()).or_default();
     state.node_states.record(
         NodeState {
+            instance_power: Default::default(),
             node: name.into(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),

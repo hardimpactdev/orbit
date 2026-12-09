@@ -59,6 +59,7 @@ impl SessionKey {
 
 /// Reads local role facts and checks the host firewall against its persisted mode.
 pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
+    let observed_at = chrono::Utc::now();
     let effective = s.effective();
     let s = &effective;
     let packages = super::packages::installed();
@@ -86,7 +87,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         .collect();
     NodeState {
         node: node.into(),
-        observed_at: chrono::Utc::now(),
+        observed_at,
         roles,
         tools: tools(s, packages),
         settings: key.mark(&format!("{s:?}")),
@@ -99,7 +100,29 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
         apt_repositories: super::packages::apt_repositories(&s.prefix),
+        instance_power: match instance_power(s) {
+            Ok(power) => power,
+            Err(error) => {
+                tracing::warn!(%error, "read development Instance power");
+                BTreeMap::new()
+            }
+        },
     }
+}
+
+fn instance_power(s: &Settings) -> Result<BTreeMap<u64, orbit_proto::PowerState>, String> {
+    use orbit_proto::PowerState::{Asleep, Awake};
+    crate::caddy::block_on(async {
+        let held = crate::caddy::node(s).hold().await?;
+        let state = held.state();
+        Ok(state
+            .sites
+            .values()
+            .filter_map(|site| site.instance_id)
+            .map(|id| (id, Awake))
+            .chain(state.sleeping.keys().map(|&id| (id, Asleep)))
+            .collect())
+    })?
 }
 
 /// The Instance bridge's address, when the node has the bridge. A failed read reports none and is logged; the next
@@ -173,6 +196,7 @@ fn content(state: &NodeState) -> String {
         &state.apt_repositories,
         &state.role_settings,
         &state.firewall,
+        &state.instance_power,
     ))
     .expect("state serializes");
     check::hex(&Sha256::digest(body))

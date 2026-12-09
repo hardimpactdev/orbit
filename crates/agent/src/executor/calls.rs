@@ -4,10 +4,9 @@
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    ActivityReply, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables,
-    FirewallList, Handler, InstanceActivity, ProcessLogs, ProcessLogsReply, QueryRows,
-    ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames, ToolScan, ToolScanReply,
-    WebsocketHealth,
+    CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables, FirewallList,
+    Handler, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply,
+    SchemaTables, TableNames, ToolScan, ToolScanReply, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -30,14 +29,6 @@ impl Handler for Calls {
 
     fn firewall_list(&self, _: FirewallList) -> Result<orbit_proto::firewall::Report, String> {
         redacted(firewall::list(&self.0))
-    }
-
-    fn instance_activity(&self, call: InstanceActivity) -> Result<ActivityReply, String> {
-        if call.instance_ids.len() > 1000 {
-            return Err("validation.failed: instance_ids holds at most 1,000 ids".into());
-        }
-        let caddy = crate::caddy::node(&self.0.roles);
-        crate::caddy::block_on(crate::caddy::metrics::read(caddy, &call.instance_ids))?
     }
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String> {

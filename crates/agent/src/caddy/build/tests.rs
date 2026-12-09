@@ -10,7 +10,6 @@ fn base(http_port: u16, https_port: u16) -> Base {
         storage: "/var/lib/orbit/caddy".into(),
         http_port,
         https_port,
-        upstreams: "/var/lib/orbit/caddy/upstreams".into(),
         production: "/var/lib/orbit/production".into(),
         authority: None,
     }
@@ -201,49 +200,34 @@ fn the_merge_keeps_a_sleeping_swap_and_a_live_release() {
             .unwrap()
             .clone()
     };
-    // An Instance's address stays out of the configuration: Caddy reads it from the site's or the Instance's file.
-    assert_eq!(
-        dials(&by_id("route-1")),
-        vec!["{file./var/lib/orbit/caddy/upstreams/route-1}"]
-    );
+    assert_eq!(dials(&by_id("route-1")), vec!["unix//run/orbit/wake.sock"]);
     assert_eq!(
         dials(&by_id("route-2")),
         vec!["{file./var/lib/orbit/production/12/upstream}"]
     );
     assert_eq!(dials(&by_id("route-4")), vec!["10.0.9.9:80"]);
-    for address in ["10.0.4.2", "10.0.3.7", "wake.sock"] {
-        assert!(!config_json.to_string().contains(address), "{address}");
-    }
-    // So a sleep changes no configuration: only the site's file.
     let mut st_awake = st.clone();
     st_awake.sleeping.clear();
-    assert_eq!(config(&b, &st_awake), config(&b, &st));
+    let awake_config = config(&b, &st_awake);
+    assert_eq!(
+        without_handlers(&config(&b, &st), &[1]),
+        without_handlers(&awake_config, &[1]),
+    );
+    assert_ne!(awake_config, config(&b, &st));
     assert_ne!(
         awake,
         config(&b, &st),
         "the first release adds its file dial"
     );
-    // Before its first release a production site answers 503.
     let unreleased = &by_id("route-3")["handle"][0]["routes"][0]["handle"][0];
     assert_eq!(unreleased["handler"], "static_response");
     assert_eq!(unreleased["status_code"], 503);
-    // The files hold the merge: the sleeping swap first, then the live release or the Gateway's URL.
     assert_eq!(
         upstream_files(&b, &st),
-        BTreeMap::from([
-            (
-                "/var/lib/orbit/caddy/upstreams/route-1".to_owned(),
-                "unix//run/orbit/wake.sock".to_owned()
-            ),
-            (
-                "/var/lib/orbit/production/12/upstream".to_owned(),
-                "10.0.4.2:8080".to_owned()
-            ),
-        ])
-    );
-    assert_eq!(
-        upstream_files(&b, &st_awake)["/var/lib/orbit/caddy/upstreams/route-1"],
-        "10.0.3.7:8080"
+        BTreeMap::from([(
+            "/var/lib/orbit/production/12/upstream".to_owned(),
+            "10.0.4.2:8080".to_owned(),
+        )])
     );
 }
 
@@ -265,10 +249,7 @@ fn caddy_counts_requests_per_host_and_writes_no_access_log() {
     let inner = &server["routes"][0]["handle"][0]["routes"];
     assert_eq!(inner.as_array().unwrap().len(), 1);
     assert!(inner[0]["match"].is_null());
-    assert_eq!(
-        dials(inner),
-        vec!["{file./var/lib/orbit/caddy/upstreams/route-4}"]
-    );
+    assert_eq!(dials(inner), vec!["10.0.3.7:8080"]);
 }
 
 #[test]

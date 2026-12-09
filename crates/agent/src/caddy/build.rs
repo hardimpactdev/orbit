@@ -2,13 +2,9 @@
 //! Gateway's sites, merged with what only the agent knows (each production Instance's live release, each sleeping
 //! Instance's swapped upstream), the websocket role's servers and the certificate authority of private sites.
 //!
-//! An Instance's upstream address never enters the configuration. A development Instance's site dials
-//! `{file.<upstreams>/route-<id>}` and a production Instance's site dials `{file.<production>/<id>/upstream}`; Caddy
-//! reads the file on each request. The merge rule decides what the file holds ([`upstream_file`]): the sleeping
-//! Instance's swapped upstream (the agent's `wake.sock`), else the live release or the URL the Gateway sent. So a sleep,
-//! a wake and a release switch replace one file and need no reload, and no request is dropped: every reload of Caddy
-//! 2.11 closes connections the old servers accepted but had not read yet. A full load from the Gateway only replaces
-//! the sites, so it never undoes a sleeping swap or a release switch.
+//! A development site dials its container or the agent's `wake.sock` while it sleeps. A production site reads its
+//! live release from `{file.<production>/<id>/upstream}`. A full load from the Gateway only replaces the sites,
+//! preserving sleeping swaps and live releases.
 //!
 //! Caddy counts each host's requests (`metrics.per_host`), which date an Instance's last visit ([`super::metrics`]).
 
@@ -45,7 +41,6 @@ pub struct Base {
     pub http_port: u16,
     pub https_port: u16,
     /// The folder of the development sites' upstream files; `route-<id>` holds the address site `id` proxies to.
-    pub upstreams: String,
     /// The folder of the production Instances' files; `<id>/upstream` holds the live release's address.
     pub production: String,
     /// The Fleet Root CA and the node's intermediate, as files Caddy reads. Without them Caddy makes its own
@@ -260,20 +255,10 @@ fn host(domain: &str) -> Matcher {
     }
 }
 
-/// The file that holds development site `site_id`'s upstream address, which Caddy reads on each request.
-pub fn site_file(base: &Base, site_id: i64) -> String {
-    format!("{}/route-{site_id}", base.upstreams)
-}
-
-/// Whether `site` proxies to a development Instance: its upstream address lives in [`site_file`].
-pub fn follows_file(site: &Site) -> bool {
-    site.instance_id.is_some() && site.release.is_none() && site.upstream.is_some()
-}
-
-/// What Caddy dials for `site`: a file placeholder for an Instance's site, the Gateway's URL for any other.
+/// What Caddy dials for `site`: a production release's upstream file, a local wake socket, or the site's own URL.
 pub fn upstream(base: &Base, state: &State, site: &Site) -> Option<Dial> {
-    if follows_file(site) {
-        return Some(Dial::http(format!("{{file.{}}}", site_file(base, site.id))));
+    if let Some(swap) = site.instance_id.and_then(|id| state.sleeping.get(&id)) {
+        return Some(swap.clone());
     }
     match (site.release, &site.upstream) {
         (Some(id), _) => state
@@ -285,8 +270,7 @@ pub fn upstream(base: &Base, state: &State, site: &Site) -> Option<Dial> {
     }
 }
 
-/// The file and the address it holds for each site whose upstream Caddy reads from a file, after the merge rule: a
-/// sleeping Instance's swapped upstream, else the site's own (the Gateway's URL, or the live release).
+/// The upstream files Caddy reads for production releases.
 pub fn upstream_files(base: &Base, state: &State) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
     for site in state.sites.values() {
@@ -299,19 +283,9 @@ pub fn upstream_files(base: &Base, state: &State) -> BTreeMap<String, String> {
 
 /// The upstream file of one site and what it holds, when Caddy reads the site's upstream from a file.
 pub fn upstream_file(base: &Base, state: &State, site: &Site) -> Option<(String, String)> {
-    let swapped = site.instance().and_then(|id| state.sleeping.get(&id));
-    if follows_file(site) {
-        let own = site
-            .upstream
-            .as_deref()
-            .and_then(|u| Dial::from_url(u).ok())?;
-        let dial = swapped.unwrap_or(&own);
-        return Some((site_file(base, site.id), dial.address.clone()));
-    }
     let id = site.release?;
     let live = state.releases.get(&id)?;
-    let dial = swapped.unwrap_or(live);
-    Some((release_file(base, id), dial.address.clone()))
+    Some((release_file(base, id), live.address.clone()))
 }
 
 /// The routes inside a site's subroute: the application (a proxy, or a 503 before a first release). A development

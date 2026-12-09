@@ -3,16 +3,22 @@
 //! environment actions rewrite shared per-Instance state; so they run one after the other on the same Instance. The Gateway already holds the second
 //! request until the first Operation ends; this lock is the agent's own defence.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use orbit_proto::action;
 use serde_json::Value;
 
 /// The Instances an order holds now.
 struct Held {
-    ids: Mutex<HashSet<u64>>,
+    ids: Mutex<HashMap<u64, Activity>>,
     freed: Condvar,
+}
+
+enum Activity {
+    Held,
+    Finished(Instant),
 }
 
 static HELD: LazyLock<Held> = LazyLock::new(|| Held {
@@ -66,11 +72,25 @@ pub struct Guard(u64);
 /// Waits until no other order holds Instance `id`, then holds it.
 pub fn hold(id: u64) -> Guard {
     let mut ids = HELD.ids.lock().unwrap_or_else(PoisonError::into_inner);
-    while ids.contains(&id) {
+    while matches!(ids.get(&id), Some(Activity::Held)) {
         ids = HELD.freed.wait(ids).unwrap_or_else(PoisonError::into_inner);
     }
-    ids.insert(id);
+    ids.insert(id, Activity::Held);
     Guard(id)
+}
+
+/// Holds an idle Instance only if no action has started or finished in its idle window.
+pub fn try_hold_idle(id: u64, idle: Duration) -> Option<Guard> {
+    let mut ids = HELD.ids.lock().unwrap_or_else(PoisonError::into_inner);
+    ids.retain(|_, activity| match activity {
+        Activity::Held => true,
+        Activity::Finished(at) => at.elapsed() < idle,
+    });
+    if ids.contains_key(&id) {
+        return None;
+    }
+    ids.insert(id, Activity::Held);
+    Some(Guard(id))
 }
 
 impl Drop for Guard {
@@ -78,7 +98,7 @@ impl Drop for Guard {
         HELD.ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.0);
+            .insert(self.0, Activity::Finished(Instant::now()));
         HELD.freed.notify_all();
     }
 }
@@ -132,6 +152,17 @@ mod tests {
             None
         );
         assert_eq!(instance_of(action::INSTANCE_LOGS, &i), None);
+    }
+
+    #[test]
+    fn a_busy_or_recent_instance_cannot_be_held_for_idle_sleep() {
+        let id = 900_003;
+        let idle = Duration::from_secs(3600);
+        let order = hold(id);
+        assert!(try_hold_idle(id, idle).is_none());
+        drop(order);
+        assert!(try_hold_idle(id, idle).is_none());
+        assert!(try_hold_idle(900_004, idle).is_some());
     }
 
     #[test]

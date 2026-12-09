@@ -457,6 +457,14 @@ impl Follower {
             }
         }
         let at = stored_at(&entry, Utc::now());
+        if !observed.instance_power.is_empty() {
+            let state = self.state.clone();
+            let report = observed.clone();
+            // An observed wake can wait for Conn revocations. Do not block the presence watch.
+            laravel::task::spawn(
+                async move { crate::power_notices::reconcile(&state, &report).await },
+            );
+        }
         self.state.node_states.record(observed, at);
     }
 

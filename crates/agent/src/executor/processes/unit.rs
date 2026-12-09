@@ -313,8 +313,8 @@ pub trait Programs {
         status(node, process_id, unit)
     }
 
-    /// The command that starts `journalctl`; the read adds its own arguments.
-    fn journalctl(&self) -> Command;
+    /// Reads the unit journal at this placement within the entry, byte and time limits.
+    fn read_journal(&self, unit: &str, lines: usize, max_bytes: usize) -> std::io::Result<Vec<u8>>;
 }
 
 pub struct Converged {
@@ -375,10 +375,10 @@ impl Programs for System {
         }
     }
 
-    fn journalctl(&self) -> Command {
+    fn read_journal(&self, unit: &str, lines: usize, max_bytes: usize) -> std::io::Result<Vec<u8>> {
         let mut command = Command::new(super::journal::JOURNALCTL);
         command.env_clear();
-        command
+        super::journal::read_newest_with(command, unit, lines, max_bytes)
     }
 }
 

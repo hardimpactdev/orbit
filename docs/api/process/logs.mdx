@@ -9,7 +9,7 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 
 ## Behavior
 
-- **Query parameters**: `lines`, 1 to 1000 (default 100): how many journal entries to read. `follow=true` keeps the response open and streams new entries, as [`instance:logs`](/api/instance/logs#following) describes; it reads a Process on the node itself (`409 process.target_unsupported` for an Instance's Process). A docker Process's lines come from its container.
+- **Query parameters**: `lines`, 1 to 1000 (default 100): how many journal entries to read. `follow=true` keeps the response open and streams new entries, as [`instance:logs`](/api/instance/logs#following) describes. It follows node and Instance journals and streams Docker output.
 - **Execution**:
   1. The Gateway validates `process` and `lines`, looks up the Process, checks that its owning Instance (if any) is awake (`409 process.target_inactive`, or `409 process.target_unavailable` for a production Instance before its first release), and checks that its node is online (`503 node.unavailable` if offline or missing).
   2. It sends a sealed `process.logs` call to the node's agent as a NATS request on `orbit.agent.{node}.rpc` and waits up to 30 seconds for the answer; nothing is stored. For an Instance's Process, the call carries its `instance_id` so the agent reads the journal inside the Instance's container.
@@ -24,8 +24,7 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`.
 - Replaced direct SSH journal reads with a sealed `process.logs` NATS request on `orbit.agent.{node}.rpc` for both `systemd` (node or Instance container) and `docker` (node).
-- Replaced Orbit's `--follow` Reverb viewer-lease flow and log-stream endpoints with direct HTTP NDJSON streaming via `follow=true` on this endpoint (for node `systemd` and `docker` Processes).
-- Kept `follow=true` for Instance container Processes in the chart as not built yet (currently refuses with `409 process.target_unsupported`).
+- Replaced Orbit's `--follow` Reverb viewer-lease flow and log-stream endpoints with direct HTTP NDJSON streaming via `follow=true` on this endpoint.
 </Accordion>
 
 ## Error codes
@@ -34,7 +33,6 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Process has this ID. |
-| `409` | `process.target_unsupported` | `follow=true` on an Instance's Process. |
 | `409` | `process.target_unavailable` | The Process belongs to a production Instance that has no release yet; its logs exist once the first release installs it. |
 | `409` | `process.target_inactive` | The owning Instance is asleep, or its container is not running on the node. A `failed` Instance still shows its logs. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `lines` is outside 1 to 1000, or the path is invalid (per-field messages in `error.details`). |

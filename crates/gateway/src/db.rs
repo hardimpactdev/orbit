@@ -687,24 +687,6 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     realtime::created(Record::Operation(op.id)).await
 }
 
-/// When the newest finished Operation of Instance `instance_id` other than a `kind_except` ended: the idle check counts
-/// it as the Instance's activity.
-pub async fn last_instance_operation(
-    instance_id: i64,
-    kind_except: &str,
-) -> Result<Option<DateTime<Utc>>> {
-    let row = sql("SELECT MAX(finished_at) FROM operations
-         WHERE json_extract(params, '$.instance_id') = ?1 AND kind != ?2 AND finished_at IS NOT NULL")?
-    .bind(instance_id)
-    .bind(kind_except)
-    .select_one()
-    .await?;
-    match row {
-        Some(r) => opt_time(&r, 0),
-        None => Ok(None),
-    }
-}
-
 /// Records an Operation's outcome and forgets its steps ([`put_operation_step`]).
 pub async fn finish_operation(op: &Operation) -> Result<()> {
     crate::db::transaction(async |_| finish_operation_in_tx(op).await).await

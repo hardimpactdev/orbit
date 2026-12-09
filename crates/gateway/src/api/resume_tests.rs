@@ -357,6 +357,7 @@ async fn report(state: &TestState, installed: &[&str]) {
     };
     state.node_states.record(
         NodeState {
+            instance_power: Default::default(),
             node: "n".into(),
             observed_at: Utc::now(),
             roles: ["app-dev", "database", "websocket", "vpn"]

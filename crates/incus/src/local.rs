@@ -10,7 +10,9 @@
 //! A websocket's secret never reaches an error detail.
 
 use std::io::{self, BufRead, ErrorKind, Read};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use serde::{de::DeserializeOwned, Serialize};
@@ -46,6 +48,62 @@ pub struct LocalCommand<'a> {
 }
 
 type ReadOutput = Box<dyn FnOnce(&mut dyn BufRead) -> io::Result<Vec<u8>> + Send>;
+
+/// Cancels a streaming exec, including one blocked waiting for output.
+#[derive(Debug, Default)]
+pub struct OutputCancel(Mutex<OutputState>);
+
+#[derive(Debug, Default)]
+struct OutputState {
+    cancelled: bool,
+    socket: Option<UnixStream>,
+}
+
+impl OutputCancel {
+    /// Interrupts the reader. Its owner then kills the exec over the control socket.
+    pub fn cancel(&self) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.cancelled = true;
+        if let Some(socket) = state.socket.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn attach(&self, socket: &UnixStream) -> io::Result<()> {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.cancelled {
+            return Err(io::Error::other("exec was cancelled"));
+        }
+        state.socket = Some(socket.try_clone()?);
+        Ok(())
+    }
+}
+
+struct StopExec<'a> {
+    control: &'a mut WebSocket<UnixStream>,
+    stderr: UnixStream,
+}
+
+impl Drop for StopExec<'_> {
+    fn drop(&mut self) {
+        kill(self.control);
+        let _ = self.stderr.shutdown(Shutdown::Both);
+    }
+}
+
+struct Connected {
+    operation: String,
+    control: WebSocket<UnixStream>,
+    stdin: WebSocket<UnixStream>,
+    stdout: WebSocket<UnixStream>,
+    stderr: WebSocket<UnixStream>,
+}
 
 impl Default for Local {
     fn default() -> Self {
@@ -210,6 +268,134 @@ impl Local {
         deadline: Instant,
         read_stdout: Option<ReadOutput>,
     ) -> Result<Executed, Failure> {
+        let Connected {
+            operation,
+            mut control,
+            stdin,
+            stdout,
+            stderr,
+        } = self.connect_exec(project, name, command, deadline)?;
+        let max = command.max_output;
+        // Each reader reports once; the first failure kills the command at once, and a reader still blocked ends by the deadline.
+        let (sender, results) = std::sync::mpsc::channel();
+        let stdout_sender = sender.clone();
+        std::thread::spawn(move || {
+            let _ = stdout_sender.send((1, read_output(stdout, max, deadline, read_stdout)));
+        });
+        std::thread::spawn(move || {
+            let _ = sender.send((2, read_output(stderr, max, deadline, None)));
+        });
+        if let Err(failure) = feed(stdin, command.stdin, deadline) {
+            kill(&mut control);
+            return Err(failure);
+        }
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        for _ in 0..2 {
+            match results.recv() {
+                Ok((1, Ok((bytes, false)))) => {
+                    kill(&mut control);
+                    return Ok(Executed {
+                        code: 0,
+                        stdout: bytes,
+                        stderr,
+                    });
+                }
+                Ok((1, Ok((bytes, true)))) => stdout = bytes,
+                Ok((_, Ok((bytes, _)))) => stderr = bytes,
+                Ok((_, Err(failure))) => {
+                    kill(&mut control);
+                    return Err(failure);
+                }
+                Err(_) => {
+                    kill(&mut control);
+                    return Err(Failure::new(
+                        API_FAILED,
+                        "an output reader ended without an answer",
+                    ));
+                }
+            }
+        }
+        let finished = self.server.until(deadline).finished(&operation);
+        let _ = control.close(None);
+        let _ = control.flush();
+        let code = finished?["metadata"]["return"]
+            .as_i64()
+            .ok_or_else(|| Failure::new(API_FAILED, format!("{operation}: no return code")))?;
+        Ok(Executed {
+            code,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Reads an exec's stdout as it arrives. Commands are stopped when the consumer returns.
+    /// Stderr is discarded and neither stream is recorded by Incus.
+    ///
+    /// # Errors
+    /// Returns an error when the command cannot connect or its output cannot be read.
+    pub fn exec_stdout<T>(
+        &self,
+        project: &str,
+        name: &str,
+        command: &LocalCommand<'_>,
+        deadline: Instant,
+        cancel: Option<&OutputCancel>,
+        read: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+    ) -> Result<T, Failure> {
+        let Connected {
+            mut control,
+            stdin,
+            stdout,
+            stderr,
+            ..
+        } = self.connect_exec(project, name, command, deadline)?;
+        let setup = (|| {
+            feed(stdin, command.stdin, deadline)?;
+            if let Some(cancel) = cancel {
+                cancel
+                    .attach(stdout.get_ref())
+                    .map_err(|error| output_error(&error))?;
+                for socket in [&stdout, &stderr] {
+                    socket
+                        .get_ref()
+                        .set_read_timeout(None)
+                        .map_err(|error| output_error(&error))?;
+                }
+            }
+            stderr
+                .get_ref()
+                .try_clone()
+                .map_err(|error| output_error(&error))
+        })();
+        let discard = match setup {
+            Ok(discard) => discard,
+            Err(error) => {
+                kill(&mut control);
+                return Err(error);
+            }
+        };
+        std::thread::scope(|scope| {
+            // Drain stderr so it cannot block stdout. Do not retain potentially sensitive output.
+            let read_deadline = cancel.is_none().then_some(deadline);
+            let mut reader = Output::new(stdout, read_deadline);
+            let _stop = StopExec {
+                control: &mut control,
+                stderr: discard,
+            };
+            scope.spawn(move || {
+                let _ = io::copy(&mut Output::new(stderr, read_deadline), &mut io::sink());
+            });
+            read(&mut reader).map_err(|error| output_error(&error))
+        })
+    }
+
+    fn connect_exec(
+        &self,
+        project: &str,
+        name: &str,
+        command: &LocalCommand<'_>,
+        deadline: Instant,
+    ) -> Result<Connected, Failure> {
         names(project, name)?;
         if command.argv.is_empty() || command.cwd.is_empty() {
             return Err(Failure::new("incus.input_invalid", "argv or cwd"));
@@ -273,54 +459,10 @@ impl Local {
                 return Err(failure);
             }
         };
-        let max = command.max_output;
-        // Each reader reports once; the first failure kills the command at once, and a reader still blocked ends by the deadline.
-        let (sender, results) = std::sync::mpsc::channel();
-        let stdout_sender = sender.clone();
-        std::thread::spawn(move || {
-            let _ = stdout_sender.send((1, read_output(stdout, max, deadline, read_stdout)));
-        });
-        std::thread::spawn(move || {
-            let _ = sender.send((2, read_output(stderr, max, deadline, None)));
-        });
-        if let Err(failure) = feed(stdin, command.stdin, deadline) {
-            kill(&mut control);
-            return Err(failure);
-        }
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        for _ in 0..2 {
-            match results.recv() {
-                Ok((1, Ok((bytes, false)))) => {
-                    kill(&mut control);
-                    return Ok(Executed {
-                        code: 0,
-                        stdout: bytes,
-                        stderr,
-                    });
-                }
-                Ok((1, Ok((bytes, true)))) => stdout = bytes,
-                Ok((_, Ok((bytes, _)))) => stderr = bytes,
-                Ok((_, Err(failure))) => {
-                    kill(&mut control);
-                    return Err(failure);
-                }
-                Err(_) => {
-                    kill(&mut control);
-                    return Err(Failure::new(
-                        API_FAILED,
-                        "an output reader ended without an answer",
-                    ));
-                }
-            }
-        }
-        let finished = server.finished(&operation);
-        let _ = control.close(None);
-        let _ = control.flush();
-        let code = finished?["metadata"]["return"]
-            .as_i64()
-            .ok_or_else(|| Failure::new(API_FAILED, format!("{operation}: no return code")))?;
-        Ok(Executed {
-            code,
+        Ok(Connected {
+            operation,
+            control,
+            stdin,
             stdout,
             stderr,
         })
@@ -405,9 +547,20 @@ fn scrub(text: &str, secret: &str) -> String {
 /// A buffered view of the binary messages in one exec websocket.
 struct Output {
     socket: WebSocket<UnixStream>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     chunk: io::Cursor<tungstenite::Bytes>,
     eof: bool,
+}
+
+impl Output {
+    fn new(socket: WebSocket<UnixStream>, deadline: Option<Instant>) -> Self {
+        Self {
+            socket,
+            deadline,
+            chunk: io::Cursor::default(),
+            eof: false,
+        }
+    }
 }
 
 impl Read for Output {
@@ -424,12 +577,13 @@ impl Read for Output {
 impl BufRead for Output {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         while !self.eof && self.chunk.fill_buf()?.is_empty() {
-            let left = self
-                .deadline
-                .checked_duration_since(Instant::now())
-                .filter(|left| !left.is_zero())
-                .ok_or(ErrorKind::TimedOut)?;
-            self.socket.get_mut().set_read_timeout(Some(left))?;
+            if let Some(deadline) = self.deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::from(ErrorKind::TimedOut));
+                }
+                self.socket.get_ref().set_read_timeout(Some(left))?;
+            }
             match self.socket.read() {
                 Ok(Message::Binary(data)) => self.chunk = io::Cursor::new(data),
                 Ok(Message::Text(_) | Message::Close(_))
@@ -459,12 +613,7 @@ fn read_output(
     deadline: Instant,
     read: Option<ReadOutput>,
 ) -> Result<(Vec<u8>, bool), Failure> {
-    let mut output = Output {
-        socket,
-        deadline,
-        chunk: io::Cursor::default(),
-        eof: false,
-    };
+    let mut output = Output::new(socket, Some(deadline));
     let bytes = if let Some(read) = read {
         read(&mut output)
     } else {
@@ -476,13 +625,7 @@ fn read_output(
             .read_to_end(&mut bytes)
             .map(|_| bytes)
     }
-    .map_err(|error| {
-        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-            Failure::new(TIMEOUT, "the command still ran at the deadline")
-        } else {
-            Failure::new(API_FAILED, format!("an output websocket: {error}"))
-        }
-    })?;
+    .map_err(|error| output_error(&error))?;
     if bytes.len() > max {
         return Err(Failure::new(
             API_FAILED,
@@ -494,6 +637,14 @@ fn read_output(
         let _ = output.socket.flush();
     }
     Ok((bytes, output.eof))
+}
+
+fn output_error(error: &io::Error) -> Failure {
+    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+        Failure::new(TIMEOUT, "the command still ran at the deadline")
+    } else {
+        Failure::new(API_FAILED, format!("an output websocket: {error}"))
+    }
 }
 
 /// Sends standard input, then the end-of-input barrier, and closes its websocket.

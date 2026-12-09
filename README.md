@@ -56,10 +56,10 @@ Configuration comes from environment variables:
 | `ORBIT_DB` | Gateway | `orbit.db` |
 | `ORBIT_LISTEN` | Gateway | `127.0.0.1:8080` |
 | `ORBIT_NODE_ADD_TIMEOUT_SECS` | Gateway | `600` |
-| `ORBIT_HIBERNATION_CONTAINER_SLEEP` | Gateway | `false`; `true` lets idle development Instances sleep by themselves |
-| `ORBIT_HIBERNATION_IDLE_SECONDS` | Gateway | `3600`; how long a development Instance is idle before it sleeps |
-| `ORBIT_HIBERNATION_SWEEP_SECONDS` | Gateway | `600` (at least `60`); how often the Gateway checks for idle Instances |
-| `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` | Gateway | Comma-separated Instance IDs that never sleep by themselves |
+| `ORBIT_HIBERNATION_CONTAINER_SLEEP` | agent | `false`; `true` lets idle development Instances sleep by themselves |
+| `ORBIT_HIBERNATION_IDLE_SECONDS` | agent | `3600`; how long a development Instance is idle before it sleeps |
+| `ORBIT_HIBERNATION_SWEEP_SECONDS` | agent | `600` (at least `60`); how often the agent checks for idle Instances |
+| `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` | agent | Comma-separated Instance IDs that never sleep by themselves |
 | `ORBIT_NAME_PREFIX` | Gateway, agent | `orbit` |
 | `ORBIT_AGENT_NATS_URL` | Gateway (written into each node's agent config) | `ORBIT_NATS_URL` |
 | `ORBIT_SSH_KEY_DIR` | Gateway | `/etc/<ORBIT_NAME_PREFIX>/ssh` |

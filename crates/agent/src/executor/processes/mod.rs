@@ -561,17 +561,13 @@ fn logs<P: Programs, F: Files>(
     node: &mut Node<P, F>,
     input: &ProcessLogs,
 ) -> Result<ProcessLogsReply, ProcessError> {
-    let unit = unit_name(&node.prefix, input.process_id, &input.name)?;
     if !(1..=MAX_LOG_LINES).contains(&input.lines) {
         return Err(invalid("the line count is 1 to 1,000"));
     }
-    if !node.owns_unit(input.process_id, &unit, "logs", logs_failed)? {
-        return Err(ProcessError::NotFound {
-            step: "logs".into(),
-        });
-    }
-    let command = node.programs.journalctl();
-    let bytes = journal::read_newest_with(command, &unit, input.lines as usize, MAX_LOG_BYTES)
+    let unit = owned_unit(node, input.process_id, &input.name)?;
+    let bytes = node
+        .programs
+        .read_journal(&unit, input.lines as usize, MAX_LOG_BYTES)
         .map_err(|e| logs_failed("logs".into(), Output::io(&e)))?;
     Ok(ProcessLogsReply {
         output: String::from_utf8_lossy(&bytes).into_owned(),
@@ -581,17 +577,45 @@ fn logs<P: Programs, F: Files>(
 
 /// The journal unit of Process `process_id` named `name`, when this node has it and it carries the Process's marker:
 /// the one unit a live stream of the Process may follow.
-pub fn owned_unit(ctx: &Context, process_id: u64, name: &str) -> Result<String, String> {
-    let mut node = node_with(ctx, System, Local);
-    let unit = unit_name(&node.prefix, process_id, name).map_err(|e| e.to_string())?;
-    if !node
-        .owns_unit(process_id, &unit, "logs", logs_failed)
-        .map_err(|e| e.to_string())?
-    {
+pub fn owned_journal(
+    ctx: &Context,
+    process_id: u64,
+    name: &str,
+    instance_id: Option<u64>,
+    production: bool,
+) -> Result<(String, Option<super::logs::journal::Guest>), String> {
+    let resolve = || -> Result<_, ActionError> {
+        let at = Where::of(instance_id, production)?;
+        match at {
+            Where::Node => {
+                let mut node = node_with(ctx, System, Local);
+                Ok((owned_unit(&mut node, process_id, name)?, None))
+            }
+            Where::Instance(id) => {
+                let mut node = in_container(ctx, id)?;
+                let unit = owned_unit(&mut node, process_id, name)?;
+                Ok((unit, Some(node.programs.journal())))
+            }
+            Where::Release(id) => {
+                let (mut node, _live) = in_release(ctx, id)?;
+                let unit = owned_unit(&mut node, process_id, name)?;
+                Ok((unit, Some(node.programs.journal())))
+            }
+        }
+    };
+    resolve().map_err(|error| error.to_string())
+}
+
+fn owned_unit<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
+    process_id: u64,
+    name: &str,
+) -> Result<String, ProcessError> {
+    let unit = unit_name(&node.prefix, process_id, name)?;
+    if !node.owns_unit(process_id, &unit, "logs", logs_failed)? {
         return Err(ProcessError::NotFound {
             step: "logs".into(),
-        }
-        .to_string());
+        });
     }
     Ok(unit)
 }
@@ -852,8 +876,8 @@ mod tests {
             }
         }
 
-        fn journalctl(&self) -> std::process::Command {
-            std::process::Command::new("/bin/false")
+        fn read_journal(&self, _: &str, _: usize, _: usize) -> std::io::Result<Vec<u8>> {
+            Ok(Vec::new())
         }
     }
 

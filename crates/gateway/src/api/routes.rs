@@ -896,7 +896,8 @@ impl PublishedRoute {
         if self.set_instance_domain || i.domain.is_none() {
             i.domain = Some(self.route.domain.clone());
         }
-        operations::processes::sync_dev_env(state, &i, "dev-env").await?;
+        let pending_url = (!awake).then_some(self.route.domain.as_str());
+        operations::processes::sync_dev_env(state, &i, "dev-env", pending_url).await?;
         Ok(awake)
     }
 
@@ -1108,7 +1109,7 @@ async fn restore_app_url(
         }
     }
     // A sleeping Instance also needs its saved dev env restored, for a local wake.
-    operations::processes::sync_dev_env(state, &i, "rollback-dev-env").await?;
+    operations::processes::sync_dev_env(state, &i, "rollback-dev-env", None).await?;
     Ok(())
 }
 

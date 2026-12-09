@@ -24,6 +24,16 @@ pub struct DevEnv {
     /// The Instance's dev-server Processes (`vite`, `vp-dev`): each one that runs restarts when the file changes.
     #[serde(default)]
     pub dev_servers: Vec<DevServer>,
+    /// Application whose .env also needs the canonical APP_URL from this Route change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_url: Option<AppUrl>,
+}
+
+/// A Route domain to apply to the application's .env.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUrl {
+    pub application: String,
+    pub domain: String,
 }
 
 /// A dev-server Process, by the id and name its unit is named from.
@@ -188,6 +198,7 @@ mod tests {
     fn env(domain: &str) -> DevEnv {
         DevEnv {
             domain: Some(domain.into()),
+            app_url: None,
             dev_servers: vec![DevServer {
                 process_id: 9,
                 name: "vite".into(),

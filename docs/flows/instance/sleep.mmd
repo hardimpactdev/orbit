@@ -7,7 +7,7 @@ sequenceDiagram
   %% deviation: Whole-action instance.sleep over NATS JetStream orders and receipts replaces signed executor attempts and explicit journal-read RPC — resent orders are answered from the agent's journal
   %% deviation: On instance.container_sleep_incomplete, the Gateway sends instance.wake so the container is not left unavailable
   %% deviation: The node points the Instance's Routes at its agent's wake.sock before the freeze instead of an asleep marker; no wake-handler check or Route render precedes the sleep
-  %% deviation: The idle sweep reads Caddy's per-host request counters through the agent (instance.activity call) once per sleep interval instead of access log times
+  %% deviation: The agent reads Caddy's per-host request counters on its admin socket once per sleep interval
   %% not built yet: Conn-triggered sleep
   %% not built yet: task liveness guard and last read of T3 threads before sleep
   %% not built yet: quiesce container systemd schedule timers before sleep
@@ -27,7 +27,7 @@ sequenceDiagram
   C->>GW: Request sleep<br/>POST /api/v1/instances/{instance}/sleep
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/sleep` and optional `Idempotency-Key` header
-  %%> - the Gateway's idle check starts the same Operation for an Instance idle for a whole window (`ORBIT_HIBERNATION_*`)
+  %%> - the agent runs the same sleep locally for an Instance idle for a whole window (`ORBIT_HIBERNATION_*`)
   %%> Not built yet:
   %%> - Conn callers
   GW->>DB: Check access and state<br/>active · no lifecycle Operation
@@ -49,7 +49,7 @@ sequenceDiagram
     A->>I: Lock target · Routes to wake.sock<br/>freeze or stop · reclaim memory
     %%> What it does:
     %%> - first reserves the recorded `address` on the container's `eth0`, so a container that sleep stops boots at the same address (`instance.address_changed` when it reserves another)
-    %%> - points the Instance's Routes' upstream files at the agent's `wake.sock` (no Caddy reload; a freeze that fails with the container still running points them back), opens swap limits, freezes via Incus (or stops when memory does not fit in swap), records memory plan and reclaims into swap
+    %%> - patches each Route's upstream to the agent's `wake.sock` through Caddy's admin socket (a freeze that fails with the container still running points them back), opens swap limits, freezes via Incus (or stops when memory does not fit in swap), records memory plan and reclaims into swap
     I-->>A: Report state and counters
     A-->>GW: Journal and send receipt<br/>orbit.agent.{node}.receipts
     alt slept

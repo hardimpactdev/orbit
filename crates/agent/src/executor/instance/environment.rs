@@ -134,6 +134,28 @@ pub fn sync_environment(ctx: &Context, params: &Value) -> Result<Value, String> 
     sync_params(ctx, checked_params(params)?)
 }
 
+/// Updates the application .env for a Route domain staged while the Instance slept.
+pub(super) fn set_route_app_url(
+    ctx: &Context,
+    instance_id: u64,
+    application: &str,
+    domain: &str,
+) -> Result<(), String> {
+    let params = Params {
+        instance_id,
+        application: application.into(),
+        set: vec![Pair {
+            key: "APP_URL".into(),
+            value: format!("https://{domain}"),
+        }],
+        remove: Vec::new(),
+        replace: false,
+        websocket_generation: None,
+    };
+    check(&params)?;
+    sync_params(ctx, params).map(drop)
+}
+
 fn sync_params(ctx: &Context, p: Params) -> Result<Value, String> {
     let incus = Inner::node(None).map_err(|error| error.code)?;
     sync_container(&incus, &Local::default(), &ctx.roles, p)

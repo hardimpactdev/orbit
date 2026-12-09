@@ -698,6 +698,7 @@ fn a_visit_revokes_pending_conn_sessions_before_recording_the_instance_awake() {
                 let payload = serde_json::to_vec(&orbit_proto::PowerNotice {
                     instance_id: id.unsigned_abs(),
                     power: orbit_proto::PowerState::Awake,
+                    observed_at: Utc::now(),
                 })
                 .unwrap();
                 crate::power_notices::answer(&s, &subject, &payload).await

@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/instances/{instance}/rename"
 description: "Record an Instance's branch or replace its Route domain."
 ---
 
-Records the branch an Instance's checkout follows, or gives its own Route a new domain.
+Records the branch an Instance's checkout follows, or gives its own Route a new domain. The domain change updates the application's `APP_URL` and the container's `/etc/orbit/instance.env`. A sleeping Instance applies both on wake.
 
 ```sh
 curl -X POST -H "Content-Type: application/json" \

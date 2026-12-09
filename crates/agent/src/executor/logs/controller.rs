@@ -13,6 +13,7 @@ use super::{
         AgentBucket, LIST_UNAVAILABLE, LineSink, SOURCE_UNAVAILABLE, StreamQueue, agent_bucket,
     },
 };
+use futures::FutureExt as _;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -175,9 +176,8 @@ async fn publish(hub: Hub, client: async_nats::Client, subject: impl Fn(&str) ->
 
 /// Starts the reader of one stream.
 pub fn spawn_stream(spec: StreamSpec, queue: Arc<StreamQueue>) -> JoinHandle<()> {
-    let reader = {
-        let queue = Arc::clone(&queue);
-        tokio::spawn(async move {
+    tokio::spawn(async move {
+        let reader = async {
             let mut sink = LineSink::new(Arc::clone(&queue), spec.lines);
             let result = match spec.source {
                 Source::Laravel {
@@ -189,7 +189,11 @@ pub fn spawn_stream(spec: StreamSpec, queue: Arc<StreamQueue>) -> JoinHandle<()>
                     let tail = LaravelTail::new(&root, &application, forbidden).mounted(mount);
                     laravel::run(tail, &mut sink).await
                 }
-                Source::Journal { unit } => journal::run(unit, &mut sink).await,
+                Source::Journal { unit, guest: None } => journal::run(unit, &mut sink).await,
+                Source::Journal {
+                    unit,
+                    guest: Some(guest),
+                } => journal::run_guest(guest, unit, sink).await,
                 Source::Docker {
                     container,
                     process_id,
@@ -199,12 +203,12 @@ pub fn spawn_stream(spec: StreamSpec, queue: Arc<StreamQueue>) -> JoinHandle<()>
                 tracing::info!(stream = %spec.id, "log stream ended: {what} unavailable");
                 queue.end(SOURCE_UNAVAILABLE);
             }
-        })
-    };
-    // A reader that panics ends its stream instead of leaving it open without lines.
-    tokio::spawn(async move {
-        if let Err(err) = reader.await
-            && err.is_panic()
+        };
+        // Keep the reader in this task so aborting the controller's handle also stops the reader.
+        if std::panic::AssertUnwindSafe(reader)
+            .catch_unwind()
+            .await
+            .is_err()
         {
             tracing::warn!("log stream reader panicked");
             queue.end(SOURCE_UNAVAILABLE);
@@ -349,6 +353,7 @@ mod tests {
             id: id.repeat(32),
             lines: 10,
             source: Source::Journal {
+                guest: None,
                 unit: "orbit-process-1-a.service".into(),
             },
         }

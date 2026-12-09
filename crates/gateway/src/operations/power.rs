@@ -247,6 +247,7 @@ pub(crate) async fn follow_node(
     id: i64,
     node: &str,
     observed: PowerState,
+    observed_at: chrono::DateTime<Utc>,
 ) -> Result<(), String> {
     let _claim = state
         .locks
@@ -259,16 +260,15 @@ pub(crate) async fn follow_node(
         tracing::warn!(%node, instance = id, "a node that does not host the Instance reported its power");
         return Ok(());
     }
+    if i.is_production() || i.status != idb::status::ACTIVE || i.updated_at > observed_at {
+        return Ok(());
+    }
+    // A newer notice can confirm the stored power before an older notice reporting the opposite
+    // arrives. Advance the timestamp even when the value already agrees.
     match observed {
-        PowerState::Awake if i.power == power::AWAKE => {
-            super::conn::revoke_pending(state, &i).await
-        }
         PowerState::Awake => record_awake(state, &i).await,
-        PowerState::Asleep if i.power != power::ASLEEP => {
-            idb::set_power(id, power::ASLEEP, Utc::now())
-                .await
-                .map_err(db_err)
-        }
-        PowerState::Asleep => Ok(()),
+        PowerState::Asleep => idb::set_power(id, power::ASLEEP, Utc::now())
+            .await
+            .map_err(db_err),
     }
 }

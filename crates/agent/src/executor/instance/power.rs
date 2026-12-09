@@ -1,7 +1,7 @@
 //! `instance.sleep` and `instance.wake`: development Instance hibernation, and the same paths for the agent's own
 //! wake on a visit ([`crate::wake`]).
 //!
-//! A sleeping Instance keeps its Route. While it sleeps its sites' upstream file holds the agent's `wake.sock`
+//! A sleeping Instance keeps its Route. While it sleeps its sites' upstream is the agent's `wake.sock`
 //! ([`wake_socket`]), so Caddy sends a visit to the agent, which wakes the Instance on this node and proxies the visit.
 //! The work itself is [`orbit_power`]: freeze and swap, then a prefetched resume. Every step runs under the Instance's
 //! order hold ([`crate::executor::instance_lock`]) and its power lock, so a sleep, a wake and a swap never interleave.
@@ -66,7 +66,7 @@ fn locked<T>(power: &Power, id: &str, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Swaps Instance `instance_id`'s sites to `wake.sock` (`asleep`) or back to the container. Changes one file per site.
+/// Swaps Instance `instance_id`'s sites to `wake.sock` (`asleep`) or back to the container.
 fn swap(s: &Settings, instance_id: u64, asleep: bool) -> Result<(), String> {
     let dial = asleep.then(|| Dial::unix(&wake_socket(s)));
     caddy::block_on(caddy::node(s).swap_upstream(instance_id, dial))?.map(drop)
@@ -98,9 +98,23 @@ struct SleepParams {
 /// Params [`SleepParams`]. Answers the sleep receipt: `{sleep: "frozen"|"stopped", plan, reason, processes, ...}`.
 pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
     let p: SleepParams = parse(params)?;
+    sleep_instance(ctx, &p, false)
+}
+
+fn sleep_instance(
+    ctx: &Context,
+    p: &SleepParams,
+    idle: bool,
+) -> Result<Value, orbit_proto::ActionError> {
     let id = checked_id(p.instance_id)?;
     let power = power(&ctx.roles)?;
     locked(power, &id, || {
+        if idle && !power.target_running(&id) {
+            return Err(orbit_proto::ActionError::coded(
+                "instance.container_inactive",
+                "The development container is not running.",
+            ));
+        }
         if !power.target_exists(&id) {
             return Err(format!("container {} not found", container_name(p.instance_id)).into());
         }
@@ -114,6 +128,53 @@ pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::Action
             || swap(&ctx.roles, p.instance_id, false),
         )
     })
+}
+
+/// Sleeps a routed development Instance locally, if its route and idle eligibility still hold.
+pub fn sleep_idle(
+    ctx: &Context,
+    instance_id: u64,
+    idle: Duration,
+    ip: String,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let Some(_order) = crate::executor::instance_lock::try_hold_idle(instance_id, idle) else {
+        return Ok(None);
+    };
+    let still_routed = caddy::block_on(async {
+        let held = caddy::node(&ctx.roles).hold().await?;
+        Ok::<_, String>(
+            !held.state().sleeping.contains_key(&instance_id)
+                && held
+                    .state()
+                    .sites
+                    .values()
+                    .any(|site| site.dev_address(instance_id) == Some(ip.as_str())),
+        )
+    })??;
+    if !still_routed {
+        return Ok(None);
+    }
+    let params = SleepParams {
+        instance_id,
+        address: Some(ip),
+    };
+    match sleep_instance(ctx, &params, true) {
+        Ok(_) => Ok(Some(chrono::Utc::now())),
+        Err(error) if error.code() == "instance.container_inactive" => Ok(None),
+        Err(error) => {
+            if swapped(&ctx.roles, instance_id)? {
+                let wake = Wake {
+                    probe: WebProbe::Required,
+                    ..Wake::headless(Visitors::Release)
+                };
+                if let Err(restore) = wake_container(ctx, instance_id, wake) {
+                    tracing::warn!(instance_id, %error, %restore, "idle sleep failed and the Instance still needs a wake");
+                    return Ok(Some(chrono::Utc::now()));
+                }
+            }
+            Err(error.to_string())
+        }
+    }
 }
 
 /// The sleep's order: `to_wake` (visits go to `wake.sock`), then `freeze`. When the freeze fails and the container
@@ -232,10 +293,7 @@ fn wake_container(
     let project = project(&ctx.roles);
     let name = container_name(instance_id);
     let result = locked(power, &id, || {
-        let env = wake
-            .env
-            .cloned()
-            .or(pending::take(&ctx.roles, instance_id)?);
+        let env = wake_env(wake.env, pending::read(&ctx.roles, instance_id)?);
         let staged = super::environment::pending_websocket(&ctx.roles, instance_id)?;
         let websocket_env = match (wake.websocket_env, staged.as_ref()) {
             (Some(current), Some(staged))
@@ -296,14 +354,7 @@ fn wake_container(
             }
             if let Some(env) = &env {
                 // The file and the dev servers follow the domain before any visitor reaches the app.
-                super::dev_env::apply(
-                    &ctx.roles.prefix,
-                    &mut super::dev_env::Incus {
-                        project: &project,
-                        name: &name,
-                    },
-                    env,
-                )?;
+                apply_dev_env(ctx, instance_id, &project, &name, env)?;
             }
             if env.is_some() || websocket_env.is_some() {
                 resume(wake.probe)?;
@@ -312,6 +363,9 @@ fn wake_container(
         });
         match woke {
             Ok(woke) => {
+                if env.is_some() {
+                    pending::drop_kept(&ctx.roles, instance_id)?;
+                }
                 if wake.visitors == Visitors::Release {
                     swap(&ctx.roles, instance_id, false)?;
                 }
@@ -334,6 +388,36 @@ fn wake_container(
         tracing::warn!(instance_id, %error, "converge GitHub credentials after wake");
     }
     result
+}
+
+fn wake_env(current: Option<&DevEnv>, staged: Option<DevEnv>) -> Option<DevEnv> {
+    match (current, staged) {
+        (Some(current), Some(staged)) if current.domain == staged.domain => Some(DevEnv {
+            app_url: staged.app_url.or_else(|| current.app_url.clone()),
+            ..current.clone()
+        }),
+        (Some(current), _) => Some(current.clone()),
+        (None, staged) => staged,
+    }
+}
+
+fn apply_dev_env(
+    ctx: &Context,
+    instance_id: u64,
+    project: &str,
+    name: &str,
+    env: &DevEnv,
+) -> Result<Value, String> {
+    let result = super::dev_env::apply(
+        &ctx.roles.prefix,
+        &mut super::dev_env::Incus { project, name },
+        env,
+    )?;
+    if let Some(url) = &env.app_url {
+        super::dev_env::render(Some(&url.domain))?;
+        super::environment::set_route_app_url(ctx, instance_id, &url.application, &url.domain)?;
+    }
+    Ok(result)
 }
 
 /// How one wake runs.
@@ -429,13 +513,27 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// The agent's own wake on a visit to `wake.sock`, under Instance `instance_id`'s order hold, so it never runs beside an
 /// order of the Instance. Answers whether it woke the Instance: an Instance whose sites no longer point at
 /// `wake.sock` (another wake, or a transfer, came first) is left as it is.
-pub fn wake_on_visit(ctx: &Context, instance_id: u64) -> Result<bool, String> {
+pub fn wake_on_visit(
+    ctx: &Context,
+    instance_id: u64,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
     let _order = crate::executor::instance_lock::hold(instance_id);
-    if !swapped(&ctx.roles, instance_id)? {
-        return Ok(false);
+    let (sleeping, address) = caddy::block_on(async {
+        let held = caddy::node(&ctx.roles).hold().await?;
+        let state = held.state();
+        let address = state
+            .sites
+            .values()
+            .find_map(|site| site.dev_address(instance_id))
+            .map(str::to_owned);
+        Ok::<_, String>((state.sleeping.contains_key(&instance_id), address))
+    })??;
+    if !sleeping {
+        return Ok(None);
     }
     let wake = Wake {
         probe: WebProbe::Required,
+        pin: address.as_deref(),
         ..Wake::headless(Visitors::Release)
     };
     let (how, receipt) = wake_container(ctx, instance_id, wake)?;
@@ -446,7 +544,7 @@ pub fn wake_on_visit(ctx: &Context, instance_id: u64) -> Result<bool, String> {
         total_us = receipt.total_us,
         "woke a sleeping Instance on a visit"
     );
-    Ok(true)
+    Ok(Some(chrono::Utc::now()))
 }
 
 /// Writes the container's `instance.env` now, or, while the Instance sleeps, keeps it for its next wake: a frozen
@@ -460,14 +558,7 @@ pub fn dev_env(ctx: &Context, instance_id: u64, env: &DevEnv) -> Result<Value, S
             return Ok(json!({"pending": true}));
         }
         let (project, name) = (project(&ctx.roles), container_name(instance_id));
-        super::dev_env::apply(
-            &ctx.roles.prefix,
-            &mut super::dev_env::Incus {
-                project: &project,
-                name: &name,
-            },
-            env,
-        )
+        apply_dev_env(ctx, instance_id, &project, &name, env)
     })
 }
 
@@ -499,15 +590,14 @@ mod pending {
         .map_err(|e| format!("write {path}: {e}"))
     }
 
-    /// Takes Instance `id`'s kept `instance.env`, if any.
-    pub fn take(s: &Settings, id: u64) -> Result<Option<DevEnv>, String> {
+    /// Reads the staged change. A wake clears it only after it applies the files.
+    pub fn read(s: &Settings, id: u64) -> Result<Option<DevEnv>, String> {
         let path = path(s, id);
         let env = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("read {path}: {e}"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("read {path}: {e}")),
         };
-        drop_kept(s, id)?;
         Ok(Some(env))
     }
 
@@ -658,10 +748,11 @@ mod tests {
             state: dir.path().display().to_string(),
             ..crate::executor::tests::ctx().roles
         };
-        assert!(pending::take(&s, 4).unwrap().is_none());
+        assert!(pending::read(&s, 4).unwrap().is_none());
         let env = DevEnv {
             domain: Some("a.orbit".into()),
             dev_servers: Vec::new(),
+            app_url: None,
         };
         pending::keep(&s, 4, &env).unwrap();
         pending::keep(
@@ -673,13 +764,45 @@ mod tests {
             },
         )
         .unwrap();
-        // The newest file wins, once.
+        // The newest stage stays available until a successful wake clears it.
         assert_eq!(
-            pending::take(&s, 4).unwrap().unwrap().domain.as_deref(),
+            pending::read(&s, 4).unwrap().unwrap().domain.as_deref(),
             Some("b.orbit")
         );
-        assert!(pending::take(&s, 4).unwrap().is_none());
+        assert!(pending::read(&s, 4).unwrap().is_some());
         pending::drop_kept(&s, 4).unwrap();
+        assert!(pending::read(&s, 4).unwrap().is_none());
+    }
+
+    #[test]
+    fn explicit_and_local_wake_keep_the_app_url_staged_by_a_rename() {
+        let desired = DevEnv {
+            domain: Some("new.orbit".into()),
+            ..DevEnv::default()
+        };
+        let staged = DevEnv {
+            app_url: Some(super::super::dev_env::AppUrl {
+                application: "/srv/workspace".into(),
+                domain: "new.orbit".into(),
+            }),
+            ..desired.clone()
+        };
+        assert_eq!(
+            wake_env(None, Some(staged.clone()))
+                .unwrap()
+                .app_url
+                .as_ref()
+                .map(|url| url.application.as_str()),
+            Some("/srv/workspace")
+        );
+        assert_eq!(
+            wake_env(Some(&desired), Some(staged))
+                .unwrap()
+                .app_url
+                .as_ref()
+                .map(|url| url.application.as_str()),
+            Some("/srv/workspace")
+        );
     }
 
     #[test]

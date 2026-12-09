@@ -1145,18 +1145,14 @@ async fn logs(
     };
     let values = log_secrets(&p, instance.as_ref());
     if q.follow == Some(true) {
-        if p.instance_id.is_some() {
-            return Err(ApiError::conflict(
-                "process.target_unsupported",
-                "follow reads a unit on the node; an Instance's Process runs in its container",
-            ));
-        }
-        let kind = if p.runtime == "docker" {
-            "docker"
+        let source = if p.runtime == "docker" {
+            json!({"type": "docker", "process_id": p.id, "name": p.name})
         } else {
-            "process"
+            json!({
+                "type": "process", "process_id": p.id, "name": p.name,
+                "instance_id": p.instance_id, "production": at == jobs::Placement::Live,
+            })
         };
-        let source = json!({"type": kind, "process_id": p.id, "name": p.name});
         return crate::logs::follow(
             &state,
             &p.node,

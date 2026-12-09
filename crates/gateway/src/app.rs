@@ -304,14 +304,11 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
             });
             let notices = (*state).clone();
             laravel::task::spawn(async move {
-                // Without it a wake on a visit is recorded only by the next idle check; systemd restarts the Gateway.
                 if let Err(err) = crate::power_notices::run(notices).await {
                     tracing::error!(%err, "power notice listener ended");
                 }
                 std::process::exit(1);
             });
-            // The idle sleep of development containers: one read of each node per sleep interval.
-            laravel::task::spawn(operations::idle::run((*state).clone()));
             let progress = (*state).clone();
             laravel::task::spawn(async move {
                 // Phase reports only add detail; a lost listener loses no Operation.

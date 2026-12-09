@@ -68,7 +68,7 @@ mod power;
 mod rebind;
 mod rootfs;
 mod transfer;
-pub use power::{power_discard, power_forget, sleep, wake, wake_on_visit, wake_socket};
+pub use power::{power_discard, power_forget, sleep, sleep_idle, wake, wake_on_visit, wake_socket};
 pub use rootfs::log_root;
 pub use transfer::{transfer_export, transfer_import, transfer_publish_conn, transfer_restore};
 

@@ -31,8 +31,8 @@ pub const MAX_LINE_READ: usize = 2 * MAX_ENTRY_TEXT_BYTES;
 const READ_BUFFER: usize = 64 * 1024;
 
 /// The unit's newest `lines` entries, newest first, each cut by [`EntryCut`], and stopped after
-/// `max_bytes` bytes or [`READ_TIMEOUT`]. `command` starts `journalctl` (on the node, or in a
-/// container through `incus exec`); this adds the read's own arguments. `journalctl` is stopped at
+/// `max_bytes` bytes or [`READ_TIMEOUT`]. `command` starts the node's `journalctl` and this adds the
+/// read's own arguments. `journalctl` is stopped at
 /// the limit, so the node does bounded work however long an entry is. Its exit status does not
 /// count: a read that stopped early killed it.
 pub fn read_newest_with(
@@ -136,7 +136,7 @@ pub fn newest_args(unit: &str, lines: usize) -> [String; 7] {
 
 /// Cuts journalctl's printed lines by [`EntryCut`] into newline-ended lines, and stops after
 /// `max_bytes` bytes.
-pub fn newest_cut<R: BufRead>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn newest_cut<R: BufRead>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let mut cut = EntryCut::default();
     let mut lines = Vec::new();
     let mut output = Vec::new();
@@ -169,7 +169,7 @@ impl Line {
 }
 
 /// Reads one printed line with a bounded buffer.
-fn next_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Line>> {
+pub(crate) fn next_line<R: BufRead + ?Sized>(reader: &mut R) -> std::io::Result<Option<Line>> {
     let mut line = Line {
         kept: Vec::new(),
         len: 0,

@@ -9,7 +9,6 @@ pub mod converge;
 pub mod deployments;
 pub mod environment;
 pub mod firewall;
-pub mod idle;
 pub mod instances;
 pub mod interrupt;
 pub mod power;

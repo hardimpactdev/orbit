@@ -4601,12 +4601,12 @@
               "type": "boolean",
               "default": false
             },
-            "description": "Stream the newest entries and then every new one as `application/x-ndjson` frames until the client closes the response. Only for a Process on the node itself."
+            "description": "Stream the newest entries and then every new one as `application/x-ndjson` frames until the client closes the response. HTTP clients can follow node, Docker, and Instance Processes."
           }
         ],
         "responses": {
           "200": {
-            "description": "Redacted Process log output.",
+            "description": "Redacted Process log output or a stream of redacted log frames.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4617,6 +4617,23 @@
                   "properties": {
                     "data": {
                       "$ref": "#/components/schemas/ProcessLogs"
+                    }
+                  }
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "event": {
+                      "type": "string",
+                      "enum": [
+                        "log.lines",
+                        "log.ended"
+                      ]
+                    },
+                    "data": {
+                      "type": "object"
                     }
                   }
                 }
@@ -4653,7 +4670,7 @@
             }
           },
           "409": {
-            "description": "`follow=true` on an Instance's Process (`process.target_unsupported`), a production Instance's Process before its first release (`process.target_unavailable`), or a sleeping Instance (`process.target_inactive`; a `failed` Instance still shows its logs).",
+            "description": "A production Instance's Process before its first release (`process.target_unavailable`), or a sleeping Instance (`process.target_inactive`; a `failed` Instance still shows its logs).",
             "content": {
               "application/json": {
                 "schema": {
@@ -10997,7 +11014,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Lists a Project's teardown steps in run order.",
+        "description": "Lists a Project's teardown steps in run order. MCP results omit the command.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -11039,7 +11056,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Adds a named teardown step to a Project.",
+        "description": "Adds a named teardown step to a Project. MCP results omit the command.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -11130,7 +11147,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Updates one or more fields of, or moves, a named teardown step on a Project.",
+        "description": "Updates one or more fields of, or moves, a named teardown step on a Project. MCP results omit the command.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -11222,7 +11239,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Deletes a named teardown step from a Project and returns the deleted step.",
+        "description": "Deletes a named teardown step from a Project and returns the deleted step. MCP results omit the command.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -13416,7 +13433,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.sleep` Operation. The node freezes the container, or stops it when its memory does not fit in swap. The Instance's sites then send the next visit to the node's agent, which wakes it on the node.",
+        "description": "Starts an `instance.sleep` Operation. The node freezes the container, or stops it when its memory does not fit in swap. The Instance's sites then send the next visit to the node's agent, which wakes it on the node. When automatic idle sleep is enabled, the node's agent uses the same sleep path based on its HTTP request counters.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -13583,7 +13600,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Records the branch the Instance's checkout follows, and replaces the domain of the Instance's own Route. A branch-only rename answers 200 with the Instance; a domain change answers 202 with the `route.update` Operation that serves the new domain.",
+        "description": "Records the branch the Instance's checkout follows, and replaces the domain of the Instance's own Route. A branch-only rename answers 200 with the Instance. A domain change answers 202 with the `route.update` Operation and updates the application's `APP_URL` and the container's `/etc/orbit/instance.env`. A sleeping Instance applies both on wake.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"

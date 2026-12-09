@@ -1,10 +1,11 @@
 //! `wake.sock`: the agent wakes a sleeping Instance on this node when a visit arrives, without the Gateway.
 //!
-//! While an Instance sleeps its sites' upstream file holds `unix//run/<prefix>/wake.sock`
+//! While an Instance sleeps its sites' upstream is `unix//run/<prefix>/wake.sock`
 //! ([`crate::executor::instance::wake_socket`]), so Caddy proxies each visit here. [`server`] holds the visits and
 //! shares one wake per Instance; [`Node`] runs that wake through the same power path as the Gateway's `instance.wake`
 //! (resume, `instance.env`, web check, sites swapped back) and then tells the Gateway, which only records it.
 
+pub mod idle;
 pub mod server;
 
 use std::sync::Arc;
@@ -73,9 +74,8 @@ impl Backend for Node {
             })
             .await
             .map_err(|e| format!("instance.wake_failed: {e}"))??;
-            if woke && let Some(nats) = &ctx.nats {
-                let subject = subject::power(&ctx.subject_prefix, &ctx.node);
-                tokio::spawn(notify(nats.client.clone(), subject, instance_id));
+            if let Some(at) = woke {
+                notify(&ctx, instance_id, PowerState::Awake, at);
             }
             upstream(&ctx, instance_id).await?.ok_or_else(|| {
                 format!("instance.not_routed: Instance {instance_id} has no site on this node")
@@ -100,12 +100,25 @@ async fn upstream(ctx: &Context, instance_id: u64) -> Result<Option<String>, Str
         .map(|dial| dial.address))
 }
 
-/// Tells the Gateway that Instance `instance_id` is awake, until it answers `ok` or the tries run out.
-async fn notify(client: async_nats::Client, subject: String, instance_id: u64) {
-    let notice = PowerNotice {
-        instance_id,
-        power: PowerState::Awake,
-    };
+/// Reports a local power transition. The node-state snapshot also carries the current power.
+fn notify(
+    ctx: &Context,
+    instance_id: u64,
+    power: PowerState,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) {
+    if let Some(nats) = &ctx.nats {
+        let subject = subject::power(&ctx.subject_prefix, &ctx.node);
+        let notice = PowerNotice {
+            instance_id,
+            power,
+            observed_at,
+        };
+        tokio::spawn(send_notice(nats.client.clone(), subject, notice));
+    }
+}
+
+async fn send_notice(client: async_nats::Client, subject: String, notice: PowerNotice) {
     let Ok(payload) = serde_json::to_vec(&notice) else {
         return;
     };
@@ -123,8 +136,8 @@ async fn notify(client: async_nats::Client, subject: String, instance_id: u64) {
         }
     }
     tracing::warn!(
-        instance = instance_id,
-        "the Gateway did not take the wake notice"
+        instance = notice.instance_id,
+        "the Gateway did not take the power notice"
     );
 }
 
@@ -149,11 +162,14 @@ pub fn bind(path: &str) -> std::io::Result<tokio::net::UnixListener> {
 }
 
 /// Serves `wake.sock` for the node until the listener fails.
-pub async fn run(ctx: Arc<Context>) -> anyhow::Result<()> {
+pub async fn run(ctx: Arc<Context>, settings: idle::Settings) -> anyhow::Result<()> {
     let path = crate::executor::instance::wake_socket(&ctx.roles);
     let listener = bind(&path)?;
     tracing::info!(socket = %path, "serving wake.sock");
-    let waker = Arc::new(server::Waker::new(Arc::new(Node::new(ctx))));
-    server::serve(listener, waker).await?;
+    let waker = Arc::new(server::Waker::new(Arc::new(Node::new(Arc::clone(&ctx)))));
+    tokio::select! {
+        result = server::serve(listener, waker) => result?,
+        () = idle::run(ctx, settings) => {}
+    }
     Ok(())
 }

@@ -102,6 +102,10 @@ fn log_tool(operation: &Operation) -> bool {
     matches!(operation.name, "instance:logs" | "process:logs")
 }
 
+fn teardown_tool(operation: &Operation) -> bool {
+    operation.name.starts_with("instance:teardown-step:")
+}
+
 /// One tool as `tools/list` shows it.
 fn tool(operation: &Operation) -> Result<Value, ApiError> {
     let input = route_input(operation)?;
@@ -113,6 +117,9 @@ fn tool(operation: &Operation) -> Result<Value, ApiError> {
         description.push_str(
             " MCP returns one result and cannot follow a stream. Use the HTTP API for follow=true.",
         );
+    }
+    if teardown_tool(operation) {
+        description.push_str(" Results omit teardown commands. Use the HTTP API to read commands.");
     }
     Ok(json!({
         "name": tool_name(operation),
@@ -324,7 +331,7 @@ async fn call(
     }
     .await;
     match response {
-        Ok(response) => response_result(response).await,
+        Ok(response) => response_result(response, teardown_tool(operation)).await,
         Err(err) => {
             audit.record_route_refusal(operation, arguments, &err).await;
             error_result(&err)
@@ -340,7 +347,7 @@ fn streaming_unsupported() -> ApiError {
     )
 }
 
-async fn response_result(response: Response) -> Value {
+async fn response_result(response: Response, protect_step_command: bool) -> Value {
     let (parts, body) = response.into_parts();
     let content_type = parts
         .headers
@@ -374,7 +381,7 @@ async fn response_result(response: Response) -> Value {
         }
         bytes.extend_from_slice(&chunk);
     }
-    api_result(parts.status, &bytes)
+    api_result(parts.status, &bytes, protect_step_command)
 }
 
 fn internal() -> ApiError {
@@ -591,7 +598,7 @@ fn tool_result(text: String, is_error: bool) -> Value {
 
 /// The API's answer as a tool result: a status of 400 or more as an error with the envelope, a started Operation with
 /// its poll hint, else the API JSON.
-fn api_result(status: StatusCode, body: &[u8]) -> Value {
+fn api_result(status: StatusCode, body: &[u8], protect_step_command: bool) -> Value {
     let json = serde_json::from_slice::<Value>(body).ok();
     if status.as_u16() >= 400 {
         let text = match json {
@@ -606,6 +613,9 @@ fn api_result(status: StatusCode, body: &[u8]) -> Value {
         return tool_result(text, true);
     }
     let Some(mut json) = json else {
+        if protect_step_command {
+            return error_result(&internal());
+        }
         let text = String::from_utf8_lossy(body);
         let text = if text.trim().is_empty() {
             format!("Done (HTTP {}).", status.as_u16())
@@ -614,6 +624,18 @@ fn api_result(status: StatusCode, body: &[u8]) -> Value {
         };
         return tool_result(text, false);
     };
+    if protect_step_command {
+        let data = &mut json["data"];
+        let steps = match data {
+            Value::Array(steps) => steps.as_mut_slice(),
+            step => std::slice::from_mut(step),
+        };
+        for step in steps {
+            if let Some(step) = step.as_object_mut() {
+                step.remove("command");
+            }
+        }
+    }
     if status == StatusCode::ACCEPTED && json["data"].is_object() {
         let data = json["data"].take();
         let (operation, release, after) = if data.get("poll_after_seconds").is_none()

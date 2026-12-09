@@ -468,6 +468,7 @@ mod tests {
 
     fn observed() -> NodeState {
         NodeState {
+            instance_power: Default::default(),
             node: "n1".into(),
             observed_at: Utc::now(),
             roles: BTreeMap::from([

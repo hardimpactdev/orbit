@@ -19,7 +19,7 @@ Sleep first reserves the container's recorded address on its network interface, 
 
 ### How a visit wakes the Instance
 
-While the Instance sleeps, the node's web proxy sends each visit to the agent's wake socket, which finds the Instance by the visit's host name. Visits that arrive together share one wake. The agent wakes the Instance as [`instance:wake`](/api/instance/wake) does, points its Routes back at the container, and passes the held visits straight to the app. It then tells the Gateway, which records `power` as `awake`. A notice the Gateway misses is corrected by the next idle check.
+While the Instance sleeps, the node's web proxy sends each visit to the agent's wake socket, which finds the Instance by the visit's host name. Visits that arrive together share one wake. The agent wakes the Instance as [`instance:wake`](/api/instance/wake) does, points its Routes back at the container, and passes the held visits straight to the app. It then tells the Gateway, which records `power` as `awake`. The Gateway also follows the node's power report to recover a missed notice.
 
 | Instance | How long a visit waits | When the wake takes longer or fails |
 | --- | --- | --- |
@@ -34,15 +34,15 @@ Lifecycle actions that need a sleeping development container running ([`instance
 
 ### How Orbit knows an Instance is idle
 
-The node's web proxy counts the requests of every host it serves. Once per sleep interval the Gateway asks each node for its development Instances' last visits, and the agent reads those counters: a host whose count grew since the last read had a visit. When the web proxy stops and starts again, its counts start from zero again; the agent takes the new counts as a clean start, not as visits. When the agent starts, every Instance counts as visited at that moment.
+The node's web proxy counts the requests of every host it serves. The agent reads those counters once per sleep interval. An increase records a visit. When the agent starts, its first read starts a new idle window.
 
-The same check puts idle Instances to sleep. An Instance sleeps when it had no visit and no finished Operation of its own (such as a wake or a deploy) for a whole idle window, and nothing else holds it. Production Instances, Instances that are not `active`, and Instances without a Route on their node never sleep this way. Each check starts at most 5 sleeps. The check also corrects the Gateway's `power` when it differs from what the node reports.
+An Instance can sleep when its development container is running, its node serves a Route for it, and the agent has seen neither a visit nor Instance work for a whole idle window. The agent skips Instances that it is working on and starts at most five sleeps per check. Configure the idle window and exceptions on each app-dev node.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `ORBIT_HIBERNATION_CONTAINER_SLEEP` | `false` | `true` lets idle development Instances sleep by themselves. |
 | `ORBIT_HIBERNATION_IDLE_SECONDS` | `3600` | How long an Instance is idle before it sleeps. |
-| `ORBIT_HIBERNATION_SWEEP_SECONDS` | `600` (at least `60`) | The sleep interval: how often the Gateway checks. |
+| `ORBIT_HIBERNATION_SWEEP_SECONDS` | `600` (at least `60`) | The sleep interval: how often the agent checks. |
 | `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` | none | Comma-separated Instance IDs that never sleep by themselves. |
 
 ## Power on and off

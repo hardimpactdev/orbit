@@ -643,6 +643,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         transport_ports: None,
     };
     let mut observed = orbit_proto::state::NodeState {
+        instance_power: Default::default(),
         node: "beast".into(),
         observed_at: Utc::now(),
         roles: std::collections::BTreeMap::from([(
@@ -764,6 +765,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         // Even if the node's last state report still claims the old 8480 digest and in-sync role,
         // drift detection and converge planning must see a mismatch against the empty digest.
         let old_state = orbit_proto::state::NodeState {
+            instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),
             roles: std::collections::BTreeMap::from([(
@@ -871,6 +873,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         assert_eq!(res["data"]["settings"], json!({"caddy_http_port": 8480}));
 
         let prev_both_state = orbit_proto::state::NodeState {
+            instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),
             roles: std::collections::BTreeMap::from([

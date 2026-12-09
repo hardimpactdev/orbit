@@ -47,6 +47,9 @@ pub struct NodeState {
     /// The host firewall policy, its external owner probe, and its transport floor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firewall: Option<crate::firewall::FirewallState>,
+    /// Power of the routed development Instances and any other Instances the node keeps asleep.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instance_power: BTreeMap<u64, crate::PowerState>,
 }
 
 /// Observed source and signing key for a managed apt repository.
@@ -134,6 +137,7 @@ mod tests {
             pki: None,
             bridge_address: None,
             firewall: None,
+            instance_power: BTreeMap::new(),
         }
     }
 

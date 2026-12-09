@@ -59,17 +59,12 @@ sequenceDiagram
     end
   else follow=true (live stream)
     %% deviation: direct HTTP NDJSON stream through Gateway replaces Orbit's Reverb viewer lease (open, subscribe, activate, log-streams.changed, 20 s renew, close)
-    %% not built yet: follow=true for Instance container Processes (currently returns 409 process.target_unsupported)
-    alt Instance Process (not built yet)
-      GW--xC: 409 process.target_unsupported<br/>follow on Instance container not built yet
-    else node systemd or docker
-      GW->>A: Open live log stream<br/>process or docker source · lines
-      loop new lines until client closes
-        A->>N: Follow journal or Docker logs
-        N-->>A: New entries
-        A-->>GW: Stream frames
-        Note over GW: Redact secrets<br/>keep loss markers
-        GW-->>C: NDJSON log frames
-      end
+    GW->>A: Open live log stream<br/>Process target · lines
+    loop new lines until client closes
+      A->>N: Follow journal or Docker logs<br/>Incus exec for Instance journals
+      N-->>A: New entries
+      A-->>GW: Stream frames
+      Note over GW: Redact secrets<br/>keep loss markers
+      GW-->>C: NDJSON log frames
     end
   end

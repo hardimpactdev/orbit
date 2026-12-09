@@ -15,6 +15,8 @@ description: "Add a step that runs before an Instance is removed."
   - `timeout_seconds`: optional integer from `1` to `900` (default `240`). A list holds at most 32 steps whose timeouts total at most 3,600 seconds, the limit every step list keeps.
   - `before` / `after`: optional name of an existing step to place this step before or after (mutually exclusive). When both are omitted, the step is appended to the end.
 
+MCP returns the step metadata. Use the HTTP API to read the command.
+
 ## Flow
 
 <div className="flow-at" data-chart="instance/teardown-step-create"></div>

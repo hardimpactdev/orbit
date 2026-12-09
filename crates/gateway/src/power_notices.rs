@@ -1,5 +1,5 @@
-//! Records each power change a node reports on `<prefix>.agent.<node>.power`: its agent woke a sleeping development
-//! Instance on a visit to its `wake.sock`. The Gateway is not in that visit's path; it only follows with its record.
+//! Records local idle sleeps and wakes a node reports on `<prefix>.agent.<node>.power`. The Gateway
+//! follows with its record and also reconciles from the node-state watch if a notice was lost.
 //!
 //! Only the Instance's own node may report it. A notice is safe to repeat and records a wake after Conn revocation.
 
@@ -55,11 +55,50 @@ pub async fn answer(state: &AppState, subject: &str, payload: &[u8]) -> PowerNot
     let Ok(id) = i64::try_from(notice.instance_id) else {
         return PowerNoticeReply { ok: true };
     };
-    match power::follow_node(state, id, node, notice.power).await {
+    match power::follow_node(state, id, node, notice.power, notice.observed_at).await {
         Ok(()) => PowerNoticeReply { ok: true },
         Err(err) => {
             tracing::error!(%node, instance = notice.instance_id, %err, "record power notice");
             PowerNoticeReply { ok: false }
+        }
+    }
+}
+
+/// Corrects a missed notice from the latest node-state report. In-flight Operations keep their locks.
+pub async fn reconcile(state: &AppState, observed: &orbit_proto::state::NodeState) {
+    use orbit_proto::PowerState;
+    if observed.instance_power.is_empty() {
+        return;
+    }
+    let rows = async {
+        crate::db::sql("SELECT id, power FROM instances WHERE node = ?1 AND status = 'active' AND kind != 'production'")?
+            .bind(&observed.node)
+            .select()
+            .await
+    }.await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(node = %observed.node, %error, "read development Instance power");
+            return;
+        }
+    };
+    for row in rows {
+        let (Ok(id), Ok(stored)) = (row.try_get::<i64>(0), row.try_get::<String>(1)) else {
+            continue;
+        };
+        let Some(&power) = observed.instance_power.get(&id.unsigned_abs()) else {
+            continue;
+        };
+        let desired = match power {
+            PowerState::Asleep => crate::db::instances::power::ASLEEP,
+            PowerState::Awake => crate::db::instances::power::AWAKE,
+        };
+        if stored != desired
+            && let Err(error) =
+                power::follow_node(state, id, &observed.node, power, observed.observed_at).await
+        {
+            tracing::debug!(node = %observed.node, instance_id = id, %error, "reconcile development Instance power");
         }
     }
 }
@@ -77,6 +116,7 @@ mod tests {
         serde_json::to_vec(&PowerNotice {
             instance_id: id.unsigned_abs(),
             power: PowerState::Awake,
+            observed_at: Utc::now(),
         })
         .unwrap()
     }
@@ -89,6 +129,9 @@ mod tests {
             crate::db::instances::tests::project("shop").await,
         )
         .await;
+        idb::set_status(i, idb::status::ACTIVE, Utc::now())
+            .await
+            .unwrap();
         let host = idb::get(i).await.unwrap().unwrap().node;
         idb::set_power(i, idb::power::ASLEEP, Utc::now())
             .await
@@ -103,10 +146,27 @@ mod tests {
         );
 
         let own = subject::power(prefix, &host);
+        let asleep = serde_json::to_vec(&PowerNotice {
+            instance_id: i.unsigned_abs(),
+            power: PowerState::Asleep,
+            observed_at: Utc::now(),
+        })
+        .unwrap();
         assert!(answer(&state, &own, &notice(i)).await.ok);
         assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
-        // A repeat is fine.
+        // A sleep notice that was delayed until after the wake cannot send the record backwards.
+        assert!(answer(&state, &own, &asleep).await.ok);
+        assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
+        // The next wake may arrive before its sleep, while Gateway already records the Instance as awake.
+        let delayed = serde_json::to_vec(&PowerNotice {
+            instance_id: i.unsigned_abs(),
+            power: PowerState::Asleep,
+            observed_at: Utc::now(),
+        })
+        .unwrap();
         assert!(answer(&state, &own, &notice(i)).await.ok);
+        assert!(answer(&state, &own, &delayed).await.ok);
+        assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
 
         assert!(
             answer(&state, &own, &notice(9999)).await.ok,
@@ -120,6 +180,22 @@ mod tests {
             !answer(&state, "omega.agent.x.schedule_runs", &notice(i))
                 .await
                 .ok
+        );
+
+        // A node-state report repairs a missed idle-sleep notice.
+        let report = serde_json::from_value(serde_json::json!({
+            "node": host,
+            "observed_at": Utc::now(),
+            "roles": {},
+            "tools": {},
+            "settings": "",
+            "instance_power": {i.to_string(): "asleep"},
+        }))
+        .unwrap();
+        reconcile(&state, &report).await;
+        assert_eq!(
+            idb::get(i).await.unwrap().unwrap().power,
+            idb::power::ASLEEP
         );
     }
 }

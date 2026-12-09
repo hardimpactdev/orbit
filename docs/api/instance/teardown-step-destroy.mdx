@@ -10,6 +10,8 @@ description: "Delete a teardown step."
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Deletes the named teardown step from the Project in the Gateway database and returns `200 OK` with the deleted step. Makes no node contact and starts no Operation.
 
+MCP returns the step metadata. Use the HTTP API to read the command.
+
 ## Flow
 
 <div className="flow-at" data-chart="instance/teardown-step-destroy"></div>

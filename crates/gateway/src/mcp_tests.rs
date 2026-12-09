@@ -442,10 +442,48 @@ async fn a_tool_response_over_the_buffer_limit_is_an_error_result() {
             panic!("read past the MCP response limit")
         })),
     );
-    let result = response_result(Response::new(body)).await;
+    let result = response_result(Response::new(body), false).await;
     let error = tool_body(&json!({"result": result}));
     assert_eq!(result["isError"], true);
     assert_eq!(error["error"]["code"], "mcp.response_too_large");
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn teardown_tools_edit_steps_without_returning_commands(app: Application) {
+    crate::db::instances::tests::project("shop").await;
+    let secret = "teardown-command-secret";
+    let (_, reply) = rpc(&app, "tools/list", json!({})).await;
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    for (name, arguments) in [
+        (
+            "create",
+            json!({"project": "shop", "name": "clean", "command": secret}),
+        ),
+        ("list", json!({"project": "shop"})),
+        (
+            "update",
+            json!({"project": "shop", "step": "clean", "timeout_seconds": 18}),
+        ),
+        ("destroy", json!({"project": "shop", "step": "clean"})),
+    ] {
+        let tool = format!("instance-teardown-step-{name}");
+        assert!(tools.iter().any(|entry| entry["name"] == tool), "{tool}");
+        let (_, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
+        let body = tool_body(&reply);
+        let step = if name == "list" {
+            &body["data"][0]
+        } else {
+            &body["data"]
+        };
+        assert_eq!(step["name"], "clean");
+        assert!(step.get("command").is_none());
+    }
 }
 
 #[tokio::test]
@@ -462,7 +500,7 @@ async fn a_streaming_tool_response_is_refused_without_reading_it() {
             .header(header::CONTENT_TYPE, content_type)
             .body(Body::from_stream(stream))
             .unwrap();
-        let result = response_result(response).await;
+        let result = response_result(response, false).await;
         let error = tool_body(&json!({"result": result}));
         assert_eq!(result["isError"], true);
         assert_eq!(error["error"]["code"], "mcp.streaming_unsupported");
@@ -739,7 +777,7 @@ fn gateway_release_deploy_mcp_result_exposes_operation_uuid_and_poll_interval() 
         "meta": {"request_id": "req-1"}
     })
     .to_string();
-    let result = super::api_result(StatusCode::ACCEPTED, body.as_bytes());
+    let result = super::api_result(StatusCode::ACCEPTED, body.as_bytes(), false);
     assert_eq!(result["isError"], false);
     let parsed: Value =
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();

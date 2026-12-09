@@ -800,12 +800,10 @@ async fn a_failed_docker_process_without_a_container_is_repaired_by_its_update(a
     assert_eq!(p.spec["image"], image);
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn logs_follow_reads_node_units_only(app: Application) {
+#[laravel::test(app = without_containers)]
+async fn logs_follow_names_the_instances_container_journal(app: Application) {
     let s = with_node(&app).await;
-    crate::presence::test_seen("n1", "0.1.0", Utc::now())
-        .await
-        .unwrap();
+    mark_online(&s, "n1").await;
     with_instance().await;
     let (_, res) = call(
         &s,
@@ -818,9 +816,34 @@ async fn logs_follow_reads_node_units_only(app: Application) {
     )
     .await;
     let id = res["data"]["input"]["process"].as_i64().unwrap();
-    let (status, res) = call(&s, Method::GET, &format!("{P}/{id}/logs?follow=true"), None).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{res}");
-    assert_eq!(code(&res), "process.target_unsupported");
+    let response = super::logs(
+        app.resolve::<crate::AppState>().await,
+        axum::extract::Path(id.to_string()),
+        Ok(axum::extract::Query(super::LogsQuery {
+            lines: Some(5),
+            follow: Some(true),
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "application/x-ndjson"
+    );
+    let agent = s.bus.agent().unwrap();
+    let sent = agent
+        .runs()
+        .into_iter()
+        .find(|r| r.kind == orbit_proto::action::LOG_STREAMS_APPLY)
+        .expect("an agent log stream");
+    assert_eq!(sent.params["streams"][0]["lines"], 5);
+    assert_eq!(
+        sent.params["streams"][0]["source"],
+        json!({
+            "type": "process", "process_id": id, "name": "queue",
+            "instance_id": 5, "production": false,
+        })
+    );
 }
 
 fn docker_body() -> Value {

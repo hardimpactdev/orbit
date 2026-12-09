@@ -647,8 +647,8 @@ pub mod subject {
         format!("{prefix}.agent.*.schedule_runs")
     }
 
-    /// `<prefix>.agent.<node>.power`: one [`super::PowerNotice`] request each time the node's agent wakes a sleeping
-    /// Instance on a visit, without the Gateway. The Gateway answers [`super::PowerNoticeReply`] once its record
+    /// `<prefix>.agent.<node>.power`: one [`super::PowerNotice`] request for a local idle sleep or wake on a visit.
+    /// The Gateway answers [`super::PowerNoticeReply`] once its record
     /// follows; until then the node sends the notice again.
     pub fn power(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.power")
@@ -886,12 +886,13 @@ pub struct ScheduleRunReply {
     pub ok: bool,
 }
 
-/// A node's notice that one of its development Instances changed power without the Gateway: a visit to its
-/// `wake.sock` woke it.
+/// A node's notice that it slept an idle development Instance or woke one on a visit to `wake.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerNotice {
     pub instance_id: u64,
     pub power: PowerState,
+    /// Captured while the node still holds the Instance, so delayed notices cannot reverse newer changes.
+    pub observed_at: DateTime<Utc>,
 }
 
 /// An Instance's power, as the Gateway records it.

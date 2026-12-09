@@ -43,10 +43,6 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
         "/projects/{project}/teardown-steps/{step}",
         destroy,
     );
-    route.http_only("instance:teardown-step:list");
-    route.http_only("instance:teardown-step:create");
-    route.http_only("instance:teardown-step:update");
-    route.http_only("instance:teardown-step:destroy");
 }
 
 /// 1 to 16 KiB without NUL.

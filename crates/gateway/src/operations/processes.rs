@@ -449,6 +449,7 @@ pub async fn sync_dev_env(
     state: &AppState,
     i: &idb::Instance,
     step: &str,
+    app_url_domain: Option<&str>,
 ) -> Result<bool, crate::operations::JobError> {
     if i.is_production() || i.status != idb::status::ACTIVE {
         return Ok(false);
@@ -456,6 +457,13 @@ pub async fn sync_dev_env(
     require_online(state, &i.node).await?;
     let mut params = dev_env(i).await?;
     params["instance_id"] = json!(i.id);
+    if let Some(domain) = app_url_domain {
+        let application = super::instances::application_of(i.id)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| format!("instance {} has no project", i.id))?;
+        params["app_url"] = json!({"application": application, "domain": domain});
+    }
     super::send_step(state, &i.node, action::INSTANCE_DEV_ENV, step, params).await?;
     Ok(true)
 }

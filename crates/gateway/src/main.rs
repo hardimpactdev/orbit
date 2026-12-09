@@ -63,7 +63,6 @@ pub struct Config {
     /// `wss://gateway.omega:4223`. None when unset.
     pub realtime_url: Option<String>,
     /// The idle sleep of development containers (`ORBIT_HIBERNATION_*`).
-    pub hibernation: operations::idle::Settings,
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
     release_keep: usize,
@@ -207,7 +206,6 @@ impl Config {
             conn_ports: conn_ports(&var("ORBIT_CONN_PORTS", "3800-3999"))?,
             nats_seed: nats_seed()?,
             realtime_url,
-            hibernation: operations::idle::Settings::from_env(|name| std::env::var(name).ok())?,
             github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
             release_keep,
             release_source: github::release::Settings::new(
@@ -307,7 +305,6 @@ pub struct AppState {
     /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
     pub realtime_url: Option<Arc<str>>,
     /// The idle sleep of development containers.
-    pub hibernation: Arc<operations::idle::Settings>,
     /// Every node's open live log streams.
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
@@ -358,7 +355,6 @@ impl AppState {
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
-            hibernation: Arc::new(config.hibernation.clone()),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
             events: realtime::Outbox::default(),
@@ -411,7 +407,6 @@ impl AppState {
             ),
             presence: presence::Presence::default(),
             realtime_url: None,
-            hibernation: Arc::new(operations::idle::Settings::default()),
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
             events: realtime::Outbox::default(),

@@ -242,6 +242,7 @@ mod tests {
             .collect();
         state.node_states.record(
             NodeState {
+                instance_power: Default::default(),
                 node: name.into(),
                 observed_at: Utc::now(),
                 roles,

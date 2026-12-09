@@ -2089,6 +2089,21 @@ fn a_rename_rewrites_instance_env_and_a_sleeping_instance_gets_it_on_wake() {
         assert_eq!(done["status"], "succeeded", "{done}");
         let count = |kind: &str| agent.runs().iter().filter(|r| r.kind == kind).count();
         assert_eq!(count(action::INSTANCE_DEV_ENV), 2);
+        let pending = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::INSTANCE_DEV_ENV)
+            .unwrap();
+        assert_eq!(pending.params["domain"], "feat-c.shop.orbit");
+        assert_eq!(pending.params["app_url"]["domain"], "feat-c.shop.orbit");
+        assert!(
+            pending.params["app_url"]["application"]
+                .as_str()
+                .unwrap()
+                .starts_with("/srv/workspace")
+        );
+        let renamed = idb::get(copy.id).await.unwrap().unwrap();
+        assert_eq!(renamed.environment["APP_URL"], "https://feat-c.shop.orbit");
         let (status, res) = call(
             &s,
             Method::POST,

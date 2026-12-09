@@ -20,7 +20,7 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
     route.post("instance:wake", "/instances/{instance}/wake", wake);
 }
 
-/// Records and runs `instance.sleep` or `instance.wake` for Instance `id`; the idle check starts its sleeps here too.
+/// Records and runs a caller's `instance.sleep` or `instance.wake` for Instance `id`.
 pub(crate) async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<Response> {
     // The check and the record share one transaction, so two requests cannot both pass the check.
     let op = crate::api::transaction(async || {

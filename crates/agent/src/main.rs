@@ -44,6 +44,7 @@ pub struct Config {
     pub subject_prefix: String,
     pub agent_unit: String,
     pub roles: executor::roles::Settings,
+    pub hibernation: wake::idle::Settings,
 }
 
 #[cfg(target_os = "linux")]
@@ -101,6 +102,7 @@ impl Config {
             node: std::env::var("ORBIT_NODE").context("ORBIT_NODE is required")?,
             subject_prefix: var("ORBIT_SUBJECT_PREFIX", DEFAULT_SUBJECT_PREFIX),
             agent_unit: var("ORBIT_AGENT_UNIT", DEFAULT_AGENT_UNIT),
+            hibernation: wake::idle::Settings::from_env(|name| std::env::var(name).ok())?,
         })
     }
 
@@ -363,7 +365,10 @@ async fn serve() -> anyhow::Result<()> {
         })
     };
     // A visit to a sleeping Instance reaches the agent through its Caddy; the agent wakes the Instance itself.
-    let wake = tokio::spawn(wake::run(std::sync::Arc::clone(&ctx)));
+    let wake = tokio::spawn(wake::run(
+        std::sync::Arc::clone(&ctx),
+        config.hibernation.clone(),
+    ));
     let github_socket =
         github_credentials::bind(&ctx.roles.prefix).context("bind the GitHub credential socket")?;
     let github = tokio::spawn(github_credentials::run(
@@ -448,6 +453,7 @@ mod tests {
         drop(listener);
 
         let config = Config {
+            hibernation: wake::idle::Settings::default(),
             nats_url: format!("nats://127.0.0.1:{closed_port}"),
             nats_credentials: nkey_path,
             node: "n1".into(),
