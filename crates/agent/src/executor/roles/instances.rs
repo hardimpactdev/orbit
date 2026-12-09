@@ -19,7 +19,10 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use orbit_incus::{NetworkRequest, PoolQuery, PoolRequest, ProfileRequest, ProjectRequest};
+use orbit_incus::{
+    FileKind, FileOwner, FilePath, Local, NetworkRequest, PoolQuery, PoolRequest, ProfileRequest,
+    ProjectRequest,
+};
 use serde_json::{Value, json};
 
 use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime};
@@ -140,9 +143,10 @@ fn incus_deb(s: &Settings, name: &str) -> String {
 }
 
 /// The writable Vite+ home inside every Instance container (Orbit's `/var/lib/orbit/vite-plus-home`).
-/// Links `bin`, `current`, the `vp` version folder, `js_runtime` and `config.json` to the read-only
-/// runtime folder's `current/vite-plus-home`, keeping `cache` and `package_manager` writable by
-/// `agent` and `www-data`.
+/// Links `bin`, `current`, the `vp` version folder, `config.json`, and the bundled Node.js release under
+/// `js_runtime/node/<version>` to the read-only runtime folder's `current/vite-plus-home`, keeping `cache`,
+/// `package_manager`, and `js_runtime/node` writable by `agent` and `www-data` so `vp` can install project-pinned
+/// Node.js versions when they differ from the bundled runtime.
 pub fn vp_home(s: &Settings) -> String {
     format!("{}/vite-plus-home", s.lib())
 }
@@ -273,6 +277,7 @@ fn render_prepare_script(
             ("vp_home", vp_home),
             ("shared_vp_home", &shared_vp_home),
             ("vp_version", pins::VITE_PLUS_VERSION),
+            ("node_version", pins::NODE_VERSION),
             ("apt_proxy", &apt_proxy),
             ("fleet_root", &trust_lines(prefix, fleet_root)),
             ("systemd_environment", &assignments(path, &env)),
@@ -1116,6 +1121,9 @@ fn converge_existing_instances(
     let no_dns = converge_existing_instances_no_dns(items, &host.project, |name, running| {
         converge_container_no_dns(&host.egress.prefix, &host.project, name, running)
     });
+    let vp_homes = converge_existing_containers(items, &host.project, "Vite+ home", |name, _| {
+        converge_vp_home(&host.egress.prefix, &host.project, name)
+    });
     let reporters = converge_existing_containers(
         items,
         &host.project,
@@ -1128,7 +1136,7 @@ fn converge_existing_instances(
         },
     );
     let Some(recorded) = dev_addresses else {
-        let changed = no_dns?;
+        let changed = no_dns? | vp_homes?;
         return reporters.map(|reported| (changed || reported, Vec::new()));
     };
     use crate::executor::instance::incus;
@@ -1140,7 +1148,7 @@ fn converge_existing_instances(
         |name, ip| incus::pin_address(None, &host.project, name, ip),
     );
     record_address_problems(&host.address_problems, &host.project, &pins)?;
-    let changed = no_dns? | reporters?;
+    let changed = no_dns? | vp_homes? | reporters?;
     let credentials = converge_existing_containers(
         items,
         &host.project,
@@ -1332,6 +1340,238 @@ fn converge_existing_instances_no_dns(
     apply: impl FnMut(&str, bool) -> Result<bool, String>,
 ) -> Result<bool, String> {
     converge_existing_containers(items, project, "no-dns/wait-online", apply)
+}
+
+const VP_HOME_TIMEOUT: Duration = Duration::from_secs(30);
+
+trait VpHomeFs {
+    fn kind(&mut self, path: &str) -> Result<Option<FileKind>, String>;
+    fn read_symlink(&mut self, path: &str) -> Result<Option<String>, String>;
+    fn list(&mut self, path: &str) -> Result<Vec<String>, String>;
+    fn make_dir(&mut self, path: &str, owner: FileOwner) -> Result<(), String>;
+    fn make_symlink(&mut self, path: &str, target: &str) -> Result<(), String>;
+    fn delete_file(&mut self, path: &str) -> Result<bool, String>;
+}
+
+struct ContainerVpHomeFs<'a> {
+    client: Local,
+    project: &'a str,
+    name: &'a str,
+}
+
+impl ContainerVpHomeFs<'_> {
+    fn err(failure: orbit_incus::Failure) -> String {
+        format!("{}: {}", failure.code, failure.detail)
+    }
+
+    fn path<'a>(&'a self, guest: &'a str) -> Result<FilePath<'a>, String> {
+        FilePath::new(self.project, self.name, guest).map_err(Self::err)
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + VP_HOME_TIMEOUT
+    }
+}
+
+impl VpHomeFs for ContainerVpHomeFs<'_> {
+    fn kind(&mut self, path: &str) -> Result<Option<FileKind>, String> {
+        Ok(self
+            .client
+            .stat_file(self.path(path)?, Self::deadline())
+            .map_err(Self::err)?
+            .map(|info| info.kind))
+    }
+
+    fn read_symlink(&mut self, path: &str) -> Result<Option<String>, String> {
+        self.client
+            .read_symlink(self.path(path)?, Self::deadline())
+            .map_err(Self::err)
+    }
+
+    fn list(&mut self, path: &str) -> Result<Vec<String>, String> {
+        self.client
+            .list_files(self.path(path)?, Self::deadline())
+            .map_err(Self::err)
+    }
+
+    fn make_dir(&mut self, path: &str, owner: FileOwner) -> Result<(), String> {
+        self.client
+            .make_dir(self.path(path)?, owner, Self::deadline())
+            .map_err(Self::err)
+    }
+
+    fn make_symlink(&mut self, path: &str, target: &str) -> Result<(), String> {
+        self.client
+            .make_symlink(self.path(path)?, target, Self::deadline())
+            .map_err(Self::err)
+    }
+
+    fn delete_file(&mut self, path: &str) -> Result<bool, String> {
+        self.client
+            .delete_file(self.path(path)?, Self::deadline())
+            .map_err(Self::err)
+    }
+}
+
+/// Converges a container's writable Vite+ home (`/var/lib/<prefix>/vite-plus-home`) so `js_runtime/node`
+/// is writable by `agent` while symlinking the container's bundled Node.js release(s) from the read-only
+/// runtime folder. Replaces the legacy directory-level `js_runtime` symlink, cleans stale bundled symlinks
+/// after runtime upgrades, and leaves container-downloaded Node.js runtimes untouched.
+pub(crate) fn converge_vp_home(prefix: &str, project: &str, name: &str) -> Result<bool, String> {
+    let mut fs = ContainerVpHomeFs {
+        client: Local::default(),
+        project,
+        name,
+    };
+    converge_vp_home_in(&mut fs, prefix, pins::VITE_PLUS_VERSION, pins::NODE_VERSION)
+}
+
+fn ensure_dir_entry(
+    fs: &mut impl VpHomeFs,
+    path: &str,
+    owner: FileOwner,
+    replace_symlink: bool,
+) -> Result<bool, String> {
+    match fs.kind(path)? {
+        Some(FileKind::Directory) => Ok(false),
+        Some(FileKind::Symlink) if replace_symlink => {
+            fs.delete_file(path)?;
+            fs.make_dir(path, owner)?;
+            Ok(true)
+        }
+        None => {
+            fs.make_dir(path, owner)?;
+            Ok(true)
+        }
+        Some(other) => Err(format!("expected directory at {path}, found {other:?}")),
+    }
+}
+
+fn ensure_symlink_entry(fs: &mut impl VpHomeFs, path: &str, target: &str) -> Result<bool, String> {
+    match fs.kind(path)? {
+        None => {
+            fs.make_symlink(path, target)?;
+            Ok(true)
+        }
+        Some(FileKind::Symlink) => {
+            if fs.read_symlink(path)?.as_deref() == Some(target) {
+                return Ok(false);
+            }
+            fs.delete_file(path)?;
+            fs.make_symlink(path, target)?;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+    }
+}
+
+fn converge_vp_home_in(
+    fs: &mut impl VpHomeFs,
+    prefix: &str,
+    default_vp_version: &str,
+    default_node_version: &str,
+) -> Result<bool, String> {
+    let lib = format!("/var/lib/{prefix}");
+    let home = format!("{lib}/vite-plus-home");
+    let shared_home = format!("/opt/{prefix}-runtime/current/vite-plus-home");
+    let shared_node_dir = format!("{shared_home}/js_runtime/node");
+
+    let vp_version = if fs.kind(&format!("{shared_home}/current"))? == Some(FileKind::Symlink) {
+        fs.read_symlink(&format!("{shared_home}/current"))?
+            .and_then(|target| {
+                target
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|seg| !seg.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| default_vp_version.to_owned())
+    } else {
+        default_vp_version.to_owned()
+    };
+
+    let mut bundled_nodes: Vec<String> = if fs.kind(&shared_node_dir)? == Some(FileKind::Directory)
+    {
+        fs.list(&shared_node_dir)?
+            .into_iter()
+            .filter(|entry| !entry.is_empty() && !entry.starts_with('.') && !entry.contains('/'))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    bundled_nodes.sort();
+    bundled_nodes.dedup();
+    if bundled_nodes.is_empty() {
+        bundled_nodes.push(default_node_version.to_owned());
+    }
+
+    let root_dir = FileOwner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
+    let writable_dir = FileOwner {
+        uid: crate::executor::instance::AGENT_UID,
+        gid: crate::executor::instance::APP_GID,
+        mode: 0o2770,
+    };
+
+    let mut changed = false;
+    changed |= ensure_dir_entry(fs, &lib, root_dir, false)?;
+    changed |= ensure_dir_entry(fs, &home, writable_dir, false)?;
+    changed |= ensure_dir_entry(fs, &format!("{home}/cache"), writable_dir, false)?;
+    let js_runtime = format!("{home}/js_runtime");
+    let node_dir = format!("{js_runtime}/node");
+    changed |= ensure_dir_entry(fs, &js_runtime, writable_dir, true)?;
+    changed |= ensure_dir_entry(fs, &node_dir, writable_dir, true)?;
+
+    let shared_prefix = format!("{shared_home}/");
+    let wanted_top = ["bin", "current", vp_version.as_str(), "config.json"];
+    for entry in fs.list(&home)? {
+        if wanted_top.contains(&entry.as_str())
+            || matches!(entry.as_str(), "cache" | "js_runtime" | "package_manager")
+        {
+            continue;
+        }
+        let path = format!("{home}/{entry}");
+        if fs.kind(&path)? == Some(FileKind::Symlink)
+            && fs
+                .read_symlink(&path)?
+                .is_some_and(|target| target.starts_with(&shared_prefix))
+        {
+            fs.delete_file(&path)?;
+            changed = true;
+        }
+    }
+    for part in wanted_top {
+        let path = format!("{home}/{part}");
+        let target = format!("{shared_home}/{part}");
+        changed |= ensure_symlink_entry(fs, &path, &target)?;
+    }
+
+    let shared_node_prefix = format!("{shared_node_dir}/");
+    for entry in fs.list(&node_dir)? {
+        if bundled_nodes.iter().any(|ver| ver == &entry) {
+            continue;
+        }
+        let path = format!("{node_dir}/{entry}");
+        if fs.kind(&path)? == Some(FileKind::Symlink)
+            && fs
+                .read_symlink(&path)?
+                .is_some_and(|target| target.starts_with(&shared_node_prefix))
+        {
+            fs.delete_file(&path)?;
+            changed = true;
+        }
+    }
+    for ver in &bundled_nodes {
+        let path = format!("{node_dir}/{ver}");
+        let target = format!("{shared_node_prefix}{ver}");
+        changed |= ensure_symlink_entry(fs, &path, &target)?;
+    }
+
+    Ok(changed)
 }
 
 /// The Instance a container belongs to: a development container `instance-<id>`, a release `instance-<id>-<sha>`, or a
@@ -1611,11 +1851,19 @@ mod tests {
         assert!(p.contains("/etc/sudoers.d/orbit-omega-agent"));
         assert!(p.contains("VP_HOME=/var/lib/orbit-omega/vite-plus-home VP_NO_UPDATE_CHECK=1"));
         assert!(p.contains(
+            "install -d -o agent -g www-data -m 2770 /var/lib/orbit-omega/vite-plus-home/js_runtime"
+        ));
+        assert!(p.contains("install -d -o agent -g www-data -m 2770 /var/lib/orbit-omega/vite-plus-home/js_runtime/node"));
+        assert!(p.contains(&format!(
+            "ln -s /opt/orbit-omega-runtime/current/vite-plus-home/js_runtime/node/{0} /var/lib/orbit-omega/vite-plus-home/js_runtime/node/{0}",
+            pins::NODE_VERSION
+        )));
+        assert!(p.contains(
             "ln -s /opt/orbit-omega-runtime/current/vite-plus-home/$part /var/lib/orbit-omega/vite-plus-home/$part"
         ));
-        // The parts vp reads; `cache` and `package_manager` stay writable in the container.
+        // The parts vp reads; `cache`, `package_manager`, and `js_runtime/node` stay writable in the container.
         assert!(p.contains(&format!(
-            "for part in bin current {} js_runtime config.json; do",
+            "for part in bin current {} config.json; do",
             pins::VITE_PLUS_VERSION
         )));
         assert!(!p.contains("/etc/apt/apt.conf.d/90orbit-omega-egress"));
@@ -2901,5 +3149,191 @@ exit 0
         })
         .unwrap_err();
         assert!(err.contains("omega-instances/instance-1"), "{err}");
+    }
+
+    #[derive(Default)]
+    struct FakeVpHomeFs {
+        entries: BTreeMap<String, FakeEntry>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum FakeEntry {
+        Dir(FileOwner),
+        Symlink(String),
+        File,
+    }
+
+    impl FakeVpHomeFs {
+        fn insert_dir(&mut self, path: &str) {
+            self.entries.insert(
+                path.to_owned(),
+                FakeEntry::Dir(FileOwner {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                }),
+            );
+        }
+
+        fn insert_symlink(&mut self, path: &str, target: &str) {
+            self.entries
+                .insert(path.to_owned(), FakeEntry::Symlink(target.to_owned()));
+        }
+
+        fn insert_file(&mut self, path: &str) {
+            self.entries.insert(path.to_owned(), FakeEntry::File);
+        }
+    }
+
+    impl VpHomeFs for FakeVpHomeFs {
+        fn kind(&mut self, path: &str) -> Result<Option<FileKind>, String> {
+            Ok(self.entries.get(path).map(|entry| match entry {
+                FakeEntry::Dir(_) => FileKind::Directory,
+                FakeEntry::Symlink(_) => FileKind::Symlink,
+                FakeEntry::File => FileKind::File,
+            }))
+        }
+
+        fn read_symlink(&mut self, path: &str) -> Result<Option<String>, String> {
+            match self.entries.get(path) {
+                Some(FakeEntry::Symlink(target)) => Ok(Some(target.clone())),
+                None => Ok(None),
+                Some(_) => Err(format!("{path} is not a symlink")),
+            }
+        }
+
+        fn list(&mut self, path: &str) -> Result<Vec<String>, String> {
+            let prefix = format!("{path}/");
+            Ok(self
+                .entries
+                .keys()
+                .filter_map(|key| key.strip_prefix(&prefix))
+                .filter(|rest| !rest.contains('/'))
+                .map(str::to_owned)
+                .collect())
+        }
+
+        fn make_dir(&mut self, path: &str, owner: FileOwner) -> Result<(), String> {
+            self.entries.insert(path.to_owned(), FakeEntry::Dir(owner));
+            Ok(())
+        }
+
+        fn make_symlink(&mut self, path: &str, target: &str) -> Result<(), String> {
+            self.entries
+                .insert(path.to_owned(), FakeEntry::Symlink(target.to_owned()));
+            Ok(())
+        }
+
+        fn delete_file(&mut self, path: &str) -> Result<bool, String> {
+            Ok(self.entries.remove(path).is_some())
+        }
+    }
+
+    #[test]
+    fn converge_vp_home_replaces_legacy_js_runtime_symlink_and_is_idempotent() {
+        let mut fs = FakeVpHomeFs::default();
+        fs.insert_dir("/var/lib/orbit");
+        fs.insert_dir("/var/lib/orbit/vite-plus-home");
+        fs.insert_dir("/var/lib/orbit/vite-plus-home/cache");
+        for part in ["bin", "current", "1.10.0", "js_runtime", "config.json"] {
+            fs.insert_symlink(
+                &format!("/var/lib/orbit/vite-plus-home/{part}"),
+                &format!("/opt/orbit-runtime/current/vite-plus-home/{part}"),
+            );
+        }
+
+        assert!(converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
+        let expected_owner = FileOwner {
+            uid: crate::executor::instance::AGENT_UID,
+            gid: crate::executor::instance::APP_GID,
+            mode: 0o2770,
+        };
+        assert_eq!(
+            fs.entries.get("/var/lib/orbit/vite-plus-home/js_runtime"),
+            Some(&FakeEntry::Dir(expected_owner))
+        );
+        assert_eq!(
+            fs.entries
+                .get("/var/lib/orbit/vite-plus-home/js_runtime/node"),
+            Some(&FakeEntry::Dir(expected_owner))
+        );
+        assert_eq!(
+            fs.entries
+                .get("/var/lib/orbit/vite-plus-home/js_runtime/node/24.24.0"),
+            Some(&FakeEntry::Symlink(
+                "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.24.0".into()
+            ))
+        );
+        assert!(!converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
+    }
+
+    #[test]
+    fn converge_vp_home_preserves_downloaded_nodes_and_rotates_bundled_symlinks() {
+        let mut fs = FakeVpHomeFs::default();
+        // Simulate a container that downloaded 24.22.1 while host runtime was 24.24.0, then upgraded to 24.25.0.
+        assert!(converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
+        fs.insert_dir("/var/lib/orbit/vite-plus-home/js_runtime/node/24.22.1");
+        fs.insert_file("/var/lib/orbit/vite-plus-home/js_runtime/node/24.22.1.lock");
+
+        assert!(converge_vp_home_in(&mut fs, "orbit", "1.11.0", "24.25.0").unwrap());
+        assert!(
+            !fs.entries
+                .contains_key("/var/lib/orbit/vite-plus-home/js_runtime/node/24.24.0")
+        );
+        assert!(
+            !fs.entries
+                .contains_key("/var/lib/orbit/vite-plus-home/1.10.0")
+        );
+        assert!(
+            fs.entries
+                .contains_key("/var/lib/orbit/vite-plus-home/js_runtime/node/24.22.1")
+        );
+        assert!(
+            fs.entries
+                .contains_key("/var/lib/orbit/vite-plus-home/js_runtime/node/24.22.1.lock")
+        );
+        assert_eq!(
+            fs.entries
+                .get("/var/lib/orbit/vite-plus-home/js_runtime/node/24.25.0"),
+            Some(&FakeEntry::Symlink(
+                "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.25.0".into()
+            ))
+        );
+        assert_eq!(
+            fs.entries.get("/var/lib/orbit/vite-plus-home/1.11.0"),
+            Some(&FakeEntry::Symlink(
+                "/opt/orbit-runtime/current/vite-plus-home/1.11.0".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn converge_vp_home_prefers_baked_runtime_versions_inside_production_containers() {
+        let mut fs = FakeVpHomeFs::default();
+        fs.insert_symlink(
+            "/opt/orbit-runtime/current/vite-plus-home/current",
+            "/opt/orbit-runtime/current/vite-plus-home/1.9.0",
+        );
+        fs.insert_dir("/opt/orbit-runtime/current/vite-plus-home/js_runtime/node");
+        fs.insert_dir("/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.22.1");
+
+        assert!(converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
+        assert_eq!(
+            fs.entries
+                .get("/var/lib/orbit/vite-plus-home/js_runtime/node/24.22.1"),
+            Some(&FakeEntry::Symlink(
+                "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.22.1".into()
+            ))
+        );
+        assert!(
+            !fs.entries
+                .contains_key("/var/lib/orbit/vite-plus-home/js_runtime/node/24.24.0")
+        );
+        assert_eq!(
+            fs.entries.get("/var/lib/orbit/vite-plus-home/1.9.0"),
+            Some(&FakeEntry::Symlink(
+                "/opt/orbit-runtime/current/vite-plus-home/1.9.0".into()
+            ))
+        );
     }
 }

@@ -767,9 +767,12 @@ impl Machine for Container<'_> {
             if self.seed_archive.is_some() {
                 own_seed_workspace(|argv| incus::exec(&self.project, &self.name, 120, argv))?;
             }
+            instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
             Ok(())
         } else {
-            Ok(super::power::ensure_awake(self.ctx, self.id, None)?)
+            super::power::ensure_awake(self.ctx, self.id, None)?;
+            instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
+            Ok(())
         }
     }
 

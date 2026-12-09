@@ -1168,7 +1168,9 @@ impl Releases for Node<'_> {
         ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
             Ok(create_from_image(self.s(), FLAVOR, &prep).map(drop)?)
         })?;
-        Ok(start_container(&self.project, &prep, None)?)
+        start_container(&self.project, &prep, None)?;
+        instances::converge_vp_home(&self.s().prefix, &self.project, &prep)?;
+        Ok(())
     }
 
     fn prepare_checkout(&mut self) -> Result<Vec<Unit>, ActionError> {
