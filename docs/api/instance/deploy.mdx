@@ -51,7 +51,7 @@ curl -X POST https://gateway.example/api/v1/instances/12/deploy
 - Replaced the CLI lane with `HTTP / MCP`.
 - Replaced Swamp, Ansible, and ssh steps with a single sealed whole-action `instance.deploy` order on NATS JetStream (`orbit.agent.{node}.orders`), phase progress events (`orbit.agent.{node}.progress`), and a journaled receipt (`orbit.agent.{node}.receipts`).
 - Added the early-exit branch (`deployed: false`) when the workspace and seed already match the commit, and moved the `check` phase before the `seed` retake so a broken deploy never replaces the previous seed.
-- Automatic every-minute deploys for development defaults, the sleep/wake power helper, PHP version-link phase, Phpactor index phase, and nested-fleet sync are kept in the flow as not built yet.
+- Sleep and wake-on-request run locally via `orbit-agent`'s `wake.sock` (see `instance:sleep` and `instance:wake`); automatic every-minute deploys for development defaults, PHP version-link phase, Phpactor index phase, and nested-fleet sync remain omitted.
 </Accordion>
 
 ### Production Instance
@@ -62,7 +62,7 @@ curl -X POST https://gateway.example/api/v1/instances/12/deploy
 - Replaced the CLI lane with `HTTP / MCP` and removed the first host-checkout branch (every production Instance starts in release containers).
 - Replaced Swamp workflow steps over ssh with sealed NATS JetStream orders (`instance.capacity_read`, one whole-action `instance.deploy` with `flavor: "production"`, and `instance.release_read`) and journaled receipts (`orbit.agent.{node}.receipts`).
 - Moved capacity arithmetic and the reservations across parallel deploys to `orbit-gateway` while the agent reads host and cgroup figures; preparation stops between deploys instead of freezing into swap.
-- Swap checks for frozen preparation, freezing preparation into swap (production sleep and wake), and guest-loopback SQL listeners are kept in the flow as not built yet.
+- Production idle sleep and wake-on-request run locally via `wake.sock` with per-Instance `never_sleep` overrides; preparation containers stop between deploys instead of freezing into swap.
 - Expanded failure handling directly in the chart: pre-verification failures switch back and run `release_unused`; readback always runs after both success and failure.
 </Accordion>
 
