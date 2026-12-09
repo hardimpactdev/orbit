@@ -112,7 +112,8 @@ impl TrustedProxies {
             return (socket_ip, false);
         }
         let forwarded = headers
-            .get("x-forwarded-for")
+            .get(orbit_proto::ingress::FORWARDED_PEER_HEADER)
+            .or_else(|| headers.get("x-forwarded-for"))
             .and_then(|v| v.to_str().ok())
             .and_then(|raw| raw.rsplit(',').next())
             .and_then(|last| last.trim().parse::<IpAddr>().ok())
@@ -225,6 +226,15 @@ mod tests {
         );
         assert_eq!(
             trusted.resolve_peer(std::net::Ipv4Addr::LOCALHOST.into(), &headers),
+            (std::net::Ipv4Addr::new(10, 44, 0, 6).into(), true)
+        );
+        let mut peer_hdr = axum::http::HeaderMap::new();
+        peer_hdr.insert(
+            orbit_proto::ingress::FORWARDED_PEER_HEADER,
+            "10.44.0.6".parse().unwrap(),
+        );
+        assert_eq!(
+            trusted.resolve_peer(std::net::Ipv4Addr::LOCALHOST.into(), &peer_hdr),
             (std::net::Ipv4Addr::new(10, 44, 0, 6).into(), true)
         );
         // Missing or invalid X-Forwarded-For from a trusted proxy fails closed to 0.0.0.0.

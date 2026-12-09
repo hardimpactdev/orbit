@@ -217,7 +217,10 @@ fn browser_origin_allowed(request: &Request) -> bool {
         .extension::<crate::access::TrustedProxyForwarded>()
         .is_some()
     {
-        match request.header("x-forwarded-proto") {
+        match request
+            .header("x-orbit-forwarded-proto")
+            .or_else(|| request.header("x-forwarded-proto"))
+        {
             Some(proto) if proto.eq_ignore_ascii_case("https") => "https",
             Some(proto) if proto.eq_ignore_ascii_case("http") => "http",
             _ => request.uri().scheme_str().unwrap_or("http"),
