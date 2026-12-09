@@ -84,29 +84,49 @@ route_check() {
 }
 mbps() { awk -v b="$1" -v s="$2" 'BEGIN { if (s < 1) s = 1; printf "%.1f MB/s", b / s / 1e6 }'; }
 
-# ---- --runtime: relay a built runtime from a clone on a building host to a clone on another host (Sabre never builds) --
+# ---- --runtime: relay a built runtime between clones on the same host or over the LAN (Sabre never builds) ----
 if [ -n "$RUNTIME_FROM" ]; then
   src_host=${RUNTIME_FROM%%:*} src_ct=${RUNTIME_FROM#*:}
   dst_host=${HOST%%:*} dst_ct=${HOST#*:}
   [ -n "$src_ct" ] && [ "$src_ct" != "$RUNTIME_FROM" ] && [ -n "$dst_ct" ] && [ "$dst_ct" != "$HOST" ] \
     || die "usage: $PROG --runtime <host>:<clone> <host>:<clone>"
+  [ "$RUNTIME_FROM" != "$HOST" ] || die "runtime relay needs two different clones"
+  for clone in "$src_ct" "$dst_ct"; do
+    [[ "$clone" =~ ^[a-z][a-z0-9-]{1,40}[a-z0-9]$ ]] || die "invalid clone name"
+  done
+  runtime_on() {
+    local host=$1
+    shift
+    if fanout_is_here "$host"; then bash -c "$1"; else on "$host" "$@"; fi
+  }
+  for endpoint in "$src_host:$src_ct" "$dst_host:$dst_ct"; do
+    runtime_on "${endpoint%%:*}" "test -n \"\$(incus config get --project $PROJECT ${endpoint#*:} user.fanout-clone.base)\"" \
+      || die "$endpoint is not a fan-out clone"
+  done
   dst_lan=$(lan_of "$dst_host"); [ -n "$dst_lan" ] || die "no LAN address for $dst_host"
-  route_check "$src_host" "$dst_lan"
-  commit=$(on "$src_host" "incus exec --project $PROJECT $src_ct -- sed -n 's/^commit=//p' /srv/omega-runtime/current/VERSION" </dev/null)
-  head=$(on "$dst_host" "incus exec --project $PROJECT $dst_ct -- git -C /srv/workspace -c 'safe.directory=*' rev-parse HEAD" </dev/null)
+  [ "$src_host" = "$dst_host" ] || route_check "$src_host" "$dst_lan"
+  commit=$(runtime_on "$src_host" "incus exec --project $PROJECT $src_ct -- sed -n 's/^commit=//p' /srv/omega-runtime/current/VERSION" </dev/null)
+  head=$(runtime_on "$dst_host" "incus exec --project $PROJECT $dst_ct -- git -C /srv/workspace -c 'safe.directory=*' rev-parse HEAD" </dev/null)
   [ "$commit" = "$head" ] || die "$src_host:$src_ct runs a runtime of ${commit:0:12}; $dst_host:$dst_ct is at ${head:0:12}. Bring them to one commit first."
   say "relaying the runtime of ${commit:0:12} from $src_host:$src_ct to $dst_host:$dst_ct ($dst_lan)"
-  started=$(date +%s)
-  # The two release binaries, as tar, from the source clone through the source host straight to the destination's LAN address.
-  bytes=$(on "$src_host" "set -o pipefail; incus exec --project $PROJECT $src_ct -- tar -cf - -C /srv/omega-runtime/current/bin orbit-gateway -C /srv/omega-agent/current/bin orbit-agent </dev/null \
-    | ssh -o BatchMode=yes $dst_lan 'cat > /tmp/fanout-runtime-$dst_ct.tar && wc -c < /tmp/fanout-runtime-$dst_ct.tar'") \
-    || die "the relay to $dst_host failed"
-  secs=$(( $(date +%s) - started ))
-  say "runtime: $bytes bytes in ${secs}s = $(mbps "$bytes" "$secs") over the LAN"
-  on "$dst_host" "set -e; incus exec --project $PROJECT $dst_ct -- runuser -u agent -- mkdir -p /srv/workspace/target/release </dev/null
-    incus exec --project $PROJECT $dst_ct -- runuser -u agent -- tar -C /srv/workspace/target/release -xf - < /tmp/fanout-runtime-$dst_ct.tar
-    rm -f /tmp/fanout-runtime-$dst_ct.tar" || die "cannot unpack the runtime in $dst_host:$dst_ct"
-  on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; gateway_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; nats_auth_ensure $dst_ct; gateway_db_ready $dst_ct; wait_fleet $dst_ct 120; fleet_join $dst_ct'"
+  pack="incus exec --project $PROJECT $src_ct -- tar -cf - -C /srv/omega-runtime/current/bin orbit-gateway -C /srv/omega-agent/current/bin orbit-agent </dev/null"
+  prepare="incus exec --project $PROJECT $dst_ct -- runuser -u agent -- mkdir -p /srv/workspace/target/release </dev/null"
+  unpack="incus exec --project $PROJECT $dst_ct -- runuser -u agent -- tar -C /srv/workspace/target/release -xf -"
+  if [ "$src_host" = "$dst_host" ]; then
+    runtime_on "$dst_host" "set -eo pipefail; $prepare; $pack | $unpack"
+  else
+    started=$(date +%s)
+    # Send the two release binaries directly between the hosts over the LAN.
+    bytes=$(runtime_on "$src_host" "set -o pipefail; $pack \
+      | ssh -o BatchMode=yes $dst_lan 'cat > /tmp/fanout-runtime-$dst_ct.tar && wc -c < /tmp/fanout-runtime-$dst_ct.tar'") \
+      || die "the relay to $dst_host failed"
+    secs=$(( $(date +%s) - started ))
+    say "runtime: $bytes bytes in ${secs}s = $(mbps "$bytes" "$secs") over the LAN"
+    runtime_on "$dst_host" "set -e; $prepare
+      $unpack < /tmp/fanout-runtime-$dst_ct.tar
+      rm -f /tmp/fanout-runtime-$dst_ct.tar" || die "cannot unpack the runtime in $dst_host:$dst_ct"
+  fi
+  runtime_on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; gateway_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; nats_auth_ensure $dst_ct; gateway_db_ready $dst_ct; wait_fleet $dst_ct 120; fleet_join $dst_ct'"
   say "$dst_host:$dst_ct runs the runtime of ${commit:0:12}"
   exit 0
 fi
