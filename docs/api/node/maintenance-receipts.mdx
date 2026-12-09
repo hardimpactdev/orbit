@@ -1,0 +1,46 @@
+---
+title: "node:maintenance:receipts"
+sidebarTitle: "node:maintenance:receipts"
+openapi: "/openapi.json GET /api/v1/nodes/{node}/maintenance/receipts"
+description: "List completed maintenance receipts for a node, newest first."
+---
+
+Use `node:maintenance:receipts` to inspect the outcomes of nightly and on-demand [node maintenance](/concepts/node-maintenance) runs for a node. The endpoint returns up to 100 completed receipts ordered by `completed_at` descending.
+
+```bash
+curl https://gateway.example/api/v1/nodes/web-1/maintenance/receipts
+```
+
+## Receipt fields
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | string (UUID) | ID of the `node.maintenance` Operation that produced the receipt. |
+| `node_id` | string | Name of the node. |
+| `started_at` | string (date-time) | When the maintenance pass started. |
+| `completed_at` | string (date-time) | When the maintenance pass finished. |
+| `status` | string | Overall outcome: `succeeded` or `failed`. |
+| `os_status` | string | Linux OS `apt` upgrade outcome: `succeeded`, `failed`, or `skipped`. |
+| `items` | array | Per-Tool results for the run. |
+| `doctor_status` | string | Post-pass `doctor` health check outcome: `succeeded`, `failed`, or `skipped`. |
+| `reboot_required` | boolean or `null` | Post-maintenance Linux reboot flag (`/var/run/reboot-required`), or `null` when the agent could not confirm it. |
+| `errors` | array | Phase-level failures, each with `phase` (`prepare`, `os`, `doctor`, or `interrupted`) and `code`. |
+
+### Item fields
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `manager` | string | Tool manager (for example `apt`, `release`, `agent`). |
+| `package` | string | Package name. |
+| `old_version` | string or `null` | Installed version before the pass. |
+| `new_version` | string or `null` | Installed version after the pass. |
+| `status` | string | `updated`, `unchanged`, `blocked_by_constraint`, `skipped_pinned`, `skipped_core`, `skipped_removing`, or `failed`. |
+| `error_code` | string or `null` | Error code when `status` is `failed`. |
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No node has this name. |
+| `500` | `internal` | Internal database error. |

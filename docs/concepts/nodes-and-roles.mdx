@@ -23,6 +23,7 @@ A **node** is a machine registered in your fleet. Managed nodes run the Orbit ag
 | `online` | Whether the node's agent made a presence put within the last 15 seconds. |
 | `agent` | Liveness object with `state` and `since`. Operator nodes report `agentless`. Agent nodes report `online`, `offline`, or `not_seen` before the first check-in. In the `offline` state, `since` gives the last presence this Gateway saw, if any. Otherwise, `since` is `null`. |
 | `health` | Operator nodes report `agentless`. Agent nodes report `healthy`, `drifted`, `unverified`, or `offline`. |
+| `reboot_required` | Whether `/var/run/reboot-required` is present on a managed Linux node (`false` on macOS and operator nodes). Orbit never triggers automatic reboots; see [Node maintenance](/concepts/node-maintenance#reboot-detection). |
 | `last_seen` | When the NATS server stored the node's last presence put that this Gateway saw, or `null` when it saw none since it started. |
 | `version` | Version reported by `orbit-agent`, recorded when it changes, or `null` before first check-in. |
 | `created_at` | When the node was registered. |

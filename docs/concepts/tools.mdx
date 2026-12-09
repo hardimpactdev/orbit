@@ -9,7 +9,7 @@ The Gateway owns intent: which Tools exist, which packages Orbit owns, and which
 
 ## Tool records
 
-Each Tool record holds its node, `manager`, `package`, an optional exact `desired_version`, an optional apt `version_constraint`, the apt `repository` it comes from, and for a release or agent Tool the `release` pin (`url`, `sha256`, `source`, and an optional `unit`). [`tool:list`](/api/tool/list#response) describes every field.
+Each Tool record holds its node, `manager`, `package`, an optional exact `desired_version`, an optional apt `version_constraint`, the apt `repository` it comes from, a `pinned` flag that opts it out of [node maintenance](/concepts/node-maintenance#per-tool-pinned-opt-out), and for a release or agent Tool the `release` pin (`url`, `sha256`, `source`, and an optional `unit`). [`tool:list`](/api/tool/list#response) describes every field.
 
 A Tool's `status` follows its last action:
 
@@ -33,6 +33,7 @@ An apt repository record has its own `status`: `adding` while it is published, `
 | [`tool:install`](/api/tool/install) | Install an apt package or release binary as a Tool Orbit owns. |
 | [`tool:adopt`](/api/tool/adopt) | Take ownership of an apt package that is already installed. |
 | [`tool:update`](/api/tool/update) | Change a Tool's version or source, including the agent's version. |
+| [`tool:pin`](/api/tool/pin) | Set or clear a Tool's maintenance `pinned` flag. |
 | [`tool:remove`](/api/tool/remove) | Remove a Tool from its node. |
 | [`tool:converge`](/api/tool/converge) | Send a node's Tools to its agent again, whatever the node reports. |
 | [`tool:scan`](/api/tool/scan), [`tool:manager:list`](/api/tool/manager-list) | Ask the agent what each Tool Manager has installed, and which managers the node has. |

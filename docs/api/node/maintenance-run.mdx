@@ -1,0 +1,36 @@
+---
+title: "node:maintenance:run"
+sidebarTitle: "node:maintenance:run"
+openapi: "/openapi.json POST /api/v1/nodes/{node}/maintenance/run"
+description: "Run a serialized maintenance pass on one managed node: Linux OS apt upgrades, non-pinned Tool updates, and post-pass doctor verification."
+---
+
+Use `node:maintenance:run` to run an on-demand maintenance pass on one managed Linux or macOS node. The Gateway queues a `node.maintenance` Operation under the node's write lock and returns `202 Accepted` immediately.
+
+```bash
+curl -X POST https://gateway.example/api/v1/nodes/web-1/maintenance/run
+```
+
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for the same node replays the stored Operation (`202 Accepted`); reusing it for another node returns `409` (`operation.idempotency_conflict`). See [Safe retries](/concepts/operations#safe-retries).
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID, or read the finished receipt from [`node:maintenance:receipts`](/api/node/maintenance-receipts).
+
+## What happens
+
+1. The Gateway claims the node's write lock and creates a `running` maintenance receipt.
+2. On Linux nodes, the Gateway sends `node.apt.upgrade` to `orbit-agent`, which ensures `apt-daily-upgrade.timer`, `apt-daily.timer`, and `unattended-upgrades.service` are stopped and disabled, holds Core `.deb` pins and Gateway-tracked `apt` Tools at `Pin-Priority: -1`, and runs `apt-get update && apt-get upgrade -y`. macOS nodes skip this phase (`os_status: "skipped"`).
+3. The Gateway runs `tool:update` for each owned, non-core, non-removing, non-pinned Tool on the node and records each item's before/after versions and status in the receipt.
+4. The Gateway runs a post-pass `doctor` check on the node, records `reboot_required` from `/var/run/reboot-required` (Linux), updates the node's cached state, and verifies that node health is `healthy`.
+5. The Gateway persists the final receipt and releases the node lock. If any phase or Tool failed, the receipt is stored as `failed` and the Operation fails with `node.maintenance_failed`.
+
+See [Node maintenance](/concepts/node-maintenance) for the nightly schedule (`ORBIT_NODE_MAINTENANCE_UTC`), Linux `apt` ownership, and per-tool pinning.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No node has this name. |
+| `409` | `node.maintenance_unmanaged` | The node is not a managed Linux or macOS node. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.maintenance` request. |
+| `422` | `validation.failed` | Invalid `Idempotency-Key` header. |
+| `500` | `internal` | Internal database error. |

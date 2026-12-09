@@ -21,7 +21,7 @@ The navigation bar organizes your fleet into seven sections:
 | Section | What it shows |
 | --- | --- |
 | **Dashboard** | Online node counts, active Instances and Routes, Process health compared against `desired_state`, running Operations with phase progress bars, recent changes and failures, and Gateway status. |
-| **Nodes** | Every enrolled node with its online status, health and drift state, roles, agent version, host address, and time since its last heartbeat. |
+| **Nodes** | Every enrolled node with its online status, health and drift state, `reboot_required` flag, roles, agent version, host address, and time since its last heartbeat. |
 | **Instances** | Instances across Projects and nodes with branch, status, URL, container name, and last update time. |
 | **Routes** | Published domains, visibility (`private` or `public`), owning node and Instance, upstream, and target counts. |
 | **Processes** | Node and Instance Processes with runtime, `desired_state`, record status, live systemd unit state, and on-demand log viewing (last 140 lines via [`process:logs`](/api/process/logs)). |
