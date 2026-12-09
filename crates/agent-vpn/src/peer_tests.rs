@@ -109,6 +109,108 @@ fn sets_split_dns_on_the_link_and_writes_the_marker() {
 }
 
 #[test]
+fn loads_the_local_apparmor_policy_before_starting_a_confined_peer() {
+    let f = Fixture::new("orbit");
+    f.write(
+        "apparmor.d/wg-quick",
+        "include if exists <local/wg-quick>\n",
+    );
+
+    apply(&f.host, &input(true)).unwrap();
+
+    let local = f.read("apparmor.d/local/wg-quick");
+    for rule in [
+        "path=/org/freedesktop/resolve1\n",
+        "interface=org.freedesktop.resolve1.Manager",
+        r#"member="{RevertLink,GetLink,SetLinkDefaultRoute}""#,
+        "path=/org/freedesktop/resolve1/link/*",
+        "interface=org.freedesktop.DBus.Properties",
+        r#"member="{Get,GetAll}""#,
+        "file r /etc/nsswitch.conf,",
+        "file r /etc/passwd,",
+    ] {
+        assert!(local.contains(rule), "local profile is missing {rule}");
+    }
+    assert!(f.exists("state/apparmor-loaded"));
+    assert!(f.exists("state/active"));
+    assert_eq!(f.read("state/resolver/default-route").trim(), "no");
+}
+
+#[test]
+fn repairs_apparmor_for_a_running_peer_once_and_preserves_local_rules() {
+    let f = Fixture::new("orbit");
+    let input = input(true);
+    apply(&f.host, &input).unwrap();
+    f.write(
+        "apparmor.d/wg-quick",
+        "include if exists <local/wg-quick>\n",
+    );
+    fs::create_dir(f.root.join("apparmor.d/local")).unwrap();
+    let custom = "  # Site policy\n  file r /etc/group,";
+    f.write("apparmor.d/local/wg-quick", custom);
+    assert!(observe(&f.host).is_none());
+
+    f.clear_log();
+    let out = apply(&f.host, &input).unwrap();
+    assert_eq!(out["config_changed"], false);
+    assert_eq!(out["restarted"], false);
+    assert!(
+        f.commands()
+            .iter()
+            .any(|cmd| cmd == "apparmor_parser -r ROOT/apparmor.d/wg-quick")
+    );
+    assert!(observe(&f.host).is_some());
+    let local_path = f.root.join("apparmor.d/local/wg-quick");
+    let local = fs::read_to_string(&local_path).unwrap();
+    let modified = fs::metadata(&local_path).unwrap().modified().unwrap();
+    assert!(local.starts_with(&format!("{custom}\n")));
+
+    f.clear_log();
+    apply(&f.host, &input).unwrap();
+    assert_eq!(fs::read_to_string(&local_path).unwrap(), local);
+    assert_eq!(
+        fs::metadata(&local_path).unwrap().modified().unwrap(),
+        modified
+    );
+    assert!(
+        !f.commands()
+            .iter()
+            .any(|cmd| cmd.starts_with("apparmor_parser "))
+    );
+}
+
+#[test]
+fn skips_the_local_override_when_the_package_profile_is_absent() {
+    let f = Fixture::new("orbit");
+    apply(&f.host, &input(true)).unwrap();
+    assert!(!f.exists("apparmor.d/local"));
+    assert!(
+        !f.commands()
+            .iter()
+            .any(|cmd| cmd.starts_with("apparmor_parser "))
+    );
+}
+
+#[test]
+fn retries_apparmor_after_a_failed_reload() {
+    let f = Fixture::new("orbit");
+    f.write(
+        "apparmor.d/wg-quick",
+        "include if exists <local/wg-quick>\n",
+    );
+    f.flag("apparmor-reload-failure");
+    let err = apply(&f.host, &input(true)).unwrap_err();
+    assert!(err.starts_with("wireguard.peer_apparmor_failed:"), "{err}");
+    assert!(!f.exists("apparmor.d/local/wg-quick"));
+    assert!(!f.exists("state/active"));
+
+    f.unflag("apparmor-reload-failure");
+    apply(&f.host, &input(true)).unwrap();
+    assert!(f.exists("state/apparmor-loaded"));
+    assert!(f.exists("state/active"));
+}
+
+#[test]
 fn routing_domains_that_match_accounts_never_expand_to_home_directories() {
     let mut policy = input(true).dns.unwrap();
     policy.domains = vec!["root".into()];
@@ -119,12 +221,12 @@ fn routing_domains_that_match_accounts_never_expand_to_home_directories() {
 fn repairs_live_dns_drift_without_restarting_the_tunnel() {
     let f = Fixture::new("orbit");
     apply(&f.host, &input(true)).unwrap();
-    f.write("state/resolver/domain", "\n");
+    f.write("state/resolver/default-route", "yes\n");
     f.clear_log();
     let out = apply(&f.host, &input(true)).unwrap();
     assert_eq!(out["dns"]["changed"], true);
     assert_eq!(out["restarted"], false);
-    assert_eq!(f.read("state/resolver/domain").trim(), "~orbit ~test");
+    assert_eq!(f.read("state/resolver/default-route").trim(), "no");
 }
 
 #[test]

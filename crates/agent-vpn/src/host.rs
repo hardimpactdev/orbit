@@ -55,6 +55,8 @@ pub struct Host {
     pub wireguard: PathBuf,
     /// `/etc/sysctl.d`, where the hub keeps IPv4 forwarding on.
     pub sysctl: PathBuf,
+    /// `/etc/apparmor.d`, where the peer extends the packaged wg-quick profile.
+    pub apparmor: PathBuf,
     /// The WireGuard interface name. It defaults to the name prefix.
     pub interface: String,
     /// The lock every WireGuard and peer DNS change on the node shares.
@@ -69,6 +71,7 @@ impl Host {
         Self {
             wireguard: PathBuf::from("/etc/wireguard"),
             sysctl: PathBuf::from("/etc/sysctl.d"),
+            apparmor: PathBuf::from("/etc/apparmor.d"),
             interface: prefix.into(),
             lock: PathBuf::from(format!("/run/lock/{prefix}-wireguard.lock")),
             bin: None,
@@ -112,10 +115,9 @@ impl Host {
     fn program(&self, name: &str) -> PathBuf {
         match &self.bin {
             Some(bin) => bin.join(name),
-            None => PathBuf::from(if name == "sysctl" {
-                "/usr/sbin"
-            } else {
-                "/usr/bin"
+            None => PathBuf::from(match name {
+                "sysctl" | "apparmor_parser" => "/usr/sbin",
+                _ => "/usr/bin",
             })
             .join(name),
         }

@@ -114,6 +114,8 @@ pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Valu
         return Err("wireguard.peer_dns_uplink_missing".into());
     }
 
+    peer_dns::ensure_apparmor(host)
+        .map_err(|error| format!("wireguard.peer_apparmor_failed: {error}"))?;
     let config = host.config();
     let previous = fs::read(&config).ok();
     let rendered = render(host, input);
@@ -227,6 +229,7 @@ pub(super) fn observe(host: &Host) -> Option<WireGuardPeerState> {
     let config = fs::read(host.config()).ok()?;
     if config != render(host, &input).as_bytes()
         || !host.key().is_file()
+        || !peer_dns::apparmor_matches(host)
         || host.address().ok().flatten() != Some(input.address)
     {
         return None;
