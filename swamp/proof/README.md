@@ -68,6 +68,9 @@ clones. Take `base` snapshots of the inner guests and both attached Instance poo
 requires a clone marker, the local Incus remote, and the isolated guest addresses. It checks Ubuntu 26.04 on the outer clone
 and on the two managed app guests. The copied base supplies the inner test Gateway.
 
+If `dpkg --audit` reports a damaged package in the copied app-dev guest, repair the guest before taking its `base` snapshot.
+The Tool cases expect APT to leave packages outside the requested Tool alone.
+
 For the native updater case, build `orbit-gateway` from the exact clone runtime commit with `ORBIT_GATEWAY_BUILD_COMMIT`
 set to that full SHA. Use the host build wrapper on Beast or Shark. Copy the executable into `/home/agent/s5-gateway-build`
 in the clone assigned `gateway:release:deploy`. The case stages and runs that binary from the clone Gateway's release layout.
