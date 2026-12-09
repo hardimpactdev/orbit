@@ -32,6 +32,7 @@ use crate::{
     db::{
         databases as ddb,
         instances::{self as idb, Instance, status},
+        node_services as nsdb,
         projects::{self as pdb, Project},
         routes as rdb, websockets as wdb,
     },
@@ -812,12 +813,13 @@ async fn plan_attachments(
     Ok(out)
 }
 
-/// The default's database and WebSocket attachment keys and network access. The agent removes them for the seed and
-/// restores them before the units start. Null for an Instance without attachments. Secrets.
+/// The default's attachment keys and network access. The agent removes them for the seed and restores them before
+/// the units start. Null for an Instance without attachments. Secrets.
 async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, JobError> {
     let targets = ddb::targets(i.id).await.map_err(db_err)?;
     let websocket = wdb::target(i.id).await.map_err(db_err)?.is_some();
-    if targets.is_empty() && !websocket {
+    let services = nsdb::list(i.id).await.map_err(db_err)?;
+    if targets.is_empty() && !websocket && services.is_empty() {
         return Ok(Value::Null);
     }
     let mut keys: Vec<String> = targets
@@ -834,7 +836,7 @@ async fn deploy_attachments(state: &AppState, i: &Instance) -> Result<Value, Job
             Some(json!({"key": key, "value": render_value(value)}))
         })
         .collect();
-    let access = attach::current_access(i, &state.domain_suffix)
+    let access = attach::current_access_with_services(i, &state.domain_suffix, &services)
         .await
         .map_err(db_err)?;
     Ok(json!({"environment": environment, "access": access}))
@@ -938,6 +940,7 @@ pub fn holding_kinds() -> Vec<&'static str> {
         super::relocate::KIND,
         crate::api::instances::setup::SETUP,
         action::INSTANCE_MAILPIT_SETUP,
+        crate::api::instances::node_services::ATTACH,
         crate::api::instances::node_services::DETACH,
     ];
     kinds.extend(attach::kind::ALL);

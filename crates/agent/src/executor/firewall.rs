@@ -396,6 +396,13 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             }
             return firewall.sync().map_err(|err| err.to_string());
         };
+        // Docker can keep its LAN listeners across a firewall mode change.
+        if mode == PolicyMode::Coexist
+            && current.is_none_or(|config| config.mode == PolicyMode::Enforce)
+            && !self.lan_databases()?.is_empty()
+        {
+            return Err("firewall.lan_databases_active: remove managed database LAN binds before switching to coexistence".into());
+        }
         let transport_ports = match ports.or(current.and_then(|config| config.transport_ports)) {
             Some(ports) => Some(ports),
             None => self.initial_transport_ports()?,
@@ -437,55 +444,62 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             in_sync,
         }))
     }
+
+    fn set_lan_database(
+        &self,
+        slug: &str,
+        listener: Option<LanDatabase>,
+    ) -> Result<Option<LanDatabase>, String> {
+        let _guard = LOCK.lock().expect("firewall lock is poisoned");
+        let mut records = self.lan_databases()?;
+        if listener.is_none() && !records.contains_key(slug) {
+            return Ok(None);
+        }
+        let config = self.load()?;
+        if listener.is_some() && config.is_none_or(|config| config.mode != PolicyMode::Enforce) {
+            return Ok(None);
+        }
+        let config = config.ok_or("firewall.store_failed: firewall was not restored")?;
+        match listener {
+            Some(listener) => records.insert(slug.to_owned(), listener),
+            None => records.remove(slug),
+        };
+        let mut firewall = self.firewall(config.mode, config.transport_ports);
+        let previous = std::mem::take(&mut firewall.policy.lan_databases);
+        if config.mode == PolicyMode::Enforce {
+            firewall
+                .policy
+                .lan_databases
+                .extend(records.values().copied().collect::<BTreeSet<_>>());
+        }
+        firewall.sync().map_err(|error| error.to_string())?;
+        let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
+        let saved = orbit_host::file_publish(
+            &self.lan_databases_path(),
+            &data,
+            orbit_host::FileMode {
+                owner: None,
+                mode: 0o600,
+            },
+        );
+        if let Err(error) = saved {
+            firewall.policy.lan_databases = previous;
+            firewall.sync().map_err(|rollback| {
+                format!("save LAN database policy: {error}; restore: {rollback}")
+            })?;
+            return Err(format!("save LAN database policy: {error}"));
+        }
+        Ok(listener)
+    }
 }
 
-/// Converges the source-scoped LAN allowance for one published database.
+/// Installs the scoped LAN policy before returning a listener the database can publish.
 pub(super) fn set_lan_database(
     settings: &roles::Settings,
     slug: &str,
     listener: Option<LanDatabase>,
-) -> Result<(), String> {
-    let _guard = LOCK.lock().expect("firewall lock is poisoned");
-    let host = HostFirewall::system(settings);
-    let mut records = host.lan_databases()?;
-    if records.get(slug).copied() == listener && listener.is_none() {
-        return Ok(());
-    }
-    let config = host.configured()?;
-    match listener {
-        Some(listener) => {
-            records.insert(slug.to_owned(), listener);
-        }
-        None => {
-            records.remove(slug);
-        }
-    }
-    let mut firewall = host.firewall(config.mode, config.transport_ports);
-    let previous = std::mem::take(&mut firewall.policy.lan_databases);
-    if config.mode == PolicyMode::Enforce {
-        firewall
-            .policy
-            .lan_databases
-            .extend(records.values().copied().collect::<BTreeSet<_>>());
-    }
-    firewall.sync().map_err(|error| error.to_string())?;
-    let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
-    let saved = orbit_host::file_publish(
-        &host.lan_databases_path(),
-        &data,
-        orbit_host::FileMode {
-            owner: None,
-            mode: 0o600,
-        },
-    );
-    if let Err(error) = saved {
-        firewall.policy.lan_databases = previous;
-        firewall.sync().map_err(|rollback| {
-            format!("save LAN database policy: {error}; restore: {rollback}")
-        })?;
-        return Err(format!("save LAN database policy: {error}"));
-    }
-    Ok(())
+) -> Result<Option<LanDatabase>, String> {
+    HostFirewall::system(settings).set_lan_database(slug, listener)
 }
 
 fn failure(error: orbit_firewall::Failure) -> orbit_proto::ActionError {
@@ -732,6 +746,43 @@ pub(crate) mod tests {
 
     fn failing_probe() -> io::Result<PolicyMode> {
         Err(io::Error::other("ufw status failed"))
+    }
+
+    #[test]
+    fn a_database_can_publish_its_lan_address_only_with_scoped_firewall_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        let listener = LanDatabase {
+            address: "10.20.30.40".parse().unwrap(),
+            port: NonZeroU16::new(5432).unwrap(),
+        };
+        let has_lan_rule = || {
+            kernel.table.borrow().as_ref().is_some_and(|table| {
+                table
+                    .rules
+                    .iter()
+                    .any(|rule| rule.chain == "forward" && rule.comment == "floor:lan-database")
+            })
+        };
+
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        assert_eq!(host.set_lan_database("pg", Some(listener)).unwrap(), None);
+        assert!(!has_lan_rule());
+
+        host.configure(None, || Some(PolicyMode::Enforce)).unwrap();
+        assert_eq!(
+            host.set_lan_database("pg", Some(listener)).unwrap(),
+            Some(listener)
+        );
+        assert!(has_lan_rule());
+        assert!(host.configure(None, || Some(PolicyMode::Coexist)).is_err());
+        assert!(has_lan_rule());
+
+        host.set_lan_database("pg", None).unwrap();
+        host.configure(None, || Some(PolicyMode::Coexist)).unwrap();
+        assert!(!has_lan_rule());
     }
 
     #[test]

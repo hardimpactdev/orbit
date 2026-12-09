@@ -31,7 +31,7 @@ pub(crate) fn key(id: i64) -> crate::locks::Key {
 }
 
 pub(crate) fn busy(state: &AppState, id: i64) -> bool {
-    state.locks.held_by(&key(id), &super::kind::PROCESS)
+    state.locks.held(&key(id))
 }
 
 /// Where a Process's unit lives.
