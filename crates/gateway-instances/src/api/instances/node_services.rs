@@ -158,23 +158,27 @@ async fn endpoint(
         {
             return Ok(address);
         }
-    } else if let [binding] = bindings {
-        if service
-            .wireguard_ip
-            .as_deref()
-            .and_then(|ip| ip.parse().ok())
-            == Some(binding.host_ip)
-            && binding.host_ip.is_private()
-        {
-            return Ok(binding.host_ip);
-        }
+    } else if !bindings.is_empty()
+        && bindings
+            .iter()
+            .all(|binding| binding.host_ip.is_private() && !binding.host_ip.is_loopback())
+    {
         let consumer = db::get_node(instance_node).await?;
-        if crate::lan::peer(
+        if let Some(lan) = crate::lan::peer(
             consumer.as_ref().and_then(|n| n.lan_ip.as_deref()),
             service.lan_ip.as_deref(),
-        ) == Some(binding.host_ip)
+        ) && bindings.iter().any(|binding| binding.host_ip == lan)
         {
-            return Ok(binding.host_ip);
+            return Ok(lan);
+        }
+        if let Some(wg) = service
+            .wireguard_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+            .filter(|ip| ip.is_private())
+            && bindings.iter().any(|binding| binding.host_ip == wg)
+        {
+            return Ok(wg);
         }
     }
     Err(invalid(
@@ -543,5 +547,107 @@ mod tests {
                 .await
                 .eligible
         );
+    }
+
+    #[laravel::test(app = test_app)]
+    async fn dual_lan_and_wireguard_node_service_prefers_lan_then_falls_back_to_wireguard(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        for node in ["app-prod", "dev-host", "services"] {
+            db::insert_node(node, "h", &[], Utc::now()).await.unwrap();
+        }
+        db::access::set_address("services", Some("10.44.0.3"))
+            .await
+            .unwrap();
+        for (node, lan) in [
+            ("services", "10.0.0.6"),
+            ("app-prod", "10.0.0.4"),
+            ("dev-host", "192.168.6.20"),
+        ] {
+            db::sql("UPDATE nodes SET lan_ip = ?2 WHERE name = ?1")
+                .unwrap()
+                .bind(node)
+                .bind(lan)
+                .statement()
+                .await
+                .unwrap();
+        }
+        let agent = s.bus.agent().unwrap();
+        for node in ["app-prod", "dev-host"] {
+            db::record_seal_key(node, &agent.seal_key(node))
+                .await
+                .unwrap();
+            crate::presence::test_seen(node, "0.1.0", Utc::now())
+                .await
+                .unwrap();
+        }
+        let prod_id = instance_on(
+            "app-prod",
+            "mealou",
+            "laravel-app",
+            db::instances::status::ACTIVE,
+        )
+        .await;
+        let dev_id = instance_on(
+            "dev-host",
+            "hauzer",
+            "laravel-app",
+            db::instances::status::ACTIVE,
+        )
+        .await;
+        let process = processes::insert_process(
+            &processes::NewProcess {
+                node: "services".into(),
+                instance_id: None,
+                project_process_id: None,
+                name: "powersync-mealou".into(),
+                runtime: "docker".into(),
+                desired_state: "running".into(),
+                spec: json!({
+                    "image": format!("powersync@sha256:{}", "b".repeat(64)),
+                    "ports": ["10.0.0.6:8095:8080", "10.44.0.3:8095:8080"]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .id;
+        db::sql("UPDATE processes SET status = 'active' WHERE id = ?1")
+            .unwrap()
+            .bind(process)
+            .statement()
+            .await
+            .unwrap();
+
+        let body = json!({
+            "process_id": process,
+            "port": 8095,
+            "host_env_key": "POWERSYNC_HOST",
+            "port_env_key": "POWERSYNC_PORT",
+        });
+        let (status, prod_reply) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{prod_id}/node-service-targets"),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{prod_reply}");
+        assert_eq!(prod_reply["data"]["address"], "10.0.0.6");
+
+        let (status, dev_reply) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{dev_id}/node-service-targets"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{dev_reply}");
+        assert_eq!(dev_reply["data"]["address"], "10.44.0.3");
     }
 }

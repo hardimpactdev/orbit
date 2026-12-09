@@ -41,6 +41,7 @@ use orbit_gateway_core::presence;
 #[cfg(test)]
 use orbit_gateway_core::presets;
 mod project_import;
+mod services_import;
 use orbit_gateway_core::realtime;
 #[cfg(test)]
 use orbit_gateway_core::redact;
@@ -128,9 +129,31 @@ fn main() -> ExitCode {
             }
         };
     }
+    // `orbit-gateway import-services <manifest.json> [--dry-run]` registers existing production
+    // database servers, connections, users, and node Processes in ORBIT_DB without restarting containers.
+    if std::env::args().nth(1).as_deref() == Some("import-services") {
+        return match services_import::run(std::env::args().skip(2).collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // `orbit-gateway fleet-ca <generate|import|show>` manages the Fleet Root CA in ORBIT_DB.
     if std::env::args().nth(1).as_deref() == Some("fleet-ca") {
         return match fleet_ca(std::env::args().skip(2).collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // `orbit-gateway import-services <manifest.json> [--dry-run]` performs the one-time offline
+    // registration of pre-existing `services` DB servers, connections, users, and Processes.
+    if std::env::args().nth(1).as_deref() == Some("import-services") {
+        return match services_import::run(std::env::args().skip(2).collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("orbit-gateway: {err:#}");
