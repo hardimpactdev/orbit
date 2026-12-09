@@ -753,7 +753,7 @@ impl<'a> Node<'a> {
             "0644",
             render::web_config(&p.web, &proxy, render::Mode::Production)?.as_bytes(),
         )?;
-        push_file(
+        let web_unit_changed = incus::push_file_changed(
             &self.project,
             name,
             &format!("/etc/systemd/system/{}", n.web_unit()),
@@ -762,7 +762,11 @@ impl<'a> Node<'a> {
             "0644",
             render::web_unit(&n, &p.web).as_bytes(),
         )?;
-        exec(&self.project, name, 60, &["systemctl", "daemon-reload"])?;
+        // Preparation never starts FrankenPHP itself (its ZFS clones boot fresh systemd), so only a
+        // reawakened live/old container needs daemon-reload when the unit file changed.
+        if web_unit_changed && name != self.prep() {
+            exec(&self.project, name, 60, &["systemctl", "daemon-reload"])?;
+        }
         let container = Container::new(self.project.clone(), name.to_owned());
         let installed =
             processes::install_release_definitions(self.ctx, &container, self.id, &p.processes)?;
@@ -818,31 +822,62 @@ impl<'a> Node<'a> {
             ));
         }
         let prep = self.prep();
-        let bundle = format!("/tmp/{prep}-{}.bundle", std::process::id());
-        let made = orbit_git::bundle_ensure(
-            &orbit_git::NodeSystem::new(),
-            &orbit_git::BundleInput::new(&mirror, &refname, &bundle).map_err(git_error)?,
+        let state_out = as_agent(
+            &self.project,
+            &prep,
+            WORKSPACE,
+            60,
+            &[],
+            &["bash", "-euc", PREP_GIT_STATE_SCRIPT, "bash", sha],
         )
-        .map_err(git_error);
-        let pushed = made.and_then(|_| {
-            incus::push_node_file(
-                &self.project,
-                &prep,
-                &bundle,
-                "/tmp/release.bundle",
-                (AGENT_UID, AGENT_UID, "0600"),
-            )
-        });
-        let _ = fs::remove_file(&bundle);
-        pushed?;
-        let script = r#"[ -d .git ] || git init -q --initial-branch orbit/unborn
+        .unwrap_or_default();
+        let prep_state = parse_prep_git_state(&state_out);
+        let needs_bundle = prep_state != PrepGitState::HasCommit;
+        if needs_bundle {
+            let system = orbit_git::NodeSystem::new();
+            let exclude = match &prep_state {
+                PrepGitState::Head(prep_head)
+                    if mirror_holds(&system, &mirror, prep_head).unwrap_or(false) =>
+                {
+                    vec![prep_head.clone()]
+                }
+                _ => Vec::new(),
+            };
+            let bundle = format!("/tmp/{prep}-{}.bundle", std::process::id());
+            let input = orbit_git::BundleInput::new(&mirror, &refname, &bundle)
+                .map_err(git_error)?
+                .excluding(exclude)
+                .map_err(git_error)?;
+            let made = orbit_git::bundle_ensure(&system, &input).map_err(git_error);
+            let pushed = made.and_then(|_| {
+                incus::push_node_file(
+                    &self.project,
+                    &prep,
+                    &bundle,
+                    "/tmp/release.bundle",
+                    (AGENT_UID, AGENT_UID, "0600"),
+                )
+            });
+            let _ = fs::remove_file(&bundle);
+            pushed?;
+        }
+        let script = if needs_bundle {
+            r#"[ -d .git ] || git init -q --initial-branch orbit/unborn
 git fetch -q /tmp/release.bundle "+refs/heads/$1:refs/remotes/origin/$1"
 git read-tree "$2"
 git update-index -q --refresh >/dev/null 2>&1 || true
 git clean -qffdx -e /vendor/ -e /node_modules/
 git update-ref --no-deref HEAD "$2"
 git reset -q --hard "$2"
-test "$(git rev-parse HEAD)" = "$2""#;
+test "$(git rev-parse HEAD)" = "$2""#
+        } else {
+            r#"git read-tree "$2"
+git update-index -q --refresh >/dev/null 2>&1 || true
+git clean -qffdx -e /vendor/ -e /node_modules/
+git update-ref --no-deref HEAD "$2"
+git reset -q --hard "$2"
+test "$(git rev-parse HEAD)" = "$2""#
+        };
         let done = as_agent(
             &self.project,
             &prep,
@@ -851,7 +886,9 @@ test "$(git rev-parse HEAD)" = "$2""#;
             &[],
             &["bash", "-euc", script, "bash", &p.branch, sha],
         );
-        incus::remove_file(&self.project, &prep, "/tmp/release.bundle")?;
+        if needs_bundle {
+            incus::remove_file(&self.project, &prep, "/tmp/release.bundle")?;
+        }
         done.map(drop).map_err(|e| {
             ActionError::coded("deployment.step_failed", format_args!("checkout: {e}"))
         })
@@ -1776,6 +1813,58 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
                 )
             })
     }
+}
+
+/// Probes preparation's `.git` state so `checkout` can skip bundling when `sha` is already present
+/// or send an incremental bundle excluding preparation's current `HEAD`.
+const PREP_GIT_STATE_SCRIPT: &str = r#"if [ ! -d .git ]; then
+  printf 'FRESH\n'
+elif git cat-file -e "$1^{commit}" 2>/dev/null; then
+  printf 'HAS_COMMIT\n'
+else
+  head=$(git rev-parse --verify HEAD 2>/dev/null || true)
+  printf 'HEAD:%s\n' "$head"
+fi"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrepGitState {
+    Fresh,
+    HasCommit,
+    Head(String),
+}
+
+fn parse_prep_git_state(output: &str) -> PrepGitState {
+    let line = output.trim();
+    if line == "HAS_COMMIT" {
+        return PrepGitState::HasCommit;
+    }
+    if let Some(head) = line.strip_prefix("HEAD:")
+        && matches!(head.len(), 40 | 64)
+        && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return PrepGitState::Head(head.to_owned());
+    }
+    PrepGitState::Fresh
+}
+
+fn mirror_holds(
+    system: &orbit_git::NodeSystem,
+    mirror: &str,
+    commit: &str,
+) -> Result<bool, ActionError> {
+    let held = orbit_git::history_read(
+        system,
+        &orbit_git::HistoryInput::new(
+            mirror,
+            vec![orbit_git::HistoryQuery::Holds(vec![commit.to_owned()])],
+        )
+        .map_err(git_error)?,
+    )
+    .map_err(git_error)?;
+    Ok(matches!(
+        held.answers.as_slice(),
+        [orbit_git::Answer::Commits(found)] if !found.is_empty()
+    ))
 }
 
 /// Starts the web server and checks revision, storage link, PHP extensions, and web unit active state in one exec.
@@ -3064,5 +3153,22 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parse_prep_git_state_recognizes_existing_commit_head_and_fresh() {
+        assert_eq!(
+            parse_prep_git_state("HAS_COMMIT\n"),
+            PrepGitState::HasCommit
+        );
+        let sha = "a".repeat(40);
+        assert_eq!(
+            parse_prep_git_state(&format!("HEAD:{sha}\n")),
+            PrepGitState::Head(sha)
+        );
+        assert_eq!(parse_prep_git_state("HEAD:\n"), PrepGitState::Fresh);
+        assert_eq!(parse_prep_git_state("HEAD:not-a-sha\n"), PrepGitState::Fresh);
+        assert_eq!(parse_prep_git_state("FRESH\n"), PrepGitState::Fresh);
+        assert_eq!(parse_prep_git_state(""), PrepGitState::Fresh);
     }
 }
