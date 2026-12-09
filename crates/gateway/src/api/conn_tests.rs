@@ -777,3 +777,403 @@ fn a_failed_issue_leaves_nothing_held() {
         );
     });
 }
+
+#[derive(Default)]
+struct FakeHostConnState {
+    environment_id: String,
+    admin_tokens: std::collections::HashMap<String, String>, // token -> session_id
+    prior_gateway_sessions: Vec<String>,
+    pending_pairings: std::collections::HashMap<String, String>, // code -> label
+    held_sessions: Vec<(String, String, String)>,                // (session_id, label, token)
+    revoked_session_ids: Vec<String>,
+    logged_out_tokens: Vec<String>,
+    next_id: usize,
+}
+
+async fn start_fake_host_conn(
+    environment_id: &str,
+    admin_token: &str,
+    prior_gateway_id: Option<&str>,
+) -> (String, Arc<std::sync::Mutex<FakeHostConnState>>) {
+    use axum::{
+        Form, Json, Router,
+        extract::State,
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    let mut initial = FakeHostConnState {
+        environment_id: environment_id.to_owned(),
+        ..Default::default()
+    };
+    initial
+        .admin_tokens
+        .insert(admin_token.to_owned(), "admin-current".to_owned());
+    if let Some(prior) = prior_gateway_id {
+        initial.prior_gateway_sessions.push(prior.to_owned());
+    }
+    let state = Arc::new(std::sync::Mutex::new(initial));
+    let app = Router::new()
+        .route(
+            "/.well-known/t3/environment",
+            get(|State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>| async move {
+                let id = st.lock().unwrap().environment_id.clone();
+                Json(json!({ "environmentId": id, "label": "fake-host" }))
+            }),
+        )
+        .route(
+            "/api/auth/session",
+            get(
+                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>, headers: HeaderMap| async move {
+                    let token = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "));
+                    let ok = token.is_some_and(|t| st.lock().unwrap().admin_tokens.contains_key(t));
+                    if ok {
+                        Json(json!({ "authenticated": true, "expiresAt": "2027-01-01T00:00:00Z" }))
+                    } else {
+                        Json(json!({ "authenticated": false }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/auth/clients",
+            get(
+                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>, headers: HeaderMap| async move {
+                    let token = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .unwrap_or_default();
+                    let guard = st.lock().unwrap();
+                    let Some(current_id) = guard.admin_tokens.get(token) else {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                    };
+                    let mut rows = vec![json!({
+                        "sessionId": current_id,
+                        "subject": "cli-session",
+                        "current": true,
+                        "client": { "label": "Orbit Gateway" }
+                    })];
+                    for prior in &guard.prior_gateway_sessions {
+                        rows.push(json!({
+                            "sessionId": prior,
+                            "subject": "cli-session",
+                            "current": false,
+                            "client": { "label": "Orbit Gateway" }
+                        }));
+                    }
+                    for (sid, label, _) in &guard.held_sessions {
+                        rows.push(json!({
+                            "sessionId": sid,
+                            "subject": "orbit-held-session",
+                            "current": false,
+                            "client": { "label": label }
+                        }));
+                    }
+                    (StatusCode::OK, Json(Value::Array(rows)))
+                },
+            ),
+        )
+        .route(
+            "/api/auth/pairing-token",
+            post(
+                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let token = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .unwrap_or_default();
+                    let mut guard = st.lock().unwrap();
+                    if !guard.admin_tokens.contains_key(token) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                    }
+                    assert_eq!(body["orbitHeld"], true);
+                    assert_eq!(body["sessionTtl"], "until-revoked");
+                    guard.next_id += 1;
+                    let code = format!("pair-code-{}", guard.next_id);
+                    let label = body["label"].as_str().unwrap_or("held").to_owned();
+                    guard.pending_pairings.insert(code.clone(), label.clone());
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": format!("pair-{}", guard.next_id),
+                            "credential": code,
+                            "label": label,
+                            "expiresAt": "2027-01-01T00:00:00Z"
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/oauth/token",
+            post(
+                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>,
+                 Form(fields): Form<std::collections::HashMap<String, String>>| async move {
+                    let mut guard = st.lock().unwrap();
+                    let code = fields.get("subject_token").cloned().unwrap_or_default();
+                    let Some(label) = guard.pending_pairings.remove(&code) else {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad_code" })));
+                    };
+                    guard.next_id += 1;
+                    let sid = format!("held-sid-{}", guard.next_id);
+                    let access_token = format!("host-bearer-{}", guard.next_id);
+                    guard
+                        .held_sessions
+                        .push((sid, label, access_token.clone()));
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": access_token,
+                            "token_type": "Bearer",
+                            "expires_in": 315360000
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/auth/clients/revoke",
+            post(
+                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let token = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .unwrap_or_default();
+                    let mut guard = st.lock().unwrap();
+                    if !guard.admin_tokens.contains_key(token) {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                    }
+                    let sid = body["sessionId"].as_str().unwrap_or_default().to_owned();
+                    guard.revoked_session_ids.push(sid.clone());
+                    guard.prior_gateway_sessions.retain(|id| id != &sid);
+                    guard.held_sessions.retain(|(id, _, _)| id != &sid);
+                    (StatusCode::OK, Json(json!({ "revoked": true })))
+                },
+            ),
+        )
+        .route(
+            "/api/auth/logout",
+            post(
+                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>, headers: HeaderMap| async move {
+                    if let Some(token) = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                    {
+                        let mut guard = st.lock().unwrap();
+                        guard.admin_tokens.remove(token);
+                        guard.logged_out_tokens.push(token.to_owned());
+                    }
+                    (StatusCode::OK, Json(json!({ "revoked": true })))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), state)
+}
+
+async fn send_as(
+    s: &TestState,
+    ip: IpAddr,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = s.app.request(method, uri).with_ip(ip);
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let res = req.await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+#[test]
+fn host_node_conn_register_list_held_session_and_access_revoke() {
+    with_agent(answer, async |s, _agent| {
+        let now = Utc::now();
+        let (url, fake) =
+            start_fake_host_conn("host-env-nick", "admin-tok-1", Some("old-gw-sid")).await;
+        // Host node `nick` has `host = 127.0.0.1` so the local test listener matches its registered host address.
+        db::insert_node("nick", "127.0.0.1", &[], now)
+            .await
+            .unwrap();
+        db::access::set_address("nick", Some("10.44.0.6"))
+            .await
+            .unwrap();
+        db::insert_node("polar", "10.44.0.8", &[], now)
+            .await
+            .unwrap();
+        db::access::set_address("polar", Some("10.44.0.8"))
+            .await
+            .unwrap();
+        db::access::add_grant("polar", SERVING_NODE, now)
+            .await
+            .unwrap();
+
+        let nick_ip: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 6));
+        let polar_ip: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 8));
+
+        // Wrong host URL is rejected (no SSRF).
+        let (status, _) = send_as(
+            &s,
+            nick_ip,
+            Method::POST,
+            "/api/v1/conn/environments",
+            Some(json!({
+                "environment_id": "host-env-nick",
+                "label": "nick",
+                "url": "http://10.44.0.99:3773",
+                "admin_session": "admin-tok-1"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Register `nick`'s host Conn Server as `nick`.
+        let (status, body) = send_as(
+            &s,
+            nick_ip,
+            Method::POST,
+            "/api/v1/conn/environments",
+            Some(json!({
+                "environment_id": "host-env-nick",
+                "label": "nick",
+                "url": url,
+                "admin_session": "admin-tok-1",
+                "is_primary_agent": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["environment_id"], "host-env-nick");
+        assert_eq!(body["data"]["is_primary_agent"], true);
+        assert!(
+            fake.lock()
+                .unwrap()
+                .revoked_session_ids
+                .contains(&"old-gw-sid".to_owned()),
+            "earlier Orbit Gateway admin session must be revoked on register"
+        );
+
+        // Before `polar` has a direct grant to `nick`, `GET /nodes` hides `nick.conn` and `/session` returns 403.
+        let (status, nodes) = send_as(&s, polar_ip, Method::GET, "/api/v1/nodes", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let nick_row = nodes["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "nick")
+            .unwrap();
+        assert!(
+            nick_row["conn"].is_null(),
+            "ungranted caller must not see conn: {nick_row}"
+        );
+
+        let (status, denied) = send_as(
+            &s,
+            polar_ip,
+            Method::GET,
+            "/api/v1/conn/environments/host-env-nick/session",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["error"]["code"], "node_access.required");
+
+        // Grant `polar -> nick`. Now `GET /nodes` includes `nick.conn` and `/session` mints & caches a bearer.
+        let (status, _) = call(&s, Method::PUT, "/api/v1/nodes/nick/access/polar", None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, nodes) = send_as(&s, polar_ip, Method::GET, "/api/v1/nodes", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let nick_row = nodes["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "nick")
+            .unwrap();
+        assert_eq!(nick_row["conn"]["environment_id"], "host-env-nick");
+        assert_eq!(nick_row["conn"]["url"], url);
+        assert_eq!(nick_row["conn"]["is_primary_agent"], true);
+
+        let (status, first) = send_as(
+            &s,
+            polar_ip,
+            Method::GET,
+            "/api/v1/conn/environments/host-env-nick/session",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let token = first["data"]["access_token"].as_str().unwrap().to_owned();
+        assert!(token.starts_with("host-bearer-"), "{first}");
+        assert_eq!(fake.lock().unwrap().held_sessions.len(), 1);
+
+        // Second call returns the cached held bearer without minting a second session.
+        let (status, second) = send_as(
+            &s,
+            polar_ip,
+            Method::GET,
+            "/api/v1/conn/environments/host-env-nick/session",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["data"]["access_token"], token);
+        assert_eq!(fake.lock().unwrap().held_sessions.len(), 1);
+
+        // Removing `polar -> nick` access revokes the held session on the host Conn Server immediately.
+        let (status, body) =
+            call(&s, Method::DELETE, "/api/v1/nodes/nick/access/polar", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            fake.lock().unwrap().held_sessions.is_empty(),
+            "host Conn Server session must be revoked when access is removed"
+        );
+
+        let (status, after) = send_as(
+            &s,
+            polar_ip,
+            Method::GET,
+            "/api/v1/conn/environments/host-env-nick/session",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{after}");
+
+        // Unregister removes the record and logs out the Gateway admin session.
+        let (status, removed) = send_as(
+            &s,
+            nick_ip,
+            Method::DELETE,
+            "/api/v1/conn/environments/host-env-nick",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        assert_eq!(removed["data"]["removed"], true);
+        assert!(
+            fake.lock()
+                .unwrap()
+                .logged_out_tokens
+                .contains(&"admin-tok-1".to_owned()),
+            "unregister must log out the Gateway admin session"
+        );
+    });
+}

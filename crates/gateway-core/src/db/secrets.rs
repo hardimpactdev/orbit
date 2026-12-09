@@ -16,6 +16,8 @@ const CORE_TABLES: &[EncryptedTable] = &[
     EncryptedTable::new("database_servers", &[Text("root_password")]),
     EncryptedTable::new("operation_idempotency_keys", &[Text("secret_verifier")]),
     EncryptedTable::new("conn_held_sessions", &[Text("token")]),
+    EncryptedTable::new("conn_node_environments", &[Text("admin_session")]),
+    EncryptedTable::new("conn_node_held_sessions", &[Text("token")]),
     EncryptedTable::new("database_connections", &[Text("password")]),
     EncryptedTable::new("database_users", &[Text("password")]),
     EncryptedTable::new("websocket_apps", &[Text("secret")]),

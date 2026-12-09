@@ -50,6 +50,7 @@ pub(super) fn view(
     state: &AppState,
     n: db::Node,
     tools: &[db::tools::Tool],
+    conn: Option<&db::conn::NodeEnvironmentSummary>,
     detail: bool,
 ) -> Value {
     let now = Utc::now();
@@ -82,6 +83,12 @@ pub(super) fn view(
         "wireguard_ip": n.wireguard_ip,
         "lan_ip": n.lan_ip,
         "settings": n.settings,
+        "conn": conn.map(|c| json!({
+            "environment_id": c.environment_id,
+            "label": c.label,
+            "url": c.url,
+            "is_primary_agent": c.is_primary_agent,
+        })),
     });
     if detail {
         out["drift"] = json!({
@@ -617,7 +624,11 @@ async fn add_without_agent(
     })
     .await?;
     crate::vpn::refresh(state).await;
-    Ok((StatusCode::CREATED, data(view(state, node, &[], false))).into_response())
+    Ok((
+        StatusCode::CREATED,
+        data(view(state, node, &[], None, false)),
+    )
+        .into_response())
 }
 
 /// Refuses re-keying credentials on a node that is not an active, managed Linux node with a
@@ -658,9 +669,10 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     // The node's seal key is gone; its next presence put records the one its agent holds now.
     state.presence.forget(&node);
     let tools = db::tools::list(&updated.name).await?;
+    let conn = db::conn::node_env_summary(&updated.name).await?;
     Ok(with_credentials(
         StatusCode::OK,
-        view(&state, updated, &tools, false),
+        view(&state, updated, &tools, conn.as_ref(), false),
         &nats_seed,
     ))
 }
@@ -692,21 +704,46 @@ async fn list(
     } else {
         Some(db::access::grants_of(&caller.node).await?.0)
     };
+    let conn_envs: std::collections::HashMap<String, db::conn::NodeEnvironmentSummary> =
+        db::conn::list_node_env_summaries()
+            .await?
+            .into_iter()
+            .map(|env| (env.node.clone(), env))
+            .collect();
     for n in nodes {
         let tools = db::tools::list(&n.name).await?;
         let detail = access
             .as_ref()
             .is_none_or(|nodes| nodes.binary_search(&n.name).is_ok());
-        views.push(view(&state, n, &tools, detail));
+        let conn = if let Some(env) = conn_envs.get(&n.name)
+            && access::allows(&caller.node, &n.name).await?
+        {
+            Some(env)
+        } else {
+            None
+        };
+        views.push(view(&state, n, &tools, conn, detail));
     }
     Ok(page(views, next))
 }
 
-async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
+async fn show(
+    state: Inject<AppState>,
+    Extension(caller): Extension<access::Caller>,
+    Path(node): Path<String>,
+) -> ApiResult {
     let n = find_node(&node).await?;
     let tools = db::tools::list(&n.name).await?;
     let (can_access, accessible_by) = db::access::grants_of(&n.name).await?;
-    let mut node = view(&state, n, &tools, true);
+    let conn = if let Some(env) = db::conn::node_env_summary(&n.name).await?
+        && (access::allows(&caller.node, &n.name).await?
+            || access::has_gateway_authority(&state, &caller.node).await?)
+    {
+        Some(env)
+    } else {
+        None
+    };
+    let mut node = view(&state, n, &tools, conn.as_ref(), true);
     node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});
     Ok(data(node))
 }

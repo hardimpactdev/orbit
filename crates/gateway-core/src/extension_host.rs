@@ -348,14 +348,14 @@ impl<S: Resources> Host for GatewayHost<S> {
         consumer: Option<&'a str>,
     ) -> BoxFuture<'a, HostResult<ConnEnvironmentAccess>> {
         Box::pin(async move {
-            let Some(environment) = db::conn::by_environment(environment)
+            let Some(serving) = db::conn::serving_node(environment)
                 .await
                 .map_err(db_error)?
             else {
                 return Ok(ConnEnvironmentAccess::Missing);
             };
             if let Some(consumer) = consumer
-                && !crate::access::allows(consumer, &environment.node)
+                && !crate::access::allows(consumer, &serving)
                     .await
                     .map_err(db_error)?
             {
