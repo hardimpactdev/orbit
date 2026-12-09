@@ -101,6 +101,12 @@ impl Admin {
         .map(drop)
     }
 
+    /// Reads an installed Route object by its Caddy ID.
+    pub async fn route(&self, id: &str) -> Result<super::config::Route, AdminError> {
+        let body = self.send(Method::GET, &format!("/id/{id}"), None).await?;
+        serde_json::from_slice(&body).map_err(|e| AdminError::Unreachable(e.to_string()))
+    }
+
     /// `GET /metrics`: Caddy's metrics in the Prometheus text format.
     pub async fn metrics(&self) -> Result<String, AdminError> {
         let body = self.send(Method::GET, "/metrics", None).await?;

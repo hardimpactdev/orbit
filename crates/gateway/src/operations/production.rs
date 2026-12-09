@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use chrono::Utc;
 use orbit_proto::action;
+use orbit_proto::production::{Capacity, HEALTH_PATH, Memory};
 use serde_json::{Value, json};
 
 use super::instances::{
@@ -194,7 +195,6 @@ async fn plan(
         )
     })?;
     let app = application(i, p);
-    let laravel = p.kind == "laravel-app";
     let relative = app
         .strip_prefix(ops::WORKSPACE)
         .map(|r| r.trim_start_matches('/'))
@@ -222,7 +222,7 @@ async fn plan(
         "repository_url": p.repository_url,
         "branch": i.deployment_branch(),
         "routes": routes,
-        "health_path": if laravel { "/up" } else { "/" },
+        "health_path": HEALTH_PATH,
         "application": app,
         "web": {"root": root, "application": app},
         "shared_paths": shared,
@@ -364,7 +364,7 @@ async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), 
     // One capacity check and reservation at a time, so two deploys never both count the same free memory.
     let _one = state
         .locks
-        .claim([Key::new(ResourceKind::Capacity, "production")], None)
+        .claim([Key::new(ResourceKind::Capacity, &i.node)], None)
         .await
         .map_err(|_| "the capacity lock was not taken")?;
     let figures = send_action(
@@ -377,6 +377,12 @@ async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), 
     if cdb::of(operation).await.map_err(db_err)?.is_some() {
         return Ok(());
     }
+    let figures = serde_json::from_value(figures).map_err(|e| {
+        JobError::coded(
+            "deployment.node_capacity",
+            format_args!("invalid node measurements: {e}"),
+        )
+    })?;
     let need = need(&figures)?;
     let others = cdb::others(&i.node, operation).await.map_err(db_err)?;
     admit(&need, others)?;
@@ -619,21 +625,22 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
     }))
 }
 
-/// Memory a release container really holds: what is resident (its cgroup's charge less its file cache) and what it
-/// swapped out. A stopped container holds none. A running one the node could not measure refuses the deploy.
-fn held(v: &Value) -> Result<(u64, u64), JobError> {
-    if v.is_null() || v["status"] == "Stopped" {
+/// Counts a container's non-cache resident charge and its swap. MemAvailable already includes reclaimable file
+/// cache. An active cgroup must have a positive resident measurement.
+fn held(memory: Option<Memory>) -> Result<(u64, u64), JobError> {
+    let Some(memory) = memory else {
         return Ok((0, 0));
-    }
-    let resident = v["held"].as_u64().unwrap_or(0);
-    let swap = v["swap"].as_u64().unwrap_or(0);
+    };
+    let resident = memory
+        .current
+        .saturating_sub(memory.active_file.saturating_add(memory.inactive_file));
     if resident == 0 {
         return Err(JobError::coded(
             "deployment.node_capacity",
             "a running release's memory could not be measured",
         ));
     }
-    Ok((resident, swap))
+    Ok((resident, memory.swap))
 }
 
 /// What a deploy needs on its node and what the node has free, in bytes.
@@ -647,22 +654,27 @@ struct Need {
 
 /// What a release needs before a deploy, from what the node measured: live keeps serving while preparation and a
 /// candidate run beside it, each holding what the release really holds (the larger of live's and preparation's resident
-/// memory and swap), plus 1 GiB of headroom; what a running preparation already holds is out of the node's free memory
-/// already. The configured `limits.memory` is a ceiling, not a need, so it counts for nothing. The pool takes the
-/// release plus a tenth of the pool (at least 1 GiB).
-fn need(f: &Value) -> Result<Need, JobError> {
-    let (prep_resident, prep_swap) = held(&f["preparation"])?;
-    let (live_resident, live_swap) = held(&f["live"])?;
-    let working = (prep_resident + prep_swap).max(live_resident + live_swap);
-    let ram = (2 * working + GIB).saturating_sub(prep_resident);
-    let total = f["pool"]["total"].as_u64().unwrap_or(0);
-    let used = f["pool"]["used"].as_u64().unwrap_or(0);
-    let release = f["live_build_bytes"].as_u64().unwrap_or(0);
+/// memory and swap), plus the live release's swapped-out memory and 1 GiB of headroom. Preparation's resident
+/// charge is already out of the node's free memory. The pool takes the release plus a tenth of the pool
+/// (at least 1 GiB).
+fn need(f: &Capacity) -> Result<Need, JobError> {
+    let (prep_resident, prep_swap) = held(f.preparation)?;
+    let (live_resident, live_swap) = held(f.live)?;
+    let working = prep_resident
+        .saturating_add(prep_swap)
+        .max(live_resident.saturating_add(live_swap));
+    let ram = working
+        .saturating_mul(2)
+        .saturating_sub(prep_resident)
+        .saturating_add(live_swap)
+        .saturating_add(GIB);
+    let total = f.pool.total;
+    let release = f.live_build_bytes.unwrap_or(0);
     Ok(Need {
         ram,
-        disk: release + GIB.max(total / 10),
-        available_ram: f["mem_available"].as_u64().unwrap_or(0),
-        available_pool: total.saturating_sub(used),
+        disk: release.saturating_add(GIB.max(total / 10)),
+        available_ram: f.mem_available,
+        available_pool: total.saturating_sub(f.pool.used),
     })
 }
 
@@ -686,7 +698,7 @@ fn admit(n: &Need, reserved: Held) -> Result<(), JobError> {
 }
 
 #[cfg(test)]
-fn capacity(f: &Value) -> Result<(), JobError> {
+fn capacity(f: &Capacity) -> Result<(), JobError> {
     admit(&need(f)?, Held::default())
 }
 
@@ -694,19 +706,32 @@ fn capacity(f: &Value) -> Result<(), JobError> {
 mod tests {
     use super::*;
 
-    fn figures(live: Value, ram_gib: u64) -> Value {
-        json!({
-            "mem_available": ram_gib * GIB, "swap_free": 0, "swap": false,
-            "pool": {"total": 100 * GIB, "used": 50 * GIB},
-            "preparation": {"status": "Stopped", "held": 0, "swap": 0},
-            "live": live, "live_build_bytes": 2 * GIB,
-        })
+    fn memory(current: u64, active_file: u64, inactive_file: u64, swap: u64) -> Memory {
+        Memory {
+            current,
+            active_file,
+            inactive_file,
+            swap,
+        }
+    }
+
+    fn figures(live: Option<Memory>, ram_gib: u64) -> Capacity {
+        Capacity {
+            mem_available: ram_gib * GIB,
+            pool: orbit_proto::production::Pool {
+                total: 100 * GIB,
+                used: 50 * GIB,
+            },
+            preparation: None,
+            live,
+            live_build_bytes: Some(2 * GIB),
+        }
     }
 
     #[test]
     fn the_first_release_needs_only_the_headroom() {
-        capacity(&figures(Value::Null, 2)).unwrap();
-        let err = capacity(&figures(Value::Null, 0)).unwrap_err();
+        capacity(&figures(None, 2)).unwrap();
+        let err = capacity(&figures(None, 0)).unwrap_err();
         assert!(
             err.message()
                 .starts_with("deployment.node_capacity: ram needs"),
@@ -714,16 +739,15 @@ mod tests {
         );
     }
 
-    /// A release counts what it really holds, never its 8 GiB `limits.memory` ceiling, even where a figure names it: a
-    /// 16 GiB node whose live holds 2 GiB and has 10 GiB free admits a deploy (2 × 2 GiB + 1 GiB), and one short of
-    /// memory refuses it.
+    /// A live release that holds 5 GiB including 3 GiB of file cache leaves a 2 GiB working set. Its preparation
+    /// and candidate need 2 GiB each, with 1 GiB of headroom.
     #[test]
-    fn a_running_live_counts_its_resident_memory_not_its_limit() {
-        let live = json!({"status": "Running", "held": 2 * GIB, "swap": 0, "limit": "8GiB"});
-        let n = need(&figures(live.clone(), 10)).unwrap();
+    fn a_running_live_counts_its_resident_memory_without_file_cache() {
+        let live = Some(memory(5 * GIB, GIB, 2 * GIB, 0));
+        let n = need(&figures(live, 10)).unwrap();
         assert_eq!(n.ram, 5 * GIB);
-        capacity(&figures(live.clone(), 10)).unwrap();
-        capacity(&figures(live.clone(), 5)).unwrap();
+        capacity(&figures(live, 10)).unwrap();
+        capacity(&figures(live, 5)).unwrap();
         let err = capacity(&figures(live, 4)).unwrap_err();
         assert_eq!(
             err.message(),
@@ -733,7 +757,7 @@ mod tests {
                 4 * GIB
             )
         );
-        let unmeasured = json!({"status": "Running", "held": 0, "swap": 0});
+        let unmeasured = Some(memory(GIB, GIB, 0, 0));
         assert!(
             capacity(&figures(unmeasured, 64))
                 .unwrap_err()
@@ -745,17 +769,18 @@ mod tests {
     /// Swap counts as held, and a running preparation's resident memory is already out of the node's free memory.
     #[test]
     fn swap_counts_and_a_running_preparation_is_not_counted_twice() {
-        let mut f = figures(json!({"status": "Running", "held": GIB, "swap": GIB}), 0);
-        assert_eq!(need(&f).unwrap().ram, 5 * GIB);
-        f["preparation"] = json!({"status": "Running", "held": 3 * GIB, "swap": 0});
+        let mut f = figures(Some(memory(GIB, 0, 0, GIB)), 0);
+        assert_eq!(need(&f).unwrap().ram, 6 * GIB);
+        f.live = Some(memory(GIB, 0, 0, 0));
+        f.preparation = Some(memory(3 * GIB, 0, 0, 0));
         // 2 × 3 GiB + 1 GiB − 3 GiB already resident.
         assert_eq!(need(&f).unwrap().ram, 4 * GIB);
     }
 
     #[test]
     fn the_pool_keeps_a_tenth_free_beside_the_release() {
-        let mut f = figures(Value::Null, 8);
-        f["pool"]["used"] = json!(89 * GIB);
+        let mut f = figures(None, 8);
+        f.pool.used = 89 * GIB;
         // 11 GiB free; the release takes 2 GiB and 10 GiB stays free.
         let err = capacity(&f).unwrap_err();
         assert!(
@@ -763,7 +788,7 @@ mod tests {
                 .starts_with("deployment.node_capacity: pool needs"),
             "{err}"
         );
-        f["pool"]["used"] = json!(88 * GIB);
+        f.pool.used = 88 * GIB;
         capacity(&f).unwrap();
     }
 
@@ -771,7 +796,7 @@ mod tests {
     #[test]
     fn a_second_deploy_counts_the_firsts_reservation() {
         // 4 GiB free; a first release needs 1 GiB of headroom.
-        let n = need(&figures(Value::Null, 4)).unwrap();
+        let n = need(&figures(None, 4)).unwrap();
         assert_eq!(n.ram, GIB);
         admit(&n, Held::default()).unwrap();
         admit(
@@ -797,8 +822,8 @@ mod tests {
                 GIB - 1
             )
         );
-        let mut full = figures(Value::Null, 64);
-        full["pool"]["used"] = json!(80 * GIB);
+        let mut full = figures(None, 64);
+        full.pool.used = 80 * GIB;
         let n = need(&full).unwrap();
         admit(
             &n,

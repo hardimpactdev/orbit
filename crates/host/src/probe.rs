@@ -189,6 +189,19 @@ pub fn probe_status(
     }
 }
 
+/// Makes one HTTP request within the budget and checks its status.
+///
+/// # Errors
+///
+/// Returns `host.input_invalid` for invalid input and `http.probe_unmet` if the request fails or its status differs.
+pub fn probe_once(system: &impl System, request: &ProbeRequest) -> Result<ProbeResponse, Failure> {
+    if !request.valid() {
+        return Err(invalid("probe"));
+    }
+    let deadline = system.now() + Duration::from_millis(request.budget_ms);
+    read(system, request, deadline).map(|status| ProbeResponse { status })
+}
+
 /// One read: the HTTP status code of an answer that met the expectation, or the miss.
 fn read(system: &impl System, request: &ProbeRequest, deadline: Instant) -> Result<u16, Failure> {
     let unmet = |detail: &str| Failure::new("http.probe_unmet", detail.to_owned());

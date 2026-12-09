@@ -10,7 +10,6 @@ fn base(http_port: u16, https_port: u16) -> Base {
         storage: "/var/lib/orbit/caddy".into(),
         http_port,
         https_port,
-        production: "/var/lib/orbit/production".into(),
         authority: None,
     }
 }
@@ -201,10 +200,7 @@ fn the_merge_keeps_a_sleeping_swap_and_a_live_release() {
             .clone()
     };
     assert_eq!(dials(&by_id("route-1")), vec!["unix//run/orbit/wake.sock"]);
-    assert_eq!(
-        dials(&by_id("route-2")),
-        vec!["{file./var/lib/orbit/production/12/upstream}"]
-    );
+    assert_eq!(dials(&by_id("route-2")), vec!["10.0.4.2:8080"]);
     assert_eq!(dials(&by_id("route-4")), vec!["10.0.9.9:80"]);
     let mut st_awake = st.clone();
     st_awake.sleeping.clear();
@@ -217,18 +213,11 @@ fn the_merge_keeps_a_sleeping_swap_and_a_live_release() {
     assert_ne!(
         awake,
         config(&b, &st),
-        "the first release adds its file dial"
+        "the first release replaces the 503 handler"
     );
     let unreleased = &by_id("route-3")["handle"][0]["routes"][0]["handle"][0];
     assert_eq!(unreleased["handler"], "static_response");
     assert_eq!(unreleased["status_code"], 503);
-    assert_eq!(
-        upstream_files(&b, &st),
-        BTreeMap::from([(
-            "/var/lib/orbit/production/12/upstream".to_owned(),
-            "10.0.4.2:8080".to_owned(),
-        )])
-    );
 }
 
 #[test]

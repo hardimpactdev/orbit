@@ -731,6 +731,11 @@ pub fn readback(m: &mut impl Releases) -> Result<Value, ActionError> {
             }
             (Some(address), Some(m.artifact(live)?))
         }
+        None if m.upstream()?.is_some() => {
+            return Err(invalid(
+                "the upstream differs from an empty release inventory",
+            ));
+        }
         None => (None, None),
     };
     Ok(

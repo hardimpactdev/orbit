@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -170,7 +170,6 @@ impl Live {
             storage: dir.path().join("storage").display().to_string(),
             http_port: http,
             https_port: free_port(),
-            production: dir.path().join("production").display().to_string(),
             authority: None,
         };
         let config = serde_json::to_vec(&build::config(&base, &State::default())).unwrap();
@@ -306,7 +305,7 @@ async fn the_first_failed_patch_of_multiple_routes_forces_a_load() {
 }
 
 #[tokio::test]
-async fn failed_admin_changes_restore_existing_files_and_remove_new_ones() {
+async fn failed_admin_changes_leave_the_route_and_saved_state_unchanged() {
     let Some(live) = Live::start().await else {
         return;
     };
@@ -321,15 +320,15 @@ async fn failed_admin_changes_restore_existing_files_and_remove_new_ones() {
     let detached = live.path().join("detached.sock");
     std::fs::rename(socket, &detached).unwrap();
 
-    // A first release needs a PATCH. The fallback load also fails and must remove the staged release file.
     assert!(
         live.caddy
             .switch_release(12, Some(Dial::http(format!("127.0.0.1:{b}"))))
             .await
             .is_err()
     );
-    assert!(!Path::new(&build::release_file(&base, 12)).exists());
-    // Reconcile changes an existing file and introduces another before its load fails.
+    let state_path = live.path().join("agent/caddy.json");
+    assert!(!State::read(&state_path).unwrap().releases.contains_key(&12));
+    // A failed full reconciliation also leaves the original site serving.
     assert!(
         live.caddy
             .reconcile(
@@ -341,7 +340,7 @@ async fn failed_admin_changes_restore_existing_files_and_remove_new_ones() {
     );
     serves(live.http, "a.orbit", 200, "a").await;
 
-    // A fresh agent has no cached admin config, so its sleep would require a load.
+    // A failed sleep from a fresh agent leaves the swap unset.
     let restarted = Caddy::new(socket, base, live.path().join("agent/caddy.json"));
     let wake = live.path().join("wake.sock");
     unix_backend(&wake, "waker").await;
@@ -486,84 +485,132 @@ async fn back_to_back_changes_each_patch_their_route() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_release_switch_drops_no_request() {
+async fn release_switch_and_switch_back_patch_the_published_routes_after_an_agent_restart() {
     let Some(live) = Live::start().await else {
         return;
     };
-    let Ok(curl) = which("curl") else {
-        eprintln!("no curl: skipping the release switch loop");
-        return;
-    };
     let (blue, green) = (backend("blue").await, backend("green").await);
+    let unchanged = backend("unrelated").await;
     live.caddy
-        .reconcile(vec![production(5, "shop.orbit", 12)], &[])
+        .reconcile(
+            vec![
+                production(5, "shop.orbit", 12),
+                production(9, "www.shop.orbit", 12),
+                dev(7, "dev.orbit", unchanged),
+            ],
+            &[],
+        )
         .await
         .unwrap();
-    // Before its first release the site answers 503, and a load from the Gateway keeps the release afterwards.
+    let socket = live.caddy.admin().socket();
+    let state_path = live.path().join("agent/caddy.json");
+    let restarted = Caddy::new(socket, live.caddy.base(), &state_path);
+
+    for (port, name) in [(blue, "blue"), (green, "green"), (blue, "blue")] {
+        let dial = Dial::http(format!("127.0.0.1:{port}"));
+        assert_eq!(
+            restarted
+                .switch_release(12, Some(dial.clone()))
+                .await
+                .unwrap(),
+            Applied::Patched
+        );
+        assert_eq!(restarted.release(12).await.unwrap(), Some(dial.clone()));
+        assert_eq!(State::read(&state_path).unwrap().releases[&12], dial);
+        for domain in ["shop.orbit", "www.shop.orbit"] {
+            serves(live.http, domain, 200, name).await;
+        }
+        serves(live.http, "dev.orbit", 200, "unrelated").await;
+    }
+    assert_eq!(
+        restarted.switch_release(12, None).await.unwrap(),
+        Applied::Patched
+    );
+    assert_eq!(restarted.release(12).await.unwrap(), None);
     assert_eq!(
         answer(live.http, "shop.orbit", |s, _| s == 503).await.0,
         503
     );
-    // The first release changes the configuration once.
-    let first = live
-        .caddy
-        .switch_release(12, Some(Dial::http(format!("127.0.0.1:{blue}"))))
+}
+
+#[tokio::test]
+async fn a_release_switch_refuses_a_missing_caddy_route_without_changing_other_routes() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (blue, green) = (backend("blue").await, backend("green").await);
+    live.caddy
+        .reconcile(
+            vec![
+                production(5, "shop.orbit", 12),
+                production(9, "www.shop.orbit", 12),
+            ],
+            &[],
+        )
         .await
         .unwrap();
-    assert_eq!(first, Applied::Patched);
-    serves(live.http, "shop.orbit", 200, "blue").await;
+    let dial = |port| Dial::http(format!("127.0.0.1:{port}"));
+    live.caddy
+        .switch_release(12, Some(dial(blue)))
+        .await
+        .unwrap();
 
-    let done = Arc::new(AtomicBool::new(false));
-    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let url = format!("http://127.0.0.1:{}/", live.http);
-    let looping = {
-        let (done, sent) = (Arc::clone(&done), Arc::clone(&sent));
-        std::thread::spawn(move || {
-            let mut answers = Vec::new();
-            while !done.load(Ordering::Relaxed) {
-                let out = std::process::Command::new(&curl)
-                    .args([
-                        "-s",
-                        "-w",
-                        " %{http_code}%{errormsg}",
-                        "-H",
-                        "Host: shop.orbit",
-                        &url,
-                    ])
-                    .output()
-                    .unwrap();
-                answers.push(String::from_utf8_lossy(&out.stdout).into_owned());
-                sent.fetch_add(1, Ordering::Relaxed);
-            }
-            answers
-        })
-    };
-    // Switch back and forth until the loop sent at least 100 requests across the switches.
-    let mut round = 0;
-    while round < 10 || sent.load(Ordering::Relaxed) < 100 {
-        round += 1;
-        let to = if round % 2 == 1 { green } else { blue };
-        let applied = live
-            .caddy
-            .switch_release(12, Some(Dial::http(format!("127.0.0.1:{to}"))))
+    let admin = live.caddy.admin();
+    let mut route = admin.route("route-9").await.unwrap();
+    route.id = Some("renamed".into());
+    admin.patch_id("route-9", &route).await.unwrap();
+    assert!(
+        live.caddy
+            .switch_release(12, Some(dial(green)))
             .await
-            .unwrap();
-        // A switch between releases only replaces the release file Caddy reads; Caddy does not reload.
-        assert_eq!(applied, Applied::Unchanged);
+            .is_err()
+    );
+    assert!(live.caddy.release(12).await.is_err());
+    assert_eq!(
+        State::read(&live.path().join("agent/caddy.json"))
+            .unwrap()
+            .releases[&12],
+        dial(blue)
+    );
+    serves(live.http, "shop.orbit", 200, "blue").await;
+    serves(live.http, "www.shop.orbit", 200, "blue").await;
+}
+
+#[tokio::test]
+async fn a_failed_state_write_patches_back_every_changed_release_route() {
+    let Some(live) = Live::start().await else {
+        return;
+    };
+    let (blue, green) = (backend("blue").await, backend("green").await);
+    live.caddy
+        .reconcile(
+            vec![
+                production(5, "shop.orbit", 12),
+                production(9, "www.shop.orbit", 12),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    let dial = |port| Dial::http(format!("127.0.0.1:{port}"));
+    live.caddy
+        .switch_release(12, Some(dial(blue)))
+        .await
+        .unwrap();
+
+    let state_path = live.path().join("agent/caddy.json");
+    std::fs::rename(&state_path, state_path.with_extension("saved")).unwrap();
+    std::fs::create_dir(&state_path).unwrap();
+    assert!(
+        live.caddy
+            .switch_release(12, Some(dial(green)))
+            .await
+            .is_err()
+    );
+    assert_eq!(live.caddy.release(12).await.unwrap(), Some(dial(blue)));
+    for domain in ["shop.orbit", "www.shop.orbit"] {
+        serves(live.http, domain, 200, "blue").await;
     }
-    done.store(true, Ordering::Relaxed);
-    let answers = looping.join().unwrap();
-    assert!(answers.len() >= 100, "{} answers", answers.len());
-    for answer in &answers {
-        assert!(
-            answer == "blue 200" || answer == "green 200",
-            "a request failed during the switches: {answer:?}"
-        );
-    }
-    // Both releases served while the loop ran.
-    assert!(answers.iter().any(|a| a == "green 200") && answers.iter().any(|a| a == "blue 200"));
-    let last = if round % 2 == 1 { "green" } else { "blue" };
-    serves(live.http, "shop.orbit", 200, last).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1075,7 +1122,6 @@ async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
             storage: dir.path().join("storage").display().to_string(),
             http_port: 80,
             https_port: 443,
-            production: dir.path().join("releases").display().to_string(),
             authority: None,
         },
         &path,

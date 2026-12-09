@@ -708,6 +708,17 @@ fn readback_checks_the_upstream_against_the_live_address() {
     );
 }
 
+#[test]
+fn readback_rejects_an_upstream_before_the_first_release_is_recorded() {
+    let mut m = node();
+    assert_eq!(readback(&mut m).unwrap()["live"], Value::Null);
+    m.upstream = Some("10.0.0.9:8080".into());
+    assert_eq!(
+        readback(&mut m).unwrap_err().code(),
+        "deployment.selection_invalid"
+    );
+}
+
 fn after_steps() -> Vec<Step> {
     ["optimize", "warm"]
         .map(|name| Step {

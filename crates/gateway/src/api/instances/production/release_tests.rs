@@ -29,7 +29,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
         }
         action::INSTANCE_CREATE => json!({"volume": "instance-1-shared"}),
         action::INSTANCE_CAPACITY_READ => json!({
-            "mem_available": 8 * GIB, "swap_free": 0, "swap": false,
+            "mem_available": 8 * GIB,
             "pool": {"total": 100 * GIB, "used": 85 * GIB},
             "preparation": null, "live": null, "live_build_bytes": null,
         }),
@@ -71,8 +71,12 @@ async fn nodes(agent: &Agent) {
 
 /// An active production Instance on `prod`, with an active Route and with or without a live release.
 async fn production(live: bool) -> i64 {
+    production_for("laravel-app", live).await
+}
+
+async fn production_for(kind: &str, live: bool) -> i64 {
     let now = Utc::now();
-    let id = instance_on("prod", "shop", "laravel-app", status::ACTIVE).await;
+    let id = instance_on("prod", "shop", kind, status::ACTIVE).await;
     idb::set_production(id, id, "main", &"1".repeat(40), now)
         .await
         .unwrap();
@@ -160,6 +164,19 @@ async fn deploying_a_retained_commit_records_the_selection_error(app: Applicatio
     assert_eq!(done["status"], "failed", "{done}");
     assert_eq!(done["error_code"], "deployment.selection_invalid", "{done}");
     assert!(agent.runs().is_empty(), "{:?}", agent.runs());
+}
+
+#[laravel::test(app = release_agent)]
+async fn non_laravel_production_deploys_also_probe_up(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    nodes(agent).await;
+    let id = production_for("symfony-app", true).await;
+
+    let done = deploy(&s, id, &"2".repeat(40)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let plan = of(&agent.runs(), action::INSTANCE_DEPLOY);
+    assert_eq!(plan[0]["health_path"], "/up");
 }
 
 /// Each release carries the Instance's Processes, Schedules, both phases of its deploy steps and its access, so they
