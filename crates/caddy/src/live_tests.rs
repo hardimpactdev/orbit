@@ -1156,3 +1156,184 @@ async fn analytics_tracking_route_serves_only_its_paths_and_is_withdrawn() {
         })
     ));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn public_production_proxy_preserves_public_forwarded_host_through_member() {
+    let Some(router) = Live::start().await else {
+        return;
+    };
+    let Some(member) = Live::start().await else {
+        return;
+    };
+    use orbit_proto::cluster::{Config, Configure, Proxy};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.pkcs8.key");
+    let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
+    for live in [&router, &member] {
+        let pair = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let certificate = ca.signed_by(&pair, &issuer).unwrap().pem();
+        let write = |name, content: &str| {
+            let path = live.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            path.display().to_string()
+        };
+        let mut base = live.caddy.base();
+        base.root_sha256 = Some(orbit_proto::pki::sha256_hex(root.as_bytes()));
+        base.authority = Some(Authority {
+            root: config::KeyPair {
+                certificate: write("fleet-root.crt", root),
+                private_key: None,
+                format: "pem_file".into(),
+            },
+            intermediate: Some(config::KeyPair {
+                certificate: write("intermediate.crt", &certificate),
+                private_key: Some(write("intermediate.key", &pair.serialize_pem())),
+                format: "pem_file".into(),
+            }),
+        });
+        live.caddy.set_base(base);
+        live.caddy.bootstrap(true).await.unwrap();
+    }
+
+    // Echo Host and X-Forwarded-Host received by the backend application.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let mut host = String::new();
+                let mut xfh = String::new();
+                for line in text.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("host") {
+                            host = v.trim().to_owned();
+                        } else if k.eq_ignore_ascii_case("x-forwarded-host") {
+                            xfh = v.trim().to_owned();
+                        }
+                    }
+                }
+                let body = format!("host={host};xfh={xfh}");
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    member
+        .caddy
+        .configure_cluster(Configure {
+            cluster_id: 2,
+            config: Some(Config {
+                member_sources: vec!["127.0.0.1".into()],
+                router_sources: vec![],
+                proxies: vec![],
+            }),
+        })
+        .await
+        .unwrap();
+    member
+        .caddy
+        .reconcile(vec![custom(55, "shop-omega.prod", app_port)], &[])
+        .await
+        .unwrap();
+
+    router
+        .caddy
+        .configure_cluster(Configure {
+            cluster_id: 2,
+            config: Some(Config {
+                member_sources: vec![],
+                router_sources: vec!["127.0.0.1".into()],
+                proxies: vec![Proxy {
+                    domain: "shop-omega.prod".into(),
+                    upstream: format!("127.0.0.1:{}", member.caddy.base().https_port),
+                    forward_tld: None,
+                }],
+            }),
+        })
+        .await
+        .unwrap();
+    let public_site: Site = serde_json::from_value(json!({
+        "id": 42, "domain": "shop.example.orbit", "publication": "private",
+        "upstream": "https://shop-omega.prod",
+    }))
+    .unwrap();
+    router.caddy.reconcile(vec![public_site], &[]).await.unwrap();
+
+    let port = router.caddy.base().https_port;
+    let answer = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--noproxy",
+            "*",
+            "--max-time",
+            "10",
+            "--cacert",
+        ])
+        .arg(router.dir.path().join("fleet-root.crt"))
+        .args([
+            "--resolve",
+            &format!("shop.example.orbit:{port}:127.0.0.1"),
+            &format!("https://shop.example.orbit:{port}/"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        answer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&answer.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&answer.stdout),
+        format!("host=shop-omega.prod;xfh=shop.example.orbit:{port}")
+    );
+
+    // A direct private visit through the Cluster Router still sees the private hostname.
+    let preview = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--noproxy",
+            "*",
+            "--max-time",
+            "10",
+            "--cacert",
+        ])
+        .arg(router.dir.path().join("fleet-root.crt"))
+        .args([
+            "--resolve",
+            &format!("shop-omega.prod:{port}:127.0.0.1"),
+            &format!("https://shop-omega.prod:{port}/"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&preview.stdout),
+        format!("host=shop-omega.prod;xfh=shop-omega.prod:{port}")
+    );
+}

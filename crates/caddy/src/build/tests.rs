@@ -429,3 +429,71 @@ fn a_protected_private_proxy_checks_the_original_peer_before_proxying() {
         "127.0.0.1:13000"
     );
 }
+
+#[test]
+fn public_production_proxy_dials_local_cluster_member_and_members_trust_router() {
+    let mut b = base(80, 443);
+    b.authority = Some(Authority {
+        root: KeyPair {
+            certificate: "/var/lib/orbit/pki/root.crt".into(),
+            private_key: None,
+            format: "pem_file".into(),
+        },
+        intermediate: None,
+    });
+    let mut router_state = state(&[json!({
+        "id": 42, "domain": "shop.example", "publication": "public", "upstream": "https://shop-omega.prod"
+    })]);
+    router_state.clusters.insert(
+        2,
+        orbit_proto::cluster::Config {
+            member_sources: vec![],
+            router_sources: vec!["10.44.0.0/24".into(), "10.0.0.8".into()],
+            proxies: vec![orbit_proto::cluster::Proxy {
+                domain: "shop-omega.prod".into(),
+                upstream: "10.0.0.4:8443".into(),
+                forward_tld: None,
+            }],
+        },
+    );
+    let router_cfg = json_of(&config(&b, &router_state));
+    let route_42 = router_cfg["apps"]["http"]["servers"]["orbit"]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["@id"] == "route-42")
+        .unwrap();
+    let proxy = &route_42["handle"][0]["routes"][0]["handle"][0];
+    assert_eq!(proxy["upstreams"], json!([{"dial": "10.0.0.4:8443"}]));
+    assert_eq!(
+        proxy["headers"]["request"]["set"]["Host"],
+        json!(["shop-omega.prod"])
+    );
+    assert_eq!(proxy["transport"]["tls"]["server_name"], "shop-omega.prod");
+    assert!(router_cfg["apps"]["http"]["servers"]["orbit"]["trusted_proxies"].is_null());
+
+    let mut member_state = state(&[json!({
+        "id": 55, "domain": "shop-omega.prod", "publication": "private", "release": 58
+    })]);
+    member_state.clusters.insert(
+        2,
+        orbit_proto::cluster::Config {
+            member_sources: vec!["10.0.0.8".into(), "10.44.0.16".into()],
+            router_sources: vec![],
+            proxies: vec![],
+        },
+    );
+    let member_cfg = json_of(&config(&base(8080, 8443), &member_state));
+    assert_eq!(
+        member_cfg["apps"]["http"]["servers"]["orbit"]["trusted_proxies"],
+        json!({
+            "source": "static",
+            "ranges": ["10.0.0.8", "10.44.0.16", "127.0.0.1/32", "::1/128"]
+        })
+    );
+    assert!(
+        member_cfg["apps"]["http"]["servers"]["orbit"]
+            .get("trusted_proxies_strict")
+            .is_none()
+    );
+}

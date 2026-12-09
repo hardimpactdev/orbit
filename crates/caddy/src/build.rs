@@ -203,7 +203,6 @@ pub fn config(base: &Base, state: &State) -> Config {
     let mut trusted_sources: BTreeSet<String> = state
         .clusters
         .values()
-        .filter(|_| checks_peer)
         .flat_map(|cluster| cluster.member_sources.iter().cloned())
         .collect();
     if base.behind_front() {
@@ -482,6 +481,7 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     let application = match upstream(state, site) {
         Some(dial) if site.restricted_proxy.is_none() || base.authority.is_some() => proxy(
             &dial,
+            state,
             base.authority.as_ref(),
             site.restricted_proxy.as_ref(),
         ),
@@ -598,15 +598,31 @@ fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
     }))
 }
 
+fn cluster_upstream<'a>(state: &'a State, host: &str) -> Option<&'a str> {
+    state
+        .clusters
+        .values()
+        .flat_map(|cluster| cluster.proxies.iter())
+        .find(|proxy| proxy.forward_tld.is_none() && proxy.domain == host)
+        .map(|proxy| proxy.upstream.as_str())
+}
+
 /// The streaming proxy every site uses: no buffering and long requests allowed.
 fn proxy(
     dial: &Dial,
+    state: &State,
     authority: Option<&Authority>,
     restricted: Option<&RestrictedProxy>,
 ) -> Handler {
     let mut transport = transport(dial, true);
+    let mut dial_address = dial.address.clone();
     let server_name = restricted.map(|policy| policy.tls_server_name.as_str());
     let headers = server_name.or_else(|| dial.production_host()).map(|name| {
+        if restricted.is_none()
+            && let Some(member) = cluster_upstream(state, name)
+        {
+            dial_address = member.to_owned();
+        }
         transport.tls = Some(TransportTls {
             server_name: Some(name.into()),
             ca: authority.map(|authority| FileCaPool {
@@ -631,9 +647,7 @@ fn proxy(
         ProxyHeaders { request }
     });
     Handler::ReverseProxy(Box::new(ReverseProxy {
-        upstreams: vec![Upstream {
-            dial: dial.address.clone(),
-        }],
+        upstreams: vec![Upstream { dial: dial_address }],
         transport: Some(transport),
         flush_interval: Some(-1),
         headers,
