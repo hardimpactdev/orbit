@@ -338,26 +338,7 @@ const SCHEMA: &[&str] = &[
         updated_at TEXT NOT NULL,
         UNIQUE (project_id, name)
     )"#,
-    r#"CREATE TABLE schedules (
-        id TEXT PRIMARY KEY,
-        instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
-        project_schedule_id TEXT REFERENCES project_schedules (id) ON DELETE SET NULL,
-        name TEXT NOT NULL,
-        calendar TEXT NOT NULL,
-        command TEXT /* Encrypted<String> */ NOT NULL,
-        timeout_seconds INTEGER NOT NULL,
-        desired_timer_state TEXT NOT NULL,
-        status TEXT NOT NULL,
-        failed_step TEXT,
-        error_code TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        last_run_at TEXT,
-        last_run_status TEXT,
-        last_run_exit_code INTEGER,
-        timer_state TEXT,
-        UNIQUE (instance_id, name)
-    )"#,
+    SCHEDULES,
     r#"CREATE TABLE project_dev_deploy_steps (
         project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
         position INTEGER NOT NULL,
@@ -672,6 +653,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .statement()
         .await?;
     ensure_clusters(tx).await?;
+    ensure_service_schema(tx).await?;
     ensure_vpn(tx).await?;
     ensure_audit_scrub(tx).await
 }
@@ -695,6 +677,111 @@ async fn ensure_development_mail(tx: &mut Transaction<'_>) -> laravel::Result<()
     }
     tx.query(
         "CREATE UNIQUE INDEX IF NOT EXISTS routes_mailpit_node ON routes (node) WHERE mailpit = 1",
+    )
+    .statement()
+    .await?;
+    Ok(())
+}
+
+const SCHEDULES: &str = r#"CREATE TABLE schedules (
+        id TEXT PRIMARY KEY,
+        instance_id INTEGER REFERENCES instances (id) ON DELETE CASCADE,
+        node TEXT REFERENCES nodes (name),
+        working_directory TEXT,
+        user TEXT,
+        project_schedule_id TEXT REFERENCES project_schedules (id) ON DELETE SET NULL,
+        name TEXT NOT NULL,
+        calendar TEXT NOT NULL,
+        command TEXT /* Encrypted<String> */ NOT NULL,
+        timeout_seconds INTEGER NOT NULL,
+        desired_timer_state TEXT NOT NULL,
+        status TEXT NOT NULL,
+        failed_step TEXT,
+        error_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_run_at TEXT,
+        last_run_status TEXT,
+        last_run_exit_code INTEGER,
+        timer_state TEXT,
+        CHECK ((instance_id IS NOT NULL AND node IS NULL AND working_directory IS NULL AND user IS NULL)
+            OR (instance_id IS NULL AND node IS NOT NULL AND project_schedule_id IS NULL
+                AND working_directory IS NOT NULL AND user IS NOT NULL)),
+        UNIQUE (instance_id, name),
+        UNIQUE (node, name)
+    )"#;
+
+async fn ensure_service_schema(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    for (table, column, alter) in [
+        (
+            "database_servers",
+            "lan_address",
+            "ALTER TABLE database_servers ADD COLUMN lan_address TEXT",
+        ),
+        (
+            "database_connection_targets",
+            "network",
+            "ALTER TABLE database_connection_targets ADD COLUMN network TEXT NOT NULL DEFAULT 'wireguard' CHECK (network IN ('wireguard', 'lan'))",
+        ),
+    ] {
+        if tx
+            .query("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")
+            .bind(table)
+            .bind(column)
+            .scalar::<i64>()
+            .await?
+            .is_none()
+        {
+            tx.query(alter).statement().await?;
+        }
+    }
+    if tx
+        .query("SELECT 1 FROM pragma_table_info('schedules') WHERE name = 'node'")
+        .scalar::<i64>()
+        .await?
+        .is_none()
+    {
+        tx.query("ALTER TABLE schedules RENAME TO schedules_before_node_scope")
+            .statement()
+            .await?;
+        tx.query(SCHEDULES).statement().await?;
+        tx.query("INSERT INTO schedules (id, instance_id, project_schedule_id, name, calendar, command,
+                timeout_seconds, desired_timer_state, status, failed_step, error_code, created_at, updated_at,
+                last_run_at, last_run_status, last_run_exit_code, timer_state)
+            SELECT id, instance_id, project_schedule_id, name, calendar, command,
+                timeout_seconds, desired_timer_state, status, failed_step, error_code, created_at, updated_at,
+                last_run_at, last_run_status, last_run_exit_code, timer_state FROM schedules_before_node_scope")
+            .statement().await?;
+        tx.query("DROP TABLE schedules_before_node_scope")
+            .statement()
+            .await?;
+    }
+    tx.query(
+        "CREATE TRIGGER IF NOT EXISTS schedules_insert_removing_node BEFORE INSERT ON schedules
+        WHEN EXISTS (SELECT 1 FROM node_removals WHERE node = NEW.node)
+        BEGIN SELECT RAISE(ABORT, 'node.removing'); END",
+    )
+    .statement()
+    .await?;
+    tx.query(
+        "CREATE TABLE IF NOT EXISTS instance_node_service_targets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
+        process_id INTEGER NOT NULL REFERENCES processes (id),
+        node TEXT NOT NULL REFERENCES nodes (name),
+        address TEXT NOT NULL,
+        port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+        host_env_key TEXT NOT NULL,
+        port_env_key TEXT NOT NULL,
+        CHECK (host_env_key <> port_env_key),
+        UNIQUE (instance_id, host_env_key, port_env_key)
+    )",
+    )
+    .statement()
+    .await?;
+    tx.query(
+        "CREATE INDEX IF NOT EXISTS instance_node_service_targets_process
+        ON instance_node_service_targets (process_id)",
     )
     .statement()
     .await?;

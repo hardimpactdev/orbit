@@ -296,6 +296,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "instance.database_remove",
     ),
     endpoint(
+        "DELETE",
+        "/api/v1/instances/{}/node-service-targets/{}",
+        crate::api::instances::node_services::DETACH,
+    ),
+    endpoint(
         "PUT",
         "/api/v1/instances/{}/websocket-apps/{}",
         "instance.websocket_add",

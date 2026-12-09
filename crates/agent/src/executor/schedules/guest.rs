@@ -34,6 +34,9 @@ pub struct Publication<'a> {
 }
 
 pub trait Guest {
+    fn container_reporter(&self) -> bool {
+        true
+    }
     /// The path's own metadata (a link is not followed), or `None` when it does not exist.
     fn meta(&mut self, path: &str) -> io::Result<Option<Meta>>;
     fn read(&mut self, path: &str) -> io::Result<String>;
@@ -100,8 +103,13 @@ pub trait Guest {
             }
     }
 
+    fn handoff(&mut self, paths: &Paths) -> Result<(), ScheduleError> {
+        self.systemctl(&["disable", "--now", &paths.timer_unit]);
+        Ok(())
+    }
+
     fn publish(&mut self, p: Publication<'_>) -> Result<(), ScheduleError> {
-        self.systemctl(&["disable", "--now", &p.paths.timer_unit]);
+        self.handoff(p.paths)?;
         self.rename(p.script, &p.paths.script)
             .map_err(|_| failed("install"))?;
         if !self.analyze(&["verify", p.service, p.timer]) {

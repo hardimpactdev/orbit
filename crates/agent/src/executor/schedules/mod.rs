@@ -25,6 +25,7 @@
 //! every Schedule of a seed from its copy.
 
 mod guest;
+pub(crate) mod host;
 pub mod reporter;
 pub mod runs;
 pub mod spec;
@@ -362,7 +363,11 @@ impl<G: Guest> Target<G> {
         if !preparation.calendar_valid {
             return Err(ScheduleError::CalendarInvalid {});
         }
-        self.ensure_reporter()?;
+        if self.guest.container_reporter() {
+            self.ensure_reporter()?;
+        } else {
+            self.shared_orbit_directory()?;
+        }
         let already_set = match input.desired {
             Desired::Enabled => preparation.enabled && preparation.active,
             Desired::Disabled => preparation.disabled,
@@ -599,20 +604,23 @@ fn placed(params: &Value) -> Result<Placed, ActionError> {
 
 #[derive(Debug, Deserialize)]
 struct CreateParams {
-    instance_id: u64,
+    instance_id: Option<u64>,
+    user: Option<String>,
     #[serde(flatten)]
     definition: Definition,
 }
 
 #[derive(Debug, Deserialize)]
 struct TargetParams {
-    instance_id: u64,
+    instance_id: Option<u64>,
+    user: Option<String>,
     schedule_id: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct DestroyParams {
-    instance_id: u64,
+    instance_id: Option<u64>,
+    user: Option<String>,
     schedule_id: String,
     /// Remove the Schedule while a run is active (the Instance goes too).
     #[serde(default)]
@@ -744,21 +752,54 @@ fn create<G: Guest>(t: &mut Target<G>, path: &str, d: &Definition) -> Result<Val
 pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let placed = placed(params)?;
     let p: CreateParams = parse(&placed.params)?;
-    let mut held = container(ctx, p.instance_id, placed.production)?;
-    create(&mut held.target, &held.path, &p.definition).map_err(ActionError::from)
+    if let Some(id) = p.instance_id {
+        let mut held = container(ctx, id, placed.production)?;
+        return create(&mut held.target, &held.path, &p.definition).map_err(ActionError::from);
+    }
+    let _hold = host::hold();
+    let mut target = host::target(&ctx.roles.prefix);
+    let user = node_user(p.user.as_deref(), placed.production)?;
+    let d = p.definition;
+    let input = Intent {
+        id: d.schedule_id,
+        context: host::context(user, &d.working_directory)?,
+        path: "/usr/local/bin:/usr/bin:/bin".into(),
+        desired: d.desired,
+        calendar: d.calendar,
+        command: d.command,
+        timeout_seconds: d.timeout_seconds,
+    };
+    target.install(&input)?;
+    Ok(timer_state(
+        &target.paths(&input.id)?,
+        input.desired == Desired::Enabled,
+    ))
+}
+
+fn node_user(user: Option<&str>, production: bool) -> Result<&str, ActionError> {
+    user.filter(|_| !production)
+        .ok_or_else(|| invalid("a Node schedule needs a user").into())
 }
 
 fn set_enabled_action(ctx: &Context, params: &Value, enabled: bool) -> Result<Value, ActionError> {
     let placed = placed(params)?;
     let p: TargetParams = parse(&placed.params)?;
-    let mut held = container(ctx, p.instance_id, placed.production)?;
-    let t = &mut held.target;
-    let run = |t: &mut Target<Container>| -> Result<Value, ScheduleError> {
-        t.set_enabled(&p.schedule_id, enabled)?;
-        let paths = t.paths(&p.schedule_id)?;
-        Ok(timer_state(&paths, enabled))
-    };
-    run(t).map_err(ActionError::from)
+    fn enable(t: &mut Target<impl Guest>, id: &str, enabled: bool) -> Result<Value, ScheduleError> {
+        t.set_enabled(id, enabled)?;
+        Ok(timer_state(&t.paths(id)?, enabled))
+    }
+    if let Some(id) = p.instance_id {
+        let mut held = container(ctx, id, placed.production)?;
+        Ok(enable(&mut held.target, &p.schedule_id, enabled)?)
+    } else {
+        node_user(p.user.as_deref(), placed.production)?;
+        let _hold = host::hold();
+        Ok(enable(
+            &mut host::target(&ctx.roles.prefix),
+            &p.schedule_id,
+            enabled,
+        )?)
+    }
 }
 
 /// Params [`TargetParams`]. Enables and starts the timer. Answers `{service, timer, enabled, active}`.
@@ -775,41 +816,57 @@ pub fn disable_action(ctx: &Context, params: &Value) -> Result<Value, ActionErro
 pub fn run_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let placed = placed(params)?;
     let p: TargetParams = parse(&placed.params)?;
-    let mut held = container(ctx, p.instance_id, placed.production)?;
-    let t = &mut held.target;
-    t.run(&p.schedule_id, APP_USER)
-        .and_then(|()| t.paths(&p.schedule_id))
-        .map(|paths| json!({"service": paths.service_unit}))
-        .map_err(ActionError::from)
+    let paths = if let Some(id) = p.instance_id {
+        let mut held = container(ctx, id, placed.production)?;
+        held.target.run(&p.schedule_id, APP_USER)?;
+        held.target.paths(&p.schedule_id)?
+    } else {
+        let _hold = host::hold();
+        let mut target = host::target(&ctx.roles.prefix);
+        let user = node_user(p.user.as_deref(), placed.production)?;
+        let group = host::context(user, "/")?.group;
+        target.run(&p.schedule_id, &group)?;
+        target.paths(&p.schedule_id)?
+    };
+    Ok(json!({"service": paths.service_unit}))
 }
 
-/// Params [`DestroyParams`]. Answers `{removed}`: whether the Schedule had files.
+/// Params [`DestroyParams`]. Answers whether the Schedule had files.
 pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let placed = placed(params)?;
     let p: DestroyParams = parse(&placed.params)?;
-    let mut held = container(ctx, p.instance_id, placed.production)?;
-    let t = &mut held.target;
-    t.remove(&p.schedule_id, APP_USER, p.cascade)
-        .map(|removed| json!({"removed": removed}))
-        .map_err(ActionError::from)
+    let removed = if let Some(id) = p.instance_id {
+        let mut held = container(ctx, id, placed.production)?;
+        held.target.remove(&p.schedule_id, APP_USER, p.cascade)?
+    } else {
+        let user = node_user(p.user.as_deref(), placed.production)?;
+        let _hold = host::hold();
+        let mut target = host::target(&ctx.roles.prefix);
+        let group = host::context(user, "/")?.group;
+        target.remove(&p.schedule_id, &group, false)?
+    };
+    Ok(json!({"removed": removed}))
 }
 
 /// Reads a Schedule's log over Core NATS. Redact before replying so journal secrets stay off the bus.
 pub fn logs_call(ctx: &Context, call: &ScheduleLogs) -> Result<ScheduleLogsReply, String> {
-    let (project, name) = if call.production {
-        instance::live_name(ctx, call.instance_id)
+    let result = if let Some(id) = call.instance_id {
+        let (project, name) = if call.production {
+            instance::live_name(ctx, id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| ScheduleError::TargetUnavailable {}.to_string())?
+        } else {
+            (instance::project(&ctx.roles), instance::container_name(id))
+        };
+        running_target(ctx, project, name)
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| ScheduleError::TargetUnavailable {}.to_string())?
+            .logs(&call.schedule_id, call.lines)
+    } else if call.production {
+        return Err(ScheduleError::TargetUnavailable {}.to_string());
     } else {
-        (
-            instance::project(&ctx.roles),
-            instance::container_name(call.instance_id),
-        )
+        host::target(&ctx.roles.prefix).logs(&call.schedule_id, call.lines)
     };
-    let mut target = running_target(ctx, project, name).map_err(|error| error.to_string())?;
-    let mut reply = target
-        .logs(&call.schedule_id, call.lines)
-        .map_err(|error| error.to_string())?;
+    let mut reply = result.map_err(|error| error.to_string())?;
     reply.output =
         orbit_redact::redact_credentials(&orbit_redact::redact_values(&reply.output, &call.redact));
     bound_log_reply(&mut reply);

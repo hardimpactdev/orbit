@@ -107,6 +107,8 @@ codes! {
         PROTO_DST = 12;
         /// `NFT_CT_SRC_IP` (4 bytes; needs a direction).
         SRC_IP = 19;
+        /// `NFT_CT_DST_IP` (4 bytes; needs a direction).
+        DST_IP = 20;
         /// `NFT_CT_SRC_IP6` (16 bytes; needs a direction).
         SRC_IP6 = 21;
     }
@@ -562,6 +564,7 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
                 10 => CtKey::PROTOCOL,
                 12 => CtKey::PROTO_DST,
                 19 => CtKey::SRC_IP,
+                20 => CtKey::DST_IP,
                 21 => CtKey::SRC_IP6,
                 _ => return Ok(Expr::Other("ct".to_owned())),
             };

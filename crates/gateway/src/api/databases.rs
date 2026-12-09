@@ -680,7 +680,14 @@ async fn server_create_job(
     match &res {
         Ok(out) => {
             let address = out["addresses"][0].as_str().unwrap_or_default();
-            ddb::set_server_active(server.id, address, out["bridge_address"].as_str(), now).await
+            ddb::set_server_bindings(
+                server.id,
+                address,
+                out["bridge_address"].as_str(),
+                out["lan_address"].as_str(),
+                now,
+            )
+            .await
         }
         Err(_) => ddb::set_server_status(server.id, "failed", None, now).await,
     }
@@ -696,6 +703,14 @@ async fn server_create_params(
 ) -> Result<Value, orbit_proto::ActionError> {
     let mut params = json!({"driver": server.driver, "slug": server.slug, "tag": server.tag, "port": server.port,
         "address": address, "password": password});
+    let node = db::get_node(&server.node).await.map_err(db_err)?;
+    if let Some(lan_address) = node
+        .as_ref()
+        .and_then(|n| n.lan_ip.as_deref())
+        .and_then(crate::lan::private_host)
+    {
+        params["lan_address"] = json!(lan_address);
+    }
     if server.driver == "redis" {
         params["users"] = json!(valkey_users_param(server.id).await?);
     }
@@ -752,9 +767,15 @@ pub(crate) async fn rebind_server(state: &AppState, server: &ddb::Server) -> Job
     .await
     .map_err(|e| format!("database server {}: {e}", server.slug))?;
     let bound = out["addresses"][0].as_str().unwrap_or(address);
-    ddb::set_server_active(server.id, bound, out["bridge_address"].as_str(), Utc::now())
-        .await
-        .map_err(db_err)?;
+    ddb::set_server_bindings(
+        server.id,
+        bound,
+        out["bridge_address"].as_str(),
+        out["lan_address"].as_str(),
+        Utc::now(),
+    )
+    .await
+    .map_err(db_err)?;
     Ok(json!({"slug": server.slug, "bridge_address": out["bridge_address"]}))
 }
 
@@ -2200,6 +2221,34 @@ mod tests {
             crate::presence::test_heartbeat("db", Utc::now())
                 .await
                 .unwrap();
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn database_server_publishes_only_on_private_lan_hosts(app: Application) {
+        let s = state(&app).await;
+        database_node_record(true).await;
+        let (status, reply) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-servers",
+            Some(json!({"slug": "pg", "node": "db"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let server = ddb::get_server("pg").await.unwrap().unwrap();
+        for (ip, expected) in [
+            ("203.0.113.1", None),
+            ("192.168.6.10", Some("192.168.6.10")),
+        ] {
+            // Cluster routing may already have recorded a unicast address outside private ranges.
+            db::node_settings::set_lan_ip("db", Some(ip.parse().unwrap()))
+                .await
+                .unwrap();
+            let params = server_create_params(&server, "10.0.0.7", "unused")
+                .await
+                .unwrap();
+            assert_eq!(params.get("lan_address").and_then(Value::as_str), expected);
         }
     }
 

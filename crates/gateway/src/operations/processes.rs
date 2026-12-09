@@ -25,6 +25,15 @@ use crate::{
     presets,
 };
 
+/// Lock key held by a running Process Operation.
+pub(crate) fn key(id: i64) -> crate::locks::Key {
+    crate::locks::Key::new(crate::locks::ResourceKind::Process, id.to_string())
+}
+
+pub(crate) fn busy(state: &AppState, id: i64) -> bool {
+    state.locks.held_by(&key(id), &super::kind::PROCESS)
+}
+
 /// Where a Process's unit lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {

@@ -72,8 +72,11 @@ async fn record(node: &str, run: &ScheduleRun) -> laravel::Result<()> {
         tracing::debug!(%node, schedule = %run.schedule_id, "run of an unknown Schedule dropped");
         return Ok(());
     };
-    let host = idb::get(s.instance_id).await?.map(|i| i.node);
-    if i64::try_from(run.instance_id).ok() != Some(s.instance_id) || host.as_deref() != Some(node) {
+    let host = match s.instance_id {
+        Some(id) => idb::get(id).await?.map(|i| i.node),
+        None => s.node.clone(),
+    };
+    if run.instance_id != s.instance_id.map(i64::unsigned_abs) || host.as_deref() != Some(node) {
         tracing::warn!(%node, schedule = %s.id, "a node that does not host the Schedule reported its run");
         return Ok(());
     }
@@ -102,7 +105,10 @@ mod tests {
         let now = Utc::now();
         let s = sdb::Schedule {
             id: uuid::Uuid::new_v4().to_string(),
-            instance_id: i,
+            instance_id: Some(i),
+            node: None,
+            working_directory: None,
+            user: None,
             project_schedule_id: None,
             name: "scheduler".into(),
             calendar: "minutely".into(),
@@ -122,7 +128,7 @@ mod tests {
 
     fn report(s: &sdb::Schedule, at: i64, exit: Option<i32>) -> Vec<u8> {
         serde_json::to_vec(&ScheduleRun {
-            instance_id: s.instance_id as u64,
+            instance_id: s.instance_id.map(i64::unsigned_abs),
             schedule_id: s.id.clone(),
             finished_at: DateTime::from_timestamp(at, 0).unwrap(),
             status: if exit == Some(0) {

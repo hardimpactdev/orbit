@@ -555,7 +555,10 @@ mod tests {
         }
         db::schedules::save(&db::schedules::Schedule {
             id: "schedule-1".into(),
-            instance_id: 1,
+            instance_id: Some(1),
+            node: None,
+            working_directory: None,
+            user: None,
             project_schedule_id: None,
             name: "backup".into(),
             calendar: "daily".into(),

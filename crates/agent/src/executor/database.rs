@@ -201,8 +201,16 @@ fn create_server(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err(session::PASSWORD_ERROR.into());
     }
     let bridge = access::bridge_gateway(s)?;
+    let lan = match params.get("lan_address") {
+        None => None,
+        Some(value) => Some(value.as_str()
+            .and_then(|address| address.parse::<std::net::Ipv4Addr>().ok())
+            .filter(std::net::Ipv4Addr::is_private)
+            .ok_or("database.network_unavailable: params.lan_address must be a private IPv4 address")?),
+    };
     let mut binds = vec![address];
     binds.extend(bridge.filter(|b| *b != address));
+    binds.extend(lan.filter(|ip| *ip != address && Some(*ip) != bridge));
     let server = database::server(s, driver, slug, port);
 
     let (changed, version) = match driver {
@@ -216,10 +224,18 @@ fn create_server(ctx: &Context, params: &Value) -> Result<Value, String> {
             &valkey::parse_users(params)?,
         )?,
     };
+    let lan_listener = lan.and_then(|address| {
+        Some(orbit_firewall::policy::LanDatabase {
+            address,
+            port: std::num::NonZeroU16::new(port)?,
+        })
+    });
+    super::firewall::set_lan_database(s, slug, lan_listener)?;
     Ok(json!({
         "container": server.container, "port": port, "version": version, "changed": changed,
         "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridge_address": bridge.map(|b| b.to_string()),
+        "lan_address": lan.map(|ip| ip.to_string()),
     }))
 }
 
@@ -236,6 +252,7 @@ pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err("params.slug is not a valid server slug".into());
     }
     let server = database::server(&ctx.roles, driver, slug, driver.container_port());
+    super::firewall::set_lan_database(&ctx.roles, slug, None)?;
     let removed = database::remove(&server)?;
     database::update_active(&database::active_servers_file(&ctx.roles), |active| {
         active.remove(slug);

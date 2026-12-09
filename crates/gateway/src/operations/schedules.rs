@@ -118,7 +118,9 @@ fn definition(s: &Schedule, working_directory: &str) -> Result<ScheduleDefinitio
 
 #[derive(serde::Serialize)]
 struct CreateOrder {
-    instance_id: i64,
+    instance_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
     #[serde(flatten)]
     definition: ScheduleDefinition,
 }
@@ -138,20 +140,41 @@ pub(crate) fn failure<'a>(
     (error.phase().unwrap_or(verb), code)
 }
 
-async fn load(id: &str) -> Result<(Schedule, Instance, Project), String> {
-    let s = sdb::get(id)
+pub fn key(id: &str) -> crate::locks::Key {
+    crate::locks::Key::new(crate::locks::ResourceKind::Schedule, id)
+}
+
+async fn load(id: &str) -> Result<Schedule, String> {
+    sdb::get(id)
         .await
         .map_err(db_err)?
-        .ok_or_else(|| format!("schedule {id} was removed"))?;
-    let i = idb::get(s.instance_id)
+        .ok_or_else(|| format!("schedule {id} was removed"))
+}
+
+async fn instance_of(s: &Schedule) -> Result<Option<Instance>, String> {
+    let Some(id) = s.instance_id else {
+        return Ok(None);
+    };
+    idb::get(id)
         .await
         .map_err(db_err)?
-        .ok_or_else(|| format!("instance {} was removed", s.instance_id))?;
-    let p = pdb::get_project_by_id(i.project_id)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("project {} was removed", i.project_id))?;
-    Ok((s, i, p))
+        .map(Some)
+        .ok_or_else(|| format!("instance {id} was removed"))
+}
+
+fn place(
+    s: &Schedule,
+    i: Option<&Instance>,
+    params: Value,
+) -> Result<Option<(String, Value)>, String> {
+    if let Some(i) = i {
+        return Ok(placed(i, params).map(|p| (i.node.clone(), p)));
+    }
+    let node = s
+        .node
+        .clone()
+        .ok_or_else(|| format!("schedule {} has no placement", s.id))?;
+    Ok(Some((node, params)))
 }
 
 /// The in-flight job of a Schedule mutation started by an API request.
@@ -169,16 +192,29 @@ pub fn job(state: AppState, kind: &str, id: String) -> Option<Job> {
 /// schedule.create: installs the Schedule with its full values; `active` on success, `failed` with the agent's code.
 pub async fn create(state: AppState, id: String) -> JobResult {
     let res = async {
-        let (s, i, p) = load(&id).await?;
+        let s = load(&id).await?;
+        let i = instance_of(&s).await?;
+        let directory = if let Some(i) = &i {
+            let p = pdb::get_project_by_id(i.project_id)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| format!("project {} was removed", i.project_id))?;
+            working_directory(i, &p)
+        } else {
+            s.working_directory
+                .clone()
+                .ok_or_else(|| format!("schedule {id} has no working directory"))?
+        };
         let params = json!(CreateOrder {
-            instance_id: i.id,
-            definition: definition(&s, &working_directory(&i, &p))?,
+            instance_id: s.instance_id,
+            user: s.user.clone(),
+            definition: definition(&s, &directory)?,
         });
-        let Some(params) = placed(&i, params) else {
+        let Some((node, params)) = place(&s, i.as_ref(), params)? else {
             return Ok(pending());
         };
-        require_online(&state, &i.node).await?;
-        send_action(&state, &i.node, action::SCHEDULE_CREATE, params).await
+        require_online(&state, &node).await?;
+        send_action(&state, &node, action::SCHEDULE_CREATE, params).await
     }
     .await;
     let (next, error) = match &res {
@@ -227,32 +263,34 @@ pub async fn run(state: AppState, id: String) -> JobResult {
 }
 
 async fn control(state: &AppState, id: &str, kind: &str) -> JobResult {
-    let (s, i, _) = load(id).await?;
-    let Some(params) = placed(&i, json!({"instance_id": i.id, "schedule_id": s.id})) else {
+    let s = load(id).await?;
+    let i = instance_of(&s).await?;
+    let params = json!({"instance_id": s.instance_id, "schedule_id": s.id, "user": s.user});
+    let Some((node, params)) = place(&s, i.as_ref(), params)? else {
         if kind == action::SCHEDULE_RUN {
             return Err(JobError::coded(
                 "schedule.target_unavailable",
-                format_args!("production Instance {} has no live release yet", i.id),
+                format_args!("production Schedule {} has no live release yet", s.id),
             ));
         }
-        // The first release installs the timer in the recorded state.
         return Ok(pending());
     };
-    require_online(state, &i.node).await?;
-    send_action(state, &i.node, kind, params).await
+    require_online(state, &node).await?;
+    send_action(state, &node, kind, params).await
 }
 
 /// schedule.destroy: the node removes the Schedule's files, then the record goes. A run still active refuses
 /// (`schedule.run_active`) and leaves the Schedule `failed`.
 pub async fn destroy(state: AppState, id: String) -> JobResult {
     let res = async {
-        let (s, i, _) = load(&id).await?;
-        let params = json!({"instance_id": i.id, "schedule_id": s.id, "cascade": false});
-        let Some(params) = placed(&i, params) else {
+        let s = load(&id).await?;
+        let i = instance_of(&s).await?;
+        let params = json!({"instance_id": s.instance_id, "schedule_id": s.id, "user": s.user, "cascade": false});
+        let Some((node, params)) = place(&s, i.as_ref(), params)? else {
             return Ok(json!({"removed": false, "release": "pending"}));
         };
-        require_online(&state, &i.node).await?;
-        send_action(&state, &i.node, action::SCHEDULE_DESTROY, params).await
+        require_online(&state, &node).await?;
+        send_action(&state, &node, action::SCHEDULE_DESTROY, params).await
     }
     .await;
     match &res {
@@ -303,7 +341,10 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
             }
             None => Schedule {
                 id: uuid::Uuid::new_v4().to_string(),
-                instance_id: i.id,
+                instance_id: Some(i.id),
+                node: None,
+                working_directory: None,
+                user: None,
                 project_schedule_id: Some(d.id),
                 name: d.name,
                 calendar: d.spec.calendar,

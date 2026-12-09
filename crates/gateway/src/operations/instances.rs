@@ -787,7 +787,7 @@ async fn plan_attachments(
     }
     let mut env = i.environment.clone();
     env.extend(out.values.clone());
-    let access = attach::access(&i.node, &prefixes, &env, None, &state.domain_suffix);
+    let access = attach::access(&i.node, &prefixes, &env, None, &state.domain_suffix, &[]);
     let environment: Vec<Value> = out
         .values
         .iter()
@@ -923,6 +923,7 @@ pub fn holding_kinds() -> Vec<&'static str> {
         super::relocate::KIND,
         crate::api::instances::setup::SETUP,
         action::INSTANCE_MAILPIT_SETUP,
+        crate::api::instances::node_services::DETACH,
     ];
     kinds.extend(attach::kind::ALL);
     kinds.extend(super::schedules::ALL);

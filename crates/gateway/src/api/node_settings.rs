@@ -320,26 +320,10 @@ async fn update_node(
             format!("The agent on node {node} manages its WireGuard address."),
         ));
     }
-    let lan_ip = match body.get("lan_ip") {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(value) => {
-            let ip = value
-                .as_str()
-                .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok())
-                .filter(|ip| {
-                    !ip.is_unspecified()
-                        && !ip.is_loopback()
-                        && !ip.is_multicast()
-                        && !ip.is_broadcast()
-                })
-                .ok_or_else(|| {
-                    ApiError::validation("lan_ip", "Enter a unicast IPv4 address or null.")
-                })?;
-            Some(Some(ip.to_string()))
-        }
-    }
-    .filter(|ip| ip != &current.lan_ip);
+    let lan_ip = opt_string(&body, "lan_ip")?
+        .filter(|raw| raw != &current.lan_ip)
+        .map(|raw| crate::lan::validate(raw.as_deref()))
+        .transpose()?;
     let settings = match body.get("settings") {
         None => None,
         Some(raw) => {
@@ -498,10 +482,10 @@ async fn update_node(
             check_address_available(&current.name, address).await?;
             sdb::set_wireguard_address(&current.name, address).await?;
         }
-        if let Some(ip) = &lan_ip {
-            if let Some(ip) = ip
+        if let Some(lan_ip) = lan_ip {
+            if let Some(ip) = lan_ip
                 && let Some(cluster) = db::clusters::for_member(&current.name).await?
-                && db::clusters::lan_ip_holder(cluster.id, &current.name, ip)
+                && db::clusters::lan_ip_holder(cluster.id, &current.name, &ip.to_string())
                     .await?
                     .is_some()
             {
@@ -510,7 +494,7 @@ async fn update_node(
                     "Another member of the Cluster has the same LAN address.",
                 ));
             }
-            sdb::set_lan_ip(&current.name, ip.as_deref()).await?;
+            sdb::set_lan_ip(&current.name, lan_ip).await?;
         }
         if let Some(new) = name {
             sdb::rename(&current.name, new).await?;

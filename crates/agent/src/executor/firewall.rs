@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use orbit_firewall::kernel::NodeNetfilter;
-use orbit_firewall::policy::{HostPolicy, PolicyMode, Protocol, ServicePort};
+use orbit_firewall::policy::{HostPolicy, LanDatabase, PolicyMode, Protocol, ServicePort};
 use orbit_firewall::rules::{self, Verdict};
 use orbit_firewall::store::{Firewall, Netfilter, RULES_FILE};
 use orbit_proto::firewall::{
@@ -165,6 +165,7 @@ pub fn host_policy_for(
         incus_bridge,
         bridge_input_ports,
         role_ports,
+        lan_databases: Vec::new(),
     }
 }
 
@@ -313,6 +314,18 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         Path::new(&self.roles.state).join("firewall")
     }
 
+    fn lan_databases_path(&self) -> PathBuf {
+        Path::new(&self.roles.state).join("firewall-lan-databases.json")
+    }
+
+    fn lan_databases(&self) -> Result<std::collections::BTreeMap<String, LanDatabase>, String> {
+        match fs::read(self.lan_databases_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn firewall(&self, mode: PolicyMode, ports: Option<TransportPorts>) -> Firewall<N> {
         let ports = ports.unwrap_or_else(|| TransportPorts::bootstrap(self.roles.agent_nats_port));
         let mut policy = host_policy_for(
@@ -322,6 +335,12 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             ports,
         );
         if mode == PolicyMode::Enforce {
+            match self.lan_databases() {
+                Ok(records) => policy
+                    .lan_databases
+                    .extend(records.into_values().collect::<BTreeSet<_>>()),
+                Err(error) => tracing::warn!(%error, "cannot read the LAN database policy"),
+            }
             // The Gateway supplies the fleet port; the node's WireGuard config owns its local listener.
             match wireguard_listen_port(&self.wg_config) {
                 Ok(port) => policy.wireguard_ports.extend(port.map(NonZeroU16::get)),
@@ -418,6 +437,55 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             in_sync,
         }))
     }
+}
+
+/// Converges the source-scoped LAN allowance for one published database.
+pub(super) fn set_lan_database(
+    settings: &roles::Settings,
+    slug: &str,
+    listener: Option<LanDatabase>,
+) -> Result<(), String> {
+    let _guard = LOCK.lock().expect("firewall lock is poisoned");
+    let host = HostFirewall::system(settings);
+    let mut records = host.lan_databases()?;
+    if records.get(slug).copied() == listener && listener.is_none() {
+        return Ok(());
+    }
+    let config = host.configured()?;
+    match listener {
+        Some(listener) => {
+            records.insert(slug.to_owned(), listener);
+        }
+        None => {
+            records.remove(slug);
+        }
+    }
+    let mut firewall = host.firewall(config.mode, config.transport_ports);
+    let previous = std::mem::take(&mut firewall.policy.lan_databases);
+    if config.mode == PolicyMode::Enforce {
+        firewall
+            .policy
+            .lan_databases
+            .extend(records.values().copied().collect::<BTreeSet<_>>());
+    }
+    firewall.sync().map_err(|error| error.to_string())?;
+    let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
+    let saved = orbit_host::file_publish(
+        &host.lan_databases_path(),
+        &data,
+        orbit_host::FileMode {
+            owner: None,
+            mode: 0o600,
+        },
+    );
+    if let Err(error) = saved {
+        firewall.policy.lan_databases = previous;
+        firewall.sync().map_err(|rollback| {
+            format!("save LAN database policy: {error}; restore: {rollback}")
+        })?;
+        return Err(format!("save LAN database policy: {error}"));
+    }
+    Ok(())
 }
 
 fn failure(error: orbit_firewall::Failure) -> orbit_proto::ActionError {

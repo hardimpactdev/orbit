@@ -855,13 +855,13 @@ async fn update(
     }
     e.finish()?;
     let held = find(process_id(&raw)?).await?;
-    if pdb::process_busy(held.id).await? {
+    if jobs::busy(&state, held.id) {
         return Err(busy());
     }
     if let Some(i) = held.instance_id {
         wait_for_instance(&state, i).await?;
     }
-    let (id, op, payload) = crate::api::transaction(async move || {
+    let (id, op, payload) = crate::api::transaction(async || {
         let id = process_id(&raw)?;
         let p = find(id).await?;
         match p.instance_id {
@@ -911,10 +911,11 @@ async fn update(
                 _ => systemd_update(&p, &body, application.as_deref())?,
             },
         );
+        super::instances::node_services::guard_process(&p, Some(&spec), false).await?;
         if let Some(i) = p.instance_id {
             check_instance_port_conflict(i, Some(p.id), &spec).await?;
         }
-        if pdb::process_busy(id).await? {
+        if jobs::busy(&state, id) {
             return Err(busy());
         }
         let mut fields: Vec<&String> = body.keys().collect();
@@ -989,7 +990,7 @@ async fn begin(
     let id = process_id(raw)?;
     let p = find(id).await?;
     check(&p)?;
-    if pdb::process_busy(id).await? {
+    if jobs::busy(state, id) {
         return Err(busy());
     }
     if let Some(i) = p.instance_id {
@@ -997,12 +998,16 @@ async fn begin(
     }
     crate::api::transaction(async move || {
         let p = find(id).await?;
-        if pdb::process_busy(id).await? {
+        if jobs::busy(state, id) {
             return Err(busy());
         }
         if let Some(i) = p.instance_id {
             instance_free(i).await?;
             require_target_instance(i, use_).await?;
+        }
+        if matches!(kind, kind::PROCESS_STOP | kind::PROCESS_DESTROY) {
+            super::instances::node_services::guard_process(&p, None, kind == kind::PROCESS_DESTROY)
+                .await?;
         }
         let op = operations::record(
             &p.node,

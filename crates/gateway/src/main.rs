@@ -14,6 +14,7 @@ mod firewall;
 mod gateway_release;
 mod github;
 mod import;
+mod lan;
 mod locks;
 mod logs;
 mod mcp;

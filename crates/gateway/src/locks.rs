@@ -48,6 +48,10 @@ pub enum ResourceKind {
     DatabaseImport,
     /// An Instance a running Operation holds (`409 operation.target_busy`, `process.operation_busy`).
     Instance,
+    /// A Schedule whose timer or service an Operation is changing.
+    Schedule,
+    /// A node service Process a running Operation changes or attaches.
+    Process,
     /// The production capacity check and reservation: one at a time, so two deploys never count the same free memory.
     Capacity,
     /// One caller's idempotency key while its request is admitted.

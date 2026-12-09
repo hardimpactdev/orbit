@@ -23,6 +23,7 @@ pub struct Server {
     pub address: Option<String>,
     /// The Instance bridge's address the server also publishes on, when its node has the bridge.
     pub bridge_address: Option<String>,
+    pub lan_address: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -40,6 +41,7 @@ fn server_row(r: &Row) -> Result<Server> {
         bridge_address: r.try_get(8)?,
         created_at: time(r, 9)?,
         updated_at: time(r, 10)?,
+        lan_address: r.try_get(11)?,
     })
 }
 
@@ -179,21 +181,21 @@ pub async fn upsert_server_in_tx(
 }
 
 pub async fn get_server(slug: &str) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 pub async fn get_server_by_id(id: i64) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 /// Servers by slug, after `after`.
 pub async fn list_servers(after: Option<&str>, limit: usize) -> Result<Vec<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
 }
 
 /// All non-removing database servers recorded on `node`, ordered by slug (for `node:converge`).
 pub async fn list_servers_on_node(node: &str) -> Result<Vec<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE node = ?1 AND status <> 'removing' ORDER BY slug")?
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE node = ?1 AND status <> 'removing' ORDER BY slug")?
         .bind(node)
         .select()
         .await?
@@ -230,17 +232,29 @@ pub async fn admin_password(id: i64) -> Result<Option<Encrypted<String>>> {
 }
 
 /// Records a running server and the addresses it publishes on.
+#[cfg(test)]
 pub async fn set_server_active(
     id: i64,
     address: &str,
     bridge_address: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sql("UPDATE database_servers SET status = 'active', address = ?2, bridge_address = ?3, updated_at = ?4 WHERE id = ?1")?
+    set_server_bindings(id, address, bridge_address, None, now).await
+}
+
+pub async fn set_server_bindings(
+    id: i64,
+    address: &str,
+    bridge_address: Option<&str>,
+    lan_address: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE database_servers SET status = 'active', address = ?2, bridge_address = ?3, updated_at = ?4, lan_address = ?5 WHERE id = ?1")?
         .bind(id)
         .bind(address)
         .bind(bridge_address)
         .bind(ts(now))
+        .bind(lan_address)
         .update()
         .await?;
     Ok(())
@@ -752,9 +766,28 @@ pub async fn instance_attachments(connection_id: i64) -> Result<i64> {
 
 // ---- Instance attachments (Orbit's database_connection_targets) ----
 
+/// The network selected for a database attachment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    #[default]
+    Wireguard,
+    Lan,
+}
+
+impl Network {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Wireguard => "wireguard",
+            Self::Lan => "lan",
+        }
+    }
+}
+
 /// A database an Instance attaches under a key prefix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Target {
+    pub network: Network,
     pub prefix: String,
     pub database: Database,
 }
@@ -764,7 +797,7 @@ pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     // The prefix comes last, so the database's columns keep the indices `database_row` reads.
     sql("SELECT c.id, c.slug, c.driver, c.server_id, c.owner_instance_id, c.database, c.locale, c.username,
                 c.password, c.status, c.created_at, c.updated_at, c.acl_rules,
-                c.test_database, c.test_processes, t.prefix
+                c.test_database, c.test_processes, t.prefix, t.network
          FROM database_connection_targets t
          JOIN database_connections c ON c.id = t.database_connection_id
          WHERE t.instance_id = ?1 ORDER BY t.prefix")?
@@ -775,6 +808,7 @@ pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     .map(|r| {
         Ok(Target {
             prefix: r.try_get(15)?,
+            network: if r.try_get::<String>(16)? == "lan" { Network::Lan } else { Network::Wireguard },
             database: database_row(r)?,
         })
     })
@@ -788,14 +822,25 @@ pub async fn set_target(
     connection_id: i64,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let changed = sql("INSERT INTO database_connection_targets (instance_id, prefix, database_connection_id, created_at, updated_at)
-         SELECT ?1, ?2, id, ?4, ?4 FROM database_connections WHERE id = ?3 AND status = 'active'
+    set_target_network(instance_id, prefix, connection_id, Network::Wireguard, now).await
+}
+
+pub async fn set_target_network(
+    instance_id: i64,
+    prefix: &str,
+    connection_id: i64,
+    network: Network,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let changed = sql("INSERT INTO database_connection_targets (instance_id, prefix, database_connection_id, created_at, updated_at, network)
+         SELECT ?1, ?2, id, ?4, ?4, ?5 FROM database_connections WHERE id = ?3 AND status = 'active'
          ON CONFLICT (instance_id, prefix) DO UPDATE SET
-             database_connection_id = excluded.database_connection_id, updated_at = excluded.updated_at")?
+             database_connection_id = excluded.database_connection_id, updated_at = excluded.updated_at, network = excluded.network")?
     .bind(instance_id)
     .bind(prefix)
     .bind(connection_id)
     .bind(ts(now))
+    .bind(network.as_str())
     .update()
     .await?;
     if changed == 0 {

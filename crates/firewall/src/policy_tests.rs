@@ -420,6 +420,9 @@ fn enforce_mode_uses_default_drop_and_docker_dnat_guardrails() {
             "orbit:rule-7",
             "floor:bridge-docker",
             "floor:bridge-docker",
+            "floor:bridge-private-tcp",
+            "floor:bridge-private-tcp",
+            "floor:bridge-private-tcp",
             "floor:bridge-wireguard",
             "floor:wireguard-docker-dnat",
             "floor:wireguard-docker-dnat",
@@ -523,5 +526,36 @@ fn rejects_retired_operator_rule_fields() {
                 .to_string()
                 .contains(&format!("unknown field `{field}`"))
         );
+    }
+}
+
+#[test]
+fn lan_database_forwarding_requires_original_private_destination_and_source_subnet() {
+    let mut policy = HostPolicy::enforce();
+    let address = std::net::Ipv4Addr::new(192, 168, 6, 40);
+    policy.lan_databases.push(LanDatabase {
+        address,
+        port: std::num::NonZeroU16::new(5432).unwrap(),
+    });
+    let rules = floor_after("forward", &policy);
+    let database_rules: Vec<_> = rules
+        .iter()
+        .filter(|(comment, _, _)| comment == "floor:lan-database")
+        .collect();
+    assert_eq!(database_rules.len(), 2);
+    for (_, expressions, _) in database_rules {
+        assert!(expressions.contains(&Expr::Ct {
+            dreg: R,
+            key: CtKey::DST_IP,
+            direction: Some(0)
+        }));
+        assert!(expressions.contains(&Expr::Ct {
+            dreg: R,
+            key: CtKey::SRC_IP,
+            direction: Some(0)
+        }));
+        assert!(expressions.contains(&cmp(CmpOp::EQ, address.octets())));
+        assert!(expressions.contains(&cmp(CmpOp::EQ, [192, 168, 6, 0])));
+        assert!(expressions.contains(&cmp(CmpOp::EQ, 5432u16.to_be_bytes())));
     }
 }

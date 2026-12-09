@@ -783,7 +783,10 @@ mod tests {
             let now = Utc::now();
             let s = sdb::Schedule {
                 id: "s".into(),
-                instance_id: i,
+                instance_id: Some(i),
+                node: None,
+                working_directory: None,
+                user: None,
                 project_schedule_id: None,
                 name: "a".into(),
                 calendar: "daily".into(),

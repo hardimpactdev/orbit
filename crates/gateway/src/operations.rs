@@ -392,6 +392,12 @@ pub(crate) fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
 
     let mut keys = instances::held_instances(kind, input);
     keys.extend(crate::api::routes::held_route(kind, input));
+    if kind::PROCESS.contains(&kind) {
+        keys.extend(input["process"].as_i64().map(processes::key));
+    }
+    if schedules::ALL.contains(&kind) {
+        keys.extend(input["schedule_id"].as_str().map(schedules::key));
+    }
     let database_key = |slug: &str| Key::new(ResourceKind::DatabaseConnection, slug);
     match kind {
         relocate::KIND => keys.extend(relocate::held_instances(input)),

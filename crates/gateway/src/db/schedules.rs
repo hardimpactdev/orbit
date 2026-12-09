@@ -29,7 +29,10 @@ pub mod desired {
 pub struct Schedule {
     /// A lower-case UUID; it names the units in the container.
     pub id: String,
-    pub instance_id: i64,
+    pub instance_id: Option<i64>,
+    pub node: Option<String>,
+    pub working_directory: Option<String>,
+    pub user: Option<String>,
     /// The Project schedule this Schedule was recorded from at `instance:create`.
     pub project_schedule_id: Option<String>,
     pub name: String,
@@ -67,7 +70,7 @@ macro_rules! select {
         concat!(
             "SELECT id, instance_id, project_schedule_id, name, calendar, command, timeout_seconds, ",
             "desired_timer_state, status, failed_step, error_code, created_at, updated_at, ",
-            "last_run_at, last_run_status, last_run_exit_code, timer_state FROM schedules ",
+            "last_run_at, last_run_status, last_run_exit_code, timer_state, node, working_directory, user FROM schedules ",
             $rest
         )
     };
@@ -88,6 +91,9 @@ fn row(r: &Row) -> Result<Schedule> {
         error_code: r.try_get(10)?,
         created_at: time(r, 11)?,
         updated_at: time(r, 12)?,
+        node: r.try_get(17)?,
+        working_directory: r.try_get(18)?,
+        user: r.try_get(19)?,
         last_run: LastRun {
             last_run_at: opt_time(r, 13)?,
             last_run_status: r.try_get(14)?,
@@ -118,6 +124,18 @@ pub async fn by_name(instance_id: i64, name: &str) -> Result<Option<Schedule>> {
         .transpose()
 }
 
+/// Looks up the name within the Node's own schedules.
+pub async fn by_node_name(node: &str, name: &str) -> Result<Option<Schedule>> {
+    sql(select!("WHERE node = ?1 AND name = ?2"))?
+        .bind(node)
+        .bind(name)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(row)
+        .transpose()
+}
+
 /// The Instance's Schedules by name.
 pub async fn for_instance(instance_id: i64) -> Result<Vec<Schedule>> {
     sql(select!("WHERE instance_id = ?1 ORDER BY name"))?
@@ -132,6 +150,8 @@ pub async fn for_instance(instance_id: i64) -> Result<Vec<Schedule>> {
 #[derive(Debug, Default)]
 pub struct Filter {
     pub instance_id: Option<i64>,
+    pub node: Option<String>,
+    pub target_type: Option<String>,
     /// Only Schedules after this `(name, id)` (the list cursor).
     pub after: Option<(String, String)>,
 }
@@ -141,12 +161,16 @@ pub async fn list(f: &Filter, limit: usize) -> Result<Vec<Schedule>> {
     let (name, id) = f.after.clone().unzip();
     sql(select!(
         "WHERE (?1 IS NULL OR instance_id = ?1) AND (?2 IS NULL OR name > ?2 OR (name = ?2 AND id > ?3))
+            AND (?5 IS NULL OR node = ?5)
+            AND (?6 IS NULL OR (?6 = 'node' AND node IS NOT NULL) OR (?6 = 'instance' AND instance_id IS NOT NULL))
          ORDER BY name, id LIMIT ?4"
     ))?
     .bind(f.instance_id)
     .bind(name)
     .bind(id)
     .bind(limit as i64)
+    .bind(&f.node)
+    .bind(&f.target_type)
     .select()
     .await?
     .iter()
@@ -163,10 +187,11 @@ pub async fn save(s: &Schedule) -> Result<()> {
         .unwrap_or(false);
     sql(
         "INSERT INTO schedules (id, instance_id, project_schedule_id, name, calendar, command, timeout_seconds,
-             desired_timer_state, status, failed_step, error_code, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             desired_timer_state, status, failed_step, error_code, created_at, updated_at, node, working_directory, user)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT (id) DO UPDATE SET project_schedule_id = excluded.project_schedule_id, calendar = excluded.calendar,
              command = excluded.command, timeout_seconds = excluded.timeout_seconds,
+             working_directory = excluded.working_directory, user = excluded.user,
              desired_timer_state = excluded.desired_timer_state, status = excluded.status,
              failed_step = excluded.failed_step, error_code = excluded.error_code, updated_at = excluded.updated_at",
     )?
@@ -183,6 +208,9 @@ pub async fn save(s: &Schedule) -> Result<()> {
     .bind(&s.error_code)
     .bind(ts(s.created_at))
     .bind(ts(s.updated_at))
+    .bind(&s.node)
+    .bind(&s.working_directory)
+    .bind(&s.user)
     .statement()
     .await?;
     if exists {
@@ -399,7 +427,10 @@ pub(crate) mod tests {
     fn schedule(instance_id: i64, name: &str) -> Schedule {
         Schedule {
             id: uuid::Uuid::new_v4().to_string(),
-            instance_id,
+            instance_id: Some(instance_id),
+            node: None,
+            working_directory: None,
+            user: None,
             project_schedule_id: None,
             name: name.into(),
             calendar: "minutely".into(),
@@ -483,6 +514,7 @@ pub(crate) mod tests {
             &Filter {
                 instance_id: Some(i),
                 after: Some((a.name.clone(), a.id.clone())),
+                ..Default::default()
             },
             10,
         )

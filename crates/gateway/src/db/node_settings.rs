@@ -37,10 +37,11 @@ pub async fn set_wireguard_address(node: &str, address: &str) -> Result<()> {
     realtime::updated(Record::Node(node)).await
 }
 
-pub async fn set_lan_ip(node: &str, address: Option<&str>) -> Result<()> {
+/// Sets or clears the Node's local IPv4 address.
+pub async fn set_lan_ip(node: &str, address: Option<std::net::Ipv4Addr>) -> Result<()> {
     sql("UPDATE nodes SET lan_ip = ?2 WHERE name = ?1")?
         .bind(node)
-        .bind(address)
+        .bind(address.map(|ip| ip.to_string()))
         .statement()
         .await?;
     realtime::updated(Record::Node(node)).await

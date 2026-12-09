@@ -296,6 +296,10 @@ async fn serve() -> anyhow::Result<()> {
         config.roles.clone(),
         std::sync::Arc::clone(&runs_queued),
     ));
+    let host_reports = tokio::spawn(executor::schedules::host::watch_runs(
+        config.roles.clone(),
+        std::sync::Arc::clone(&runs_queued),
+    ));
     tokio::spawn(schedule_reports::deliver(
         client.clone(),
         config.subject_prefix.clone(),
@@ -415,6 +419,7 @@ async fn serve() -> anyhow::Result<()> {
         res = wake => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = github => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = reports => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = host_reports => res.map_err(anyhow::Error::from).and_then(|res| res),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = terminate.recv() => Ok(()),
     };

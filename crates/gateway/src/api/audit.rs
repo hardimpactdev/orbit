@@ -260,8 +260,8 @@ async fn target_node(kind: &str, id: &str) -> db::Result<Option<String>> {
              JOIN database_servers AS s ON s.id = c.server_id WHERE c.slug = ?1"
         }
         "schedule" => {
-            "SELECT i.node FROM schedules AS s
-             JOIN instances AS i ON i.id = s.instance_id WHERE s.id = ?1"
+            "SELECT COALESCE(s.node, i.node) FROM schedules AS s
+             LEFT JOIN instances AS i ON i.id = s.instance_id WHERE s.id = ?1"
         }
         _ => return Ok(None),
     };

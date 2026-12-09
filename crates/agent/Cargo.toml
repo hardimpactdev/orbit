@@ -22,6 +22,7 @@ tokio-util = { version = "0.7", features = ["codec", "io"] }
 # The daemon manages Linux Incus, netfilter and systemd. The model forwarding
 # implementation and its tests live in the portable orbit-ai-forwarder crate.
 [target.'cfg(target_os = "linux")'.dependencies]
+tempfile.workspace = true
 orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-docker = { path = "../docker" }
 orbit-firewall = { path = "../firewall" }
@@ -61,7 +62,6 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 orbit-incus = { path = "../incus", features = ["test-util"] }
-tempfile.workspace = true
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 
 # The stricter workspace lints are for the crates ported from the old Orbit agent.

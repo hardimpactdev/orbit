@@ -1303,6 +1303,12 @@
                     "default": true,
                     "description": "Set to false to register a WireGuard peer without bootstrapping an agent or assigning roles."
                   },
+                  "lan_ip": {
+                    "type": ["string", "null"],
+                    "format": "ipv4",
+                    "description": "Private IPv4 host address for same-subnet traffic. Send null to clear it on update.",
+                    "example": "192.168.6.40"
+                  },
                   "wireguard_ip": {
                     "type": "string",
                     "description": "The node's WireGuard host address inside the Gateway's configured WireGuard CIDR.",
@@ -1678,6 +1684,12 @@
                     "type": "string",
                     "description": "A unique host address within the Gateway's WireGuard CIDR. Updating the address requires Gateway access. Set the Gateway serving node's address through its configuration."
                   },
+                  "lan_ip": {
+                    "type": ["string", "null"],
+                    "format": "ipv4",
+                    "description": "Private IPv4 host address for same-subnet traffic. Send null to clear it on update.",
+                    "example": "192.168.6.40"
+                  },
                   "wireguard_public_key": {
                     "type": "string",
                     "description": "Canonical base64 of 32 bytes. Only for an operator device (`macos` or `ipados`); unique across nodes."
@@ -1685,14 +1697,6 @@
                   "settings": {
                     "$ref": "#/components/schemas/NodeRoleSettings",
                     "description": "Patch of per-node role settings; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`."
-                  },
-                  "lan_ip": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "format": "ipv4",
-                    "description": "The Node's LAN address. Use null to clear it."
                   }
                 }
               }
@@ -4685,6 +4689,12 @@
                     "default": "DB",
                     "description": "Uppercase environment key prefix."
                   },
+                  "network": {
+                    "type": "string",
+                    "enum": ["wireguard", "lan"],
+                    "default": "wireguard",
+                    "description": "Select lan only when both Nodes record private IPv4 addresses in one /24 and the database server publishes on its LAN address."
+                  },
                   "replace": {
                     "type": "boolean",
                     "default": false,
@@ -4825,6 +4835,284 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/node-service-targets": {
+      "get": {
+        "operationId": "instance-node-service-list",
+        "summary": "List an Instance’s Node services",
+        "tags": [
+          "Instances"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Explicit Node service targets.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "instance_id",
+                          "node",
+                          "process_id",
+                          "protocol",
+                          "address",
+                          "port",
+                          "host_env_key",
+                          "port_env_key"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "instance_id": {
+                            "type": "integer"
+                          },
+                          "node": {
+                            "type": "string"
+                          },
+                          "process_id": {
+                            "type": "integer"
+                          },
+                          "protocol": {
+                            "const": "tcp"
+                          },
+                          "address": {
+                            "type": "string",
+                            "format": "ipv4"
+                          },
+                          "port": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 65535
+                          },
+                          "host_env_key": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,254}$"
+                          },
+                          "port_env_key": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,254}$"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "instance-node-service-attach",
+        "summary": "Attach an Instance to a Node service",
+        "tags": [
+          "Instances"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "description": "Records a published TCP port of a standalone Docker Node Process. Orbit withdraws the Instance from automatic idle sleep while it has a target. The next release or attachment reconciliation applies the recorded network access. A LAN-published Process needs a firewall allow rule for its consumer.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "process_id",
+                  "host_env_key",
+                  "port_env_key"
+                ],
+                "properties": {
+                  "process_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "protocol": {
+                    "type": "string",
+                    "enum": [
+                      "tcp"
+                    ],
+                    "default": "tcp"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "Required if the Process publishes more than one TCP port."
+                  },
+                  "host_env_key": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,254}$"
+                  },
+                  "port_env_key": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,254}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The recorded target and whether it changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "instance_id",
+                        "node",
+                        "process_id",
+                        "protocol",
+                        "address",
+                        "port",
+                        "host_env_key",
+                        "port_env_key"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "integer"
+                        },
+                        "instance_id": {
+                          "type": "integer"
+                        },
+                        "node": {
+                          "type": "string"
+                        },
+                        "process_id": {
+                          "type": "integer"
+                        },
+                        "protocol": {
+                          "const": "tcp"
+                        },
+                        "address": {
+                          "type": "string",
+                          "format": "ipv4"
+                        },
+                        "port": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 65535
+                        },
+                        "host_env_key": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,254}$"
+                        },
+                        "port_env_key": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,254}$"
+                        },
+                        "changed": {
+                          "type": "boolean"
+                        },
+                        "reason_code": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance or Process is busy, or another target owns one of the environment keys."
+          },
+          "422": {
+            "description": "Invalid Process, published port, private address, protocol, or environment keys."
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/node-service-targets/{target}": {
+      "delete": {
+        "operationId": "instance-node-service-detach",
+        "summary": "Detach an Instance from a Node service",
+        "tags": [
+          "Instances"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "description": "Starts an instance.node_service_detach Operation that withdraws the selected target’s network access and removes the record. Access shared by another target stays available.",
+        "responses": {
+          "202": {
+            "description": "The running Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance is busy."
           }
         }
       }
@@ -10784,11 +11072,12 @@
             "name": "target_type",
             "in": "query",
             "required": false,
-            "description": "Optional target type filter (only `instance` is accepted).",
+            "description": "Optional target type filter.",
             "schema": {
               "type": "string",
               "enum": [
-                "instance"
+                "instance",
+                "node"
               ]
             }
           },
@@ -10801,6 +11090,12 @@
               "type": "integer",
               "minimum": 1
             }
+          },
+          {
+            "name": "node",
+            "in": "query",
+            "description": "Filter to Schedules owned by this Node.",
+            "schema": { "type": "string" }
           },
           {
             "$ref": "#/components/parameters/Limit"
@@ -10856,7 +11151,7 @@
         "tags": [
           "Schedules"
         ],
-        "description": "Records a Schedule on an active Instance and starts a `schedule.create` Operation.",
+        "description": "Records a Schedule on an active Instance or a managed Linux Node and starts a `schedule.create` Operation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -10871,30 +11166,44 @@
                 "additionalProperties": false,
                 "required": [
                   "target_type",
-                  "target_id",
                   "name",
                   "calendar",
                   "command"
                 ],
+                "if": { "properties": { "target_type": { "const": "node" } } },
+                "then": { "required": ["node"] },
+                "else": { "required": ["target_id"] },
                 "properties": {
                   "target_type": {
                     "type": "string",
-                    "enum": [
-                      "instance"
-                    ],
-                    "description": "Target kind (`instance`)."
+                    "enum": ["instance", "node"],
+                    "description": "Whether the Schedule runs on a Node or in an Instance."
                   },
                   "target_id": {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Numeric ID of an active Instance."
                   },
+                  "node": {
+                    "type": "string",
+                    "description": "Managed Linux Node name for a Node Schedule."
+                  },
+                  "working_directory": {
+                    "type": "string",
+                    "default": "/",
+                    "description": "Absolute working directory for a Node Schedule."
+                  },
+                  "user": {
+                    "type": "string",
+                    "default": "orbit",
+                    "description": "Linux account for a Node Schedule. The account must have a nonzero UID."
+                  },
                   "name": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 63,
                     "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
-                    "description": "Schedule name, unique within the Instance.",
+                    "description": "Schedule name, unique within its owner.",
                     "example": "scheduler"
                   },
                   "calendar": {
@@ -18613,6 +18922,7 @@
         "required": [
           "name",
           "host",
+          "lan_ip",
           "roles",
           "online",
           "last_seen",
@@ -18624,8 +18934,7 @@
           "agent",
           "platform",
           "wireguard_public_key",
-          "settings",
-          "lan_ip"
+          "settings"
         ],
         "properties": {
           "name": {
@@ -18635,6 +18944,11 @@
           "host": {
             "type": "string",
             "description": "Hostname or address of the node."
+          },
+          "lan_ip": {
+            "type": ["string", "null"],
+            "format": "ipv4",
+            "description": "The Node's recorded IPv4 LAN address. New addresses must be private IPv4 hosts."
           },
           "roles": {
             "type": "array",
@@ -18774,14 +19088,6 @@
           "settings": {
             "$ref": "#/components/schemas/NodeRoleSettings",
             "description": "Stored per-node role settings overrides (`{}` when every field uses its default)."
-          },
-          "lan_ip": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "ipv4",
-            "description": "The Node's LAN address. Use null to clear it."
           }
         }
       },
@@ -20494,6 +20800,7 @@
           "status",
           "address",
           "bridge_address",
+          "lan_address",
           "default_open",
           "databases_count",
           "created_at",
@@ -20563,6 +20870,11 @@
               "null"
             ],
             "description": "Node private IPv4 address the server publishes on once active, or null."
+          },
+          "lan_address": {
+            "type": ["string", "null"],
+            "format": "ipv4",
+            "description": "The LAN address that the database server published on, once confirmed by the Node."
           },
           "bridge_address": {
             "type": [
@@ -21830,6 +22142,10 @@
           "id",
           "target_type",
           "target_id",
+          "instance_id",
+          "node",
+          "working_directory",
+          "user",
           "project_schedule_id",
           "name",
           "calendar",
@@ -21849,16 +22165,24 @@
           },
           "target_type": {
             "type": "string",
-            "enum": [
-              "instance"
-            ],
-            "description": "Target kind (always `instance`)."
+            "enum": ["instance", "node"],
+            "description": "Whether the Schedule runs on a Node or in an Instance."
           },
           "target_id": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "minimum": 1,
             "description": "Numeric Instance ID."
           },
+          "instance_id": {
+            "type": ["integer", "null"],
+            "description": "Instance ID when the Schedule runs in an Instance."
+          },
+          "node": {
+            "type": ["string", "null"],
+            "description": "Node name when the Schedule runs on a Node."
+          },
+          "working_directory": { "type": ["string", "null"] },
+          "user": { "type": ["string", "null"] },
           "project_schedule_id": {
             "type": [
               "string",
@@ -21872,7 +22196,7 @@
             "minLength": 1,
             "maxLength": 63,
             "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
-            "description": "Schedule name, unique within the Instance."
+            "description": "Schedule name, unique within its owner."
           },
           "calendar": {
             "type": "string",

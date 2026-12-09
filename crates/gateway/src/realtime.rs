@@ -185,8 +185,8 @@ impl Record<'_> {
                  FROM processes WHERE id = ?1"
             }
             Self::Schedule(_) => {
-                "SELECT json_object('id', s.id, 'name', s.name, 'node', i.node, 'instance_id', s.instance_id)
-                 FROM schedules s JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1"
+                "SELECT json_object('id', s.id, 'name', s.name, 'node', COALESCE(s.node, i.node), 'instance_id', s.instance_id)
+                 FROM schedules s LEFT JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1"
             }
             Self::Operation(_) | Self::Activity(_) => return None,
         })
@@ -209,7 +209,7 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
     'name', n.name, 'host', n.host, 'version', n.version,
     'checked_in', n.seal_key IS NOT NULL OR n.version IS NOT NULL,
     'created_at', n.created_at, 'platform', n.platform,
-    'wireguard_ip', n.wireguard_ip, 'agent', n.agent,
+    'wireguard_ip', n.wireguard_ip, 'lan_ip', n.lan_ip, 'agent', n.agent,
     'roles', json(COALESCE(
         (SELECT json_group_array(json_object('role', role, 'status', status, 'created_at', created_at))
          FROM (SELECT role, status, created_at FROM node_roles WHERE node = n.name ORDER BY role)),
@@ -239,14 +239,16 @@ const PROCESS_SNAPSHOT: &str = "SELECT json_object(
     FROM processes p WHERE p.id = ?1";
 
 const SCHEDULE_SNAPSHOT: &str = "SELECT json_object(
-    'id', s.id, 'node', i.node, 'target_type', 'instance', 'target_id', s.instance_id,
+     'id', s.id, 'node', COALESCE(s.node, i.node),
+    'target_type', CASE WHEN s.node IS NULL THEN 'instance' ELSE 'node' END, 'target_id', s.instance_id,
+    'instance_id', s.instance_id, 'working_directory', s.working_directory, 'user', s.user,
     'project_schedule_id', s.project_schedule_id, 'name', s.name, 'calendar', s.calendar,
     'timeout_seconds', s.timeout_seconds, 'desired_timer_state', s.desired_timer_state,
     'status', s.status, 'failed_step', s.failed_step, 'error_code', s.error_code,
     'last_run_at', s.last_run_at, 'last_run_status', s.last_run_status,
     'last_run_exit_code', s.last_run_exit_code, 'timer_state', s.timer_state,
     'created_at', s.created_at, 'updated_at', s.updated_at)
-    FROM schedules s JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1";
+    FROM schedules s LEFT JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1";
 
 const OPERATION_SNAPSHOT: &str = "SELECT json_object(
     'id', o.id, 'node', o.node, 'kind', o.kind, 'status', o.status, 'error', o.error,
@@ -446,6 +448,7 @@ struct StoredNode {
     created_at: String,
     platform: String,
     wireguard_ip: Option<String>,
+    lan_ip: Option<String>,
     agent: i64,
     #[serde(default)]
     roles: Vec<StoredRole>,
@@ -594,7 +597,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 platform: n.platform.clone(),
                 wireguard_public_key: None,
                 wireguard_ip: n.wireguard_ip.clone(),
-                lan_ip: None,
+                lan_ip: n.lan_ip.clone(),
                 agent: n.agent != 0,
                 settings: Default::default(),
             };
@@ -616,6 +619,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "health": health,
                 "agent": liveness.agent_json(),
                 "wireguard_ip": n.wireguard_ip,
+                "lan_ip": n.lan_ip,
                 "last_seen": state.presence.last_seen(&n.name),
                 "version": n.version,
                 "created_at": created_at,
@@ -1088,6 +1092,7 @@ mod tests {
                 "health",
                 "agent",
                 "wireguard_ip",
+                "lan_ip",
                 "last_seen",
                 "version",
                 "created_at",
@@ -1153,6 +1158,7 @@ mod tests {
             "process.deleted" => vec!["id", "name", "node", "instance_id"],
             "schedule.created" | "schedule.updated" => vec![
                 "id",
+                "instance_id",
                 "node",
                 "target_type",
                 "target_id",
@@ -1170,6 +1176,8 @@ mod tests {
                 "timer_state",
                 "created_at",
                 "updated_at",
+                "user",
+                "working_directory",
             ],
             "schedule.deleted" => vec!["id", "name", "node", "instance_id"],
             "operation.created" | "operation.updated" => vec![
@@ -1294,7 +1302,10 @@ mod tests {
 
         let schedule = schedules::Schedule {
             id: Uuid::new_v4().to_string(),
-            instance_id: i.id,
+            instance_id: Some(i.id),
+            node: None,
+            working_directory: None,
+            user: None,
             project_schedule_id: None,
             name: "scheduler".into(),
             calendar: "minutely".into(),
