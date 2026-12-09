@@ -74,6 +74,18 @@ pub fn request<C: Call>(
 
 pub const CANCELLED: &str = "operation.cancelled";
 
+/// Reads the root lockfiles in an Instance's workspace (the live release for production).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyScan {
+    pub instance_id: u64,
+    pub production: bool,
+}
+
+impl Call for DependencyScan {
+    const KIND: &'static str = "instance.dependencies.scan";
+    type Reply = crate::dependencies::Inventory;
+}
+
 /// Signals cancellation for one exact JetStream order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelOrder {
@@ -479,6 +491,10 @@ pub trait Handler: Send + Sync + 'static {
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
     fn schedule_logs(&self, call: ScheduleLogs) -> Result<ScheduleLogsReply, String>;
+    fn dependency_scan(&self, _: DependencyScan) -> Result<crate::dependencies::Inventory, String> {
+        Err("rpc.unknown: no instance.dependencies.scan handler".into())
+    }
+
     fn tool_scan(&self, call: ToolScan) -> Result<ToolScanReply, String>;
     fn database_tables(&self, call: DatabaseTables) -> Result<TableNames, String>;
     fn database_schema(&self, call: DatabaseSchema) -> Result<SchemaTables, String>;
@@ -585,6 +601,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
         kind::SCHEDULE_LOGS => run!(ScheduleLogs, schedule_logs),
         kind::TOOL_SCAN => run!(ToolScan, tool_scan),
+        DependencyScan::KIND => run!(DependencyScan, dependency_scan),
         kind::DATABASE_TABLES => run!(DatabaseTables, database_tables),
         kind::DATABASE_SCHEMA => run!(DatabaseSchema, database_schema),
         kind::DATABASE_QUERY => run!(DatabaseQuery, database_query),

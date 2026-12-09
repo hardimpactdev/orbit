@@ -7,6 +7,10 @@ license.workspace = true
 [dependencies]
 async-nats.workspace = true
 bytes = "1"
+jsonc-parser = { version = "0.34", features = ["serde"] }
+semver = "1"
+serde_yaml_ng = "0.10"
+toml = "0.8"
 tokio = { workspace = true, features = ["io-util", "sync"] }
 futures.workspace = true
 tracing.workspace = true

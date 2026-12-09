@@ -22,6 +22,8 @@ use crate::db;
 /// What a token may do on its repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
+    /// Read repository contents.
+    Contents,
     /// Read code and pull requests: a fetch, and Conn's list of branches and open pull requests.
     Read,
     /// Push branches and open pull requests: a dev Instance's workspace. Adds `workflows: write` where the
@@ -103,11 +105,17 @@ static CACHE: LazyLock<TokenCache> = LazyLock::new(TokenCache::default);
 /// The permissions to ask for: `access`'s, plus `workflows: write` for a write token when the installation grants it.
 fn wanted(access: Access, installation: &Value) -> BTreeMap<String, String> {
     let level = match access {
-        Access::Read => "read",
+        Access::Contents | Access::Read => "read",
         Access::Write => "write",
     };
-    let mut wanted: BTreeMap<String, String> = ["contents", "pull_requests"]
-        .into_iter()
+    let resources: &[&str] = if access == Access::Contents {
+        &["contents"]
+    } else {
+        &["contents", "pull_requests"]
+    };
+    let mut wanted: BTreeMap<String, String> = resources
+        .iter()
+        .copied()
         .map(|name| (name.to_owned(), level.to_owned()))
         .collect();
     if access == Access::Write && installation["permissions"]["workflows"] == "write" {

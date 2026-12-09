@@ -35,10 +35,10 @@ use serde_json::{Map, Value, json};
 pub use host::{
     AcceptedTaskTurn, ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential,
     DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart,
-    DockerVolume, GitHubQueueAccess, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
-    OperationFacts, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
-    ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret,
-    StartProcess, TaskPullRequest, WebMetrics,
+    DockerVolume, GitHubContentsAccess, GitHubQueueAccess, Host, HostLock, HostResult,
+    InstanceFacts, NodeFacts, OperationFacts, OperationStatus, PrivateRouteTls, ProcessFacts,
+    ProjectFacts, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication,
+    RouteTarget, Secret, StartProcess, TaskPullRequest, WebMetrics,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 

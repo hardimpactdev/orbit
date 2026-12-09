@@ -9,10 +9,10 @@ use laravel::{
 };
 use orbit_extension::{
     ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
-    DatabaseCredentialTarget, DockerProcess, GitHubQueueAccess, Host, HostLock, HostResult,
-    InstanceFacts, NodeFacts, OperationFacts, OperationStatus, PrivateRouteTls, ProcessFacts,
-    ProjectFacts, Refusal, RestrictedClone, RouteCreate, RouteFacts, Secret, WebMetrics,
-    live::PendingEvent,
+    DatabaseCredentialTarget, DockerProcess, GitHubContentsAccess, GitHubQueueAccess, Host,
+    HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus,
+    PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal, RestrictedClone, RouteCreate, RouteFacts,
+    Secret, WebMetrics, live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -134,6 +134,42 @@ impl Host for GatewayHost {
                 api: api.to_owned(),
                 repository: token.repository,
                 app_slug,
+                token: Secret::new(token.token),
+            })
+        })
+    }
+
+    fn github_contents_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>> {
+        Box::pin(async move {
+            use crate::github::{Access, token};
+            outside_transaction()?;
+            let repository = projects::get_project_by_id(project)
+                .await
+                .map_err(db_error)?
+                .as_ref()
+                .and_then(token::project_repository)
+                .ok_or_else(|| {
+                    Refusal::conflict(
+                        "source.github_app_required",
+                        "The Project has no GitHub App repository.",
+                    )
+                })?;
+            let api = self.state.github_api.as_ref();
+            let token = token::cached_repository_token(api, &repository, Access::Contents)
+                .await
+                .map_err(|error| {
+                    Refusal::new(
+                        502,
+                        "github.unavailable",
+                        format!("Could not get repository read access: {error}."),
+                    )
+                })?;
+            Ok(GitHubContentsAccess {
+                api: api.to_owned(),
+                repository: token.repository,
                 token: Secret::new(token.token),
             })
         })
@@ -436,6 +472,43 @@ impl Host for GatewayHost {
                     power: i.power,
                 }
             }))
+        })
+    }
+
+    fn instance_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let request = orbit_proto::rpc::DependencyScan {
+                instance_id: u64::try_from(instance.id)
+                    .map_err(|_| Refusal::new(500, "internal", "Invalid Instance ID."))?,
+                production: instance.production,
+            };
+            crate::operations::call(&self.state, &instance.node, &request)
+                .await
+                .map_err(|error| {
+                    let (kind, detail) = error.split_once(": ").unwrap_or(("", ""));
+                    let (status, code) = match kind {
+                        "dependencies.lockfile_invalid" => (422, "dependencies.lockfile_invalid"),
+                        "dependencies.inventory_too_large" => {
+                            (422, "dependencies.inventory_too_large")
+                        }
+                        "instance.workspace_unavailable" => (409, "instance.workspace_unavailable"),
+                        "dependencies.lockfile_unreadable" => {
+                            (502, "dependencies.lockfile_unreadable")
+                        }
+                        _ => {
+                            return Refusal::new(
+                                502,
+                                "dependencies.agent_unavailable",
+                                "The owning node could not scan the Instance workspace.",
+                            );
+                        }
+                    };
+                    Refusal::new(status, code, detail.to_owned())
+                })
         })
     }
 

@@ -7,6 +7,7 @@ publish = false
 description = "Factory Project settings and GitHub App access for task pull requests."
 
 [dependencies]
+axum.workspace = true
 orbit-extension = { path = "../extension" }
 orbit-proto = { path = "../proto" }
 futures.workspace = true
@@ -17,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
 tokio.workspace = true
 
 [lints]

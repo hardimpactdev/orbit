@@ -24,6 +24,7 @@ mod attach;
 mod bootstrap;
 pub(super) mod check;
 pub(crate) mod conn;
+pub(super) mod dependencies;
 pub(super) mod dev_env;
 mod env;
 mod environment;

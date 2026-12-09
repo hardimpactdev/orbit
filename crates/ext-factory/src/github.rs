@@ -11,6 +11,8 @@ use serde::{
     de::{DeserializeOwned, IgnoredAny},
 };
 
+use orbit_proto::dependencies::{Lockfile, MAX_LOCKFILE_BYTES};
+
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 10;
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
@@ -31,6 +33,8 @@ pub enum Error {
     GraphQl,
     /// A response was malformed, incomplete or exceeded the read limit.
     Response,
+    /// A lockfile exceeded the bounded read size.
+    LockfileTooLarge(Lockfile),
 }
 
 impl fmt::Display for Error {
@@ -41,6 +45,9 @@ impl fmt::Display for Error {
             Self::Http(status) => write!(f, "GitHub returned HTTP {}", status.as_u16()),
             Self::GraphQl => f.write_str("GitHub refused the merge queue mutation"),
             Self::Response => f.write_str("GitHub did not return a usable response"),
+            Self::LockfileTooLarge(file) => {
+                write!(f, "{} exceeds the lockfile size limit", file.name())
+            }
         }
     }
 }
@@ -109,6 +116,52 @@ impl RepositoryClient {
             graphql,
             authorization,
         })
+    }
+
+    pub(super) async fn default_branch(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Repository {
+            default_branch: String,
+        }
+
+        let (_, repository): (_, Repository) =
+            read(self.request(Method::GET, self.repository.clone())).await?;
+        Ok(repository.default_branch)
+    }
+
+    pub(super) async fn branch_head(&self, branch: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Commit {
+            sha: String,
+        }
+
+        let url = path(&self.repository, &["commits", branch])?;
+        let (_, commit): (_, Commit) = read(self.request(Method::GET, url)).await?;
+        ensure_sha(&commit.sha)?;
+        Ok(commit.sha)
+    }
+
+    pub(super) async fn lockfile(&self, commit: &str, file: Lockfile) -> Result<Option<Vec<u8>>> {
+        let url = path(&self.repository, &["contents", file.name()])?;
+        let mut response = self
+            .request_accept(Method::GET, url, "application/vnd.github.raw+json")
+            .query(&[("ref", commit)])
+            .send()
+            .await
+            .map_err(|_| Error::Transport)?;
+        match response.status() {
+            StatusCode::NOT_FOUND => return Ok(None),
+            StatusCode::OK => {}
+            status => return Err(Error::Http(status)),
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+            if chunk.len() > MAX_LOCKFILE_BYTES - bytes.len() {
+                return Err(Error::LockfileTooLarge(file));
+            }
+            bytes.extend(chunk);
+        }
+        Ok(Some(bytes))
     }
 
     /// Reads a pull request, including its author, node ID and current head. Requires Pull requests read.
@@ -286,10 +339,14 @@ impl RepositoryClient {
     }
 
     fn request(&self, method: Method, url: Url) -> RequestBuilder {
+        self.request_accept(method, url, "application/vnd.github+json")
+    }
+
+    fn request_accept(&self, method: Method, url: Url, accept: &'static str) -> RequestBuilder {
         self.http
             .request(method, url)
             .header(AUTHORIZATION, self.authorization.clone())
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", accept)
             .header("X-GitHub-Api-Version", "2022-11-28")
     }
 

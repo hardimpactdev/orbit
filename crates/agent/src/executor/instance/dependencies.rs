@@ -1,0 +1,70 @@
+use std::{
+    io::{self, Write},
+    time::{Duration, Instant},
+};
+
+use orbit_incus::{FilePath, Local};
+use orbit_proto::{
+    dependencies::{Inventory, MAX_LOCKFILE_BYTES},
+    rpc::DependencyScan,
+};
+
+use super::{Context, WORKSPACE, container_name, project, release};
+
+pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<Inventory, String> {
+    let (project, name) = if call.production {
+        release::live_name(ctx, call.instance_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("instance.workspace_unavailable: the Instance has no live release")?
+    } else {
+        (project(&ctx.roles), container_name(call.instance_id))
+    };
+    let client = Local::default();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let root = FilePath::new(&project, &name, WORKSPACE).map_err(|error| error.to_string())?;
+    if client
+        .stat_file(root, deadline)
+        .map_err(|_| "instance.workspace_unavailable: the Instance workspace could not be read")?
+        .is_none_or(|info| info.kind != orbit_incus::FileKind::Directory)
+    {
+        return Err("instance.workspace_unavailable: the Instance workspace is missing".into());
+    }
+    orbit_agent::dependencies::scan(|file| {
+        let path = format!("{WORKSPACE}/{}", file.name());
+        let path = FilePath::new(&project, &name, &path).map_err(|error| error.to_string())?;
+        let mut bytes = LockfileBuffer::default();
+        let result = client.get_file(path, &mut bytes, deadline);
+        if bytes.oversized {
+            return Err(format!(
+                "dependencies.lockfile_invalid: {} exceeds the lockfile size limit",
+                file.name()
+            ));
+        }
+        result.map(|found| found.map(|_| bytes.bytes)).map_err(|_| {
+            format!(
+                "dependencies.lockfile_unreadable: could not read {}",
+                file.name()
+            )
+        })
+    })
+}
+
+#[derive(Default)]
+struct LockfileBuffer {
+    bytes: Vec<u8>,
+    oversized: bool,
+}
+
+impl Write for LockfileBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_LOCKFILE_BYTES - self.bytes.len() {
+            self.oversized = true;
+            return Err(io::Error::other("lockfile exceeds the size limit"));
+        }
+        self.bytes.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

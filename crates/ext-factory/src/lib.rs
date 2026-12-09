@@ -1,5 +1,7 @@
 //! Factory Project settings and repository-scoped GitHub App API calls.
 
+mod advisories;
+mod dependencies;
 mod dependency;
 mod feedback;
 pub mod github;
@@ -10,7 +12,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
-use orbit_extension::{Extension, HostResult, Registry, task_merge::TaskMergeQueue};
+use orbit_extension::{Api, Extension, HostResult, Registry, task_merge::TaskMergeQueue};
 use serde_json::{Map, Value};
 
 laravel::db::migrations!(fn factory_migrations = "database/migrations");
@@ -34,8 +36,22 @@ impl Extension for Factory {
         factory_migrations()
     }
 
+    fn routes(&self, route: &mut Api<'_>) {
+        route.get(
+            "project:dependencies:show",
+            "/projects/{project}/dependencies",
+            dependencies::project,
+        );
+        route.get(
+            "instance:dependencies:show",
+            "/instances/{instance}/dependencies",
+            dependencies::instance,
+        );
+    }
+
     fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
         config.set(feedback::TrustedReviewers::from_env(env));
+        config.set(advisories::AdvisoryUrl::from_env(env));
     }
 
     fn services(&self, services: &mut Registrar) {

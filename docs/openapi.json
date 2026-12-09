@@ -3555,6 +3555,69 @@
         }
       }
     },
+    "/api/v1/projects/{project}/dependencies": {
+      "get": {
+        "operationId": "project-dependencies-show",
+        "summary": "Show a Project's locked dependencies",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Scans the root lockfiles from the Project's default branch at one GitHub commit and checks locked versions for OSV advisories. Includes development and transitive packages.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lockfiles and resolved package versions with advisory matches.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DependencyReport"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Factory extension is off (extension.disabled) or the Project has no GitHub App source (source.github_app_required).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A lockfile is invalid or exceeds the size limit (dependencies.lockfile_invalid), or the inventory exceeds the reply limit (dependencies.inventory_too_large).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "GitHub or the advisory service could not complete the read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project}/processes": {
       "get": {
         "operationId": "project-process-list",
@@ -4291,6 +4354,69 @@
                     "type": ["boolean", "null"],
                     "description": "Keeps the Instance awake when true. A null value follows the default. Any attached Node service keeps a development Instance awake by default. An attached PowerSync service keeps a production Instance awake by default."
                   }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/dependencies": {
+      "get": {
+        "operationId": "instance-dependencies-show",
+        "summary": "Show an Instance's locked dependencies",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Scans the root lockfiles from the Instance's workspace, or the live release for a production Instance and checks locked versions for OSV advisories. Includes development and transitive packages.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lockfiles and resolved package versions with advisory matches.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DependencyReport"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Factory extension is off (extension.disabled) or the Instance has no readable workspace (instance.workspace_unavailable).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A lockfile is invalid or exceeds the size limit (dependencies.lockfile_invalid), or the inventory exceeds the reply limit (dependencies.inventory_too_large).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The owning node or the advisory service could not complete the read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -19010,6 +19136,127 @@
       }
     },
     "schemas": {
+      "DependencyReport": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "source",
+              "lockfiles",
+              "packages"
+            ],
+            "properties": {
+              "source": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "project_id",
+                      "branch",
+                      "commit"
+                    ],
+                    "properties": {
+                      "type": {
+                        "const": "project"
+                      },
+                      "project_id": {
+                        "type": "integer"
+                      },
+                      "branch": {
+                        "type": "string"
+                      },
+                      "commit": {
+                        "type": "string",
+                        "description": "The Git commit used to read every lockfile."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "project_id",
+                      "instance_id",
+                      "branch"
+                    ],
+                    "properties": {
+                      "type": {
+                        "const": "instance"
+                      },
+                      "project_id": {
+                        "type": "integer"
+                      },
+                      "instance_id": {
+                        "type": "integer"
+                      },
+                      "branch": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              },
+              "lockfiles": {
+                "type": "array",
+                "description": "Supported lockfiles found at the repository root.",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "packages": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/LockedDependency"
+                }
+              }
+            }
+          }
+        }
+      },
+      "LockedDependency": {
+        "type": "object",
+        "required": [
+          "ecosystem",
+          "name",
+          "version",
+          "advisory_ids"
+        ],
+        "properties": {
+          "ecosystem": {
+            "type": "string",
+            "enum": [
+              "composer",
+              "npm",
+              "cargo"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "advisory_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true,
+            "description": "OSV advisory IDs for the locked version. An empty array means no advisory matched. Null means the locked version could not be queried."
+          }
+        }
+      },
       "RoleName": {
         "type": "string",
         "enum": [

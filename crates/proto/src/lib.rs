@@ -11,6 +11,7 @@ pub mod ingress;
 pub mod apt_repository;
 pub mod cluster;
 pub mod conn;
+pub mod dependencies;
 mod development_mail;
 pub mod docker;
 pub use development_mail::DevelopmentMail;

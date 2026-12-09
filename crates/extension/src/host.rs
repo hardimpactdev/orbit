@@ -158,6 +158,17 @@ pub struct GitHubQueueAccess {
     pub token: Secret,
 }
 
+/// Read-only access to one Project's source repository through the Gateway's GitHub App.
+#[derive(Debug)]
+pub struct GitHubContentsAccess {
+    /// The Gateway's GitHub API base.
+    pub api: String,
+    /// The Project's GitHub repository in owner/name form.
+    pub repository: String,
+    /// A short-lived token scoped to this repository with contents read access.
+    pub token: Secret,
+}
+
 /// An Instance's placement and lifecycle facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceFacts {
@@ -505,8 +516,18 @@ pub trait Host: Send + Sync + 'static {
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
     /// Mints access to enqueue on a Project's GitHub App repository.
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
+    /// Mints read-only access to a Project's GitHub App repository contents.
+    fn github_contents_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
+    /// Reads the lockfiles on the node owning an Instance through Core NATS.
+    fn instance_dependencies<'a>(
+        &'a self,
+        instance: &'a InstanceFacts,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>>;
     /// Submits a prompt to Conn on a restricted Instance and returns its accepted conversation and run.
     fn task_turn(
         &self,

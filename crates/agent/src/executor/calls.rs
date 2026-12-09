@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables,
+    CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables, DependencyScan,
     DockerProcessState, FirewallList, Handler, ProcessLogs, ProcessLogsReply, QueryRows,
     ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames, TaskMetrics, TaskMetricsReply,
     TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebMetrics, WebsocketHealth,
@@ -60,6 +60,13 @@ impl Handler for Calls {
 
     fn schedule_logs(&self, call: ScheduleLogs) -> Result<ScheduleLogsReply, String> {
         redacted(schedules::logs_call(&self.0, &call))
+    }
+
+    fn dependency_scan(
+        &self,
+        call: DependencyScan,
+    ) -> Result<orbit_proto::dependencies::Inventory, String> {
+        redacted(super::instance::dependencies::scan(&self.0, call))
     }
 
     fn tool_scan(&self, _: ToolScan) -> Result<ToolScanReply, String> {
