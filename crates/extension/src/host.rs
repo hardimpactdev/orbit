@@ -177,6 +177,15 @@ pub struct GitHubContentsAccess {
     pub token: Secret,
 }
 
+/// A runner registered with a GitHub App repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitHubRunner {
+    /// GitHub's runner ID.
+    pub id: i64,
+    /// Whether GitHub assigned a job to this runner.
+    pub busy: bool,
+}
+
 /// An Instance's placement and lifecycle facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceFacts {
@@ -546,6 +555,23 @@ pub trait Host: Send + Sync + 'static {
         &self,
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>>;
+    /// Mints an uncached, short-lived registration token for a private GitHub repository.
+    fn github_runner_registration<'a>(
+        &'a self,
+        repository: &'a str,
+    ) -> BoxFuture<'a, HostResult<Secret>>;
+    /// Looks up a runner by its exact name in the repository.
+    fn github_runner<'a>(
+        &'a self,
+        repository: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<GitHubRunner>>>;
+    /// Removes the repository's runner registration, if it still exists.
+    fn github_runner_remove<'a>(
+        &'a self,
+        repository: &'a str,
+        id: i64,
+    ) -> BoxFuture<'a, HostResult<()>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
     /// Reads the lockfiles on the node owning an Instance through Core NATS.
@@ -618,6 +644,12 @@ pub trait Host: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Option<ProcessFacts>>>;
     /// Creates a Docker Process using the core Process family.
     fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Starts or stops an existing node-owned Docker Process without removing its container.
+    fn docker_process_control(
+        &self,
+        id: i64,
+        target: StartProcess,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// Replaces a Docker Process image using the core Process family's health checks and rollback.
     fn process_update_image(
         &self,

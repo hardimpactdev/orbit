@@ -11,6 +11,7 @@ pub(crate) mod git_push;
 pub(crate) mod read_cache;
 pub(crate) mod release;
 pub mod repository;
+pub(crate) mod runners;
 pub(crate) mod task_pr;
 
 pub mod token;

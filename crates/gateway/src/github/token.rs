@@ -22,6 +22,8 @@ use crate::db;
 /// What a token may do on its repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
+    /// Manage a private repository's self-hosted runner registrations.
+    RunnerAdministration,
     /// Read repository contents.
     Contents,
     /// Read code and pull requests: a fetch, and Conn's list of branches and open pull requests.
@@ -105,6 +107,9 @@ static CACHE: LazyLock<TokenCache> = LazyLock::new(TokenCache::default);
 /// The permissions to ask for: `access`'s, plus `workflows: write` for a write token when the installation grants it.
 fn wanted(access: Access, installation: &Value) -> BTreeMap<String, String> {
     let level = match access {
+        Access::RunnerAdministration => {
+            return BTreeMap::from([("administration".into(), "write".into())]);
+        }
         Access::Contents | Access::Read => "read",
         Access::Write => "write",
     };

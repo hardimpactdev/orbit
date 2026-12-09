@@ -9,6 +9,7 @@ mod insights;
 mod merge;
 mod observe;
 mod routine;
+mod runners;
 mod settings;
 mod updates;
 
@@ -17,8 +18,8 @@ use std::{sync::Arc, time::Duration};
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{
-    Api, Extension, HostResult, Registry, ScheduledWork, task_groups::TaskGroupFinished,
-    task_insights::TaskInsights, task_merge::TaskMergeQueue,
+    Api, Extension, Host, HostResult, Refusal, Registry, ScheduledWork, ci_places::CiPlaces,
+    task_groups::TaskGroupFinished, task_insights::TaskInsights, task_merge::TaskMergeQueue,
 };
 use serde_json::{Map, Value};
 
@@ -33,7 +34,7 @@ impl Extension for Factory {
     }
 
     fn description(&self) -> &'static str {
-        "Factory: task delivery insights, PR auto-merge, and Project maintenance."
+        "Factory: task delivery insights, PR auto-merge, CI runners, and Project maintenance."
     }
 
     fn dependencies(&self) -> &'static [&'static str] {
@@ -45,6 +46,12 @@ impl Extension for Factory {
     }
 
     fn routes(&self, route: &mut Api<'_>) {
+        route.get("ci:runners", "/ci/runners", runners::list);
+        route.put(
+            "ci:runners:reconcile",
+            "/ci/runners/{node}",
+            runners::configure,
+        );
         route.get("task:insights", "/task-insights", insights::show);
         route.get(
             "project:dependencies:show",
@@ -80,10 +87,14 @@ impl Extension for Factory {
     }
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
-        Box::pin(routine::reconcile())
+        Box::pin(async {
+            let (rounds, runners) = futures::join!(routine::reconcile(), runners::reconcile());
+            rounds.and(runners)
+        })
     }
 
     fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn CiPlaces>(Arc::new(runners::Pool));
         services.instance_as::<dyn TaskInsights>(Arc::new(insights::Summary));
         services.instance_as::<dyn TaskMergeQueue>(Arc::new(merge::Queue));
         services.instance_as::<dyn TaskGroupFinished>(Arc::new(routine::Rounds));
@@ -106,7 +117,18 @@ impl Extension for Factory {
     }
 
     fn destroying_project(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
-        Box::pin(async move { settings::remove(project).await })
+        Box::pin(async move {
+            let host = laravel::resolve::<dyn Host>().await.map_err(|_| {
+                Refusal::new(500, "internal", "Could not resolve the Factory host.")
+            })?;
+            if runners::project_has_runners(&host.database()?, project).await? {
+                return Err(Refusal::conflict(
+                    "ci.project_has_runners",
+                    "Remove the Project's CI runner assignments before destroying it.",
+                ));
+            }
+            settings::remove(project).await
+        })
     }
 }
 

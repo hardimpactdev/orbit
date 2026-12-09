@@ -31,6 +31,7 @@ use laravel::{
 
 mod api;
 pub use api::{Api, Operation, ToolInput};
+pub mod ci_places;
 pub mod task_groups;
 pub mod task_insights;
 pub mod task_merge;
@@ -39,10 +40,10 @@ use serde_json::{Map, Value, json};
 pub use host::{
     AcceptedTaskTurn, ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential,
     DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart,
-    DockerVolume, GitHubContentsAccess, GitHubQueueAccess, Host, HostLock, HostResult,
-    InstanceFacts, NodeFacts, OperationFacts, OperationStatus, PrivateRouteTls, ProcessFacts,
-    ProjectFacts, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication,
-    RouteTarget, Secret, StartProcess, TaskPullRequest, WebMetrics,
+    DockerVolume, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
+    HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus, PrivateRouteTls,
+    ProcessFacts, ProjectFacts, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
+    RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest, WebMetrics,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 

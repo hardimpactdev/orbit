@@ -16,6 +16,9 @@ mod factory_insights;
 #[path = "extensions_tests/factory_merge.rs"]
 mod factory_merge;
 
+#[path = "extensions_tests/factory_runners.rs"]
+mod factory_runners;
+
 const E: &str = "/api/v1/extensions";
 
 /// The switch of the extension `slug` in an `extension:list` answer.

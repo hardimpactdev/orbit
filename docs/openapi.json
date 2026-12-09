@@ -17542,6 +17542,226 @@
         }
       }
     },
+    "/api/v1/ci/runners": {
+      "get": {
+        "operationId": "ci-runners",
+        "summary": "List Factory CI runners and places",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Returns CI places ordered by node and place number, including assigned Project runners, proof-copy claims, and current Docker Process state. This read starts no Operation.",
+        "responses": {
+          "200": {
+            "description": "Factory CI places.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "node",
+                          "place",
+                          "proof_copy",
+                          "retiring",
+                          "runner"
+                        ],
+                        "properties": {
+                          "node": {
+                            "type": "string"
+                          },
+                          "place": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "proof_copy": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "uuid",
+                            "description": "The proof copy holding this place, when claimed."
+                          },
+                          "retiring": {
+                            "type": "boolean",
+                            "description": "Whether removal is pending."
+                          },
+                          "runner": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "required": [
+                                  "project_id",
+                                  "repository",
+                                  "name",
+                                  "process_id",
+                                  "status",
+                                  "runtime_status",
+                                  "error_code"
+                                ],
+                                "properties": {
+                                  "project_id": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "repository": {
+                                    "type": "string"
+                                  },
+                                  "name": {
+                                    "type": "string"
+                                  },
+                                  "process_id": {
+                                    "type": [
+                                      "integer",
+                                      "null"
+                                    ]
+                                  },
+                                  "status": {
+                                    "type": "string",
+                                    "description": "Gateway Process lifecycle state, or absent."
+                                  },
+                                  "runtime_status": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "description": "Current Docker state, absent if the container is missing, or null when unavailable or unprovisioned."
+                                  },
+                                  "error_code": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "description": "process.runtime_unavailable when the node could not report current Docker state."
+                                  }
+                                }
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The Project runner assigned to the place. Null means proof-only."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Factory extension is disabled (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ci/runners/{node}": {
+      "put": {
+        "operationId": "ci-runners-reconcile",
+        "summary": "Reconcile Factory CI places on a node",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Sets the node's CI capacity to the length of projects. One-based positions are shared by repository runners and proof copies. A null position is proof-only. Repeat the request to repair drift. Supply an empty list to remove the node's places, Docker Processes, and GitHub registrations. A claimed place cannot be reassigned or removed, and an active GitHub job must finish before its runner can be removed. Use an online Linux node and private Projects whose repositories grant the Gateway's GitHub App Administration write access. Runners advertise the orbit-ci label.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "projects"
+                ],
+                "properties": {
+                  "projects": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The reconciliation Operation was started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The selected node or a Project was not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Factory is disabled, the node is unavailable, the Project lacks a GitHub App repository, or another change holds the node pool.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The CI place configuration is invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/task-insights": {
       "get": {
         "operationId": "task-insights",

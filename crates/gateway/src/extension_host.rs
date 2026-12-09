@@ -9,10 +9,10 @@ use laravel::{
 };
 use orbit_extension::{
     ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
-    DatabaseCredentialTarget, DockerProcess, GitHubContentsAccess, GitHubQueueAccess, Host,
-    HostLock, HostResult, InstanceFacts, MetricsRead, NodeFacts, OperationFacts, OperationStatus,
-    PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal, RestrictedClone, RouteCreate, RouteFacts,
-    Secret, WebMetrics, live::PendingEvent,
+    DatabaseCredentialTarget, DockerProcess, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
+    Host, HostLock, HostResult, InstanceFacts, MetricsRead, NodeFacts, OperationFacts,
+    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal, RestrictedClone,
+    RouteCreate, RouteFacts, Secret, StartProcess, WebMetrics, live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -36,6 +36,25 @@ impl GatewayHost {
 
 fn db_error(error: laravel::Error) -> Refusal {
     api::ApiError::from(error).into()
+}
+
+fn github_runner_error(error: crate::github::GitHubError) -> Refusal {
+    use crate::github::GitHubError;
+    match error {
+        GitHubError::Invalid("runner repository visibility") => Refusal::conflict(
+            "github.private_repository_required",
+            "Use a private GitHub repository for a managed runner.",
+        ),
+        GitHubError::Missing | GitHubError::NotInstalled => Refusal::conflict(
+            "github.runner_access_required",
+            "Install the Gateway's GitHub App on the repository with Administration write access.",
+        ),
+        _ => Refusal::new(
+            502,
+            "github.unavailable",
+            "GitHub runner administration is unavailable.",
+        ),
+    }
 }
 
 fn credential(row: &Row, kind: DatabaseCredentialKind) -> HostResult<Option<DatabaseCredential>> {
@@ -191,6 +210,50 @@ impl Host for GatewayHost {
     fn nats(&self) -> HostResult<async_nats::Client> {
         outside_transaction()?;
         Ok(self.state.nats.clone())
+    }
+
+    fn github_runner_registration<'a>(
+        &'a self,
+        repository: &'a str,
+    ) -> BoxFuture<'a, HostResult<Secret>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let repository =
+                crate::github::Repository::parse(repository).map_err(github_runner_error)?;
+            crate::github::runners::registration(&self.state.github_api, &repository)
+                .await
+                .map_err(github_runner_error)
+        })
+    }
+
+    fn github_runner<'a>(
+        &'a self,
+        repository: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<GitHubRunner>>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let repository =
+                crate::github::Repository::parse(repository).map_err(github_runner_error)?;
+            crate::github::runners::find(&self.state.github_api, &repository, name)
+                .await
+                .map_err(github_runner_error)
+        })
+    }
+
+    fn github_runner_remove<'a>(
+        &'a self,
+        repository: &'a str,
+        id: i64,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let repository =
+                crate::github::Repository::parse(repository).map_err(github_runner_error)?;
+            crate::github::runners::remove(&self.state.github_api, &repository, id)
+                .await
+                .map_err(github_runner_error)
+        })
     }
 
     fn node_http_address(&self) -> Option<std::net::SocketAddr> {
@@ -704,6 +767,19 @@ impl Host for GatewayHost {
             outside_transaction()?;
             Ok(operation_facts(
                 api::processes::create_docker(&self.state, process).await?,
+            ))
+        })
+    }
+
+    fn docker_process_control(
+        &self,
+        id: i64,
+        target: StartProcess,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(operation_facts(
+                api::processes::control_docker(&self.state, id, target).await?,
             ))
         })
     }

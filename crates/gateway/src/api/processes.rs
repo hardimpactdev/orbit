@@ -1075,6 +1075,33 @@ async fn control(
     Ok(accepted(op))
 }
 
+pub(crate) async fn control_docker(
+    state: &AppState,
+    id: i64,
+    target: orbit_extension::StartProcess,
+) -> ApiResult<db::Operation> {
+    let (kind, action) = if target == orbit_extension::StartProcess::Running {
+        (kind::PROCESS_START, action::PROCESS_START)
+    } else {
+        (kind::PROCESS_STOP, action::PROCESS_STOP)
+    };
+    let (process, operation) = begin(state, &id.to_string(), kind, TargetUse::Admission, |p| {
+        if p.runtime == "docker" && p.instance_id.is_none() {
+            Ok(())
+        } else {
+            Err(ApiError::conflict(
+                "process.invalid",
+                "Expected a node-owned Docker Process.",
+            ))
+        }
+    })
+    .await?;
+    operations::run(state, operation.clone(), move |s| {
+        jobs::control(s, process.id, action)
+    });
+    Ok(operation)
+}
+
 async fn start(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
     control(state, raw, kind::PROCESS_START, action::PROCESS_START).await
 }
