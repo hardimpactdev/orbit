@@ -561,7 +561,10 @@ async fn ensure_create_route(
     domain: &str,
     held: &[rdb::Route],
 ) -> ApiResult<()> {
-    if held.iter().any(|r| r.domain == domain) {
+    if let Some(route) = held.iter().find(|r| r.domain == domain) {
+        if route.publication == "private" && route.status != "active" {
+            crate::api::routes::guard_private_routing(node).await?;
+        }
         return Ok(());
     }
     let suffix = format!(".{}", state.domain_suffix);
@@ -579,7 +582,7 @@ async fn ensure_create_route(
         upstream: None,
     };
     if route.publication == "private" {
-        crate::api::routes::guard_private_routing(state, node).await?;
+        crate::api::routes::guard_private_routing(node).await?;
     }
     match rdb::insert(&route, Utc::now()).await? {
         Some(_) => Ok(()),
@@ -977,12 +980,10 @@ pub(crate) async fn destroy_instance(
                 "destroy the Instances copied from this default first",
             ));
         }
-        if rdb::for_instance(i.id)
-            .await?
-            .iter()
-            .any(|route| route.publication == "private" && route.status == "active")
-        {
-            crate::api::routes::guard_private_routing(state, &i.node).await?;
+        if rdb::for_instance(i.id).await?.iter().any(|route| {
+            route.publication == "private" && matches!(route.status.as_str(), "active" | "removing")
+        }) {
+            crate::api::routes::guard_private_routing(&i.node).await?;
         }
         idb::set_status(i.id, status::DESTROYING, Utc::now()).await?;
         let op = operations::record(&i.node, ops::DESTROY, json!({"instance_id": i.id})).await?;

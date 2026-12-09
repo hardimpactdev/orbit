@@ -149,6 +149,11 @@ async fn desired(settings: &store::Settings, hub_name: Option<&str>) -> db::Resu
     let imported_peers = store::peers().await?;
     let routes = store::private_routes().await?;
     let clusters = db::clusters::list().await?;
+    let routed_members: BTreeSet<_> = clusters
+        .iter()
+        .filter(|cluster| cluster.state == db::clusters::State::Active && cluster.router.is_some())
+        .flat_map(|cluster| &cluster.nodes)
+        .collect();
     let answers = store::cluster_answers().await?;
     let dns = zone::build(&zone::Facts {
         domain: settings.domain.clone(),
@@ -170,6 +175,7 @@ async fn desired(settings: &store::Settings, hub_name: Option<&str>) -> db::Resu
             .collect(),
         routes: routes
             .iter()
+            .filter(|r| !routed_members.contains(&r.node))
             .map(|r| (r.domain.clone(), r.node.clone()))
             .collect(),
         clusters: answers,

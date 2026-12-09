@@ -708,7 +708,7 @@ async fn lan_addresses_are_set_through_node_update_and_unique_within_a_cluster(a
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn an_active_cluster_member_cannot_add_a_private_route(app: Application) {
+async fn an_active_cluster_without_a_router_refuses_private_routes(app: Application) {
     let s = state(&app).await;
     node("a", None).await;
     db::set_role("a", "app-dev", "active", Utc::now())
@@ -735,6 +735,17 @@ async fn an_active_cluster_member_cannot_add_a_private_route(app: Application) {
     )
     .await;
     assert!(db::routes::by_domain("site.orbit").await.unwrap().is_none());
+
+    web_project(&s).await;
+    refuse(
+        &s,
+        Method::POST,
+        "/api/v1/instances",
+        Some(json!({"project": "shop", "node": "a", "name": "default", "domain": "shop.orbit"})),
+        StatusCode::CONFLICT,
+        "route.router_required",
+    )
+    .await;
 }
 
 static FAIL_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -753,10 +764,181 @@ fn router_agent() -> Application {
             action::CLUSTER_ROUTER_PROBE if FAIL_PROBE.swap(false, Ordering::SeqCst) => Err(
                 orbit_proto::ActionError::coded("route.probe_failed", "test refused TLS"),
             ),
+            action::INSTANCE_CREATE => Ok(json!({
+                "container": "instance-1", "address": "10.253.0.30", "branch": "main",
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "seed": {"snapshot": "seed-0123456789abcdef0123456789abcdef01234567"},
+                "conn": {"environment_id": "env-1", "version": "0.7.2"},
+                "started": []
+            })),
+            action::INSTANCE_TRANSFER_EXPORT => {
+                Ok(json!({"transfer": "t", "sha256": "a".repeat(64), "bytes": 1024}))
+            }
+            action::INSTANCE_TRANSFER_IMPORT => {
+                Ok(json!({"container": "instance-1", "address": "10.253.1.20"}))
+            }
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
     })
+}
+
+async fn web_project(s: &TestState) {
+    let (status, reply) = call(s, Method::POST, "/api/v1/projects", Some(json!({
+        "slug": "shop", "type": "laravel-app", "repository_url": "https://github.com/acme/shop.git",
+        "root": "public", "default_branch": "main"
+    }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+}
+
+#[laravel::test(app = router_agent)]
+async fn an_active_router_tracks_private_routes_through_the_dev_instance_lifecycle(
+    app: Application,
+) {
+    use orbit_proto::{action, cluster::Configure};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let now = Utc::now();
+    for (name, wg, role) in [
+        ("vpn", "10.44.0.1", "vpn"),
+        ("router", "10.44.0.10", "ingress"),
+        ("source", "10.44.0.11", "app-dev"),
+        ("destination", "10.44.0.12", "app-dev"),
+    ] {
+        node(name, None).await;
+        db::set_role(name, role, "active", now).await.unwrap();
+        db::vpn::set_wireguard_ip(name, Some(wg.parse().unwrap()))
+            .await
+            .unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    db::vpn::set_settings(
+        &db::vpn::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: None,
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec![],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let hub = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/vpn/converge",
+        None,
+        "vpn.converge",
+    )
+    .await;
+    assert_eq!(hub["status"], "succeeded", "{hub}");
+
+    let id = create(&s, json!({"name": "Lab"})).await["id"]
+        .as_i64()
+        .unwrap();
+    for member in ["router", "source", "destination"] {
+        clusters::add_member(id, member, now).await.unwrap();
+    }
+    clusters::set_router(
+        id,
+        Some("router"),
+        Some("active"),
+        None,
+        clusters::State::Active,
+        now,
+    )
+    .await
+    .unwrap();
+    web_project(&s).await;
+
+    let read_config = |node: &str| {
+        let run = agent
+            .runs()
+            .into_iter()
+            .rev()
+            .find(|r| r.node == node && r.kind == action::CLUSTER_CADDY_CONFIGURE)
+            .unwrap_or_else(|| panic!("missing Cluster configuration for {node}"));
+        serde_json::from_value::<Configure>(run.params)
+            .unwrap()
+            .config
+    };
+    let assert_router = |domain: &str, upstream: &str| {
+        let proxies = read_config("router").unwrap().proxies;
+        assert_eq!(proxies.len(), 1, "{proxies:?}");
+        assert_eq!(proxies[0].domain, domain);
+        assert_eq!(proxies[0].upstream, upstream);
+    };
+    let route = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/instances",
+        Some(
+            json!({"project": "shop", "node": "source", "name": "default", "domain": "shop.orbit"}),
+        ),
+        "instance.create",
+    )
+    .await;
+    assert_eq!(route["status"], "succeeded", "{route}");
+    let instance = route["input"]["instance_id"].as_i64().unwrap();
+    let domain = db::routes::for_instance(instance)
+        .await
+        .unwrap()
+        .remove(0)
+        .domain;
+    assert_router(&domain, "10.44.0.11:443");
+    assert_eq!(
+        read_config("source").unwrap().member_sources,
+        ["10.44.0.10"]
+    );
+    let dns = db::vpn::cluster_answers().await.unwrap().remove(0);
+    assert_eq!(dns.names, std::slice::from_ref(&domain));
+    assert_eq!(dns.router_address.to_string(), "10.44.0.10");
+
+    let moved = router_operation(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{instance}/transfer"),
+        Some(json!({"node": "destination"})),
+        "instance.transfer",
+    )
+    .await;
+    assert_eq!(moved["status"], "succeeded", "{moved}");
+    assert_router(&domain, "10.44.0.12:443");
+    assert!(read_config("source").is_none());
+    assert_eq!(
+        read_config("destination").unwrap().member_sources,
+        ["10.44.0.10"]
+    );
+
+    let deleted = router_operation(
+        &s,
+        Method::DELETE,
+        &format!("/api/v1/instances/{instance}"),
+        None,
+        "instance.destroy",
+    )
+    .await;
+    assert_eq!(deleted["status"], "succeeded", "{deleted}");
+    assert!(db::routes::by_domain(&domain).await.unwrap().is_none());
+    assert!(read_config("router").unwrap().proxies.is_empty());
+    assert!(read_config("destination").is_none());
+    assert!(
+        db::vpn::cluster_answers().await.unwrap()[0]
+            .names
+            .is_empty()
+    );
 }
 
 async fn router_operation(
@@ -956,7 +1138,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         .find(|site| site.domain == "*.old.test")
         .unwrap();
     assert_eq!(old.upstream, "192.168.6.20:443");
-    assert_eq!(old.upstream_name(), "{http.request.host.labels.2}.test");
+    assert_eq!(old.upstream_name(), "{http.regexp.old_orbit.1}.test");
     assert_eq!(steps[4].params["dns"]["suffixes"]["test"], "10.44.0.11");
     assert_eq!(
         steps[4].params["dns"]["overrides"]["member"]["test"],
@@ -985,24 +1167,25 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         .await
         .unwrap();
     let route_path = format!("/api/v1/routes/{}", route.id);
-    refuse(
+    let updated = router_operation(
         &s,
         Method::PATCH,
         &route_path,
         Some(json!({"domain": "renamed.orbit"})),
-        StatusCode::CONFLICT,
-        "route.router_required",
+        "route.update",
     )
     .await;
-    refuse(
-        &s,
-        Method::DELETE,
-        &route_path,
-        None,
-        StatusCode::CONFLICT,
-        "route.router_required",
-    )
-    .await;
+    assert_eq!(updated["status"], "succeeded", "{updated}");
+    assert_eq!(
+        db::vpn::cluster_answers().await.unwrap()[0].names,
+        ["a-site.test", "renamed.orbit"]
+    );
+    let deleted = router_operation(&s, Method::DELETE, &route_path, None, "route.destroy").await;
+    assert_eq!(deleted["status"], "succeeded", "{deleted}");
+    assert_eq!(
+        db::vpn::cluster_answers().await.unwrap()[0].names,
+        ["a-site.test"]
+    );
 
     let result = router_operation(
         &s,

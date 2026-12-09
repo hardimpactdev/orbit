@@ -660,6 +660,7 @@ async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
     serves(live.http, "dev.orbit", 200, "app").await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_caddy_visit_wakes_the_instance_and_reaches_the_app() {
     use crate::wake::server::{self, Backend, Flavor, Target, Waker};
@@ -1145,9 +1146,9 @@ async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
 }
 
 /// Configure two managed Caddies with distinct intermediates under the imported RSA root.
-/// The second Caddy has a certificate and Route for legacy.test only, so Host and SNI must both be rewritten.
+/// The upstream only serves the original hosts, so the Router must rewrite both Host and SNI.
 #[tokio::test]
-async fn cluster_wildcard_forwards_with_the_original_host_under_the_imported_root() {
+async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_root() {
     use orbit_proto::cluster::{Config, Configure, Proxy};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 
@@ -1188,13 +1189,19 @@ async fn cluster_wildcard_forwards_with_the_original_host_under_the_imported_roo
     }
     let backend = backend("older Orbit").await;
     old.caddy
-        .reconcile(vec![dev(1, "legacy.test", backend)], &[])
+        .reconcile(
+            vec![
+                dev(1, "legacy.test", backend),
+                dev(2, "task-x.dlf.test", backend),
+            ],
+            &[],
+        )
         .await
         .unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        old.certificate("legacy.test"),
-    )
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        old.certificate("legacy.test").await;
+        old.certificate("task-x.dlf.test").await;
+    })
     .await
     .unwrap();
     let input = Configure {
@@ -1202,19 +1209,31 @@ async fn cluster_wildcard_forwards_with_the_original_host_under_the_imported_roo
         config: Some(Config {
             member_sources: vec![],
             router_sources: vec!["10.44.0.0/24".into()],
-            proxies: vec![Proxy {
-                domain: "*.old.test".into(),
-                upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
-                forward_tld: Some("test".into()),
-            }],
+            proxies: vec![
+                Proxy {
+                    domain: "*.old.test".into(),
+                    upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
+                    forward_tld: Some("test".into()),
+                },
+                Proxy {
+                    domain: "local.orbit".into(),
+                    upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
+                    forward_tld: None,
+                },
+            ],
         }),
     };
     router.caddy.configure_cluster(input).await.unwrap();
-    // Ordinary Route convergence preserves the Router's forwarding rules.
-    router.caddy.reconcile(vec![], &[]).await.unwrap();
+    // Transfer onto the Router installs a local site before withdrawing its member proxy.
+    router
+        .caddy
+        .reconcile(vec![dev(3, "local.orbit", backend)], &[])
+        .await
+        .unwrap();
     let port = router.caddy.base().https_port;
-    let answer = Command::new("curl")
-        .args([
+    let request = |host: &str| {
+        let mut curl = Command::new("curl");
+        curl.args([
             "--fail",
             "--silent",
             "--show-error",
@@ -1227,18 +1246,23 @@ async fn cluster_wildcard_forwards_with_the_original_host_under_the_imported_roo
         .arg(router.dir.path().join("fleet-root.crt"))
         .args([
             "--resolve",
-            &format!("legacy.old.test:{port}:127.0.0.1"),
-            &format!("https://legacy.old.test:{port}/"),
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        answer.status.success(),
-        "{}",
-        String::from_utf8_lossy(&answer.stderr)
-    );
-    assert_eq!(answer.stdout, b"older Orbit");
+            &format!("{host}:{port}:127.0.0.1"),
+            &format!("https://{host}:{port}/"),
+        ]);
+        curl
+    };
+    for host in ["legacy.old.test", "task-x.dlf.old.test", "local.orbit"] {
+        let answer = request(host).output().await.unwrap();
+        assert!(
+            answer.status.success(),
+            "{host}: {}",
+            String::from_utf8_lossy(&answer.stderr)
+        );
+        assert_eq!(answer.stdout, b"older Orbit");
+    }
+    let outside = request("task-x.dlf.test").output().await.unwrap();
+    assert_eq!(outside.status.code(), Some(35), "{:?}", outside);
+    serves(router.http, "task-x.dlf.old.test", 308, "").await;
 
     router
         .caddy

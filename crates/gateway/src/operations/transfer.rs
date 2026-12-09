@@ -75,6 +75,19 @@ pub struct Plan {
 }
 
 impl Plan {
+    async fn lock_routes<'a>(
+        &'a self,
+        state: &'a AppState,
+    ) -> Result<super::clusters::RouteChanges<'a>, JobError> {
+        let private = db::routes::for_instance(self.instance_id)
+            .await
+            .map_err(db_err)?
+            .iter()
+            .any(|route| route.publication == "private" && route.status == "active");
+        let members = private.then_some([self.source.as_str(), self.destination.as_str()]);
+        super::clusters::RouteChanges::lock(state, members.into_iter().flatten()).await
+    }
+
     /// The Operation input: the plan without secrets.
     pub fn input(&self) -> Value {
         json!({
@@ -297,6 +310,7 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
         .await?;
         record_step(STEP_WAKE, &json!({})).await?;
     }
+    let cluster = plan.lock_routes(state).await?;
     let revocations = move_records(plan, &container, &address, &dest_env).await?;
     if load_step(STEP_CONVERGE_DEST).await?.is_none() {
         crate::api::routes::converge_step(state, &plan.destination, &[], None, "forward-dest")
@@ -310,6 +324,8 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             .map_err(|e| format!("route on {}: {e}", plan.source))?;
         record_step(STEP_CONVERGE_SOURCE, &json!({})).await?;
     }
+    cluster.refresh().await?;
+    drop(cluster);
     if let Some(port) = plan.conn_to {
         conn::revoke_transfer(
             state,
@@ -435,6 +451,7 @@ async fn roll_back(
     moved: bool,
 ) -> Result<(), crate::operations::JobError> {
     if moved {
+        let cluster = plan.lock_routes(state).await?;
         if load_step(STEP_ROLLBACK_RECORDS).await?.is_none() {
             let i = load(plan.instance_id).await?;
             let (source_env, _) = attach::for_node(&i, &plan.source, &state.domain_suffix)
@@ -475,6 +492,7 @@ async fn roll_back(
                 .await?;
             record_step(STEP_ROLLBACK_CONVERGE_SOURCE, &json!({})).await?;
         }
+        cluster.refresh().await?;
     }
     // The export leaves both nodes' buckets.
     let (destination, source) = (

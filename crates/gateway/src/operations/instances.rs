@@ -301,26 +301,33 @@ pub(super) async fn publish_routes(
     state: &AppState,
     i: &Instance,
 ) -> Result<Option<String>, JobError> {
-    let ids: Vec<i64> = {
-        rdb::for_instance(i.id)
-            .await
-            .map_err(db_err)?
-            .into_iter()
-            .filter(|r| r.status == "pending")
-            .map(|r| r.id)
-            .collect()
-    };
+    let routes = rdb::for_instance(i.id).await.map_err(db_err)?;
+    let ids: Vec<i64> = routes
+        .iter()
+        .filter(|r| r.status == "pending")
+        .map(|r| r.id)
+        .collect();
+    let member = routes
+        .iter()
+        .any(|r| r.publication == "private" && matches!(r.status.as_str(), "pending" | "active"))
+        .then_some(i.node.as_str());
+    let cluster = super::clusters::RouteChanges::lock(state, member).await?;
     if ids.is_empty() {
+        cluster.refresh().await?;
         return Ok(None);
     }
     crate::api::routes::converge_step(state, &i.node, &ids, None, "publish")
         .await
         .map_err(|e| e.map_message(|text| format!("route: {text}")))?;
-    for id in ids {
-        rdb::set_status(id, "active", Utc::now())
-            .await
-            .map_err(db_err)?;
-    }
+    crate::db::transaction(async |_| {
+        for id in ids {
+            rdb::set_status(id, "active", Utc::now()).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(db_err)?;
+    cluster.refresh().await?;
     Ok(i.domain.clone())
 }
 
@@ -415,18 +422,26 @@ pub(super) async fn withdraw_routes(
             plan
         }
     };
-    let res = if plan.contact {
-        for r in &routes {
-            if r.status == "active" {
-                rdb::set_status(r.id, "removing", Utc::now())
-                    .await
-                    .map_err(db_err)?;
-            }
+    let member = routes
+        .iter()
+        .any(|r| r.publication == "private" && matches!(r.status.as_str(), "active" | "removing"))
+        .then_some(node.as_str());
+    let cluster = super::clusters::RouteChanges::lock(state, member).await?;
+    for r in &routes {
+        if r.status == "active" {
+            rdb::set_status(r.id, "removing", Utc::now())
+                .await
+                .map_err(db_err)?;
         }
+    }
+    let res = if plan.contact {
         crate::api::routes::converge_step(state, &node, &[], None, step).await
     } else {
         Ok(Value::Null)
     };
+    if res.is_ok() {
+        cluster.refresh().await?;
+    }
     for r in &routes {
         match (&res, delete) {
             (Ok(_), true) => rdb::delete(r.id).await,

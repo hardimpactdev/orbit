@@ -10,7 +10,7 @@ use orbit_proto::{
 };
 use serde_json::{Value, json};
 
-use super::{JobError, JobResult, cancel, send_action};
+use super::{JobError, JobResult, cancel, send_action, send_order};
 use crate::{
     AppState,
     access::WireGuardNetwork,
@@ -18,6 +18,7 @@ use crate::{
         self, Node,
         clusters::{self, Cluster, State},
     },
+    locks::{Claim, Key, ResourceKind},
     vpn::{self, zone::ClusterAnswer},
 };
 
@@ -229,7 +230,8 @@ fn sources<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<String> {
 }
 
 async fn configure(state: &AppState, id: i64, node: &str, config: Option<Config>) -> JobResult {
-    send_action(
+    // A resumed Route operation rebuilds this configuration from the latest committed Routes.
+    send_order(
         state,
         node,
         action::CLUSTER_CADDY_CONFIGURE,
@@ -237,8 +239,70 @@ async fn configure(state: &AppState, id: i64, node: &str, config: Option<Config>
             cluster_id: id,
             config
         }),
+        uuid::Uuid::new_v4().to_string(),
     )
     .await
+}
+
+/// Serializes private Route publication with other Route changes and Router cutovers.
+pub(crate) struct RouteChanges<'a> {
+    state: &'a AppState,
+    members: BTreeMap<i64, Vec<&'a str>>,
+    _claim: Claim,
+}
+
+impl<'a> RouteChanges<'a> {
+    pub(crate) async fn lock(
+        state: &'a AppState,
+        nodes: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, JobError> {
+        let mut members = BTreeMap::<i64, Vec<&str>>::new();
+        for node in nodes {
+            if let Some(cluster) = clusters::for_member(node).await.map_err(db_error)?
+                && cluster.active_router().is_some()
+            {
+                members.entry(cluster.id).or_default().push(node);
+            }
+        }
+        let keys = members
+            .keys()
+            .map(|id| Key::new(ResourceKind::Cluster, id.to_string()));
+        let claim = state
+            .locks
+            .claim(keys, None)
+            .await
+            .map_err(|_| JobError::coded("cluster.router_busy", "The Cluster is changing."))?;
+        Ok(Self {
+            state,
+            members,
+            _claim: claim,
+        })
+    }
+
+    /// Reads the committed Routes after the member Caddies are ready, then publishes the Router and DNS.
+    pub(crate) async fn refresh(&self) -> Result<(), JobError> {
+        cancel::settling(async {
+            for (&id, members) in &self.members {
+                let plan = Plan::load(id).await?;
+                let Some(name) = plan.cluster.active_router() else {
+                    continue;
+                };
+                let router = plan.node(name)?;
+                let (config, _) = plan.router_config(router)?;
+                for &member in members.iter().filter(|&&node| node != name) {
+                    let filter = plan.routes_on(member).then(|| Config {
+                        member_sources: sources([router]),
+                        ..Config::default()
+                    });
+                    configure(self.state, id, member, filter).await?;
+                }
+                configure(self.state, id, name, Some(config)).await?;
+                vpn::cluster_dns_switch(self.state, &plan.dns(router)?).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
 }
 
 async fn apply_pki(state: &AppState, node: &str, action: &str) -> JobResult {

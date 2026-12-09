@@ -280,29 +280,28 @@ async fn ensure_ingress_free(node: &str) -> ApiResult<()> {
 }
 
 /// Keep the Router's private hostname and member set consistent with the Cluster record.
-pub(crate) async fn guard_private_routing(state: &AppState, node: &str) -> ApiResult<()> {
+pub(crate) async fn guard_private_routing(node: &str) -> ApiResult<bool> {
     if let Some(cluster) = db::clusters::for_member(node).await? {
-        if state
-            .locks
-            .held(&Key::new(ResourceKind::Cluster, cluster.id.to_string()))
-            || cluster
-                .router_status
-                .as_deref()
-                .is_some_and(|status| status != "active")
+        if cluster
+            .router_status
+            .as_deref()
+            .is_some_and(|status| status != "active")
+            || db::clusters::router_busy(cluster.id).await?
         {
             return Err(ApiError::conflict(
                 "cluster.router_busy",
                 "The Cluster is changing.",
             ));
         }
-        if cluster.state == db::clusters::State::Active {
+        if cluster.state == db::clusters::State::Active && cluster.active_router().is_none() {
             return Err(ApiError::conflict(
                 "route.router_required",
-                "Deactivate the Cluster before changing which private hostnames its members serve.",
+                "An active Cluster needs an active Router to change its private Routes.",
             ));
         }
+        return Ok(cluster.active_router().is_some());
     }
-    Ok(())
+    Ok(false)
 }
 
 fn route_key(id: i64) -> Key {
@@ -510,11 +509,9 @@ async fn create_operation(state: &AppState, body: CreateBody) -> ApiResult<db::O
         new.node = target.node;
     }
     serving_node(state, &new.node).await?;
-    let (id, op) = super::transaction(async || {
+    let (route, routed, op) = super::transaction(async || {
         ensure_ingress_free(&new.node).await?;
-        if new.publication == "private" {
-            guard_private_routing(state, &new.node).await?;
-        }
+        let routed = new.publication == "private" && guard_private_routing(&new.node).await?;
         if let Some(instance) = new.instance_id {
             ensure_instances_free(&[instance]).await?;
             let target = rdb::instance_target(instance)
@@ -557,21 +554,13 @@ async fn create_operation(state: &AppState, body: CreateBody) -> ApiResult<db::O
         let input = json!({"route_id": id, "domain": new.domain, "publication": new.publication,
             "instance_id": new.instance_id, "web_root": new.web_root, "upstream": new.upstream});
         let op = operations::record(&new.node, kind::CREATE, input).await?;
-        Ok((id, op))
+        let route = rdb::get(id)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("route {id} not found")))?;
+        Ok((route, routed, op))
     })
     .await?;
-    operations::run_committing(
-        state,
-        op.clone(),
-        move |s| async move {
-            let route = rdb::get(id)
-                .await
-                .map_err(db_err)?
-                .ok_or_else(|| format!("route {id} was removed"))?;
-            Change::Create.publish(&s, route).await
-        },
-        PublishedRoute::commit,
-    );
+    Change::Create.run(state, op.clone(), route, routed);
     Ok(op)
 }
 
@@ -679,22 +668,20 @@ async fn destroy_operation(
         }
         assert_detachable(&route).await?;
         if route.publication == "private" && route.status == "active" {
-            guard_private_routing(state, &route.node).await?;
+            guard_private_routing(&route.node).await?;
         }
         ensure_ingress_free(&route.node).await?;
         ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
         let previous = route.status.clone();
-        rdb::set_status(route.id, "removing", Utc::now()).await?;
         let input = json!({"route_id": route.id, "domain": route.domain, "force": force,
             "previous": previous, "contact": contact, "instance_id": route.instance_id});
         let op = operations::record(&route.node, kind::DESTROY, input).await?;
         Ok((route, previous, op))
     })
     .await?;
-    let node = route.node.clone();
     operations::run(state, op.clone(), move |s| async move {
-        destroy_job(s, node, route.id, previous, contact).await
+        destroy_job(s, route, previous, contact).await
     });
     Ok(op)
 }
@@ -732,20 +719,24 @@ fn assert_user_managed(route: &Route) -> ApiResult<()> {
     Ok(())
 }
 
-async fn destroy_job(
-    state: AppState,
-    node: String,
-    id: i64,
-    previous: String,
-    contact: bool,
-) -> JobResult {
+async fn destroy_job(state: AppState, route: Route, previous: String, contact: bool) -> JobResult {
+    let node = &route.node;
+    let id = route.id;
+    let member = (route.publication == "private" && previous == "active").then_some(node.as_str());
+    let cluster = operations::clusters::RouteChanges::lock(&state, member).await?;
+    rdb::set_status(id, "removing", Utc::now())
+        .await
+        .map_err(db_err)?;
     let res = if contact {
-        converge(&state, &node, &[], None).await
+        converge(&state, node, &[], None).await
     } else {
         Ok(json!({"contacted": false}))
     };
     match &res {
-        Ok(_) => rdb::delete(id).await.map_err(db_err)?,
+        Ok(_) => {
+            rdb::delete(id).await.map_err(db_err)?;
+            cluster.refresh().await?;
+        }
         Err(_) => rdb::set_status(id, &previous, Utc::now())
             .await
             .map_err(db_err)?,
@@ -827,17 +818,15 @@ pub(crate) async fn start_update(
     assert_domain_available(&domain, &state.domain_suffix)?;
     require_active(&route)?;
     serving_node(state, &route.node).await?;
-    let (route, op) = super::transaction(async || {
+    let (route, routed, op) = super::transaction(async || {
         let route = rdb::get(route.id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
         assert_user_managed(&route)?;
         require_active(&route)?;
-        if (route.publication == "private" || publication == "private")
+        let routed = (route.publication == "private" || publication == "private")
             && (route.domain != domain || route.publication != publication)
-        {
-            guard_private_routing(state, &route.node).await?;
-        }
+            && guard_private_routing(&route.node).await?;
         ensure_ingress_free(&route.node).await?;
         ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
@@ -848,23 +837,14 @@ pub(crate) async fn start_update(
             "instance_id": route.instance_id,
             "previous": {"domain": route.domain, "publication": route.publication}});
         let op = operations::record(&route.node, kind::UPDATE, input).await?;
-        Ok((route, op))
+        Ok((route, routed, op))
     })
     .await?;
-    operations::run_committing(
-        state,
-        op.clone(),
-        move |s| async move {
-            let mut candidate = route;
-            let previous_domain = std::mem::replace(&mut candidate.domain, domain);
-            candidate.publication = publication;
-            candidate.web_root = None;
-            Change::Update { previous_domain }
-                .publish(&s, candidate)
-                .await
-        },
-        PublishedRoute::commit,
-    );
+    let mut candidate = route;
+    let previous_domain = std::mem::replace(&mut candidate.domain, domain);
+    candidate.publication = publication;
+    candidate.web_root = None;
+    Change::Update { previous_domain }.run(state, op.clone(), candidate, routed);
     Ok(op)
 }
 
@@ -883,6 +863,29 @@ struct PublishedRoute {
 }
 
 impl Change {
+    fn run(self, state: &AppState, op: db::Operation, route: Route, routed: bool) {
+        if routed {
+            operations::run(state, op, move |s| async move {
+                let member = route.node.clone();
+                let cluster =
+                    operations::clusters::RouteChanges::lock(&s, [member.as_str()]).await?;
+                let published = self.publish(&s, route).await?;
+                let result = db::transaction(async |_| published.commit().await)
+                    .await
+                    .map_err(db_err)?;
+                cluster.refresh().await?;
+                Ok(result)
+            });
+        } else {
+            operations::run_committing(
+                state,
+                op,
+                move |s| async move { self.publish(&s, route).await },
+                PublishedRoute::commit,
+            );
+        }
+    }
+
     /// Sends the in-flight candidate while SQLite still holds the previous Route and Instance values.
     async fn publish(self, state: &AppState, route: Route) -> Result<PublishedRoute, JobError> {
         let creating = matches!(self, Self::Create);
@@ -982,7 +985,7 @@ impl PublishedRoute {
         error
     }
 
-    /// Called in the same transaction that finishes the Operation.
+    /// Commits the Route and its Instance's published environment in one transaction.
     async fn commit(self) -> db::Result<Value> {
         let now = Utc::now();
         let route = &self.route;

@@ -8,13 +8,13 @@
 //!
 //! Caddy counts each host's requests (`metrics.per_host`), which date an Instance's last visit ([`super::metrics`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::config::{
     Admin, AdminConfig, Apps, Automation, CertificateAuthority, Config, FileCaPool, Handler,
     HeaderOperations, Http, Issuer, KeepAlive, Log, Logging, Matcher, Metrics, NetworkProxy, Pki,
-    Policy, ProxyHeaders, RemoteIp, ReverseProxy, Route, Server, Storage, Tls, Transport,
-    TransportTls, TrustedProxies, Upstream,
+    Policy, ProxyHeaders, Regexp, RemoteIp, ReverseProxy, Route, Server, SniMatcher, Storage, Tls,
+    TlsConnectionPolicy, Transport, TransportTls, TrustedProxies, Upstream,
 };
 use super::site::{Dial, Publication, Site};
 use super::state::{Authority, Listener, State};
@@ -73,6 +73,7 @@ pub fn config(base: &Base, state: &State) -> Config {
         let wild = |s: &Site| s.domain.starts_with("*.");
         (wild(a), &a.domain).cmp(&(wild(b), &b.domain))
     });
+    let local_domains: BTreeSet<_> = sites.iter().map(|site| site.domain.as_str()).collect();
 
     let mut servers = BTreeMap::new();
     let logs = BTreeMap::from([(
@@ -85,6 +86,7 @@ pub fn config(base: &Base, state: &State) -> Config {
     let mut loopback = Vec::new();
     let mut private = Vec::new();
     let mut public = Vec::new();
+    let mut legacy_tls = Vec::new();
     let authority = base.root_sha256.as_ref().map_or_else(
         || AUTHORITY.to_owned(),
         |hash| format!("{AUTHORITY}-{hash}"),
@@ -139,22 +141,58 @@ pub fn config(base: &Base, state: &State) -> Config {
     for (id, cluster) in &state.clusters {
         for (index, proxy) in cluster.proxies.iter().enumerate() {
             if let Some(authority) = &base.authority {
+                if proxy.forward_tld.is_none() && local_domains.contains(proxy.domain.as_str()) {
+                    continue;
+                }
+                let forward = proxy.forward_tld.as_ref().map(|tld| Regexp {
+                    name: Some("old_orbit".into()),
+                    pattern: format!(
+                        r"(?i)^([a-z0-9-]+(?:\.[a-z0-9-]+)*)\.old\.{}\.?$",
+                        regex::escape(tld)
+                    ),
+                });
+                let matcher = if let Some(forward) = forward {
+                    legacy_tls.push(TlsConnectionPolicy {
+                        matches: SniMatcher::SniRegexp(Regexp {
+                            name: None,
+                            pattern: forward.pattern.clone(),
+                        }),
+                    });
+                    let matcher = Matcher {
+                        vars_regexp: BTreeMap::from([("{http.request.host}".into(), forward)]),
+                        ..Matcher::default()
+                    };
+                    // Automatic HTTPS only discovers Host matchers when building redirects.
+                    loopback.push(legacy_redirect(matcher.clone(), base.https_port));
+                    matcher
+                } else {
+                    private.push(proxy.domain.clone());
+                    host(&proxy.domain)
+                };
                 https.push(cluster_route(
                     *id,
                     index,
                     proxy,
+                    matcher,
                     &cluster.router_sources,
                     authority,
                 ));
-                private.push(proxy.domain.clone());
             }
         }
     }
     // A concrete host takes precedence over a wildcard, including Cluster proxies.
-    https.sort_by(|a, b| {
-        let domain = |route: &Route| route.matches[0].host[0].starts_with("*.");
-        domain(a).cmp(&domain(b))
+    https.sort_by_key(|route| match route.matches[0].host.first() {
+        Some(domain) if !domain.starts_with("*.") => 0,
+        Some(_) => 1,
+        None => 2,
     });
+    let has_legacy = !legacy_tls.is_empty();
+    if has_legacy && !(private.is_empty() && public.is_empty()) {
+        legacy_tls.insert(
+            0,
+            tls_names(private.iter().chain(&public).cloned().collect()),
+        );
+    }
     let trusted = base.behind_front().then(|| TrustedProxies {
         source: "static",
         ranges: vec!["127.0.0.1/32".into(), "::1/128".into()],
@@ -165,6 +203,7 @@ pub fn config(base: &Base, state: &State) -> Config {
             listen: vec![format!(":{}", base.https_port)],
             routes: https,
             trusted_proxies: trusted.clone(),
+            tls_connection_policies: legacy_tls,
         },
     );
     if !loopback.is_empty() {
@@ -174,13 +213,20 @@ pub fn config(base: &Base, state: &State) -> Config {
                 listen: vec![format!(":{}", base.http_port)],
                 routes: loopback,
                 trusted_proxies: trusted,
+                tls_connection_policies: Vec::new(),
             },
         );
     }
 
     if let Some(listener) = &state.websocket.listener {
         private.push(listener.hostname.clone());
-        servers.insert(WEBSOCKET.to_owned(), listener_server(listener));
+        let mut server = listener_server(listener);
+        if has_legacy {
+            server
+                .tls_connection_policies
+                .push(tls_names(vec![listener.hostname.clone()]));
+        }
+        servers.insert(WEBSOCKET.to_owned(), server);
     }
     // Public names first: a private wildcard never takes a public name it covers.
     let mut policies = Vec::new();
@@ -198,6 +244,17 @@ pub fn config(base: &Base, state: &State) -> Config {
                 ca: authority.clone(),
             }],
             on_demand: !state.clusters.is_empty(),
+        });
+    }
+    if has_legacy {
+        // Caddy's certificate policies only take host patterns. The TLS listeners above
+        // limit this final policy to the legacy namespace with their SNI matchers.
+        policies.push(Policy {
+            subjects: Vec::new(),
+            issuers: vec![Issuer::Internal {
+                ca: authority.clone(),
+            }],
+            on_demand: true,
         });
     }
 
@@ -236,10 +293,41 @@ pub fn config(base: &Base, state: &State) -> Config {
     }
 }
 
+fn tls_names(names: Vec<String>) -> TlsConnectionPolicy {
+    TlsConnectionPolicy {
+        matches: SniMatcher::Sni(names),
+    }
+}
+
+fn legacy_redirect(matcher: Matcher, https_port: u16) -> Route {
+    let port = if https_port == 443 {
+        String::new()
+    } else {
+        format!(":{https_port}")
+    };
+    Route {
+        matches: vec![matcher],
+        handle: vec![Handler::StaticResponse {
+            status_code: Some(308),
+            abort: false,
+            headers: BTreeMap::from([(
+                "Location".into(),
+                vec![format!(
+                    "https://{{http.request.host}}{port}{{http.request.uri}}"
+                )],
+            )]),
+            body: None,
+        }],
+        terminal: true,
+        ..Route::default()
+    }
+}
+
 fn cluster_route(
     id: i64,
     index: usize,
     proxy: &orbit_proto::cluster::Proxy,
+    matcher: Matcher,
     sources: &[String],
     authority: &Authority,
 ) -> Route {
@@ -276,7 +364,7 @@ fn cluster_route(
     }));
     Route {
         id: Some(format!("cluster-{id}-{index}")),
-        matches: vec![host(&proxy.domain)],
+        matches: vec![matcher],
         handle: vec![Handler::Subroute {
             routes: vec![
                 refuse_sources(ranges, None),
@@ -485,6 +573,7 @@ fn listener_server(listener: &Listener) -> Server {
             ..Route::default()
         }],
         trusted_proxies: None,
+        tls_connection_policies: Vec::new(),
     }
 }
 

@@ -436,24 +436,28 @@ fn release_routes(
         .collect()
 }
 
-/// The domain two sites share, if any.
+/// A duplicate among local sites or among Cluster proxies.
 fn duplicate_domain(state: &State) -> Option<String> {
     let mut seen = std::collections::BTreeSet::new();
     state
         .sites
         .values()
         .map(|s| s.domain.as_str())
-        .chain(
+        .find(|domain| !seen.insert(*domain))
+        .or_else(|| {
+            // A transfer onto the Router installs the local site before its proxy is withdrawn.
+            seen.clear();
             state
                 .clusters
                 .values()
-                .flat_map(|c| c.proxies.iter().map(|p| p.domain.as_str())),
-        )
-        .find(|domain| !seen.insert(*domain))
+                .flat_map(|c| c.proxies.iter().map(|p| p.domain.as_str()))
+                .find(|domain| !seen.insert(*domain))
+        })
         .map(str::to_owned)
 }
 
 /// The node's Caddy for these settings. The agent runs one, so there is one admin mutex per process.
+#[cfg(target_os = "linux")]
 pub fn node(s: &crate::executor::roles::Settings) -> &'static Caddy {
     let target = crate::executor::roles::caddy::Target::of(s);
     node_at(&target.admin_socket, *target.base, &target.state)

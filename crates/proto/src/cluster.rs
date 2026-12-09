@@ -25,14 +25,14 @@ pub struct Proxy {
     pub domain: String,
     /// The member or old Orbit HTTPS listener.
     pub upstream: String,
-    /// For `*.old.<tld>`, the suffix to append to the first label for upstream Host and SNI.
+    /// For forwarding under `old.<tld>`, the suffix to append to the complete hostname prefix.
     pub forward_tld: Option<String>,
 }
 
 impl Proxy {
     pub fn upstream_name(&self) -> String {
         match &self.forward_tld {
-            Some(tld) => format!("{{http.request.host.labels.2}}.{tld}"),
+            Some(tld) => format!("{{http.regexp.old_orbit.1}}.{tld}"),
             None if self.domain.starts_with("*.") => "{http.request.host}".into(),
             None => self.domain.clone(),
         }
@@ -62,6 +62,6 @@ mod tests {
             upstream: "192.168.6.20:443".into(),
             forward_tld: Some("test".into()),
         };
-        assert_eq!(proxy.upstream_name(), "{http.request.host.labels.2}.test");
+        assert_eq!(proxy.upstream_name(), "{http.regexp.old_orbit.1}.test");
     }
 }

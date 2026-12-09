@@ -346,7 +346,7 @@ async fn clone(
             upstream: None,
         };
         if route.publication == "private" {
-            crate::api::routes::guard_private_routing(&state, &route.node).await?;
+            crate::api::routes::guard_private_routing(&route.node).await?;
         }
         if rdb::insert(&route, Utc::now()).await?.is_none() {
             return Err(crate::api::routes::domain_conflict(&domain));

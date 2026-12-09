@@ -76,6 +76,21 @@ pub struct Server {
     pub routes: Vec<Route>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxies: Option<TrustedProxies>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tls_connection_policies: Vec<TlsConnectionPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TlsConnectionPolicy {
+    #[serde(rename = "match")]
+    pub matches: SniMatcher,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SniMatcher {
+    Sni(Vec<String>),
+    SniRegexp(Regexp),
 }
 
 /// Forwarded headers are trusted from these sources only.
@@ -108,8 +123,17 @@ pub struct Matcher {
     pub path: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_ip: Option<RemoteIp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars_regexp: BTreeMap<String, Regexp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not: Vec<Matcher>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Regexp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub pattern: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

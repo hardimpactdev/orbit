@@ -24,6 +24,7 @@ impl State {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OldOrbit {
+    /// The forwarding namespace. Its wildcard represents every depth below `old.<tld>`.
     pub domain: String,
     pub upstream: String,
 }
@@ -47,6 +48,12 @@ impl Cluster {
     /// Whether a Router change could be needed to apply a new state.
     pub fn has_router(&self) -> bool {
         self.router.is_some() || self.retiring_router.is_some()
+    }
+
+    pub fn active_router(&self) -> Option<&str> {
+        (self.state == State::Active && self.router_status.as_deref() == Some("active"))
+            .then_some(self.router.as_deref())
+            .flatten()
     }
 }
 
@@ -317,5 +324,12 @@ pub async fn routing_busy(id: i64) -> Result<bool> {
                     AND (o.node = m.node OR json_extract(o.params, '$.destination') = m.node))
            ))
          ) LIMIT 1")?
+        .bind(id).scalar::<i64>().await?.is_some())
+}
+
+pub async fn router_busy(id: i64) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations WHERE status = 'running'
+         AND kind IN ('cluster.router_set', 'cluster.router_unset', 'cluster.activate', 'cluster.deactivate')
+         AND json_extract(params, '$.cluster_id') = ?1 LIMIT 1")?
         .bind(id).scalar::<i64>().await?.is_some())
 }

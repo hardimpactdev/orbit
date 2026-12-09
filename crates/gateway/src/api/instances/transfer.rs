@@ -71,8 +71,8 @@ async fn start(
             .iter()
             .any(|route| route.publication == "private" && route.status == "active")
         {
-            crate::api::routes::guard_private_routing(&state, &i.node).await?;
-            crate::api::routes::guard_private_routing(&state, &body.node).await?;
+            crate::api::routes::guard_private_routing(&i.node).await?;
+            crate::api::routes::guard_private_routing(&body.node).await?;
         }
         app_dev(&state, &i.node, "source").await?;
         app_dev(&state, &body.node, "destination").await?;
