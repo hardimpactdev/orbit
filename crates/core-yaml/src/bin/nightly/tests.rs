@@ -3,7 +3,8 @@ use orbit_core_yaml::SOURCE;
 
 #[derive(Default)]
 struct Fake {
-    updates: Vec<(&'static str, &'static str)>,
+    updates: Vec<(&'static str, String)>,
+    rust_failure: bool,
     events: Vec<String>,
     fail: Option<Proof>,
     omit: Option<Proof>,
@@ -20,7 +21,7 @@ impl Backend for Fake {
             .find(|(package, _)| *package == name)
             .map(|(_, version)| {
                 let mut candidate = pin.clone();
-                candidate.version = Some((*version).to_owned());
+                candidate.version = Some(version.clone());
                 candidate
             }))
     }
@@ -29,7 +30,7 @@ impl Backend for Fake {
         self.events.push("publish".into());
         for (name, version) in &self.updates {
             ensure!(
-                recipe.packages[*name].version.as_deref() == Some(*version),
+                recipe.packages[*name].version.as_deref() == Some(version.as_str()),
                 "wrong candidate version"
             );
         }
@@ -56,6 +57,13 @@ impl Backend for Fake {
         })
     }
 
+    fn verify_rust(&mut self, commit: &str) -> Result<()> {
+        ensure!(commit == "candidate", "wrong Rust verification commit");
+        self.events.push("verify Rust".into());
+        ensure!(!self.rust_failure, "workspace test failed");
+        Ok(())
+    }
+
     fn open_pr(&mut self, report: &str, outcome: Outcome) -> Result<String> {
         self.report = report.into();
         self.events.push(format!("open {outcome:?}"));
@@ -73,9 +81,9 @@ impl Backend for Fake {
 fn up_to_date_older_and_prerelease_candidates_exit_cleanly() {
     let mut fake = Fake {
         updates: vec![
-            ("caddy", "2.11.7"),
-            ("node", "23.1.0"),
-            ("vp", "1.5.0-rc.1"),
+            ("caddy", current("caddy").to_string()),
+            ("node", "0.0.0".into()),
+            ("vp", format!("{}-rc.1", next_patch("vp"))),
         ],
         ..Fake::default()
     };
@@ -88,14 +96,19 @@ fn up_to_date_older_and_prerelease_candidates_exit_cleanly() {
 #[test]
 fn changed_pins_select_exact_union_and_green_merges() {
     let mut fake = Fake {
-        updates: vec![("caddy", "2.11.8"), ("node", "24.23.0"), ("vp", "1.5.0")],
+        updates: ["caddy", "node", "vp"]
+            .map(|name| (name, next_patch(name)))
+            .into(),
         ..Fake::default()
     };
     assert_eq!(
         run(&mut Recipe::parse(SOURCE).unwrap(), &mut fake).unwrap(),
         Some(Outcome::Passed)
     );
-    assert_eq!(fake.events, ["publish", "prove", "open Passed", "merge"]);
+    assert_eq!(
+        fake.events,
+        ["publish", "prove", "verify Rust", "open Passed", "merge"]
+    );
     assert_eq!(
         fake.proofs,
         BTreeSet::from([
@@ -106,13 +119,16 @@ fn changed_pins_select_exact_union_and_green_merges() {
             Proof::JsDeploy,
         ])
     );
-    assert!(fake.report.contains("2.11.7 → 2.11.8"));
+    assert!(
+        fake.report
+            .contains(&format!("{} → {}", current("caddy"), next_patch("caddy")))
+    );
 }
 
 #[test]
 fn failed_proof_opens_draft_with_log() {
     let mut fake = Fake {
-        updates: vec![("composer", "2.10.0")],
+        updates: vec![("composer", next_patch("composer"))],
         fail: Some(Proof::PhpRuntime),
         ..Fake::default()
     };
@@ -129,7 +145,7 @@ fn failed_proof_opens_draft_with_log() {
 fn incomplete_or_stale_receipt_cannot_merge() {
     for stale_sha in [false, true] {
         let mut fake = Fake {
-            updates: vec![("composer", "2.10.0")],
+            updates: vec![("composer", next_patch("composer"))],
             stale_sha,
             omit: (!stale_sha).then_some(Proof::Doctor),
             ..Fake::default()
@@ -144,15 +160,17 @@ fn incomplete_or_stale_receipt_cannot_merge() {
 
 #[test]
 fn candidate_rewrite_changes_only_the_selected_package_pin() {
-    let source = format!("# Preserve recipe comments.\n{SOURCE}");
-    let mut recipe = Recipe::parse(&source).unwrap();
+    let source = SOURCE;
+    let mut recipe = Recipe::parse(source).unwrap();
     let pin = recipe.packages.get_mut("caddy").unwrap();
-    pin.version = Some("2.11.8".to_owned());
+    let old = current("caddy").to_string();
+    let new = next_patch("caddy");
+    pin.version = Some(new.clone());
     let artifact = pin.artifacts.get_mut("CADDY_DEB").unwrap();
-    artifact.url = artifact.url.replace("2.11.7", "2.11.8");
+    artifact.url = artifact.url.replace(&old, &new);
     artifact.sha256 = "a".repeat(64);
 
-    let result = github::update_yaml(&source, &recipe).unwrap();
+    let result = github::update_yaml(source, &recipe).unwrap();
     assert_eq!(Recipe::parse(&result).unwrap(), recipe);
     let unchanged = |text: &str| {
         text.lines()
@@ -160,6 +178,51 @@ fn candidate_rewrite_changes_only_the_selected_package_pin() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    assert_eq!(unchanged(&result), unchanged(&source));
-    assert!(result.starts_with("# Preserve recipe comments."));
+    assert_eq!(unchanged(&result), unchanged(source));
+    let comments = |text: &str| {
+        text.lines()
+            .filter(|line| line.trim_start().starts_with('#'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(comments(&result), comments(source));
+}
+
+fn current(name: &str) -> Version {
+    Recipe::parse(SOURCE).unwrap().packages[name]
+        .version
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn next_patch(name: &str) -> String {
+    let current = current(name);
+    Version::new(current.major, current.minor, current.patch + 1).to_string()
+}
+
+#[test]
+fn rust_failure_after_green_proofs_opens_draft_without_merging() {
+    let mut fake = Fake {
+        updates: vec![("composer", next_patch("composer"))],
+        rust_failure: true,
+        ..Fake::default()
+    };
+    assert_eq!(
+        run(&mut Recipe::parse(SOURCE).unwrap(), &mut fake).unwrap(),
+        Some(Outcome::Failed)
+    );
+    assert_eq!(
+        fake.events,
+        ["publish", "prove", "verify Rust", "open Failed"]
+    );
+    assert!(fake.report.contains("workspace test failed"));
+}
+
+#[test]
+fn pre_one_releases_allow_patch_bumps_only() {
+    let current = Version::new(0, 7, 2);
+    assert!(releases::allowed_upgrade(&current, &Version::new(0, 7, 3)));
+    assert!(!releases::allowed_upgrade(&current, &Version::new(0, 8, 0)));
 }

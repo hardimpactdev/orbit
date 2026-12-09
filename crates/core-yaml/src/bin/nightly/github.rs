@@ -18,6 +18,54 @@ pub(super) struct Workflow {
     source: String,
     repository: String,
     branch: String,
+    draft: Option<OpenPull>,
+}
+
+const BRANCH_PREFIX: &str = "bot/core-yaml-";
+
+#[derive(Debug, Deserialize)]
+struct OpenPull {
+    #[serde(rename = "draft")]
+    is_draft: bool,
+    number: u64,
+    html_url: String,
+    head: Head,
+}
+
+#[derive(Debug, Deserialize)]
+struct Head {
+    #[serde(rename = "ref")]
+    branch: String,
+    sha: String,
+    repo: Option<Repository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Repository {
+    full_name: String,
+}
+
+fn latest_draft(pages: Vec<Vec<OpenPull>>, repository: &str) -> Option<OpenPull> {
+    pages
+        .into_iter()
+        .flatten()
+        .filter(|pr| {
+            pr.is_draft
+                && pr
+                    .head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|repo| repo.full_name == repository)
+                && pr
+                    .head
+                    .branch
+                    .strip_prefix(BRANCH_PREFIX)
+                    .and_then(|suffix| suffix.split_once('-'))
+                    .is_some_and(|(run, attempt)| {
+                        run.parse::<u64>().is_ok() && attempt.parse::<u64>().is_ok()
+                    })
+        })
+        .max_by_key(|pr| pr.number)
 }
 
 #[derive(Deserialize)]
@@ -38,9 +86,37 @@ impl Workflow {
         Ok(Self {
             source,
             repository,
-            branch: format!("bot/core-yaml-{run_id}-{attempt}"),
+            branch: format!("{BRANCH_PREFIX}{run_id}-{attempt}"),
+            draft: None,
         })
     }
+
+    fn find_draft(&self) -> Result<Option<OpenPull>> {
+        let json = output(
+            Command::new("gh").args([
+                "api",
+                "--paginate",
+                "--slurp",
+                &format!(
+                    "repos/{}/pulls?state=open&base=main&per_page=100",
+                    self.repository
+                ),
+            ]),
+            "look up nightly draft pull requests",
+        )?;
+        Ok(latest_draft(serde_json::from_str(&json)?, &self.repository))
+    }
+}
+
+fn authenticated_git() -> Command {
+    let mut command = Command::new("git");
+    command.args([
+        "-c",
+        "credential.helper=",
+        "-c",
+        "credential.helper=!gh auth git-credential",
+    ]);
+    command
 }
 
 pub(super) fn output(command: &mut Command, operation: &str) -> Result<String> {
@@ -68,7 +144,7 @@ impl Backend for Workflow {
             "read base commit",
         )?;
         output(
-            Command::new("git").args(["fetch", "origin", "main"]),
+            authenticated_git().args(["fetch", "origin", "main"]),
             "fetch main",
         )?;
         let main = output(
@@ -76,9 +152,13 @@ impl Backend for Workflow {
             "read main",
         )?;
         ensure!(base == main, "main moved while checking releases");
+        self.draft = self.find_draft()?;
+        if let Some(draft) = &self.draft {
+            self.branch.clone_from(&draft.head.branch);
+        }
         output(
-            Command::new("git").args(["switch", "-c", &self.branch]),
-            "create upgrade branch",
+            Command::new("git").args(["switch", "--detach", &base]),
+            "check out candidate base",
         )?;
         fs::write(RECIPE, updated)?;
         output(
@@ -99,12 +179,17 @@ impl Backend for Workflow {
             Command::new("git").args(["rev-parse", "HEAD"]),
             "read candidate commit",
         )?;
+        let remote_ref = format!("refs/heads/{}", self.branch);
+        let mut push = authenticated_git();
+        push.arg("push");
+        if let Some(draft) = &self.draft {
+            push.arg(format!(
+                "--force-with-lease={remote_ref}:{}",
+                draft.head.sha
+            ));
+        }
         output(
-            Command::new("git").args([
-                "push",
-                "origin",
-                &format!("{head}:refs/heads/{}", self.branch),
-            ]),
+            push.args(["origin", &format!("{head}:{remote_ref}")]),
             "publish candidate branch",
         )?;
         Ok(head)
@@ -143,9 +228,59 @@ impl Backend for Workflow {
         serde_json::from_slice(&receipt.stdout).context("invalid Orbit task proof receipt")
     }
 
+    fn verify_rust(&mut self, commit: &str) -> Result<()> {
+        let head = output(
+            Command::new("git").args(["rev-parse", "HEAD"]),
+            "read Rust verification commit",
+        )?;
+        ensure!(
+            head == commit,
+            "Rust verification checkout differs from the proof commit"
+        );
+        for args in [
+            &["test", "--locked", "--workspace", "--all-features"][..],
+            &[
+                "clippy",
+                "--locked",
+                "--workspace",
+                "--all-features",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ] {
+            let status = Command::new("cargo")
+                .args(args)
+                .env_remove("GH_TOKEN")
+                .env_remove("GITHUB_TOKEN")
+                .stdin(Stdio::null())
+                .status()
+                .with_context(|| format!("start cargo {}", args[0]))?;
+            ensure!(status.success(), "cargo {} exited with {status}", args[0]);
+        }
+        Ok(())
+    }
+
     fn open_pr(&mut self, report: &str, outcome: Outcome) -> Result<String> {
         let mut body = tempfile::NamedTempFile::new()?;
         body.write_all(report.as_bytes())?;
+        if let Some(draft) = &self.draft {
+            output(
+                Command::new("gh")
+                    .args(["pr", "edit", &draft.html_url, "--body-file"])
+                    .arg(body.path()),
+                "update existing nightly draft",
+            )?;
+            if outcome == Outcome::Passed {
+                output(
+                    Command::new("gh").args(["pr", "ready", &draft.html_url]),
+                    "mark verified nightly draft ready",
+                )?;
+            }
+            writeln!(io::stdout(), "{}", draft.html_url)?;
+            return Ok(draft.html_url.clone());
+        }
         let mut cmd = Command::new("gh");
         cmd.args([
             "pr",
@@ -241,4 +376,41 @@ pub(super) fn update_yaml(source: &str, updated: &Recipe) -> Result<String> {
         "could not rewrite only the changed pins"
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{OpenPull, latest_draft};
+
+    #[test]
+    fn repeat_failure_reuses_open_nightly_draft_and_updated_head() {
+        let repository = "hardimpactdev/orbit";
+        for sha in ["first-failure", "second-failure"] {
+            let pull = |number, draft, branch, repo| {
+                json!({
+                    "draft": draft,
+                    "number": number,
+                    "html_url": format!("https://github.com/{repository}/pull/{number}"),
+                    "head": {"ref": branch, "sha": sha, "repo": {"full_name": repo}}
+                })
+            };
+            let pages = json!([
+                [
+                    pull(7, true, "bot/core-yaml-100-1", repository),
+                    pull(9, false, "bot/core-yaml-200-1", repository),
+                ],
+                [
+                    pull(10, true, "bot/core-yaml-300-1", "fork/orbit"),
+                    pull(11, true, "bot/core-yaml-manual", repository),
+                ],
+            ]);
+            let pages: Vec<Vec<OpenPull>> = serde_json::from_value(pages).unwrap();
+            let existing = latest_draft(pages, repository).unwrap();
+            assert_eq!(existing.number, 7);
+            assert_eq!(existing.head.branch, "bot/core-yaml-100-1");
+            assert_eq!(existing.head.sha, sha);
+        }
+    }
 }

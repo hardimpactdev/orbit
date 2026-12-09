@@ -79,6 +79,7 @@ trait Backend {
     fn newer(&mut self, name: &str, pin: &Package) -> Result<Option<Package>>;
     fn publish(&mut self, recipe: &Recipe) -> Result<String>;
     fn prove(&mut self, commit: &str, proofs: &BTreeSet<Proof>) -> Result<ProofReceipt>;
+    fn verify_rust(&mut self, commit: &str) -> Result<()>;
     fn open_pr(&mut self, report: &str, outcome: Outcome) -> Result<String>;
     fn merge(&mut self, pr: &str, commit: &str) -> Result<()>;
 }
@@ -101,7 +102,7 @@ fn select(recipe: &mut Recipe, backend: &mut impl Backend) -> Result<Vec<Change>
         };
         let old = version(pin.version.as_deref())?;
         let new = version(candidate.version.as_deref())?;
-        if new <= old || !new.pre.is_empty() {
+        if !releases::allowed_upgrade(&old, &new) {
             continue;
         }
         ensure!(
@@ -164,7 +165,19 @@ fn run(recipe: &mut Recipe, backend: &mut impl Backend) -> Result<Option<Outcome
                 }
             }
             if receipt.results.iter().all(|result| result.passed) {
-                Outcome::Passed
+                match backend.verify_rust(&commit) {
+                    Ok(()) => {
+                        writeln!(report, "\nWorkspace Rust tests and Clippy passed.")?;
+                        Outcome::Passed
+                    }
+                    Err(error) => {
+                        writeln!(
+                            report,
+                            "\nWorkspace Rust verification failed: {error:#}. See the workflow logs."
+                        )?;
+                        Outcome::Failed
+                    }
+                }
             } else {
                 Outcome::Failed
             }

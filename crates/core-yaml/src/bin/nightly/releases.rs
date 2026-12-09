@@ -70,6 +70,13 @@ fn download_pin(url: String, checksum: &str) -> Result<Artifact> {
     })
 }
 
+pub(super) fn allowed_upgrade(current: &Version, version: &Version) -> bool {
+    version > current
+        && version.pre.is_empty()
+        && version.major == current.major
+        && (version.major != 0 || version.minor == current.minor)
+}
+
 fn github_release(
     repository: &str,
     prefix: &str,
@@ -88,9 +95,7 @@ fn github_release(
             let version = Version::parse(release.tag_name.strip_prefix(prefix)?).ok()?;
             Some((version, release))
         })
-        .filter(|(version, _)| {
-            version.major == current.major && version > current && version.pre.is_empty()
-        })
+        .filter(|(version, _)| allowed_upgrade(current, version))
         .max_by(|(left, _), (right, _)| left.cmp(right))
     else {
         return Ok(None);
@@ -119,9 +124,7 @@ fn node_release(current: &Version) -> Result<Option<(Version, Artifact)>> {
         .into_iter()
         .filter(|release| release.lts.is_string())
         .filter_map(|release| Version::parse(release.version.strip_prefix('v')?).ok())
-        .filter(|version| {
-            version.major == current.major && version > current && version.pre.is_empty()
-        })
+        .filter(|version| allowed_upgrade(current, version))
         .max()
     else {
         return Ok(None);
@@ -147,9 +150,7 @@ fn composer_release(current: &Version) -> Result<Option<(Version, Artifact)>> {
         .context("missing Composer stable channel")?
         .into_iter()
         .filter_map(|release| Some((Version::parse(&release.version).ok()?, release)))
-        .filter(|(version, _)| {
-            version.major == current.major && version > current && version.pre.is_empty()
-        })
+        .filter(|(version, _)| allowed_upgrade(current, version))
         .max_by(|(left, _), (right, _)| left.cmp(right))
     else {
         return Ok(None);

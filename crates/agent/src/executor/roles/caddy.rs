@@ -490,19 +490,17 @@ mod tests {
             })
             .expect("unit file");
         assert!(unit.contains("User=orbit-caddy"));
-        assert!(unit.contains(
-            "ExecStart=/opt/orbit/caddy/2.11.7/caddy run --resume --config /etc/orbit/caddy/caddy.json\n"
-        ));
+        let binary = format!("/opt/orbit/caddy/{}/caddy", pins::CADDY_VERSION);
+        assert!(unit.contains(&format!(
+            "ExecStart={binary} run --resume --config /etc/orbit/caddy/caddy.json\n"
+        )));
         // Caddy's environment holds a role's tokens: it is never printed. Changes go through the admin socket.
         assert!(!unit.contains("--environ"));
         assert!(!unit.contains("ExecReload"));
         assert!(!unit.contains("EnvironmentFile"));
         assert!(steps.contains(&Step::Service {
             unit: "orbit-caddy.service".into(),
-            restart_when: vec![
-                "/opt/orbit/caddy/2.11.7/caddy".into(),
-                "/etc/systemd/system/orbit-caddy.service".into()
-            ],
+            restart_when: vec![binary, "/etc/systemd/system/orbit-caddy.service".into()],
             reload_when: vec![],
         }));
         // Once Caddy runs, the agent loads the node's whole configuration.
