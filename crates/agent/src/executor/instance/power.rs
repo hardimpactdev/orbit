@@ -274,7 +274,20 @@ pub(in crate::executor) fn wake_live(
     live: &super::Live,
     ready: Option<Duration>,
 ) -> Result<orbit_power::WakeReceipt, String> {
+    wake_live_with_ready(ctx, instance_id, live, ready, None)
+}
+
+fn wake_live_with_ready(
+    ctx: &Context,
+    instance_id: u64,
+    live: &super::Live,
+    ready: Option<Duration>,
+    mut on_ready: Option<&mut dyn FnMut()>,
+) -> Result<orbit_power::WakeReceipt, String> {
     let receipt = resume_release(&ctx.roles, &live.name, WebProbe::Required, ready)?;
+    if let Some(cb) = on_ready.as_deref_mut() {
+        cb();
+    }
     swap(&ctx.roles, instance_id, false)?;
     Ok(receipt)
 }
@@ -476,6 +489,15 @@ fn wake_container(
     instance_id: u64,
     wake: Wake<'_>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
+    wake_container_with_ready(ctx, instance_id, wake, None)
+}
+
+fn wake_container_with_ready(
+    ctx: &Context,
+    instance_id: u64,
+    wake: Wake<'_>,
+    mut on_ready: Option<&mut dyn FnMut()>,
+) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
     let project = project(&ctx.roles);
@@ -531,9 +553,6 @@ fn wake_container(
             },
         );
         let woke = woke.and_then(|(how, receipt)| {
-            if how == "resumed" {
-                super::rebind::sync_running_model_env(ctx, &project, &name)?;
-            }
             if env.is_some() || websocket_env.is_some() {
                 wait_systemd(&project, &name)?;
             }
@@ -550,14 +569,22 @@ fn wake_container(
             Ok((how, receipt))
         });
         match woke {
-            Ok(woke) => {
+            Ok((how, receipt)) => {
                 if env.is_some() {
                     pending::drop_kept(&ctx.roles, instance_id)?;
+                }
+                // Release held visits immediately once the container is awake and web-ready; keep the power and
+                // instance locks while swapping Caddy back and reconciling background config so no sleep can interleave.
+                if let Some(cb) = on_ready.as_deref_mut() {
+                    cb();
                 }
                 if wake.visitors == Visitors::Release {
                     swap(&ctx.roles, instance_id, false)?;
                 }
-                Ok(woke)
+                if how == "resumed" {
+                    super::rebind::sync_running_model_env(ctx, &project, &name)?;
+                }
+                Ok((how, receipt))
             }
             Err(error) => {
                 // The container got a newer file than the one it holds only if the write ran; keep it for the next wake.
@@ -704,24 +731,40 @@ fn wake_selected(
     production: bool,
     wake: Wake<'_>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
+    wake_selected_with_ready(ctx, instance_id, production, wake, None)
+}
+
+fn wake_selected_with_ready(
+    ctx: &Context,
+    instance_id: u64,
+    production: bool,
+    wake: Wake<'_>,
+    on_ready: Option<&mut dyn FnMut()>,
+) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     if production {
         let live = super::live(ctx, instance_id)
             .map_err(|error| error.to_string())?
             .ok_or("instance has no live release")?;
-        return wake_live(ctx, instance_id, &live, wake.ready).map(|receipt| ("resumed", receipt));
+        return wake_live_with_ready(ctx, instance_id, &live, wake.ready, on_ready)
+            .map(|receipt| ("resumed", receipt));
     }
-    wake_container(ctx, instance_id, wake)
+    wake_container_with_ready(ctx, instance_id, wake, on_ready)
 }
 
 /// The agent's own wake on a visit to `wake.sock`, under Instance `instance_id`'s order hold, so it never runs beside an
-/// order of the Instance. Answers whether it woke the Instance: an Instance whose sites no longer point at
-/// `wake.sock` (another wake, or a transfer, came first) is left as it is.
-pub fn wake_on_visit(
+/// order of the Instance. Calls `on_ready` with the container's `host:port` upstream as soon as the container is awake
+/// and web-ready (before swapping Caddy back and reconciling background config). The returned guard `G` stays alive
+/// until post-wake cleanup finishes and drops before `instance_lock` is released, so callers can serve concurrent visits
+/// directly without racing a subsequent sleep. Answers whether it woke the Instance.
+pub fn wake_on_visit<G>(
     ctx: &Context,
     instance_id: u64,
+    on_ready: impl FnOnce(String) -> G,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
     let mut order = crate::executor::instance_lock::hold(instance_id);
-    let (sleeping, address, production) = caddy::block_on(async {
+    // Declared after `order` so `G` always drops before `instance_lock` is released.
+    let mut _ready_guard: Option<G> = None;
+    let (sleeping, address, upstream, production) = caddy::block_on(async {
         let held = crate::executor::roles::caddy::node(&ctx.roles)
             .hold()
             .await?;
@@ -731,9 +774,20 @@ pub fn wake_on_visit(
             .values()
             .find_map(|site| site.dev_address(instance_id))
             .map(str::to_owned);
+        let upstream = if let Some(live) = state.releases.get(&instance_id) {
+            Some(live.address.clone())
+        } else {
+            state
+                .sites
+                .values()
+                .filter(|s| s.instance() == Some(instance_id))
+                .find_map(|s| s.upstream.as_deref().and_then(|u| Dial::from_url(u).ok()))
+                .map(|dial| dial.address)
+        };
         Ok::<_, String>((
             state.sleeping.contains_key(&instance_id),
             address,
+            upstream,
             state.releases.contains_key(&instance_id),
         ))
     })??;
@@ -741,7 +795,11 @@ pub fn wake_on_visit(
         // HTTP activity comes from Caddy. Calendar wakes add no activity of their own.
         order.preserve_activity();
     }
+    let upstream = upstream.ok_or_else(|| {
+        format!("instance.not_routed: Instance {instance_id} has no site on this node")
+    })?;
     if !sleeping {
+        _ready_guard = Some(on_ready(upstream));
         return Ok(None);
     }
     let wake = Wake {
@@ -749,11 +807,19 @@ pub fn wake_on_visit(
         pin: address.as_deref(),
         ..Wake::headless(Visitors::Release)
     };
-    let (how, receipt) = wake_selected(ctx, instance_id, production, wake)?;
+    let mut ready_cb = Some((on_ready, upstream));
+    let mut fire_ready = || {
+        if let Some((cb, addr)) = ready_cb.take() {
+            _ready_guard = Some(cb(addr));
+        }
+    };
+    let (how, receipt) =
+        wake_selected_with_ready(ctx, instance_id, production, wake, Some(&mut fire_ready))?;
     tracing::info!(
         instance = instance_id,
         wake = how,
         restore = %receipt.restore,
+        restore_us = receipt.restore_us,
         total_us = receipt.total_us,
         "woke a sleeping Instance on a visit"
     );
