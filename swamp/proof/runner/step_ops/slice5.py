@@ -311,11 +311,21 @@ def bad_agent_pins(run, _args):
     node = 'app-dev'
     directory = start_tls_fixture(
         run, node, 'agent-download', 28444,
-        "openssl req -x509 -newkey rsa:2048 -noenc -subj /CN=Slice5-agent-fixture "
-        "-addext subjectAltName=IP:127.0.0.1 -days 1 -keyout server.key -out server.crt && "
-        "install -m 0644 server.crt /usr/local/share/ca-certificates/slice5-agent-fixture.crt && "
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc "
+        "-subj /CN=Slice5-agent-fixture -addext basicConstraints=critical,CA:TRUE "
+        "-addext keyUsage=critical,keyCertSign -days 1 -keyout ca.key -out ca.crt && "
+        "openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc "
+        "-subj /CN=localhost -addext subjectAltName=IP:127.0.0.1 "
+        "-addext extendedKeyUsage=serverAuth -keyout server.key -out server.csr && "
+        "openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -set_serial 1 "
+        "-days 1 -copy_extensions copy -out server.crt && "
+        "install -m 0644 ca.crt /usr/local/share/ca-certificates/slice5-agent-fixture.crt && "
         "update-ca-certificates >/dev/null && cp /bin/false orbit-agent && tar czf agent.tar.gz orbit-agent",
     )
+    ready = run.fleet.sh(node, "curl --fail --silent --noproxy '*' https://127.0.0.1:28444/agent.tar.gz -o /dev/null"
+                              " && systemctl restart orbit-agent.service")
+    if ready.returncode:
+        return ['the agent TLS fixture did not serve its artifact from a trusted local certificate']
     digest = run.fleet.sh(node, f'sha256sum {directory}/agent.tar.gz')
     if digest.returncode:
         return ['could not hash the candidate agent archive']
