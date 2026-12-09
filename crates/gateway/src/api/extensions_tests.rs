@@ -158,7 +158,17 @@ async fn project_documents_routes_tools_and_destroy_share_the_tree(app: Applicat
     assert_eq!(code(&disabled), "extension.disabled");
     assert_eq!(switch(&s, "documents", "enable").await.0, StatusCode::OK);
     let listed = tool_names(&s).await;
-    for verb in ["create", "list", "show", "read", "download", "update"] {
+    for verb in [
+        "create",
+        "list",
+        "show",
+        "read",
+        "download",
+        "update",
+        "write",
+        "version-list",
+        "restore-version",
+    ] {
         assert!(listed.contains(&format!("project-document-{verb}")));
     }
 
@@ -198,7 +208,7 @@ async fn project_documents_routes_tools_and_destroy_share_the_tree(app: Applicat
     .await;
     assert!(!error, "{mcp}");
     assert_eq!(mcp, body);
-    for verb in ["read", "download"] {
+    for verb in ["read", "download", "version-list"] {
         let (body, error) = tool(
             &s,
             &format!("project-document-{verb}"),
@@ -246,6 +256,92 @@ async fn project_documents_routes_tools_and_destroy_share_the_tree(app: Applicat
     assert_eq!(switch(&s, "documents", "enable").await.0, StatusCode::OK);
     let (status, missing) = call(&s, Method::GET, &entry_path, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn project_documents_version_routes_share_http_and_mcp_preconditions(app: Application) {
+    const ENTRY: &str = "/api/v1/projects/library/documents/1";
+    let s = state(&app).await;
+    assert_eq!(switch(&s, "documents", "enable").await.0, StatusCode::OK);
+    let (status, project) = call(
+        &s,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"slug":"library", "type":"generic"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let db = laravel::db::default_connection().unwrap();
+    db.transaction(async |tx| {
+        tx.query(
+            "INSERT INTO project_document_entries
+                  (id, project_id, kind, name, revision, current_version_id, created_at, updated_at)
+                  VALUES (1, ?1, 'file', 'notes.txt', 2, 20, 't', 't')",
+        )
+        .bind(project["data"]["id"].as_i64().unwrap())
+        .insert()
+        .await?;
+        tx.query(
+            "INSERT INTO project_document_versions
+                  (id, entry_id, number, media_type, size_bytes, sha256, storage_key, created_at)
+                  VALUES (10, 1, 1, 'text/plain', 0, 'old', 'old-key', 't'),
+                         (20, 1, 2, 'text/plain', 0, ?1, 'current-key', 't')",
+        )
+        .bind("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        .insert()
+        .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let history_path = format!("{ENTRY}/versions");
+    let (status, history) = call(&s, Method::GET, &history_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["data"][0]["id"], 20);
+    assert_eq!(history["data"][1]["id"], 10);
+    let (mcp, error) = tool(
+        &s,
+        "project-document-version-list",
+        json!({"project":"library", "entry":1}),
+    )
+    .await;
+    assert!(!error, "{mcp}");
+    assert_eq!(mcp, history);
+
+    let content_path = format!("{ENTRY}/content");
+    let send = |etag: &'static str| {
+        s.app
+            .request(Method::PUT, &content_path)
+            .header("if-match", etag)
+            .json(json!({"content_text":""}))
+    };
+    let stale = send("\"10\"").await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale: Value = serde_json::from_str(&stale.text()).unwrap();
+    assert_eq!(code(&stale), "project_documents.version_conflict");
+    let current = send("\"20\"").await;
+    assert_eq!(current.status(), StatusCode::OK, "{}", current.text());
+    assert_eq!(current.header("etag"), Some("\"20\""));
+    let (mcp, error) = tool(
+        &s,
+        "project-document-write",
+        json!({"project":"library", "entry":1, "expected_version":10, "content_text":"draft"}),
+    )
+    .await;
+    assert!(error, "{mcp}");
+    assert_eq!(mcp["status"], 409);
+    assert_eq!(mcp["error"], stale["error"]);
+
+    let (mcp, error) = tool(
+        &s,
+        "project-document-restore-version",
+        json!({"project":"library", "entry":1, "expected_revision":1, "version_id":10}),
+    )
+    .await;
+    assert!(error, "{mcp}");
+    assert_eq!(mcp["status"], 409);
+    assert_eq!(code(&mcp), "project_documents.revision_conflict");
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]

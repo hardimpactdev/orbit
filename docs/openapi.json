@@ -13129,6 +13129,14 @@
                   }
                 }
               }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong document version ETag containing the version ID in double quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
             }
           },
           "403": {
@@ -13148,6 +13156,117 @@
           },
           "502": {
             "description": "The stored document body is missing or corrupt."
+          },
+          "503": {
+            "description": "Private document storage is unavailable."
+          }
+        }
+      },
+      "put": {
+        "operationId": "project-document-write",
+        "summary": "Write Project Document content",
+        "description": "Writes an immutable version and advances the entry revision. Identical bytes and media type keep the current version. A stale precondition returns project_documents.version_conflict with the current version ID.",
+        "tags": [
+          "Extensions"
+        ],
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Supply the strong ETag from read or download, or send expected_version in the body. If both are supplied, they must match."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Current version ID from current_version.id or version.id. Required for MCP and for HTTP requests without If-Match."
+                  },
+                  "content_text": {
+                    "type": "string",
+                    "description": "Up to 1 MiB of editable UTF-8 text."
+                  },
+                  "content_base64": {
+                    "type": "string",
+                    "contentEncoding": "base64",
+                    "description": "Up to 10 MiB of decoded content."
+                  },
+                  "media_type": {
+                    "type": "string",
+                    "maxLength": 127,
+                    "description": "Lowercase media type without parameters. Defaults to the current media type."
+                  }
+                },
+                "oneOf": [
+                  {
+                    "required": [
+                      "content_text"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "content_base64"
+                    ]
+                  }
+                ],
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The entry with its current version.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectDocumentEntry"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong document version ETag containing the version ID in double quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "413": {
+            "description": "Document content or the request body exceeds its size limit."
+          },
+          "502": {
+            "description": "Private document storage rejected the request or the stored body failed verification."
           },
           "503": {
             "description": "Private document storage is unavailable."
@@ -13248,6 +13367,12 @@
                   "type": "string"
                 },
                 "description": "Accept"
+              },
+              "ETag": {
+                "description": "Strong document version ETag containing the version ID in double quotes.",
+                "schema": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -13268,6 +13393,202 @@
           },
           "502": {
             "description": "The stored document body is missing or corrupt."
+          },
+          "503": {
+            "description": "Private document storage is unavailable."
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/documents/{entry}/versions": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectSlug"
+        },
+        {
+          "name": "entry",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Entry ID within the Project."
+        }
+      ],
+      "get": {
+        "operationId": "project-document-version-list",
+        "summary": "List Project Document versions",
+        "description": "Returns version metadata ordered from newest to oldest by version number.",
+        "tags": [
+          "Extensions"
+        ],
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Continue from a cursor issued for this file."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of file versions.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ProjectDocumentVersion"
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "next_cursor"
+                      ],
+                      "properties": {
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/documents/{entry}/restore-version": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectSlug"
+        },
+        {
+          "name": "entry",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Entry ID within the Project."
+        }
+      ],
+      "post": {
+        "operationId": "project-document-restore-version",
+        "summary": "Restore a Project Document version",
+        "description": "Creates a new latest version with the selected version's bytes and media type. All prior versions stay in history. A stale entry revision returns project_documents.revision_conflict.",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version_id",
+                  "expected_revision"
+                ],
+                "properties": {
+                  "version_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "ID of the version to restore within this file."
+                  },
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Current entry revision."
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The entry with its current version.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectDocumentEntry"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong document version ETag containing the version ID in double quotes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "413": {
+            "description": "Document content or the request body exceeds its size limit."
+          },
+          "502": {
+            "description": "Private document storage rejected the request or the stored body failed verification."
           },
           "503": {
             "description": "Private document storage is unavailable."

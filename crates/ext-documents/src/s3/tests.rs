@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     io,
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -92,13 +93,13 @@ async fn sends_signed_get_put_and_delete_without_acl_or_path_normalization() {
         state.requests,
         ["PUT", "GET", "GET", "DELETE"].map(|method| (method.to_owned(), path.to_owned()))
     );
-    assert!(state.object.is_none());
+    assert!(state.objects.is_empty());
 }
 
 #[derive(Default)]
 pub(crate) struct MockState {
     pub(crate) requests: Vec<(String, String)>,
-    pub(crate) object: Option<(String, Bytes)>,
+    pub(crate) objects: HashMap<String, Bytes>,
     pub(crate) refuse_put: bool,
     pub(crate) refuse_delete: bool,
 }
@@ -226,7 +227,7 @@ async fn mock(State(state): State<Arc<Mutex<MockState>>>, request: Request) -> R
         .push((parts.method.to_string(), path.to_owned()));
     match parts.method {
         Method::PUT => {
-            state.object = Some((path.to_owned(), body));
+            assert!(state.objects.insert(path.to_owned(), body).is_none());
             if state.refuse_put {
                 (
                     StatusCode::BAD_GATEWAY,
@@ -238,20 +239,14 @@ async fn mock(State(state): State<Arc<Mutex<MockState>>>, request: Request) -> R
             }
         }
         Method::GET => {
-            if let Some((key, content)) = &state.object
-                && key == path
-            {
+            if let Some(content) = state.objects.get(path) {
                 return content.clone().into_response();
             }
             StatusCode::NOT_FOUND.into_response()
         }
         Method::DELETE if state.refuse_delete => StatusCode::FORBIDDEN.into_response(),
         Method::DELETE => {
-            assert_eq!(
-                state.object.as_ref().map(|(key, _)| key.as_str()),
-                Some(path)
-            );
-            state.object = None;
+            assert!(state.objects.remove(path).is_some());
             StatusCode::NO_CONTENT.into_response()
         }
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),

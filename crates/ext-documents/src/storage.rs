@@ -553,7 +553,7 @@ mod tests {
                 let failed_probe = &calls[calls.len() - 2..];
                 assert_eq!(failed_probe[0].0, "PUT");
                 assert_eq!(failed_probe[1], ("DELETE".to_owned(), failed_probe[0].1.clone()));
-                assert!(state.object.is_none());
+                assert!(state.objects.is_empty());
                 state.refuse_put = false;
                 state.refuse_delete = true;
             }

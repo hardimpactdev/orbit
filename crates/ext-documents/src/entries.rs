@@ -86,7 +86,7 @@ pub(super) struct Entry {
 #[derive(Serialize)]
 pub(super) struct Version {
     pub id: i64,
-    number: i64,
+    pub number: i64,
     pub media_type: String,
     pub size_bytes: usize,
     pub sha256: String,
@@ -146,12 +146,18 @@ pub(super) struct NewEntry {
     pub parent_id: Option<i64>,
 }
 
-pub(super) struct InitialVersion<'a> {
+pub(super) struct NewVersion<'a> {
     pub media_type: &'a str,
     pub size_bytes: usize,
     pub sha256: &'a str,
     pub storage_key: &'a str,
     pub author: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Precondition {
+    Version(i64),
+    Revision(i64),
 }
 
 // Keep the entry and its current version in one read. Paths are derived from parent links.
@@ -169,6 +175,50 @@ struct ParentView<'a> {
 }
 
 impl Entry {
+    pub(super) fn version(&self) -> HostResult<&Version> {
+        self.require_file()?;
+        self.current_version.as_ref().ok_or_else(not_found)
+    }
+
+    fn require_file(&self) -> HostResult<()> {
+        if self.kind != Kind::File {
+            return Err(Refusal::new(
+                422,
+                "project_documents.not_file",
+                "A folder has no content.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_content_change(&self, precondition: Precondition) -> HostResult<&Version> {
+        let current = self.version()?;
+        match precondition {
+            Precondition::Version(id) if current.id != id => {
+                return Err(Refusal::conflict(
+                    "project_documents.version_conflict",
+                    "Document content has changed.",
+                )
+                .with_details(json!({"entry_id": self.id, "current_version": current.id})));
+            }
+            Precondition::Revision(revision) => self.check_revision(revision)?,
+            Precondition::Version(_) => {}
+        }
+        active(self)?;
+        Ok(current)
+    }
+
+    fn check_revision(&self, expected: i64) -> HostResult<()> {
+        if self.revision != expected {
+            return Err(Refusal::conflict(
+                "project_documents.revision_conflict",
+                "Document has changed.",
+            )
+            .with_details(json!({"entry_id": self.id, "current_revision": self.revision})));
+        }
+        Ok(())
+    }
+
     fn from_row(row: &Row, project_id: i64, parent: ParentView<'_>) -> HostResult<Self> {
         let name: String = row.try_get(3).map_err(database_error)?;
         let archived_at: Option<String> = row.try_get(5).map_err(database_error)?;
@@ -247,13 +297,7 @@ pub(super) async fn version(
     entry: &mut Entry,
     version: Option<i64>,
 ) -> HostResult<Version> {
-    if entry.kind != Kind::File {
-        return Err(Refusal::new(
-            422,
-            "project_documents.not_file",
-            "A folder has no content.",
-        ));
-    }
+    entry.require_file()?;
     if let Some(version) = version {
         positive("version", version)?;
         let row = db.query("SELECT number, media_type, size_bytes, sha256, created_at, created_by_node, storage_key
@@ -266,15 +310,60 @@ pub(super) async fn version(
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct VersionPage {
+    cursor: Option<String>,
+    limit: Option<u16>,
+}
+
+pub(super) async fn versions(
+    db: &Connection,
+    entry: &Entry,
+    page: VersionPage,
+) -> HostResult<(Vec<Version>, Option<String>)> {
+    entry.require_file()?;
+    let limit = page_size(page.limit)?;
+    let before = page
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            let (id, number): (i64, i64) = decode_cursor(cursor)?;
+            if id != entry.id || number < 1 {
+                return Err(invalid_cursor());
+            }
+            Ok(number)
+        })
+        .transpose()?;
+    let rows = db
+        .query("SELECT id, number, media_type, size_bytes, sha256, created_at, created_by_node, storage_key
+                FROM project_document_versions WHERE entry_id = ?1 AND (?2 IS NULL OR number < ?2)
+                ORDER BY number DESC LIMIT ?3")
+        .bind(entry.id)
+        .bind(before)
+        .bind(i64::from(limit) + 1)
+        .select()
+        .await
+        .map_err(database_error)?;
+    let versions = rows
+        .iter()
+        .take(usize::from(limit))
+        .map(|row| Version::from_row(row, row.try_get(0).map_err(database_error)?, 1))
+        .collect::<HostResult<Vec<_>>>()?;
+    let next = if rows.len() > versions.len() {
+        let last = versions.last().ok_or_else(internal)?;
+        Some(encode_cursor((entry.id, last.number))?)
+    } else {
+        None
+    };
+    Ok((versions, next))
+}
+
 pub(super) async fn list(
     db: &Connection,
     project: i64,
     query: List,
 ) -> HostResult<(Vec<Entry>, Option<String>)> {
-    let limit = query.limit.unwrap_or(PAGE_SIZE);
-    if !(1..=100).contains(&limit) {
-        return Err(invalid("limit", "Use a page size from 1 to 100."));
-    }
+    let limit = page_size(query.limit)?;
     let parent = folder(db, project, query.parent_id).await?;
     let parent_view = parent
         .as_ref()
@@ -291,7 +380,13 @@ pub(super) async fn list(
     let marker = query
         .cursor
         .as_deref()
-        .map(|cursor| decode_cursor(cursor, &scope))
+        .map(|cursor| {
+            let (cursor_scope, position): (CursorScope, Position) = decode_cursor(cursor)?;
+            if cursor_scope != scope || position.id < 1 {
+                return Err(invalid_cursor());
+            }
+            Ok(position)
+        })
         .transpose()?;
     let rows = db
         .query(concat!(
@@ -333,25 +428,37 @@ pub(super) async fn list(
             name: last.name.clone(),
             id: last.id,
         };
-        Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&scope, marker)).map_err(|_| internal())?))
+        Some(encode_cursor((&scope, marker))?)
     } else {
         None
     };
     Ok((entries, cursor))
 }
 
-fn decode_cursor(cursor: &str, scope: &CursorScope) -> HostResult<Position> {
-    let error = || invalid("cursor", "Cursor is invalid for these filters.");
+fn page_size(limit: Option<u16>) -> HostResult<u16> {
+    let limit = limit.unwrap_or(PAGE_SIZE);
+    if !(1..=100).contains(&limit) {
+        return Err(invalid("limit", "Use a page size from 1 to 100."));
+    }
+    Ok(limit)
+}
+
+fn invalid_cursor() -> Refusal {
+    invalid("cursor", "Cursor is invalid for these filters.")
+}
+
+fn encode_cursor(value: impl Serialize) -> HostResult<String> {
+    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).map_err(|_| internal())?))
+}
+
+fn decode_cursor<T: serde::de::DeserializeOwned>(cursor: &str) -> HostResult<T> {
     if cursor.len() > 4096 {
-        return Err(error());
+        return Err(invalid_cursor());
     }
-    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| error())?;
-    let (cursor_scope, position): (CursorScope, Position) =
-        serde_json::from_slice(&bytes).map_err(|_| error())?;
-    if cursor_scope != *scope || position.id < 1 {
-        return Err(error());
-    }
-    Ok(position)
+    let bytes = URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|_| invalid_cursor())?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid_cursor())
 }
 
 pub(super) async fn transaction<T>(
@@ -384,7 +491,7 @@ pub(super) async fn insert(
     db: &Connection,
     project: i64,
     input: NewEntry,
-    version: Option<InitialVersion<'_>>,
+    version: Option<NewVersion<'_>>,
 ) -> HostResult<Entry> {
     check_create(db, project, &input).await?;
     let now = timestamp();
@@ -393,12 +500,7 @@ pub(super) async fn insert(
         .bind(project).bind(input.parent_id).bind(input.kind.as_str()).bind(input.name).bind(&now)
         .scalar::<i64>().await.map_err(database_error)?.ok_or_else(internal)?;
     if let Some(version) = version {
-        let size = i64::try_from(version.size_bytes).map_err(|_| internal())?;
-        let version_id = db.query("INSERT INTO project_document_versions
-              (entry_id, number, media_type, size_bytes, sha256, storage_key, created_by_node, created_at)
-              VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id")
-            .bind(id).bind(version.media_type).bind(size).bind(version.sha256).bind(version.storage_key)
-            .bind(version.author).bind(now).scalar::<i64>().await.map_err(database_error)?.ok_or_else(internal)?;
+        let version_id = insert_version(db, id, 1, version, &now).await?;
         db.query("UPDATE project_document_entries SET current_version_id = ?1 WHERE id = ?2")
             .bind(version_id)
             .bind(id)
@@ -407,6 +509,50 @@ pub(super) async fn insert(
             .map_err(database_error)?;
     }
     show(db, project, id).await
+}
+
+async fn insert_version(
+    db: &Connection,
+    entry: i64,
+    number: i64,
+    version: NewVersion<'_>,
+    now: &str,
+) -> HostResult<i64> {
+    let size = i64::try_from(version.size_bytes).map_err(|_| internal())?;
+    db.query("INSERT INTO project_document_versions
+              (entry_id, number, media_type, size_bytes, sha256, storage_key, created_by_node, created_at)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id")
+        .bind(entry).bind(number).bind(version.media_type).bind(size).bind(version.sha256)
+        .bind(version.storage_key).bind(version.author).bind(now)
+        .scalar::<i64>().await.map_err(database_error)?.ok_or_else(internal)
+}
+
+// Called in the publication transaction after S3 has accepted the new object.
+pub(super) async fn publish_content(
+    db: &Connection,
+    entry: &Entry,
+    precondition: Precondition,
+    version: Option<NewVersion<'_>>,
+) -> HostResult<Entry> {
+    let fresh = show(db, entry.project_id, entry.id).await?;
+    let current = fresh.check_content_change(precondition)?;
+    let Some(version) = version else {
+        return Ok(fresh);
+    };
+    let now = timestamp();
+    let number = current.number.checked_add(1).ok_or_else(internal)?;
+    let version = insert_version(db, entry.id, number, version, &now).await?;
+    db.query(
+        "UPDATE project_document_entries SET current_version_id = ?1, revision = revision + 1,
+              updated_at = ?2 WHERE id = ?3",
+    )
+    .bind(version)
+    .bind(now)
+    .bind(entry.id)
+    .update()
+    .await
+    .map_err(database_error)?;
+    show(db, entry.project_id, entry.id).await
 }
 
 pub(super) async fn update(
@@ -420,13 +566,7 @@ pub(super) async fn update(
         return Err(invalid("entry", "Supply name or parent_id."));
     }
     let entry = show(db, project, id).await?;
-    if entry.revision != changes.expected_revision {
-        return Err(Refusal::conflict(
-            "project_documents.revision_conflict",
-            "Document has changed.",
-        )
-        .with_details(json!({"entry_id": id, "current_revision": entry.revision})));
-    }
+    entry.check_revision(changes.expected_revision)?;
     active(&entry)?;
     let name = changes
         .name

@@ -7,7 +7,7 @@ use axum::{
         Path, Query, Request,
         rejection::{PathRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse as _, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -22,7 +22,8 @@ use uuid::Uuid;
 use crate::{
     cleanup,
     entries::{
-        self, Entry, InitialVersion, Kind, NewEntry, Version, invalid, positive, transaction,
+        self, Entry, Kind, NewEntry, NewVersion, Precondition, Version, invalid, positive,
+        transaction,
     },
     s3::{ClientService, S3, Unavailable},
     storage::{Config, LOCK_KEY},
@@ -51,12 +52,27 @@ pub(super) fn routes(api: &mut Api<'_>) {
         "/projects/{project}/documents/{entry}/content",
         read,
     );
+    api.put(
+        "project:document:write",
+        "/projects/{project}/documents/{entry}/content",
+        write,
+    );
     api.get(
         "project:document:download",
         "/projects/{project}/documents/{entry}/download",
         download,
     );
     api.patch("project:document:update", ENTRY, update);
+    api.get(
+        "project:document:version:list",
+        "/projects/{project}/documents/{entry}/versions",
+        versions,
+    );
+    api.post(
+        "project:document:restore-version",
+        "/projects/{project}/documents/{entry}/restore-version",
+        restore_version,
+    );
 }
 
 #[derive(Deserialize)]
@@ -64,6 +80,12 @@ struct Create {
     kind: Kind,
     name: String,
     parent_id: Option<i64>,
+    #[serde(flatten)]
+    content: ContentInput,
+}
+
+#[derive(Deserialize)]
+struct ContentInput {
     #[serde(default, deserialize_with = "entries::supplied")]
     content_text: Option<String>,
     #[serde(default, deserialize_with = "entries::supplied")]
@@ -79,47 +101,61 @@ impl Create {
             name: entries::normalized_name(&self.name)?,
             parent_id: self.parent_id,
         };
-        let content = match (
-            self.kind,
-            self.content_text,
-            self.content_base64,
-            self.media_type,
-        ) {
-            (Kind::Folder, None, None, None) => None,
-            (Kind::Folder, ..) => {
+        let content = match self.kind {
+            Kind::Folder if self.content.is_empty() => None,
+            Kind::Folder => {
                 return Err(invalid(
                     "kind",
                     "Folders cannot contain a body or media type.",
                 ));
             }
-            (Kind::File, Some(text), None, media) => {
-                let content = Content::new(text.into_bytes(), media, "text/plain")?;
+            Kind::File => Some(self.content.parse(None)?),
+        };
+        Ok((entry, content))
+    }
+}
+
+impl ContentInput {
+    fn is_empty(&self) -> bool {
+        self.content_text.is_none() && self.content_base64.is_none() && self.media_type.is_none()
+    }
+
+    fn parse(self, current_type: Option<&str>) -> HostResult<Content> {
+        match (self.content_text, self.content_base64, self.media_type) {
+            (Some(text), None, media) => {
+                let content = Content::new(
+                    text.into_bytes(),
+                    media,
+                    current_type.unwrap_or("text/plain"),
+                )?;
                 editable_text(&content.bytes, &content.media_type)?;
-                Some(content)
+                Ok(content)
             }
-            (Kind::File, None, Some(encoded), media) => {
+            (None, Some(encoded), media) => {
                 if encoded.len() > MAX_BASE64 {
                     return Err(too_large());
                 }
                 let bytes = STANDARD
                     .decode(encoded)
                     .map_err(|_| invalid("content_base64", "Use canonical base64."))?;
-                Some(Content::new(bytes, media, "application/octet-stream")?)
+                Content::new(
+                    bytes,
+                    media,
+                    current_type.unwrap_or("application/octet-stream"),
+                )
             }
-            (Kind::File, ..) => {
-                return Err(invalid(
-                    "content",
-                    "Supply exactly one of content_text or content_base64.",
-                ));
-            }
-        };
-        Ok((entry, content))
+            _ => Err(invalid(
+                "content",
+                "Supply exactly one of content_text or content_base64.",
+            )),
+        }
     }
 }
 
 struct Content {
     bytes: Bytes,
     media_type: String,
+    sha256: String,
 }
 
 impl Content {
@@ -145,6 +181,7 @@ impl Content {
             ));
         }
         Ok(Self {
+            sha256: hex::encode(Sha256::digest(&bytes)),
             bytes: Bytes::from(bytes),
             media_type,
         })
@@ -156,14 +193,28 @@ struct ContentQuery {
     version: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct Write {
+    #[serde(default, deserialize_with = "entries::supplied")]
+    expected_version: Option<i64>,
+    #[serde(flatten)]
+    content: ContentInput,
+}
+
+#[derive(Deserialize)]
+struct RestoreVersion {
+    version_id: i64,
+    expected_revision: i64,
+}
+
 #[derive(Serialize)]
 struct Data<T> {
     data: T,
 }
 
 #[derive(Serialize)]
-struct Page {
-    data: Vec<Entry>,
+struct Page<T> {
+    data: Vec<T>,
     meta: PageMeta,
 }
 
@@ -185,6 +236,20 @@ struct FileContent<'a> {
 
 fn json(status: StatusCode, data: impl Serialize) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(data)).into_response()
+}
+
+fn with_etag(mut response: Response, version: i64) -> Response {
+    let tag = HeaderValue::from_str(&format!("\"{version}\"")).expect("numeric version ETag");
+    response.headers_mut().insert(header::ETAG, tag);
+    response
+}
+
+fn content_response(entry: Entry) -> HostResult<Response> {
+    let version = entry.version()?.id;
+    Ok(with_etag(
+        json(StatusCode::OK, Data { data: entry }),
+        version,
+    ))
 }
 
 async fn project_id(host: &dyn Host, slug: &str) -> HostResult<i64> {
@@ -264,8 +329,22 @@ async fn create_file(
     entries::check_create(db, project, &entry).await?;
     let config = Config::load(db).await?;
     let s3 = config.s3(http);
+    upload(db, &s3, content, author, async |version| {
+        check_project().await?;
+        entries::insert(db, project, entry, Some(version)).await
+    })
+    .await
+}
+
+// The storage lock prevents reconciliation from deleting a live upload reservation.
+async fn upload(
+    db: &Connection,
+    s3: &S3<'_>,
+    content: Content,
+    author: Option<&str>,
+    publish: impl AsyncFnOnce(NewVersion<'_>) -> HostResult<Entry>,
+) -> HostResult<Entry> {
     let storage_key = format!("orbit-project-documents/{}", Uuid::new_v4());
-    let sha256 = hex::encode(Sha256::digest(&content.bytes));
     let size_bytes = content.bytes.len();
     // Reserve cleanup before uploading. The publish transaction removes this reservation.
     cleanup::reserve(db, &storage_key).await?;
@@ -274,15 +353,14 @@ async fn create_file(
             .await
             .map_err(body_error)?;
         transaction(db, async || {
-            check_project().await?;
-            let version = InitialVersion {
+            let version = NewVersion {
                 media_type: &content.media_type,
                 size_bytes,
-                sha256: &sha256,
+                sha256: &content.sha256,
                 storage_key: &storage_key,
                 author,
             };
-            let inserted = entries::insert(db, project, entry, Some(version)).await?;
+            let inserted = publish(version).await?;
             cleanup::forget(db, &storage_key).await?;
             Ok(inserted)
         })
@@ -290,9 +368,165 @@ async fn create_file(
     }
     .await;
     if published.is_err() {
-        let _ = cleanup::remove(db, &s3, &storage_key).await;
+        let _ = cleanup::remove(db, s3, &storage_key).await;
     }
     published
+}
+
+fn expected_version(expected: Option<i64>, headers: &HeaderMap) -> HostResult<i64> {
+    let mut tags = headers.get_all(header::IF_MATCH).iter();
+    let tag = tags
+        .next()
+        .map(|tag| {
+            tag.to_str()
+                .ok()
+                .and_then(|tag| tag.strip_prefix('"')?.strip_suffix('"'))
+                .and_then(|id| id.parse::<i64>().ok().filter(|n| n.to_string() == id))
+                .filter(|id| *id > 0 && tags.next().is_none())
+                .ok_or_else(|| invalid("If-Match", "Use one strong document version ETag."))
+        })
+        .transpose()?;
+    if let Some(expected) = expected {
+        positive("expected_version", expected)?;
+        if tag.is_some_and(|tag| tag != expected) {
+            return Err(invalid("expected_version", "Version must match If-Match."));
+        }
+    }
+    expected.or(tag).ok_or_else(|| {
+        invalid(
+            "expected_version",
+            "Supply the current version ID or If-Match.",
+        )
+    })
+}
+
+async fn write(
+    host: Inject<dyn Host>,
+    http: Inject<ClientService>,
+    caller: Option<Extension<Caller>>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    request: Request,
+) -> HostResult<Response> {
+    let (slug, id) = entry_path(path)?;
+    let (parts, body) = request.into_parts();
+    let body = to_bytes(body, MAX_REQUEST).await.map_err(|_| too_large())?;
+    let input: Write = serde_json::from_slice(&body)
+        .map_err(|_| invalid("body", "Supply a valid document body."))?;
+    let precondition =
+        Precondition::Version(expected_version(input.expected_version, &parts.headers)?);
+    let db = host.database()?;
+    let entry = entries::show(&db, project_id(&*host, &slug).await?, id).await?;
+    let current = entry.check_content_change(precondition)?;
+    let content = input.content.parse(Some(&current.media_type))?;
+    let author = caller.as_ref().and_then(|Extension(caller)| caller.node());
+    let _lock = host.lock(super::SLUG, LOCK_KEY).await?;
+    content_response(write_file(&db, &http.0, &entry, precondition, content, author).await?)
+}
+
+async fn write_file(
+    db: &Connection,
+    http: &reqwest::Client,
+    entry: &Entry,
+    precondition: Precondition,
+    content: Content,
+    author: Option<&str>,
+) -> HostResult<Entry> {
+    let current = entry.version()?;
+    if current.sha256 == content.sha256
+        && current.size_bytes == content.bytes.len()
+        && current.media_type == content.media_type
+    {
+        return transaction(db, async || {
+            entries::publish_content(db, entry, precondition, None).await
+        })
+        .await;
+    }
+    let config = Config::load(db).await?;
+    append_version(db, &config.s3(http), entry, precondition, content, author).await
+}
+
+async fn append_version(
+    db: &Connection,
+    s3: &S3<'_>,
+    entry: &Entry,
+    precondition: Precondition,
+    content: Content,
+    author: Option<&str>,
+) -> HostResult<Entry> {
+    upload(db, s3, content, author, async |version| {
+        entries::publish_content(db, entry, precondition, Some(version)).await
+    })
+    .await
+}
+
+async fn versions(
+    host: Inject<dyn Host>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    filters: Result<Query<entries::VersionPage>, QueryRejection>,
+) -> HostResult<Response> {
+    let (slug, id) = entry_path(path)?;
+    let filters = query(filters)?;
+    let db = host.database()?;
+    let (data, next_cursor) = transaction(&db, async || {
+        let entry = entries::show(&db, project_id(&*host, &slug).await?, id).await?;
+        entries::versions(&db, &entry, filters).await
+    })
+    .await?;
+    Ok(json(
+        StatusCode::OK,
+        Page {
+            data,
+            meta: PageMeta { next_cursor },
+        },
+    ))
+}
+
+async fn restore_version(
+    host: Inject<dyn Host>,
+    http: Inject<ClientService>,
+    caller: Option<Extension<Caller>>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    body: Bytes,
+) -> HostResult<Response> {
+    let (slug, id) = entry_path(path)?;
+    let input: RestoreVersion = serde_json::from_slice(&body)
+        .map_err(|_| invalid("body", "Supply version_id and expected_revision."))?;
+    positive("version_id", input.version_id)?;
+    positive("expected_revision", input.expected_revision)?;
+    let precondition = Precondition::Revision(input.expected_revision);
+    let db = host.database()?;
+    let (entry, source) = transaction(&db, async || {
+        let mut entry = entries::show(&db, project_id(&*host, &slug).await?, id).await?;
+        entry.check_content_change(precondition)?;
+        let source = entries::version(&db, &mut entry, Some(input.version_id)).await?;
+        Ok((entry, source))
+    })
+    .await?;
+    let author = caller.as_ref().and_then(|Extension(caller)| caller.node());
+    let _lock = host.lock(super::SLUG, LOCK_KEY).await?;
+    content_response(restore_file(&db, &http.0, &entry, precondition, source, author).await?)
+}
+
+async fn restore_file(
+    db: &Connection,
+    http: &reqwest::Client,
+    entry: &Entry,
+    precondition: Precondition,
+    source: Version,
+    author: Option<&str>,
+) -> HostResult<Entry> {
+    if source.size_bytes > MAX_BYTES {
+        return Err(too_large());
+    }
+    let config = Config::load(db).await?;
+    let s3 = config.s3(http);
+    let bytes = verified_body(&s3, &source).await?;
+    let content = Content {
+        bytes: Bytes::from(bytes),
+        media_type: source.media_type,
+        sha256: source.sha256,
+    };
+    append_version(db, &s3, entry, precondition, content, author).await
 }
 
 async fn list(
@@ -373,17 +607,21 @@ async fn read_file(s3: &S3<'_>, entry: Entry, version: Version) -> HostResult<Re
     }
     let body = verified_body(s3, &version).await?;
     let text = editable_text(&body, &version.media_type)?;
-    Ok(json(
-        StatusCode::OK,
-        Data {
-            data: FileContent {
-                entry_id: entry.id,
-                revision: entry.revision,
-                version,
-                content_text: Some(text),
-                content_base64: None,
+    let id = version.id;
+    Ok(with_etag(
+        json(
+            StatusCode::OK,
+            Data {
+                data: FileContent {
+                    entry_id: entry.id,
+                    revision: entry.revision,
+                    version,
+                    content_text: Some(text),
+                    content_base64: None,
+                },
             },
-        },
+        ),
+        id,
     ))
 }
 
@@ -407,6 +645,7 @@ async fn download_file(
     if version.size_bytes > MAX_BYTES {
         return Err(too_large());
     }
+    let id = version.id;
     let mut response = if headers
         .get_all(header::ACCEPT)
         .iter()
@@ -453,7 +692,7 @@ async fn download_file(
     response
         .headers_mut()
         .insert(header::VARY, header::HeaderValue::from_static("Accept"));
-    Ok(response)
+    Ok(with_etag(response, id))
 }
 
 async fn verified_body(s3: &S3<'_>, version: &Version) -> HostResult<Vec<u8>> {
