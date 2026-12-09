@@ -26,7 +26,7 @@ use super::super::roles::Settings;
 use super::super::roles::{instances, runtime::Flavor};
 use super::dev_env::DevEnv;
 use super::{Context, address, container_name, parse, project, start_container, wait_systemd};
-use crate::caddy::{self, Dial};
+use orbit_caddy::{self as caddy, Dial};
 
 /// The restore pool's size: the smallest the power family allows.
 const POOL_THREADS: usize = orbit_power::MIN_THREADS;
@@ -71,14 +71,15 @@ fn locked<T>(power: &Power, id: &str, f: impl FnOnce() -> T) -> T {
 /// Swaps Instance `instance_id`'s sites to `wake.sock` (`asleep`) or back to the container.
 fn swap(s: &Settings, instance_id: u64, asleep: bool) -> Result<(), String> {
     let dial = asleep.then(|| Dial::unix(&wake_socket(s)));
-    caddy::block_on(caddy::node(s).swap_upstream(instance_id, dial, None))?.map(drop)
+    caddy::block_on(crate::executor::roles::caddy::node(s).swap_upstream(instance_id, dial, None))?
+        .map(drop)
 }
 
 /// Whether Instance `instance_id`'s sites point at `wake.sock`.
 fn swapped(s: &Settings, instance_id: u64) -> Result<bool, String> {
     caddy::block_on(async {
         Ok::<_, String>(
-            caddy::node(s)
+            crate::executor::roles::caddy::node(s)
                 .hold()
                 .await?
                 .state()
@@ -148,7 +149,9 @@ fn sleep_live(ctx: &Context, instance_id: u64) -> Result<Value, orbit_proto::Act
             })?
         } else {
             caddy::block_on(async {
-                let held = caddy::node(&ctx.roles).hold().await?;
+                let held = crate::executor::roles::caddy::node(&ctx.roles)
+                    .hold()
+                    .await?;
                 let state = held.state();
                 if !state.sleeping.contains_key(&instance_id) {
                     return Err(orbit_proto::ActionError::coded(
@@ -161,11 +164,13 @@ fn sleep_live(ctx: &Context, instance_id: u64) -> Result<Value, orbit_proto::Act
         };
         sleep_with(
             || {
-                caddy::block_on(caddy::node(&ctx.roles).swap_upstream(
-                    instance_id,
-                    Some(Dial::unix(&wake_socket(&ctx.roles))),
-                    at,
-                ))?
+                caddy::block_on(
+                    crate::executor::roles::caddy::node(&ctx.roles).swap_upstream(
+                        instance_id,
+                        Some(Dial::unix(&wake_socket(&ctx.roles))),
+                        at,
+                    ),
+                )?
                 .map(drop)
             },
             || power.sleep(id, orbit_proto::action::INSTANCE_SLEEP),
@@ -233,7 +238,9 @@ pub fn sleep_idle(
         return Ok(None);
     };
     let still_routed = caddy::block_on(async {
-        let held = caddy::node(&ctx.roles).hold().await?;
+        let held = crate::executor::roles::caddy::node(&ctx.roles)
+            .hold()
+            .await?;
         Ok::<_, String>(
             !held.state().sleeping.contains_key(&instance_id)
                 && held
@@ -649,7 +656,9 @@ pub fn wake_on_visit(
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
     let mut order = crate::executor::instance_lock::hold(instance_id);
     let (sleeping, address, production) = caddy::block_on(async {
-        let held = caddy::node(&ctx.roles).hold().await?;
+        let held = crate::executor::roles::caddy::node(&ctx.roles)
+            .hold()
+            .await?;
         let state = held.state();
         let address = state
             .sites

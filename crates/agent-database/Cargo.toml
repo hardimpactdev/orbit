@@ -1,0 +1,34 @@
+[package]
+name = "orbit-agent-database"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-nats.workspace = true
+base64.workspace = true
+flate2 = "1"
+futures.workspace = true
+hmac.workspace = true
+orbit-docker = { path = "../docker" }
+orbit-host = { path = "../host" }
+orbit-proto = { path = "../proto" }
+orbit-redact = { path = "../redact" }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql"] }
+tokio = { workspace = true, features = ["io-util", "sync"] }
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+chrono.workspace = true
+nkeys.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+
+# Safety lints are scoped to production code in the crate root.
+[lints]

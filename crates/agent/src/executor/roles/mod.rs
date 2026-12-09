@@ -342,13 +342,13 @@ pub enum Step {
     /// Builds the Instance image using the bridge's egress proxy ([`instances::build_image`]).
     InstanceImage(Box<instances::ImageBuild>),
     /// Removes every database server container under `prefix`, and with `purge` every data volume the role made
-    /// ([`database::remove_all`]).
+    /// ([`orbit_agent_database::server::remove_all`]).
     DatabaseRemove {
         prefix: String,
         purge: bool,
     },
-    /// Starts the container of each active server that is down ([`database::start_stopped`]): the servers the file
-    /// `active` names ([`database::active_servers_file`]). A container still in its first start belongs to
+    /// Starts the container of each active server that is down ([`orbit_agent_database::server::start_stopped`]): the servers the file
+    /// `active` names ([`orbit_agent_database::server::active_servers_file`]). A container still in its first start belongs to
     /// `database_server.create` and is left alone.
     DatabaseServersRunning {
         prefix: String,

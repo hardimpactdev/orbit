@@ -4,13 +4,12 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use orbit_proto::{IdleSleepReply, IdleSleepRequest, PowerState, subject};
 
-use crate::{
-    caddy::{
-        self, State,
-        metrics::{self, Activity},
-    },
-    executor::{Context, instance},
+use orbit_caddy::{
+    State,
+    metrics::{self, Activity},
 };
+
+use crate::executor::{Context, instance};
 
 /// Maximum slow freezes started in one sweep.
 const SLEEPS_PER_RUN: usize = 5;
@@ -175,7 +174,7 @@ pub async fn run(ctx: Arc<Context>, settings: Settings) {
     let mut watch = Watch::default();
     loop {
         tick.tick().await;
-        let caddy = caddy::node(&ctx.roles);
+        let caddy = crate::executor::roles::caddy::node(&ctx.roles);
         let sample = async {
             let held = caddy.hold().await?;
             if !held
@@ -238,7 +237,7 @@ pub async fn run(ctx: Arc<Context>, settings: Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::caddy::{Dial, Site};
+    use orbit_caddy::{Dial, Site};
     use serde_json::json;
 
     #[test]

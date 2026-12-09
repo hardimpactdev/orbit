@@ -317,7 +317,7 @@ pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, ActionError
     if !activation.is_empty() {
         let folder = record.parent().unwrap_or(Path::new("/"));
         std::fs::create_dir_all(folder).map_err(|e| format!("mail state: {e}"))?;
-        crate::executor::tools::write_file(
+        orbit_agent_tools::write_file(
             &record,
             &serde_json::to_vec(&activation).unwrap_or_default(),
             0o600,

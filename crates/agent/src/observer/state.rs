@@ -26,9 +26,9 @@ use orbit_proto::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::executor::agent_install::runtime;
 use crate::executor::roles::{self, Settings, check};
 use crate::executor::{firewall, role};
+use orbit_agent_tools::agent_install::runtime;
 
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
 const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
@@ -91,7 +91,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         roles,
         tools: tools(s, packages),
         settings: key.mark(&format!("{s:?}")),
-        reserved: crate::executor::tools::reserved::reserved(s)
+        reserved: crate::executor::tools::reserved(s)
             .into_iter()
             .map(|(package, code)| (package, code.to_owned()))
             .collect(),
@@ -99,7 +99,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
-        wireguard_peer: crate::executor::vpn::observe(&s.prefix),
+        wireguard_peer: orbit_agent_vpn::observe(&s.prefix),
         apt_repositories: super::packages::apt_repositories(&s.prefix),
         metrics: None,
         instance_power: match instance_power(s) {
@@ -114,8 +114,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
 
 fn instance_power(s: &Settings) -> Result<BTreeMap<u64, orbit_proto::PowerState>, String> {
     use orbit_proto::PowerState::{Asleep, Awake};
-    crate::caddy::block_on(async {
-        let held = crate::caddy::node(s).hold().await?;
+    orbit_caddy::block_on(async {
+        let held = crate::executor::roles::caddy::node(s).hold().await?;
         let state = held.state();
         Ok(state
             .sites

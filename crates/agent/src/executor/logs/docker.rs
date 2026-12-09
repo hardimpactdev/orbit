@@ -181,7 +181,7 @@ pub enum Seen {
 
 /// The container as the Process's stream sees it.
 pub fn see(container: &str, process_id: u64) -> Result<Seen, String> {
-    match crate::executor::docker::run(Duration::from_secs(10), async |client| {
+    match orbit_docker::reconcile::run(Duration::from_secs(10), async |client| {
         client.inspect(container).await
     }) {
         Ok(Some(found)) => {

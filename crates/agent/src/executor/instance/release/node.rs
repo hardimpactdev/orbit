@@ -359,8 +359,8 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, ActionError> {
     })
     .map_err(incus::incus_error)?;
     // Its sites answer 503 until the Gateway withdraws them; the node forgets the release.
-    let caddy = crate::caddy::node(s);
-    crate::caddy::block_on(caddy.switch_release(id, None))??;
+    let caddy = crate::executor::roles::caddy::node(s);
+    orbit_caddy::block_on(caddy.switch_release(id, None))??;
     let paths = Paths::new(s, id);
     for dir in [paths.root, PathBuf::from(mirror(s, id))] {
         match fs::remove_dir_all(&dir) {
@@ -1145,8 +1145,8 @@ impl Releases for Node<'_> {
     }
 
     fn upstream(&mut self) -> Result<Option<String>, ActionError> {
-        let caddy = crate::caddy::node(self.s());
-        Ok(crate::caddy::block_on(caddy.release(self.id))??.map(|d| d.address))
+        let caddy = crate::executor::roles::caddy::node(self.s());
+        Ok(orbit_caddy::block_on(caddy.release(self.id))??.map(|d| d.address))
     }
 
     fn dial_to(&self, address: &str) -> String {
@@ -1474,9 +1474,9 @@ impl Releases for Node<'_> {
         upstream: Option<&str>,
         live: Option<&str>,
     ) -> Result<(), ActionError> {
-        let caddy = crate::caddy::node(self.s());
-        crate::caddy::block_on(
-            caddy.switch_release(self.id, upstream.map(crate::caddy::Dial::http)),
+        let caddy = crate::executor::roles::caddy::node(self.s());
+        orbit_caddy::block_on(
+            caddy.switch_release(self.id, upstream.map(orbit_caddy::Dial::http)),
         )??;
         // The release journal restores the previous route and link together if publishing this link fails.
         let path = self.paths.root.join("live");

@@ -1,9 +1,18 @@
 //! The Orbit node agent: one binary. `observer` reports node state and events; `executor` carries out actions.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::dbg_macro,
+        clippy::todo,
+        clippy::undocumented_unsafe_blocks,
+        clippy::panic_in_result_fn
+    )
+)]
+
 #[cfg(target_os = "linux")]
 mod ai_forwarder;
-#[cfg(target_os = "linux")]
-mod caddy;
 #[cfg(target_os = "linux")]
 mod credentials;
 #[cfg(target_os = "linux")]
@@ -156,10 +165,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     }
     // The agent Tool's swap and node.remove finish run this binary in their own transient units.
     if let [_, mode, plan] = args.as_slice() {
-        if mode == executor::agent_install::SWAP_ARG {
-            return Ok(executor::agent_install::swap::main(std::path::Path::new(
-                plan,
-            )));
+        if mode == orbit_agent_tools::agent_install::SWAP_ARG {
+            return Ok(orbit_agent_tools::agent_install::swap::main(
+                std::path::Path::new(plan),
+            ));
         }
         if mode == executor::node_remove::FINISH_ARG {
             return Ok(executor::node_remove::finish_main(std::path::Path::new(
@@ -281,10 +290,10 @@ async fn serve() -> anyhow::Result<()> {
         registry_ready,
     ));
     // The vpn node's private DNS; it serves the saved zone again after a restart.
-    let dns = executor::vpn::dns::Dns::start(
+    let dns = orbit_agent_vpn::dns::Dns::start(
         tokio::runtime::Handle::current(),
         &config.roles.state,
-        executor::vpn::dns::PORT,
+        orbit_agent_vpn::dns::PORT,
     );
     // Ended Schedule runs, as each Instance container reports them, for the Gateway's run records. The socket is made
     // anew at every start, which tells each container's reporter to send what it still holds.

@@ -8,7 +8,7 @@ use orbit_proto::ActionError;
 use serde::Deserialize;
 
 use super::server::{Backend, Flavor, RETRY_AFTER, Target, Waker};
-use crate::caddy::Caddy;
+use orbit_caddy::Caddy;
 
 /// Query the running guest before freezing it. Systemd evaluates each Schedule's full calendar and time zone.
 pub(crate) fn read(
@@ -72,8 +72,8 @@ pub(super) async fn run<B: Backend>(caddy: &Caddy, waker: Arc<Waker<B>>) -> anyh
             }
         });
         tokio::select! {
-            () = caddy.calendar_changed.notified() => {}
-            () = due => caddy.calendar_changed.notified().await,
+            () = caddy.calendar_changed() => {}
+            () = due => caddy.calendar_changed().await,
         }
     }
 }

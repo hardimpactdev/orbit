@@ -11,11 +11,12 @@
 //! could not pin; each also drifts the role, so the next converge tries again.
 //!
 //! `database_servers` is every database server the Gateway records on the node, with its status. The agent first makes
-//! its list of active servers match it ([`roles::database::sync_active`]); only those servers' containers are watched
+//! its list of active servers match it ([`database_server::sync_active`]); only those servers' containers are watched
 //! and started again.
 
 use std::time::Instant;
 
+use orbit_agent_database::server as database_server;
 use orbit_proto::{ActionError, firewall::TransportPorts, is_role};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -79,16 +80,16 @@ pub(super) fn converge_with(
     let _lock = role::lock(&ctx.roles)?;
     let s = role::resolve_settings(&ctx.roles, p.settings)?.with_pki(p.pki)?;
     if let Some(servers) = &p.database_servers {
-        let recorded: Vec<(&str, roles::database::Recorded)> = servers
+        let recorded: Vec<(&str, database_server::Recorded)> = servers
             .iter()
             .map(|srv| {
                 (
                     srv.slug.as_str(),
-                    roles::database::Recorded::of(&srv.status),
+                    database_server::Recorded::of(&srv.status),
                 )
             })
             .collect();
-        roles::database::sync_active(&roles::database::active_servers_file(&s), &recorded)?;
+        database_server::sync_active(&database_server::active_servers_file(&s.state), &recorded)?;
     }
     let before = observe(&s, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();

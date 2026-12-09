@@ -6,7 +6,7 @@ use orbit_host::{NodeSystem, System};
 use orbit_proto::ActionError;
 
 use super::{Owned, Step};
-use crate::executor::tools::{ToolError, release};
+use orbit_agent_tools::{ToolError, release};
 
 pub(super) fn conflict(detail: impl std::fmt::Display) -> ActionError {
     ActionError::coded("role.prerequisite_conflict", detail)

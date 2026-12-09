@@ -1,5 +1,16 @@
 //! Services shared by the node agent and its integration tests.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::dbg_macro,
+        clippy::todo,
+        clippy::undocumented_unsafe_blocks,
+        clippy::panic_in_result_fn
+    )
+)]
+
 pub mod conn_relay;
 
 pub mod dependencies;

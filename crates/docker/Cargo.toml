@@ -13,6 +13,7 @@ orbit-proto = { path = "../proto" }
 serde.workspace = true
 tar = "0.4"
 tokio = { workspace = true, features = ["io-util"] }
+uuid.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

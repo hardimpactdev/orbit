@@ -244,7 +244,7 @@ impl<'a> HostFirewall<'a, NodeNetfilter> {
         Self {
             roles,
             netfilter: NodeNetfilter,
-            wg_config: super::vpn::Host::system(&roles.prefix).config(),
+            wg_config: orbit_agent_vpn::Host::system(&roles.prefix).config(),
         }
     }
 }

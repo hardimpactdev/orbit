@@ -3118,20 +3118,21 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-nats",
- "async-trait",
  "axum",
  "base64 0.23.1",
  "chrono",
- "flate2",
  "futures",
- "hickory-server",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
  "nkeys",
+ "orbit-agent-database",
+ "orbit-agent-tools",
+ "orbit-agent-vpn",
  "orbit-ai-forwarder",
+ "orbit-caddy",
  "orbit-docker",
  "orbit-firewall",
  "orbit-git",
@@ -3141,8 +3142,6 @@ dependencies = [
  "orbit-proto",
  "orbit-proxy",
  "orbit-redact",
- "pbkdf2",
- "rcgen",
  "regex",
  "reqwest",
  "rustix",
@@ -3150,7 +3149,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sqlx",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -3159,6 +3157,70 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "orbit-agent-database"
+version = "0.1.0"
+dependencies = [
+ "async-nats",
+ "base64 0.23.1",
+ "chrono",
+ "flate2",
+ "futures",
+ "hmac 0.12.1",
+ "nkeys",
+ "orbit-docker",
+ "orbit-host",
+ "orbit-proto",
+ "orbit-redact",
+ "pbkdf2",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "orbit-agent-tools"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "orbit-host",
+ "orbit-proto",
+ "orbit-redact",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "orbit-agent-vpn"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hickory-server",
+ "libc",
+ "orbit-firewall",
+ "orbit-host",
+ "orbit-proto",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3181,6 +3243,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-caddy"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "orbit-host",
+ "orbit-proto",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "orbit-docker"
 version = "0.1.0"
 dependencies = [
@@ -3193,6 +3277,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

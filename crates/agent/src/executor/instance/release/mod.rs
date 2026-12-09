@@ -11,7 +11,7 @@
 //! Every container mounts the Instance's custom volume `instance-<id>-shared` at `/srv/shared`. The node keeps
 //! `/var/lib/<prefix>/production/<id>/`: `live` (link to the serving container) and `.release/` (`inventory.json`,
 //! `operation.json` and one record per release that served). The node's Caddy keeps the live release's address as the
-//! Instance's upstream ([`crate::caddy::Caddy::switch_release`]); a switch patches each of the Instance's sites through
+//! Instance's upstream ([`orbit_caddy::Caddy::switch_release`]); a switch patches each of the Instance's sites through
 //! Caddy's admin socket.
 //!
 //! - `instance.create` (`"flavor": "production"`): the volume and the Instance's folder. Its Routes answer 503 until the
@@ -128,7 +128,7 @@ fn check(p: &ReleaseParams) -> Result<(), String> {
     }
     if p.routes.is_empty()
         || p.routes.iter().any(|r| {
-            !crate::caddy::site::valid_domain(&r.domain)
+            !orbit_caddy::site::valid_domain(&r.domain)
                 || !matches!(r.publication.as_str(), "private" | "public")
         })
     {

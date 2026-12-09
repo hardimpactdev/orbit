@@ -470,18 +470,9 @@ pub fn marked(text: &str, process_id: u64) -> bool {
         .any(|line| line.strip_suffix('\r').unwrap_or(line) == marker)
 }
 
-/// Whether `name` is a Process name: 1 to 63 lowercase letters, digits or inner hyphens.
-pub fn valid_process_name(name: &str) -> bool {
-    let lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    (1..=63).contains(&name.len())
-        && name.bytes().next().is_some_and(lower)
-        && name.bytes().last().is_some_and(lower)
-        && name.bytes().all(|b| lower(b) || b == b'-')
-}
-
 /// The Process's unit, `<prefix>-process-<id>-<name>.service`, when the id and name are valid.
 pub fn unit_name(prefix: &str, process_id: u64, name: &str) -> Result<String, ProcessError> {
-    if process_id == 0 || !valid_process_name(name) {
+    if process_id == 0 || !orbit_proto::is_process_name(name) {
         return Err(invalid("the unit name belongs to the Process"));
     }
     Ok(format!("{prefix}-process-{process_id}-{name}.service"))

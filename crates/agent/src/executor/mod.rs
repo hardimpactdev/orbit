@@ -5,13 +5,11 @@
 //! action module and add one arm to `dispatch`.
 
 mod accounts;
-pub mod agent_install;
 pub mod bus;
 pub mod calls;
 mod cancellation;
 mod converge;
 mod database;
-mod docker;
 pub mod firewall;
 pub(crate) mod instance;
 mod instance_lock;
@@ -37,8 +35,7 @@ use orbit_proto::{ActionError, ActionRequest, ActionResult, action};
 
 pub(crate) use accounts::gid as group_id;
 
-/// The agent's NATS connection and the runtime it runs on, for actions that read JetStream (a database import's
-/// dump) from their blocking thread.
+/// The agent's NATS connection and the runtime that drives it from blocking actions.
 #[derive(Clone)]
 pub struct Nats {
     pub client: async_nats::Client,
@@ -72,7 +69,7 @@ pub struct Context {
     /// The node's live log streams.
     pub logs: logs::Hub,
     /// The private DNS server the `vpn` node runs.
-    pub dns: vpn::dns::Dns,
+    pub dns: orbit_agent_vpn::dns::Dns,
 }
 
 /// Runs one action by its kind.
@@ -108,23 +105,29 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_CREATE => {
             database::server_create(ctx, &req.params).map_err(ActionError::from)
         }
-        action::DATABASE_CREATE => database::create(ctx, &req.params),
+        action::DATABASE_CREATE => {
+            orbit_agent_database::create(&database::settings(ctx), &req.params)
+        }
         action::DATABASE_REGISTER => {
-            database::register(ctx, &req.params).map_err(ActionError::from)
+            orbit_agent_database::register(&database::settings(ctx), &req.params)
+                .map_err(ActionError::from)
         }
         action::DATABASE_TEST_CLEAN => {
-            database::test_clean(ctx, &req.params).map_err(ActionError::from)
+            orbit_agent_database::test_clean(&database::settings(ctx), &req.params)
+                .map_err(ActionError::from)
         }
-        action::DATABASE_DESTROY => database::destroy(ctx, &req.params).map_err(ActionError::from),
+        action::DATABASE_DESTROY => {
+            orbit_agent_database::destroy(&database::settings(ctx), &req.params)
+                .map_err(ActionError::from)
+        }
         action::DATABASE_USER_CREATE => {
-            database::user_create(ctx, &req.params).map_err(ActionError::from)
+            orbit_agent_database::user_create(&database::settings(ctx), &req.params)
+                .map_err(ActionError::from)
         }
         action::DATABASE_SERVER_DESTROY => {
             database::server_destroy(ctx, &req.params).map_err(ActionError::from)
         }
-        action::DATABASE_IMPORT => {
-            database::import::import(ctx, &req.params).map_err(ActionError::from)
-        }
+        action::DATABASE_IMPORT => database::import(ctx, &req.params).map_err(ActionError::from),
         action::DATABASE_WRITE => database::read::write(&req.params).map_err(ActionError::from),
         action::WEBSOCKET_LISTENER => {
             websocket::listener(ctx, &req.params).map_err(ActionError::from)
@@ -193,12 +196,20 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::FIREWALL_ALLOW => firewall::allow(ctx, &req.params),
         action::FIREWALL_DENY => firewall::deny(ctx, &req.params),
         action::FIREWALL_REMOVE => firewall::remove(ctx, &req.params),
-        action::TOOL_INSTALL => tools::install_action(ctx, &req.params),
-        action::TOOL_UPDATE => tools::update_action(ctx, &req.params),
-        action::TOOL_REMOVE => tools::remove_action(ctx, &req.params),
-        action::TOOL_CONVERGE => tools::converge_action(ctx, &req.params),
-        action::TOOL_APT_REPOSITORY_ADD => tools::apt_repository_add_action(ctx, &req.params),
-        action::TOOL_APT_REPOSITORY_REMOVE => tools::apt_repository_remove_action(ctx, &req.params),
+        action::TOOL_INSTALL => tools::run(ctx, &req.params, orbit_agent_tools::install_action),
+        action::TOOL_UPDATE => tools::run(ctx, &req.params, orbit_agent_tools::update_action),
+        action::TOOL_REMOVE => tools::run(ctx, &req.params, orbit_agent_tools::remove_action),
+        action::TOOL_CONVERGE => tools::run(ctx, &req.params, orbit_agent_tools::converge_action),
+        action::TOOL_APT_REPOSITORY_ADD => tools::run(
+            ctx,
+            &req.params,
+            orbit_agent_tools::apt_repository_add_action,
+        ),
+        action::TOOL_APT_REPOSITORY_REMOVE => tools::run(
+            ctx,
+            &req.params,
+            orbit_agent_tools::apt_repository_remove_action,
+        ),
         action::TOOL_MANAGER_LIST => {
             crate::observer::tool_manager_list(ctx, &req.params).map_err(ActionError::from)
         }
@@ -282,7 +293,7 @@ pub(crate) mod tests {
             subject_prefix: "orbit".into(),
             schedule_runs_queued: Default::default(),
             logs: logs::Hub::detached(),
-            dns: vpn::dns::Dns::detached(&state),
+            dns: orbit_agent_vpn::dns::Dns::detached(&state),
         }
     }
 
@@ -363,7 +374,10 @@ pub(crate) mod tests {
         let res = dispatch(&ctx, &req("node.remove"));
         assert!(res.ok, "{res:?}");
         assert_eq!(res.output["unit"], "next-agent.service");
-        assert_eq!(res.output["systemd"], node_remove::under_systemd());
+        assert_eq!(
+            res.output["systemd"],
+            orbit_agent_tools::agent_install::under_systemd()
+        );
     }
 
     #[test]

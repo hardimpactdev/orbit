@@ -9,7 +9,7 @@ use super::{Context, instance, roles};
 pub(super) async fn read(ctx: &Arc<Context>, call: WebMetrics) -> Result<String, String> {
     match call {
         WebMetrics::Caddy => {
-            let admin = crate::caddy::client::Admin::new(roles::caddy::admin_socket(&ctx.roles));
+            let admin = orbit_caddy::client::Admin::new(roles::caddy::admin_socket(&ctx.roles));
             tokio::time::timeout(Duration::from_secs(5), admin.metrics())
                 .await
                 .map_err(|error| error.to_string())?

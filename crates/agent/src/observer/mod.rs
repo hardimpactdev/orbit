@@ -36,8 +36,8 @@ pub fn tool_manager_list(ctx: &Context, params: &Value) -> Result<Value, String>
     Ok(packages::managers(&ctx.roles.opt()))
 }
 
-use crate::executor::agent_install::{self, Health, runtime};
 use crate::executor::roles;
+use orbit_agent_tools::agent_install::{self, Health, runtime};
 
 /// Samples this Orbit's managed runtimes and the host they share.
 pub(crate) async fn node_metrics(
