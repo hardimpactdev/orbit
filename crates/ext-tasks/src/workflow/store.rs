@@ -1,7 +1,10 @@
 use chrono::Utc;
 use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
-use orbit_proto::instance_check::Commit;
-use serde::Serialize;
+use orbit_proto::{
+    conn::{LineDiff, Usage},
+    instance_check::Commit,
+};
+use serde::{Serialize, de::DeserializeOwned};
 
 use super::{Agent, AgentState, Role, Workflow};
 use crate::{
@@ -68,8 +71,9 @@ pub(super) async fn agent_for(
 }
 
 pub(super) async fn agent(id: i64) -> HostResult<Agent> {
-    let rows = sql("SELECT id, scope_id, role, scope, provider, model, effort, state,
-                           environment_id, conversation_id, created_at FROM task_agents WHERE id = ?1")?
+    let rows = sql("SELECT a.id, a.scope_id, a.role, a.scope, a.provider, a.model, a.effort, a.state,
+                           a.environment_id, a.conversation_id, a.created_at, a.usage, a.line_diff, t.status
+                    FROM task_agents a JOIN tasks t ON t.id = a.scope_id WHERE a.id = ?1")?
         .bind(id)
         .select_one()
         .await.map_err(crate::database_error)?
@@ -78,17 +82,46 @@ pub(super) async fn agent(id: i64) -> HostResult<Agent> {
 }
 
 pub(crate) async fn agents(task: i64, work: Option<i64>) -> HostResult<Vec<Agent>> {
-    sql("SELECT id, scope_id, role, scope, provider, model, effort, state,
-                environment_id, conversation_id, created_at
-         FROM task_agents WHERE task_id = ?1 AND (?2 IS NULL OR scope_id = ?2 OR scope = 'per_task_group')
-         ORDER BY id")?
-        .bind(task)
-        .bind(work)
-        .select()
-        .await.map_err(crate::database_error)?
-        .iter()
-        .map(Agent::from_row)
-        .collect()
+    sql(
+        "SELECT a.id, a.scope_id, a.role, a.scope, a.provider, a.model, a.effort, a.state,
+                a.environment_id, a.conversation_id, a.created_at, a.usage, a.line_diff, t.status
+         FROM task_agents a JOIN tasks t ON t.id = a.scope_id
+         WHERE a.task_id = ?1 AND (?2 IS NULL OR a.scope_id = ?2 OR a.scope = 'per_task_group')
+         ORDER BY a.id",
+    )?
+    .bind(task)
+    .bind(work)
+    .select()
+    .await
+    .map_err(crate::database_error)?
+    .iter()
+    .map(Agent::from_row)
+    .collect()
+}
+
+pub(crate) async fn save_metrics(
+    agent: i64,
+    usage: Option<&Usage>,
+    diff: Option<&LineDiff>,
+) -> HostResult<()> {
+    sql("UPDATE task_agents SET usage = coalesce(?2, usage), line_diff = coalesce(?3, line_diff) WHERE id = ?1")?
+        .bind(agent)
+        .bind(usage.map(encode).transpose()?)
+        .bind(diff.map(encode).transpose()?)
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(())
+}
+
+pub(super) fn metric<T: DeserializeOwned>(
+    row: &laravel::db::Row,
+    column: usize,
+) -> HostResult<Option<T>> {
+    row.try_get::<Option<String>>(column)
+        .map_err(crate::database_error)?
+        .map(|text| serde_json::from_str(&text).map_err(invalid_record))
+        .transpose()
 }
 
 pub(super) async fn accept(agent: i64, accepted: &AcceptedTaskTurn) -> HostResult<()> {

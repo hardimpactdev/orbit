@@ -4,11 +4,16 @@ use std::{collections::HashSet, time::Duration};
 
 use futures::StreamExt as _;
 use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
-use orbit_proto::{conn, rpc::TaskTurn, stream, subject};
+use orbit_proto::{
+    conn,
+    rpc::{TaskMetrics, TaskMetricsReply, TaskTurn},
+    stream, subject,
+};
 
 use crate::{AppState, api, db, extensions};
 
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
+const METRICS_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) async fn start(state: &AppState) -> anyhow::Result<async_nats::Subscriber> {
     let requests = state
@@ -81,7 +86,43 @@ async fn inventory(node: &str) -> db::Result<conn::Inventory> {
 }
 
 pub(crate) async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskTurn> {
-    let id = i64::try_from(call.instance_id).map_err(|_| unavailable())?;
+    let target = target(call.instance_id).await?;
+    let reply = state
+        .bus
+        .call(&target.node, &target.seal, call, PROMPT_TIMEOUT)
+        .await
+        .map_err(|message| Refusal::new(502, "conn.prompt_failed", message))?;
+    Ok(AcceptedTaskTurn {
+        environment_id: target.environment_id,
+        thread_id: reply.thread_id,
+        run_id: reply.run_id,
+    })
+}
+
+pub(crate) async fn metrics(
+    state: &AppState,
+    environment_id: &str,
+    call: &TaskMetrics,
+) -> HostResult<TaskMetricsReply> {
+    let target = target(call.instance_id).await?;
+    if target.environment_id != environment_id {
+        return Err(unavailable());
+    }
+    state
+        .bus
+        .call(&target.node, &target.seal, call, METRICS_TIMEOUT)
+        .await
+        .map_err(|message| Refusal::new(502, "conn.metrics_failed", message))
+}
+
+struct Target {
+    node: String,
+    seal: String,
+    environment_id: String,
+}
+
+async fn target(instance_id: u64) -> HostResult<Target> {
+    let id = i64::try_from(instance_id).map_err(|_| unavailable())?;
     let instance = db::instances::get(id)
         .await
         .map_err(api::ApiError::from)?
@@ -107,15 +148,10 @@ pub(crate) async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<Accept
         .map_err(api::ApiError::from)?
         .flatten()
         .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))?;
-    let reply = state
-        .bus
-        .call(&instance.node, &seal, call, PROMPT_TIMEOUT)
-        .await
-        .map_err(|message| Refusal::new(502, "conn.prompt_failed", message))?;
-    Ok(AcceptedTaskTurn {
+    Ok(Target {
+        node: instance.node,
+        seal,
         environment_id,
-        thread_id: reply.thread_id,
-        run_id: reply.run_id,
     })
 }
 

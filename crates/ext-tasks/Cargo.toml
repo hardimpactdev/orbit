@@ -17,10 +17,9 @@ futures.workspace = true
 laravel-rust.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-uuid.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
+url = "2"
+uuid.workspace = true
 
 [lints]
 workspace = true

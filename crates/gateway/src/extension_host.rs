@@ -372,6 +372,17 @@ impl Host for GatewayHost {
         })
     }
 
+    fn task_metrics<'a>(
+        &'a self,
+        environment_id: &'a str,
+        call: orbit_proto::rpc::TaskMetrics,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::metrics(&self.state, environment_id, &call).await
+        })
+    }
+
     fn restricted_instance<'a>(
         &'a self,
         project: i64,

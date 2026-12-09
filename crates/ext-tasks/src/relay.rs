@@ -2,7 +2,7 @@ use orbit_extension::{AcceptedTaskTurn, Host, HostResult, Refusal};
 use orbit_proto::rpc::{TaskTurn, TaskTurnTarget};
 use uuid::Uuid;
 
-use crate::{model::TaskStatus, store, tasks};
+use crate::{store, tasks};
 
 /// Sends a prompt on the role's existing conversation, or starts its first turn.
 /// The caller owns the agent record.
@@ -28,10 +28,7 @@ pub(crate) async fn turn(
         Some(parent) => tasks::find(parent).await?,
         None => task,
     };
-    if !matches!(
-        tasks::status_of(&group)?,
-        TaskStatus::Running | TaskStatus::Reviewing | TaskStatus::WaitingForReview
-    ) {
+    if !tasks::status_of(&group)?.active() {
         return Err(unavailable());
     }
     let instance_id = store::task_instance(group.id)

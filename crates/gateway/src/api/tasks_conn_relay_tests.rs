@@ -1,10 +1,16 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
     body::Body,
-    extract::State,
-    http::HeaderMap,
+    extract::{Path, State},
+    http::{HeaderMap, Method, StatusCode},
     response::Response,
     routing::{get, post},
 };
@@ -18,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
-use super::{create, ready};
+use super::{T, call, create, ready, usage_sample};
 use crate::{bus::Bus, db};
 
 const NODE: &str = "tasks-dev";
@@ -53,6 +59,10 @@ impl rpc::Handler for Calls {
         self.0.task_turn(call).await
     }
 
+    async fn task_metrics(&self, call: rpc::TaskMetrics) -> Result<rpc::TaskMetricsReply, String> {
+        self.0.task_metrics(call).await
+    }
+
     fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
         unreachable!()
     }
@@ -71,6 +81,36 @@ impl rpc::Handler for Calls {
     fn database_query(&self, _: rpc::DatabaseQuery) -> Result<rpc::QueryRows, String> {
         unreachable!()
     }
+}
+
+#[derive(Default)]
+struct Metrics {
+    sample: AtomicU64,
+    reads: AtomicU64,
+}
+
+async fn metrics(
+    State(metrics): State<Arc<Metrics>>,
+    Path((thread, kind)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    assert_eq!(thread, THREAD);
+    assert!(
+        headers["authorization"]
+            .to_str()
+            .unwrap()
+            .starts_with("Bearer observe-")
+    );
+    assert_eq!(headers["accept"], "application/json");
+    metrics.reads.fetch_add(1, Ordering::SeqCst);
+    let sample = metrics.sample.load(Ordering::SeqCst);
+    Json(match kind.as_str() {
+        "usage" => usage_sample(&thread, sample, (sample == 2).then_some(0.0)),
+        "line-diff" => json!({
+            "threadId": thread, "turns": sample, "files": 1, "additions": sample * 3, "deletions": 1
+        }),
+        _ => panic!("unexpected metric {kind}"),
+    })
 }
 
 type EventWriter = mpsc::UnboundedSender<String>;
@@ -242,8 +282,11 @@ async fn tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconn
 
         let (opened, mut streams) = mpsc::unbounded_channel();
         let (prompts, mut received) = mpsc::unbounded_channel();
+        let sidecar = Arc::new(Metrics::default());
+        sidecar.sample.store(1, Ordering::SeqCst);
         let router = Router::new()
             .route("/api/orbit/events", get(events).with_state(opened))
+            .route("/api/orbit/threads/{thread}/{kind}", get(metrics).with_state(sidecar.clone()))
             .route("/mcp", post(mcp).with_state(prompts));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = Arc::new(Relay::new(MockGuest(format!("http://{}", listener.local_addr().unwrap())), "/srv/workspace").unwrap());
@@ -290,6 +333,46 @@ async fn tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconn
         assert_eq!(sent.thread_id, THREAD);
         assert_eq!(sent.run_id, RUN);
         assert!(received.recv().await.unwrap().contains("Implement the change"));
+
+        let task = db::sql("SELECT task_id FROM task_instances WHERE instance_id = ?1")
+            .unwrap().bind(first).scalar::<i64>().await.unwrap().unwrap();
+        db::sql("INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state,
+                    environment_id, conversation_id, created_at)
+                 VALUES (?1, ?1, 'implementer', 'per_task_group', 'codex', 'test-model', 'high', 'working', ?2, ?3, 'now')")
+            .unwrap().bind(task).bind(sent.environment_id).bind(sent.thread_id).statement().await.unwrap();
+        let (status, price) = call(&state, Method::POST, "/api/v1/model-prices", Some(json!({
+            "model": "test-model", "effective_from": "2026-01-01T04:00:00+04:00",
+            "input": 2, "cached_input": 0.5, "cache_creation": 4, "output": 8
+        }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{price}");
+
+        let agents_path = format!("{T}/{task}/agents");
+        let (status, agents) = call(&state, Method::GET, &agents_path, None).await;
+        assert_eq!(status, StatusCode::OK, "{agents}");
+        let agent = &agents["data"][0];
+        assert_eq!(agent["usage"]["costSource"], "estimated");
+        assert!((agent["usage"]["costUsd"].as_f64().unwrap() - 0.00335).abs() < 1e-12);
+        assert_eq!(agent["line_diff"]["additions"], 3);
+        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 2);
+
+        sidecar.sample.store(2, Ordering::SeqCst);
+        let (_, cached) = call(&state, Method::GET, &agents_path, None).await;
+        assert_eq!(cached, agents);
+        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 2);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 2);
+
+        let (status, task_view) = call(&state, Method::GET, &format!("{T}/{task}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{task_view}");
+        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 4);
+        let (_, fresh) = call(&state, Method::GET, &agents_path, None).await;
+        assert_eq!(fresh["data"][0]["usage"]["costSource"], "provider_reported");
+        assert_eq!(fresh["data"][0]["usage"]["costUsd"].as_f64(), Some(0.0));
+        assert_eq!(fresh["data"][0]["line_diff"]["additions"], 6);
+        assert_eq!(sidecar.reads.load(Ordering::SeqCst), 4);
+
         // The prompt has returned. Only now does Conn emit turn progress and completion.
         frame(&first_stream, "input-1", "waiting_for_input", false,
             json!({"kind":"input","requestId":"q1","runId":RUN}));

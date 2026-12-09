@@ -259,16 +259,11 @@ async fn observe_receipt(task: i64, turn: &(i64, String), run: &str, receipt: &V
         initial: false,
         event: finished(run, present(receipt)),
     };
-    assert!(
-        tasks::transaction(async || advance(task, &observation).await)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !tasks::transaction(async || advance(task, &observation).await)
-            .await
-            .unwrap()
-    );
+    let turn = prepare(task, &observation).await.unwrap().unwrap();
+    tasks::transaction(async || advance(task, &observation, turn).await)
+        .await
+        .unwrap();
+    assert!(prepare(task, &observation).await.unwrap().is_none());
 }
 
 async fn check(task: i64) {

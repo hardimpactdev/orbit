@@ -11,7 +11,7 @@ use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
 use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile};
-use orbit_proto::rpc::{TaskTurn, TaskTurnReply};
+use orbit_proto::rpc::{TaskMetrics, TaskMetricsReply, TaskTurn, TaskTurnReply};
 use serde::Deserialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -78,6 +78,27 @@ impl<I: Instances> Relay<I> {
         })
         .await
         .map_err(|_| "conn.timed_out: Conn did not acknowledge the prompt")?
+    }
+
+    /// Pulls thread metrics with a read-only sidecar session.
+    pub async fn task_metrics(&self, call: TaskMetrics) -> Result<TaskMetricsReply, String> {
+        if !file_id(&call.thread_id) {
+            return Err("conn.invalid_thread: the thread ID is invalid".into());
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let session = tokio::time::timeout_at(
+            deadline,
+            self.instances.session(call.instance_id, Access::Observe),
+        )
+        .await
+        .map_err(|_| "conn.timed_out: Conn did not issue a metrics session")??;
+        Ok(session
+            .metrics(
+                &self.http,
+                &call.thread_id,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await)
     }
 
     /// Reconcile the Gateway's complete inventory on startup, invalidation and NATS reconnect.

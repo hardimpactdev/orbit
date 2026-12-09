@@ -112,6 +112,13 @@ words!(pub AgentScope {
 });
 
 impl TaskStatus {
+    pub(crate) fn active(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::Reviewing | Self::WaitingForReview
+        )
+    }
+
     /// Whether the task has ended.
     pub(crate) fn ended(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)

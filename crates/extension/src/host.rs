@@ -444,6 +444,12 @@ pub trait Host: Send + Sync + 'static {
         candidate: orbit_proto::instance_check::Commit,
         command: Option<String>,
     ) -> BoxFuture<'_, HostResult<orbit_proto::instance_check::Checked>>;
+    /// Reads the two Conn sidecar metrics on a restricted Instance in the recorded environment.
+    fn task_metrics<'a>(
+        &'a self,
+        environment_id: &'a str,
+        call: orbit_proto::rpc::TaskMetrics,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>>;
     /// Looks up a restricted clone by its Project and reserved name.
     fn restricted_instance<'a>(
         &'a self,

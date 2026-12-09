@@ -2,7 +2,8 @@ use std::io;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
-use orbit_proto::rpc::{TaskTurn, TaskTurnReply, TaskTurnTarget};
+use orbit_proto::conn::{LineDiff, Usage};
+use orbit_proto::rpc::{TaskMetricsReply, TaskTurn, TaskTurnReply, TaskTurnTarget};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -13,6 +14,7 @@ use zeroize::Zeroizing;
 
 const MAX_LINE: usize = 32 * 1024;
 const MAX_MCP_REPLY: usize = 512 * 1024;
+const MAX_METRIC_BYTES: usize = 256 * 1024;
 const MCP_VERSION: &str = "2025-06-18";
 
 pub struct Session {
@@ -99,6 +101,54 @@ impl Session {
             let _ = close.send().await;
         });
         result
+    }
+
+    pub(super) async fn metrics(
+        &self,
+        http: &Client,
+        thread: &str,
+        timeout: Duration,
+    ) -> TaskMetricsReply {
+        let (usage, line_diff) = tokio::join!(
+            self.metric::<Usage>(http, thread, "usage", timeout),
+            self.metric::<LineDiff>(http, thread, "line-diff", timeout),
+        );
+        TaskMetricsReply { usage, line_diff }
+    }
+
+    async fn metric<T: DeserializeOwned>(
+        &self,
+        http: &Client,
+        thread: &str,
+        kind: &str,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let invalid = "conn.response_invalid: Conn returned unreadable thread metrics";
+        let response = http
+            .get(format!("{}/api/orbit/threads/{thread}/{kind}", self.origin))
+            .bearer_auth(self.token.as_str())
+            .header("accept", "application/json")
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|_| "conn.unavailable: Conn did not answer the metrics request")?;
+        if response.status() != StatusCode::OK {
+            return Err(format!(
+                "conn.request_failed: Conn returned HTTP {}",
+                response.status()
+            ));
+        }
+        let mut body = Vec::new();
+        let mut chunks = response.bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|_| invalid)?;
+            // The final reply, including both metrics, must fit in one NATS message.
+            if body.len() + chunk.len() > MAX_METRIC_BYTES {
+                return Err(invalid.into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|_| invalid.into())
     }
 }
 

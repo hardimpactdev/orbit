@@ -194,11 +194,17 @@ pub(crate) async fn end(
                             .await?
                     }
                 };
-                if let Some(instance) = instance
-                    && let Some(operation) = worker.instance_destroy(instance).await?
-                {
-                    // Core destroy runs extension teardown (including the AI Router key) before deleting the Instance row.
-                    wait(&*worker, operation).await?;
+                if let Some(instance) = instance {
+                    if matches!(end, End::Complete)
+                        && tasks::status_of(&task)? != TaskStatus::Completed
+                        && let Ok(id) = u64::try_from(instance)
+                    {
+                        workflow::complete(&*worker, task.id, id).await?;
+                    }
+                    if let Some(operation) = worker.instance_destroy(instance).await? {
+                        // Core destroy runs extension teardown (including the AI Router key) before deleting the Instance row.
+                        wait(&*worker, operation).await?;
+                    }
                 }
             }
             tasks::transaction(async || {

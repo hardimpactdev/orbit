@@ -14,7 +14,9 @@ mod brief;
 mod check;
 mod deliverable;
 mod lifecycle;
+mod metrics;
 mod model;
+mod pricing;
 mod receipt;
 mod relay;
 mod store;
@@ -71,6 +73,8 @@ impl Extension for Tasks {
         route.post("task:start", "/tasks/{task}/start", start_route);
         route.post("task:cancel", "/tasks/{task}/cancel", cancel_route);
         route.post("task:complete", "/tasks/{task}/complete", complete_route);
+        route.get("model-price:list", "/model-prices", pricing::list);
+        route.post("model-price:create", "/model-prices", pricing::create);
     }
 
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
@@ -236,12 +240,16 @@ async fn create_route(body: Result<Json<Value>, JsonRejection>) -> Result<Respon
     Ok((StatusCode::CREATED, data(tasks::create(&body).await?)).into_response())
 }
 
-async fn show_route(Path(task): Path<String>) -> Result<Json<Value>, Refusal> {
-    Ok(data(tasks::show(tasks::task_id(&json!(task))?).await?))
+async fn show_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Json<Value>> {
+    let id = tasks::task_id(&json!(task))?;
+    workflow::inspect(&*host, &tasks::find(id).await?).await?;
+    Ok(data(tasks::show(id).await?))
 }
 
-async fn agents_route(Path(task): Path<String>) -> HostResult<Json<Value>> {
-    Ok(data(workflow::list(tasks::task_id(&json!(task))?).await?))
+async fn agents_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Json<Value>> {
+    Ok(data(
+        workflow::list(&*host, tasks::task_id(&json!(task))?).await?,
+    ))
 }
 
 async fn update_route(

@@ -897,6 +897,60 @@ async fn tasks_agent_list_agrees_over_http_and_mcp(app: Application) {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tasks_model_prices_are_effective_dated_over_http_and_mcp(app: Application) {
+    let (state, _) = ready(&app).await;
+    let path = "/api/v1/model-prices";
+    let mut price = json!({
+        "model": "test-model", "effective_from": "2026-01-01T04:00:00+04:00",
+        "input": 2, "cached_input": 0.5, "cache_creation": 4, "output": 8
+    });
+    let (created, error) = tool(&state, "model-price-create", price.clone()).await;
+    assert!(!error, "{created}");
+    assert_eq!(
+        created["data"]["effective_from"],
+        "2026-01-01T00:00:00.000000000Z"
+    );
+    price["effective_from"] = json!("2026-01-01T00:00:00Z");
+    let (status, duplicate) = call(&state, Method::POST, path, Some(price.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+    price["effective_from"] = json!("2099-01-01T00:00:00Z");
+    price["input"] = json!(10);
+    let (status, later) = call(&state, Method::POST, path, Some(price.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{later}");
+    let (status, listed) = call(
+        &state,
+        Method::GET,
+        &format!("{path}?model=test-model"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["data"], json!([later["data"], created["data"]]));
+    let (mcp, error) = tool(&state, "model-price-list", json!({"model":"test-model"})).await;
+    assert!(!error, "{mcp}");
+    assert_eq!(listed, mcp);
+    price["output"] = json!(-1);
+    let (status, body) = call(&state, Method::POST, path, Some(price)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+fn usage_sample(thread: &str, sample: u64, cost: Option<f64>) -> Value {
+    let totals = json!({
+        "inputTokens": 1000 * sample, "cachedInputTokens": 300 * sample,
+        "cacheCreationTokens": 100 * sample, "outputTokens": 200 * sample,
+        "reasoningTokens": 50 * sample, "otherInputTokens": 0, "otherOutputTokens": 0,
+        "turns": sample,
+    });
+    let mut model = totals.clone();
+    model["provider"] = json!("codex");
+    model["model"] = json!("test-model");
+    json!({
+        "threadId": thread, "totals": totals, "models": [model], "turnsWithoutUsage": 0,
+        "costUsd": cost, "costSource": if cost.is_some() { "provider_reported" } else { "unreported" },
+    })
+}
+
 #[tokio::test]
 async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard() {
     use futures::StreamExt as _;
@@ -906,7 +960,13 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
         conn::{self, Event, Observation, ReceiptFile},
         rpc::{self, Call},
     };
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::Duration,
+    };
 
     let Some(live) = crate::nats_auth::tests::Live::start(&[]).await else {
         return;
@@ -914,6 +974,7 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
     const NODE: &str = "tasks-dev";
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     let nats = live.gateway.clone();
+    static PULLS: AtomicU64 = AtomicU64::new(0);
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
         let agent = crate::bus::fake::Agent::new(|kind, params| {
@@ -931,6 +992,15 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                     },
                     "run_id": params["request_id"],
                 }),
+                rpc::kind::TASK_METRICS => {
+                    let thread = params["thread_id"].as_str().unwrap();
+                    let sample = PULLS.fetch_add(1, Ordering::SeqCst) + 1;
+                    json!({
+                        "usage": {"Ok": usage_sample(thread, sample, None)},
+                        "line_diff": {"Ok": {"threadId": thread, "turns": sample, "files": 1,
+                            "additions": sample * 3, "deletions": 1}}
+                    })
+                }
                 action::INSTANCE_CREATE => json!({
                     "container": format!("instance-{id}"),
                     "address": "10.253.0.21",
@@ -963,12 +1033,6 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
     app.scope(async || {
         let (s, project) = ready(&app).await;
         s.bus.setup().await.unwrap();
-        let observer = {
-            let state = app.resolve::<crate::AppState>().await;
-            laravel::task::spawn(
-                async move { crate::conn_relay::observations(&state).await.unwrap() },
-            )
-        };
         let publisher = {
             let state = app.resolve::<crate::AppState>().await;
             laravel::task::spawn(crate::realtime::run((*state).clone()))
@@ -1042,6 +1106,14 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
             assert!(!error, "{started}");
             let done = lifecycle_done(&app, &started["operation"], "tasks.provision").await;
             assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+            if ending == "cancel" {
+                let before_idle = PULLS.load(Ordering::SeqCst);
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(65)).await;
+                tokio::task::yield_now().await;
+                tokio::time::resume();
+                assert_eq!(PULLS.load(Ordering::SeqCst), before_idle, "idle tasks make no periodic usage calls");
+            }
             let record = show(&s, task).await;
             assert_eq!(record["status"], "running");
             assert!(record["started_at"].is_string());
@@ -1135,6 +1207,10 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
 
             let mut receipt_run = run.clone();
             if ending == "cancel" {
+                let state = app.resolve::<crate::AppState>().await;
+                let observer = laravel::task::spawn(
+                    async move { crate::conn_relay::observations(&state).await.unwrap() },
+                );
                 let subject = format!("{}.events.task.updated", s.subject_prefix);
                 let mut events = s.nats.subscribe(subject).await.unwrap();
                 s.nats.flush().await.unwrap();
@@ -1171,6 +1247,7 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                 })
                 .await
                 .expect("the committed attention change is published");
+                observer.abort();
                 assert_eq!(
                     show(&s, task).await["attention"]["reason"],
                     "agent_question"
@@ -1273,17 +1350,47 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                     ),
                 ),
             );
+            let before_finish = PULLS.load(Ordering::SeqCst);
             crate::conn_relay::observed(NODE, &valid).await.unwrap();
+            let finished_at = PULLS.load(Ordering::SeqCst);
+            assert_eq!(finished_at, before_finish + 1, "turn_finished bypasses the freshness window");
             assert_eq!(settle_check(&app, last_check().await).await.status, db::Status::Succeeded);
+            let (status, listed) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+            assert_eq!(status, StatusCode::OK, "{listed}");
+            assert_eq!(listed["data"][0]["usage"]["totals"]["turns"], finished_at);
+            assert_eq!(listed["data"][0]["line_diff"]["additions"], finished_at * 3);
             assert_eq!(show(&s, task).await["needs_attention"], false);
+
+            let review = agent.runs().into_iter().find(|r| {
+                r.kind == rpc::kind::TASK_TURN
+                    && r.params["instance_id"] == instance
+                    && r.params["target"]["title"].as_str().is_some_and(|title| title.starts_with("Reviewer agent"))
+            }).unwrap();
+            let mut approval = observation("review", finished(
+                review.params["request_id"].as_str().unwrap().into(),
+                ReceiptFile::Present(json!({
+                    "commit": COMMIT, "verdict": "approved", "blocking_findings": [],
+                    "title": "Fix checkout", "body": "The check passed."
+                }).to_string()),
+            ));
+            approval.thread_id = format!("reviewer-{instance}");
+            let before_review = PULLS.load(Ordering::SeqCst);
+            crate::conn_relay::observed(NODE, &approval).await.unwrap();
             if ending == "complete" {
-                db::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1")
-                    .unwrap()
-                    .bind(task.as_i64().unwrap())
-                    .statement()
-                    .await
-                    .unwrap();
+                assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 1);
+                assert_eq!(show(&s, task).await["status"], "waiting_for_review");
             } else {
+                assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 2);
+                let work_id = record["subtask_id"].as_i64().unwrap();
+                let (_, completed_agents) = call(&s, Method::GET, &format!("{T}/{work_id}/agents"), None).await;
+                assert_eq!(show(&s, &json!(work_id)).await["status"], "completed");
+                let completed_agents = completed_agents["data"].as_array().unwrap();
+                assert_eq!(completed_agents.len(), 2);
+                for completed in completed_agents {
+                    let turns = completed["usage"]["totals"]["turns"].as_u64().unwrap();
+                    assert!(turns > before_review);
+                    assert_eq!(completed["line_diff"]["additions"], turns * 3);
+                }
                 // Simulate a restart after writing the guard but before marking the task provisioned.
                 for sql in [
                     "UPDATE task_instances SET instance_id = NULL WHERE task_id = ?1",
@@ -1297,6 +1404,7 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                         .unwrap();
                 }
             }
+            let before_end = PULLS.load(Ordering::SeqCst);
             let mut ended_at = Value::Null;
             for _ in 0..2 {
                 let (status, body) =
@@ -1315,6 +1423,17 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                 }
                 ended_at = record["ended_at"].clone();
             }
+            if ending == "complete" {
+                assert_eq!(PULLS.load(Ordering::SeqCst), before_end + 2);
+                let (_, final_agents) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+                let final_agents = final_agents["data"].as_array().unwrap();
+                assert_eq!(final_agents.len(), 2);
+                for completed in final_agents {
+                    let turns = completed["usage"]["totals"]["turns"].as_u64().unwrap();
+                    assert!(turns > before_end);
+                    assert_eq!(completed["line_diff"]["additions"], turns * 3);
+                }
+            }
             let destroys = agent
                 .runs()
                 .into_iter()
@@ -1324,8 +1443,8 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                 .count();
             assert_eq!(destroys, 1);
             for (sql, count) in [
-                ("SELECT COUNT(*) FROM task_handoffs WHERE task_id = ?1", 1),
-                ("SELECT COUNT(*) FROM task_agents WHERE task_id = ?1", 2),
+                ("SELECT COUNT(*) FROM task_handoffs WHERE task_id = ?1", 2),
+                ("SELECT COUNT(*) FROM task_agents WHERE task_id = ?1", if ending == "cancel" { 3 } else { 2 }),
             ] {
                 assert_eq!(
                     db::sql(sql)
@@ -1340,7 +1459,6 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
         }
         tasks_check_gate(&app, &s, project, NODE).await;
         assert!(db::instances::get(seed.id).await.unwrap().is_some());
-        observer.abort();
         publisher.abort();
     })
     .await;

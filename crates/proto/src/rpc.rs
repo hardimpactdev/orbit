@@ -362,9 +362,29 @@ impl Call for TaskTurn {
     type Reply = TaskTurnReply;
 }
 
+/// Reads the usage and line diff of an Orbit-managed thread on its task Instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskMetrics {
+    pub instance_id: u64,
+    pub thread_id: String,
+}
+
+/// Each route can fail independently, for example when a checkpoint is unavailable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskMetricsReply {
+    pub usage: Result<crate::conn::Usage, String>,
+    pub line_diff: Result<crate::conn::LineDiff, String>,
+}
+
+impl Call for TaskMetrics {
+    const KIND: &'static str = kind::TASK_METRICS;
+    type Reply = TaskMetricsReply;
+}
+
 /// The call kinds.
 pub mod kind {
     pub const TASK_TURN: &str = "task:turn";
+    pub const TASK_METRICS: &str = "task.metrics";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const PROCESS_LOGS: &str = "process.logs";
@@ -377,6 +397,7 @@ pub mod kind {
     /// Every call kind.
     pub const ALL: &[&str] = &[
         TASK_TURN,
+        TASK_METRICS,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         PROCESS_LOGS,
@@ -392,6 +413,13 @@ pub mod kind {
 pub trait Handler: Send + Sync + 'static {
     fn task_turn(&self, _: TaskTurn) -> impl Future<Output = Result<TaskTurnReply, String>> + Send {
         std::future::ready(Err("rpc.unknown: no task:turn handler".into()))
+    }
+
+    fn task_metrics(
+        &self,
+        _: TaskMetrics,
+    ) -> impl Future<Output = Result<TaskMetricsReply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no task.metrics handler".into()))
     }
 
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
@@ -493,6 +521,10 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::TASK_TURN => {
             let call = decode!(TaskTurn);
             encode(&Answer::from(handler.task_turn(call).await))
+        }
+        kind::TASK_METRICS => {
+            let call = decode!(TaskMetrics);
+            encode(&Answer::from(handler.task_metrics(call).await))
         }
 
         CancelOrder::KIND => run!(CancelOrder, cancel_order),

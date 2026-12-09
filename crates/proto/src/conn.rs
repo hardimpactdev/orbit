@@ -71,3 +71,58 @@ pub enum ReceiptFile {
     Unreadable,
     Present(String),
 }
+
+/// Cumulative counts from Conn's sidecar usage route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tokens {
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub other_input_tokens: u64,
+    pub other_output_tokens: u64,
+    pub turns: u64,
+}
+
+/// Usage attributed to one provider and model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub provider: String,
+    pub model: String,
+    #[serde(flatten)]
+    pub tokens: Tokens,
+}
+
+/// Where a thread's USD cost came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostSource {
+    ProviderReported,
+    Unreported,
+    Estimated,
+}
+
+/// A thread's cumulative usage from Conn, with optional Gateway cost estimation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub thread_id: String,
+    pub totals: Tokens,
+    pub models: Vec<ModelUsage>,
+    pub turns_without_usage: u64,
+    pub cost_usd: Option<f64>,
+    pub cost_source: CostSource,
+}
+
+/// A thread's cumulative line diff through its latest completed checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineDiff {
+    pub thread_id: String,
+    pub turns: u64,
+    pub files: u64,
+    pub additions: u64,
+    pub deletions: u64,
+}

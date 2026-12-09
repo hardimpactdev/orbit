@@ -16914,6 +16914,173 @@
         }
       }
     },
+    "/api/v1/model-prices": {
+      "get": {
+        "operationId": "model-price-list",
+        "summary": "List model prices",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Lists effective-dated USD prices in model order, newest effective date first within each model.",
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "Return rows for this exact model name.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Model prices.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ModelPrice"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Tasks extension is disabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "model-price-create",
+        "summary": "Create a model price",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Appends a dated price in USD per million tokens. A pull uses the newest price effective at the time of the pull when Conn supplies no cost.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "model",
+                  "effective_from",
+                  "input",
+                  "cached_input",
+                  "cache_creation",
+                  "output"
+                ],
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  },
+                  "effective_from": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "The effective date, with an explicit UTC offset."
+                  },
+                  "input": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "USD per million uncached input tokens."
+                  },
+                  "cached_input": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "USD per million cache-read input tokens."
+                  },
+                  "cache_creation": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "USD per million cache-write input tokens."
+                  },
+                  "output": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "USD per million output tokens, including reasoning tokens."
+                  },
+                  "source_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "HTTP or HTTPS pricing source."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The price was created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ModelPrice"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The model already has a price at that effective date, or the Tasks extension is disabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid model price.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}/agents": {
       "parameters": [
         {
@@ -16933,7 +17100,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Lists the implementer and reviewer agents recorded by the Gateway and links to their conversations in Conn.",
+        "description": "Lists the Gateway-managed agents and their Conn conversations. Inspecting an active task refreshes usage and line diff after the 10-second freshness window.",
         "responses": {
           "200": {
             "description": "The task’s agents, in creation order.",
@@ -16959,6 +17126,7 @@
                           "effort",
                           "state",
                           "usage",
+                          "line_diff",
                           "conn",
                           "created_at"
                         ],
@@ -17008,11 +17176,14 @@
                             ]
                           },
                           "usage": {
-                            "type": [
-                              "object",
-                              "null"
-                            ],
-                            "description": "Last recorded usage, if available."
+                            "oneOf": [
+                              {
+                                "$ref": "#/components/schemas/TaskAgentUsage"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
                           },
                           "conn": {
                             "type": [
@@ -17040,6 +17211,16 @@
                           },
                           "created_at": {
                             "type": "string"
+                          },
+                          "line_diff": {
+                            "oneOf": [
+                              {
+                                "$ref": "#/components/schemas/TaskAgentLineDiff"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
                           }
                         }
                       }
@@ -17317,7 +17498,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`.",
+        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. Inspecting an active task refreshes its agents’ usage and line diff after the 10-second freshness window. Read those metrics with task:agent:list.",
         "responses": {
           "200": {
             "description": "The task or subtask.",
@@ -23637,6 +23818,244 @@
           }
         },
         "description": "Present on project:show and project:update while the Tasks extension is enabled."
+      },
+      "TaskAgentUsage": {
+        "type": "object",
+        "required": [
+          "threadId",
+          "totals",
+          "models",
+          "turnsWithoutUsage",
+          "costUsd",
+          "costSource"
+        ],
+        "properties": {
+          "threadId": {
+            "type": "string"
+          },
+          "totals": {
+            "type": "object",
+            "required": [
+              "inputTokens",
+              "cachedInputTokens",
+              "cacheCreationTokens",
+              "outputTokens",
+              "reasoningTokens",
+              "otherInputTokens",
+              "otherOutputTokens",
+              "turns"
+            ],
+            "properties": {
+              "inputTokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Includes cached and cache-creation input tokens."
+              },
+              "cachedInputTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cacheCreationTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "outputTokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Includes reasoning tokens."
+              },
+              "reasoningTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "otherInputTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "otherOutputTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "turns": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "provider",
+                "model",
+                "inputTokens",
+                "cachedInputTokens",
+                "cacheCreationTokens",
+                "outputTokens",
+                "reasoningTokens",
+                "otherInputTokens",
+                "otherOutputTokens",
+                "turns"
+              ],
+              "properties": {
+                "provider": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "inputTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Includes cached and cache-creation input tokens."
+                },
+                "cachedInputTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cacheCreationTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "outputTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Includes reasoning tokens."
+                },
+                "reasoningTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "otherInputTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "otherOutputTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "turns": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "turnsWithoutUsage": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "costUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "costSource": {
+            "type": "string",
+            "enum": [
+              "provider_reported",
+              "estimated",
+              "unreported"
+            ]
+          }
+        }
+      },
+      "TaskAgentLineDiff": {
+        "type": "object",
+        "required": [
+          "threadId",
+          "turns",
+          "files",
+          "additions",
+          "deletions"
+        ],
+        "properties": {
+          "threadId": {
+            "type": "string"
+          },
+          "turns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "files": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "additions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deletions": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "ModelPrice": {
+        "type": "object",
+        "required": [
+          "id",
+          "model",
+          "effective_from",
+          "input",
+          "cached_input",
+          "cache_creation",
+          "output",
+          "source_url",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "effective_from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The effective date, with an explicit UTC offset."
+          },
+          "input": {
+            "type": "number",
+            "minimum": 0,
+            "description": "USD per million uncached input tokens."
+          },
+          "cached_input": {
+            "type": "number",
+            "minimum": 0,
+            "description": "USD per million cache-read input tokens."
+          },
+          "cache_creation": {
+            "type": "number",
+            "minimum": 0,
+            "description": "USD per million cache-write input tokens."
+          },
+          "output": {
+            "type": "number",
+            "minimum": 0,
+            "description": "USD per million output tokens, including reasoning tokens."
+          },
+          "source_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uri",
+            "maxLength": 2048,
+            "description": "HTTP or HTTPS pricing source."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       },
       "Task": {
         "type": "object",

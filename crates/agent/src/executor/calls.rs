@@ -6,7 +6,8 @@ use std::sync::Arc;
 use orbit_proto::rpc::{
     CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables, FirewallList,
     Handler, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply,
-    SchemaTables, TableNames, TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebsocketHealth,
+    SchemaTables, TableNames, TaskMetrics, TaskMetricsReply, TaskTurn, TaskTurnReply, ToolScan,
+    ToolScanReply, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -26,6 +27,10 @@ fn redacted<T>(result: Result<T, String>) -> Result<T, String> {
 impl Handler for Calls {
     async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
         self.3.task_turn(call).await
+    }
+
+    async fn task_metrics(&self, call: TaskMetrics) -> Result<TaskMetricsReply, String> {
+        self.3.task_metrics(call).await
     }
 
     fn cancel_order(&self, call: CancelOrder) -> Result<CancelOrderReply, String> {

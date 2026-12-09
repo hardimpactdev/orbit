@@ -1,6 +1,6 @@
 //! Receipt-driven transitions. A task group has one active step and one Wave 2 lock.
 
-mod store;
+pub(crate) mod store;
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use orbit_extension::{
     live::{self, Audience, LiveEvent, RecordId},
 };
 use orbit_proto::{
-    conn::{Event, Observation},
+    conn::{Event, LineDiff, Observation, Usage},
     instance_check::{Checked, Commit},
     rpc::{ModelOption, TaskTurnModel, TaskTurnTarget},
 };
@@ -22,6 +22,7 @@ use uuid::Uuid;
 use self::store::Receipt;
 use crate::{
     SLUG, check,
+    metrics::{self, Pull},
     model::{AgentScope, AttentionReason, TaskOrchestration, TaskStatus},
     receipt::{self, Delivery, Finding, Review, Verdict},
     relay,
@@ -96,7 +97,7 @@ impl AgentState {
 
 #[derive(Debug)]
 pub(crate) struct Agent {
-    id: i64,
+    pub(crate) id: i64,
     scope_id: i64,
     role: Role,
     scope: AgentScope,
@@ -104,9 +105,12 @@ pub(crate) struct Agent {
     model: String,
     effort: String,
     state: String,
-    environment_id: Option<String>,
-    conversation_id: Option<String>,
+    pub(crate) environment_id: Option<String>,
+    pub(crate) conversation_id: Option<String>,
     created_at: String,
+    usage: Option<Usage>,
+    line_diff: Option<LineDiff>,
+    pub(crate) scope_status: TaskStatus,
 }
 
 impl Agent {
@@ -128,6 +132,13 @@ impl Agent {
             environment_id: row.try_get(8).map_err(db)?,
             conversation_id: row.try_get(9).map_err(db)?,
             created_at: row.try_get(10).map_err(db)?,
+            usage: store::metric(row, 11)?,
+            line_diff: store::metric(row, 12)?,
+            scope_status: row
+                .try_get::<String>(13)
+                .map_err(db)?
+                .parse()
+                .map_err(store::invalid_record)?,
         })
     }
 
@@ -152,7 +163,8 @@ impl Agent {
             "model": self.model,
             "effort": self.effort,
             "state": self.state,
-            "usage": null,
+            "usage": self.usage,
+            "line_diff": self.line_diff,
             "conn": conn,
             "created_at": self.created_at,
         })
@@ -326,8 +338,9 @@ impl ActiveAgent {
     }
 }
 
-pub(crate) async fn list(id: i64) -> HostResult<Value> {
+pub(crate) async fn list(host: &dyn Host, id: i64) -> HostResult<Value> {
     let task = tasks::find(id).await?;
+    inspect(host, &task).await?;
     let group = task.parent_id.unwrap_or(task.id);
     let work = task.parent_id.map(|_| task.id);
     let records = store::agents(group, work).await?;
@@ -337,6 +350,33 @@ pub(crate) async fn list(id: i64) -> HostResult<Value> {
             .map(|record| record.view(group))
             .collect::<Vec<_>>()
     ))
+}
+
+pub(crate) async fn inspect(host: &dyn Host, task: &Row) -> HostResult<()> {
+    if !tasks::status_of(task)?.active() {
+        return Ok(());
+    }
+    let group = task.parent_id.unwrap_or(task.id);
+    let _lock = host.lock(SLUG, &group.to_string()).await?;
+    if tasks::status_of(&tasks::find(task.id).await?)?.active()
+        && let Some(instance) = instance(group).await?
+    {
+        let agents = store::agents(group, task.parent_id.map(|_| task.id)).await?;
+        metrics::refresh(host, instance, &agents, Pull::Inspect).await?;
+    }
+    Ok(())
+}
+
+async fn instance(group: i64) -> HostResult<Option<u64>> {
+    Ok(tasks_store::task_instance(group)
+        .await?
+        .and_then(|binding| binding.instance_id)
+        .and_then(|id| u64::try_from(id).ok()))
+}
+
+pub(crate) async fn complete(host: &dyn Host, group: i64, instance: u64) -> HostResult<()> {
+    let agents = store::agents(group, None).await?;
+    metrics::refresh(host, instance, &agents, Pull::Checkpoint).await
 }
 
 pub(crate) async fn changed(task: i64) -> HostResult<()> {
@@ -520,44 +560,89 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
     {
         return Ok(());
     }
-    let dispatch_pending = tasks::transaction(async || {
-        if advance(task, observation).await? {
-            changed(task).await?;
+    if let Some(turn) = prepare(task, observation).await? {
+        if matches!(observation.event, Event::TurnFinished { .. }) {
+            let work = turn.workflow.work;
+            if work != task
+                && matches!(&turn.transition, Transition::Review(review) if matches!(review.verdict, Verdict::Approved { .. }))
+            {
+                let agents = store::agents(task, Some(work)).await?;
+                metrics::refresh(&*host, observation.instance_id, &agents, Pull::Checkpoint)
+                    .await?;
+            } else {
+                metrics::refresh(
+                    &*host,
+                    observation.instance_id,
+                    std::slice::from_ref(&turn.agent),
+                    Pull::Checkpoint,
+                )
+                .await?;
+            }
         }
-        let Some(workflow) = store::workflow(task).await? else {
-            return Ok(false);
-        };
-        Ok(matches!(workflow.step, Step::Agent(ActiveAgent {
-            turn: Turn::Pending { event_id: Some(id), .. },
-            ..
-        }) if id == observation.event_id))
-    })
-    .await?;
+        tasks::transaction(async || {
+            advance(task, observation, turn).await?;
+            changed(task).await
+        })
+        .await?;
+    }
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(());
+    };
     if let Some(pending) = pending_check(task)
         .await?
         .filter(|pending| pending.operation.is_none())
     {
         check::start(&host, task, pending).await?;
-    } else if dispatch_pending {
+    } else if matches!(workflow.step, Step::Agent(ActiveAgent {
+        turn: Turn::Pending { event_id: Some(id), .. },
+        ..
+    }) if id == observation.event_id)
+    {
         dispatch(&*host, task).await?;
     }
     Ok(())
 }
 
-async fn advance(task: i64, observation: &Observation) -> HostResult<bool> {
+struct ObservedTurn {
+    workflow: Workflow,
+    agent: Agent,
+    transition: Transition,
+}
+
+async fn prepare(task: i64, observation: &Observation) -> HostResult<Option<ObservedTurn>> {
     let Some(mut workflow) = store::workflow(task).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Step::Agent(active) = &mut workflow.step else {
-        return Ok(false);
+        return Ok(None);
     };
     let agent = store::agent(active.id).await?;
     if agent.conversation_id.as_deref() != Some(&observation.thread_id) {
-        return Ok(false);
+        return Ok(None);
     }
     let transition = active.observe(&observation.event);
+    Ok(
+        (!matches!(transition, Transition::Ignore)).then_some(ObservedTurn {
+            workflow,
+            agent,
+            transition,
+        }),
+    )
+}
+
+async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> HostResult<()> {
+    let ObservedTurn {
+        mut workflow,
+        agent,
+        transition,
+    } = turn;
+    let Step::Agent(active) = &mut workflow.step else {
+        return Err(store::invalid_record(
+            "task observation has no active agent",
+        ));
+    };
     match transition {
-        Transition::Ignore => return Ok(false),
+        Transition::Ignore => return Ok(()),
         Transition::Attention(reason) => attention(task, active.id, reason).await?,
         Transition::Resume => {
             tasks_store::clear(task, Utc::now()).await?;
@@ -577,7 +662,7 @@ async fn advance(task: i64, observation: &Observation) -> HostResult<bool> {
         }
         Transition::Deliver(receipt) => {
             let Event::TurnFinished { run_id, .. } = &observation.event else {
-                return Ok(false);
+                return Ok(());
             };
             let handoff = store::handoff(
                 task,
@@ -596,7 +681,7 @@ async fn advance(task: i64, observation: &Observation) -> HostResult<bool> {
         }
         Transition::Review(receipt) => {
             let Event::TurnFinished { run_id, .. } = &observation.event else {
-                return Ok(false);
+                return Ok(());
             };
             store::handoff(
                 task,
@@ -617,8 +702,7 @@ async fn advance(task: i64, observation: &Observation) -> HostResult<bool> {
     {
         *event_id = Some(observation.event_id.clone());
     }
-    store::save(task, &workflow).await?;
-    Ok(true)
+    store::save(task, &workflow).await
 }
 
 async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult<()> {
