@@ -1165,10 +1165,21 @@
                   "wireguard_ip"
                 ],
                 "if": {
-                  "required": ["agent"],
-                  "properties": { "agent": { "const": false } }
+                  "required": [
+                    "agent"
+                  ],
+                  "properties": {
+                    "agent": {
+                      "const": false
+                    }
+                  }
                 },
-                "else": { "required": ["host", "ssh_host_fingerprint"] },
+                "else": {
+                  "required": [
+                    "host",
+                    "ssh_host_fingerprint"
+                  ]
+                },
                 "additionalProperties": false,
                 "properties": {
                   "name": {
@@ -1185,7 +1196,10 @@
                     "description": "Set to false to register a WireGuard peer without bootstrapping an agent or assigning roles."
                   },
                   "lan_ip": {
-                    "type": ["string", "null"],
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "format": "ipv4",
                     "description": "Private IPv4 host address for same-subnet traffic. Send null to clear it on update.",
                     "example": "192.168.6.40"
@@ -1197,7 +1211,11 @@
                   },
                   "platform": {
                     "type": "string",
-                    "enum": ["linux", "macos", "ipados"],
+                    "enum": [
+                      "linux",
+                      "macos",
+                      "ipados"
+                    ],
                     "default": "linux",
                     "description": "The node's operating system. A node with an agent runs Linux."
                   },
@@ -1566,7 +1584,10 @@
                     "description": "A unique host address within the Gateway's WireGuard CIDR. Updating the address requires Gateway access. Set the Gateway serving node's address through its configuration."
                   },
                   "lan_ip": {
-                    "type": ["string", "null"],
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "format": "ipv4",
                     "description": "Private IPv4 host address for same-subnet traffic. Send null to clear it on update.",
                     "example": "192.168.6.40"
@@ -1807,7 +1828,9 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["data"],
+                  "required": [
+                    "data"
+                  ],
                   "properties": {
                     "data": {
                       "$ref": "#/components/schemas/Node"
@@ -4447,7 +4470,10 @@
                     }
                   },
                   "never_sleep": {
-                    "type": ["boolean", "null"],
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
                     "description": "Keeps the Instance awake when true. A null value follows the default. Any attached Node service keeps a development Instance awake by default. An attached PowerSync service keeps a production Instance awake by default."
                   }
                 }
@@ -4917,7 +4943,10 @@
                   },
                   "network": {
                     "type": "string",
-                    "enum": ["wireguard", "lan"],
+                    "enum": [
+                      "wireguard",
+                      "lan"
+                    ],
                     "default": "wireguard",
                     "description": "Select lan only when both Nodes record private IPv4 addresses in one /24 and the database server publishes on its LAN address."
                   },
@@ -5068,7 +5097,7 @@
     "/api/v1/instances/{instance}/node-service-targets": {
       "get": {
         "operationId": "instance-node-service-list",
-        "summary": "List an Instance’s Node services",
+        "summary": "List an Instance\u2019s Node services",
         "tags": [
           "Instances"
         ],
@@ -5319,7 +5348,7 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
-        "description": "Starts an instance.node_service_detach Operation that withdraws the selected target’s network access and removes the record. Access shared by another target stays available.",
+        "description": "Starts an instance.node_service_detach Operation that withdraws the selected target\u2019s network access and removes the record. Access shared by another target stays available.",
         "responses": {
           "202": {
             "description": "The running Operation.",
@@ -5596,12 +5625,28 @@
                   "name",
                   "runtime"
                 ],
-                "if": { "properties": { "runtime": { "const": "docker" } } },
-                "then": {
-                  "required": ["image"],
-                  "properties": { "target_type": { "const": "node" } }
+                "if": {
+                  "properties": {
+                    "runtime": {
+                      "const": "docker"
+                    }
+                  }
                 },
-                "else": { "required": ["command"] },
+                "then": {
+                  "required": [
+                    "image"
+                  ],
+                  "properties": {
+                    "target_type": {
+                      "const": "node"
+                    }
+                  }
+                },
+                "else": {
+                  "required": [
+                    "command"
+                  ]
+                },
                 "properties": {
                   "target_type": {
                     "type": "string",
@@ -8904,7 +8949,7 @@
         "tags": [
           "Conn"
         ],
-        "description": "Returns the calling node's held bearer session for an Instance's Conn Server (`200 OK` with `Cache-Control: no-store`), or starts `conn.session_hold` (`202 Accepted`) to mint one.",
+        "description": "Returns the calling node's held bearer session for a host Node's or development Instance's Conn Server (`200 OK` with `Cache-Control: no-store`), or starts `conn.session_hold` (`202 Accepted`) to mint an Instance session.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ConnEnvironmentId"
@@ -9760,10 +9805,10 @@
                 ],
                 "additionalProperties": false,
                 "properties": {
-                "pinned": {
-                  "type": "boolean",
-                  "description": "Skip this Tool during nightly and on-demand node maintenance."
-                },
+                  "pinned": {
+                    "type": "boolean",
+                    "description": "Skip this Tool during nightly and on-demand node maintenance."
+                  },
                   "node": {
                     "type": "string"
                   },
@@ -10130,10 +10175,10 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                "pinned": {
-                  "type": "boolean",
-                  "description": "Skip this Tool during nightly and on-demand node maintenance."
-                },
+                  "pinned": {
+                    "type": "boolean",
+                    "description": "Skip this Tool during nightly and on-demand node maintenance."
+                  },
                   "desired_version": {
                     "type": [
                       "string",
@@ -10359,10 +10404,10 @@
                 ],
                 "additionalProperties": false,
                 "properties": {
-                "pinned": {
-                  "type": "boolean",
-                  "description": "Skip this Tool during nightly and on-demand node maintenance."
-                },
+                  "pinned": {
+                    "type": "boolean",
+                    "description": "Skip this Tool during nightly and on-demand node maintenance."
+                  },
                   "node": {
                     "type": "string",
                     "description": "Node name."
@@ -11420,7 +11465,9 @@
             "name": "node",
             "in": "query",
             "description": "Filter to Schedules owned by this Node.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "$ref": "#/components/parameters/Limit"
@@ -11495,13 +11542,30 @@
                   "calendar",
                   "command"
                 ],
-                "if": { "properties": { "target_type": { "const": "node" } } },
-                "then": { "required": ["node"] },
-                "else": { "required": ["target_id"] },
+                "if": {
+                  "properties": {
+                    "target_type": {
+                      "const": "node"
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "node"
+                  ]
+                },
+                "else": {
+                  "required": [
+                    "target_id"
+                  ]
+                },
                 "properties": {
                   "target_type": {
                     "type": "string",
-                    "enum": ["instance", "node"],
+                    "enum": [
+                      "instance",
+                      "node"
+                    ],
                     "description": "Whether the Schedule runs on a Node or in an Instance."
                   },
                   "target_id": {
@@ -11832,7 +11896,7 @@
         "tags": [
           "Schedules"
         ],
-        "description": "Returns the Schedule service journal, newest first, with the Instance’s stored `.env` secrets and Schedule command redacted. This read starts no Operation.",
+        "description": "Returns the Schedule service journal, newest first, with the Instance\u2019s stored `.env` secrets and Schedule command redacted. This read starts no Operation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ScheduleId"
@@ -13558,9 +13622,15 @@
       "post": {
         "operationId": "metrics-enable",
         "summary": "Deploy Prometheus and Grafana on a node",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "Deploys the Metrics stack, provisions the Orbit dashboards, keeps seven days of Prometheus samples, and publishes Grafana at metrics.orbit or the configured fleet suffix. The selected node needs Docker, an active Caddy role, and a WireGuard address.",
-        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -13568,9 +13638,15 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["node"],
+                "required": [
+                  "node"
+                ],
                 "properties": {
-                  "node": { "type": "string", "minLength": 1, "description": "The registered name of the node that will run Metrics." }
+                  "node": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The registered name of the node that will run Metrics."
+                  }
                 }
               }
             }
@@ -13579,27 +13655,57 @@
         "responses": {
           "202": {
             "description": "The metrics.enable Operation was started.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "description": "The selected node does not exist." },
-          "409": { "description": "The extension is disabled, another Metrics Operation is running, or the stack cannot be placed on the selected node." },
-          "422": { "description": "The node input is invalid." }
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The selected node does not exist."
+          },
+          "409": {
+            "description": "The extension is disabled, another Metrics Operation is running, or the stack cannot be placed on the selected node."
+          },
+          "422": {
+            "description": "The node input is invalid."
+          }
         }
       },
       "delete": {
         "operationId": "metrics-disable",
         "summary": "Remove the Metrics stack",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "Unpublishes the Grafana Route and removes both Docker Processes. The data volumes and Grafana credentials stay available for the next deployment.",
-        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "responses": {
           "202": {
             "description": "The metrics.disable Operation was started.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled or another Metrics Operation is running." }
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or another Metrics Operation is running."
+          }
         }
       }
     },
@@ -13607,41 +13713,81 @@
       "put": {
         "operationId": "metrics-exporter-enable",
         "summary": "Enable Metrics exporters on a node",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "Starts node_exporter and cAdvisor as Docker Processes on an online Linux node with Docker and a WireGuard address. Discovery also includes the node's managed Caddy and awake FrankenPHP Instances where available.",
         "parameters": [
-          { "$ref": "#/components/parameters/NodeName" },
-          { "$ref": "#/components/parameters/IdempotencyKey" }
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
         ],
         "responses": {
           "202": {
             "description": "The metrics.exporter_enable Operation was started or replayed.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "description": "The selected node does not exist." },
-          "409": { "description": "The extension is disabled, the node is unavailable, an exporter Operation is in progress on the node, or the idempotency key conflicts." },
-          "422": { "description": "The Idempotency-Key is invalid." }
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The selected node does not exist."
+          },
+          "409": {
+            "description": "The extension is disabled, the node is unavailable, an exporter Operation is in progress on the node, or the idempotency key conflicts."
+          },
+          "422": {
+            "description": "The Idempotency-Key is invalid."
+          }
         }
       },
       "delete": {
         "operationId": "metrics-exporter-disable",
         "summary": "Disable Metrics exporters on a node",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "Removes the node's scrape targets from discovery and destroys its exporter Docker Processes.",
         "parameters": [
-          { "$ref": "#/components/parameters/NodeName" },
-          { "$ref": "#/components/parameters/IdempotencyKey" }
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
         ],
         "responses": {
           "202": {
             "description": "The metrics.exporter_disable Operation was started or replayed.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "description": "The selected node does not exist." },
-          "409": { "description": "The extension is disabled, an exporter Operation is in progress on the node, or the idempotency key conflicts." },
-          "422": { "description": "The Idempotency-Key is invalid." }
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The selected node does not exist."
+          },
+          "409": {
+            "description": "The extension is disabled, an exporter Operation is in progress on the node, or the idempotency key conflicts."
+          },
+          "422": {
+            "description": "The Idempotency-Key is invalid."
+          }
         }
       }
     },
@@ -13649,7 +13795,9 @@
       "get": {
         "operationId": "metrics-status",
         "summary": "Show the Metrics stack and per-node exporter status",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "responses": {
           "200": {
             "description": "The stack placement and live Docker state for configured exporters. Offline nodes and unreachable Docker daemons report unknown runtime state for active Processes.",
@@ -13657,28 +13805,71 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["data"],
+                  "required": [
+                    "data"
+                  ],
                   "properties": {
                     "data": {
                       "type": "object",
-                      "required": ["enabled", "node", "url", "prometheus", "grafana", "exporters"],
+                      "required": [
+                        "enabled",
+                        "node",
+                        "url",
+                        "prometheus",
+                        "grafana",
+                        "exporters"
+                      ],
                       "properties": {
-                        "enabled": { "type": "boolean", "description": "Whether the Metrics stack has a placement." },
-                        "node": { "type": ["string", "null"] },
-                        "url": { "type": ["string", "null"], "format": "uri" },
-                        "prometheus": { "$ref": "#/components/schemas/MetricsProcessStatus" },
-                        "grafana": { "$ref": "#/components/schemas/MetricsProcessStatus" },
+                        "enabled": {
+                          "type": "boolean",
+                          "description": "Whether the Metrics stack has a placement."
+                        },
+                        "node": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "url": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "uri"
+                        },
+                        "prometheus": {
+                          "$ref": "#/components/schemas/MetricsProcessStatus"
+                        },
+                        "grafana": {
+                          "$ref": "#/components/schemas/MetricsProcessStatus"
+                        },
                         "exporters": {
                           "type": "array",
                           "items": {
                             "type": "object",
-                            "required": ["node", "enabled", "online", "node_exporter", "cadvisor"],
+                            "required": [
+                              "node",
+                              "enabled",
+                              "online",
+                              "node_exporter",
+                              "cadvisor"
+                            ],
                             "properties": {
-                              "node": { "type": "string" },
-                              "enabled": { "type": "boolean" },
-                              "online": { "type": "boolean" },
-                              "node_exporter": { "$ref": "#/components/schemas/MetricsProcessStatus" },
-                              "cadvisor": { "$ref": "#/components/schemas/MetricsProcessStatus" }
+                              "node": {
+                                "type": "string"
+                              },
+                              "enabled": {
+                                "type": "boolean"
+                              },
+                              "online": {
+                                "type": "boolean"
+                              },
+                              "node_exporter": {
+                                "$ref": "#/components/schemas/MetricsProcessStatus"
+                              },
+                              "cadvisor": {
+                                "$ref": "#/components/schemas/MetricsProcessStatus"
+                              }
                             }
                           }
                         }
@@ -13689,8 +13880,12 @@
               }
             }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled." }
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled."
+          }
         }
       }
     },
@@ -13698,27 +13893,48 @@
       "get": {
         "operationId": "metrics-credentials",
         "summary": "Read the Grafana administrator login",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "Returns the Grafana URL and verified administrator login to a WireGuard caller with Gateway access. Available over HTTP only.",
         "responses": {
           "200": {
             "description": "The Grafana administrator login.",
             "headers": {
-              "Cache-Control": { "schema": { "type": "string", "const": "no-store" } }
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
             },
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["data"],
+                  "required": [
+                    "data"
+                  ],
                   "properties": {
                     "data": {
                       "type": "object",
-                      "required": ["url", "username", "password"],
+                      "required": [
+                        "url",
+                        "username",
+                        "password"
+                      ],
                       "properties": {
-                        "url": { "type": "string", "format": "uri" },
-                        "username": { "type": "string" },
-                        "password": { "type": "string", "format": "password" }
+                        "url": {
+                          "type": "string",
+                          "format": "uri"
+                        },
+                        "username": {
+                          "type": "string"
+                        },
+                        "password": {
+                          "type": "string",
+                          "format": "password"
+                        }
                       }
                     }
                   }
@@ -13726,9 +13942,15 @@
               }
             }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension or Grafana is unavailable, or a Metrics Operation is in progress." },
-          "502": { "description": "The Gateway could not verify the login with Grafana." }
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension or Grafana is unavailable, or a Metrics Operation is in progress."
+          },
+          "502": {
+            "description": "The Gateway could not verify the login with Grafana."
+          }
         }
       }
     },
@@ -13736,18 +13958,38 @@
       "post": {
         "operationId": "metrics-credentials-reset",
         "summary": "Rotate the Grafana administrator password",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "Starts a password rotation for a WireGuard caller with Gateway access. Send an empty body. Once the Operation succeeds, retrieve the verified login over HTTP with metrics:credentials.",
-        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "responses": {
           "202": {
             "description": "The metrics.credentials_reset Operation was started or replayed.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "Metrics is unavailable, a Metrics Operation is in progress, or the idempotency key conflicts with an earlier request." },
-          "422": { "description": "The body or Idempotency-Key is invalid." },
-          "502": { "description": "The Gateway could not configure a trusted connection to Grafana." }
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "Metrics is unavailable, a Metrics Operation is in progress, or the idempotency key conflicts with an earlier request."
+          },
+          "422": {
+            "description": "The body or Idempotency-Key is invalid."
+          },
+          "502": {
+            "description": "The Gateway could not configure a trusted connection to Grafana."
+          }
         }
       }
     },
@@ -13755,12 +13997,20 @@
       "get": {
         "operationId": "metrics-grafana-authorize",
         "summary": "Check a WireGuard peer's Grafana access",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "Checks the calling WireGuard peer for Gateway access. The managed Grafana Route uses this check before proxying requests.",
         "responses": {
-          "204": { "description": "The peer has access." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled." }
+          "204": {
+            "description": "The peer has access."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled."
+          }
         }
       }
     },
@@ -13768,7 +14018,9 @@
       "get": {
         "operationId": "metrics-discovery",
         "summary": "Discover the current Prometheus scrape targets",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "A Prometheus HTTP Service Discovery feed for Prometheus, Grafana, node_exporter, cAdvisor, node Caddy, FrankenPHP, and Gateway task insights. The WireGuard peer identity must match the node running Metrics. Gateway targets supply a __metrics_path__ label.",
         "responses": {
           "200": {
@@ -13779,18 +14031,35 @@
                   "type": "array",
                   "items": {
                     "type": "object",
-                    "required": ["targets", "labels"],
+                    "required": [
+                      "targets",
+                      "labels"
+                    ],
                     "properties": {
-                      "targets": { "type": "array", "items": { "type": "string" } },
-                      "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+                      "targets": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "labels": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        }
+                      }
                     }
                   }
                 }
               }
             }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled." }
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled."
+          }
         }
       }
     },
@@ -13798,18 +14067,48 @@
       "get": {
         "operationId": "metrics-scrape",
         "summary": "Scrape a managed web server through the Gateway",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "Returns Prometheus text from the local Caddy admin socket or a FrankenPHP Instance. Only the Metrics node's WireGuard peer can scrape a selected node. HTTP only.",
         "parameters": [
-          { "$ref": "#/components/parameters/NodeName" },
-          { "name": "source", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^(caddy|[1-9][0-9]*)$" }, "description": "caddy or the ID of an awake Instance on the selected node." }
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "name": "source",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(caddy|[1-9][0-9]*)$"
+            },
+            "description": "caddy or the ID of an awake Instance on the selected node."
+          }
         ],
         "responses": {
-          "200": { "description": "Prometheus metrics.", "content": { "text/plain": { "schema": { "type": "string" } } } },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "description": "The scrape target is not registered." },
-          "409": { "description": "The extension is disabled." },
-          "503": { "description": "The web server metrics are unavailable." }
+          "200": {
+            "description": "Prometheus metrics.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The scrape target is not registered."
+          },
+          "409": {
+            "description": "The extension is disabled."
+          },
+          "503": {
+            "description": "The web server metrics are unavailable."
+          }
         }
       }
     },
@@ -13817,20 +14116,35 @@
       "get": {
         "operationId": "metrics-task-insights",
         "summary": "Scrape task delivery metrics",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "description": "Returns per-Project gauges for task throughput, cycle time in seconds, review rounds, and failures by cause over the last 30 days. Available over HTTP to WireGuard peers with Gateway access and to the node running Metrics.",
         "responses": {
           "200": {
             "description": "Prometheus text exposition for Projects with task outcomes in the window. An empty scrape is returned when Tasks or Factory is disabled or there are no outcomes.",
             "headers": {
-              "Cache-Control": { "schema": { "type": "string", "const": "no-store" } }
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
             },
             "content": {
-              "text/plain; version=0.0.4; charset=utf-8": { "schema": { "type": "string" } }
+              "text/plain; version=0.0.4; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
             }
           },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The Metrics switch is off (extension.disabled)." }
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Metrics switch is off (extension.disabled)."
+          }
         }
       }
     },
@@ -13838,18 +14152,32 @@
       "get": {
         "operationId": "vault-status",
         "summary": "Show Vault configuration and last sync status",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "responses": {
-          "200": { "description": "Configuration status, managed item count, last successful sync time, and last sync error code." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled." }
+          "200": {
+            "description": "Configuration status, managed item count, last successful sync time, and last sync error code."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled."
+          }
         }
       },
       "put": {
         "operationId": "vault-setup",
         "summary": "Verify and store Vaultwarden credentials",
-        "tags": ["Extensions"],
-        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "tags": [
+          "Extensions"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -13857,35 +14185,83 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["url", "account", "client_id", "client_secret", "master_password", "collection_id"],
+                "required": [
+                  "url",
+                  "account",
+                  "client_id",
+                  "client_secret",
+                  "master_password",
+                  "collection_id"
+                ],
                 "properties": {
-                  "url": { "type": "string", "format": "uri", "description": "Vaultwarden URL as reached from the Gateway." },
-                  "account": { "type": "string", "description": "Email address of the personal API key's Vaultwarden account." },
-                  "client_id": { "type": "string", "writeOnly": true },
-                  "client_secret": { "type": "string", "format": "password", "writeOnly": true },
-                  "master_password": { "type": "string", "format": "password", "writeOnly": true },
-                  "collection_id": { "type": "string", "format": "uuid" }
+                  "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "description": "Vaultwarden URL as reached from the Gateway."
+                  },
+                  "account": {
+                    "type": "string",
+                    "description": "Email address of the personal API key's Vaultwarden account."
+                  },
+                  "client_id": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "client_secret": {
+                    "type": "string",
+                    "format": "password",
+                    "writeOnly": true
+                  },
+                  "master_password": {
+                    "type": "string",
+                    "format": "password",
+                    "writeOnly": true
+                  },
+                  "collection_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "202": { "description": "The vault.setup Operation was started." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled, another Vault Operation is running, or the configured target would change." },
-          "422": { "description": "The setup input is invalid." }
+          "202": {
+            "description": "The vault.setup Operation was started."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled, another Vault Operation is running, or the configured target would change."
+          },
+          "422": {
+            "description": "The setup input is invalid."
+          }
         }
       },
       "delete": {
         "operationId": "vault-destroy",
         "summary": "Remove managed Vaultwarden items and stored setup",
-        "tags": ["Extensions"],
-        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "tags": [
+          "Extensions"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "responses": {
-          "202": { "description": "The vault.teardown Operation was started." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled or another Vault Operation is running." }
+          "202": {
+            "description": "The vault.teardown Operation was started."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or another Vault Operation is running."
+          }
         }
       }
     },
@@ -13893,12 +14269,24 @@
       "post": {
         "operationId": "vault-sync",
         "summary": "Reconcile the Vaultwarden collection and repair drift",
-        "tags": ["Extensions"],
-        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "tags": [
+          "Extensions"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "responses": {
-          "202": { "description": "The vault.sync Operation was started." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled, setup is missing, or another Vault Operation is running." }
+          "202": {
+            "description": "The vault.sync Operation was started."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled, setup is missing, or another Vault Operation is running."
+          }
         }
       }
     },
@@ -13906,12 +14294,22 @@
       "get": {
         "operationId": "ai-router-status",
         "summary": "Show the AI Router setup and snapshot time",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "responses": {
-          "200": { "description": "Configuration status, collector hostname, and last collection time." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled." },
-          "503": { "description": "The snapshot could not be read." }
+          "200": {
+            "description": "Configuration status, collector hostname, and last collection time."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled."
+          },
+          "503": {
+            "description": "The snapshot could not be read."
+          }
         }
       },
       "post": {
@@ -13946,7 +14344,10 @@
                     "writeOnly": true
                   },
                   "cliproxy_client_key": {
-                    "type": ["string", "null"],
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "minLength": 1,
                     "maxLength": 512,
                     "format": "password",
@@ -14002,12 +14403,22 @@
       "get": {
         "operationId": "ai-router-provider-list",
         "summary": "List AI Router provider pools",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "responses": {
-          "200": { "description": "Provider pools from the latest snapshot." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled or AI Router has not been set up." },
-          "503": { "description": "The snapshot could not be read." }
+          "200": {
+            "description": "Provider pools from the latest snapshot."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or AI Router has not been set up."
+          },
+          "503": {
+            "description": "The snapshot could not be read."
+          }
         }
       }
     },
@@ -14015,16 +14426,35 @@
       "get": {
         "operationId": "ai-router-provider-show",
         "summary": "Show an AI Router provider pool",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "parameters": [
-          { "name": "provider", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "The provider pool and its accounts from the latest snapshot." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "description": "The extension is disabled or AI Router has not been set up." },
-          "503": { "description": "The snapshot could not be read." }
+          "200": {
+            "description": "The provider pool and its accounts from the latest snapshot."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is disabled or AI Router has not been set up."
+          },
+          "503": {
+            "description": "The snapshot could not be read."
+          }
         }
       }
     },
@@ -14032,12 +14462,22 @@
       "get": {
         "operationId": "ai-router-model-list",
         "summary": "List AI Router models",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "responses": {
-          "200": { "description": "Model entries from the latest snapshot." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled or AI Router has not been set up." },
-          "503": { "description": "The snapshot could not be read." }
+          "200": {
+            "description": "Model entries from the latest snapshot."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or AI Router has not been set up."
+          },
+          "503": {
+            "description": "The snapshot could not be read."
+          }
         }
       }
     },
@@ -14046,7 +14486,9 @@
         "operationId": "ai-router-task-guard",
         "summary": "Write, replace, or remove a development Instance's task model guard",
         "description": "Starts an ai_router.task_guard Operation. An update replaces the policy and keeps the number of admitted requests. Instance teardown removes the guard and its usage.",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -14059,32 +14501,59 @@
               "schema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["instance_id"],
+                "required": [
+                  "instance_id"
+                ],
                 "properties": {
-                  "instance_id": { "type": "integer", "minimum": 1, "description": "The task's development Instance ID." },
+                  "instance_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The task's development Instance ID."
+                  },
                   "allowed_models": {
                     "type": "array",
-                    "items": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
                     "maxItems": 128,
                     "description": "Required for writes. Exact model IDs without whitespace or control characters. An empty list denies all models. Omit for removal."
                   },
                   "max_requests": {
-                    "type": ["integer", "null"],
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
                     "minimum": 0,
                     "description": "Optional lifetime limit on admitted model calls. Discovery does not count. Null or omission means unlimited. Omit for removal."
                   },
-                  "remove": { "type": "boolean", "default": false, "description": "Remove the guard and its usage. Repeating removal is safe." }
+                  "remove": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Remove the guard and its usage. Repeating removal is safe."
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "202": { "description": "The ai_router.task_guard Operation was started." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "description": "The extension is disabled, the Gateway has no serving node, or the Instance cannot be guarded." },
-          "422": { "description": "The guard input is invalid." }
+          "202": {
+            "description": "The ai_router.task_guard Operation was started."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is disabled, the Gateway has no serving node, or the Instance cannot be guarded."
+          },
+          "422": {
+            "description": "The guard input is invalid."
+          }
         }
       }
     },
@@ -14092,17 +14561,38 @@
       "post": {
         "operationId": "ai-router-account-enable",
         "summary": "Enable a CLIProxyAPI account and request a snapshot refresh",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "parameters": [
-          { "name": "account", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "account",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "CLIProxyAPI enabled the account." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "description": "The extension is disabled, AI Router has not been set up, or another request holds the setup lock." },
-          "502": { "description": "CLIProxyAPI could not change the account state." },
-          "503": { "description": "The snapshot could not be read." }
+          "200": {
+            "description": "CLIProxyAPI enabled the account."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is disabled, AI Router has not been set up, or another request holds the setup lock."
+          },
+          "502": {
+            "description": "CLIProxyAPI could not change the account state."
+          },
+          "503": {
+            "description": "The snapshot could not be read."
+          }
         }
       }
     },
@@ -14110,17 +14600,38 @@
       "post": {
         "operationId": "ai-router-account-disable",
         "summary": "Disable a CLIProxyAPI account and request a snapshot refresh",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "parameters": [
-          { "name": "account", "in": "path", "required": true, "schema": { "type": "string" } }
+          {
+            "name": "account",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
         ],
         "responses": {
-          "200": { "description": "CLIProxyAPI disabled the account." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "description": "The extension is disabled, AI Router has not been set up, or another request holds the setup lock." },
-          "502": { "description": "CLIProxyAPI could not change the account state." },
-          "503": { "description": "The snapshot could not be read." }
+          "200": {
+            "description": "CLIProxyAPI disabled the account."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is disabled, AI Router has not been set up, or another request holds the setup lock."
+          },
+          "502": {
+            "description": "CLIProxyAPI could not change the account state."
+          },
+          "503": {
+            "description": "The snapshot could not be read."
+          }
         }
       }
     },
@@ -14128,12 +14639,22 @@
       "get": {
         "operationId": "ai-router-collector-snapshot",
         "summary": "Read the collector snapshot in CodexBar format",
-        "tags": ["Extensions"],
+        "tags": [
+          "Extensions"
+        ],
         "responses": {
-          "200": { "description": "The collector payload from the latest snapshot." },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "description": "The extension is disabled or AI Router has not been set up." },
-          "503": { "description": "The snapshot could not be read." }
+          "200": {
+            "description": "The collector payload from the latest snapshot."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or AI Router has not been set up."
+          },
+          "503": {
+            "description": "The snapshot could not be read."
+          }
         }
       }
     },
@@ -15426,8 +15947,12 @@
                 "description": "Supply all five fields on the first update. Later updates may omit stored settings. Supply both credentials together when replacing them.",
                 "additionalProperties": false,
                 "dependentRequired": {
-                  "access_key_id": ["secret_access_key"],
-                  "secret_access_key": ["access_key_id"]
+                  "access_key_id": [
+                    "secret_access_key"
+                  ],
+                  "secret_access_key": [
+                    "access_key_id"
+                  ]
                 },
                 "properties": {
                   "endpoint": {
@@ -17584,11 +18109,15 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["data"],
+                  "required": [
+                    "data"
+                  ],
                   "properties": {
                     "data": {
                       "type": "object",
-                      "required": ["available"],
+                      "required": [
+                        "available"
+                      ],
                       "properties": {
                         "available": {
                           "type": "boolean"
@@ -17621,7 +18150,11 @@
                           "description": "Top pages by visitors for the requested period, or the last 30 days by default.",
                           "items": {
                             "type": "object",
-                            "required": ["path", "visitors", "pageviews"],
+                            "required": [
+                              "path",
+                              "visitors",
+                              "pageviews"
+                            ],
                             "properties": {
                               "path": {
                                 "type": "string",
@@ -18156,7 +18689,7 @@
           {
             "name": "cursor",
             "in": "query",
-            "description": "The previous page’s `meta.next_cursor` value.",
+            "description": "The previous page\u2019s `meta.next_cursor` value.",
             "schema": {
               "type": "string"
             }
@@ -18234,7 +18767,7 @@
                   "project_id": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Required for a top-level task. If supplied with parent_id, it must match the parent’s Project."
+                    "description": "Required for a top-level task. If supplied with parent_id, it must match the parent\u2019s Project."
                   },
                   "parent_id": {
                     "type": "integer",
@@ -18272,7 +18805,7 @@
                     ],
                     "minimum": 1,
                     "maximum": 2147483647,
-                    "description": "The GitHub issue the task’s pull request closes."
+                    "description": "The GitHub issue the task\u2019s pull request closes."
                   },
                   "subtasks": {
                     "type": "array",
@@ -18601,7 +19134,7 @@
         "description": "Lists the Gateway-managed agents and their Conn conversations. Inspecting an active task refreshes usage and line diff after the 10-second freshness window.",
         "responses": {
           "200": {
-            "description": "The task’s agents, in creation order.",
+            "description": "The task\u2019s agents, in creation order.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18770,7 +19303,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project’s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -18996,7 +19529,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. Inspecting an active task refreshes its agents’ usage and line diff after the 10-second freshness window. Read those metrics with task:agent:list.",
+        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. Inspecting an active task refreshes its agents\u2019 usage and line diff after the 10-second freshness window. Read those metrics with task:agent:list.",
         "responses": {
           "200": {
             "description": "The task or subtask.",
@@ -19093,7 +19626,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Update a task’s title and brief in backlog, or move it between backlog and todo. Moving to todo checks readiness. Set the task’s own deliverables in backlog or todo. A subtask’s title, brief, deliverables, and position can change in backlog or while the subtask is still in todo and its task is open.",
+        "description": "Update a task\u2019s title and brief in backlog, or move it between backlog and todo. Moving to todo checks readiness. Set the task\u2019s own deliverables in backlog or todo. A subtask\u2019s title, brief, deliverables, and position can change in backlog or while the subtask is still in todo and its task is open.",
         "requestBody": {
           "required": true,
           "content": {
@@ -19641,7 +20174,10 @@
             "required": true,
             "description": "The profile's id, or its name.",
             "schema": {
-              "type": ["integer", "string"]
+              "type": [
+                "integer",
+                "string"
+              ]
             }
           }
         ],
@@ -19733,7 +20269,10 @@
             "required": true,
             "description": "The profile's id, or its name.",
             "schema": {
-              "type": ["integer", "string"]
+              "type": [
+                "integer",
+                "string"
+              ]
             }
           }
         ],
@@ -19843,6 +20382,209 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/conn/environments": {
+      "post": {
+        "operationId": "conn-environment-register",
+        "summary": "Register the calling node's host Conn Server",
+        "tags": [
+          "Conn"
+        ],
+        "description": "Registers or refreshes the calling WireGuard node's host Conn Server with an Orbit Gateway admin session. Verifies the server descriptor and admin session over WireGuard, stores the admin session encrypted, and revokes earlier Orbit Gateway sessions on the server.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "environment_id",
+                  "label",
+                  "url",
+                  "admin_session"
+                ],
+                "properties": {
+                  "environment_id": {
+                    "type": "string",
+                    "description": "Environment ID from /.well-known/t3/environment."
+                  },
+                  "label": {
+                    "type": "string",
+                    "description": "Display label for the host Conn Server."
+                  },
+                  "url": {
+                    "type": "string",
+                    "description": "WireGuard HTTP(S) base URL matching the calling node's registered address."
+                  },
+                  "admin_session": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "description": "Bearer token of an Orbit Gateway CLI admin session on this host Conn Server."
+                  },
+                  "is_primary_agent": {
+                    "type": "boolean",
+                    "description": "Optional flag marking this host Node as the primary agent entry point."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Host Conn Server registered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "node",
+                        "environment_id",
+                        "label",
+                        "url",
+                        "is_primary_agent",
+                        "admin_session_expires_at"
+                      ],
+                      "properties": {
+                        "node": {
+                          "type": "string"
+                        },
+                        "environment_id": {
+                          "type": "string"
+                        },
+                        "label": {
+                          "type": "string"
+                        },
+                        "url": {
+                          "type": "string"
+                        },
+                        "is_primary_agent": {
+                          "type": "boolean"
+                        },
+                        "admin_session_expires_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`peer.identity_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (`conn.environment_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation.failed`, `conn.environment_mismatch`, `conn.admin_session_invalid`, `conn.host_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Host Conn Server unreachable (`conn.host_unreachable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conn/environments/{environment}": {
+      "delete": {
+        "operationId": "conn-environment-unregister",
+        "summary": "Unregister a host Conn Server",
+        "tags": [
+          "Conn"
+        ],
+        "description": "Removes a host Node's Conn Server registration (called by the owning node or a caller with Gateway authority), revokes its held sessions, and logs out the Gateway's admin session.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ConnEnvironmentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unregister result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "removed"
+                      ],
+                      "properties": {
+                        "removed": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (`conn.environment_is_instance`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -21179,7 +21921,10 @@
             "description": "Hostname or address of the node."
           },
           "lan_ip": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "ipv4",
             "description": "The Node's recorded IPv4 LAN address. New addresses must be private IPv4 hosts."
           },
@@ -21321,6 +22066,41 @@
           "settings": {
             "$ref": "#/components/schemas/NodeRoleSettings",
             "description": "Stored per-node role settings overrides (`{}` when every field uses its default)."
+          },
+          "conn": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "environment_id",
+                  "label",
+                  "url",
+                  "is_primary_agent"
+                ],
+                "properties": {
+                  "environment_id": {
+                    "type": "string",
+                    "description": "Host Conn Server environment identifier."
+                  },
+                  "label": {
+                    "type": "string",
+                    "description": "Display label reported by the host Conn Server."
+                  },
+                  "url": {
+                    "type": "string",
+                    "description": "WireGuard URL of the host Node's Conn Server."
+                  },
+                  "is_primary_agent": {
+                    "type": "boolean",
+                    "description": "Whether this host Node is the default agent entry point for mobile clients."
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Host Conn Server registration visible to callers granted access to this node, or null."
           }
         }
       },
@@ -21502,11 +22282,22 @@
       },
       "MetricsProcessStatus": {
         "type": "string",
-        "enum": ["running", "stopped", "failed", "pending", "missing", "unknown"]
+        "enum": [
+          "running",
+          "stopped",
+          "failed",
+          "pending",
+          "missing",
+          "unknown"
+        ]
       },
       "AnalyticsTrackingCname": {
         "type": "object",
-        "required": ["type", "name", "value"],
+        "required": [
+          "type",
+          "name",
+          "value"
+        ],
         "properties": {
           "type": {
             "type": "string",
@@ -23175,7 +23966,10 @@
             "description": "Node private IPv4 address the server publishes on once active, or null."
           },
           "lan_address": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "ipv4",
             "description": "The LAN address that the database server published on, once confirmed by the Node."
           },
@@ -24611,24 +25405,46 @@
           },
           "target_type": {
             "type": "string",
-            "enum": ["instance", "node"],
+            "enum": [
+              "instance",
+              "node"
+            ],
             "description": "Whether the Schedule runs on a Node or in an Instance."
           },
           "target_id": {
-            "type": ["integer", "null"],
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 1,
             "description": "Numeric Instance ID."
           },
           "instance_id": {
-            "type": ["integer", "null"],
+            "type": [
+              "integer",
+              "null"
+            ],
             "description": "Instance ID when the Schedule runs in an Instance."
           },
           "node": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Node name when the Schedule runs on a Node."
           },
-          "working_directory": { "type": ["string", "null"] },
-          "user": { "type": ["string", "null"] },
+          "working_directory": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "project_schedule_id": {
             "type": [
               "string",

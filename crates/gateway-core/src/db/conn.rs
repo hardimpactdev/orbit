@@ -287,9 +287,10 @@ pub async fn hold_operation(held: i64) -> Result<Option<String>> {
     .await
 }
 
-/// Every open session of `consumer` on Instances of `serving` turns `revoking` and loses its token, so the Gateway never
-/// hands it out again.
+/// Every open session of `consumer` on Instances and host Conn Servers of `serving` turns `revoking` and loses its
+/// token, so the Gateway never hands it out again.
 pub async fn mark_revoking(consumer: &str, serving: &str, now: DateTime<Utc>) -> Result<()> {
+    let ts_now = ts(now);
     sql(
         "UPDATE conn_held_sessions SET status = ?3, token = NULL, updated_at = ?4
          WHERE consumer = ?1 AND status IN ('issuing', 'held')
@@ -298,9 +299,10 @@ pub async fn mark_revoking(consumer: &str, serving: &str, now: DateTime<Utc>) ->
     .bind(consumer)
     .bind(serving)
     .bind(status::REVOKING)
-    .bind(ts(now))
+    .bind(&ts_now)
     .update()
     .await?;
+    mark_node_revoking(consumer, serving, now).await?;
     Ok(())
 }
 
@@ -340,16 +342,23 @@ pub async fn transfer_revocations(instance_id: i64) -> Result<Vec<Revocation>> {
     .collect()
 }
 
-/// Every Conn access edge using a node as either consumer or serving host.
+/// Every Conn access edge using a node as either consumer or serving host (Instances and host Conn Servers).
 pub async fn identity_session_edges(node: &str) -> Result<Vec<(String, String)>> {
-    sql("SELECT DISTINCT s.consumer, i.node FROM conn_held_sessions s JOIN instances i ON i.id = s.instance_id
-         WHERE s.consumer = ?1 OR i.node = ?1 ORDER BY 1, 2")?
-        .bind(node)
-        .select()
-        .await?
-        .iter()
-        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
-        .collect()
+    sql("SELECT consumer, serving FROM (
+             SELECT s.consumer AS consumer, i.node AS serving
+             FROM conn_held_sessions s JOIN instances i ON i.id = s.instance_id
+             WHERE s.consumer = ?1 OR i.node = ?1
+             UNION
+             SELECT s.consumer AS consumer, s.node AS serving
+             FROM conn_node_held_sessions s
+             WHERE s.consumer = ?1 OR s.node = ?1
+         ) ORDER BY 1, 2")?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
 }
 
 /// The Instances of `serving` on whose server `consumer` still has sessions to revoke.
@@ -376,6 +385,368 @@ pub async fn revoking(instance_id: i64, consumer: &str) -> Result<Vec<Held>> {
     .iter()
     .map(held)
     .collect()
+}
+
+// ---- host node Conn Server environments & held sessions ----
+
+/// A host Node's registered Conn Server (e.g. `nick`, `mini`, `beast`, `agent`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeEnvironment {
+    pub node: String,
+    pub environment_id: String,
+    pub label: String,
+    pub url: String,
+    /// Admin bearer session minted by the host server (`label = "Orbit Gateway"`), encrypted at rest.
+    pub admin_session: String,
+    pub admin_session_expires_at: Option<String>,
+    pub is_primary_agent: bool,
+}
+
+fn node_environment(r: &Row) -> Result<NodeEnvironment> {
+    Ok(NodeEnvironment {
+        node: r.try_get(0)?,
+        environment_id: r.try_get(1)?,
+        label: r.try_get(2)?,
+        url: r.try_get(3)?,
+        admin_session: r.try_get::<Encrypted<String>>(4)?.into_inner(),
+        admin_session_expires_at: r.try_get(5)?,
+        is_primary_agent: r.try_get::<i64>(6)? != 0,
+    })
+}
+
+/// Public summary of a host Node's Conn Server (omitting the encrypted `admin_session`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeEnvironmentSummary {
+    pub node: String,
+    pub environment_id: String,
+    pub label: String,
+    pub url: String,
+    pub is_primary_agent: bool,
+}
+
+fn node_environment_summary(r: &Row) -> Result<NodeEnvironmentSummary> {
+    Ok(NodeEnvironmentSummary {
+        node: r.try_get(0)?,
+        environment_id: r.try_get(1)?,
+        label: r.try_get(2)?,
+        url: r.try_get(3)?,
+        is_primary_agent: r.try_get::<i64>(4)? != 0,
+    })
+}
+
+/// Resolves the serving node of any registered Conn environment (Instance or host Node).
+pub async fn serving_node(environment_id: &str) -> Result<Option<String>> {
+    if let Some(env) = by_environment(environment_id).await? {
+        return Ok(Some(env.node));
+    }
+    sql("SELECT node FROM conn_node_environments WHERE environment_id = ?1")?
+        .bind(environment_id)
+        .scalar()
+        .await
+}
+
+pub async fn node_env(node: &str) -> Result<Option<NodeEnvironment>> {
+    sql(
+        "SELECT node, environment_id, label, url, admin_session, admin_session_expires_at, is_primary_agent
+         FROM conn_node_environments WHERE node = ?1",
+    )?
+    .bind(node)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(node_environment)
+    .transpose()
+}
+
+pub async fn node_env_by_environment(id: &str) -> Result<Option<NodeEnvironment>> {
+    sql(
+        "SELECT node, environment_id, label, url, admin_session, admin_session_expires_at, is_primary_agent
+         FROM conn_node_environments WHERE environment_id = ?1",
+    )?
+    .bind(id)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(node_environment)
+    .transpose()
+}
+
+pub async fn node_env_summary(node: &str) -> Result<Option<NodeEnvironmentSummary>> {
+    sql("SELECT node, environment_id, label, url, is_primary_agent
+         FROM conn_node_environments WHERE node = ?1")?
+    .bind(node)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(node_environment_summary)
+    .transpose()
+}
+
+pub async fn list_node_env_summaries() -> Result<Vec<NodeEnvironmentSummary>> {
+    sql("SELECT node, environment_id, label, url, is_primary_agent
+         FROM conn_node_environments ORDER BY node")?
+    .select()
+    .await?
+    .iter()
+    .map(node_environment_summary)
+    .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_node_env(
+    node: &str,
+    environment_id: &str,
+    label: &str,
+    url: &str,
+    admin_session: &str,
+    admin_session_expires_at: Option<&str>,
+    is_primary_agent: Option<bool>,
+    now: DateTime<Utc>,
+) -> Result<NodeEnvironment> {
+    let existing = node_env(node).await?;
+    let primary = is_primary_agent.unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .is_some_and(|current| current.is_primary_agent)
+    });
+    let ts_now = ts(now);
+    if primary {
+        sql(
+            "UPDATE conn_node_environments SET is_primary_agent = 0, updated_at = ?2
+             WHERE node <> ?1 AND is_primary_agent = 1",
+        )?
+        .bind(node)
+        .bind(&ts_now)
+        .update()
+        .await?;
+    }
+    let encrypted = encrypt(admin_session.to_owned()).await?;
+    let primary_int = i64::from(primary);
+    if let Some(current) = &existing {
+        // If the host reinstalled with a new environment_id, drop stale held sessions for the old server.
+        if current.environment_id != environment_id {
+            sql("DELETE FROM conn_node_held_sessions WHERE node = ?1")?
+                .bind(node)
+                .delete()
+                .await?;
+        }
+        sql("UPDATE conn_node_environments
+             SET environment_id = ?2, label = ?3, url = ?4, admin_session = ?5,
+                 admin_session_expires_at = ?6, is_primary_agent = ?7, updated_at = ?8
+             WHERE node = ?1")?
+        .bind(node)
+        .bind(environment_id)
+        .bind(label)
+        .bind(url)
+        .bind(&encrypted)
+        .bind(admin_session_expires_at)
+        .bind(primary_int)
+        .bind(&ts_now)
+        .update()
+        .await?;
+    } else {
+        sql("INSERT INTO conn_node_environments
+                 (node, environment_id, label, url, admin_session, admin_session_expires_at,
+                  is_primary_agent, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)")?
+        .bind(node)
+        .bind(environment_id)
+        .bind(label)
+        .bind(url)
+        .bind(&encrypted)
+        .bind(admin_session_expires_at)
+        .bind(primary_int)
+        .bind(&ts_now)
+        .statement()
+        .await?;
+    }
+    node_env(node)
+        .await?
+        .ok_or_else(|| laravel::Error::msg("upserted conn_node_environments row missing"))
+}
+
+pub async fn delete_node_env(node: &str) -> Result<bool> {
+    let deleted = sql("DELETE FROM conn_node_environments WHERE node = ?1")?
+        .bind(node)
+        .delete()
+        .await?;
+    Ok(deleted > 0)
+}
+
+/// One session a consumer node holds on a host Node's Conn Server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeHeld {
+    pub id: i64,
+    pub node: String,
+    pub consumer: String,
+    pub label: String,
+    pub status: String,
+    pub session_id: Option<String>,
+    pub token: Option<String>,
+}
+
+fn node_held(r: &Row) -> Result<NodeHeld> {
+    Ok(NodeHeld {
+        id: r.try_get(0)?,
+        node: r.try_get(1)?,
+        consumer: r.try_get(2)?,
+        label: r.try_get(3)?,
+        status: r.try_get(4)?,
+        session_id: r.try_get(5)?,
+        token: r
+            .try_get::<Option<Encrypted<String>>>(6)?
+            .map(Encrypted::into_inner),
+    })
+}
+
+pub async fn open_node_held(node: &str, consumer: &str) -> Result<Option<NodeHeld>> {
+    sql("SELECT id, node, consumer, label, status, session_id, token
+         FROM conn_node_held_sessions
+         WHERE node = ?1 AND consumer = ?2 AND status IN ('issuing', 'held')")?
+    .bind(node)
+    .bind(consumer)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(node_held)
+    .transpose()
+}
+
+pub async fn insert_node_issuing(
+    node: &str,
+    consumer: &str,
+    label: &str,
+    now: DateTime<Utc>,
+) -> Result<i64> {
+    let ts_now = ts(now);
+    sql(
+        "INSERT INTO conn_node_held_sessions (node, consumer, label, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
+    )?
+    .bind(node)
+    .bind(consumer)
+    .bind(label)
+    .bind(status::ISSUING)
+    .bind(&ts_now)
+    .insert_returning_id()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("insert returned no id"))
+}
+
+pub async fn set_node_held(
+    id: i64,
+    session_id: Option<&str>,
+    token: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let ts_now = ts(now);
+    let changed = sql("UPDATE conn_node_held_sessions
+         SET status = ?2, session_id = ?3, token = ?4, updated_at = ?5
+         WHERE id = ?1 AND status = ?6")?
+    .bind(id)
+    .bind(status::HELD)
+    .bind(session_id)
+    .bind(&encrypt(token.to_owned()).await?)
+    .bind(&ts_now)
+    .bind(status::ISSUING)
+    .update()
+    .await?;
+    if changed == 0
+        && let Some(sid) = session_id
+    {
+        sql("UPDATE conn_node_held_sessions SET session_id = ?2, updated_at = ?3 WHERE id = ?1")?
+            .bind(id)
+            .bind(sid)
+            .bind(&ts_now)
+            .update()
+            .await?;
+    }
+    Ok(changed > 0)
+}
+
+pub async fn mark_node_held_revoking(id: i64, now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "UPDATE conn_node_held_sessions SET status = ?2, token = NULL, updated_at = ?3
+         WHERE id = ?1 AND status IN ('issuing', 'held')",
+    )?
+    .bind(id)
+    .bind(status::REVOKING)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_node_revoking(consumer: &str, serving: &str, now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "UPDATE conn_node_held_sessions SET status = ?3, token = NULL, updated_at = ?4
+         WHERE consumer = ?1 AND node = ?2 AND status IN ('issuing', 'held')",
+    )?
+    .bind(consumer)
+    .bind(serving)
+    .bind(status::REVOKING)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_all_node_sessions_revoking(serving: &str, now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "UPDATE conn_node_held_sessions SET status = ?2, token = NULL, updated_at = ?3
+         WHERE node = ?1 AND status IN ('issuing', 'held')",
+    )?
+    .bind(serving)
+    .bind(status::REVOKING)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(())
+}
+
+pub async fn revoking_node_sessions(consumer: &str, serving: &str) -> Result<Vec<NodeHeld>> {
+    sql("SELECT id, node, consumer, label, status, session_id, token
+         FROM conn_node_held_sessions
+         WHERE consumer = ?1 AND node = ?2 AND status = 'revoking' ORDER BY id")?
+    .bind(consumer)
+    .bind(serving)
+    .select()
+    .await?
+    .iter()
+    .map(node_held)
+    .collect()
+}
+
+pub async fn revoking_node_edges() -> Result<Vec<(String, String)>> {
+    sql("SELECT DISTINCT consumer, node FROM conn_node_held_sessions
+         WHERE status = 'revoking' ORDER BY 1, 2")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
+pub async fn all_node_sessions_for_serving(serving: &str) -> Result<Vec<NodeHeld>> {
+    sql("SELECT id, node, consumer, label, status, session_id, token
+         FROM conn_node_held_sessions
+         WHERE node = ?1 ORDER BY id")?
+    .bind(serving)
+    .select()
+    .await?
+    .iter()
+    .map(node_held)
+    .collect()
+}
+
+pub async fn delete_node_held(ids: &[i64]) -> Result<()> {
+    for id in ids {
+        sql("DELETE FROM conn_node_held_sessions WHERE id = ?1")?
+            .bind(*id)
+            .delete()
+            .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

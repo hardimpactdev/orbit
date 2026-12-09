@@ -412,6 +412,8 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "operations/{id}" if matches!(*method, Method::GET | Method::HEAD) => param("id")
             .and_then(|id| id.parse().ok())
             .map_or(Scope::Gateway, Scope::Operation),
+        "conn/environments" if *method == Method::POST => Scope::Peer,
+        "conn/environments/{environment}" if *method == Method::DELETE => Scope::Peer,
         "conn/environments/{environment}/session" => param("environment")
             .cloned()
             .map_or(Scope::Gateway, Scope::Conn),
@@ -456,13 +458,13 @@ pub async fn admit(
     let consumer = caller.node.as_str();
     // Conn sessions outlive the request, so admission and revocation use the same direct access edge.
     if let Scope::Conn(environment) = scope
-        && let Some(env) = db::conn::by_environment(environment).await?
+        && let Some(serving) = db::conn::serving_node(environment).await?
     {
-        return Ok(if allows(consumer, &env.node).await? {
+        return Ok(if allows(consumer, &serving).await? {
             Ok(())
         } else {
             Err(Refused {
-                serving: Some(env.node),
+                serving: Some(serving),
             })
         });
     }

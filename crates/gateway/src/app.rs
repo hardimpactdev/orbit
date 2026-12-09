@@ -735,6 +735,8 @@ mod tests {
             "DROP TABLE analytics_tracking".to_owned(),
             "DROP TABLE conn_profile_bindings".to_owned(),
             "DROP TABLE conn_profiles".to_owned(),
+            "DROP TABLE conn_node_held_sessions".to_owned(),
+            "DROP TABLE conn_node_environments".to_owned(),
             "DROP TRIGGER project_document_search_insert".to_owned(),
             "DROP TRIGGER project_document_search_move".to_owned(),
             "DROP TRIGGER project_document_search_delete".to_owned(),

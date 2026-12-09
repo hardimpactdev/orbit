@@ -61,6 +61,10 @@ pub const INPUT_FIELDS: &[(&str, &[&str])] = &[
     ("database:create", &["slug", "server", "instance_id"]),
     ("database:user:create", &["username", "read_only"]),
     ("github:app:install", &["name", "owner"]),
+    (
+        "conn:environment:register",
+        &["environment_id", "label", "url", "is_primary_agent"],
+    ),
 ];
 
 pub const QUERY_FIELDS: &[(&str, &[&str])] = &[
