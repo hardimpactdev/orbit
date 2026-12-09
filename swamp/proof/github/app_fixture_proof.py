@@ -257,6 +257,20 @@ def main() -> int:
                              headers={"X-GitHub-Event": "ping", "X-Hub-Signature-256": sign(b"{}")})
     check("ping is answered", st == 200 and body["data"]["handled"] == "pong")
 
+    push = json.dumps({
+        "repository": {"full_name": "orbit-proof/unregistered-repository"},
+        "ref": "refs/heads/main",
+        "after": "a" * 40,
+    }).encode()
+    headers = {"X-GitHub-Event": "push", "X-Hub-Signature-256": sign(push),
+               "X-GitHub-Delivery": "proof-unmatched-push"}
+    st, body, _, _ = peer.call("POST", "github/webhook", raw=push, headers=headers)
+    check("a signed push without a deployment target is ignored",
+          st == 202 and body["data"] == {"event": "push", "handled": "ignored"}, str(body))
+    st, body, _, _ = peer.call("POST", "github/webhook", raw=push, headers=headers)
+    check("an ignored signed push records its delivery GUID",
+          st == 200 and body["data"] == {"event": "push", "handled": "duplicate"}, str(body))
+
     # Stored encrypted.
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     raw = con.execute("SELECT private_key || coalesce(webhook_secret, '') FROM github_app").fetchone()[0]

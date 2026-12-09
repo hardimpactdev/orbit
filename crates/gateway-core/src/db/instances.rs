@@ -523,7 +523,7 @@ pub async fn set_auto_deploy_state(id: i64, state: &Value, public_changed: bool)
     Ok(())
 }
 
-/// Active production Instances with automatic deployment on, in id order.
+/// Active production Instances with automatic deployment on, in id order, without their environment.
 pub async fn auto_deploying() -> Result<Vec<Instance>> {
     let rows = sql(concat!(
         "SELECT ",
@@ -534,11 +534,7 @@ pub async fn auto_deploying() -> Result<Vec<Instance>> {
     .bind(status::ACTIVE)
     .select()
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in &rows {
-        out.push(load(r).await?);
-    }
-    Ok(out)
+    rows.iter().map(row).collect()
 }
 
 /// Each active development Instance on `node` with its recorded address (the container's site upstream), in id order.

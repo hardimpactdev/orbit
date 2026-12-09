@@ -13,6 +13,7 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::container::Inject;
+use orbit_gateway_core::state::{AutoDeployWakeReason, wake_auto_deploy_after_commit};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -197,6 +198,11 @@ async fn update(
             let branch = branch.or_else(|| i.deployment_branch.clone());
             let shared = shared.unwrap_or_else(|| i.shared_paths.clone());
             idb::set_deployment(i.id, branch.as_deref(), shared.as_deref(), Utc::now()).await?;
+            if i.auto_deploy.enabled
+                && branch.as_deref().or(i.branch.as_deref()) != i.deployment_branch()
+            {
+                wake_auto_deploy_after_commit(i.id, AutoDeployWakeReason::PolicyChanged).await?;
+            }
         }
         if let Some(value) = never_sleep {
             idb::set_never_sleep(i.id, value, Utc::now()).await?;

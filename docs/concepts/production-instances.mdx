@@ -132,9 +132,13 @@ Idle production releases can sleep and wake locally through the node agent's `wa
 
 Turn automatic deployments on for an active production Instance with [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) (and off with [`instance:auto-deploy:disable`](/api/instance/auto-deploy-disable)). Automatic deployment starts only after a first release is live (`not_deployed` until then); a production [`instance:deploy`](/api/instance/deploy) without a `commit` builds the clone's commit for its first release and reads the deployment branch's head for every release after that.
 
-### Per-minute tick and source reads
+### Webhook delivery and source reads
 
-Every minute at second 30, `orbit-gateway` evaluates every enabled production Instance:
+With [GitHub App webhooks](/concepts/github-app) configured, a branch `push` immediately wakes automatic deployment for enabled production Instances on that repository and branch. Completed `check_suite` and `check_run` deliveries and commit `status` updates wake Instances for the repository. A matching completed check clears the failed-gate cache so the Gateway can check the commit again immediately.
+
+The Gateway also checks on startup, after a deployment finishes, and when you enable or resume automatic deployment or change its branch or merge check. A local timer wakes the Instance when a retry, failed-gate recheck, or stall alert is due. Without a webhook, the Gateway still checks enabled production Instances every minute at second 30.
+
+Each check uses the same source reads:
 
 - **Branch head and commits:** Reads the deployment branch head and, when a gate is configured, up to 20 first-parent commits (scanning at most 100) from GitHub's REST API (`ORBIT_GITHUB_API_URL`)—the same reads exposed by [`instance:deployment-source:head`](/api/instance/deployment-source-head) and [`instance:deployment-source:commits`](/api/instance/deployment-source-commits). When the stored [GitHub App](/concepts/github-app) is installed on the repository, the Gateway authenticates with a short-lived `contents: read` installation token; otherwise it calls GitHub anonymously (public repositories only; 60 requests an hour). Projects with `source_access: "gh_cli"` and non-`github.com` repositories cannot be read by the Gateway.
 - **Merge check gate:** Set or clear the Required check with [`instance:auto-deploy:policy:update`](/api/instance/auto-deploy-policy-update) (and inspect it with [`instance:deployment-source:checks`](/api/instance/deployment-source-checks)). When `merge_check` is set, the Gateway reads check runs through the GitHub App (`checks: read`; never anonymous). Every matching run must come from `github-actions` on that exact commit and complete with `success`; `missing` counts as `pending`. The tick picks the newest unblocked first-parent commit descending from `live` whose check passed. Without `merge_check`, every new branch head deploys (`instance:auto-deploy:enable` warns about this).
@@ -165,10 +169,6 @@ Automatic deployment derives all pause, block, and backoff memory from the Insta
 - **Capacity refusals never count:** `deployment.node_capacity` waits 10 minutes and never counts toward the three-failure block.
 - **Manual runs pause; rollbacks block:** Any manual [`instance:deploy`](/api/instance/deploy) or any [`instance:rollback`](/api/instance/rollback) after `resumed_after` pauses automatic deployment until you call [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) again (which sets `resumed_after` to the newest history row). Every rollback permanently blocks the commit it rolled away from, even after automatic deployment is re-enabled.
 - **Admission recheck:** Before starting an automatic `instance.deploy`, the Gateway re-checks the Instance in one transaction and refuses with `deployment.paused` (disabled, inactive, or paused) or `deployment.commit_blocked` (or `operation.target_busy`).
-
-<Note>
-  **Being built:** Activity entries (`auto_deploy.<result>`) and release alerts for automatic deploys, the 5-minute recheck cooldown for a failed gate, and a rollback superseding a queued deploy are being built.
-</Note>
 
 ## Capacity
 

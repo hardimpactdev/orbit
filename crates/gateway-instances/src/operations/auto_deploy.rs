@@ -1,5 +1,5 @@
-//! Automatic deployment of production Instances, run by the Gateway every minute at second 30 (Orbit's production
-//! policy, `docs/cli/instance/auto-deploy.mmd`, without Swamp: no schedule to publish and no callback).
+//! Automatic deployment of production Instances, driven by signed GitHub deliveries and local deadlines.
+//! Without a webhook it runs every minute at second 30.
 //!
 //! For each active production Instance with automatic deployment on, the tick reads its deployment branch's head. With
 //! a `merge_check`, it walks the branch's first-parent history back to the live commit and takes the newest commit that
@@ -18,11 +18,19 @@
 //! The tick's result (`up_to_date`, `started`, `deploying`, `gate_pending`, `gate_failed`, `no_green_commit`,
 //! `commit_failed`, `busy`, `backing_off`, `paused`, `not_deployed`, `failed`) is stored on the Instance.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Timelike, Utc};
+use orbit_gateway_core::state::{AutoDeployWakeReason, GitHubWebhookEvent, GitHubWebhookSignal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::{
+    sync::Notify,
+    time::{self, Instant, Interval, MissedTickBehavior},
+};
 use uuid::Uuid;
 
 use super::{db_err, instances as ops, production};
@@ -318,6 +326,7 @@ struct TickCtx<'a> {
     instance: &'a Instance,
     project: &'a Project,
     now: DateTime<Utc>,
+    webhook_configured: bool,
 }
 
 /// Reads the same branch history and checks the public source endpoints expose.
@@ -343,22 +352,6 @@ async fn gated_facts(
         head: walked.head,
         candidates: Some(candidates),
     })
-}
-
-/// One tick for every Instance with automatic deployment on. A failure of one never stops the others.
-pub async fn tick(state: &AppState) {
-    let instances = match idb::auto_deploying().await {
-        Ok(i) => i,
-        Err(err) => {
-            tracing::error!(%err, "auto-deploy: list Instances");
-            return;
-        }
-    };
-    for i in instances {
-        if let Err(err) = tick_one_at(state, &i, Utc::now()).await {
-            tracing::warn!(instance = i.id, %err, "auto-deploy tick");
-        }
-    }
 }
 
 fn result(r: &str, commit: Option<&str>, head: Option<&str>) -> Value {
@@ -515,6 +508,7 @@ async fn store_and_notify(
     }
     if res_str == "gate_failed"
         && let Some(cache) = &internal.gate
+        && cache.recheck_at > ctx.now
     {
         next["gate_recheck_at"] = json!(cache.recheck_at);
     }
@@ -605,7 +599,18 @@ async fn record_tick_activity(
 }
 
 /// Evaluates one Instance at a supplied time so the cooldown and stall window are deterministic.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub async fn tick_one_at(state: &AppState, i: &Instance, now: DateTime<Utc>) -> Result<(), String> {
+    evaluate_instance(state, i, now, false, false).await
+}
+
+async fn evaluate_instance(
+    state: &AppState,
+    i: &Instance,
+    now: DateTime<Utc>,
+    webhook_configured: bool,
+    invalidate_gate: bool,
+) -> Result<(), String> {
     if !i.auto_deploy.enabled || !i.is_production() || i.status != idb::status::ACTIVE {
         return Ok(());
     }
@@ -618,10 +623,14 @@ pub async fn tick_one_at(state: &AppState, i: &Instance, now: DateTime<Utc>) -> 
         instance: i,
         project: &p,
         now,
+        webhook_configured,
     };
     let all_rows = rows(i.id).await?;
     let history = memory(i, &all_rows).await.map_err(db_err)?;
     let mut internal = InternalState::from_state(i.auto_deploy.state.as_ref());
+    if invalidate_gate {
+        internal.gate = None;
+    }
     let mut alerts = Vec::new();
     if let Some(alert) = failed_deploy_alert(i, &p, &all_rows, &mut internal.alerts) {
         alerts.push(alert);
@@ -638,7 +647,7 @@ pub async fn tick_one_at(state: &AppState, i: &Instance, now: DateTime<Utc>) -> 
         if let Some(id) =
             state
                 .locks
-                .operation_holding(&ops::instance_key(i.id), &ops::holding_kinds(), None)
+                .operation_holding(&ops::instance_key(i.id), &ops::busy_kinds(), None)
             && let Some(holder) = db::get_operation(id)
                 .await
                 .map_err(db_err)?
@@ -677,7 +686,12 @@ async fn evaluate(
             None,
         );
     };
-    let head = match source::head(ctx.state, ctx.project, branch).await {
+    let head = match crate::github::retry_webhook_read(
+        || source::head(ctx.state, ctx.project, branch),
+        |_| ctx.webhook_configured,
+    )
+    .await
+    {
         Ok(head) => head,
         Err(e) => return failure(e.code(), &e.to_string(), None, None),
     };
@@ -688,24 +702,33 @@ async fn evaluate(
         .filter(|_| head != live)
     {
         let key = |head: &str| json!([branch, head, live, gate, history.blocked]).to_string();
-        if cache
-            .as_ref()
-            .is_some_and(|c| c.key == key(&head) && ctx.now < c.recheck_at)
-        {
+        let cached = cache.take().filter(|c| c.key == key(&head));
+        if cached.as_ref().is_some_and(|c| ctx.now < c.recheck_at) {
+            *cache = cached;
             return result("gate_failed", Some(&head), Some(&head));
         }
-        *cache = None;
-        let facts =
-            match gated_facts(ctx.state, ctx.project, branch, live, gate, &history.blocked).await {
-                Ok(facts) => facts,
-                Err(e) => return failure(e.code(), &e.to_string(), Some(&head), Some(&head)),
-            };
+        let facts = match crate::github::retry_webhook_read(
+            || gated_facts(ctx.state, ctx.project, branch, live, gate, &history.blocked),
+            |error| ctx.webhook_configured && matches!(error, SourceError::GateUnavailable(_)),
+        )
+        .await
+        {
+            Ok(facts) => facts,
+            Err(e) => return failure(e.code(), &e.to_string(), Some(&head), Some(&head)),
+        };
         let decision = decide(live, &facts, history, ctx.now);
         if matches!(decision, Decision::Rest("gate_failed", _)) {
-            *cache = Some(GateCache {
-                key: key(&facts.head),
-                recheck_at: ctx.now + Duration::minutes(GATE_RECHECK_MINUTES),
-            });
+            let key = key(&facts.head);
+            // A failed check gets one deadline recheck in webhook mode. Retain the consumed
+            // deadline for the same failure so it cannot turn into a recurring GitHub poll.
+            *cache = Some(
+                cached
+                    .filter(|c| ctx.webhook_configured && c.key == key)
+                    .unwrap_or_else(|| GateCache {
+                        key,
+                        recheck_at: ctx.now + Duration::minutes(GATE_RECHECK_MINUTES),
+                    }),
+            );
         }
         (facts.head, decision)
     } else {
@@ -823,25 +846,278 @@ pub async fn admit(
     admit_checked(state, &i, commit, Utc::now()).await
 }
 
-/// Runs the native deployment policy every minute at second 30.
-pub async fn run(state: AppState) {
-    use chrono::Timelike;
-    use tokio::time::{Instant, MissedTickBehavior, interval_at};
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WakeInstance {
+    IfBusy,
+    Evaluate,
+    ResetGate,
+}
 
-    let period = std::time::Duration::from_secs(60);
-    let now = Utc::now();
+#[derive(Default)]
+struct Pending {
+    all: bool,
+    instances: BTreeMap<i64, WakeInstance>,
+}
+
+impl Pending {
+    fn add(&mut self, id: i64, reason: WakeInstance) {
+        let pending = self.instances.entry(id).or_insert(reason);
+        *pending = (*pending).max(reason);
+    }
+
+    fn target(&self, i: &Instance) -> Option<WakeInstance> {
+        match self.instances.get(&i.id).copied() {
+            Some(WakeInstance::IfBusy) | None if self.all => Some(WakeInstance::Evaluate),
+            Some(WakeInstance::IfBusy) => i.auto_deploy.state.as_ref().and_then(|last| {
+                (last["result"] == "busy" || last["error_code"] == "operation.target_busy")
+                    .then_some(WakeInstance::Evaluate)
+            }),
+            target => target,
+        }
+    }
+}
+
+/// Coalesces wakeups while the worker is evaluating Instances.
+#[derive(Default)]
+pub struct AutoDeployWake {
+    notify: Notify,
+    pending: Mutex<Pending>,
+}
+
+impl AutoDeployWake {
+    pub fn all(&self) {
+        self.pending.lock().expect("auto-deploy wake").all = true;
+        self.notify.notify_one();
+    }
+
+    pub fn instance(&self, id: i64, reason: AutoDeployWakeReason) {
+        let reason = match reason {
+            AutoDeployWakeReason::PolicyChanged => WakeInstance::ResetGate,
+            AutoDeployWakeReason::DeploymentFinished => WakeInstance::Evaluate,
+            AutoDeployWakeReason::OperationFinished => WakeInstance::IfBusy,
+        };
+        self.pending
+            .lock()
+            .expect("auto-deploy wake")
+            .add(id, reason);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> Pending {
+        std::mem::take(&mut *self.pending.lock().expect("auto-deploy wake"))
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub async fn run_notified(&self, state: &AppState) -> bool {
+        if futures::poll!(std::pin::pin!(self.notify.notified())).is_pending() {
+            return false;
+        }
+        let targets = self.take();
+        let configured = db::github::webhook_configured()
+            .await
+            .expect("test webhook mode");
+        evaluate_targets(state, &targets, configured).await;
+        true
+    }
+
+    /// Selects targets from committed local state. Source reads and admission happen in the worker.
+    pub async fn webhook(&self, signal: &GitHubWebhookSignal) -> db::Result<bool> {
+        use GitHubWebhookEvent as Event;
+        if matches!(signal.event, Event::Release { .. }) {
+            return Ok(false);
+        }
+        let projects =
+            pdb::github_app_projects(&format!("github.com/{}", signal.repository)).await?;
+        if projects.is_empty() {
+            return Ok(false);
+        }
+        let targets: Vec<_> = idb::auto_deploying()
+            .await?
+            .into_iter()
+            .filter(|i| projects.contains(&i.project_id))
+            .filter_map(|i| {
+                let gate = i.auto_deploy.merge_check.as_deref();
+                let reset = match &signal.event {
+                    Event::Push { branch, .. } if i.deployment_branch() != Some(branch) => {
+                        return None;
+                    }
+                    Event::CheckSuite { .. } => gate.is_some(),
+                    Event::CheckRun { name, .. } => gate == Some(name),
+                    Event::Status { context, state, .. } => {
+                        gate == Some(context)
+                            && matches!(state.as_str(), "success" | "failure" | "error")
+                    }
+                    _ => false,
+                };
+                Some((
+                    i.id,
+                    if reset {
+                        WakeInstance::ResetGate
+                    } else {
+                        WakeInstance::Evaluate
+                    },
+                ))
+            })
+            .collect();
+        if targets.is_empty() {
+            return Ok(false);
+        }
+        {
+            let mut pending = self.pending.lock().expect("auto-deploy wake");
+            for (id, reason) in targets {
+                pending.add(id, reason);
+            }
+        }
+        self.notify.notify_one();
+        Ok(true)
+    }
+}
+
+fn next_instance_deadline(
+    last: &Value,
+    internal: &InternalState,
+    history: &History,
+    checked_at: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let gate = internal
+        .gate
+        .as_ref()
+        .filter(|_| last["result"] == "gate_failed");
+    let retry = history
+        .retry_at
+        .iter()
+        .find(|(sha, _)| last["result"] == "backing_off" && last["commit"] == sha.as_str());
+    let stall = internal.stall.as_ref().filter(|s| !s.alerted);
+    [
+        gate.map(|g| g.recheck_at),
+        retry.map(|(_, at)| *at),
+        stall.map(|s| s.since + Duration::minutes(STALL_MINUTES)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|at| *at > checked_at)
+    .min()
+}
+
+async fn deadlines(checked_at: DateTime<Utc>) -> db::Result<Vec<(i64, DateTime<Utc>)>> {
+    let mut deadlines = Vec::new();
+    for i in idb::auto_deploying().await? {
+        let Some(last) = &i.auto_deploy.state else {
+            continue;
+        };
+        let internal = InternalState::from_state(Some(last));
+        let history = if last["result"] == "backing_off" {
+            let rows = rows(i.id).await.map_err(laravel::Error::msg)?;
+            history(&rows, i.auto_deploy.resumed_after)
+        } else {
+            History::default()
+        };
+        if let Some(at) = next_instance_deadline(last, &internal, &history, checked_at) {
+            deadlines.push((i.id, at));
+        }
+    }
+    Ok(deadlines)
+}
+
+fn next_deadline(deadlines: &[(i64, DateTime<Utc>)]) -> Option<DateTime<Utc>> {
+    deadlines.iter().map(|(_, at)| *at).min()
+}
+
+fn fallback_timer(now: DateTime<Utc>) -> Interval {
     let boundary = now
         .with_second(TICK_SECOND)
-        .and_then(|t| t.with_nanosecond(0));
-    let delay = boundary.map_or(period, |t| {
-        let next = if t < now { t + Duration::minutes(1) } else { t };
-        (next - now).to_std().unwrap_or_default()
-    });
-    let mut timer = interval_at(Instant::now() + delay, period);
+        .and_then(|t| t.with_nanosecond(0))
+        .expect("valid tick second");
+    let next = if boundary < now {
+        boundary + Duration::minutes(1)
+    } else {
+        boundary
+    };
+    let mut timer = time::interval_at(
+        Instant::now() + (next - now).to_std().unwrap_or_default(),
+        std::time::Duration::from_secs(60),
+    );
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
+    timer
+}
+
+async fn wait_for_timer(fallback: Option<&mut Interval>, deadline: Option<DateTime<Utc>>) {
+    if let Some(timer) = fallback {
         timer.tick().await;
-        tick(&state).await;
+    } else if let Some(at) = deadline {
+        time::sleep_until(Instant::now() + (at - Utc::now()).to_std().unwrap_or_default()).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn evaluate_targets(state: &AppState, targets: &Pending, webhook_configured: bool) {
+    if !targets.all && targets.instances.is_empty() {
+        return;
+    }
+    match idb::auto_deploying().await {
+        Ok(instances) => {
+            for i in instances {
+                if let Some(reason) = targets.target(&i)
+                    && let Err(err) = evaluate_instance(
+                        state,
+                        &i,
+                        Utc::now(),
+                        webhook_configured,
+                        reason == WakeInstance::ResetGate,
+                    )
+                    .await
+                {
+                    tracing::warn!(instance = i.id, %err, "auto-deploy tick");
+                }
+            }
+        }
+        Err(err) => tracing::error!(%err, "auto-deploy: list Instances"),
+    }
+}
+
+/// Checks once at startup, then waits for signals or the next due policy deadline.
+pub async fn run(state: AppState, wake: &AutoDeployWake) {
+    let mut fallback = None;
+    let mut webhook_configured = true;
+    let mut targets = Pending {
+        all: true,
+        ..Pending::default()
+    };
+    loop {
+        let checked_at = Utc::now();
+        match db::github::webhook_configured().await {
+            Ok(configured) => webhook_configured = configured,
+            Err(_) => tracing::error!("auto-deploy: read GitHub webhook mode"),
+        }
+        if webhook_configured {
+            fallback = None;
+        } else {
+            fallback.get_or_insert_with(|| fallback_timer(checked_at));
+        }
+
+        evaluate_targets(&state, &targets, webhook_configured).await;
+
+        let deadlines = if webhook_configured {
+            deadlines(checked_at).await.unwrap_or_else(|err| {
+                tracing::error!(%err, "auto-deploy: read policy deadlines");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        let timer_fired = tokio::select! {
+            () = wake.notify.notified() => false,
+            () = wait_for_timer(fallback.as_mut(), next_deadline(&deadlines)) => true,
+        };
+        targets = wake.take();
+        targets.all |= timer_fired && fallback.is_some();
+        let now = Utc::now();
+        for (id, deadline) in deadlines {
+            if deadline <= now {
+                targets.add(id, WakeInstance::Evaluate);
+            }
+        }
     }
 }
 
@@ -991,6 +1267,78 @@ mod tests {
         d.failed_step = step.map(str::to_owned);
         d.error_code = Some(code.into());
         d
+    }
+
+    #[test]
+    fn deadlines_follow_the_current_commit_and_use_exact_policy_times() {
+        let now = Utc::now();
+        let mut internal = InternalState {
+            gate: Some(GateCache {
+                key: "gate".into(),
+                recheck_at: now + Duration::minutes(5),
+            }),
+            stall: Some(StallState {
+                sha: sha(5),
+                since: now,
+                alerted: false,
+            }),
+            ..Default::default()
+        };
+        let mut failure = failed(1, 5, Some("source"), "git.fetch_failed");
+        failure.finished_at = Some(now);
+        let last = json!({"result": "backing_off", "commit": sha(5)});
+        let first = history(&[failure.clone()], 0);
+        let retry = next_instance_deadline(&last, &internal, &first, now).unwrap();
+        assert_eq!(retry, now + Duration::minutes(10));
+
+        failure.id += 1;
+        let first_row = failed(1, 5, None, "git.fetch_failed");
+        let second = history(&[first_row, failure], 0);
+        assert_eq!(
+            next_instance_deadline(&last, &internal, &second, now),
+            Some(now + Duration::minutes(20))
+        );
+        let gate =
+            next_instance_deadline(&json!({"result": "gate_failed"}), &internal, &first, now)
+                .unwrap();
+        let stalled =
+            next_instance_deadline(&json!({"result": "gate_pending"}), &internal, &first, now)
+                .unwrap();
+        assert_eq!(gate, now + Duration::minutes(5));
+        assert_eq!(stalled, now + Duration::minutes(30));
+        assert_eq!(
+            next_deadline(&[(1, stalled), (2, retry), (3, gate)]),
+            Some(gate)
+        );
+        assert_eq!(
+            next_instance_deadline(&json!({"result": "gate_failed"}), &internal, &first, gate),
+            Some(stalled)
+        );
+
+        internal.stall.as_mut().unwrap().alerted = true;
+        assert_eq!(
+            next_instance_deadline(&json!({"result": "up_to_date"}), &internal, &second, now),
+            None
+        );
+        assert_eq!(next_deadline(&[]), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timer_waits_for_second_thirty_only_in_fallback_mode() {
+        let now = Utc::now()
+            .with_second(29)
+            .unwrap()
+            .with_nanosecond(0)
+            .unwrap();
+        let mut timer = fallback_timer(now);
+        let start = Instant::now();
+        wait_for_timer(Some(&mut timer), None).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+        wait_for_timer(Some(&mut timer), None).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(61));
+        let mut idle = std::pin::pin!(wait_for_timer(None, None));
+        time::advance(std::time::Duration::from_secs(600)).await;
+        assert!(futures::poll!(&mut idle).is_pending());
     }
 
     #[test]

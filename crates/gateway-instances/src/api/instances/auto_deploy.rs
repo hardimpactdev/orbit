@@ -8,6 +8,7 @@ use axum::{
     extract::{Path, rejection::JsonRejection},
 };
 use chrono::Utc;
+use orbit_gateway_core::state::{AutoDeployWakeReason, wake_auto_deploy_after_commit};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -96,6 +97,7 @@ async fn enable(Path(id): Path<String>) -> ApiResult {
         }
         let last = ddb::last_id(i.id).await?;
         idb::set_auto_deploy(i.id, true, last, Utc::now()).await?;
+        wake_auto_deploy_after_commit(i.id, AutoDeployWakeReason::PolicyChanged).await?;
         Ok((i.id, i.auto_deploy.merge_check.is_some()))
     })
     .await?;
@@ -112,6 +114,7 @@ async fn disable(Path(id): Path<String>) -> ApiResult {
         deployable(&i)?;
         if i.auto_deploy.enabled {
             idb::set_auto_deploy(i.id, false, i.auto_deploy.resumed_after, Utc::now()).await?;
+            wake_auto_deploy_after_commit(i.id, AutoDeployWakeReason::PolicyChanged).await?;
         }
         Ok(i.id)
     })
@@ -161,6 +164,9 @@ async fn policy(
             gate_readable(&i).await?;
         }
         idb::set_merge_check(i.id, gate.as_deref(), Utc::now()).await?;
+        if i.auto_deploy.enabled && i.auto_deploy.merge_check != gate {
+            wake_auto_deploy_after_commit(i.id, AutoDeployWakeReason::PolicyChanged).await?;
+        }
         Ok(i.id)
     })
     .await?;

@@ -152,7 +152,8 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
             "pull_request_review",
             "pull_request_review_comment",
             "issue_comment",
-            "push"
+            "push",
+            "release"
         ])
     );
     let wrong = s.app.get("/api/v1/github/app/register?state=nope").await;

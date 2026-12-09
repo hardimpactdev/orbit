@@ -8,9 +8,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use zeroize::Zeroizing;
 
-use super::{GitHubError, Result, Settings, token, valid_sha};
+use super::{BUILDS_TAG, GitHubError, Result, Settings, token, valid_sha};
 
-const TAG: &str = "builds-main";
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 512;
 
@@ -65,7 +64,7 @@ impl Builds {
         };
         let response = builds
             .get(
-                &format!("/releases/tags/{TAG}"),
+                &format!("/releases/tags/{BUILDS_TAG}"),
                 "application/vnd.github+json",
             )
             .await?;

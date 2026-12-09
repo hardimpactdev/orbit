@@ -58,6 +58,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 orbit-gateway-nodes = { path = "../gateway-nodes", features = ["test-fixtures"] }
 orbit-gateway-websockets = { path = "../gateway-websockets", features = ["test-fixtures"] }
 orbit-gateway-instances = { path = "../gateway-instances", features = ["test-fixtures"] }

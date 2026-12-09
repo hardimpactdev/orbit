@@ -384,6 +384,9 @@ pub struct Hooks {
     pub restore_github_webhook_route: Option<RestoreGitHubWebhookRoute>,
     pub destroy_github_webhook_routes: Option<DestroyGitHubWebhookRoutes>,
     pub catchup_github_webhooks: Option<fn(AppState)>,
+    pub github_webhook: Option<NotifyGitHubWebhook>,
+    pub github_webhook_changed: Option<fn() -> BoxFuture<'static, ()>>,
+    pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
 }
 
 use crate::db;
@@ -435,6 +438,63 @@ pub enum GitHubWebhookCleanup {
 /// Withdraws the selected managed webhook Routes.
 pub type DestroyGitHubWebhookRoutes =
     fn(&AppState, GitHubWebhookCleanup) -> BoxFuture<'_, api::ApiResult<()>>;
+
+pub type NotifyGitHubWebhook = fn(GitHubWebhookSignal) -> BoxFuture<'static, api::ApiResult<bool>>;
+
+/// A verified GitHub delivery that can change deployment or release eligibility.
+pub struct GitHubWebhookSignal {
+    pub repository: String,
+    pub event: GitHubWebhookEvent,
+}
+
+pub enum GitHubWebhookEvent {
+    Push {
+        branch: String,
+        sha: String,
+    },
+    CheckSuite {
+        branch: Option<String>,
+        sha: String,
+        conclusion: String,
+    },
+    CheckRun {
+        name: String,
+        branch: Option<String>,
+        sha: String,
+        conclusion: String,
+    },
+    Status {
+        sha: String,
+        state: String,
+        context: String,
+        branches: Vec<String>,
+    },
+    Release {
+        tag: String,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub enum AutoDeployWakeReason {
+    PolicyChanged,
+    DeploymentFinished,
+    OperationFinished,
+}
+
+pub async fn wake_auto_deploy_after_commit(
+    id: i64,
+    reason: AutoDeployWakeReason,
+) -> db::Result<()> {
+    laravel::db::after_commit(move || async move {
+        if let Ok(state) = laravel::container::resolve::<AppState>().await
+            && let Some(wake) = state.hooks.wake_auto_deploy
+        {
+            wake(id, reason).await;
+        }
+        Ok(())
+    })
+    .await
+}
 
 pub async fn refresh_vpn_after_commit() -> db::Result<()> {
     laravel::db::after_commit(|| async {

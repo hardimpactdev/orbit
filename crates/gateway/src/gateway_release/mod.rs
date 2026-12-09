@@ -281,6 +281,7 @@ async fn retain(settings: &Settings, rec: &records::Record, outcome: Outcome) ->
 pub(crate) struct Service {
     pub settings: Settings,
     pub source: crate::github::release::Settings,
+    pub wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
 pub(crate) async fn service() -> db::Result<laravel::container::Inject<Service>> {
@@ -389,7 +390,8 @@ pub async fn finish_gateway_release(op: &mut db::Operation, outcome: JobResult) 
         if let Some(record) = records::by_operation(op.id).await? {
             automation::settled(&op.node, &record).await?;
         }
-        db::finish_operation_in_tx(op).await
+        db::finish_operation_in_tx(op).await?;
+        automation::wake_after_commit().await
     })
     .await
 }

@@ -802,10 +802,26 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             .await?;
     }
     let id = op.id;
+    let instances = crate::operations::kinds::instances::held_instances(&op.kind, &op.input);
+    let wake_reason = if matches!(
+        op.kind.as_str(),
+        crate::operations::kinds::instances::DEPLOY | crate::operations::kinds::INSTANCE_ROLLBACK
+    ) {
+        crate::state::AutoDeployWakeReason::DeploymentFinished
+    } else {
+        crate::state::AutoDeployWakeReason::OperationFinished
+    };
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
             state.locks.release(id);
+            if let Some(wake) = state.hooks.wake_auto_deploy {
+                for instance in instances {
+                    if let Ok(instance) = instance.1.parse() {
+                        wake(instance, wake_reason).await;
+                    }
+                }
+            }
         }
         Ok(())
     })

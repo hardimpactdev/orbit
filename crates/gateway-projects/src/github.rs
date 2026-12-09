@@ -79,6 +79,24 @@ impl std::error::Error for GitHubError {}
 
 pub type Result<T> = std::result::Result<T, GitHubError>;
 
+/// Gives an acknowledged webhook's in-flight source read one chance to recover.
+/// An idle worker never retries on a timer.
+pub async fn retry_webhook_read<T, E, F>(
+    mut read: impl FnMut() -> F,
+    retryable: impl FnOnce(&E) -> bool,
+) -> std::result::Result<T, E>
+where
+    F: Future<Output = std::result::Result<T, E>>,
+{
+    let first = read().await;
+    if first.as_ref().is_err_and(retryable) {
+        let at = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        tokio::time::sleep_until(at).await;
+        return read().await;
+    }
+    first
+}
+
 /// The App ID and key the Gateway signs with, read from the store. The key never leaves this value.
 pub struct Credentials {
     pub app_id: i64,

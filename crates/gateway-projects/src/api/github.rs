@@ -25,6 +25,7 @@ use crate::AppState;
 use crate::db::github::{self as gdb, App, Registration};
 use crate::github::{self, Credentials, GitHubError};
 
+mod deploy_events;
 mod merge_events;
 mod webhook_management;
 
@@ -362,7 +363,10 @@ fn manifest(r: &Registration) -> Value {
         manifest["hook_attributes"] = json!({"url": url, "active": true});
         manifest["default_permissions"]["issues"] = json!("read");
         manifest["default_permissions"]["merge_queues"] = json!("read");
-        let events: Vec<_> = merge_events::EVENTS.into_iter().chain(["push"]).collect();
+        let events: Vec<_> = merge_events::EVENTS
+            .into_iter()
+            .chain(["push", "release"])
+            .collect();
         manifest["default_events"] = json!(events);
     }
     manifest
@@ -693,8 +697,18 @@ async fn handle_delivery(state: &AppState, event: &str, body: &[u8]) -> ApiResul
                 .into_response(),
         );
     }
-    let started = merge_events::handle(event, body).await?;
-    let handled = if started > 0 { "scheduled" } else { "ignored" };
+    let deployments = async {
+        match (
+            state.hooks.github_webhook,
+            deploy_events::parse(event, body),
+        ) {
+            (Some(notify), Some(signal)) => notify(signal).await,
+            _ => Ok(false),
+        }
+    };
+    let (merges, deployments) = tokio::join!(merge_events::handle(event, body), deployments);
+    let scheduled = (merges? > 0) | deployments?;
+    let handled = if scheduled { "scheduled" } else { "ignored" };
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"data": {"event": event, "handled": handled}})),
