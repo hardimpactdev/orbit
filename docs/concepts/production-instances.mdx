@@ -126,7 +126,6 @@ Idle production releases can sleep and wake locally through the node agent's `wa
 - **Queued deploys and rollback:** A production deploy can return `queued` when another deploy is in flight; [`instance:rollback`](/api/instance/rollback) can supersede a queued deploy with `operation.superseded`, pause automatic deploys, and keep the rolled-away commit blocked from automatic redeploy.
 - **Merge-check rechecks and alerts:** Failed merge checks recheck after 5 minutes (`gate_recheck_at`, `stalled_since`). Release alerts cover deploy failures, auto-deploy pauses, and 30-minute stalls, optionally delivered as a signed webhook via `ORBIT_RELEASE_ALERT_WEBHOOK_URL` and `ORBIT_RELEASE_ALERT_WEBHOOK_SECRET`.
 - **Custom proxy Routes and ingress relocation:** [`route:update`](/api/route/update) accepts `upstream` for custom proxy Routes; HTTPS `.prod` upstreams verify against the Fleet Root CA; ingress relocation watches DNS for up to 1 hour (`ingress.dns_unchanged` on timeout).
-- **Production import:** `orbit-gateway import` supports an operator-supplied `production` plan block, `apply --records-only` before cloning, and `import production-env` with an explicit destination database and local dotenv file.
 - **GitHub App destroy:** [`github:app:destroy`](/api/github/app-destroy) returning `404 github.app_missing` leaves any pending registration usable.
 
 ## Automatic deploys

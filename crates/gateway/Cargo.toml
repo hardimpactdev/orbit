@@ -28,8 +28,7 @@ orbit-ext-vault = { path = "../ext-vault" }
 orbit-ext-metrics = { path = "../ext-metrics" }
 orbit-ext-analytics = { path = "../ext-analytics" }
 anyhow.workspace = true
-clap = { version = "4", features = ["derive"] }
-reqwest = { workspace = true, features = ["stream"] }
+reqwest.workspace = true
 laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
 laravel-rust.workspace = true
 laravel-database.workspace = true
@@ -52,16 +51,10 @@ x509-parser = "0.18"
 pem = "4"
 time = "0.3"
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
-tokio-util = { version = "0.7", features = ["io"] }
 # Runs MCP tool calls through the same HTTP router.
 tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
 uuid.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-orbit-incus = { path = "../incus" }
-tar = "0.4"
-zstd = "0.13"
 
 [dev-dependencies]
 orbit-gateway-nodes = { path = "../gateway-nodes", features = ["test-fixtures"] }

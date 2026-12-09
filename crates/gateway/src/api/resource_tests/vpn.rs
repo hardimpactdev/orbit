@@ -17,13 +17,7 @@ use crate::{
 
 const VPN: &str = "/api/v1/vpn";
 
-const IMPORT: &str = "/api/v1/vpn/import";
-
 const CONVERGE: &str = "/api/v1/vpn/converge";
-
-fn snapshot() -> Value {
-    serde_json::from_str(include_str!("../../../tests/fixtures/vpn-import/body.json")).unwrap()
-}
 
 fn key(byte: u8) -> String {
     STANDARD.encode([byte; 32])
@@ -70,7 +64,16 @@ async fn fast_node_converge_skips_a_peer_with_matching_applied_input(app: Applic
             .await
             .unwrap();
     }
-    let (status, reply) = call(&s, Method::POST, IMPORT, Some(snapshot())).await;
+    db::node_settings::set_wireguard_key("beast", &key(5))
+        .await
+        .unwrap();
+    let (status, reply) = call(
+        &s,
+        Method::PATCH,
+        VPN,
+        Some(json!({"address": "10.44.0.1/24"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     let (status, reply) = call(&s, Method::POST, CONVERGE, None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
@@ -148,7 +151,13 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
             .await
             .unwrap();
     }
-    let (status, reply) = call(&s, Method::POST, IMPORT, Some(snapshot())).await;
+    let (status, reply) = call(
+        &s,
+        Method::PATCH,
+        VPN,
+        Some(json!({"address": "10.44.0.1/24"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     let (status, reply) = call(&s, Method::POST, CONVERGE, None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
@@ -223,7 +232,10 @@ async fn vpn_tools_use_the_same_access_and_dispatch_as_http(app: Application) {
     let tools = reply["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("{reply}"));
-    for name in ["vpn-show", "vpn-update", "vpn-converge", "vpn-import"] {
+    for name in ["vpn-show", "vpn-update", "vpn-converge"] {
         assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
     }
+    assert!(tools.iter().all(|tool| tool["name"] != "vpn-import"));
+    let (status, _) = call(&s, Method::POST, "/api/v1/vpn/import", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

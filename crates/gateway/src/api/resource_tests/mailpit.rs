@@ -39,14 +39,7 @@ async fn app_dev_owns_a_private_route_through_add_converge_and_remove(app: Appli
         .await
         .unwrap();
     let domain = format!("mailpit.dev.{}", s.domain_suffix);
-    db::vpn::replace_imported(&[crate::vpn::zone::Imported {
-        kind: "record".into(),
-        name: domain.clone(),
-        address: "10.44.0.8".parse().unwrap(),
-        requester: String::new(),
-    }])
-    .await
-    .unwrap();
+    orbit_gateway_test_support::seed_private_dns_record("record", &domain, "10.44.0.8", "").await;
     let (status, body) = call(
         &s,
         Method::POST,

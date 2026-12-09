@@ -10,8 +10,6 @@ pub use orbit_gateway_nodes::operations::firewall;
 pub use orbit_gateway_nodes::operations::{clusters, node::*};
 #[cfg(test)]
 pub use orbit_gateway_processes::operations::processes;
-#[cfg(test)]
-pub use orbit_gateway_schedules::operations::schedules;
 pub use orbit_gateway_tools::operations::tools;
 
 use crate::{AppState, bootstrap::Target, db, db::Operation};

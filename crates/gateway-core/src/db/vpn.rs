@@ -185,11 +185,6 @@ pub async fn delete_peer(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn delete_peers() -> Result<()> {
-    sql("DELETE FROM vpn_peers")?.statement().await?;
-    Ok(())
-}
-
 pub async fn imported() -> Result<Vec<Imported>> {
     sql("SELECT kind, name, address, requester FROM private_dns_records ORDER BY id")?
         .select()
@@ -207,22 +202,6 @@ pub async fn imported() -> Result<Vec<Imported>> {
             })
         })
         .collect()
-}
-
-/// Replaces every imported answer.
-pub async fn replace_imported(records: &[Imported]) -> Result<()> {
-    sql("DELETE FROM private_dns_records")?.statement().await?;
-    for i in records {
-        sql("INSERT INTO private_dns_records (kind, name, address, requester) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (kind, name, requester) DO UPDATE SET address = excluded.address")?
-        .bind(&i.kind)
-        .bind(&i.name)
-        .bind(i.address.to_string())
-        .bind(&i.requester)
-        .statement()
-        .await?;
-    }
-    Ok(())
 }
 
 /// A confirmed native Route takes ownership of its captured DNS answer.

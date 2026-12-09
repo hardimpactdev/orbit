@@ -23,13 +23,11 @@ use orbit_gateway_core::db;
 mod extension_host;
 mod extensions;
 mod gateway_release;
-use orbit_gateway_projects::github;
-mod import;
 use orbit_gateway_core::lan;
 use orbit_gateway_core::locks;
+use orbit_gateway_projects::github;
 mod mcp;
 mod node_maintenance;
-mod vpn_cli;
 use orbit_gateway_core::{AppState, Config};
 mod model_forwarder;
 use orbit_gateway_core::nats_auth;
@@ -41,8 +39,6 @@ use orbit_gateway_core::power_notices;
 use orbit_gateway_core::presence;
 #[cfg(test)]
 use orbit_gateway_core::presets;
-mod project_import;
-mod services_import;
 use orbit_gateway_core::realtime;
 #[cfg(test)]
 use orbit_gateway_core::redact;
@@ -80,12 +76,6 @@ fn main() -> ExitCode {
             None => ExitCode::FAILURE,
         };
     }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("import")) {
-        return project_import::run();
-    }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("vpn:import")) {
-        return vpn_cli::run();
-    }
     if let Some(name) = std::env::args_os().nth(1)
         && let Some(command) = offline_command(&name)
     {
@@ -118,43 +108,9 @@ fn main() -> ExitCode {
             }
         };
     }
-    // `orbit-gateway import-project-instructions <url>` copies each Project's agent instructions
-    // from the Orbit Gateway at <url> (read calls only) into ORBIT_DB, and prints one JSON line
-    // per source Project.
-    if std::env::args().nth(1).as_deref() == Some("import-project-instructions") {
-        return match import_project_instructions() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    // `orbit-gateway import-services <manifest.json> [--dry-run]` registers existing production
-    // database servers, connections, users, and node Processes in ORBIT_DB without restarting containers.
-    if std::env::args().nth(1).as_deref() == Some("import-services") {
-        return match services_import::run(std::env::args().skip(2).collect()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
     // `orbit-gateway fleet-ca <generate|import|show>` manages the Fleet Root CA in ORBIT_DB.
     if std::env::args().nth(1).as_deref() == Some("fleet-ca") {
         return match fleet_ca(std::env::args().skip(2).collect()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("orbit-gateway: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    // `orbit-gateway import-services <manifest.json> [--dry-run]` performs the one-time offline
-    // registration of pre-existing `services` DB servers, connections, users, and Processes.
-    if std::env::args().nth(1).as_deref() == Some("import-services") {
-        return match services_import::run(std::env::args().skip(2).collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("orbit-gateway: {err:#}");
@@ -216,30 +172,6 @@ fn import_documents_dispatches_offline_through_the_extension_registry() {
     let error = run_offline_command(command(), &db_path, vec!["--dry-run".into()]).unwrap_err();
     assert!(error.to_string().contains("--source-db"));
     assert!(!db_path.exists());
-}
-
-fn import_project_instructions() -> anyhow::Result<()> {
-    let source = std::env::args()
-        .nth(2)
-        .context("usage: orbit-gateway import-project-instructions <source Gateway URL>")?;
-    anyhow::ensure!(
-        source.starts_with("https://") || source.starts_with("http://"),
-        "the source Gateway URL must be an http or https URL"
-    );
-    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
-    let app = app::tool(&db_path, None);
-    let reports = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(app.scope(async || {
-            app::check_key()?;
-            import::project_instructions(&source).await
-        }))
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
-    for report in reports {
-        println!("{}", serde_json::to_string(&report)?);
-    }
-    Ok(())
 }
 
 const FLEET_CA_USAGE: &str = "usage: orbit-gateway fleet-ca generate [--replace]

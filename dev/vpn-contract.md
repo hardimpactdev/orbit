@@ -1,4 +1,4 @@
-# vpn role: the contract the Gateway and the import need
+# VPN role contract
 
 The Gateway owns peer records, hub settings, and the desired private DNS zone. The agent owns the WireGuard interface and DNS listener. User docs are in `docs/concepts/vpn.mdx`.
 
@@ -73,36 +73,6 @@ This phase of `node.converge` repairs managed Linux peers after the hub has conv
 
 Order for a new node: `node.wireguard_converge` (learn its key) → `vpn.converge` on the hub with the new peer. Order for a new hub: `vpn.converge` with the peers (learn the hub key) → `node.wireguard_converge` on every node.
 
-## One-time import from the old Gateway
-
-Run the importer from a Node with destination Gateway access and trusted SSH host keys for the source hub and peer. Give it a file for the source bearer token when required.
-
-```sh
-orbit-gateway vpn:import --source https://source.example.net \
-  --source-token-file /run/credentials/source-token --hub-ssh root@vpn \
-  --peer-ssh root@peer --destination https://gateway.orbit
-```
-
-Use `--dry-run` in place of `--destination` to validate and print counts. Use `--snapshot PATH` in place of the source and SSH options to load a JSON capture. The fixture at `crates/gateway/tests/fixtures/vpn-import/body.json` shows the shape.
-
-The live capture checks that every running hub peer is visible in the source Gateway response. The import writes the capture in one transaction. Peers that have yet to register remain in the hub peer list. A conflicting Node address or key stops the import and leaves existing records intact. Import stages the records without sending agent orders. The explicit first convergence belongs to the separate cutover.
-
-What to read, per old source:
-
-| Destination field | Old source |
-| --- | --- |
-| Node `wireguard_ip`, `wireguard_public_key` | `nodes.wireguard_ip`, `nodes.wireguard_public_key` of every node not `removing`, prod nodes included. Nodes the destination does not manage yet stay as hub peers only (name, key, address). |
-| `vpn.converge` `address`, `listen_port` | The old hub's `VpnConfiguration` (`serverAddress`, `port`) from the vpn settings. |
-| `peers` | The rows above, as `WireGuardServerConfigRenderer` lists them. |
-| `dns` | The live `/var/lib/orbit/private-dns/catalog.json` on the vpn node, one read: `records`, `suffixes`, `requesters` (old node ids → node names), `overrides` (`node:<id>` → node name). Empty maps are written as `[]` by PHP; read both. |
-| Peer DNS `domains` | `PeerDnsPolicy` for each node (the same list for every peer), or `/etc/wireguard/orbit.dns-link` lines 3+ on a peer. |
-| `hub.endpoint` | The old peer files' `Endpoint`. |
-
-The hub key: when Orbit takes over the existing hub, peers keep working only if the hub keeps its key. Copy `/etc/wireguard/orbit.key` to `/etc/wireguard/<prefix>.key` on the vpn node as root (`install -m 600`), on the node; it never leaves the node or reaches the Gateway. A peer keeps its own key the same way. With `ORBIT_NAME_PREFIX=orbit` the files already have the right names.
-
-Changes from the old catalog: the most specific suffix wins (the old listener took the first in file order; they differ only for nested TLDs), a non-A question on a zone name answers NODATA (the old listener forwarded it, and answered unknown types as A), and a failed upstream answers SERVFAIL (the old one answered NXDOMAIN).
-
-
 ## Linux proof in a fan-out clone
 
-Build the Gateway and Linux agent from the same commit and install them only in the clone. Stage a sanitized capture with a hub, a managed Linux peer, a peer without a registered Node, and split DNS overrides. Confirm the import sends no orders. Converge the test hub, inspect its live peers with `wg show orbit peers`, and query exact, suffix, and LAN override answers from different test peers. Update a peer endpoint or routing domain and verify the peer applies it. Rekey a test peer and verify the new public key reaches the hub. Switch and withdraw Cluster DNS and verify answers after each acknowledgment. Check that changing one peer leaves the hub interface and other tunnels up.
+Build the Gateway and Linux agent from the same commit and install them only in the clone. Use test data for a hub, a managed Linux peer, a peer without a registered Node, and split DNS overrides. Converge the test hub, inspect its live peers with `wg show orbit peers`, and query exact, suffix, and LAN override answers from different test peers. Update a peer endpoint or routing domain and verify the peer applies it. Rekey a test peer and verify the new public key reaches the hub. Switch and withdraw Cluster DNS and verify answers after each acknowledgment. Check that changing one peer leaves the hub interface and other tunnels up.
