@@ -246,7 +246,7 @@ fn apply_live(host: &Host, input: &Input, public_key: &str) -> Result<Live, Stri
     if device.public_key.as_deref() != Some(public_key) {
         wg(&["private-key", &host.key().to_string_lossy()])?;
     }
-    if device.listen_port != input.listen_port {
+    if device.listen_port != input.listen_port.get() {
         wg(&["listen-port", &input.listen_port.to_string()])?;
     }
 
