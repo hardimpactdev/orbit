@@ -405,6 +405,51 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn documents_credentials_rotate_while_the_extension_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let first = gateway(&path, &old, None);
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            sql("INSERT INTO project_document_storages
+                 (id, endpoint, region, bucket, access_key_id, secret_access_key, updated_at)
+                 VALUES (1, 'https://s3.example.test', 'us-east-1', 'documents', ?1, ?2, 't')")
+            .unwrap()
+            .bind(encrypt("fixture-access-key".to_owned()).await.unwrap())
+            .bind(encrypt("fixture-secret-key".to_owned()).await.unwrap())
+            .statement()
+            .await
+            .unwrap();
+        }));
+
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert!(!db::extensions::is_enabled("documents").await.unwrap());
+            assert_eq!(reencrypt().await.unwrap(), 2);
+            assert_eq!(reencrypt().await.unwrap(), 0);
+        }));
+
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            let row = sql("SELECT access_key_id, secret_access_key FROM project_document_storages")
+                .unwrap()
+                .select_one()
+                .await
+                .unwrap()
+                .unwrap();
+            for (index, secret) in [(0, "fixture-access-key"), (1, "fixture-secret-key")] {
+                assert_ne!(row.try_get::<String>(index).unwrap(), secret);
+                assert_eq!(
+                    row.try_get::<Encrypted<String>>(index).unwrap().as_ref(),
+                    secret
+                );
+            }
+        }));
+    }
+
     const PROBE_SECRETS: [&str; 2] = [
         "SELECT secret, settings FROM probe_secrets",
         "SELECT secret, settings FROM probe_dependent_secrets",

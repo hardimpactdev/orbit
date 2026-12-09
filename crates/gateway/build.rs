@@ -136,7 +136,7 @@ fn mcp_inputs(openapi: &Value) -> String {
             check_array_items(&schema, &format!("{method} {route_path}"));
             writeln!(
                 out,
-                "    RouteInput {{ key: ({method:?}, {route_path:?}), path: &{path_parameters:?}, query: &{query_parameters:?}, body: {body}, schema: || json!({}) }},",
+                "    RouteInput {{ key: ({method:?}, {route_path:?}), input: ToolInput {{ path: &{path_parameters:?}, query: &{query_parameters:?}, body: {body}, schema: || json!({}) }} }},",
                 rust_json(&schema),
             )
             .expect("write MCP input to string");

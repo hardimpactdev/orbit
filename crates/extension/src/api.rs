@@ -7,6 +7,20 @@ use laravel::{
     http::IntoMiddleware,
     routing::{Handler, Route, Router},
 };
+use serde_json::Value;
+
+/// How a named route's MCP arguments map to an HTTP request.
+#[derive(Debug)]
+pub struct ToolInput {
+    /// MCP argument names for the route's path parameters.
+    pub path: &'static [&'static str],
+    /// MCP argument names for query parameters.
+    pub query: &'static [&'static str],
+    /// MCP-to-HTTP field aliases, if the route takes a JSON body.
+    pub body: Option<&'static [(&'static str, &'static str)]>,
+    /// The JSON Schema advertised to MCP clients.
+    pub schema: fn() -> Value,
+}
 
 /// One API operation: its name (`node:list`), method and full path. The MCP tools are these, one each.
 #[derive(Debug)]
@@ -21,6 +35,8 @@ pub struct Operation {
     pub tool: bool,
     /// The extension switch that governs this route, when it belongs to an extension.
     pub extension: Option<&'static str>,
+    /// Input supplied by the extension until the route is documented in `OpenAPI`.
+    pub tool_input: Option<ToolInput>,
 }
 
 /// Registers an API route under its operation name. Each family's `routes` takes this instead of the bare router, so
@@ -143,6 +159,21 @@ impl<'a> Api<'a> {
         operation.tool = false;
     }
 
+    /// Supplies the MCP input for a registered operation ahead of its `OpenAPI` documentation.
+    ///
+    /// # Panics
+    ///
+    /// When no operation of that name is registered yet.
+    #[track_caller]
+    pub fn tool_input(&mut self, name: &str, input: ToolInput) {
+        let operation = self
+            .operations
+            .iter_mut()
+            .find(|op| op.name == name)
+            .unwrap_or_else(|| panic!("no operation {name} to give MCP input"));
+        operation.tool_input = Some(input);
+    }
+
     fn record(&mut self, name: &'static str, method: Method, uri: &str) {
         self.operations.push(Operation {
             name,
@@ -150,6 +181,7 @@ impl<'a> Api<'a> {
             path: format!("{}{uri}", self.prefix),
             tool: true,
             extension: self.extension,
+            tool_input: None,
         });
     }
 }

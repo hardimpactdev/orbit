@@ -3211,6 +3211,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-ext-documents"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "hex",
+ "hmac 0.12.1",
+ "laravel-rust",
+ "laravel-rust-core",
+ "laravel-rust-database",
+ "orbit-extension",
+ "percent-encoding",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "orbit-ext-probe"
 version = "0.1.0"
 dependencies = [
@@ -3303,6 +3327,7 @@ dependencies = [
  "orbit-ai-forwarder",
  "orbit-ext-ai-router",
  "orbit-ext-conn",
+ "orbit-ext-documents",
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",
  "orbit-ext-vault",

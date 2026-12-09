@@ -3,10 +3,10 @@
 //! - Stateless JSON-RPC 2.0 over HTTP: no session header, no `GET` event stream, no search endpoint. A notification
 //!   (no `id`) answers `202` with no body.
 //! - `initialize` echoes a protocol version the Gateway speaks, else answers its newest, with the instructions below.
-//! - `tools/list` lists the named routes in [`api::catalogue`] using inputs from OpenAPI. Each tool is named
+//! - `tools/list` lists the named routes in [`api::catalogue`] using inputs from OpenAPI or the extension. Each tool is named
 //!   `<family>-<verb>` (`node:list` is `node-list`). HTTP-only routes have no tool. A disabled extension's tools
 //!   leave the list, and a call to one is refused with 409 `extension.disabled`.
-//! - `tools/call` sends the arguments as path parameters, query parameters, and a JSON body as declared in OpenAPI.
+//! - `tools/call` sends arguments as path parameters, query parameters, and a JSON body using the route's input schema.
 //!   The Gateway's router applies authorization, validation and redaction using the authenticated WireGuard caller.
 //!   MCP returns a single bounded result, so use HTTP to follow logs.
 //! - A status of 400 or more is an error result whose text is `{"status", "error": {...}}`. A `202` started an
@@ -24,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use orbit_extension::ToolInput;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt;
@@ -47,25 +48,22 @@ pub(crate) struct ToolCall;
 
 struct RouteInput {
     key: (&'static str, &'static str),
-    path: &'static [&'static str],
-    query: &'static [&'static str],
-    /// MCP-to-HTTP field aliases for a JSON body, when the route takes one.
-    body: Option<&'static [(&'static str, &'static str)]>,
-    schema: fn() -> Value,
+    input: ToolInput,
 }
 
 include!(concat!(env!("OUT_DIR"), "/mcp_inputs.rs"));
 
-fn route_input(operation: &Operation) -> Result<&'static RouteInput, ApiError> {
+fn route_input(operation: &Operation) -> Result<&ToolInput, ApiError> {
     let key = (operation.method.as_str(), operation.path.as_str());
-    INPUTS.iter().find(|input| input.key == key).ok_or_else(|| {
-        tracing::error!(
-            method = key.0,
-            path = key.1,
-            "MCP route missing OpenAPI input"
-        );
-        internal()
-    })
+    INPUTS
+        .iter()
+        .find(|input| input.key == key)
+        .map(|route| &route.input)
+        .or(operation.tool_input.as_ref())
+        .ok_or_else(|| {
+            tracing::error!(method = key.0, path = key.1, "MCP route missing input");
+            internal()
+        })
 }
 
 /// What the server tells a client about its tools when it connects.

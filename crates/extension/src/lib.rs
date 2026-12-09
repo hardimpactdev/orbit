@@ -24,7 +24,7 @@ use laravel::{
 };
 
 mod api;
-pub use api::{Api, Operation};
+pub use api::{Api, Operation, ToolInput};
 use serde_json::{Map, Value, json};
 
 pub use host::{

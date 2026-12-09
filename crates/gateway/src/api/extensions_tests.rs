@@ -66,6 +66,81 @@ const AI_ROUTER_BUCKET: &str = "orbit_ai_router_snapshot";
 const COLLECTOR_PATH: &str = "/api/v1/usage";
 
 #[laravel::test(app = crate::app::testing_mcp)]
+async fn documents_storage_routes_and_tools_share_the_switch_and_redaction(app: Application) {
+    const PATH: &str = "/api/v1/project-document-storage";
+    const SHOW: &str = "project-document-storage-show";
+    const UPDATE: &str = "project-document-storage-update";
+    let s = state(&app).await;
+    let names = tool_names(&s).await;
+    let update = json!({
+        "endpoint": "https://user:password@s3.example.test",
+        "region": "us-east-1",
+        "bucket": "documents",
+        "access_key_id": "documents-fixture-access-key",
+        "secret_access_key": "documents-fixture-secret-key"
+    });
+    for (method, name, arguments) in [
+        (Method::GET, SHOW, json!({})),
+        (Method::PUT, UPDATE, update.clone()),
+    ] {
+        assert!(names.iter().all(|listed| listed != name));
+        let body = (method == Method::PUT).then(|| arguments.clone());
+        let (status, reply) = call(&s, method, PATH, body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code(&reply), "extension.disabled");
+        let (reply, is_error) = tool(&s, name, arguments).await;
+        assert!(is_error);
+        assert_eq!(reply["status"], 409);
+        assert_eq!(code(&reply), "extension.disabled");
+    }
+
+    assert_eq!(switch(&s, "documents", "enable").await.0, StatusCode::OK);
+    let listed = mcp(&s, "tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == SHOW));
+    let schema = &tools.iter().find(|tool| tool["name"] == UPDATE).unwrap()["inputSchema"];
+    assert_eq!(schema["properties"].as_object().unwrap().len(), 5);
+    assert_eq!(schema["properties"]["access_key_id"]["writeOnly"], true);
+    assert_eq!(schema["properties"]["secret_access_key"]["writeOnly"], true);
+
+    let (status, http) = call(&s, Method::GET, PATH, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(http["data"]["configured"], false);
+    let (mcp, is_error) = tool(&s, SHOW, json!({})).await;
+    assert!(!is_error);
+    assert_eq!(mcp, http);
+    let (status, mut http) = call(&s, Method::PUT, PATH, Some(update.clone())).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code(&http), "validation.failed");
+    assert!(http["error"]["details"]["endpoint"].is_array());
+    let (mcp, is_error) = tool(&s, UPDATE, update).await;
+    assert!(is_error);
+    http["status"] = json!(422);
+    assert_eq!(mcp, http);
+
+    let assert_redacted = |result: &Value| {
+        let result = result.to_string();
+        assert!(!result.contains("documents-fixture-access-key"));
+        assert!(!result.contains("documents-fixture-secret-key"));
+    };
+    assert_redacted(&mcp);
+    let activities = crate::db::activities::list(
+        &crate::db::activities::Filter {
+            command: Some("project:document-storage:update"),
+            ..Default::default()
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(activities.len(), 4);
+    for activity in activities {
+        assert!(activity.properties["input"].is_null());
+        assert_redacted(&json!(activity));
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
 async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
     let s = state(&app).await;
     let names = tool_names(&s).await;
