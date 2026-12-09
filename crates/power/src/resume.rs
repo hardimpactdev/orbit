@@ -395,7 +395,9 @@ impl Power {
             return Err(invalid("unknown_target"));
         }
         let started = Instant::now();
-        let instance = api.instance(id)?.ok_or_else(|| invalid("unknown_target"))?;
+        let instance = api
+            .instance_light(id)?
+            .ok_or_else(|| invalid("unknown_target"))?;
         let base = self.state.join(id);
         if instance.status == "stopped" {
             // A boot is the run's work. The plan of a container that stopped is useless.
@@ -538,6 +540,7 @@ impl Power {
     ) -> Option<Option<IpAddr>> {
         let deadline = Instant::now() + bound;
         let mut address = slept.address;
+        let mut first_poll = true;
         loop {
             if let Some(address) = address {
                 let ok = match probe_web {
@@ -548,7 +551,10 @@ impl Power {
                 return ok.then_some(Some(address));
             }
             let left = left(deadline)?;
-            std::thread::sleep(Duration::from_millis(100).min(left));
+            if !first_poll {
+                std::thread::sleep(Duration::from_millis(100).min(left));
+            }
+            first_poll = false;
             address = api
                 .instance_in(&slept.project, &slept.name, id)
                 .ok()
@@ -574,8 +580,22 @@ impl Power {
         if !plan::valid(&plan) {
             return Err("plan_invalid");
         }
-        if plan.version != 1 || plan.identity != *identity || plan.init_pid != instance.pid {
+        if plan.version != 1 || plan.identity != *identity {
             return Err("plan_stale");
+        }
+        if instance.pid != 0 {
+            if plan.init_pid != instance.pid {
+                return Err("plan_stale");
+            }
+        } else {
+            // Light Incus read omitted `state.pid`; prove `plan.init_pid` is still the live init inside `identity.cgroup`.
+            let init_pidfd = pidfd_open(plan.init_pid).map_err(|_| "plan_stale")?;
+            if plan::ticks(&self.proc, plan.init_pid).ok() != Some(plan.init_start_ticks)
+                || !alive(&init_pidfd)
+                || !plan::in_cgroup(&self.proc, plan.init_pid, &identity.cgroup)
+            {
+                return Err("plan_stale");
+            }
         }
         let mut targets = Vec::with_capacity(plan.processes.len());
         for process in &plan.processes {

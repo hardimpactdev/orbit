@@ -1640,3 +1640,88 @@ fn tcp_ready_upgrades_to_http_required_when_container_already_running() {
         "instance.web_unready"
     );
 }
+
+#[test]
+fn instance_light_omits_recursion_and_verifies_init_pid_via_cgroup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("incus.socket");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("unix");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read");
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).expect("header");
+            if header == "\r\n" || header.is_empty() {
+                break;
+            }
+        }
+        let body = serde_json::json!({
+            "metadata": {
+                "status": "Frozen",
+                "config": { "volatile.uuid": "uuid-light" },
+                "expanded_devices": { "eth0": { "ipv4.address": "10.253.0.5" } }
+            }
+        })
+        .to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        line
+    });
+    let incus = incus::Incus {
+        socket,
+        projects: vec!["orbit-instances".to_owned(), "orbit-releases".to_owned()],
+    };
+    let inst = incus
+        .instance_light("58-dc00d24fb10f")
+        .expect("light read")
+        .expect("present");
+    let request_line = server.join().expect("server");
+    assert!(
+        request_line.contains("/1.0/instances/instance-58-dc00d24fb10f?project=orbit-releases "),
+        "{request_line}"
+    );
+    assert!(!request_line.contains("recursion="), "{request_line}");
+    assert_eq!(inst.pid, 0);
+    assert_eq!(inst.address, Some("10.253.0.5".parse().unwrap()));
+    assert_eq!(inst.pinned_address.as_deref(), Some("10.253.0.5"));
+
+    // Verify light-read wake validates `plan.init_pid` against `identity.cgroup` in `/proc/<pid>/cgroup`.
+    struct LightApi<'a>(&'a Fake);
+    impl Api for LightApi<'_> {
+        fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
+            self.0.instance(id)
+        }
+        fn instance_light(&self, id: &str) -> io::Result<Option<Instance>> {
+            Ok(self.0.instance(id)?.map(|mut i| {
+                i.pid = 0;
+                i
+            }))
+        }
+        fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {
+            self.0.change(instance, action)
+        }
+    }
+    let (_dir, mut power, api) = fixture();
+    power.web_port = web(200);
+    let pid = std::process::id();
+    api.instance.lock().expect("instance").pid = pid;
+    api.instance.lock().expect("instance").address = Some([127, 0, 0, 1].into());
+    let buffer = vec![1_u8; 4096 * 9];
+    plant_self(&power, &api, &buffer, 8);
+    fs::write(
+        power.proc.join(pid.to_string()).join("cgroup"),
+        "0::/lxc.payload.orbit-instances_instance-2/init.scope\n",
+    )
+    .expect("cgroup");
+    power.sleep_with(&api, "2", "op1").expect("sleep");
+    let woke = power
+        .wake_checked(&LightApi(&api), "2", WebProbe::TcpReady, Some(Duration::from_secs(2)))
+        .expect("light wake");
+    assert_eq!(woke.restore, "complete");
+}

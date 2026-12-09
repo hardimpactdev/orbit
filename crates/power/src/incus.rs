@@ -21,6 +21,11 @@ pub(crate) struct Instance {
 
 pub(crate) trait Api: Send + Sync {
     fn instance(&self, id: &str) -> io::Result<Option<Instance>>;
+    /// Lightweight instance read without `recursion=1` state rendering (disk/network/process stats).
+    /// Returns `pid == 0`; for a frozen container with a pinned NIC address, `address` carries that pin.
+    fn instance_light(&self, id: &str) -> io::Result<Option<Instance>> {
+        self.instance(id)
+    }
     /// Reads a container whose Incus project and name are already known, avoiding multi-project 404 probes.
     fn instance_in(&self, _project: &str, _name: &str, id: &str) -> io::Result<Option<Instance>> {
         self.instance(id)
@@ -188,6 +193,48 @@ impl Incus {
             pinned_address,
         }))
     }
+
+    /// Reads container `name` in `project` without `recursion=1`, skipping Incus's expensive disk/network state scan
+    /// (~3 ms vs 10-228 ms cold). Populates `address` from `expanded_devices.eth0.ipv4.address` only while frozen.
+    pub(crate) fn at_light(&self, project: &str, name: &str) -> io::Result<Option<Instance>> {
+        let (status, data) = self.request(
+            "GET",
+            &format!("/1.0/instances/{name}?project={project}"),
+            None,
+            6,
+        )?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(io::Error::other("Incus target read failed"));
+        }
+        let meta = &data["metadata"];
+        let incarnation = meta["config"]["volatile.uuid"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing Incus incarnation"))?;
+        let state = meta["status"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing Incus status"))?
+            .to_ascii_lowercase();
+        let pinned_address = meta["expanded_devices"]["eth0"]["ipv4.address"]
+            .as_str()
+            .map(str::to_owned);
+        let address = if state == "frozen" {
+            pinned_address.as_deref().and_then(|ip| ip.parse().ok())
+        } else {
+            None
+        };
+        Ok(Some(Instance {
+            project: project.to_owned(),
+            name: name.to_owned(),
+            status: state,
+            incarnation: incarnation.to_owned(),
+            pid: 0,
+            address,
+            pinned_address,
+        }))
+    }
 }
 
 impl Api for Incus {
@@ -204,6 +251,24 @@ impl Api for Incus {
         } else {
             for project in &self.projects {
                 if let Some(instance) = self.at(project, &name)? {
+                    return Ok(Some(instance));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn instance_light(&self, id: &str) -> io::Result<Option<Instance>> {
+        let name = crate::container_name(id);
+        if crate::is_production_target(id) {
+            for project in self.projects.iter().rev() {
+                if let Some(instance) = self.at_light(project, &name)? {
+                    return Ok(Some(instance));
+                }
+            }
+        } else {
+            for project in &self.projects {
+                if let Some(instance) = self.at_light(project, &name)? {
                     return Ok(Some(instance));
                 }
             }
