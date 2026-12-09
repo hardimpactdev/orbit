@@ -11993,6 +11993,102 @@
         }
       }
     },
+    "/api/v1/project-document-storage": {
+      "get": {
+        "operationId": "project-document-storage-show",
+        "summary": "Show Project Document storage",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "Gateway-wide storage settings and cleanup status. The response includes whether credentials are configured and omits their values."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Documents extension is disabled (`extension.disabled`)."
+          }
+        }
+      },
+      "put": {
+        "operationId": "project-document-storage-update",
+        "summary": "Update Project Document storage",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Supply all five fields on the first update. Later updates may omit stored settings. Supply both credentials together when replacing them.",
+                "additionalProperties": false,
+                "dependentRequired": {
+                  "access_key_id": ["secret_access_key"],
+                  "secret_access_key": ["access_key_id"]
+                },
+                "properties": {
+                  "endpoint": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 255,
+                    "description": "The HTTPS origin of the S3 service as reached from the Gateway."
+                  },
+                  "region": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "description": "The S3 signing region."
+                  },
+                  "bucket": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 63,
+                    "description": "The name of an existing private S3 bucket."
+                  },
+                  "access_key_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "format": "password",
+                    "writeOnly": true,
+                    "description": "The S3 access key ID, up to 1,024 bytes."
+                  },
+                  "secret_access_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "format": "password",
+                    "writeOnly": true,
+                    "description": "The S3 secret access key, up to 1,024 bytes."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The settings are saved after the Gateway verifies access with a private S3 probe. The response omits credential values."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Documents extension is disabled (`extension.disabled`), another request holds the storage lock (`extension.busy`), or the destination is in use (`project_documents.storage_in_use`)."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway could not verify S3 access (`project_documents.storage_unavailable`)."
+          }
+        }
+      }
+    },
     "/api/v1/probe": {
       "get": {
         "operationId": "probe-ping",
