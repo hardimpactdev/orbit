@@ -180,7 +180,7 @@ pub async fn operation_count() -> i64 {
         .expect("count returns one row")
 }
 
-/// Polls operation:show until the Operation leaves `running`.
+/// Polls operation:show until the Operation settles.
 pub async fn finished(state: &TestState, id: &str) -> Value {
     for _ in 0..100 {
         let (_, body) = call(
@@ -190,12 +190,12 @@ pub async fn finished(state: &TestState, id: &str) -> Value {
             None,
         )
         .await;
-        if body["data"]["status"] != "running" {
+        if body["data"]["status"] != "running" && body["data"]["status"] != "queued" {
             return body["data"].clone();
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    panic!("operation {id} still running");
+    panic!("operation {id} did not settle");
 }
 /// Records Project `slug` of `kind` with an Instance on `node` in `status`, as a finished create leaves it, with the
 /// container address 10.253.0.20. Answers its id.

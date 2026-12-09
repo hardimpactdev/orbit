@@ -48,6 +48,7 @@ use crate::{
     operations::{self, JobResult},
 };
 
+pub mod github_webhook;
 pub mod mailpit;
 
 pub use orbit_gateway_core::operations::kinds::routes::{self as kind, HOLDING_KINDS, route_key};
@@ -415,7 +416,7 @@ async fn create(
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    let (_, operation) = create_operation(&state, body, None, None).await?;
+    let (_, operation) = create_operation(&state, body, RouteOwner::Standard, None).await?;
     Ok(accepted(operation))
 }
 
@@ -432,10 +433,10 @@ pub async fn create_for_extension(
             policy,
         } => (None, Some(node), Some(upstream), Some(policy)),
     };
-    let (publication, extension) = match request.publication {
-        RoutePublication::Private => ("private", None),
-        RoutePublication::ExtensionPrivate(slug) => ("private", Some(slug)),
-        RoutePublication::Public => ("public", None),
+    let (publication, owner) = match request.publication {
+        RoutePublication::Private => ("private", RouteOwner::Standard),
+        RoutePublication::ExtensionPrivate(slug) => ("private", RouteOwner::Extension(slug)),
+        RoutePublication::Public => ("public", RouteOwner::Standard),
     };
     create_operation(
         state,
@@ -449,20 +450,27 @@ pub async fn create_for_extension(
             process_id: None,
             ingress_node_id: None,
         },
-        extension,
+        owner,
         policy,
     )
     .await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteOwner<'a> {
+    Standard,
+    Extension(&'a str),
+    GitHubWebhook,
+}
+
 async fn create_operation(
     state: &AppState,
     body: CreateBody,
-    extension: Option<&str>,
+    owner: RouteOwner<'_>,
     policy: Option<orbit_proto::ingress::RestrictedProxy>,
 ) -> ApiResult<(i64, db::Operation)> {
     let mut new = validate_create(&body)?;
-    if let Some(slug) = extension {
+    if let RouteOwner::Extension(slug) = owner {
         let label = new
             .domain
             .strip_suffix(state.domain_suffix.as_ref())
@@ -491,7 +499,10 @@ async fn create_operation(
         if new.publication == "private" {
             require_private_domain(&new.domain, &state.domain_suffix, &new.node).await?;
         }
-        serving_node(state, &new.node).await?;
+        let serving = serving_node(state, &new.node).await?;
+        if owner == RouteOwner::GitHubWebhook {
+            github_webhook::require_ingress(&serving)?;
+        }
         guard_ingress_route_addition(&new.node, &new.publication).await?;
         let routed = new.publication == "private" && guard_private_routing(&new.node).await?;
         if let Some(instance) = new.instance_id {
@@ -510,7 +521,10 @@ async fn create_operation(
         let now = Utc::now();
         let id = match rdb::by_domain(&new.domain).await? {
             Some(existing) if existing.status == "failed" => {
-                if !same_route_kind(&existing, &new) || existing.restricted_proxy != policy {
+                if !same_route_kind(&existing, &new)
+                    || existing.restricted_proxy != policy
+                    || existing.github_webhook != (owner == RouteOwner::GitHubWebhook)
+                {
                     return Err(domain_conflict(&new.domain));
                 }
                 if !same_create_intent(&existing, &new) {
@@ -532,6 +546,9 @@ async fn create_operation(
                     .ok_or_else(|| domain_conflict(&new.domain))?;
                 if let Some(policy) = &policy {
                     rdb::restrict_proxy(id, policy).await?;
+                }
+                if owner == RouteOwner::GitHubWebhook {
+                    rdb::mark_github_webhook(id).await?;
                 }
                 id
             }
@@ -709,10 +726,10 @@ fn assert_user_managed(route: &Route) -> ApiResult<()> {
 }
 
 fn assert_mutable(route: &Route, extension: Option<&ExtensionRoute>) -> ApiResult<()> {
-    if route.restricted_proxy.is_some() && extension.is_none() {
+    if (route.restricted_proxy.is_some() || route.github_webhook) && extension.is_none() {
         return Err(ApiError::conflict(
             "route.extension_managed",
-            "Use the extension to change or remove this Route.",
+            "Use the service that manages this Route to change or remove it.",
         ));
     }
     if route.mailpit {
@@ -1799,6 +1816,7 @@ mod tests {
             updated_at: Utc::now(),
             mailpit: false,
             restricted_proxy: None,
+            github_webhook: false,
         };
         let routes = vec![route(1, "active"), route(2, "pending"), route(3, "pending")];
         let ids = |rs: Vec<Route>| rs.into_iter().map(|r| r.id).collect::<Vec<_>>();
@@ -2029,6 +2047,7 @@ mod tests {
             updated_at: Utc::now(),
             mailpit: false,
             restricted_proxy: None,
+            github_webhook: false,
         };
         assert_eq!(
             site(&r, None).unwrap(),

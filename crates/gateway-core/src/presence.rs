@@ -409,34 +409,34 @@ struct Follower {
     deadlines: Deadlines,
 }
 
+/// Applies a KV entry to the presence view. Initial snapshots suppress transition side effects.
+async fn apply_presence(
+    state: &AppState,
+    deadlines: &mut Deadlines,
+    entry: Entry,
+    queue_events: bool,
+) {
+    let now = Utc::now();
+    if entry.operation != Operation::Put {
+        deadlines.remove(&entry.key);
+        if state.presence.expire(&entry.key) && queue_events {
+            node_updated(&entry.key).await;
+        }
+        return;
+    }
+    let at = stored_at(&entry, now);
+    let Some((node, left, came_online)) = take_put(state, &entry.key, &entry.value, at, now).await
+    else {
+        return;
+    };
+    deadlines.set(&node, Instant::now() + left);
+    if came_online && queue_events {
+        node_updated(&node).await;
+        ingress_came_online(state, &node).await;
+    }
+}
+
 impl Follower {
-    /// Takes one presence entry. A put from a node the Gateway does not know, or whose NATS key was revoked, is
-    /// ignored; the first put the Gateway takes from a node records its seal key.
-    async fn presence(&mut self, entry: Entry, queue_events: bool) {
-        let now = Utc::now();
-        if entry.operation != Operation::Put {
-            self.offline(&entry.key, queue_events).await;
-            return;
-        }
-        let at = stored_at(&entry, now);
-        let Some((node, left, came_online)) =
-            take_put(&self.state, &entry.key, &entry.value, at, now).await
-        else {
-            return;
-        };
-        self.deadlines.set(&node, Instant::now() + left);
-        if came_online && queue_events {
-            node_updated(&node).await;
-        }
-    }
-
-    async fn offline(&mut self, node: &str, queue_events: bool) {
-        self.deadlines.remove(node);
-        if self.state.presence.expire(node) && queue_events {
-            node_updated(node).await;
-        }
-    }
-
     /// Takes one node state entry from a node the Gateway knows.
     async fn node_state(&self, entry: Entry) {
         if entry.operation != Operation::Put {
@@ -488,7 +488,7 @@ impl Follower {
     async fn seed(&mut self) -> anyhow::Result<(u64, u64)> {
         let (entries, presence_seq) = snapshot(&self.presence).await?;
         for entry in entries {
-            self.presence(entry, false).await;
+            apply_presence(&self.state, &mut self.deadlines, entry, false).await;
         }
         let (entries, state_seq) = snapshot(&self.node_states).await?;
         for entry in entries {
@@ -512,7 +512,7 @@ impl Follower {
             tokio::select! {
                 entry = presence.next() => {
                     let entry = entry.ok_or_else(|| anyhow::anyhow!("presence watch ended"))??;
-                    self.presence(entry, true).await;
+                    apply_presence(&self.state, &mut self.deadlines, entry, true).await;
                 }
                 entry = states.next() => {
                     let entry = entry.ok_or_else(|| anyhow::anyhow!("node state watch ended"))??;
@@ -617,6 +617,17 @@ async fn node_updated(node: &str) {
     }
 }
 
+async fn ingress_came_online(state: &AppState, node: &str) {
+    let Some(catchup) = state.hooks.catchup_github_webhooks else {
+        return;
+    };
+    match db::access::has_active_role(node, "ingress").await {
+        Ok(true) => catchup(state.clone()),
+        Ok(false) => {}
+        Err(_) => tracing::warn!("Could not check ingress role for GitHub webhook catch-up"),
+    }
+}
+
 /// Makes both buckets and seeds the view from them, so the Gateway answers with every node's presence from its first
 /// request. Then follows the buckets until the Gateway stops; a watch that ends is opened again after a fresh seed.
 pub async fn start(state: &AppState) -> anyhow::Result<()> {
@@ -715,6 +726,52 @@ mod tests {
         );
         p.forget("a");
         assert_eq!(p.liveness("a", Some(false)), Liveness::NotSeen);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn only_an_ingress_online_transition_triggers_webhook_catchup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static TRIGGERS: AtomicUsize = AtomicUsize::new(0);
+        let mut state = AppState::offline().await;
+        state.hooks.catchup_github_webhooks = Some(|_| {
+            TRIGGERS.fetch_add(1, Ordering::Relaxed);
+        });
+        let now = Utc::now();
+        for (node, role) in [("edge", "ingress"), ("other", "app-prod")] {
+            db::insert_node(node, "192.0.2.1", &[], now).await.unwrap();
+            db::set_nats_key(node, &format!("key-{node}"))
+                .await
+                .unwrap();
+            db::set_role(node, role, "active", now).await.unwrap();
+        }
+        let entry = |node: &str, operation| Entry {
+            bucket: "presence".into(),
+            key: node.into(),
+            value: serde_json::to_vec(&test_beat(node)).unwrap().into(),
+            revision: 1,
+            delta: 0,
+            created: time::OffsetDateTime::now_utc(),
+            operation,
+            seen_current: true,
+        };
+        let mut deadlines = Deadlines::default();
+        apply_presence(&state, &mut deadlines, entry("edge", Operation::Put), false).await;
+        assert!(state.presence.is_online("edge"));
+        apply_presence(&state, &mut deadlines, entry("edge", Operation::Put), true).await;
+        apply_presence(&state, &mut deadlines, entry("other", Operation::Put), true).await;
+        assert_eq!(TRIGGERS.load(Ordering::Relaxed), 0);
+        apply_presence(
+            &state,
+            &mut deadlines,
+            entry("edge", Operation::Delete),
+            true,
+        )
+        .await;
+        assert!(!state.presence.is_online("edge"));
+        apply_presence(&state, &mut deadlines, entry("edge", Operation::Put), true).await;
+        apply_presence(&state, &mut deadlines, entry("edge", Operation::Put), true).await;
+        assert_eq!(TRIGGERS.load(Ordering::Relaxed), 1);
     }
 
     /// The live tests: a real `nats-server` with the Gateway's auth callout and two nodes, `a` and `b`.

@@ -9139,7 +9139,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Deletes the App's identity, key, webhook secret and installation list from the Gateway, and answers the GitHub page where the owner deletes the App registration.",
+        "description": "Withdraws the managed webhook Route, deletes the App and its delivery history from the Gateway, and returns the App's GitHub settings URL.",
         "responses": {
           "200": {
             "description": "The App's public state; never the key, the webhook secret, or a token.",
@@ -9391,6 +9391,236 @@
         }
       }
     },
+    "/api/v1/github/app/webhook": {
+      "put": {
+        "operationId": "github-app-webhook-set",
+        "summary": "Configure the GitHub App webhook",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Publishes the webhook path on an ingress node and updates GitHub by default. The public domain must resolve to that ingress node. This operation is HTTP-only.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "domain"
+                ],
+                "properties": {
+                  "domain": {
+                    "type": "string",
+                    "description": "Lowercase public DNS hostname for the webhook."
+                  },
+                  "node": {
+                    "type": "string",
+                    "description": "Online node with the active ingress role. Defaults to the single active ingress node."
+                  },
+                  "webhook_secret": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "minLength": 16,
+                    "maxLength": 256,
+                    "description": "Printable ASCII without spaces. Required when sync_github is false. With GitHub sync enabled, the Gateway generates 48 random characters when omitted."
+                  },
+                  "sync_github": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Update the GitHub App webhook URL and secret."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The App's public state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/GitHubApp"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The Gateway has no GitHub App (`github.app_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The route could not be published or another webhook change is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request body is invalid (`validation.failed`) or sync_github is false and webhook_secret is missing (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The Gateway could not update GitHub (`github.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "github-app-webhook-delete",
+        "summary": "Remove the GitHub App webhook",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Withdraws the managed Route and removes the webhook configuration from the Gateway.",
+        "responses": {
+          "200": {
+            "description": "The App's public state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/GitHubApp"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The Gateway has no GitHub App (`github.app_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The route could not be withdrawn or another webhook change is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/github/app/webhook/catchup": {
+      "post": {
+        "operationId": "github-app-webhook-catchup",
+        "summary": "Catch up on GitHub App webhook deliveries",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Checks up to five pages of deliveries since the later of 24 hours ago and the initial webhook configuration time. Requests up to 50 retries for failed deliveries, oldest first. Returns zero counts without an App or signing secret.",
+        "responses": {
+          "200": {
+            "description": "Counts by delivery GUID. Redelivered counts attempts accepted by GitHub.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "checked",
+                        "redelivered",
+                        "skipped"
+                      ],
+                      "properties": {
+                        "checked": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "redelivered": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "skipped": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "502": {
+            "description": "The Gateway could not catch up through the GitHub API (`github.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/github/app/register": {
       "get": {
         "operationId": "github-app-register",
@@ -9508,10 +9738,10 @@
         "tags": [
           "GitHub"
         ],
-        "description": "GitHub's deliveries for the App, checked against `X-Hub-Signature-256` with the stored webhook secret. Installation events refresh the installations and `ping` returns `pong`. Check, status, pull request, and merge group events can schedule merge Operations for eligible Orbit task PRs.",
+        "description": "GitHub's deliveries for the App, checked against `X-Hub-Signature-256` with the stored webhook secret. Installation events refresh the installations and `ping` returns `pong`. Check, status, pull request, and merge group events can schedule merge Operations for eligible Orbit task PRs. Repeated successful non-ping deliveries with the same `X-GitHub-Delivery` GUID return `duplicate`.",
         "responses": {
           "200": {
-            "description": "Handled (`pong` or `synced`).",
+            "description": "Handled (`pong`, `synced` or `duplicate`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -26435,6 +26665,9 @@
           "url",
           "settings_url",
           "webhook_configured",
+          "webhook_domain",
+          "webhook_url",
+          "webhook_route_id",
           "installations",
           "installations_status",
           "observed_at"
@@ -26493,6 +26726,27 @@
           "webhook_configured": {
             "type": "boolean",
             "description": "Whether the Gateway stores an encrypted webhook secret for verifying deliveries."
+          },
+          "webhook_domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public DNS hostname of the managed webhook Route."
+          },
+          "webhook_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public HTTPS URL that receives deliveries."
+          },
+          "webhook_route_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "ID of the managed webhook Route."
           },
           "installations": {
             "type": "array",
@@ -26585,7 +26839,8 @@
               "pong",
               "synced",
               "ignored",
-              "scheduled"
+              "scheduled",
+              "duplicate"
             ],
             "description": "How the Gateway handled the delivery."
           },

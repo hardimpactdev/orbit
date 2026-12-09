@@ -716,6 +716,29 @@ pub async fn node_action(state: AppState, node: String, kind: String, params: Va
     send_action(&state, &node, &kind, params).await
 }
 
+/// Waits for an Operation's outcome, waking on Operation hold releases.
+pub async fn wait_settled(
+    state: &AppState,
+    id: Uuid,
+    timeout: Duration,
+) -> crate::api::ApiResult<Operation> {
+    let mut releases = state.locks.releases(Some(timeout));
+    loop {
+        let operation = db::get_operation(id)
+            .await?
+            .ok_or_else(|| crate::api::ApiError::not_found(format!("Operation {id} not found.")))?;
+        if !operation.status.is_open() {
+            return Ok(operation);
+        }
+        if !releases.next().await {
+            return Err(crate::api::ApiError::conflict(
+                "operation.running",
+                "The Operation is still running.",
+            ));
+        }
+    }
+}
+
 /// Whether the node is online by the presence view; None when it is not known.
 pub async fn online(state: &AppState, node: &str) -> Result<Option<bool>, String> {
     Ok(node_liveness(state, node).await?.map(Liveness::is_online))

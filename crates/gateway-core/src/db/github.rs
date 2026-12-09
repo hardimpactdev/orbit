@@ -1,11 +1,14 @@
 //! The Gateway's GitHub App (Orbit's `GitHubAppStore`): one App with its encrypted private key and webhook secret,
 //! the last installation list read from GitHub, and at most one pending registration.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use laravel::db::Row;
 use serde::{Deserialize, Serialize};
 
 use super::{Encrypted, Result, encrypt, opt_time, sql, time, ts};
+
+/// The only public path on a managed GitHub webhook Route.
+pub const WEBHOOK_PATH: &str = "/api/v1/github/webhook";
 
 /// Who owns the App registration on GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +53,9 @@ pub struct App {
     pub identity: Identity,
     pub private_key: Encrypted<String>,
     pub webhook_secret: Option<Encrypted<String>>,
+    pub webhook_domain: Option<String>,
+    pub webhook_route_id: Option<i64>,
+    pub webhook_configured_at: Option<DateTime<Utc>>,
     pub installations: Option<Vec<Installation>>,
     pub observed_at: Option<DateTime<Utc>>,
 }
@@ -81,7 +87,7 @@ pub enum RepositorySelection {
     Selected,
 }
 
-const APP_COLUMNS: &str = "SELECT app_id, slug, name, owner, owner_type, url, private_key, webhook_secret, installations, observed_at FROM github_app WHERE id = 1";
+const APP_COLUMNS: &str = "SELECT app_id, slug, name, owner, owner_type, url, private_key, webhook_secret, installations, observed_at, webhook_domain, webhook_route_id, webhook_configured_at FROM github_app WHERE id = 1";
 
 fn app_row(r: &Row) -> Result<App> {
     let installations = r
@@ -104,6 +110,9 @@ fn app_row(r: &Row) -> Result<App> {
         webhook_secret: r.try_get::<Option<Encrypted<String>>>(7)?,
         installations,
         observed_at: opt_time(r, 9)?,
+        webhook_domain: r.try_get(10)?,
+        webhook_route_id: r.try_get(11)?,
+        webhook_configured_at: opt_time(r, 12)?,
     })
 }
 
@@ -160,8 +169,123 @@ pub async fn delete_app() -> Result<Option<App>> {
             return Ok(None);
         };
         sql("DELETE FROM github_app")?.update().await?;
+        sql("DELETE FROM github_webhook_deliveries")?
+            .update()
+            .await?;
         sql("DELETE FROM github_app_registration")?.update().await?;
         Ok(Some(app))
+    })
+    .await
+}
+
+/// Stores the active webhook binding and encrypts the signing secret with the current APP_KEY.
+pub async fn set_webhook(
+    app_id: i64,
+    secret: &str,
+    domain: &str,
+    route_id: i64,
+    configured_at: DateTime<Utc>,
+) -> Result<()> {
+    write_webhook(
+        app_id,
+        Some(secret),
+        Some(domain),
+        Some(route_id),
+        Some(configured_at),
+    )
+    .await
+}
+
+/// Removes the App's signing secret and managed webhook binding.
+pub async fn clear_webhook(app_id: i64) -> Result<()> {
+    write_webhook(app_id, None, None, None, None).await
+}
+
+/// Restores the previous binding, including Apps registered with a secret before managed Routes.
+pub async fn restore_webhook(app: &App) -> Result<()> {
+    write_webhook(
+        app.identity.app_id,
+        app.webhook_secret.as_ref().map(|secret| secret.as_str()),
+        app.webhook_domain.as_deref(),
+        app.webhook_route_id,
+        app.webhook_configured_at,
+    )
+    .await
+}
+
+async fn write_webhook(
+    app_id: i64,
+    secret: Option<&str>,
+    domain: Option<&str>,
+    route_id: Option<i64>,
+    configured_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+    let secret = match secret {
+        Some(secret) => Some(encrypt(secret.to_owned()).await?),
+        None => None,
+    };
+    let changed = sql(
+        "UPDATE github_app SET webhook_secret = ?2, webhook_domain = ?3,
+            webhook_route_id = ?4, webhook_configured_at = ?5 WHERE id = 1 AND app_id = ?1",
+    )?
+    .bind(app_id)
+    .bind(&secret)
+    .bind(domain)
+    .bind(route_id)
+    .bind(configured_at.map(ts))
+    .update()
+    .await?;
+    if changed == 0 {
+        return Err(laravel::Error::msg(
+            "GitHub App changed during webhook configuration",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a signed delivery has already finished successfully.
+pub async fn has_delivery(guid: &str) -> Result<bool> {
+    Ok(
+        sql("SELECT 1 FROM github_webhook_deliveries WHERE guid = ?1")?
+            .bind(guid)
+            .scalar::<i64>()
+            .await?
+            .is_some(),
+    )
+}
+
+/// Records a successful delivery and retains at most 2,000 deliveries from the last 30 days.
+pub async fn record_delivery(
+    guid: &str,
+    delivery_id: Option<i64>,
+    event: &str,
+    received_at: DateTime<Utc>,
+) -> Result<()> {
+    // Use fixed precision so SQLite sorts these timestamps chronologically, including whole seconds.
+    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Nanos, true);
+    crate::db::transaction(async |_| {
+        // A handler can finish after the App or its webhook is removed.
+        sql(
+            "INSERT INTO github_webhook_deliveries (guid, delivery_id, event, received_at)
+             SELECT ?1, ?2, ?3, ?4 FROM github_app WHERE id = 1 AND webhook_secret IS NOT NULL
+             ON CONFLICT (guid) DO NOTHING",
+        )?
+        .bind(guid)
+        .bind(delivery_id)
+        .bind(event)
+        .bind(stamp(received_at))
+        .update()
+        .await?;
+        sql(
+            "DELETE FROM github_webhook_deliveries WHERE received_at < ?1 OR guid IN (
+                SELECT guid FROM github_webhook_deliveries
+                ORDER BY received_at DESC, guid DESC LIMIT -1 OFFSET 2000
+            )",
+        )?
+        .bind(stamp(received_at - TimeDelta::days(30)))
+        .update()
+        .await?;
+        Ok(())
     })
     .await
 }
@@ -266,4 +390,55 @@ pub async fn instance_repository(node: &str, instance_id: i64) -> Result<Option<
     .await?
     .map(|row| row.try_get(0))
     .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn successful_delivery_history_is_bounded_by_age_and_count() {
+        let now = Utc::now();
+        let identity = Identity {
+            app_id: 1,
+            slug: "orbit".into(),
+            name: "Orbit".into(),
+            owner: "orbit".into(),
+            owner_type: OwnerType::Organization,
+            url: "https://github.com/apps/orbit".into(),
+        };
+        assert!(
+            insert_app(&identity, "fixture-key", Some("fixture-secret"), now)
+                .await
+                .unwrap()
+        );
+        record_delivery("expired", None, "push", now - TimeDelta::days(32))
+            .await
+            .unwrap();
+        record_delivery("recent", Some(1), "push", now - TimeDelta::days(1))
+            .await
+            .unwrap();
+        assert!(!has_delivery("expired").await.unwrap());
+        assert!(has_delivery("recent").await.unwrap());
+
+        sql(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+             INSERT INTO github_webhook_deliveries (guid, event, received_at)
+             SELECT 'fixture-' || i, 'push', ?1 FROM n",
+        )
+        .unwrap()
+        .bind((now - TimeDelta::minutes(1)).to_rfc3339_opts(SecondsFormat::Nanos, true))
+        .update()
+        .await
+        .unwrap();
+        record_delivery("newest", None, "push", now).await.unwrap();
+        assert!(!has_delivery("recent").await.unwrap());
+        assert!(has_delivery("newest").await.unwrap());
+        let count = sql("SELECT COUNT(*) FROM github_webhook_deliveries")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap();
+        assert_eq!(count, Some(2000));
+    }
 }
