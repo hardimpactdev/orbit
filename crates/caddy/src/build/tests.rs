@@ -223,6 +223,25 @@ fn restricted_proxy_passes_caddys_client_ip_to_plausible() {
 }
 
 #[test]
+fn private_https_ip_proxy_sends_route_domain_as_host_and_sni() {
+    let b = base(80, 443);
+    let sites = state(&[json!({
+        "id": 9, "domain": "swamp.orbit", "publication": "private",
+        "upstream": "https://10.44.0.15:9417",
+    })]);
+    let config = json_of(&config(&b, &sites));
+    let proxy = &config["apps"]["http"]["servers"]["orbit"]["routes"][0]["handle"][0]["routes"][0]
+        ["handle"][0];
+    assert_eq!(proxy["upstreams"], json!([{"dial": "10.44.0.15:9417"}]));
+    assert_eq!(
+        proxy["headers"]["request"]["set"]["Host"],
+        json!(["swamp.orbit"])
+    );
+    assert_eq!(proxy["transport"]["tls"]["server_name"], "swamp.orbit");
+    assert!(proxy["transport"]["tls"]["ca"].is_null());
+}
+
+#[test]
 fn private_production_sites_admit_loopback_health_checks_beside_cluster_traffic() {
     let b = base(80, 443);
     let mut st = state(&[json!({

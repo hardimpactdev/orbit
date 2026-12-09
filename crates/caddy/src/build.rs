@@ -480,6 +480,7 @@ pub fn ingress_check_path(id: uuid::Uuid) -> String {
 fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     let application = match upstream(state, site) {
         Some(dial) if site.restricted_proxy.is_none() || base.authority.is_some() => proxy(
+            site,
             &dial,
             state,
             base.authority.as_ref(),
@@ -609,6 +610,7 @@ fn cluster_upstream<'a>(state: &'a State, host: &str) -> Option<&'a str> {
 
 /// The streaming proxy every site uses: no buffering and long requests allowed.
 fn proxy(
+    site: &Site,
     dial: &Dial,
     state: &State,
     authority: Option<&Authority>,
@@ -617,7 +619,7 @@ fn proxy(
     let mut transport = transport(dial, true);
     let mut dial_address = dial.address.clone();
     let server_name = restricted.map(|policy| policy.tls_server_name.as_str());
-    let headers = server_name.or_else(|| dial.production_host()).map(|name| {
+    let headers = if let Some(name) = server_name.or_else(|| dial.production_host()) {
         if restricted.is_none()
             && let Some(member) = cluster_upstream(state, name)
         {
@@ -644,8 +646,23 @@ fn proxy(
                 .map(str::to_owned)
                 .collect();
         }
-        ProxyHeaders { request }
-    });
+        Some(ProxyHeaders { request })
+    } else if site.publication == Publication::Private && dial.is_tls_ip() {
+        // Private HTTPS proxy to an IP literal (e.g. a WireGuard peer) uses the Route's domain
+        // as Host and TLS SNI while validating against the host's trusted root store.
+        transport.tls = Some(TransportTls {
+            server_name: Some(site.domain.clone()),
+            ca: None,
+        });
+        Some(ProxyHeaders {
+            request: HeaderOperations {
+                set: BTreeMap::from([("Host".into(), vec![site.domain.clone()])]),
+                delete: Vec::new(),
+            },
+        })
+    } else {
+        None
+    };
     Handler::ReverseProxy(Box::new(ReverseProxy {
         upstreams: vec![Upstream { dial: dial_address }],
         transport: Some(transport),

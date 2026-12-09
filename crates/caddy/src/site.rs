@@ -50,6 +50,21 @@ impl Dial {
         (self.tls && host.ends_with(".prod")).then_some(host)
     }
 
+    /// Whether this TLS dial targets an IP literal (which cannot carry a DNS name for SNI).
+    pub fn is_tls_ip(&self) -> bool {
+        if !self.tls {
+            return false;
+        }
+        let Some((host, _)) = self.address.rsplit_once(':') else {
+            return false;
+        };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        host.parse::<std::net::IpAddr>().is_ok()
+    }
+
     /// A plain HTTP upstream at `host:port`.
     pub fn http(address: impl Into<String>) -> Self {
         Self {
