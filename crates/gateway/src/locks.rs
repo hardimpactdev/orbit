@@ -220,15 +220,29 @@ impl Locks {
 
     /// Whether a running Operation of one of `kinds` holds `key`.
     pub fn held_by(&self, key: &Key, kinds: &[&str]) -> bool {
+        self.operation_holding(key, kinds, None).is_some()
+    }
+
+    /// An Operation holding the key, excluding a holder the caller is about to supersede.
+    pub(crate) fn operation_holding(
+        &self,
+        key: &Key,
+        kinds: &[&str],
+        except: Option<Uuid>,
+    ) -> Option<Uuid> {
         self.0
             .held
             .lock()
             .expect("locks")
-            .get(key)
-            .is_some_and(|holders| {
-                holders.iter().any(
-                    |h| matches!(h, Holder::Operation { kind, .. } if kinds.contains(&kind.as_str())),
-                )
+            .get(key)?
+            .iter()
+            .find_map(|holder| match holder {
+                Holder::Operation { id, kind }
+                    if Some(*id) != except && kinds.contains(&kind.as_str()) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
             })
     }
 

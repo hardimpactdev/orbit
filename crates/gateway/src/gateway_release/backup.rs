@@ -184,7 +184,7 @@ fn replace_release_records(tx: &Transaction<'_>) -> rusqlite::Result<()> {
            WHERE state = 'running' AND operation_id IN (SELECT id FROM operations WHERE status = 'running');
          DELETE FROM operation_steps WHERE operation IN (SELECT id FROM operations WHERE status = 'running');
          UPDATE operations SET status = 'failed', error = 'operation.interrupted_by_database_restore',
-           error_code = 'operation.interrupted_by_database_restore', finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE status = 'running';
+           error_code = 'operation.interrupted_by_database_restore', finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE status IN ('queued', 'running');
          INSERT INTO operations (id, node, kind, params, status, result, error, error_code, created_at, finished_at)
            SELECT id, node, kind, params, status, result, error, error_code, created_at, finished_at
            FROM live.operations WHERE kind = 'gateway.release';

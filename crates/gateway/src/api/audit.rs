@@ -327,7 +327,7 @@ impl Call<'_> {
             method: method.to_owned(),
             path: self.path.to_owned(),
             status: if failed { "failed" } else { "succeeded" },
-            http_status: status.as_u16(),
+            http_status: Some(status.as_u16()),
             error_code: error["code"].as_str().map(str::to_owned),
             message: error_message(self.command, method, error["message"].as_str()),
             caller_node: self.caller_node,

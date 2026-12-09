@@ -628,6 +628,7 @@ pub async fn delete_role(node: &str, role: &str) -> Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
+    Queued,
     Running,
     Succeeded,
     Failed,
@@ -637,6 +638,7 @@ pub enum Status {
 impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
+            Status::Queued => "queued",
             Status::Running => "running",
             Status::Succeeded => "succeeded",
             Status::Failed => "failed",
@@ -644,11 +646,16 @@ impl Status {
         }
     }
 
+    /// Whether the Operation can still run or finish.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+
     /// The state a phase still `running` takes when the Operation ends with this status: `done` when it succeeded, and
     /// `interrupted` when it failed, as the phase that failed reported `failed` itself. None while it runs.
     pub fn settled_phase(self) -> Option<&'static str> {
         match self {
-            Status::Running => None,
+            Status::Queued | Status::Running => None,
             Status::Succeeded => Some("done"),
             Status::Failed => Some("interrupted"),
             Status::Cancelled => Some("cancelled"),
@@ -657,6 +664,7 @@ impl Status {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "queued" => Some(Status::Queued),
             "running" => Some(Status::Running),
             "succeeded" => Some(Status::Succeeded),
             "failed" => Some(Status::Failed),
@@ -701,6 +709,37 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     realtime::created(Record::Operation(op.id)).await
 }
 
+/// Claims a queued Operation before its runner can send orders. A superseded one cannot start.
+pub(crate) async fn claim_operation(id: Uuid) -> Result<bool> {
+    crate::db::transaction(async |_| {
+        let updated =
+            sql("UPDATE operations SET status = 'running' WHERE id = ?1 AND status = 'queued'")?
+                .bind(id.to_string())
+                .update()
+                .await?;
+        if updated != 0 {
+            realtime::updated(Record::Operation(id)).await?;
+        }
+        Ok(updated != 0)
+    })
+    .await
+}
+
+/// The queued deploy currently holding this Instance, if any.
+pub(crate) async fn queued_deploy(instance_id: i64) -> Result<Option<Operation>> {
+    sql(
+        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
+         FROM operations WHERE status = 'queued' AND kind = 'instance.deploy'
+           AND json_extract(params, '$.instance_id') = ?1 LIMIT 1",
+    )?
+    .bind(instance_id)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(|r| operation_row(r).map(|(_, op)| op))
+    .transpose()
+}
+
 /// Records an Operation's outcome and forgets its steps ([`put_operation_step`]).
 pub async fn finish_operation(op: &Operation) -> Result<()> {
     crate::db::transaction(async |_| finish_operation_in_tx(op).await).await
@@ -709,7 +748,7 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
 /// Records an Operation's outcome in the caller's transaction.
 pub(crate) async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     let updated = sql("UPDATE operations SET status = ?2, result = ?3, error = ?4, finished_at = ?5, error_code = ?6
-                       WHERE id = ?1 AND status = 'running'")?
+                       WHERE id = ?1 AND status IN ('queued', 'running')")?
         .bind(op.id.to_string())
         .bind(op.status.as_str())
         .bind(op.result.as_ref().map(|v| v.to_string()))
@@ -887,13 +926,12 @@ pub async fn list_operations(
     .collect()
 }
 
-/// Every running Operation, whole, newest first: a resume rebuilds each job from its input.
+/// Every open Operation, whole, newest first: a resume rebuilds each job from its input.
 pub async fn running_operations() -> Result<Vec<Operation>> {
     sql(
         "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
-         FROM operations WHERE status = ?1 ORDER BY rowid DESC",
+         FROM operations WHERE status IN ('queued', 'running') ORDER BY rowid DESC",
     )?
-    .bind(Status::Running.as_str())
     .select()
     .await?
     .iter()

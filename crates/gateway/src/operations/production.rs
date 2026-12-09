@@ -401,6 +401,7 @@ pub async fn rollback(state: AppState, id: i64) -> JobResult {
     let (i, p) = load(id).await?;
     let run = super::deployments::Run {
         instance_id: i.id,
+        node: &i.node,
         kind: crate::db::deployments::kind::ROLLBACK,
         origin: crate::db::deployments::origin::MANUAL,
         branch: i.deployment_branch(),

@@ -27,6 +27,7 @@ mod presets;
 mod project_import;
 mod realtime;
 mod redact;
+mod release_alerts;
 mod schedule_runs;
 mod secret;
 mod source;
@@ -66,6 +67,7 @@ pub struct Config {
     /// The idle sleep of development containers (`ORBIT_HIBERNATION_*`).
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
+    release_alert_webhook: Option<release_alerts::WebhookConfig>,
     release_keep: usize,
     release_source: github::release::Settings,
 }
@@ -208,6 +210,7 @@ impl Config {
             nats_seed: nats_seed()?,
             realtime_url,
             github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
+            release_alert_webhook: release_alerts::WebhookConfig::from_env()?,
             release_keep,
             release_source: github::release::Settings::new(
                 &var(
@@ -310,6 +313,7 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    release_alert_webhook: Option<release_alerts::WebhookConfig>,
     pub(crate) github_reads: github::read_cache::ReadCache,
     /// Committed record events on their way to clients.
     pub events: realtime::Outbox,
@@ -359,6 +363,7 @@ impl AppState {
             realtime_url: config.realtime_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            release_alert_webhook: config.release_alert_webhook.clone(),
             github_reads: Default::default(),
             events: realtime::Outbox::default(),
             firewall_ports: config.firewall_ports,
@@ -412,6 +417,7 @@ impl AppState {
             realtime_url: None,
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
+            release_alert_webhook: None,
             github_reads: Default::default(),
             events: realtime::Outbox::default(),
             firewall_ports: firewall::GatewayPorts::default(),

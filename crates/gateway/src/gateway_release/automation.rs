@@ -246,7 +246,7 @@ async fn audit(
         method: "SYSTEM".into(),
         path: PATH.into(),
         status: "succeeded",
-        http_status: status,
+        http_status: Some(status),
         error_code: record.error_code.clone(),
         message: None,
         caller_node: None,

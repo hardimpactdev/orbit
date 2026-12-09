@@ -63,7 +63,7 @@ fn operation_facts(op: db::Operation) -> OperationFacts {
         kind: op.kind,
         node: op.node,
         status: match op.status {
-            db::Status::Running => OperationStatus::Running,
+            db::Status::Queued | db::Status::Running => OperationStatus::Running,
             db::Status::Succeeded => OperationStatus::Succeeded,
             db::Status::Failed | db::Status::Cancelled => OperationStatus::Failed,
         },

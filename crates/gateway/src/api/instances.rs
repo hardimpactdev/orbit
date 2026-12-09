@@ -969,7 +969,12 @@ async fn deploy(
         }
         let manual = crate::db::deployments::origin::MANUAL;
         let input = json!({"instance_id": i.id, "commit": commit, "origin": manual});
-        Ok((i.id, operations::record(&i.node, ops::DEPLOY, input).await?))
+        let op = if i.is_production() {
+            operations::record_queued_deploy(&i.node, input).await?
+        } else {
+            operations::record(&i.node, ops::DEPLOY, input).await?
+        };
+        Ok((i.id, op))
     })
     .await?;
     let manual = crate::db::deployments::origin::MANUAL;

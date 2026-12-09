@@ -100,7 +100,7 @@ pub(crate) async fn settle(s: &TestState, op: &Value) {
     let id = op["id"].as_str().unwrap();
     for _ in 0..100 {
         let (_, body) = call(s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
-        if body["data"]["status"] != "running" {
+        if body["data"]["poll_after_seconds"].is_null() {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
