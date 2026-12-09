@@ -211,7 +211,7 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         // start, so it boots with them. Keep Conn reachable from this agent for HTTP revokes before exposing it
         // on WireGuard. Then the container reserves the address this node's bridge gives it.
         let started = imported
-            .and_then(|()| super::rebind::rewrite(&ctx.roles, &project, &name, p.web.as_ref()))
+            .and_then(|()| super::rebind::rewrite(ctx, &project, &name, p.web.as_ref()))
             .and_then(|()| match &p.conn {
                 Some(conn) => super::conn::publish(
                     &project,

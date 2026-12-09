@@ -742,13 +742,15 @@ impl Machine for Container<'_> {
                     super::conn::prepare_copy(&self.project, &self.name, self.id, conn)?;
                 }
             }
-            // A seed archive may come from another node: its first boot reads this node's gateway.
+            // A seed archive may come from another node. Each local copy gets its own model key.
             if self.seed_archive.is_some() {
-                super::rebind::rewrite(
-                    &self.ctx.roles,
+                super::rebind::rewrite(self.ctx, &self.project, &self.name, self.web.as_ref())?;
+            } else if stopped {
+                super::rebind::write_model_env(
+                    self.ctx,
                     &self.project,
                     &self.name,
-                    self.web.as_ref(),
+                    &super::bridge_gateway(&self.ctx.roles)?,
                 )?;
             }
             start_container(&self.project, &self.name, unshift.as_deref())?;
@@ -1311,7 +1313,27 @@ impl Machine for Container<'_> {
     }
 
     fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError> {
-        Ok(snapshot(&self.project, &self.name, name, orbit_incus::State::Present).map(drop)?)
+        // A seed must never let a copy reuse its default Instance's model credential.
+        let env = super::rebind::MODEL_ENV;
+        let saved = incus::pull_file(&self.project, &self.name, env)?;
+        if saved.is_some() {
+            exec(&self.project, &self.name, 30, &["rm", "-f", "--", env])?;
+        }
+        let taken = snapshot(&self.project, &self.name, name, orbit_incus::State::Present);
+        let restored = saved.map_or(Ok(()), |(body, owner)| {
+            incus::push_file(
+                &self.project,
+                &self.name,
+                env,
+                owner.uid,
+                owner.gid,
+                &owner.mode,
+                &body,
+            )
+        });
+        restored?;
+        taken?;
+        Ok(())
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {

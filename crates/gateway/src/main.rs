@@ -16,6 +16,7 @@ mod import;
 mod locks;
 mod logs;
 mod mcp;
+mod model_forwarder;
 mod nats_auth;
 mod objects;
 mod operations;

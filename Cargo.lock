@@ -3121,6 +3121,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "nkeys",
+ "orbit-ai-forwarder",
  "orbit-docker",
  "orbit-firewall",
  "orbit-git",
@@ -3143,6 +3144,25 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "orbit-ai-forwarder"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "base64 0.22.1",
+ "futures",
+ "hmac 0.12.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nkeys",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]
@@ -3170,6 +3190,7 @@ dependencies = [
  "futures",
  "laravel-rust",
  "laravel-rust-core",
+ "orbit-ai-forwarder",
  "orbit-extension",
  "reqwest",
  "serde",
@@ -3254,6 +3275,7 @@ dependencies = [
  "laravel-rust-core",
  "laravel-rust-database",
  "nkeys",
+ "orbit-ai-forwarder",
  "orbit-ext-ai-router",
  "orbit-ext-conn",
  "orbit-ext-probe",

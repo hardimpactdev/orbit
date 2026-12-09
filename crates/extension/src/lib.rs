@@ -166,6 +166,10 @@ pub trait Extension: Send + Sync + 'static {
     /// with 409 `extension.disabled` while the switch is off.
     fn routes(&self, _route: &mut Api<'_>) {}
 
+    /// Registers private data-plane routes for authenticated app-dev nodes.
+    /// These routes are outside the operator API and are responsible for checking their extension switch.
+    fn node_routes(&self, _router: &mut laravel::routing::Router) {}
+
     /// Migrations for extension-owned tables. The Gateway runs them regardless of the switch.
     /// Use unique names that sort after any migrations they depend on.
     fn migrations(&self) -> Migrations {

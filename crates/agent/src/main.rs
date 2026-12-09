@@ -1,24 +1,40 @@
 //! The Orbit node agent: one binary. `observer` reports node state and events; `executor` carries out actions.
 
+#[cfg(target_os = "linux")]
+mod ai_forwarder;
+#[cfg(target_os = "linux")]
 mod caddy;
+#[cfg(target_os = "linux")]
 mod credentials;
+#[cfg(target_os = "linux")]
 mod executor;
+#[cfg(target_os = "linux")]
 mod github_credentials;
+#[cfg(target_os = "linux")]
 mod observer;
+#[cfg(target_os = "linux")]
 mod peer;
+#[cfg(target_os = "linux")]
 mod proxy_cli;
+#[cfg(target_os = "linux")]
 mod schedule_reports;
+#[cfg(target_os = "linux")]
 mod wake;
 
+#[cfg(target_os = "linux")]
 use anyhow::Context;
+#[cfg(target_os = "linux")]
 use chrono::{DateTime, Utc};
+#[cfg(target_os = "linux")]
 use orbit_proto::{
     DEFAULT_AGENT_UNIT, DEFAULT_NAME_PREFIX, DEFAULT_SUBJECT_PREFIX, is_name_prefix,
     is_subject_token, subject,
 };
 
+#[cfg(target_os = "linux")]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct Config {
     pub nats_url: String,
@@ -30,6 +46,7 @@ pub struct Config {
     pub roles: executor::roles::Settings,
 }
 
+#[cfg(target_os = "linux")]
 impl Config {
     fn from_env() -> anyhow::Result<Self> {
         let var =
@@ -108,6 +125,7 @@ impl Config {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<std::process::ExitCode> {
     use tracing_subscriber::prelude::*;
     let filter =
@@ -130,6 +148,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         tokio::runtime::Runtime::new()?.block_on(orbit_proxy::serve(config))?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    if args.get(1).is_some_and(|mode| mode == "ai-forwarder") {
+        tokio::runtime::Runtime::new()?.block_on(ai_forwarder::serve())?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     // The agent Tool's swap and node.remove finish run this binary in their own transient units.
     if let [_, mode, plan] = args.as_slice() {
         if mode == executor::agent_install::SWAP_ARG {
@@ -147,6 +169,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
+#[cfg(target_os = "linux")]
 async fn connect_nats(config: &Config) -> anyhow::Result<async_nats::Client> {
     // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
     async_nats::ConnectOptions::with_nkey(credentials::nats_seed(&config.nats_credentials)?)
@@ -157,6 +180,7 @@ async fn connect_nats(config: &Config) -> anyhow::Result<async_nats::Client> {
         .with_context(|| format!("connect to NATS at {}", config.nats_url))
 }
 
+#[cfg(target_os = "linux")]
 fn transport_ports(
     configured: Result<String, std::env::VarError>,
 ) -> anyhow::Result<Option<orbit_proto::firewall::TransportPorts>> {
@@ -170,6 +194,7 @@ fn transport_ports(
 
 /// Restores the saved netlink firewall table BEFORE connecting to NATS so host policy and saved deny rules are
 /// enforced immediately at boot even if NATS is unreachable.
+#[cfg(target_os = "linux")]
 async fn boot_connect<R, C, F>(
     roles: &executor::roles::Settings,
     restore: R,
@@ -186,6 +211,7 @@ where
     connect().await
 }
 
+#[cfg(target_os = "linux")]
 async fn serve() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     config.validate()?;
@@ -359,6 +385,7 @@ async fn serve() -> anyhow::Result<()> {
     result
 }
 
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -451,4 +478,10 @@ mod tests {
         assert!(result.is_err(), "NATS connect should fail on closed port");
         kernel.assert_deny();
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("orbit-agent requires Linux");
+    std::process::ExitCode::FAILURE
 }

@@ -176,7 +176,8 @@ pub fn issue_node_key() -> (String, String) {
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts and observations, put its own presence and state keys
 /// ([`orbit_proto::kv`]), receive replies on its own inbox and the Gateway's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Gateway's object relay for its own in-bucket's objects
-/// ([`orbit_proto::object`]). Nothing else: no other node's orders or objects, no order publish, no stream changes, and
+/// ([`orbit_proto::object`]). A node can request its model guard snapshot and receive committed guard updates.
+/// Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<String>, Vec<String>) {
     let orders = stream::orders(prefix);
@@ -198,9 +199,11 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         orbit_proto::object::out_bucket(prefix, node)
     ));
     publish.push(subject::object_read(prefix, node));
+    publish.push(orbit_ai_forwarder::snapshot_subject(prefix, node));
     let mut subscribe = vec![
         format!("{}.>", subject::inbox(node)),
         subject::rpc(prefix, node),
+        orbit_ai_forwarder::guard_subject(prefix, ">"),
     ];
     if websocket {
         publish.push(orbit_proto::websocket_apps::snapshot_subject(prefix, node));
@@ -1678,7 +1681,11 @@ pub(crate) mod tests {
         assert!(publish.contains(&json!("omega.agent.a.power")));
         assert_eq!(
             subscribe,
-            &vec![json!("_INBOX.a.>"), json!("omega.agent.a.rpc")]
+            &vec![
+                json!("_INBOX.a.>"),
+                json!("omega.agent.a.rpc"),
+                json!("$KV.omega_ai_router_guards.>")
+            ]
         );
         // One answer per received request, with room for the longest supported call. No inbox publish.
         let ttl = user["nats"]["resp"]["ttl"].as_u64().unwrap();

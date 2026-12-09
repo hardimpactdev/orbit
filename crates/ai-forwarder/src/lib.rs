@@ -1,0 +1,167 @@
+//! Bridge-side model forwarding and the Gateway's typed guard protocol.
+
+mod http;
+#[cfg(feature = "guard-store")]
+mod store;
+mod watch;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac as _};
+use hyper::{Method, Uri};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+
+pub use http::{Forwarder, container_environment, request_headers, response_headers};
+#[cfg(feature = "guard-store")]
+pub use store::GuardStore;
+pub use watch::{Connection, connection_options, follow};
+
+/// Fixed port on the private Instance bridge gateway.
+pub const PORT: u16 = 8319;
+/// Prefix of the internal Gateway HTTP route that injects the `CLIProxyAPI` credential.
+pub const RELAY_PATH: &str = "/__orbit/ai-router";
+/// Authentication header set only by the node forwarder.
+pub const NODE_PROOF: &str = "x-orbit-model-forwarder";
+
+/// The Gateway-owned guards bucket.
+pub fn bucket(prefix: &str) -> String {
+    format!("{prefix}_ai_router_guards")
+}
+
+/// The live KV subject for a node or wildcard.
+pub fn guard_subject(prefix: &str, node: &str) -> String {
+    format!("$KV.{}.{node}", bucket(prefix))
+}
+
+/// The Core NATS subject for a node's initial guard snapshot.
+pub fn snapshot_subject(prefix: &str, node: &str) -> String {
+    format!("{prefix}.agent.{node}.ai_router_guards")
+}
+
+/// A full replacement of the policies for one node, with a monotonically increasing revision.
+/// Keys are container identities. An absent policy allows all models, and an empty set denies all.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guards {
+    /// Revision assigned by the Gateway when it stores the replacement.
+    pub revision: u64,
+    /// Exact model IDs each restricted development Instance or task container can use.
+    pub models: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Guards {
+    fn allows(&self, container: &str, model: &str) -> bool {
+        self.models
+            .get(container)
+            .is_none_or(|allowed| allowed.contains(model))
+    }
+}
+
+/// Bootstrap reply. The relay origin and policy contain no upstream credential.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// The Gateway's private HTTP origin. None until the Gateway has a serving address.
+    pub origin: Option<std::net::SocketAddr>,
+    /// Current policy for the requesting node.
+    pub guards: Guards,
+}
+
+fn signature(seed: &str, container: &str) -> Hmac<Sha256> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(seed.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(b"orbit.ai_router.container.v1:");
+    mac.update(container.as_bytes());
+    mac
+}
+
+/// A dev-scoped placeholder that carries the identity used to look up model rules.
+pub fn placeholder(seed: &str, container: &str) -> String {
+    let tag = URL_SAFE_NO_PAD.encode(signature(seed, container).finalize().into_bytes());
+    format!("{container}.{tag}")
+}
+
+fn authenticate<'a>(seed: &str, token: &'a str) -> Option<&'a str> {
+    let (container, tag) = token.rsplit_once('.')?;
+    if container.is_empty()
+        || !container
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return None;
+    }
+    let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
+    signature(seed, container).verify_slice(&tag).ok()?;
+    Some(container)
+}
+
+fn proof_message(prefix: &str, node: &str) -> String {
+    format!("orbit.ai_router.forwarder.v1:{prefix}:{node}")
+}
+
+/// Signs a proof of the forwarding node's identity with its NATS user key.
+///
+/// # Errors
+///
+/// Returns an error if the key cannot sign.
+pub fn node_proof(
+    key: &nkeys::KeyPair,
+    prefix: &str,
+    node: &str,
+) -> Result<String, nkeys::error::Error> {
+    key.sign(proof_message(prefix, node).as_bytes())
+        .map(|signature| URL_SAFE_NO_PAD.encode(signature))
+}
+
+/// Verifies the forwarding proof against the registered public key of the `WireGuard` peer.
+pub fn verify_node_proof(public: &str, prefix: &str, node: &str, proof: &str) -> bool {
+    let Ok(key) = nkeys::KeyPair::from_public_key(public) else {
+        return false;
+    };
+    let Ok(signature) = URL_SAFE_NO_PAD.decode(proof) else {
+        return false;
+    };
+    key.verify(proof_message(prefix, node).as_bytes(), &signature)
+        .is_ok()
+}
+
+/// The model request forms accepted by both the node and the relay.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Route<'a> {
+    /// OpenAI-style model discovery.
+    Models,
+    /// Inference and token counting with the model in the JSON body.
+    JsonModel,
+    /// Gemini inference and token counting with the model in the path.
+    Gemini(&'a str),
+}
+
+/// Admits exact model API paths and queries, including Claude Code's fixed beta query.
+pub fn route<'a>(method: &Method, uri: &'a Uri) -> Option<Route<'a>> {
+    match (method, uri.path(), uri.query()) {
+        (&Method::GET, "/v1/models", None) => Some(Route::Models),
+        (&Method::POST, "/v1/messages" | "/v1/messages/count_tokens", None | Some("beta=true"))
+        | (
+            &Method::POST,
+            "/v1/responses" | "/v1/responses/compact" | "/v1/chat/completions" | "/v1/embeddings",
+            None,
+        ) => Some(Route::JsonModel),
+        (&Method::POST, path, query) => {
+            let (model, operation) = path.strip_prefix("/v1beta/models/")?.split_once(':')?;
+            if !matches!(
+                (operation, query),
+                ("streamGenerateContent", Some("alt=sse"))
+                    | ("generateContent" | "countTokens", None)
+            ) || model.is_empty()
+                || !model
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            {
+                return None;
+            }
+            Some(Route::Gemini(model))
+        }
+        _ => None,
+    }
+}

@@ -4,6 +4,7 @@ mod aliases;
 mod api;
 mod collector;
 mod compatibility;
+mod forwarding;
 mod grpc;
 mod lifecycle;
 mod quota;
@@ -65,8 +66,13 @@ impl Extension for AiRouter {
         route.http_only("ai-router:collector:snapshot");
     }
 
+    fn node_routes(&self, router: &mut laravel::routing::Router) {
+        forwarding::routes(router);
+    }
+
     fn services(&self, services: &mut Registrar) {
         services.instance(runtime::Collector::default());
+        services.instance(forwarding::Relay::default());
     }
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {

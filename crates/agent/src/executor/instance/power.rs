@@ -262,7 +262,7 @@ fn wake_container(
             || {
                 // A boot reads the container's node-bound files: they name this node's gateway, wherever the container
                 // or its image was made.
-                super::rebind::rewrite(&ctx.roles, &project, &name, None)?;
+                super::rebind::rewrite(ctx, &project, &name, None)?;
                 if let Some(ip) = wake.pin {
                     super::pin_address(&project, &name, ip)?;
                 }

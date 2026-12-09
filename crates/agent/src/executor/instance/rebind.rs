@@ -7,7 +7,45 @@
 
 use super::super::roles::{Settings, egress, instances};
 use super::render::{self, Names, Web};
-use super::{bridge_gateway, incus, mail};
+use super::{AGENT_UID, bridge_gateway, incus, mail};
+use crate::{credentials, executor::Context};
+
+pub(super) const MODEL_ENV: &str = "/home/agent/.orbit-model.env";
+
+/// Supplies a scoped placeholder to this container's agent processes.
+pub(super) fn write_model_env(
+    ctx: &Context,
+    project: &str,
+    name: &str,
+    gateway: &str,
+) -> Result<bool, String> {
+    let seed = credentials::nats_seed(&ctx.nats_credentials).map_err(|error| error.to_string())?;
+    let token = orbit_ai_forwarder::placeholder(&seed, name);
+    let gateway = gateway
+        .parse()
+        .map_err(|_| "the Instance bridge must be IPv4")?;
+    let env = orbit_ai_forwarder::container_environment(gateway, &token);
+    let environment_changed = incus::push_file_changed(
+        project,
+        name,
+        MODEL_ENV,
+        0,
+        AGENT_UID,
+        "0640",
+        env.as_bytes(),
+    )?;
+    let unit_changed = incus::push_file_changed(
+        project,
+        name,
+        "/etc/systemd/system/conn-server.service.d/90-orbit-model.conf",
+        0,
+        0,
+        "0644",
+        format!("[Service]\nEnvironmentFile=-{MODEL_ENV}\nUnsetEnvironment=XAI_API_KEY\n")
+            .as_bytes(),
+    )?;
+    Ok(environment_changed || unit_changed)
+}
 
 /// One file to write, and whether it is written only over an Orbit-managed file already there (the mail proxies exist
 /// only once the mail path was set up).
@@ -63,10 +101,11 @@ pub fn files(
 }
 
 /// Writes this node's [`files`] into container `name`.
-pub fn rewrite(s: &Settings, project: &str, name: &str, web: Option<&Web>) -> Result<(), String> {
-    let s = s.effective();
+pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> Result<(), String> {
+    let s = ctx.roles.effective();
     super::github::rebind(&s.prefix, project, name)?;
     let gateway = bridge_gateway(&s)?;
+    write_model_env(ctx, project, name, &gateway)?;
     for file in files(&s, &gateway, s.mailpit_smtp_port, web)? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?

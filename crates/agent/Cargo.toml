@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
+# The daemon manages Linux Incus, netfilter and systemd. The model forwarding
+# implementation and its tests live in the portable orbit-ai-forwarder crate.
+[target.'cfg(target_os = "linux")'.dependencies]
+orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-proto = { path = "../proto" }
 orbit-docker = { path = "../docker" }
 orbit-firewall = { path = "../firewall" }
@@ -43,7 +46,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 orbit-incus = { path = "../incus", features = ["test-util"] }
 tempfile.workspace = true
 

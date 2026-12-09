@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
 orbit-extension = { path = "../extension" }

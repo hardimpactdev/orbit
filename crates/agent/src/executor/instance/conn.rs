@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::incus::{self, exec, incus_error};
+use super::rebind::write_model_env;
 use super::{AGENT_UID, WORKSPACE, container_name, parse, project};
 use crate::executor::roles::{self, pins};
 use crate::executor::{Context, instance_lock};
@@ -255,7 +256,9 @@ pub fn start(
 ) -> Result<Value, String> {
     let client = Local::default();
     let binary = install(ctx, &client, project, name)?;
-    let changed = write_unit(&client, project, name, &unit(id, conn))?;
+    let environment_changed =
+        write_model_env(ctx, project, name, &super::bridge_gateway(&ctx.roles)?)?;
+    let changed = write_unit(&client, project, name, &unit(id, conn))? || environment_changed;
     start_service(changed, &binary, |secs, argv| {
         exec(project, name, secs, argv)
     })?;

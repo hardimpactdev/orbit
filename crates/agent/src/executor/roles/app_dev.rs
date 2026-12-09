@@ -1,7 +1,7 @@
 //! app-dev: ready to serve development Instances. Caddy in front, and the development runtime
 //! folder (static PHP with FrankenPHP, Composer) that Instances mount, and Mailpit, where every Instance's mail goes.
 
-use super::{Settings, Step, caddy, instances, mailpit, runtime};
+use super::{Settings, Step, ai_forwarder, caddy, instances, mailpit, runtime};
 
 pub fn install(s: &Settings) -> Vec<Step> {
     let mut steps = caddy::install(s);
@@ -9,6 +9,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
     steps.extend(instances::install(s, runtime::Flavor::Development));
     // After the container host: Mailpit's SMTP listens on the bridge's address.
     steps.extend(mailpit::install(s));
+    steps.extend(ai_forwarder::install(s));
     steps
 }
 
@@ -30,7 +31,7 @@ mod tests {
     }
 
     #[test]
-    fn installs_mailpit_after_the_container_host() {
+    fn installs_bridge_services_after_the_container_host() {
         let s = settings("orbit");
         let steps = install(&s);
         let host = steps
@@ -42,6 +43,14 @@ mod tests {
             .position(|st| matches!(st, Step::MailpitBind(_)))
             .expect("Mailpit");
         assert!(host < bind);
+        let forwarder = steps
+            .iter()
+            .position(|step| {
+                matches!(step, Step::Service { unit, .. }
+            if unit == "orbit-ai-forwarder.service")
+            })
+            .expect("model forwarder");
+        assert!(host < forwarder);
         assert!(steps.iter().any(|st| matches!(st,
             Step::Service { unit, .. } if unit == "orbit-mailpit.service")));
     }

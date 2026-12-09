@@ -41,12 +41,13 @@ pub fn instance_nic(s: &Settings, instance_id: u64) -> BTreeMap<String, String> 
 }
 
 /// The TCP ports on the Instance bridge's gateway address that every container of `flavor` may
-/// reach: the egress proxy on 3128, plus Mailpit SMTP for development Instances.
+/// reach: the egress proxy on 3128, plus Mailpit SMTP and the model forwarder for development Instances.
 pub fn bridge_ports(s: &Settings, flavor: Flavor) -> BTreeSet<u16> {
     let s = s.effective();
     let mut ports = BTreeSet::from([egress::PORT]);
     if flavor == Flavor::Development {
         ports.insert(s.mailpit_smtp_port);
+        ports.insert(orbit_ai_forwarder::PORT);
     }
     ports
 }
@@ -220,7 +221,7 @@ mod tests {
         s.mailpit_smtp_port = 1125;
         assert_eq!(
             bridge_ports(&s, Flavor::Development),
-            BTreeSet::from([1125, 3128])
+            BTreeSet::from([1125, 3128, orbit_ai_forwarder::PORT])
         );
         assert_eq!(bridge_ports(&s, Flavor::Production), BTreeSet::from([3128]));
     }

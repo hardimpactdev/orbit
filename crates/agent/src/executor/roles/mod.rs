@@ -6,6 +6,7 @@
 //! the binary. Every name a step creates on the node starts with the configured prefix.
 
 pub mod access;
+mod ai_forwarder;
 mod app_dev;
 mod app_prod;
 pub mod caddy;
@@ -423,6 +424,8 @@ pub enum Part {
     ReleaseHost,
     /// The Instance egress proxy (`orbit-agent proxy` on the Instance bridge).
     EgressProxy,
+    /// Model access on the development Instance bridge.
+    ModelForwarder,
     /// Mailpit, the development mail catcher.
     Mailpit,
 }
@@ -435,6 +438,7 @@ pub fn parts(role: &str) -> &'static [Part] {
         // container host; the host's busy check runs before all of them ([`uninstall`]).
         "app-dev" => &[
             Part::Mailpit,
+            Part::ModelForwarder,
             Part::EgressProxy,
             Part::InstanceHost,
             Part::Caddy,
@@ -525,6 +529,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             Part::InstanceHost => instances::uninstall(s, runtime::Flavor::Development),
             Part::ReleaseHost => instances::uninstall(s, runtime::Flavor::Production),
             Part::EgressProxy => egress::uninstall(s),
+            Part::ModelForwarder => ai_forwarder::uninstall(s).into(),
             Part::Mailpit => mailpit::uninstall(s),
         });
     }
@@ -536,9 +541,12 @@ fn refusal(part: Part, s: &Settings) -> Option<Step> {
     match part {
         Part::InstanceHost => Some(instances::removal_check(s, runtime::Flavor::Development)),
         Part::ReleaseHost => Some(instances::removal_check(s, runtime::Flavor::Production)),
-        Part::Caddy | Part::Runtime | Part::RuntimeCache | Part::EgressProxy | Part::Mailpit => {
-            None
-        }
+        Part::Caddy
+        | Part::Runtime
+        | Part::RuntimeCache
+        | Part::EgressProxy
+        | Part::Mailpit
+        | Part::ModelForwarder => None,
     }
 }
 
@@ -717,7 +725,7 @@ pub(crate) mod tests {
             )
         );
 
-        // app-prod keeps Caddy; only app-dev's own Mailpit unit goes.
+        // app-prod keeps Caddy. App-dev owns Mailpit and the model forwarder.
         let with_prod = uninstall("app-dev", &["app-prod".into()], false, &s);
         let units: Vec<&Step> = with_prod
             .iter()
@@ -725,9 +733,14 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             units,
-            [&Step::RemoveUnit {
-                unit: "orbit-mailpit.service".into()
-            }]
+            [
+                &Step::RemoveUnit {
+                    unit: "orbit-mailpit.service".into()
+                },
+                &Step::RemoveUnit {
+                    unit: "orbit-ai-forwarder.service".into()
+                },
+            ]
         );
         // app-prod builds its release image from the same runtime folder, so the folder stays.
         assert!(!with_prod.contains(&Step::Remove {
@@ -744,6 +757,7 @@ pub(crate) mod tests {
         let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);
         let mut expected = vec![instances::removal_check(&s, runtime::Flavor::Development)];
         expected.extend(mailpit::uninstall(&s));
+        expected.extend(ai_forwarder::uninstall(&s));
         expected.extend(egress::uninstall(&s));
         expected.extend(instances::uninstall(&s, runtime::Flavor::Development));
         expected.extend(runtime::uninstall(&s));
