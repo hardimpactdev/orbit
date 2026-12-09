@@ -8,6 +8,7 @@ mod export;
 pub(crate) mod http;
 #[cfg(any(target_os = "linux", test))]
 mod plan;
+mod production;
 
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,9 @@ impl Plan {
                 )
             })?;
         for entry in &plan.projects {
+            if entry.slug == crate::import::SKIPPED_PROJECT {
+                continue;
+            }
             ensure!(
                 crate::api::projects::rules::valid_slug(&entry.slug)
                     && entry.slug == entry.project.slug,
@@ -57,6 +61,13 @@ impl Plan {
             if entry.default.mode == Mode::Adopt {
                 entry.default.seed()?;
             }
+            if let Some(production) = &entry.production {
+                ensure!(
+                    !entry.project.is_generic(),
+                    "production settings require a repository Project"
+                );
+                production.validate()?;
+            }
         }
         Ok(plan)
     }
@@ -64,6 +75,7 @@ impl Plan {
     fn selected<'a>(&'a self, only: &'a [String]) -> impl Iterator<Item = &'a ProjectPlan> {
         self.projects
             .iter()
+            .filter(|p| p.slug != crate::import::SKIPPED_PROJECT)
             .filter(|p| only.is_empty() || only.contains(&p.slug))
     }
 }
@@ -75,6 +87,8 @@ struct ProjectPlan {
     setup_steps: Vec<SetupStep>,
     dev_deploy_steps: Vec<DeployStep>,
     processes: Vec<Process>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    production: Option<production::Settings>,
     default: DefaultInstance,
     gaps: Vec<String>,
 }
@@ -82,7 +96,11 @@ struct ProjectPlan {
 impl ProjectPlan {
     fn redaction_gaps(&self) -> Result<Vec<String>> {
         let mut gaps = Vec::new();
-        for process in &self.processes {
+        for process in self
+            .processes
+            .iter()
+            .filter(|process| self.production.is_none() || process.is_production())
+        {
             let spec = serde_json::to_value(&process.spec).context("encode process spec")?;
             gaps.extend(
                 redacted_spec_fields(&spec, SpecWrite::Create)
@@ -146,6 +164,12 @@ struct Process {
 }
 
 impl Process {
+    fn is_production(&self) -> bool {
+        self.environments
+            .iter()
+            .any(|env| env == crate::db::instances::kind::PRODUCTION)
+    }
+
     fn development_gap(&self) -> Option<&str> {
         (self.spec.runtime.as_deref() != Some("systemd")
             && self.environments.iter().any(|e| e == "development"))

@@ -100,7 +100,7 @@ impl Backend for Local {
 fn selected(backend: &impl Backend, plan: &Plan, archives: &Path, only: &[String]) -> Result<()> {
     for project in plan
         .selected(only)
-        .filter(|p| p.default.mode == Mode::Adopt)
+        .filter(|p| p.production.is_none() && p.default.mode == Mode::Adopt)
     {
         ensure!(
             !archives.as_os_str().is_empty(),

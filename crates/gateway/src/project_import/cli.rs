@@ -1,6 +1,6 @@
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 
 #[cfg(target_os = "linux")]
@@ -10,7 +10,7 @@ use super::{Plan, apply, http::Http};
 #[derive(Parser)]
 #[command(
     bin_name = "orbit-gateway import",
-    about = "Import Projects and development seeds"
+    about = "Import Projects, development seeds and production settings"
 )]
 struct Import {
     #[command(subcommand)]
@@ -27,6 +27,8 @@ enum Command {
     Export(ExportArgs),
     /// Import Projects into the destination Gateway.
     Apply(ApplyArgs),
+    /// Store a production Instance's dotenv in the destination Gateway database.
+    ProductionEnv(ProductionEnvArgs),
 }
 
 #[derive(Args)]
@@ -68,18 +70,32 @@ struct ApplyArgs {
     #[arg(long, default_value = "archives")]
     archives: PathBuf,
     /// Destination app-dev node.
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     node: String,
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     domain_suffix: String,
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
     /// Show the decisions and gaps without making changes.
     #[arg(long, conflicts_with = "records_only")]
     dry_run: bool,
-    /// Import Projects, steps and processes.
+    /// Import Project records, including production definitions before cloning.
     #[arg(long)]
     records_only: bool,
+}
+
+#[derive(Args)]
+struct ProductionEnvArgs {
+    #[arg(long, default_value = "plan.json")]
+    plan: PathBuf,
+    #[arg(long)]
+    project: String,
+    /// Destination Gateway's existing SQLite database.
+    #[arg(long)]
+    database: PathBuf,
+    /// Local dotenv file supplied for this Project. Its values are never written to the plan.
+    #[arg(long)]
+    env_file: PathBuf,
 }
 
 pub(crate) fn run() -> ExitCode {
@@ -169,6 +185,37 @@ async fn execute(command: Command) -> Result<()> {
             )
             .await
         }
+        Command::ProductionEnv(args) => {
+            if args.project == crate::import::SKIPPED_PROJECT {
+                println!("{}: skipped", args.project);
+                return Ok(());
+            }
+            let plan = Plan::open(&args.plan)?;
+            let settings = plan
+                .selected(std::slice::from_ref(&args.project))
+                .next()
+                .and_then(|entry| entry.production.as_ref())
+                .context("Project has no production settings in the plan")?;
+            ensure!(
+                args.database.is_file(),
+                "destination Gateway database is missing"
+            );
+            let app = crate::app::offline_tool(&args.database, false);
+            let count = app
+                .scope(async || {
+                    crate::app::check_key()?;
+                    settings
+                        .import_environment(&args.project, &args.env_file)
+                        .await
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            println!(
+                "{}: {count} production environment keys changed",
+                args.project
+            );
+            Ok(())
+        }
     }
 }
 
@@ -176,7 +223,7 @@ async fn execute(command: Command) -> Result<()> {
 mod tests {
     use clap::{Parser, error::ErrorKind};
 
-    use super::{Command, Import};
+    use super::{Command, Import, execute};
 
     #[test]
     fn apply_uses_wireguard_identity_without_a_token_file_option() {
@@ -196,6 +243,25 @@ mod tests {
         ));
         let result = Import::try_parse_from(args.into_iter().chain(["--token-file", "token"]));
         assert!(matches!(result, Err(error) if error.kind() == ErrorKind::UnknownArgument));
+    }
+
+    #[tokio::test]
+    async fn production_env_skips_the_retired_project_before_opening_files() {
+        let command = Import::try_parse_from([
+            "import",
+            "production-env",
+            "--project",
+            crate::import::SKIPPED_PROJECT,
+            "--plan",
+            "absent-plan",
+            "--database",
+            "absent-database",
+            "--env-file",
+            "absent-env",
+        ])
+        .unwrap()
+        .command;
+        execute(command).await.unwrap();
     }
 
     #[cfg(target_os = "linux")]

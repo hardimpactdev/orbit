@@ -13,6 +13,7 @@ use crate::db::instances::{DEFAULT, status};
 use super::{
     DeployStep, Mode, Plan, Process, ProjectPlan, SetupStep, archive_path, completion,
     http::{self, Data, Http},
+    production,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,10 +32,16 @@ pub(super) struct Options<'a> {
 }
 
 pub(super) async fn run(gateway: &Http, plan: &Plan, options: Options<'_>) -> Result<()> {
-    ensure!(
-        crate::api::valid_domain_suffix(options.suffix),
-        "invalid private domain suffix"
-    );
+    if plan.selected(options.only).any(|p| p.production.is_none()) {
+        ensure!(
+            !options.node.is_empty(),
+            "a development import needs --node"
+        );
+        ensure!(
+            crate::api::valid_domain_suffix(options.suffix),
+            "a development import needs a valid --domain-suffix"
+        );
+    }
     let mut failed = Vec::new();
     let mut selected = 0;
     for entry in plan.selected(options.only) {
@@ -86,7 +93,7 @@ struct List<T> {
     meta: PageMeta,
 }
 
-async fn list<T: DeserializeOwned>(
+pub(super) async fn list<T: DeserializeOwned>(
     gateway: &Http,
     path: &[&str],
     query: &[(&str, &str)],
@@ -122,7 +129,11 @@ async fn exists(gateway: &Http, path: &[&str]) -> Result<bool> {
     Ok(true)
 }
 
-async fn create_record(gateway: &Http, path: &[&str], body: &impl Serialize) -> Result<()> {
+pub(super) async fn create_record(
+    gateway: &Http,
+    path: &[&str],
+    body: &impl Serialize,
+) -> Result<()> {
     let response = http::send(gateway.request(Method::POST, path).json(body), path).await?;
     http::check(&response, &[StatusCode::OK, StatusCode::CREATED], path)
 }
@@ -160,6 +171,9 @@ fn domain(entry: &ProjectPlan, suffix: &str) -> Option<String> {
 }
 
 pub(super) fn describe(entry: &ProjectPlan, suffix: &str, node: &str) -> Result<String> {
+    if let Some(production) = &entry.production {
+        return Ok(production.describe(entry));
+    }
     let default = &entry.default;
     let reason = default.reason.as_deref().unwrap_or_default();
     let decision = match default.mode {
@@ -221,10 +235,19 @@ async fn apply_project(gateway: &Http, entry: &ProjectPlan, options: &Options<'_
         return Ok(());
     }
 
+    let target = match (&entry.production, options.mode) {
+        (Some(settings), ApplyMode::Real) => Some(settings.target(gateway, slug).await?),
+        _ => None,
+    };
     for gap in entry.gaps.iter().chain(node_gap.iter()) {
         println!("{slug}: gap: {gap}");
     }
     create_record(gateway, &["projects"], &project).await?;
+    if let Some(settings) = &entry.production {
+        production::apply(gateway, entry, settings, target).await?;
+        println!("{slug}: production settings recorded");
+        return Ok(());
+    }
     add_records(
         gateway,
         &["projects", slug, "setup-steps"],

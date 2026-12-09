@@ -126,6 +126,9 @@ pub(super) async fn build(source: &Http, seeds: &impl Snapshots, only: &[String]
         only.iter().map(String::as_str).collect()
     };
     for slug in slugs {
+        if slug == crate::import::SKIPPED_PROJECT {
+            continue;
+        }
         let Some(id) = projects.get(slug) else {
             plan.missing.push(slug.to_owned());
             continue;
@@ -174,6 +177,7 @@ pub(super) async fn build(source: &Http, seeds: &impl Snapshots, only: &[String]
             dev_deploy_steps: deploy.data,
             gaps: project_gaps(gaps, &processes, &decision),
             processes,
+            production: None,
             default: decision,
         };
         let redaction_gaps = entry.redaction_gaps()?;

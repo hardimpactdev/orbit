@@ -9,12 +9,187 @@
 //! The import only reads the source: `GET /api/v1/projects`, `GET .../documents` and
 //! `GET .../documents/{entry}/content`. It writes only here, and never over instructions that
 //! differ from the source's: such a Project is reported as a conflict and left as it is.
+//!
+//! The production dotenv import stores the supplied values in the destination Instance's encrypted
+//! environment before its first release.
+
+use std::{io::Read, path::Path};
 
 use laravel::http::client;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use zeroize::Zeroizing;
 
 use crate::api::projects::rules;
 use crate::db::projects::{self as pdb, ProjectFields};
+use crate::db::{self, instances as idb};
+use crate::operations::{environment, instances};
+
+/// A retired proof Project excluded from the one-time import.
+pub(crate) const SKIPPED_PROJECT: &str = "lane0d-native-proof";
+
+/// Imports a local dotenv file into the existing encrypted environment before the first release.
+/// The returned count includes only keys actually changed. The caller supplies the database scope.
+pub(crate) async fn production_environment(
+    slug: &str,
+    instance: &str,
+    node: &str,
+    path: &Path,
+) -> laravel::Result<usize> {
+    let values = read_environment(path)?;
+    db::transaction(async |_| {
+        let project = pdb::get_project(slug)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("destination Project is missing"))?;
+        let target = idb::by_name(project.id, instance)
+            .await?
+            .filter(|i| i.node == node && i.is_production())
+            .ok_or_else(|| laravel::Error::msg("destination production Instance is missing"))?;
+        if target.status != idb::status::ACTIVE
+            || target.container.is_some()
+            || target.release_live.is_some()
+            || target.release_old.is_some()
+            || target.auto_deploy.enabled
+        {
+            return Err(laravel::Error::msg(
+                "production environment import requires an active clone before its first release with auto-deploy disabled",
+            ));
+        }
+        let key = instances::instance_key(target.id);
+        if db::running_operations().await?.iter().any(|op| {
+            instances::held_instances(&op.kind, &op.input).contains(&key)
+        }) {
+            return Err(laravel::Error::msg("destination production Instance is busy"));
+        }
+        if project.kind == "laravel-app"
+            && values.get("APP_KEY").and_then(Value::as_str).is_none_or(str::is_empty)
+        {
+            return Err(laravel::Error::msg("production dotenv requires the source APP_KEY"));
+        }
+        let mut merged = target.environment;
+        let mut changed = Vec::new();
+        for (name, value) in values {
+            if merged.get(&name) != Some(&value) {
+                changed.push(name.clone());
+                merged.insert(name, value);
+            }
+        }
+        environment::validate(&merged).map_err(|error| {
+            laravel::Error::msg(format!("production environment violates {}", error.rule))
+        })?;
+        for name in &changed {
+            idb::put_environment(target.id, name, &merged[name]).await?;
+        }
+        Ok(changed.len())
+    }).await
+}
+
+fn read_environment(path: &Path) -> laravel::Result<Map<String, Value>> {
+    let invalid = || laravel::Error::msg("cannot read production dotenv file");
+    if !path.is_file() {
+        return Err(invalid());
+    }
+    let file = std::fs::File::open(path).map_err(|_| invalid())?;
+    if !file.metadata().map_err(|_| invalid())?.is_file() {
+        return Err(invalid());
+    }
+    let mut text = Zeroizing::new(String::new());
+    file.take(environment::MAX_FILE_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| invalid())?;
+    if text.len() > environment::MAX_FILE_BYTES {
+        return Err(laravel::Error::msg("production dotenv file is too large"));
+    }
+    parse_environment(text.trim_start_matches('\u{feff}'))
+}
+
+fn parse_environment(text: &str) -> laravel::Result<Map<String, Value>> {
+    let mut values = Map::new();
+    let mut bytes = 0;
+    for (line_no, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let invalid = || {
+            laravel::Error::msg(format!(
+                "invalid production dotenv assignment at line {}",
+                line_no + 1
+            ))
+        };
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (key, raw) = line.split_once('=').ok_or_else(invalid)?;
+        let key = key.trim();
+        if !environment::valid_key(key) {
+            return Err(invalid());
+        }
+        let value = dotenv_value(raw.trim_start(), &values).ok_or_else(invalid)?;
+        if value == crate::api::projects::processes::REDACTED {
+            return Err(invalid());
+        }
+        if let Some(existing) = values.get(key) {
+            if existing != value.as_str() {
+                return Err(invalid());
+            }
+            continue;
+        }
+        bytes += key.len() + value.len();
+        if values.len() == environment::MAX_KEYS || bytes > environment::MAX_FILE_BYTES {
+            return Err(laravel::Error::msg(
+                "production dotenv exceeds environment limits",
+            ));
+        }
+        values.insert(key.to_owned(), Value::String(value));
+    }
+    if values.is_empty() {
+        return Err(laravel::Error::msg("production dotenv has no assignments"));
+    }
+    Ok(values)
+}
+
+// Resolve Laravel's ${NAME} references against the preceding assignments in this file. The
+// Gateway process's environment (including its own APP_KEY) is outside the import.
+fn dotenv_value(raw: &str, values: &Map<String, Value>) -> Option<String> {
+    let quote = raw.chars().next().filter(|c| matches!(c, '\'' | '"'));
+    let mut rest = if quote.is_some() { &raw[1..] } else { raw };
+    let mut value = String::new();
+    while let Some(c) = rest.chars().next() {
+        if value.len() > environment::MAX_VALUE_BYTES {
+            return None;
+        }
+        rest = &rest[c.len_utf8()..];
+        if quote == Some(c) {
+            let tail = rest.trim_start();
+            return (tail.is_empty() || tail.starts_with('#')).then_some(value);
+        }
+        if quote.is_none() && c == '#' {
+            break;
+        }
+        if c == '\\' && quote == Some('"') {
+            let next = rest.chars().next()?;
+            if matches!(next, '"' | '$' | '\\') {
+                value.push(next);
+                rest = &rest[next.len_utf8()..];
+                continue;
+            }
+        }
+        if c == '$'
+            && quote != Some('\'')
+            && let Some(reference) = rest.strip_prefix('{')
+        {
+            let (key, tail) = reference.split_once('}')?;
+            value.push_str(values.get(key)?.as_str()?);
+            rest = tail;
+            continue;
+        }
+        value.push(c);
+    }
+    if quote.is_none() && value.len() <= environment::MAX_VALUE_BYTES {
+        value.truncate(value.trim_end().len());
+        return Some(value);
+    }
+    None
+}
 
 /// The source's reserved folder and the files in it that this import reads.
 const AGENT_FOLDER: &str = "agent";
