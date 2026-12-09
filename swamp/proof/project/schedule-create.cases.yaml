@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `project` family: `project:schedule:create`.
+# Proof cases for Slice 5 `project` family: `project:schedule:create`.
 # Ported from orbit-omega-panel-old (review/first-pass/project/schedule-definition-create.json)
 # and aligned with crates/gateway/src/api/projects/schedules.rs (allows development and production,
 # refuses cron calendars, returns 409 project_schedule.name_taken on duplicate name).

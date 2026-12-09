@@ -1,0 +1,47 @@
+command: cluster:router:set
+chart: cluster/router-set
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: managed-router-assignment-provisions-fleet-tls
+    batch: prod-fleet
+    exclusive: true
+    covers: [membership, managed-caddy, fleet-root-ca, repeat]
+    summary: Assigning a managed Cluster member provisions Caddy and the Gateway's Fleet Root CA through the admin socket.
+    setup:
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-router}
+          save: {data.id: cluster}
+          expect: {status: 201}
+    act:
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/router/app-prod'
+          expect: {status: 409, code: cluster.router_node_invalid, request: none}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-prod'
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/router/app-prod'
+          expect:
+            status: 202
+            json: [{path: data.kind, equals: cluster.router_set}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.router, equals: app-prod}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/router/app-prod'
+          expect:
+            status: 200
+            request: none
+            json: [{path: meta.skipped, equals: cluster.router_unchanged}]
+    expect:
+      - caddy_fleet_ca: {on: app-prod}

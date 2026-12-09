@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `firewall-rule` family: `firewall-rule:destroy` (`firewall.remove`).
+# Proof cases for Slice 5 `firewall-rule` family: `firewall-rule:destroy` (`firewall.remove`).
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/firewall/remove.cases.yaml)
 # and orbit-omega-panel-old (review/first-pass/firewall/remove.json), adapted to Omega's
 # DELETE /api/v1/nodes/{node}/firewall-rules/{firewall_rule} (native nftables via NATS -> agent,
@@ -63,9 +63,7 @@ cases:
             status: 202
             operation:
               - {path: status, equals: succeeded}
-      - node_sh:
-          on: app-dev
-          cmd: nft delete table inet orbit_firewall
+      - firewall_drift: {on: app-dev}
     act:
       - api:
           method: DELETE

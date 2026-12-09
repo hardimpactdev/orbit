@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `firewall-rule` family: `firewall-rule:create` (`firewall.allow`, `firewall.deny`).
+# Proof cases for Slice 5 `firewall-rule` family: `firewall-rule:create` (`firewall.allow`, `firewall.deny`).
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/firewall/allow.cases.yaml & deny.cases.yaml)
 # and orbit-omega-panel-old (review/first-pass/firewall/allow.json & deny.json), adapted to Omega's unified
 # firewall-rule resource (POST /api/v1/nodes/{node}/firewall-rules, native nftables via NATS -> agent,
@@ -105,16 +105,14 @@ cases:
       - api:
           method: GET
           path: firewall-rules
-          query: {node: app-dev}
+          query: {node: app-dev, live: "true"}
           expect:
             status: 200
             json:
               - {path: data.0.rules.0.id, equals: "${rule_id}"}
               - {path: data.0.rules.0.label, equals: updated-label}
-      - node_sh:
-          on: app-dev
-          cmd: nft list table inet orbit_firewall
-          lacks: [updated-label, first-label]
+              - {path: data.0.rules.0.drift, equals: in_sync}
+              - {path: data.0.live.unmatched, len: 0}
       - api:
           method: DELETE
           path: "nodes/app-dev/firewall-rules/${rule_id}"
@@ -481,12 +479,7 @@ cases:
       repeating after recovery applies cleanly.
     stages:
       - act:
-          - node_sh:
-              on: app-prod
-              cmd: systemctl stop orbit-agent
-          - node_sh:
-              on: gateway
-              cmd: sleep 17
+          - agent_state: {on: app-prod, state: offline}
           - api:
               method: POST
               path: nodes/app-prod/firewall-rules
@@ -508,9 +501,7 @@ cases:
                   - {path: data.0.rules.0.status, equals: failed}
                   - {path: data.0.rules.0.error_code, equals: node.offline}
       - act:
-          - node_sh:
-              on: app-prod
-              cmd: systemctl start orbit-agent && sleep 3
+          - agent_state: {on: app-prod, state: online}
           - api:
               method: POST
               path: nodes/app-prod/firewall-rules

@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `tool` family: `tool:apt-repository-list`.
+# Proof cases for Slice 5 `tool` family: `tool:apt-repository-list`.
 # Ported from orbit-omega-panel-old (review/first-pass/tool/apt-repository-list.json) and aligned with
 # crates/gateway/src/api/tools.rs (GET /api/v1/apt-repositories?node={node}, strips auth credentials).
 command: tool:apt-repository-list

@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `firewall-rule` family: `firewall-rule:list`.
+# Proof cases for Slice 5 `firewall-rule` family: `firewall-rule:list`.
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/firewall/list.cases.yaml)
 # and orbit-omega-panel-old (review/first-pass/firewall/list.json), adapted to Omega's GET /api/v1/firewall-rules
 # with stored drift, narrow-first ordering, and live nftables inspection via NATS -> agent.
@@ -140,9 +140,7 @@ cases:
             status: 202
             operation:
               - {path: status, equals: succeeded}
-      - node_sh:
-          on: app-dev
-          cmd: nft delete table inet orbit_firewall
+      - firewall_drift: {on: app-dev}
     act:
       - api:
           method: GET
@@ -173,12 +171,7 @@ cases:
       live.status unverifiable, possibly_outdated true, and error_code node.offline.
     stages:
       - act:
-          - node_sh:
-              on: app-prod
-              cmd: systemctl stop orbit-agent
-          - node_sh:
-              on: gateway
-              cmd: sleep 17
+          - agent_state: {on: app-prod, state: offline}
           - api:
               method: GET
               path: firewall-rules
@@ -192,9 +185,7 @@ cases:
                   - {path: data.0.live.possibly_outdated, equals: true}
                   - {path: data.0.live.error_code, equals: node.offline}
         expect:
-          - node_sh:
-              on: app-prod
-              cmd: systemctl start orbit-agent && sleep 3
+          - agent_state: {on: app-prod, state: online}
 
   - id: invalid-query-refused
     batch: enrolled-nodes

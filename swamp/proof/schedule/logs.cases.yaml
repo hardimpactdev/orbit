@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `schedule` family: `schedule:logs`.
+# Proof cases for Slice 5 `schedule` family: `schedule:logs`.
 # Ported from orbit-omega-panel-old (review/first-pass/schedule/logs.json) and aligned with
 # dev/schedules-contract.md and crates/gateway/src/api/schedules.rs (redacts Instance .env values and command).
 command: schedule:logs
@@ -33,9 +33,6 @@ cases:
             status: 202
             operation:
               - {path: status, equals: succeeded}
-      - node_sh:
-          on: app-dev
-          cmd: sleep 2
     act:
       - api:
           method: GET

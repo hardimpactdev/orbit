@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `schedule` family: `schedule:disable` (`schedule.disable`).
+# Proof cases for Slice 5 `schedule` family: `schedule:disable` (`schedule.disable`).
 # Ported from orbit-omega-panel-old (review/first-pass/schedule/disable.json) and aligned with
 # dev/schedules-contract.md and crates/gateway/src/api/schedules.rs.
 command: schedule:disable

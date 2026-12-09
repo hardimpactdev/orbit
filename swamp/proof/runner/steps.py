@@ -874,3 +874,5 @@ class ProjectCleanup:
 # Register family-specific step modules (following Orbit's swamp/proof/runner/step_ops/).
 import step_ops.production  # noqa: E402, F401
 import step_ops.slice4  # noqa: E402, F401
+
+import step_ops.slice5  # noqa: E402, F401

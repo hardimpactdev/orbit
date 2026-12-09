@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `project` family: `project:schedule:list`.
+# Proof cases for Slice 5 `project` family: `project:schedule:list`.
 # Ported from orbit-omega-panel-old (review/first-pass/project/schedule-definition-list.json)
 # and aligned with crates/gateway/src/api/projects/schedules.rs (renamed to project:schedule:*;
 # commands omitted from list responses).

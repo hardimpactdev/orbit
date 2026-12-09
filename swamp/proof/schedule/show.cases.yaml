@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `schedule` family: `schedule:show`.
+# Proof cases for Slice 5 `schedule` family: `schedule:show`.
 # Ported from orbit-omega-panel-old (review/first-pass/schedule/show.json) and aligned with
 # crates/gateway/src/api/schedules.rs (show returns decrypted command).
 command: schedule:show

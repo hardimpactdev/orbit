@@ -19,6 +19,8 @@ import concurrent.futures
 import datetime
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import time
@@ -501,15 +503,12 @@ def command_job(args):
     return 0 if verdict['ok'] else 1
 
 
-def _run_families(families, args):
-    files = []
-    for path in sorted(PROOF_ROOT.glob('*/*.cases.yaml')):
-        if families is None or path.parent.name in families:
-            files.append(path)
+def run_files(files, args, *, fleet=None, require_all=False):
     if not files:
-        print(f'no cases files found for families={families}', file=sys.stderr)
+        print('no cases files selected', file=sys.stderr)
         return 3
-    fleet = fleet_module.from_environment(outer_clone=args.clone)
+    if fleet is None:
+        fleet = fleet_module.from_environment(outer_clone=args.clone)
     jobs = []
     all_ok = True
     for path in files:
@@ -530,7 +529,7 @@ def _run_families(families, args):
             'pending_cases': verdict['pending'],
             'verdict': str(verdict_file),
         })
-        if not verdict['ok']:
+        if not verdict['ok'] or (require_all and (verdict['pending'] or verdict['waiting'])):
             all_ok = False
     summary = {
         'ok': all_ok,
@@ -542,6 +541,62 @@ def _run_families(families, args):
         write_verdict(Path(args.verdict), summary)
     print(json.dumps(summary, indent=2))
     return 0 if all_ok else 1
+
+
+def _run_families(families, args):
+    files = [path for path in sorted(PROOF_ROOT.glob('*/*.cases.yaml'))
+             if families is None or path.parent.name in families]
+    return run_files(files, args)
+
+
+SLICE5_HOSTS = ('beast', 'sabre', 'shark')
+SLICE5_IPS = dict(zip(fleet_module.ROLES, ('10.232.2.11', '10.232.2.12', '10.232.2.13'), strict=True))
+
+
+def slice5_files(host, root=PROOF_ROOT):
+    entries = (root / 'slice5.txt').read_text().splitlines()
+    if (len(entries) != len(set(entries)) or
+            any(not re.fullmatch(r'[a-z0-9-]+/[a-z0-9-]+\.cases\.yaml', entry)
+                or not (root / entry).is_file() for entry in entries)):
+        raise spec_module.SpecError('invalid Slice 5 suite list')
+    return [root / entry for entry in entries[SLICE5_HOSTS.index(host)::len(SLICE5_HOSTS)]]
+
+
+def slice5_fleet(host):
+    # Check the outer clone before discovering the inner guests or sending any request.
+    marker = Path('/etc/orbit/omega-fanout')
+    hostname = socket.gethostname()
+    if not re.fullmatch(r'omega-s5-proof-[a-z0-9-]+', hostname) or not marker.is_file():
+        raise spec_module.SpecError('Slice 5 requires a disposable omega-s5-proof-* fan-out clone')
+    settings = dict(line.split('=', 1) for line in marker.read_text().splitlines() if '=' in line)
+    if (settings.get('FANOUT_CONTAINER') != hostname or settings.get('FANOUT_HOST') != host or
+            settings.get('FANOUT_BASE') != 'omega-base' or
+            not settings.get('FANOUT_FROM', '').startswith('omega-base/base-') or
+            'VERSION_ID="26.04"' not in Path('/etc/os-release').read_text().splitlines()):
+        raise spec_module.SpecError('clone marker must identify this host and an Ubuntu 26.04 fan-out clone')
+    if any(key.startswith(('ORBIT_PROOF_', 'INCUS_')) for key in os.environ):
+        raise spec_module.SpecError('Slice 5 uses the clone-local Incus and Gateway configuration')
+    remote = subprocess.run(['incus', 'remote', 'get-default'], capture_output=True, text=True, timeout=10)
+    if remote.returncode or remote.stdout.strip() != 'local':
+        raise spec_module.SpecError('Slice 5 requires the local Incus remote')
+    fleet = fleet_module.from_environment()
+    for role, expected in SLICE5_IPS.items():
+        if fleet.nodes[role]['ip'] != expected:
+            raise spec_module.SpecError(f'expected clone address {expected} for {role}')
+        release = fleet.sh(role, 'cat /etc/os-release', timeout=10)
+        if release.returncode or 'VERSION_ID="26.04"' not in release.stdout.splitlines():
+            raise spec_module.SpecError(f'{role} must be an Ubuntu 26.04 clone guest')
+    fleet.slice5_clone = True
+    return fleet
+
+
+def command_slice5(args):
+    files = slice5_files(args.host)
+    if args.plan:
+        for path in files:
+            print(declared_command(path))
+        return 0
+    return run_files(files, args, fleet=slice5_fleet(args.host), require_all=True)
 
 
 def command_slice(args):
@@ -625,6 +680,14 @@ def main(argv=None):
     p_family.add_argument('--parallel', type=int)
     p_family.add_argument('--ready-seconds', type=int, default=fleet_module.READY_SECONDS)
 
+    p_slice5 = commands.add_parser('slice5', help='run the Slice 5 suites on a disposable fan-out clone')
+    p_slice5.add_argument('--host', choices=SLICE5_HOSTS, required=True)
+    p_slice5.add_argument('--plan', action='store_true', help='list this host’s suites without contacting Incus')
+    p_slice5.add_argument('--evidence')
+    p_slice5.add_argument('--verdict')
+    p_slice5.set_defaults(batches=BATCHES, snapshot='base', no_reset=False, read_only=False,
+                          parallel=None, ready_seconds=fleet_module.READY_SECONDS)
+
     args = parser.parse_args(argv)
     try:
         dispatch = {
@@ -634,6 +697,7 @@ def main(argv=None):
             'batch': command_batch,
             'job': command_job,
             'slice': command_slice,
+        'slice5': command_slice5,
             'family': command_family,
         }
         return dispatch[args.command](args)

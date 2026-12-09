@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `schedule` family: `schedule:create` (`schedule.create`).
+# Proof cases for Slice 5 `schedule` family: `schedule:create` (`schedule.create`).
 # Ported from orbit-omega-panel-old (review/first-pass/schedule/create.json) and aligned with
 # dev/schedules-contract.md and crates/gateway/src/api/schedules.rs (Instance systemd timers only,
 # cron expressions refused, encrypted command omitted from Operation input).

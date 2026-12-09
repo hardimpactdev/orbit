@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `project` family: `project:dev-deploy-step:create`.
+# Proof cases for Slice 5 `project` family: `project:dev-deploy-step:create`.
 # Ported from orbit-omega-panel-old (review/first-pass/project/dev-deploy-step-create.json)
 # and aligned with crates/gateway/src/api/projects/dev_deploy_steps.rs.
 command: project:dev-deploy-step:create

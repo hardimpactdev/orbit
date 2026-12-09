@@ -67,6 +67,22 @@ class FakeFleet:
 
 
 class CasesValidationTest(unittest.TestCase):
+    def test_slice5_shards_cover_every_manifest_entry_once(self):
+        files = [path for host in runner.SLICE5_HOSTS for path in runner.slice5_files(host)]
+        expected = (PROOF_ROOT / 'slice5.txt').read_text().splitlines()
+        self.assertCountEqual([str(path.relative_to(PROOF_ROOT)) for path in files], expected)
+        for path in files:
+            suite = spec_module.load(path, runner.BATCHES)
+            self.assertTrue(suite.cases, path)
+            self.assertFalse(suite.pending or suite.waiting, path)
+
+    def test_slice5_refuses_the_standing_fixture_before_discovery(self):
+        with patch.object(runner.socket, 'gethostname', return_value='omega-fixture'), \
+                patch.object(fleet_module, 'from_environment') as discover:
+            with self.assertRaisesRegex(spec_module.SpecError, 'disposable'):
+                runner.slice5_fleet('beast')
+        discover.assert_not_called()
+
     def test_all_cases_files_load_and_plan(self):
         cases_files = sorted(PROOF_ROOT.glob('*/*.cases.yaml'))
         self.assertGreaterEqual(len(cases_files), 10, 'expected all Slice 4 cases files')

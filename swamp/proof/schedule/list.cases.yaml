@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `schedule` family: `schedule:list`.
+# Proof cases for Slice 5 `schedule` family: `schedule:list`.
 # Ported from orbit-omega-panel-old (review/first-pass/schedule/list.json) and aligned with
 # crates/gateway/src/api/schedules.rs (commands omitted from list responses, instance target only).
 command: schedule:list

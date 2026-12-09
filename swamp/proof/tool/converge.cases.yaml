@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `tool` family: `tool:converge` (`tool.converge`).
+# Proof cases for Slice 5 `tool` family: `tool:converge` (`tool.converge`).
 # Ported from orbit-omega-panel-old (review/first-pass/tool/converge.json) and aligned with
 # dev/converge-contract.md and crates/gateway/src/api/tools.rs.
 command: tool:converge

@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `node` family: `node:update` (with folded node settings and operator WireGuard key).
+# Proof cases for Slice 5 `node` family: `node:update` (with folded node settings and operator WireGuard key).
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/node/update.cases.yaml)
 # and orbit-omega-panel-old (review/first-pass/node/update.json & settings.json), adapted to Omega's
 # PATCH /api/v1/nodes/{node} (name, platform, wireguard_public_key; lan_ip, ci_places, nested_fleet and

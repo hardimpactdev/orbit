@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `tool` family: `tool:update` (`tool.update`).
+# Proof cases for Slice 5 `tool` family: `tool:update` (`tool.update`).
 # Ported from orbit-omega-panel-old (review/first-pass/tool/update.json) and aligned with
 # crates/gateway/src/api/tools.rs and dev/agent-tool-contract.md.
 command: tool:update

@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `tool` family: `tool:adopt`.
+# Proof cases for Slice 5 `tool` family: `tool:adopt`.
 # Ported from orbit-omega-panel-old (review/first-pass/tool/adopt.json) and aligned with
 # crates/gateway/src/api/tools.rs (adopts observed apt packages without contacting the node).
 command: tool:adopt
@@ -19,7 +19,7 @@ cases:
     setup:
       - node_sh:
           on: app-dev
-          cmd: DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tree && sleep 7
+          cmd: DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tree
     act:
       - api:
           method: POST

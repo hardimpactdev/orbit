@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `project` family: `project:schedule:update`.
+# Proof cases for Slice 5 `project` family: `project:schedule:update`.
 # Ported from orbit-omega-panel-old (review/first-pass/project/schedule-definition-update.json)
 # and aligned with crates/gateway/src/api/projects/schedules.rs (PUT replaces name, environments and spec).
 command: project:schedule:update

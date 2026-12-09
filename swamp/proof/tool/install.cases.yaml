@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `tool` family: `tool:install` (`tool.install`).
+# Proof cases for Slice 5 `tool` family: `tool:install` (`tool.install`).
 # Ported from orbit-omega-panel-old (review/first-pass/tool/install.json) and aligned with
 # crates/gateway/src/api/tools.rs and dev/agent-tool-contract.md.
 command: tool:install

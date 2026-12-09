@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `tool` family: `tool:apt-repository-show`.
+# Proof cases for Slice 5 `tool` family: `tool:apt-repository-show`.
 # Ported from orbit-omega-panel-old (review/first-pass/tool/apt-repository-show.json) and aligned with
 # crates/gateway/src/api/tools.rs (GET /api/v1/apt-repositories/{repository}, auth never shown).
 command: tool:apt-repository-show

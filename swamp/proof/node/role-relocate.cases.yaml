@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `node` family: `node:role:relocate` (`node.role_relocate`).
+# Proof cases for Slice 5 `node` family: `node:role:relocate` (`node.role_relocate`).
 # Ported from orbit-omega-panel-old (review/first-pass/node/role-relocate.json & scripts/check/endpoints/node_role_relocate.ts)
 # and aligned with crates/gateway/src/api/node_settings.rs & operations/relocate.rs.
 command: node:role:relocate

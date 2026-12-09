@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `tool` family: `tool:show`.
+# Proof cases for Slice 5 `tool` family: `tool:show`.
 # Ported from orbit-omega-panel-old (review/first-pass/tool/show.json) and aligned with
 # crates/gateway/src/api/tools.rs (includes dependent processes list).
 command: tool:show

@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `tool` family: `tool:apt-repository-remove` (`tool.apt_repository_remove`).
+# Proof cases for Slice 5 `tool` family: `tool:apt-repository-remove` (`tool.apt_repository_remove`).
 # Ported from orbit-omega-panel-old (review/first-pass/tool/apt-repository-remove.json) and aligned with
 # crates/gateway/src/api/tools.rs.
 command: tool:apt-repository-remove

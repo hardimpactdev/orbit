@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `node` family: `node:converge` (`node.converge`).
+# Proof cases for Slice 5 `node` family: `node:converge` (`node.converge`).
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/node/converge.cases.yaml)
 # and orbit-omega-panel-old (review/first-pass/node/converge.json), adapted to Omega's fast converge
 # (POST /api/v1/nodes/{node}/converge and POST /api/v1/nodes/converge, state-digest skip rule,
@@ -173,12 +173,7 @@ cases:
       at admission.
     stages:
       - act:
-          - node_sh:
-              on: app-prod
-              cmd: systemctl stop orbit-agent
-          - node_sh:
-              on: gateway
-              cmd: sleep 17
+          - agent_state: {on: app-prod, state: offline}
           - api:
               method: POST
               path: nodes/app-prod/converge
@@ -188,6 +183,4 @@ cases:
                 operation:
                   - {path: status, equals: failed}
         expect:
-          - node_sh:
-              on: app-prod
-              cmd: systemctl start orbit-agent && sleep 3
+          - agent_state: {on: app-prod, state: online}

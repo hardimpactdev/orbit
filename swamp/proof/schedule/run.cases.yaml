@@ -1,4 +1,4 @@
-# Swamp proof cases for Slice 5 `schedule` family: `schedule:run` (`schedule.run`).
+# Proof cases for Slice 5 `schedule` family: `schedule:run` (`schedule.run`).
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/schedule/run.cases.yaml)
 # and orbit-omega-panel-old (review/first-pass/schedule/run.json), adapted to Omega's Instance-container
 # systemd timers and POST /api/v1/schedules/{schedule}/run (Orbit's retained-host-timer callback cases
