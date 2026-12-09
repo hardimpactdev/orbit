@@ -102,7 +102,9 @@ pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use profile::{EnsureInput as ProfileRequest, ReadInput as ProfileQuery};
 pub use project::project_ensure;
 pub use project::EnsureInput as ProjectRequest;
-pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
+pub use read::{
+    instance_read, root_disk_usage, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot,
+};
 pub use read::{Input as InstanceQuery, Readiness};
 pub use snapshot::snapshot_ensure;
 pub use snapshot::Input as SnapshotRequest;

@@ -452,6 +452,33 @@ pub(crate) fn encode(name: &str) -> String {
         .collect()
 }
 
+/// Reads the container's root disk usage in bytes directly from Incus instance state (`disk.root.usage`),
+/// returning `Ok(None)` if the instance is absent or the storage backend reports no positive root usage.
+///
+/// # Errors
+///
+/// Returns `incus.input_invalid` for invalid target names or `incus.api_failed` if the Incus request fails.
+pub fn root_disk_usage(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+    timeout_seconds: u64,
+) -> Result<Option<u64>, Failure> {
+    validate_target(socket, None, project, name, timeout_seconds)?;
+    let incus = client(socket, None, timeout_seconds)?;
+    let path = format!("/1.0/instances/{name}/state?project={project}");
+    match incus.request("GET", &path, None)? {
+        Answer::Sync(value) => Ok(value
+            .get("disk")
+            .and_then(|d| d.get("root"))
+            .and_then(|r| r.get("usage"))
+            .and_then(Value::as_u64)
+            .filter(|&bytes| bytes > 0)),
+        Answer::Error(404, _) => Ok(None),
+        other => Err(unexpected(&path, &other)),
+    }
+}
+
 /// A JSON object whose values are all strings, as a sorted map; `None` for any other value.
 pub(crate) fn string_map(value: &Value) -> Option<BTreeMap<String, String>> {
     value

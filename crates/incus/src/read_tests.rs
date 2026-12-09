@@ -1378,3 +1378,17 @@ fn instance_read_names_only_global_ipv4_addresses_on_the_requested_interface() {
     assert_eq!(read["ipv4_addresses"], json!(["10.253.6.10"]));
     assert_eq!(fake.targets(), [INSTANCE, &state, SNAPSHOTS]);
 }
+
+#[test]
+fn root_disk_usage_reads_state_root_bytes_without_listing_snapshots() {
+    let state = INSTANCE.replace("?project=", "/state?project=");
+    let replies = BTreeMap::from([(
+        state.clone(),
+        sync(&json!({"disk": {"root": {"usage": 472_928_256_u64, "total": 42_949_672_960_u64}}})),
+    )]);
+    let fake = Fake::new(replies);
+    let usage = crate::root_disk_usage(Some(&fake.socket), "throwaway", "copy-1", 30)
+        .expect("root disk usage");
+    assert_eq!(usage, Some(472_928_256));
+    assert_eq!(fake.targets(), [state]);
+}

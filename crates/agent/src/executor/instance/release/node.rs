@@ -489,6 +489,10 @@ pub struct Node<'a> {
     project: String,
     paths: Paths,
     plan: Option<&'a ReleaseParams>,
+    /// Origin fetch spawned when preparation wakes so the GitHub round-trip overlaps container resume/boot.
+    pending_fetch: Option<std::thread::JoinHandle<Result<Option<String>, String>>>,
+    /// Whether stale step records in [`RELEASE_STEP_RECORDS`] have already been pruned during this deploy.
+    step_records_pruned: bool,
 }
 
 impl<'a> Node<'a> {
@@ -505,6 +509,8 @@ impl<'a> Node<'a> {
             project: project(&ctx.roles),
             paths,
             plan,
+            pending_fetch: None,
+            step_records_pruned: false,
         })
     }
 
@@ -799,18 +805,25 @@ impl<'a> Node<'a> {
 
     /// Brings `sha` from the node's mirror into preparation's workspace, as Orbit's guest checkout: fresh index, every
     /// untracked file but the warm dependency folders gone, a hard reset to the commit.
-    fn checkout(&self, sha: &str) -> Result<(), ActionError> {
+    fn checkout(&mut self, sha: &str) -> Result<(), ActionError> {
+        let pending_fetch = self.pending_fetch.take();
         let p = self.plan()?;
         let mirror = mirror(self.s(), self.id);
-        let head = fetch(
-            &mirror,
-            &p.repository_url,
-            &p.branch,
-            true,
-            p.source_token.as_deref(),
-        )
-        .map_err(|e| ActionError::coded("deployment.fetch_failed", format_args!("{e}")))?
-        .ok_or("the origin has no such branch")?;
+        let fetched = match pending_fetch {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| ActionError::coded("deployment.fetch_failed", "fetch thread panicked"))?,
+            None => fetch(
+                &mirror,
+                &p.repository_url,
+                &p.branch,
+                true,
+                p.source_token.as_deref(),
+            ),
+        };
+        let head = fetched
+            .map_err(|e| ActionError::coded("deployment.fetch_failed", format_args!("{e}")))?
+            .ok_or("the origin has no such branch")?;
         let refname = format!("refs/heads/{}", p.branch);
         if !mirror_has_first_parent(&mirror, &p.branch, sha)? {
             return Err(ActionError::coded(
@@ -1195,6 +1208,18 @@ impl Releases for Node<'_> {
     }
 
     fn wake_preparation(&mut self) -> Result<(), ActionError> {
+        // Overlap the origin GitHub fetch with waking/booting the preparation container.
+        if self.pending_fetch.is_none()
+            && let Some(p) = self.plan
+        {
+            let mirror = mirror(self.s(), self.id);
+            let url = p.repository_url.clone();
+            let branch = p.branch.clone();
+            let token = p.source_token.clone();
+            self.pending_fetch = Some(std::thread::spawn(move || {
+                fetch(&mirror, &url, &branch, true, token.as_deref())
+            }));
+        }
         let prep = self.prep();
         let op = self.operation()?;
         let pool = instances::pool(self.s(), FLAVOR);
@@ -1232,8 +1257,8 @@ impl Releases for Node<'_> {
     }
 
     fn prepare_checkout(&mut self) -> Result<Vec<Unit>, ActionError> {
-        let sha = self.sha()?;
-        self.checkout(sha)?;
+        let sha = self.sha()?.to_owned();
+        self.checkout(&sha)?;
         self.shared_links()?;
         self.install(&self.prep())
     }
@@ -1261,28 +1286,31 @@ impl Releases for Node<'_> {
         keep: &[String],
     ) -> Result<(), ActionError> {
         let prep = self.prep();
-        let listed = exec(
-            &self.project,
-            &prep,
-            30,
-            &[
-                "find",
-                RELEASE_STEP_RECORDS,
-                "-maxdepth",
-                "1",
-                "-type",
-                "f",
-                "-printf",
-                "%f\\n",
-            ],
-        )
-        .unwrap_or_default();
-        for stale in listed.lines().filter(|n| !keep.iter().any(|k| k == n)) {
-            incus::remove_file(
+        if !self.step_records_pruned {
+            let listed = exec(
                 &self.project,
                 &prep,
-                &format!("{RELEASE_STEP_RECORDS}/{stale}"),
-            )?;
+                30,
+                &[
+                    "find",
+                    RELEASE_STEP_RECORDS,
+                    "-maxdepth",
+                    "1",
+                    "-type",
+                    "f",
+                    "-printf",
+                    "%f\\n",
+                ],
+            )
+            .unwrap_or_default();
+            for stale in listed.lines().filter(|n| !keep.iter().any(|k| k == n)) {
+                incus::remove_file(
+                    &self.project,
+                    &prep,
+                    &format!("{RELEASE_STEP_RECORDS}/{stale}"),
+                )?;
+            }
+            self.step_records_pruned = true;
         }
         let path = format!("{RELEASE_STEP_RECORDS}/{name}");
         match digest {
@@ -1330,8 +1358,12 @@ impl Releases for Node<'_> {
     }
 
     fn build_bytes(&mut self) -> Result<u64, ActionError> {
+        let prep = self.prep();
+        if let Ok(Some(bytes)) = incus::root_disk_usage(&self.project, &prep) {
+            return Ok(bytes);
+        }
         let out = self.sh(
-            &self.prep(),
+            &prep,
             300,
             "du -scxb /srv/workspace | tail -n1 | cut -f1",
             &[],
@@ -2367,6 +2399,8 @@ mod tests {
                 private: dir.path().join(".release"),
             },
             plan: None,
+            pending_fetch: None,
+            step_records_pruned: false,
         };
         fs::create_dir(&node.paths.private).unwrap();
         let commit = "a".repeat(40);

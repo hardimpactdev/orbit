@@ -472,6 +472,25 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
         save(m, j)?;
     }
     let step_names: Vec<String> = plan.steps.iter().map(|s| s.name.clone()).collect();
+    // Batch all distinct declared input paths into one guest git lookup across all before_activation steps.
+    let mut all_inputs: Vec<String> = Vec::new();
+    for (index, step) in plan.steps.iter().enumerate() {
+        let key = format!("before-{index}");
+        if j.completed_steps.contains(&key) {
+            continue;
+        }
+        for path in &step.inputs {
+            if !all_inputs.contains(path) {
+                all_inputs.push(path.clone());
+            }
+        }
+    }
+    let input_map: std::collections::HashMap<String, Option<String>> = if all_inputs.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let ids = m.input_ids(&all_inputs)?;
+        all_inputs.into_iter().zip(ids).collect()
+    };
     for (index, step) in plan.steps.iter().enumerate() {
         crate::executor::cancellation::checkpoint()?;
         let key = format!("before-{index}");
@@ -481,7 +500,11 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
         let digest = if step.inputs.is_empty() {
             None
         } else {
-            let ids = m.input_ids(&step.inputs)?;
+            let ids: Vec<Option<String>> = step
+                .inputs
+                .iter()
+                .map(|path| input_map.get(path).cloned().flatten())
+                .collect();
             production_step_digest(step, &ids)
         };
         if digest.is_some() && m.step_record(&step.name)? == digest {
