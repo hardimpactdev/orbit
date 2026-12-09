@@ -1,8 +1,7 @@
 # Proof cases for Slice 5 `node` family: `node:update` (with folded node settings and operator WireGuard key).
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/node/update.cases.yaml)
 # and orbit-omega-panel-old (review/first-pass/node/update.json & settings.json), adapted to Omega's
-# PATCH /api/v1/nodes/{node} (name, platform, wireguard_public_key; lan_ip, ci_places, nested_fleet and
-# reboot_hold are dropped with their features).
+# PATCH /api/v1/nodes/{node} includes the Node's optional LAN address.
 command: node:update
 chart: node/update
 target: app-dev
@@ -57,7 +56,6 @@ cases:
     covers: [refused, validation]
     variants:
       - {name: empty-body, body: {}}
-      - {name: dropped-lan-ip, body: {lan_ip: "192.168.6.20"}}
       - {name: dropped-nested-fleet, body: {nested_fleet: true}}
       - {name: invalid-platform, body: {platform: windows}}
       - {name: invalid-wireguard-key, body: {wireguard_public_key: "not-a-valid-key"}}
@@ -83,5 +81,30 @@ cases:
           path: nodes/no-such-node
           body: {platform: macos}
           expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: lan-address-updates-and-clears
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [lan-address, update]
+    summary: The clone Gateway can set and clear a managed Node's LAN address without starting an Operation.
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: '10.232.2.13'}
+          expect:
+            status: 200
+            request: none
+            json: [{path: data.lan_ip, equals: '10.232.2.13'}]
+      - api:
+          method: PATCH
+          path: nodes/app-prod
+          body: {lan_ip: null}
+          expect:
+            status: 200
+            request: none
+            json: [{path: data.lan_ip, is_null: true}]
     expect:
       - unchanged: {since: act, what: [operations]}

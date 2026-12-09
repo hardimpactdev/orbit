@@ -19,7 +19,13 @@ cases:
     setup:
       - node_sh:
           on: app-dev
-          cmd: DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tree
+          cmd: >-
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null &&
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tree >/dev/null &&
+            date -u +%Y-%m-%dT%H:%M:%S.%NZ &&
+            systemctl restart orbit-agent.service
+          save_stdout: installed_at
+      - agent_observation: {on: app-dev, after: "${installed_at}"}
     act:
       - api:
           method: POST

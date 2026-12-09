@@ -29,10 +29,12 @@ cases:
       - api:
           method: POST
           path: "schedules/${sched_id}/run"
+          save: {operation.result.run.service: sched_unit}
           expect:
             status: 202
             operation:
               - {path: status, equals: succeeded}
+      - schedule_journal: {on: app-dev, container: "${inst.container}", unit: "${sched_unit}", line: schedule-logs-proof-line}
     act:
       - api:
           method: GET
@@ -45,7 +47,7 @@ cases:
               - {path: data.id, equals: "${sched_id}"}
               - {path: data.name, equals: logs-check}
               - {path: data.lines, equals: 50}
-              - {path: data.output, type: string, not_contains: "echo schedule-logs-proof-line"}
+              - {path: data.output, contains: schedule-logs-proof-line, not_contains: "echo schedule-logs-proof-line"}
               - {path: data.truncated, type: boolean}
     expect:
       - api:

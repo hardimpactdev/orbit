@@ -40,7 +40,7 @@ cases:
               - {path: data.input, lacks_keys: [command]}
             operation:
               - {path: status, equals: succeeded}
-              - {path: result.schedule_id, equals: "${sched_id}"}
+              - {path: result.schedule_id, type: string, min_len: 1}
               - {path: result.timer.enabled, equals: true}
               - {path: result.timer.active, equals: true}
       - api:

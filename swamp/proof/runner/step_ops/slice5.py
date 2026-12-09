@@ -5,6 +5,7 @@ import re
 import shlex
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 import fleet as fleet_module
@@ -31,6 +32,21 @@ def agent_state(run, args):
             return []
         time.sleep(0.5)
     return [f'{node}: expected agent.state {state}; last state was {seen}']
+
+
+@registry.step('agent_observation', ('setup',), {'on', 'after'}, lock='read', names_node=True)
+def agent_observation(run, args):
+    """Wait for the read-only Gateway view to reflect a completed fixture change."""
+    node = args['on']
+    after = datetime.fromisoformat(args['after'])
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        reply = run.fleet.api({'path': f'/api/v1/nodes/{node}'}, timeout=5)
+        seen = fleet_module.dot_at(reply.get('body'), 'data.drift.observed_at')
+        if seen and datetime.fromisoformat(seen) > after:
+            return []
+        time.sleep(0.5)
+    return [f'{node}: no fresh observation after the fixture change']
 
 
 @registry.step('pause_agent', ('setup',), {'on'}, lock='global', names_node=True)
@@ -305,4 +321,29 @@ with sqlite3.connect('/var/lib/orbit/gateway.db', timeout=10) as connection:
     done = run.fleet.sh('gateway', shlex.join(['python3', '-c', script]), stdin_text=json.dumps(pin))
     if done.returncode:
         return [f'could not stage the two desired agent pins: {done.stderr.strip()[-240:]}']
+    return []
+
+
+@registry.step('schedule_journal', ('setup',), {'on', 'container', 'unit', 'line'},
+               lock='read', names_node=True)
+def schedule_journal(run, args):
+    """Wait for the manually started Schedule's output using the journal stream."""
+    script = r'''
+import select, subprocess, sys
+
+container, unit, line = sys.argv[1:]
+command = ['incus', 'exec', '--project', 'orbit-instances', container, '--', 'journalctl',
+           '--follow', '--lines=1', '--output=cat', '--unit', unit, '--grep', '^' + line + '$']
+with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as journal:
+    try:
+        ready, _, _ = select.select([journal.stdout], [], [], 20)
+        found = bool(ready and journal.stdout.readline().strip() == line)
+    finally:
+        journal.terminate()
+sys.exit(0 if found else 1)
+'''
+    done = run.fleet.sh(args['on'], shlex.join(['python3', '-c', script, args['container'], args['unit'], args['line']]),
+                        timeout=25)
+    if done.returncode:
+        return ['the Schedule did not produce its expected journal output']
     return []
