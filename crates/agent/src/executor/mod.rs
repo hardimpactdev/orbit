@@ -99,6 +99,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             route::converge(ctx, &req.params).map_err(ActionError::from)
         }
         action::ROUTE_CADDY_CHANGE => route::change(ctx, &req.params).map_err(ActionError::from),
+        action::ROUTE_CADDY_SWITCH => route::switch(ctx, &req.params).map_err(ActionError::from),
+        action::ROUTE_INGRESS_WATCH => route::watch(&req.params),
         action::DATABASE_SERVER_CREATE => {
             database::server_create(ctx, &req.params).map_err(ActionError::from)
         }

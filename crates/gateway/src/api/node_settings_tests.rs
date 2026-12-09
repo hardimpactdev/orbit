@@ -961,6 +961,14 @@ fn relocation_app<const FAIL_LISTENER: bool, const FAIL_WITHDRAWAL: bool>() -> A
             {
                 Err("Caddy refused the withdrawal".into())
             }
+            orbit_proto::action::ROUTE_INGRESS_WATCH
+                if params["names"] == json!(["unmoved.example.test"]) =>
+            {
+                Err(orbit_proto::ActionError::coded(
+                    "ingress.dns_unchanged",
+                    "DNS still names the source",
+                ))
+            }
             _ => Ok(json!({})),
         });
         state.bus = std::sync::Arc::new(
@@ -1125,6 +1133,72 @@ async fn ingress_site(node: &str, domain: &str, publication: &str) -> i64 {
     id
 }
 
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn public_route_upstream_updates_only_its_caddy_object(app: Application) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "edge", "10.0.0.10", "ingress").await;
+    let create = |domain| {
+        Some(json!({
+            "node": "edge", "domain": domain, "publication": "public", "upstream": "http://10.0.0.20:8080"
+        }))
+    };
+    let (status, reply) = call(
+        &state,
+        Method::POST,
+        "/api/v1/routes",
+        create("shop.example.test"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let id = done["result"]["route"]["id"].as_i64().unwrap();
+    let other = ingress_site("edge", "other.example.test", "public").await;
+    agent.hold_kind(action::ROUTE_CADDY_SWITCH);
+    let (status, reply) = call(
+        &state,
+        Method::PATCH,
+        &format!("/api/v1/routes/{id}"),
+        Some(json!({"upstream": "https://shop.prod/"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(
+        db::routes::get(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .upstream
+            .as_deref(),
+        Some("http://10.0.0.20:8080")
+    );
+    let runs = agent.runs();
+    assert_eq!(runs[0].kind, action::ROUTE_CADDY_CONVERGE);
+    assert_eq!(runs[0].params["sites"][0]["publication"], "public");
+    assert_eq!(runs[1].kind, action::ROUTE_CADDY_SWITCH);
+    assert_eq!(
+        runs[1].params,
+        json!({"id": id, "upstream": "https://shop.prod"})
+    );
+    state.bus.release_held();
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["route"]["upstream"], "https://shop.prod");
+    assert_eq!(
+        db::routes::get(other)
+            .await
+            .unwrap()
+            .unwrap()
+            .upstream
+            .as_deref(),
+        Some("http://10.0.0.20:8080")
+    );
+}
+
 #[laravel::test(app = relocation_app::<false, true>)]
 async fn ingress_withdrawal_failure_leaves_source_active_and_public_route_on_target(
     app: Application,
@@ -1170,9 +1244,117 @@ async fn ingress_withdrawal_failure_leaves_source_active_and_public_route_on_tar
             "upstream": "http://10.0.0.20:8080",
         }])
     );
-    assert_eq!(runs[2].node, "source");
-    assert_eq!(runs[2].params["remove"], json!([moving]));
-    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[2].kind, action::ROUTE_INGRESS_WATCH);
+    assert_eq!(runs[2].params["names"], json!(["shop.example.test"]));
+    assert_eq!(runs[2].params["check"], runs[1].params["check"]);
+    assert_eq!(runs[3].node, "target");
+    assert!(runs[3].params.get("check").is_none());
+    assert_eq!(runs[4].node, "source");
+    assert_eq!(runs[4].params["remove"], json!([moving]));
+    assert_eq!(runs.len(), 5);
+}
+
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_watch_holds_the_moving_routes_while_unrelated_routes_converge(app: Application) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.0.0.10", "ingress").await;
+    relocation_node(agent, "target", "10.0.0.11", "websocket").await;
+    db::set_role("source", "app-prod", "active", Utc::now())
+        .await
+        .unwrap();
+    let moving = ingress_site("source", "shop.example.test", "public").await;
+    let source_private = ingress_site("source", "source.orbit", "private").await;
+    let target_private = ingress_site("target", "target.orbit", "private").await;
+    agent.hold_kind(action::ROUTE_INGRESS_WATCH);
+    let (status, reply) = relocate(&state, "target", "ingress", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(
+        db::routes::get(moving).await.unwrap().unwrap().node,
+        "source"
+    );
+    assert_eq!(
+        db::get_role("source", "ingress")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert!(agent.runs().iter().all(|run| run.node == "target"));
+
+    let (status, failure) = call(
+        &state,
+        Method::PATCH,
+        &format!("/api/v1/routes/{moving}"),
+        Some(json!({"upstream": "http://10.0.0.30:8080"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{failure}");
+    assert_eq!(failure["error"]["code"], "operation.target_busy");
+
+    for (node, private) in [("source", source_private), ("target", target_private)] {
+        let (status, converge) = call(
+            &state,
+            Method::POST,
+            "/api/v1/routes/converge",
+            Some(json!({"node": node})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{converge}");
+        let done = finished(&state, converge["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let run = agent
+            .runs()
+            .into_iter()
+            .find(|r| r.node == node && r.kind == action::ROUTE_CADDY_CONVERGE)
+            .unwrap();
+        assert_eq!(run.params["keep"], json!([moving]));
+        assert_eq!(run.params["sites"][0]["id"], private);
+    }
+
+    state.bus.release_held();
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        db::routes::get(moving).await.unwrap().unwrap().node,
+        "target"
+    );
+    assert!(db::get_role("source", "ingress").await.unwrap().is_none());
+}
+
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_dns_failure_keeps_the_source_and_its_routes_active(app: Application) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.0.0.10", "ingress").await;
+    relocation_node(agent, "target", "10.0.0.11", "").await;
+    let moving = ingress_site("source", "unmoved.example.test", "public").await;
+    let (status, reply) = relocate(&state, "target", "ingress", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["error_code"], "ingress.dns_unchanged", "{done}");
+    assert_eq!(
+        db::routes::get(moving).await.unwrap().unwrap().node,
+        "source"
+    );
+    assert_eq!(
+        db::get_role("source", "ingress")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    let runs = agent.runs();
+    assert!(runs.iter().all(|run| run.node == "target"), "{runs:?}");
+    assert_eq!(runs[3].kind, action::ROUTE_CADDY_CHANGE);
+    assert_eq!(runs[3].params["remove"], json!([moving]));
 }
 
 #[laravel::test(app = relocation_app::<false, false>)]
@@ -1210,23 +1392,17 @@ async fn ingress_resume_retakes_both_nodes_and_withdraws_only_the_cutover_routes
     agent.wait_for_held_receipt().await;
     for node in ["source", "target"] {
         assert!(state.locks.held(&Key::new(ResourceKind::Node, node)));
-        let (status, refusal) = call(
-            &state,
-            Method::POST,
-            "/api/v1/routes/converge",
-            Some(json!({"node": node})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
-        assert_eq!(refusal["error"]["code"], "operation.target_busy");
     }
     let runs = agent.runs();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].node, "source");
-    assert_eq!(runs[0].params["remove"], json!([moving]));
+    assert_eq!(runs[0].node, "target");
+    assert_eq!(runs[0].params["sites"][0]["id"], moving);
     state.bus.release_held();
     let done = finished(&state, &op.id.to_string()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
+    let runs = agent.runs();
+    assert_eq!(runs[1].node, "source");
+    assert_eq!(runs[1].params["remove"], json!([moving]));
     assert_eq!(
         db::routes::get(staying).await.unwrap().unwrap().node,
         "source"

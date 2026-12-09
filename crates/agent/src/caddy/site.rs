@@ -38,6 +38,12 @@ pub struct Dial {
 }
 
 impl Dial {
+    /// The private production hostname to use for both Host and TLS SNI.
+    pub fn production_host(&self) -> Option<&str> {
+        let (host, _) = self.address.rsplit_once(':')?;
+        (self.tls && host.ends_with(".prod")).then_some(host)
+    }
+
     /// A plain HTTP upstream at `host:port`.
     pub fn http(address: impl Into<String>) -> Self {
         Self {

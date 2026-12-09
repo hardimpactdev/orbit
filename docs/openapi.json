@@ -6238,7 +6238,7 @@
                     "type": "string",
                     "maxLength": 253,
                     "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
-                    "description": "Fleet-unique hostname of at least two labels, normalized to lowercase with no wildcards. Private domains must end in the Gateway's domain suffix (default `.orbit`). Reserved platform hostnames (`gateway`, `metrics`, `reverb`, `analytics` under the private suffix or `.orbit`) return `409 route.domain_conflict`.",
+                    "description": "Fleet-unique hostname of at least two labels, normalized to lowercase with no wildcards. A private domain uses the Gateway's domain suffix or the serving Node's Cluster suffix. Reserved platform hostnames (`gateway`, `metrics`, `reverb`, `analytics` under the private suffix or `.orbit`) return `409 route.domain_conflict`.",
                     "example": "acme-dev.orbit"
                   },
                   "publication": {
@@ -6489,11 +6489,11 @@
       },
       "patch": {
         "operationId": "route-update",
-        "summary": "Change a Route's domain or publication",
+        "summary": "Change a Route's domain, publication, or proxy upstream",
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.update` Operation: records the new domain or publication (and the Instance's own domain with it), then renders the node's Caddy again. A new domain on a Route that serves an Instance becomes its `APP_URL`, stored and written to the Instance's `.env`. A failed render or `APP_URL` write (`route.app_url_failed`) puts the records back.",
+        "description": "Starts a `route.update` Operation. An upstream-only update patches one custom proxy Route in Caddy. Orbit records the changes after Caddy applies them. A new domain on a Route that serves an Instance becomes its `APP_URL`, stored and written to the Instance's `.env`. A failed render or `APP_URL` write (`route.app_url_failed`) leaves the prior values recorded.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
@@ -6515,7 +6515,7 @@
                     "type": "string",
                     "maxLength": 253,
                     "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
-                    "description": "Fleet-unique hostname of at least two labels, normalized to lowercase with no wildcards. Private domains must end in the Gateway's domain suffix. Reserved platform hostnames return `409 route.domain_conflict`."
+                    "description": "Fleet-unique hostname of at least two labels, normalized to lowercase with no wildcards. A private domain uses the Gateway's domain suffix or the serving Node's Cluster suffix. Reserved platform hostnames return `409 route.domain_conflict`."
                   },
                   "publication": {
                     "type": "string",
@@ -6527,6 +6527,11 @@
                   "web_root": {
                     "type": "null",
                     "description": "Only null: a Route serves its Instance's own root or its upstream."
+                  },
+                  "upstream": {
+                    "type": "string",
+                    "maxLength": 253,
+                    "description": "HTTP or HTTPS URL with a host and optional port for a custom proxy Route. An HTTPS .prod upstream uses its hostname and the Fleet Root CA."
                   }
                 }
               }
@@ -12760,7 +12765,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `gateway`, `websocket`, or `ingress` to `{node}`. Orbit prepares and activates the destination before retiring the source. Ingress waits for public HTTPS to reach the destination.",
+        "description": "Moves `gateway`, `websocket`, or `ingress` to `{node}`. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -12824,7 +12829,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`), another Operation holds either node or changes the Routes or attachments involved (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave other source Routes without Caddy (`node.has_routes`).",
+            "description": "`{node}` already has the role (`role.exists`), another Operation holds either node or changes the Routes or attachments involved (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12892,7 +12897,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 253,
-                    "description": "Lowercase DNS domain for the Route. A domain under the Gateway's suffix is private, any other is public.",
+                    "description": "Lowercase DNS domain for the Route. Domains under the Gateway's suffix or the Node's Cluster suffix produce private Routes. Other domains produce public Routes.",
                     "example": "shop.example.com"
                   }
                 }

@@ -573,10 +573,9 @@ async fn ensure_create_route(
         }
         return Ok(());
     }
-    let suffix = format!(".{}", state.domain_suffix);
     let route = NewRoute {
         domain: domain.to_owned(),
-        publication: if domain.ends_with(&suffix) {
+        publication: if domain.ends_with(&format!(".{}", state.domain_suffix)) {
             "private"
         } else {
             "public"
@@ -587,6 +586,7 @@ async fn ensure_create_route(
         web_root: None,
         upstream: None,
     };
+    crate::api::routes::guard_ingress_route_addition(node, &route.publication).await?;
     if route.publication == "private" {
         crate::api::routes::guard_private_routing(node).await?;
     }

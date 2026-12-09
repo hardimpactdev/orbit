@@ -209,6 +209,22 @@ impl Caddy {
         held.commit(next, &touched).await
     }
 
+    /// Patches a published proxy Route's upstream, using the live object even after an agent restart.
+    pub async fn switch_proxy(&self, id: i64, upstream: String) -> Result<Applied, String> {
+        Dial::from_url(&upstream)?;
+        let mut held = self.hold().await?;
+        let mut next = held.state().clone();
+        let site = next
+            .sites
+            .get_mut(&id)
+            .filter(|site| site.instance().is_none() && site.upstream.is_some())
+            .ok_or("route.target_conflict: the proxy Route is not published")?;
+        site.upstream = Some(upstream);
+        let config = build::config(&self.base(), &next);
+        let routes = build::site_objects(&config, id);
+        self.patch_routes(&mut held, next, config, routes).await
+    }
+
     /// Returns the recorded live release after checking Caddy's installed routes.
     pub async fn release(&self, instance_id: u64) -> Result<Option<Dial>, String> {
         let held = self.hold().await?;
@@ -247,7 +263,16 @@ impl Caddy {
         if serving && routes.is_empty() {
             return Err("deployment.route_unavailable: no production route to switch".into());
         }
+        self.patch_routes(&mut held, next, config, routes).await
+    }
 
+    async fn patch_routes(
+        &self,
+        held: &mut Held<'_>,
+        next: State,
+        config: config::Config,
+        routes: Vec<(String, config::Route)>,
+    ) -> Result<Applied, String> {
         // Read every affected object before writing. Retrying after a crash uses Caddy's actual config, even if the
         // change reached Caddy before we could save the new state.
         let mut changes = Vec::new();
@@ -296,7 +321,7 @@ impl Caddy {
             self.calendar_changed.notify_one();
         }
         held.guard.state = Some(next);
-        // A release switch only verifies its own objects, so it cannot initialize the whole-config cache.
+        // A switch only verifies its own objects, so it cannot initialize the whole-config cache.
         if cached.is_some() {
             held.guard.applied = Some(config);
         }

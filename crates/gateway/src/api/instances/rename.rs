@@ -135,7 +135,7 @@ async fn rename(
             .find(|r| r.domain == current)
             .ok_or_else(unsupported)?;
         let publication = own.publication.clone();
-        op = Some(route_api::start_update(&state, own, domain, publication).await?);
+        op = Some(route_api::start_update(&state, own, domain, publication, None).await?);
     }
     if let Some(branch) = &r.branch {
         idb::rename(i.id, Some(branch), None, Utc::now()).await?;

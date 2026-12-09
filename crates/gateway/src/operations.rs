@@ -218,9 +218,7 @@ pub fn order_timeout(kind: &str, params: &Value) -> Duration {
         | action::DATABASE_TEST_CLEAN
         | action::DATABASE_DESTROY => database_pool_timeout(database_names(params)),
         action::INSTANCE_RELEASE_ENVIRONMENT => release_environment_timeout(params),
-        action::ROUTE_CADDY_CHANGE if params["check"].is_string() => {
-            orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT
-        }
+        action::ROUTE_INGRESS_WATCH => orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT,
         _ => action_timeout(kind),
     }
 }
@@ -401,7 +399,7 @@ pub(crate) fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
     }
     let database_key = |slug: &str| Key::new(ResourceKind::DatabaseConnection, slug);
     match kind {
-        relocate::KIND => keys.extend(relocate::held_instances(input)),
+        relocate::KIND => keys.extend(relocate::held_keys(input)),
         attach::kind::DATABASE_ADD => {
             keys.extend(input["slug"].as_str().map(database_key));
         }

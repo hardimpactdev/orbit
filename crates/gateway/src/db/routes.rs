@@ -195,17 +195,46 @@ pub async fn on_node(node: &str) -> Result<Vec<Route>> {
         .collect()
 }
 
-/// A Route operation changing either node's publication.
-pub async fn operation_running(from: &str, to: &str) -> Result<bool> {
+/// Whether a public Route would enter or leave the set being moved while it is being selected.
+pub async fn public_operation_running(node: &str) -> Result<bool> {
     Ok(sql(
-        "SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
-        AND kind LIKE 'route.%' AND node IN (?1, ?2))",
+        "SELECT EXISTS (
+            SELECT 1 FROM operations o LEFT JOIN routes r ON r.id = json_extract(o.params, '$.route_id')
+            WHERE o.status = 'running' AND o.kind LIKE 'route.%' AND o.node = ?1
+            AND (r.publication = 'public' OR json_extract(o.params, '$.publication') = 'public')
+        )",
     )?
-    .bind(from)
-    .bind(to)
+    .bind(node)
     .scalar()
     .await?
     .unwrap_or(false))
+}
+
+/// Whether this Node is the source of a running ingress relocation.
+pub async fn ingress_leaving(node: &str) -> Result<bool> {
+    Ok(sql("SELECT EXISTS (
+        SELECT 1 FROM operations WHERE status = 'running' AND kind = 'node.role_relocate'
+        AND json_extract(params, '$.role') = 'ingress' AND json_extract(params, '$.from') = ?1
+    )")?
+    .bind(node)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
+/// The destination sites to preserve while their owning Operation is running.
+pub async fn staged_ingress_routes(node: &str) -> Result<Vec<i64>> {
+    sql(
+        "SELECT route.value FROM operations o, json_each(o.params, '$.route_ids') route
+         WHERE o.node = ?1 AND o.status = 'running' AND o.kind = 'node.role_relocate'
+           AND json_extract(o.params, '$.role') = 'ingress' AND route.type = 'integer'",
+    )?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect()
 }
 
 /// Whether a Node serves a public Route or runs the Instance it targets.
@@ -258,33 +287,36 @@ pub async fn set_instance(id: i64, instance_id: i64, now: DateTime<Utc>) -> Resu
     realtime::updated(Record::Route(id)).await
 }
 
-/// Records route:update's new domain, publication and web root. Returns false when another Route serves the domain.
-pub async fn update(
-    id: i64,
-    domain: &str,
-    publication: &str,
-    web_root: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<bool> {
-    if domain_taken(domain, Some(id)).await? {
+/// Records a Route after Caddy applies its update. Returns false when another Route serves the domain.
+pub async fn update(route: &Route, now: DateTime<Utc>) -> Result<bool> {
+    let Route {
+        id,
+        domain,
+        publication,
+        web_root,
+        upstream,
+        ..
+    } = route;
+    if domain_taken(domain, Some(*id)).await? {
         return Ok(false);
     }
-    let previous = get(id).await?;
-    sql("UPDATE routes SET domain = ?2, publication = ?3, web_root = ?4, updated_at = ?5 WHERE id = ?1")?
-        .bind(id)
+    let previous = get(*id).await?;
+    sql("UPDATE routes SET domain = ?2, publication = ?3, web_root = ?4, upstream = ?5, updated_at = ?6 WHERE id = ?1")?
+        .bind(*id)
         .bind(domain)
         .bind(publication)
         .bind(web_root)
+        .bind(upstream)
         .bind(ts(now))
         .update()
         .await?;
-    realtime::updated(Record::Route(id)).await?;
+    realtime::updated(Record::Route(*id)).await?;
     if let Some(previous) = previous.filter(|r| r.status == "active") {
         if previous.publication == "private" {
             super::vpn::retire_route_answer(&previous.domain).await?;
         }
         if publication == "private"
-            && (previous.publication != "private" || previous.domain != domain)
+            && (previous.publication != "private" || previous.domain != *domain)
         {
             super::vpn::retire_route_answer(domain).await?;
         }
@@ -414,7 +446,9 @@ mod tests {
         // The stored old name and the in-flight new name both stay reserved.
         assert!(insert(&new("old.orbit"), now).await.unwrap().is_none());
         assert!(insert(&new("new.orbit"), now).await.unwrap().is_none());
-        assert!(!update(b, "new.orbit", "private", None, now).await.unwrap());
+        let mut candidate = get(b).await.unwrap().unwrap();
+        candidate.domain = "new.orbit".into();
+        assert!(!update(&candidate, now).await.unwrap());
         assert!(!domain_taken("new.orbit", Some(a)).await.unwrap());
         // A failed update releases its candidate domain.
         sql("UPDATE operations SET status = 'failed'")
