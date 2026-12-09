@@ -16,6 +16,9 @@ pub struct State {
     /// The Gateway's sites, by Route id.
     #[serde(default)]
     pub sites: BTreeMap<i64, Site>,
+    /// The transient public cutover check on each staged ingress Route.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ingress_checks: BTreeMap<i64, uuid::Uuid>,
     /// The live release of each production Instance, by Instance id. A production site without one answers 503.
     #[serde(default)]
     pub releases: BTreeMap<u64, Dial>,

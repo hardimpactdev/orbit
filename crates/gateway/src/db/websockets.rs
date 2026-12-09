@@ -197,6 +197,30 @@ pub async fn list(after: Option<&str>, limit: usize) -> Result<Vec<App>> {
     sql("SELECT id, name, app_id, key, secret, credential_generation, created_at, revision FROM websocket_apps WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
 }
 
+/// An attachment or rotation may still be writing the old listener.
+pub async fn binding_change_running() -> Result<bool> {
+    Ok(sql(
+        "SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+        AND kind IN ('instance.websocket_add', 'websocket.app_rotate'))",
+    )?
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
+/// Active Instances with an attached app, including sleeping development Instances.
+pub async fn active_attached_instances() -> Result<Vec<i64>> {
+    sql(
+        "SELECT i.id FROM websocket_app_targets t JOIN instances i ON i.id = t.instance_id
+         WHERE i.status = 'active' ORDER BY i.id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
 /// The Instances that attach an app (`instance:websocket:add`), by id.
 pub async fn attached_instance_ids(app: i64) -> Result<Vec<i64>> {
     sql("SELECT instance_id FROM websocket_app_targets WHERE websocket_app_id = ?1 ORDER BY instance_id")?

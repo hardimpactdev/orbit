@@ -273,10 +273,12 @@ async fn serve() -> anyhow::Result<()> {
     let enabled = !executor::role::websocket_removal_started(&config.roles)
         && std::path::Path::new(&executor::roles::websocket::apps_dir(&config.roles)).is_dir();
     let (websocket_enabled, enable) = tokio::sync::watch::channel(enabled);
+    let (registry_ready, websocket_ready) = tokio::sync::watch::channel(false);
     let websocket_apps = tokio::spawn(observer::websocket_apps::run(
         config.clone(),
         std::sync::Arc::clone(&seal),
         enable,
+        registry_ready,
     ));
     // The vpn node's private DNS; it serves the saved zone again after a restart.
     let dns = executor::vpn::dns::Dns::start(
@@ -330,6 +332,7 @@ async fn serve() -> anyhow::Result<()> {
         }),
         subject_prefix: config.subject_prefix.clone(),
         websocket_enabled,
+        websocket_ready,
         schedule_runs_queued: runs_queued,
         logs,
         dns,

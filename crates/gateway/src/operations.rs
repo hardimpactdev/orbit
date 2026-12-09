@@ -216,6 +216,9 @@ pub fn order_timeout(kind: &str, params: &Value) -> Duration {
         | action::DATABASE_TEST_CLEAN
         | action::DATABASE_DESTROY => database_pool_timeout(database_names(params)),
         action::INSTANCE_RELEASE_ENVIRONMENT => release_environment_timeout(params),
+        action::ROUTE_CADDY_CHANGE if params["check"].is_string() => {
+            orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT
+        }
         _ => action_timeout(kind),
     }
 }
@@ -376,6 +379,7 @@ pub(crate) fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
     keys.extend(crate::api::routes::held_route(kind, input));
     let database_key = |slug: &str| Key::new(ResourceKind::DatabaseConnection, slug);
     match kind {
+        relocate::KIND => keys.extend(relocate::held_instances(input)),
         attach::kind::DATABASE_ADD => {
             keys.extend(input["slug"].as_str().map(database_key));
         }
@@ -621,12 +625,13 @@ fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 6] = [
+pub const DURABLE: [&str; 7] = [
     kind::NODE_ADD,
     instances::CREATE,
     instances::DEPLOY,
     transfer::TRANSFER,
     kind::NODE_CONVERGE,
+    relocate::KIND,
     crate::gateway_release::KIND,
 ];
 
@@ -682,6 +687,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             Box::pin(async move { transfer::transfer(s, plan).await })
         }
         kind::NODE_CONVERGE => return converge::resume(state, op),
+        relocate::KIND => return relocate::resume(state, op),
         crate::gateway_release::KIND => crate::gateway_release::job(&s, op),
         _ => return None,
     })
@@ -971,26 +977,7 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
                 .await
                 .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))?;
         }
-        let Some(record) = load_node(node).await? else {
-            return Err(format!("role {role}: node was removed").into());
-        };
-        let mut params = json!({"role": role, "settings": record.settings});
-        // The role being added counts: its Caddy needs the PKI from its first install.
-        let roles = record
-            .roles
-            .iter()
-            .filter(|r| r.status != "removing")
-            .map(|r| r.role.as_str())
-            .chain([role]);
-        if let Some(pki) = crate::pki::for_roles(node, roles, &state.domain_suffix)
-            .await
-            .map_err(|e| format!("role {role}: {e}"))?
-        {
-            params["pki"] = json!(pki);
-        }
-        let mut out = send_step(state, node, action::ROLE_ADD, role, params)
-            .await
-            .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))?;
+        let mut out = install_role(state, node, role).await?;
         if role == "websocket" {
             let registry = crate::api::websockets::apply_on(state.clone(), node.to_owned())
                 .await
@@ -1021,6 +1008,30 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
         .await
         .map_err(db_err)?;
     outcome
+}
+
+/// Installs the role with the destination node's settings and PKI.
+async fn install_role(state: &AppState, node: &str, role: &str) -> JobResult {
+    let Some(record) = load_node(node).await? else {
+        return Err(format!("role {role}: node was removed").into());
+    };
+    let mut params = json!({"role": role, "settings": record.settings});
+    // The role being added counts: its Caddy needs the PKI from its first install.
+    let roles = record
+        .roles
+        .iter()
+        .filter(|r| r.status != "removing")
+        .map(|r| r.role.as_str())
+        .chain([role]);
+    if let Some(pki) = crate::pki::for_roles(node, roles, &state.domain_suffix)
+        .await
+        .map_err(|e| format!("role {role}: {e}"))?
+    {
+        params["pki"] = json!(pki);
+    }
+    send_step(state, node, action::ROLE_ADD, role, params)
+        .await
+        .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))
 }
 
 /// The roles whose install makes the node's Instance bridge.
@@ -1952,6 +1963,7 @@ mod resume_tests {
                 kind::NODE_CONVERGE,
                 json!({"roles": ["websocket"], "full": true}),
             ),
+            (relocate::KIND, json!({"role": "websocket", "from": "a"})),
         ];
         for (kind, input) in &durable {
             assert!(DURABLE.contains(kind), "{kind}");
@@ -1969,7 +1981,6 @@ mod resume_tests {
                 kind::ROLE_REMOVE,
                 json!({"role": "vpn", "purge_data": false, "previous": "active"}),
             ),
-            (relocate::KIND, json!({"role": "websocket", "from": "a"})),
             (instances::DESTROY, json!({"instance_id": 4})),
             (production::CLONE, json!({"instance_id": 4})),
             (production::ROLLBACK, json!({"instance_id": 4})),

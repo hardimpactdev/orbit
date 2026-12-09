@@ -290,6 +290,12 @@ pub fn upstream_file(base: &Base, state: &State, site: &Site) -> Option<(String,
 
 /// The routes inside a site's subroute: the application (a proxy, or a 503 before a first release). A development
 /// container's FrankenPHP proxies `/__orbit/vite` itself.
+pub const INGRESS_CHECK_HEADER: &str = "x-orbit-ingress-check";
+
+pub fn ingress_check_path(id: uuid::Uuid) -> String {
+    format!("/__orbit/ingress/{id}")
+}
+
 fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     let application = match upstream(base, state, site) {
         Some(dial) => proxy(&dial),
@@ -299,10 +305,30 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
             body: Some(UNAVAILABLE.to_owned()),
         },
     };
-    vec![Route {
+    let mut routes = Vec::new();
+    if let Some(check) = state.ingress_checks.get(&site.id) {
+        routes.push(Route {
+            matches: vec![Matcher {
+                path: vec![ingress_check_path(*check)],
+                ..Matcher::default()
+            }],
+            handle: vec![Handler::StaticResponse {
+                status_code: 204,
+                headers: BTreeMap::from([
+                    ("Cache-Control".into(), vec!["no-store".into()]),
+                    (INGRESS_CHECK_HEADER.into(), vec![check.to_string()]),
+                ]),
+                body: None,
+            }],
+            terminal: true,
+            ..Route::default()
+        });
+    }
+    routes.push(Route {
         handle: vec![application],
         ..Route::default()
-    }]
+    });
+    routes
 }
 
 /// The streaming proxy every site uses: no buffering and long requests allowed.

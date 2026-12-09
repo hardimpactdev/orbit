@@ -270,6 +270,12 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
     let values = crate::operations::attach::reverb_values(&app, &state.domain_suffix);
     app.credential_generation += 1;
     let (op, version, ids) = super::transaction(async || {
+        if db::role_relocation_running("websocket", None).await? {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                "The websocket role is being relocated.",
+            ));
+        }
         let version = wdb::advance().await?;
         let ids = wdb::attached_instance_ids(app.id).await?;
         let input = json!({
@@ -425,20 +431,27 @@ pub(crate) async fn apply_on(state: AppState, node: String) -> JobResult {
 
 /// Sets the listener under a caller-chosen stable order ID.
 pub(crate) async fn apply_on_order(state: AppState, node: String, order: String) -> JobResult {
+    configure_listener(state, node, order, false).await
+}
+
+pub(crate) async fn configure_listener(
+    state: AppState,
+    node: String,
+    order: String,
+    wait_for_registry: bool,
+) -> JobResult {
     let record = db::get_node(&node)
         .await
         .map_err(db_err)?
         .ok_or("node was removed")?;
     let address = private_address(&record).map_err(|e| e.message)?;
     let listener = json!({"hostname": reverb_hostname(&state.domain_suffix), "address": address});
-    let out = operations::send_order(
-        &state,
-        &node,
-        action::WEBSOCKET_LISTENER,
-        json!({"listener": listener}),
-        order,
-    )
-    .await?;
+    let mut params = json!({"listener": listener});
+    if wait_for_registry {
+        params["wait_for_registry"] = json!(true);
+    }
+    let out =
+        operations::send_order(&state, &node, action::WEBSOCKET_LISTENER, params, order).await?;
     let version = wdb::version().await.map_err(db_err)?;
     let bridge_address = out["listener"]["bridge_address"]
         .as_str()

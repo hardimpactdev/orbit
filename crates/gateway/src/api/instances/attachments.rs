@@ -513,6 +513,12 @@ async fn websocket_add(
     super::wait_for_processes(&state, find(&id).await?.id).await?;
     let app_lock = crate::websocket_apps::lock_app(&state, &name).await;
     let admitted = crate::api::transaction(async || {
+        if crate::db::role_relocation_running("websocket", None).await? {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                "The websocket role is being relocated.",
+            ));
+        }
         let a = app(&name).await?;
         let i = find(&id).await?;
         let listener = websocket_listener(&i).await?;

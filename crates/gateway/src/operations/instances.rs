@@ -903,6 +903,7 @@ pub fn holding_kinds() -> Vec<&'static str> {
         super::power::WAKE,
         super::transfer::TRANSFER,
         super::environment::KIND,
+        super::relocate::KIND,
         crate::api::instances::setup::SETUP,
     ];
     kinds.extend(attach::kind::ALL);

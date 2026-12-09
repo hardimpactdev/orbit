@@ -53,7 +53,7 @@ pub mod kind {
 }
 
 /// Roles that install Caddy, so a node with one of them can serve Routes.
-const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "websocket", "ingress"];
+pub(super) const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "websocket", "ingress"];
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("route:list", "/routes", list);
@@ -254,9 +254,7 @@ async fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
     {
         return Err(ApiError::conflict(
             "route.executor_unavailable",
-            format!(
-                "node {node} has no active app-dev, app-prod or websocket role, so it runs no Caddy"
-            ),
+            format!("node {node} has no active Caddy role, so it runs no Caddy"),
         ));
     }
     super::require_online_at_request(state, &n, || {
@@ -266,6 +264,16 @@ async fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
         )
     })?;
     Ok(n)
+}
+
+async fn ensure_ingress_free(node: &str) -> ApiResult<()> {
+    if db::role_relocation_running("ingress", Some(node)).await? {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            "Ingress is being relocated on this Node.",
+        ));
+    }
+    Ok(())
 }
 
 fn route_key(id: i64) -> Key {
@@ -474,6 +482,7 @@ async fn create_operation(state: &AppState, body: CreateBody) -> ApiResult<db::O
     }
     serving_node(state, &new.node).await?;
     let (id, op) = super::transaction(async || {
+        ensure_ingress_free(&new.node).await?;
         if let Some(instance) = new.instance_id {
             ensure_instances_free(&[instance]).await?;
             let target = rdb::instance_target(instance)
@@ -635,6 +644,7 @@ async fn destroy_operation(
             ));
         }
         assert_detachable(&route).await?;
+        ensure_ingress_free(&route.node).await?;
         ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
         let previous = route.status.clone();
@@ -774,6 +784,7 @@ pub(crate) async fn start_update(
             .await?
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
         require_active(&route)?;
+        ensure_ingress_free(&route.node).await?;
         ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
         if rdb::domain_taken(&domain, Some(route.id)).await? {
@@ -985,6 +996,7 @@ async fn target_set(
                 ApiError::not_found(format!("instance {} not found", body.instance_id))
             })?;
         check_target(&route, &target).await?;
+        ensure_ingress_free(&route.node).await?;
         ensure_route_free(&state, route.id)?;
         let mut touched = vec![target.id];
         touched.extend(route.instance_id.filter(|&previous| previous != target.id));
@@ -1129,6 +1141,7 @@ async fn converge_node(
     let Json(body) = body?;
     serving_node(&state, &body.node).await?;
     let op = super::transaction(async || {
+        ensure_ingress_free(&body.node).await?;
         Ok(
             operations::record(&body.node, kind::CADDY_CONVERGE, json!({"node": body.node}))
                 .await?,

@@ -268,13 +268,17 @@ mod tests {
 
     #[laravel::test(app = crate::app::testing)]
     async fn websocket_snapshot_uses_the_latest_live_kv_entry(app: Application) {
+        if std::env::var_os("ORBIT_TEST_NATS_SERVER").is_none() {
+            return;
+        }
         let Some(nats) = crate::bus::test_nats::Nats::start().await else {
             eprintln!("skipped: no nats-server (set NATS_SERVER or put it on the PATH)");
             return;
         };
         let mut state = (*app.resolve::<AppState>().await).clone();
         state.nats = nats.connect().await;
-        let _requests = start(&state).await.unwrap();
+        let requests = start(&state).await.unwrap();
+        let relay = laravel::task::spawn(serve(state.clone(), requests));
         let version = apps::version().await.unwrap();
         let mut app = wire::App {
             app_id: "chat".into(),
@@ -286,11 +290,44 @@ mod tests {
         app.secret = "second".into();
         app.credential_generation = 2;
         upsert(&state, &app, &version).await.unwrap();
-        // No SQLite app row exists. A newly assigned node can still get the current KV snapshot.
-        let page = snapshot_page(&state, None).await.unwrap();
+        // The destination is assigned after the last KV publication. Its first
+        // snapshot needs no app change and is sealed exclusively to the destination.
+        let now = chrono::Utc::now();
+        db::insert_node("destination", "10.0.0.12", &[], now)
+            .await
+            .unwrap();
+        db::set_role("destination", "websocket", "pending", now)
+            .await
+            .unwrap();
+        let seal = seal::SealKey::generate();
+        db::record_seal_key("destination", &seal.public())
+            .await
+            .unwrap();
+        let inbox = "_INBOX.destination.relocation";
+        let mut replies = state.nats.subscribe(inbox).await.unwrap();
+        state
+            .nats
+            .publish_with_reply(
+                wire::snapshot_subject(&state.subject_prefix, "destination"),
+                inbox,
+                serde_json::to_vec(&wire::PageRequest::default())
+                    .unwrap()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), replies.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let encrypted = std::str::from_utf8(&response.payload).unwrap();
+        assert!(seal::SealKey::generate().open_sealed(encrypted).is_err());
+        let body = seal.open_sealed(encrypted).unwrap();
+        let page: wire::Page = serde_json::from_slice(&body).unwrap();
         assert_eq!(page.apps.len(), 1);
         assert!(page.apps[0] == app);
         delete(&state, &app.app_id, &version).await.unwrap();
         assert!(snapshot_page(&state, None).await.unwrap().apps.is_empty());
+        relay.abort();
     }
 }

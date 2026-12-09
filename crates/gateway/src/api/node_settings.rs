@@ -3,8 +3,8 @@
 //! - `PATCH /nodes/{node}` with `name`, `platform` or `wireguard_public_key`. A node's name is its agent's NATS identity
 //!   (subjects, consumer, permissions), so only a node whose agent never connected (an operator device) is renamed. The
 //!   WireGuard key is set only for an operator device: a Linux node's agent makes its own key.
-//! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `gateway` or
-//!   `websocket` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]).
+//! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `gateway`,
+//!   `websocket`, or `ingress` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]).
 //!
 //! Ported from Orbit's `UpdateNodeRequest`, `UpdateNodeAction::record`, `SetNodeWireGuardKeyRequest` and
 //! `SetNodeWireGuardKeyAction`, `RelocateNodeRoleRequest` and `NodeRoleRelocateInput::prepare`. Left out with their
@@ -628,20 +628,107 @@ async fn relocate(
                 ),
             ));
         }
+        let mut input = json!({"role": role, "from": source});
+        match role.as_str() {
+            "ingress" => {
+                if state.serving_node.as_deref() == Some(&node) {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "node.role_conflict",
+                        "The serving Gateway cannot take the ingress role.",
+                    ));
+                }
+                let route_ids = ingress_routes(&current_source, &current_target).await?;
+                input["route_ids"] = json!(route_ids);
+            }
+            "websocket" => {
+                let active = db::websockets::active_attached_instances().await?;
+                if db::websockets::binding_change_running().await?
+                    || active.iter().any(|&id| {
+                        state
+                            .locks
+                            .held_by_other(&operations::instances::instance_key(id), None)
+                    })
+                {
+                    return Err(relocation_busy());
+                }
+                if !active.is_empty() {
+                    input["instance_ids"] = json!(active);
+                }
+            }
+            _ => {}
+        }
         db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
-        Ok(
-            operations::record(&node, relocate::KIND, json!({"role": role, "from": source}))
-                .await?,
-        )
+        Ok(operations::record(&node, relocate::KIND, input).await?)
     })
     .await?;
-    let (r2, from2, to2) = (role.clone(), source.clone(), node.clone());
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = relocate::job(s, r2, from2, to2).await;
-        drop(claim);
-        res
-    });
+    let job = op.clone();
+    operations::run(&state, op.clone(), move |s| relocate::job(s, job, claim));
     Ok(accepted(op))
+}
+
+fn relocation_busy() -> ApiError {
+    ApiError::conflict(
+        "operation.target_busy",
+        "Another Operation owns this target.",
+    )
+}
+
+async fn ingress_routes(source: &db::Node, target: &db::Node) -> ApiResult<Vec<i64>> {
+    if db::routes::operation_running(&source.name, &target.name).await? {
+        return Err(relocation_busy());
+    }
+    if db::routes::serves_public_route(&target.name).await? {
+        return Err(ApiError::validation(
+            "role",
+            "The ingress destination cannot serve a public Route or run its target Instance.",
+        ));
+    }
+    let mut moving = Vec::new();
+    let mut staying = false;
+    for route in db::routes::on_node(&source.name).await? {
+        if route.status == "active" && route.publication == "public" {
+            if route.instance_id.is_some()
+                || !route.upstream.as_deref().is_some_and(remote_upstream)
+            {
+                return Err(ApiError::validation(
+                    "role",
+                    "An ingress Route must proxy to an upstream reachable from the destination Node.",
+                ));
+            }
+            moving.push(route.id);
+        } else {
+            staying = true;
+        }
+    }
+    if staying
+        && !source.roles.iter().any(|r| {
+            r.status == "active"
+                && crate::api::routes::CADDY_ROLES.contains(&r.role.as_str())
+                && r.role != "ingress"
+        })
+    {
+        return Err(ApiError::conflict(
+            "node.has_routes",
+            "The source needs another active Caddy role to keep serving its other Routes.",
+        ));
+    }
+    Ok(moving)
+}
+
+fn remote_upstream(upstream: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(upstream) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    if let Ok(ip) = ip {
+        let ip = ip.to_canonical();
+        return !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast();
+    }
+    host != "localhost" && !host.ends_with(".localhost")
 }
 
 #[cfg(test)]

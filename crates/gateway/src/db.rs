@@ -571,6 +571,19 @@ pub async fn fail_removing_roles(node: &str, roles: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a running relocation of `role` controls `node`, or any node when `node` is absent.
+pub async fn role_relocation_running(role: &str, node: Option<&str>) -> Result<bool> {
+    Ok(sql("SELECT EXISTS (
+        SELECT 1 FROM operations WHERE status = 'running' AND kind = 'node.role_relocate'
+          AND json_extract(params, '$.role') = ?1
+          AND (?2 IS NULL OR node = ?2 OR json_extract(params, '$.from') = ?2))")?
+    .bind(role)
+    .bind(node)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
 /// Marks a role whose removal failed after the agent may have changed the host as `failed` and
 /// drops its routing record (`websocket_nodes` for `websocket`) in one transaction (ported from
 /// Orbit's `NodeRoleRemovalProjection`).

@@ -220,6 +220,7 @@ async fn watch_registry(
     config: &Config,
     seal: &SealKey,
     enabled: watch::Receiver<bool>,
+    ready: &watch::Sender<bool>,
 ) -> anyhow::Result<()> {
     let (connection, reconnect) = watch::channel((0_u64, false));
     // This connection is opened at role activation, so its auth callout sees the new role.
@@ -245,7 +246,7 @@ async fn watch_registry(
         seal,
         Path::new(&dir),
         reconnect,
-        &enabled,
+        (&enabled, ready),
     )
     .await
 }
@@ -257,7 +258,7 @@ async fn watch_connection(
     seal: &SealKey,
     dir: &Path,
     mut reconnect: watch::Receiver<(u64, bool)>,
-    enabled: &watch::Receiver<bool>,
+    (enabled, ready): (&watch::Receiver<bool>, &watch::Sender<bool>),
 ) -> anyhow::Result<()> {
     let topic = wire::snapshot_subject(subject_prefix, node);
     let prefix = wire::subject(subject_prefix, "");
@@ -270,6 +271,7 @@ async fn watch_connection(
             let mut registry = snapshot(client, &topic, seal).await?;
             if !reconnect.has_changed()? {
                 registry.write_if_enabled(dir, enabled)?;
+                ready.send_replace(true);
             }
             loop {
                 let Some(msg) = changes.next().await else {
@@ -295,6 +297,7 @@ async fn watch_connection(
             res = changed.changed() => { res?; }
             res = connected => { return res; }
         }
+        ready.send_replace(false);
         let role = enabled.borrow();
         if *role {
             Registry::withdraw(dir)?;
@@ -312,12 +315,20 @@ pub(crate) fn withdraw(settings: &crate::executor::roles::Settings) -> anyhow::R
 }
 
 /// Keeps the Reverb registry current whenever this node serves the websocket role.
-pub(crate) async fn run(config: Config, seal: Arc<SealKey>, enabled: watch::Receiver<bool>) {
+pub(crate) async fn run(
+    config: Config,
+    seal: Arc<SealKey>,
+    enabled: watch::Receiver<bool>,
+    ready: watch::Sender<bool>,
+) {
     run_enabled(enabled, |enabled| {
         let config = &config;
         let seal = &seal;
+        let ready = &ready;
         async move {
-            let result = watch_registry(config, seal, enabled.clone()).await;
+            // Canceling the observer (role removal) also clears readiness.
+            let _reset = ResetReady(ready);
+            let result = watch_registry(config, seal, enabled.clone(), ready).await;
             let role = enabled.borrow();
             if *role {
                 withdraw(&config.roles)?;
@@ -326,6 +337,14 @@ pub(crate) async fn run(config: Config, seal: Arc<SealKey>, enabled: watch::Rece
         }
     })
     .await;
+}
+
+struct ResetReady<'a>(&'a watch::Sender<bool>);
+
+impl Drop for ResetReady<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 async fn run_enabled<F>(
@@ -552,16 +571,31 @@ mod tests {
         };
         let test_client = client.clone();
         let (_enabled, enable) = watch::channel(true);
+        let (ready, mut readiness) = watch::channel(false);
         let watcher = tokio::spawn(async move {
             run_enabled(enable, |enabled| {
                 let (client, seal, dir) = (&test_client, &seal, &dir);
                 let reconnect = reconnect.clone();
+                let ready = &ready;
                 async move {
-                    watch_connection(client, "orbit", "ws", seal, dir, reconnect, &enabled).await
+                    watch_connection(
+                        client,
+                        "orbit",
+                        "ws",
+                        seal,
+                        dir,
+                        reconnect,
+                        (&enabled, ready),
+                    )
+                    .await
                 }
             })
             .await;
         });
+        tokio::time::timeout(Duration::from_secs(5), readiness.wait_for(|ready| *ready))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(wait_write("test-epoch", 1).await["apps"][0]["key"], "first");
         revision.store(2, std::sync::atomic::Ordering::SeqCst);
         client.force_reconnect().await.unwrap();
@@ -569,7 +603,12 @@ mod tests {
             wait_write("disconnected", 1).await["apps"],
             serde_json::json!([])
         );
+        assert!(!*readiness.borrow());
         release_replay.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), readiness.wait_for(|ready| *ready))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             wait_write("test-epoch", 2).await["apps"][0]["key"],
             "reconnected"

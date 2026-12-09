@@ -11557,7 +11557,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `gateway` or `websocket` from its node to `{node}` with one active holder throughout.",
+        "description": "Moves `gateway`, `websocket`, or `ingress` to `{node}`. Orbit prepares and activates the destination before retiring the source. Ingress waits for public HTTPS to reach the destination.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -11570,7 +11570,8 @@
               "type": "string",
               "enum": [
                 "gateway",
-                "websocket"
+                "websocket",
+                "ingress"
               ]
             }
           },
@@ -11591,7 +11592,7 @@
                 "properties": {
                   "force": {
                     "type": "boolean",
-                    "description": "Must be true: consent to the move."
+                    "description": "Must be true to consent to the move."
                   },
                   "from": {
                     "type": "string",
@@ -11620,7 +11621,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`), another node lifecycle, role or converge Operation holds either node (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`).",
+            "description": "`{node}` already has the role (`role.exists`), another Operation holds either node or changes the Routes or attachments involved (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave other source Routes without Caddy (`node.has_routes`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -11630,7 +11631,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`: unknown, non-relocatable, or protected `vpn` role, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
+            "description": "Validation failed (`validation.failed`: unknown, non-relocatable, or protected `vpn` role, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, or an ineligible ingress Route or destination), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {

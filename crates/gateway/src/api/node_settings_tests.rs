@@ -929,3 +929,330 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
     }));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn relocation_app<const FAIL_LISTENER: bool, const FAIL_WITHDRAWAL: bool>() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+            orbit_proto::action::WEBSOCKET_LISTENER if FAIL_LISTENER => {
+                Err("the registry did not reach Reverb".into())
+            }
+            orbit_proto::action::ROUTE_CADDY_CHANGE
+                if FAIL_WITHDRAWAL && params["sites"] == json!([]) =>
+            {
+                Err("Caddy refused the withdrawal".into())
+            }
+            _ => Ok(json!({})),
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+async fn relocation_node(agent: &crate::bus::fake::Agent, name: &str, host: &str, role: &str) {
+    let now = Utc::now();
+    db::insert_node(name, host, &[], now).await.unwrap();
+    db::record_seal_key(name, &agent.seal_key(name))
+        .await
+        .unwrap();
+    crate::presence::test_heartbeat(name, now).await.unwrap();
+    if !role.is_empty() {
+        db::set_role(name, role, "active", now).await.unwrap();
+    }
+}
+
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn websocket_relocate_waits_for_registry_and_rebinds_before_source_removal(app: Application) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.0.0.10", "websocket").await;
+    relocation_node(agent, "target", "10.0.0.11", "").await;
+    relocation_node(agent, "apps", "10.0.0.12", "app-dev").await;
+    let instance = crate::api::instances::tests::instance_on(
+        "apps",
+        "shop",
+        "laravel-app",
+        db::instances::status::ACTIVE,
+    )
+    .await;
+    let wdb = db::websockets::version().await.unwrap();
+    db::websockets::record_node(&db::websockets::NodeRecord {
+        node: "source".into(),
+        epoch: wdb.epoch,
+        revision: wdb.revision,
+        address: "10.0.0.10".into(),
+        bridge_address: None,
+        applied_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    db::websockets::create("chat", "chat", "key", "secret", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let chat = db::websockets::get("chat").await.unwrap().unwrap();
+    db::websockets::set_target(instance, chat.id, Utc::now())
+        .await
+        .unwrap();
+
+    agent.hold_kind(action::WEBSOCKET_LISTENER);
+    let (status, reply) = relocate(&state, "target", "websocket", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(
+        db::get_role("source", "websocket")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert_eq!(
+        db::get_role("target", "websocket")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    let runs = agent.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].params["wait_for_registry"], true);
+    assert_eq!(runs[1].params["listener"]["address"], "10.0.0.11");
+
+    state.bus.release_held();
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let runs = agent.runs();
+    assert_eq!(runs[2].kind, action::INSTANCE_CONNECTION_ENVIRONMENT);
+    assert_eq!(runs[2].params["access"]["hosts"][0]["address"], "10.0.0.11");
+    assert_eq!(runs[3].kind, action::ROLE_REMOVE);
+    assert_eq!(runs[3].node, "source");
+    assert!(
+        db::websockets::node_record("source")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(db::get_role("source", "websocket").await.unwrap().is_none());
+}
+
+#[laravel::test(app = relocation_app::<true, false>)]
+async fn failed_target_listener_keeps_source_active_and_rolls_back_target(app: Application) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.0.0.10", "websocket").await;
+    relocation_node(agent, "target", "10.0.0.11", "").await;
+    let (status, reply) = relocate(&state, "target", "websocket", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        db::get_role("source", "websocket")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert_eq!(
+        db::get_role("target", "websocket")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert!(
+        db::websockets::node_record("target")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let runs = agent.runs();
+    assert_eq!(
+        runs.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(),
+        [
+            action::ROLE_ADD,
+            action::WEBSOCKET_LISTENER,
+            action::ROLE_REMOVE
+        ]
+    );
+    assert!(runs.iter().all(|r| r.node == "target"), "{runs:?}");
+}
+
+async fn ingress_site(node: &str, domain: &str, publication: &str) -> i64 {
+    let now = Utc::now();
+    let id = db::routes::insert(
+        &db::routes::NewRoute {
+            domain: domain.into(),
+            node: node.into(),
+            publication: publication.into(),
+            upstream: Some("http://10.0.0.20:8080".into()),
+            instance_id: None,
+            web_root: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::routes::set_status(id, "active", now).await.unwrap();
+    id
+}
+
+#[laravel::test(app = relocation_app::<false, true>)]
+async fn ingress_withdrawal_failure_leaves_source_active_and_public_route_on_target(
+    app: Application,
+) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.0.0.10", "ingress").await;
+    relocation_node(agent, "target", "10.0.0.11", "websocket").await;
+    let moving = ingress_site("source", "shop.example.test", "public").await;
+    let staying = ingress_site("target", "local.orbit", "private").await;
+    let (status, reply) = relocate(&state, "target", "ingress", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        db::get_role("source", "ingress")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert_eq!(
+        db::get_role("target", "ingress")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    for id in [moving, staying] {
+        assert_eq!(db::routes::get(id).await.unwrap().unwrap().node, "target");
+    }
+    let runs = agent.runs();
+    assert_eq!(runs[1].kind, action::ROUTE_CADDY_CHANGE);
+    assert_eq!(runs[1].node, "target");
+    assert_eq!(
+        runs[1].params["sites"],
+        json!([{
+            "id": moving, "domain": "shop.example.test", "publication": "public",
+            "upstream": "http://10.0.0.20:8080",
+        }])
+    );
+    assert_eq!(runs[2].node, "source");
+    assert_eq!(runs[2].params["remove"], json!([moving]));
+    assert_eq!(runs.len(), 3);
+}
+
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn ingress_resume_retakes_both_nodes_and_withdraws_only_the_cutover_routes(app: Application) {
+    use crate::locks::{Key, ResourceKind};
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.0.0.10", "ingress").await;
+    relocation_node(agent, "target", "10.0.0.11", "ingress").await;
+    db::set_role("source", "websocket", "active", Utc::now())
+        .await
+        .unwrap();
+    let moving = ingress_site("target", "shop.example.test", "public").await;
+    let staying = ingress_site("source", "local.orbit", "private").await;
+    let op = crate::operations::record(
+        "target",
+        crate::operations::relocate::KIND,
+        json!({"role": "ingress", "from": "source", "route_ids": [moving]}),
+    )
+    .await
+    .unwrap();
+    db::put_operation_step(
+        op.id,
+        "cutover",
+        &json!({"role": "ingress", "from": "source", "to": "target"}),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    agent.hold_kind(action::ROUTE_CADDY_CHANGE);
+    crate::operations::resume(&state).await.unwrap();
+    agent.wait_for_held_receipt().await;
+    for node in ["source", "target"] {
+        assert!(state.locks.held(&Key::new(ResourceKind::Node, node)));
+        let (status, refusal) = call(
+            &state,
+            Method::POST,
+            "/api/v1/routes/converge",
+            Some(json!({"node": node})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+        assert_eq!(refusal["error"]["code"], "operation.target_busy");
+    }
+    let runs = agent.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].node, "source");
+    assert_eq!(runs[0].params["remove"], json!([moving]));
+    state.bus.release_held();
+    let done = finished(&state, &op.id.to_string()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        db::routes::get(staying).await.unwrap().unwrap().node,
+        "source"
+    );
+    assert!(db::get_role("source", "ingress").await.unwrap().is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn ingress_relocate_refuses_a_destination_serving_a_public_route(app: Application) {
+    let state = state(&app).await;
+    node("source", &["ingress"]).await;
+    node("target", &["app-prod"]).await;
+    ingress_site("target", "shop.example.test", "public").await;
+    let (status, reply) = relocate(&state, "target", "ingress", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"]["code"], "validation.failed");
+    assert!(db::get_role("target", "ingress").await.unwrap().is_none());
+}
+
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn gateway_role_relocate_activates_destination_before_retiring_source(app: Application) {
+    use orbit_proto::action;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.0.0.10", "gateway").await;
+    relocation_node(agent, "target", "10.0.0.11", "").await;
+    agent.hold_kind(action::ROLE_REMOVE);
+    let (status, reply) = relocate(&state, "target", "gateway", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(
+        db::get_role("target", "gateway")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active",
+    );
+    let runs = agent.runs();
+    assert_eq!(runs[0].node, "target");
+    assert_eq!(runs[0].kind, action::ROLE_ADD);
+    assert_eq!(runs[1].node, "source");
+    assert_eq!(runs[1].params["purge"], false);
+    state.bus.release_held();
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(db::get_role("source", "gateway").await.unwrap().is_none());
+}

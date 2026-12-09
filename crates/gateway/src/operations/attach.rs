@@ -384,6 +384,49 @@ impl Change {
     }
 }
 
+/// Retargets an attached Instance's network access without rewriting its app credentials.
+pub(super) async fn rebind_websocket(
+    state: &AppState,
+    i: &Instance,
+    listener: Option<&wdb::NodeRecord>,
+    step: &str,
+) -> JobResult {
+    require_online(state, &i.node).await?;
+    let prefixes = ddb::targets(i.id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|t| t.prefix)
+        .collect::<Vec<_>>();
+    let application = super::instances::application_of(i.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("Instance {} has no Project", i.id))?;
+    let change = Change {
+        instance_id: i.id,
+        node: i.node.clone(),
+        production: i.is_production(),
+        application,
+        set: Map::new(),
+        forget: Vec::new(),
+        access: access(
+            &i.node,
+            &prefixes,
+            &i.environment,
+            listener,
+            &state.domain_suffix,
+        ),
+    };
+    send_step(
+        state,
+        &i.node,
+        action::INSTANCE_CONNECTION_ENVIRONMENT,
+        step,
+        change.params(&i.environment),
+    )
+    .await
+}
+
 /// Runs the change on the node, then records it with `record` and stores the keys in one transaction. Answers the node's
 /// report (key names only) under `node` and `summary` beside it.
 pub async fn run<R>(

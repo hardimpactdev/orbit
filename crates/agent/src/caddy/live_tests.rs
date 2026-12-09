@@ -1022,3 +1022,73 @@ fn which(name: &str) -> Result<PathBuf, ()> {
         .find(|p| p.is_file())
         .ok_or(())
 }
+
+#[tokio::test]
+async fn relocation_replay_preserves_other_sites_and_drops_the_old_listener() {
+    if std::env::var_os("ORBIT_TEST_CADDY").is_none() {
+        return;
+    }
+    let live = Live::start().await.expect("opt-in Caddy binary");
+    let port = backend("still serving").await;
+    let staying = custom(1, "stays.orbit", port);
+    let moving = custom(2, "moves.orbit", port);
+    live.caddy
+        .reconcile(vec![staying.clone(), moving], &[])
+        .await
+        .unwrap();
+    live.caddy
+        .set_listener(Some(Listener {
+            hostname: "reverb.orbit".into(),
+            binds: vec![std::net::Ipv4Addr::LOCALHOST],
+            port: free_port(),
+            upstream: port,
+        }))
+        .await
+        .unwrap();
+
+    live.caddy.change_sites(vec![], &[2], None).await.unwrap();
+    // A fresh cache reads persisted state, just as a restarted agent does.
+    let resumed = Caddy::new(
+        live.caddy.admin().socket(),
+        live.caddy.base(),
+        live.path().join("agent/caddy.json"),
+    );
+    resumed.change_sites(vec![], &[2], None).await.unwrap();
+    resumed.set_listener(None).await.unwrap();
+
+    let sites = resumed.hold().await.unwrap().state().sites.clone();
+    assert_eq!(sites, std::collections::BTreeMap::from([(1, staying)]));
+    let servers: Value = resumed.admin().get("apps/http/servers").await.unwrap();
+    assert!(servers.get(build::WEBSOCKET).is_none());
+    serves(live.http, "stays.orbit", 200, "still serving").await;
+}
+
+#[tokio::test]
+async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("admin.sock");
+    let path = dir.path().join("state.json");
+    let caddy = Caddy::new(
+        &socket,
+        Base {
+            admin_socket: socket.display().to_string(),
+            storage: dir.path().join("storage").display().to_string(),
+            http_port: 80,
+            https_port: 443,
+            production: dir.path().join("releases").display().to_string(),
+            authority: None,
+        },
+        &path,
+    );
+    let mut before = State::default();
+    before.websocket.listener = Some(Listener {
+        hostname: "reverb.orbit".into(),
+        binds: vec![std::net::Ipv4Addr::LOCALHOST],
+        port: 8443,
+        upstream: 8790,
+    });
+    before.write(&path).unwrap();
+
+    assert!(caddy.set_listener(None).await.is_err());
+    assert_eq!(State::read(&path).unwrap(), before);
+}

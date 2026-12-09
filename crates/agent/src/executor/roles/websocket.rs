@@ -80,7 +80,6 @@ pub fn install(s: &Settings) -> Vec<Step> {
 
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
-        Step::Caddy(caddy::Change::RemoveWebsocket(caddy::Target::of(s))),
         Step::RemoveReverb(name(s)),
         Step::Remove {
             path: boot_cleanup(s),

@@ -149,8 +149,7 @@ impl Change {
         vec![t.admin_socket.clone(), t.state.clone()]
     }
 
-    /// Carries the change out; `changed` are the paths this run changed. A change that removes something while Caddy
-    /// does not run only updates the state: the next load serves it.
+    /// Carries the change out; `changed` are the paths this run changed.
     pub(super) fn apply(&self, changed: &HashSet<String>) -> Result<bool, String> {
         caddy::block_on(async {
             match self {

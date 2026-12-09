@@ -140,6 +140,9 @@ impl Caddy {
                 ));
             }
         }
+        state
+            .ingress_checks
+            .retain(|id, _| state.sites.contains_key(id));
         if let Some(twice) = duplicate_domain(&state) {
             return Err(format!("route.input_invalid: domain {twice} is sent twice"));
         }
@@ -150,6 +153,41 @@ impl Caddy {
             .map(|(id, _)| *id)
             .collect();
         held.commit(state, &touched).await
+    }
+
+    /// Applies changes to named sites and preserves the rest of the node's configuration.
+    pub async fn change_sites(
+        &self,
+        sites: Vec<Site>,
+        remove: &[i64],
+        check: Option<uuid::Uuid>,
+    ) -> Result<Applied, String> {
+        let mut held = self.hold().await?;
+        let mut next = held.state().clone();
+        for id in remove {
+            next.sites.remove(id);
+            next.ingress_checks.remove(id);
+        }
+        let mut touched = remove.to_vec();
+        for site in sites {
+            site.check()?;
+            if touched.contains(&site.id) {
+                return Err("route.input_invalid: a site is changed twice".into());
+            }
+            touched.push(site.id);
+            if let Some(check) = check {
+                next.ingress_checks.insert(site.id, check);
+            } else {
+                next.ingress_checks.remove(&site.id);
+            }
+            next.sites.insert(site.id, site);
+        }
+        if let Some(domain) = duplicate_domain(&next) {
+            return Err(format!(
+                "route.input_invalid: domain {domain} is sent twice"
+            ));
+        }
+        held.commit(next, &touched).await
     }
 
     /// The live release of production Instance `instance_id`.
@@ -204,10 +242,6 @@ impl Caddy {
         let mut held = self.hold().await?;
         let mut state = held.state().clone();
         state.websocket.listener = listener;
-        if state.websocket.listener.is_none() && !self.admin.socket().exists() {
-            held.stage(state)?;
-            return Ok(Applied::Unchanged);
-        }
         held.commit(state, &[]).await
     }
 }
@@ -314,20 +348,6 @@ impl Held<'_> {
                 Err(error.to_string())
             }
         }
-    }
-
-    /// Saves `next` without telling Caddy, which does not run: the next load serves it.
-    pub fn stage(&mut self, next: State) -> Result<(), String> {
-        let base = self.caddy.base();
-        remove_files(
-            &build::upstream_files(&base, self.state()),
-            &build::upstream_files(&base, &next),
-        )?;
-        write_files(&build::upstream_files(&base, &next))?;
-        next.write(&self.caddy.state_path)?;
-        self.guard.state = Some(next);
-        self.guard.applied = None;
-        Ok(())
     }
 
     /// Forgets the state once Caddy is gone.

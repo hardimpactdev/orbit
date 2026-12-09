@@ -64,6 +64,8 @@ pub struct Context {
     pub subject_prefix: String,
     /// Enables the registry subscription after the websocket listener comes up.
     pub websocket_enabled: tokio::sync::watch::Sender<bool>,
+    /// Whether the registry observer has installed a fresh snapshot for Reverb.
+    pub websocket_ready: tokio::sync::watch::Receiver<bool>,
     /// Wakes delivery when a Schedule run reaches the durable queue.
     pub schedule_runs_queued: std::sync::Arc<tokio::sync::Notify>,
     /// The node's live log streams.
@@ -88,6 +90,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::ROUTE_CADDY_CONVERGE => {
             route::converge(ctx, &req.params).map_err(ActionError::from)
         }
+        action::ROUTE_CADDY_CHANGE => route::change(ctx, &req.params).map_err(ActionError::from),
         action::DATABASE_SERVER_CREATE => {
             database::server_create(ctx, &req.params).map_err(ActionError::from)
         }
@@ -266,6 +269,7 @@ pub(crate) mod tests {
             },
             nats: None,
             websocket_enabled: tokio::sync::watch::Sender::new(false),
+            websocket_ready: tokio::sync::watch::channel(false).1,
             subject_prefix: "orbit".into(),
             schedule_runs_queued: Default::default(),
             logs: logs::Hub::detached(),

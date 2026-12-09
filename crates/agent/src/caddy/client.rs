@@ -8,7 +8,7 @@
 //! connection. Every admin request the agent sends is idempotent (a whole configuration, a whole object, a read), so a
 //! request Caddy did handle and then lost the answer of is also safe to send again.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use http_body_util::{BodyExt as _, Full};
@@ -69,7 +69,8 @@ impl Admin {
         }
     }
 
-    pub fn socket(&self) -> &Path {
+    #[cfg(test)]
+    pub fn socket(&self) -> &std::path::Path {
         &self.socket
     }
 

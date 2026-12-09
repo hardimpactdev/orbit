@@ -117,6 +117,42 @@ pub async fn on_node(node: &str) -> Result<Vec<Route>> {
     sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE node = ?1 ORDER BY domain")?.bind(node).select().await?.iter().map(row).collect()
 }
 
+/// A Route operation changing either node's publication.
+pub async fn operation_running(from: &str, to: &str) -> Result<bool> {
+    Ok(sql(
+        "SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
+        AND kind LIKE 'route.%' AND node IN (?1, ?2))",
+    )?
+    .bind(from)
+    .bind(to)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
+/// Whether a Node serves a public Route or runs the Instance it targets.
+pub async fn serves_public_route(node: &str) -> Result<bool> {
+    Ok(sql("SELECT EXISTS (
+        SELECT 1 FROM routes r LEFT JOIN instances i ON i.id = r.instance_id
+        WHERE r.publication = 'public' AND r.status IN ('pending', 'active')
+          AND (r.node = ?1 OR i.node = ?1))")?
+    .bind(node)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
+/// Transfers publication ownership once the destination Caddy serves the Route.
+pub async fn move_to(id: i64, node: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE routes SET node = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(node)
+        .bind(ts(now))
+        .update()
+        .await?;
+    realtime::updated(Record::Route(id)).await
+}
+
 pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE routes SET status = ?2, updated_at = ?3 WHERE id = ?1")?
         .bind(id)

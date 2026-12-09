@@ -517,6 +517,12 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
         .filter(|part| !remaining.iter().any(|r| parts(r).contains(part)))
         .collect();
     let mut steps: Vec<Step> = going.iter().filter_map(|p| refusal(*p, s)).collect();
+    if role == "websocket" && !going.contains(&Part::Caddy) {
+        // Caddy stays for other roles. Withdraw its live listener before stopping Reverb.
+        steps.push(Step::Caddy(caddy::Change::RemoveWebsocket(
+            caddy::Target::of(s),
+        )));
+    }
     steps.extend(match role {
         "database" => database::uninstall(s, purge),
         "websocket" => websocket::uninstall(s),

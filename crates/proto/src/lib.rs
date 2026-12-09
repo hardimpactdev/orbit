@@ -291,6 +291,9 @@ pub mod database_limits {
     pub const IMPORT_LOAD: Duration = Duration::from_secs(3600);
 }
 
+/// How long a staged ingress publication waits for public HTTPS to reach the destination.
+pub const INGRESS_CUTOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 pub mod action {
     /// Answers with the hostname and uptimes.
     pub const PING: &str = "ping";
@@ -317,6 +320,7 @@ pub mod action {
     /// Instance's swapped upstream and each production Instance's live release. A development Route goes whole to the
     /// container's FrankenPHP, which proxies `/__orbit/vite` to the dev server itself.
     pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
+    pub const ROUTE_CADDY_CHANGE: &str = "route.caddy_change";
     /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
     /// Params `{"driver", "slug", ...}`. Creates a database and its owner (SQL) or ACL user (Valkey).

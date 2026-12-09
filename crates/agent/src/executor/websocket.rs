@@ -51,6 +51,11 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
 pub fn listener(ctx: &Context, params: &Value) -> Result<Value, String> {
     let listener: Listener = serde_json::from_value(params["listener"].clone())
         .map_err(|err| format!("params.listener: {err}"))?;
+    let wait_for_registry = match params.get("wait_for_registry") {
+        None => false,
+        Some(Value::Bool(wait)) => *wait,
+        Some(_) => return Err("params.wait_for_registry must be a boolean".into()),
+    };
     let _lock = super::role::lock(&ctx.roles)?;
     let result = converge_listener(ctx, &listener)?;
     ctx.websocket_enabled.send_if_modified(|enabled| {
@@ -58,6 +63,20 @@ pub fn listener(ctx: &Context, params: &Value) -> Result<Value, String> {
         *enabled = true;
         changed
     });
+    if wait_for_registry {
+        let runtime = ctx
+            .nats
+            .as_ref()
+            .ok_or("websocket registry requires NATS")?;
+        let mut ready = ctx.websocket_ready.clone();
+        runtime.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), ready.wait_for(|ready| *ready))
+                .await
+                .map_err(|_| "websocket registry did not reach Reverb")?
+                .map_err(|_| "websocket registry observer stopped")?;
+            Ok::<(), &str>(())
+        })?;
+    }
     Ok(json!({"listener": result}))
 }
 

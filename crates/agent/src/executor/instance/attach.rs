@@ -158,7 +158,8 @@ pub fn connection_environment(
     };
     let container =
         incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
-    if container.status != "Running" {
+    let access_only = p.environment.set.is_empty() && p.environment.remove.is_empty();
+    if !access_only && container.status != "Running" {
         return Err(orbit_proto::ActionError::coded(
             "process.target_inactive",
             format_args!("container {name} is not running"),
@@ -166,6 +167,15 @@ pub fn connection_environment(
     }
 
     let reached = converge(s, p.instance_id, &project, &name, &p.access)?;
+
+    if access_only {
+        return Ok(json!({
+            "environment": {"status": "unchanged"},
+            "access": {"changed": reached.changed(), "acl": reached.acl, "hosts": reached.hosts,
+                "endpoints": p.access.endpoints.len()},
+            "restarted": [],
+        }));
+    }
 
     let (changed, report) = edit_env(
         &project,

@@ -2,56 +2,50 @@
 title: "node:role:relocate"
 sidebarTitle: "node:role:relocate"
 openapi: "/openapi.json POST /api/v1/nodes/{node}/roles/{role}/relocate"
-description: "Move the gateway or websocket role to another node, with one active holder throughout."
+description: "Move a gateway, websocket, or ingress role to another Node."
 ---
 
-Move a role from the node that holds it to `{node}`. The role stays active on its current node until the new node has it, so it always has an active holder.
+Move a role to another Node. Orbit activates the destination before it retires the source.
 
 ```bash
 curl -s -H 'Content-Type: application/json' \
-  -d '{"force":true,"from":"ws-1"}' $GATEWAY/api/v1/nodes/ws-2/roles/websocket/relocate
+  -d '{"force":true,"from":"ws-1"}' "$GATEWAY/api/v1/nodes/ws-2/roles/websocket/relocate"
 ```
 
-## Behavior
+The MCP tool is `node-role-relocate`. Set `force` to `true`. Give the source Node in `from` when several Nodes hold the role. The source must have the role active. Both Nodes must run managed Linux agents and be online to begin the move.
 
-- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.role_relocate` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
-- **Roles**: `gateway` and `websocket` relocate. Unknown roles, other roles (`ingress` included), and protected roles (`vpn`, which is protected from generic mutation — `"Role [vpn] is protected from generic mutation."`) answer `422` (`validation.failed`, `"The request data is invalid."` with per-field messages in `error.details`).
-- **Role conflicts**: If `{node}` already holds a conflicting role in any recorded status (`active`, `pending`, `removing`, or `failed`), admission refuses with `422` (`node.role_conflict`, `"Role [<role>] conflicts with assigned role [<other>]."`): `gateway` conflicts with `app-dev`, `app-prod`, `database`, and `ingress` (`websocket` may share a node with any role). Re-checked inside the claim transaction.
-- **Linux nodes only**: Both the source and target nodes must run Linux (`macos` and `ipados` operator devices answer `422` `operation.kind_unavailable`, `"Role relocation requires two managed Linux Nodes."`).
-- **Consent**: `force: true` is required (`422` `validation.failed` otherwise).
-- **Source**: `from` names the node the role leaves. Without it, the role's only holder is the source; when several nodes hold the role, `from` is required. The source must hold the role as `active` (`422` `validation.failed`, `error.details.role`: `"Role [<role>] cannot relocate from status [<status>]."`, re-checked inside the claim transaction) and differ from `{node}`, which must not already hold the role (`409` `role.exists`).
-- **Per-node claim**: Claims both nodes atomically (`409` `operation.target_busy`, `"Another Operation owns this target."`, when another node lifecycle, role, or converge Operation holds either node in memory or in SQLite).
-- **Steps**: The Operation `node.role_relocate` (`input: {"role", "from"}`) holds both nodes, then sends sealed NATS JetStream orders (`orbit.agent.<node>.orders`, step-keyed order IDs `<operation>.<kind>.<step>`) and waits for their journaled receipts (`orbit.agent.<node>.receipts`):
-  1. Adds the role on `{node}` (`role.add`, order ID `<operation>.role.add.0`), which becomes `active`.
-  2. For `websocket`, configures the target’s Instance listener (`websocket.listener`, order ID `<operation>.websocket.listener.role-websocket`). The target agent fetches the registry when it connects.
-  3. Removes the role from the source (`role.remove`, order ID `<operation>.role.remove.0`, without purging data).
-- **Failure**: When any step before source removal fails (including validation failure on `{node}`), the source keeps the role `active` and keeps serving. When source removal fails, both nodes hold the role and the source's role returns to `active`; remove it with [`node:role:remove`](/api/node/role-remove).
-- **What moves**: For `gateway`, the role marker only (the Gateway process, its database, and NATS move with a Gateway release).
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
+| Role | What Orbit moves |
+| --- | --- |
+| `gateway` | The role assignment. The running Gateway, its database, and NATS stay on their hosts. |
+| `websocket` | The Reverb listener. Orbit loads the app registry on the destination and updates the attached Instances that use the source before withdrawing its listener. |
+| `ingress` | Active public proxy Routes. The destination uses its own Caddy ports and bind addresses. |
 
-## Flow
+## Move ingress
+
+Use a destination that serves no public Route and runs no Instance targeted by a public Route. Each public Route on the source must proxy to an upstream the destination can reach. If the source keeps other Routes, it needs another active Caddy role.
+
+Start the Operation, then update your public DNS or load balancer to send HTTPS to the destination while both Nodes can serve. Orbit waits up to 10 minutes for each public hostname to answer from the destination before it transfers Route ownership and withdraws those Routes from the source. Orbit leaves your public DNS and load balancer settings under your control.
+
+## Track the Operation
+
+Use [`operation:show`](/api/operation/show) with the returned ID. Wait for `poll_after_seconds` between requests. Orbit holds both Nodes through the handoff and resumes an unfinished relocation after a Gateway restart.
+
+If preparation fails, the source stays active and Orbit marks the destination role failed. If source retirement fails after the handoff, the destination continues serving. Check the Operation error before removing the source role.
+
+Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the same request and get the same Operation.
 
 <div className="flow-at" data-chart="node/role-relocate"></div>
 
-<Accordion title="Changes from Orbit">
-- Copied from Orbit's `node:role:relocate` flow and adapted for `HTTP / MCP` (no CLI prompts or `--json`; accepts the `Idempotency-Key` header), NATS JetStream whole-action orders with `<operation>.<kind>.<step>` order IDs and journaled receipts (`role.add`, `websocket.listener`, `role.remove`, replacing Swamp runs, Ansible phases, and run-folder cleanup).
-- `gateway` and `websocket` relocate; dropped `ingress` (Orbit runs its own Caddy on every node and adopts none), `swamp` (`node.role_relocate_swamp_held`) and `metrics` (extension role and `follow_up` reconcile). `from` is a node name and is required when several nodes hold the role.
-- Still being built (kept in the flow chart): role certificate publication (`websocket`/`gateway`), opening/closing `websocket`/`gateway` role firewall ports, and private DNS switching + grace wait.
-</Accordion>
-
 ## Error codes
-
-### HTTP admission errors
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
-| `404` | `not_found` | No node has the name in the path or in `from`. |
-| `409` | `role.exists` | `{node}` already holds the role. |
-| `409` | `operation.target_busy` | Another node lifecycle, role or converge Operation holds either node (`"Another Operation owns this target."`). |
-| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.role_relocate` request. |
-| `422` | `node.role_conflict` | `{node}` already holds a conflicting role in any recorded status (`"Role [<role>] conflicts with assigned role [<other>]."`). |
-| `422` | `operation.kind_unavailable` | Either the source or `{node}` is not a managed Linux node (`"Role relocation requires two managed Linux Nodes."`). |
-| `422` | `validation.failed` | `"The request data is invalid."` — unknown, non-relocatable, or protected role (`vpn`: `"Role [vpn] is protected from generic mutation."`), `force` not true, an unknown field, a source that does not hold the role, is `{node}`, or does not hold it as `active` (`"Role [<role>] cannot relocate from status [<status>]."`), several holders without `from`, or an invalid `Idempotency-Key` (per-field messages in `error.details`). |
-| `500` | `internal` | Internal database error. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | The peer, origin, or access grant does not allow the request. |
+| `404` | `not_found` | The source or destination Node does not exist. |
+| `409` | `role.exists` | The destination already holds the role. |
+| `409` | `operation.target_busy` | Another Operation holds a Node or changes the Routes or attachments involved. |
+| `409` | `operation.idempotency_conflict` | The idempotency key belongs to a different request. |
+| `409` | `node.has_routes` | The source has other Routes that need an active Caddy role. |
+| `422` | `node.role_conflict` | The destination already has a conflicting role or runs the serving Gateway and is taking ingress. |
+| `422` | `operation.kind_unavailable` | One of the Nodes does not run a managed Linux agent. |
+| `422` | `validation.failed` | A request field or the ingress source or destination failed validation. See `error.details`. |

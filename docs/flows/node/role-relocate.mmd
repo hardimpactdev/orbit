@@ -1,87 +1,35 @@
 sequenceDiagram
-  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/node/role-relocate.mmd
-  %% command: node:role:relocate
-  %% kind: node.role_relocate
-  autonumber
-  %% lane C icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane N icon=server pill=target tone=amber
-  %% lane S icon=server pill=target tone=purple
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no interactive prompt or --json; Idempotency-Key header stays) — Orbit has no CLI
-  participant C as HTTP / MCP<br/>API · MCP tools
-  %% deviation: NATS JetStream whole-action orders (role.add, websocket.listener, role.remove) and journaled receipts replace Swamp workflow runs, Ansible phases, SSH probes, and run-folder cleanup — whole-action JetStream orders (ADR 0271)
-  participant GW as Gateway<br/>orbit-gateway
-  participant N as Target node<br/>gets the role
-  participant S as Source node<br/>gives up the role
-  %% path: main
-  C->>GW: node:role:relocate<br/>POST /api/v1/nodes/{node}/roles/{role}/relocate
-  %%> Input:
-  %%> - the target node and the role: `gateway` or `websocket`
-  %%> - `from` names the source; without it, the role's only holder is the source
-  %%> - optional `Idempotency-Key` header (replays `202` on match, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
-  %% deviation: dropped ingress (Orbit runs its own Caddy on every node and adopts none), swamp role refusal (node.role_relocate_swamp_held) and metrics role (operation-metrics-enable and follow_up Metrics reconcile) — Orbit has no swamp role (ADR 0271) and metrics belongs to an extension
-  Note over GW: Validate, hold both nodes
-  %%> Requirements:
-  %%> - WireGuard peer identity and node access (`403`) and consent `force: true` (`422 validation.failed`)
-  %%> - relocatable, non-protected role (`vpn` refused with `422 validation.failed`), assigned and `active` on the source (`422 validation.failed`), and `from` owns the move (`422 validation.failed`)
-  %%> - `{node}` does not hold the role (`409 role.exists`) and holds no conflicting role (`422 node.role_conflict`)
-  %%> - both nodes run Linux (`422 operation.kind_unavailable` on macOS or iPadOS)
-  %%> - no other node lifecycle, role or converge Operation holds either node (`409 operation.target_busy`)
+  participant C as Caller
+  participant G as Gateway
+  participant T as Destination Node
+  participant S as Source Node
+  C->>G: POST /api/v1/nodes/{node}/roles/{role}/relocate
+  G->>G: Validate and hold both Nodes
   alt refused
-    %% path: refused
-    GW--xC: 403 · 404 · 409 · 422
+    G-->>C: 403, 404, 409, or 422
   else admitted
-    %% path: move
-    Note over GW: Target role pending<br/>node.role_relocate
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    GW->>N: Order role.add<br/>&lt;op&gt;.role.add.0 on orbit.agent.{target}.orders
-    %%> What it does:
-    %%> - installs what the role needs on the target via JetStream order and receipt, as `node:role:add` does
-    N-->>GW: Receipt on orbit.agent.{target}.receipts
-    opt role is websocket
-      GW->>N: Order websocket.listener<br/>&lt;op&gt;.websocket.listener.role-websocket on orbit.agent.{target}.orders
-      %%> What it does:
-      %%> - configures the private Instance listener and starts the agent’s registry subscription
-      N-->>GW: Receipt on orbit.agent.{target}.receipts
+    G-->>C: 202 Accepted with Operation ID
+    G->>T: Install role with destination settings
+    alt websocket
+      T->>T: Load Reverb registry and configure listener
+      T-->>G: Listener ready
+      G->>G: Update affected Instance connections
+    else ingress
+      T->>T: Stage public proxy Routes in Caddy
+      T->>T: Verify public HTTPS reaches this Node
+      T-->>G: Routes ready
     end
-    %% deviation: dropped gateway Ansible dns-route and vpn/metrics access grants — gateway role is a marker only and uses WireGuard peer identity
-    %% not built yet: role certificate publication (role-certificate-publish) during node:role:relocate
-    opt role needs a certificate (being built)
-      GW->>N: Publish role certificate (being built)<br/>Orbit CA
-      %%> Status:
-      %%> - being built: signing and installing role certificates for `websocket` or `gateway` on the target
+    alt destination ready
+      G->>G: Activate destination and transfer Route ownership
+      opt ingress
+        G->>S: Withdraw the transferred Routes
+      end
+      G->>S: Remove role
+      S-->>G: Removal result
+    else preparation fails
+      G->>T: Clean up destination preparation
+      Note over S: Source role stays active
     end
-    %% not built yet: opening and closing websocket/gateway role firewall ports during node:role:relocate
-    opt role is websocket or gateway (being built)
-      GW->>N: Open role ports on target (being built)<br/>nftables
-      %%> Status:
-      %%> - being built: opening role ports on the target and closing retired ports on the source
-    end
-    %% not built yet: private DNS publication (route-dns-publish) and withdrawal grace wait (route-dns-grace) for relocated roles
-    opt role publishes private DNS (being built)
-      Note over GW: Publish private DNS and wait grace (being built)<br/>private zone · withdrawal grace
-      %%> Status:
-      %%> - being built: switching private DNS records and waiting the private DNS grace window
-    end
-    %%> Order:
-    %%> - the target serves before anything leaves the source
-    GW->>S: Order role.remove<br/>&lt;op&gt;.role.remove.0 on orbit.agent.{source}.orders
-    %%> What it does:
-    %%> - removes the role from the source without purging its data
-    S-->>GW: Receipt on orbit.agent.{source}.receipts
-    alt every step succeeds
-      %% path: succeeded
-      Note over GW: Role on the target<br/>source role deleted
-    else a step fails
-      %% path: failed
-      %% deviation: keeps source role active on any failure before source removal (no source_kept flag or --from cleanup retry) — source stays active until removal starts
-      Note over GW: Operation failed
-      %%> Result:
-      %%> - before removal: the source keeps the role `active` and keeps serving
-      %%> - at removal: both nodes hold the role, the source's `active` again; remove it with `node:role:remove`
-    end
-    loop poll after poll_after_seconds until terminal
-      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
-      GW-->>C: status + result
-    end
+    C->>G: GET /api/v1/operations/{id}
+    G-->>C: Operation status and result
   end
