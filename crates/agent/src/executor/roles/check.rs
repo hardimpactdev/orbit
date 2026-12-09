@@ -796,20 +796,21 @@ mod tests {
     fn a_release_tool_is_in_place_only_at_the_pinned_version_and_tarball() {
         let root = temp("release");
         let tools = root.join("opt/orbit/tools");
-        let folder = tools.join("mailpit/1.34.1-abc");
+        let version = "1.2.3";
+        let folder = tools.join(format!("mailpit/{version}-abc"));
         fs::create_dir_all(&folder).unwrap();
         fs::create_dir_all(tools.join("bin")).unwrap();
         let check = |version: &str, sha: &str| {
             release_in_place(&root, "orbit", "mailpit", version, sha, "mailpit")
         };
-        assert!(!check("1.34.1", "aa"), "no link yet");
+        assert!(!check(version, "aa"), "no link yet");
         fs::write(folder.join("mailpit"), "bin").unwrap();
-        fs::write(folder.join(".orbit-version"), "1.34.1\n").unwrap();
+        fs::write(folder.join(".orbit-version"), format!("{version}\n")).unwrap();
         fs::write(folder.join(".orbit-sha256"), "aa\n").unwrap();
         std::os::unix::fs::symlink(folder.join("mailpit"), tools.join("bin/mailpit")).unwrap();
-        assert!(check("1.34.1", "aa"));
-        assert!(!check("1.35.0", "aa"), "a new pin drifts");
-        assert!(!check("1.34.1", "bb"), "a new tarball drifts");
+        assert!(check(version, "aa"));
+        assert!(!check("1.2.4", "aa"), "a new pin drifts");
+        assert!(!check(version, "bb"), "a new tarball drifts");
         fs::remove_dir_all(&root).unwrap();
     }
 

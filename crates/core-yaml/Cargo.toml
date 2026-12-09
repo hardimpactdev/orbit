@@ -1,0 +1,33 @@
+[package]
+name = "orbit-core-yaml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_yaml_ng = "0.10"
+
+[lints]
+workspace = true
+
+[features]
+nightly = ["dep:semver", "dep:serde_json", "dep:tempfile"]
+
+[dependencies.semver]
+version = "1"
+optional = true
+
+[dependencies.serde_json]
+workspace = true
+optional = true
+
+[dependencies.tempfile]
+workspace = true
+optional = true
+
+[[bin]]
+name = "core-yaml-nightly"
+path = "src/bin/nightly/main.rs"
+required-features = ["nightly"]

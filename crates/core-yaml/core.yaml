@@ -1,0 +1,79 @@
+packages:
+  # Originally pinned by AgentCaddyPackage in Orbit.
+  caddy:
+    proofs: [ingress-tls-routing]
+    version: "2.11.7"
+    artifacts:
+      CADDY_DEB:
+        url: https://github.com/caddyserver/caddy/releases/download/v2.11.7/caddy_2.11.7_linux_amd64.deb
+        sha256: a22b914ffd1958da42bc7ab13b7b62c6100634e0798ab594891d2d61d53ba749
+  # The static glibc PHP build includes mbregex and FrankenPHP.
+  # The runtime directory uses the PHP minor version from orbit-proto.
+  php:
+    proofs: [app-roles, php-runtime]
+    version: "8.5.13"
+    artifacts:
+      STATIC_PHP:
+        url: https://github.com/hardimpactdev/orbit-omega/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-x86_64.tar.gz
+        sha256: 2fce2fdae7021d3a441b544e9c9bfec33183ab3db023b2564e4d7d34006faa57
+  # Composer, Node and Vite+ come from the instances.runtime pins in Orbit’s previous Core YAML.
+  composer:
+    proofs: [app-roles, php-runtime]
+    version: "2.9.5"
+    artifacts:
+      COMPOSER:
+        url: https://getcomposer.org/download/2.9.5/composer.phar
+        sha256: c86ce603fe836bf0861a38c93ac566c8f1e69ac44b2445d9b7a6a17ea2e9972a
+  node:
+    proofs: [vite-store, js-deploy]
+    version: "24.22.1"
+    artifacts:
+      NODE:
+        url: https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz
+        sha256: 6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6
+  # The archive contains both vp and vp-install-lock.yaml. The checksum pins the CLI and the lockfile used to install vite-plus.
+  vp:
+    proofs: [vite-store, js-deploy]
+    version: "1.4.0"
+    artifacts:
+      VP_CLI:
+        url: https://github.com/voidzero-dev/vite-plus/releases/download/v1.4.0/vp-x86_64-unknown-linux-gnu.tar.gz
+        sha256: 992558abc9621384434a22d80e06e117615680f14a3e17a58eb287fd30a07694
+  pnpm:
+    proofs: [vite-store, js-deploy]
+  wireguard:
+    proofs: [vpn-peers, agent-execution]
+  orbit-agent:
+    proofs: [vpn-peers, agent-execution]
+  # Each development Instance runs this Conn Server. The archive includes conn-server and sdk-host for Claude’s Agent SDK.
+  conn-server:
+    proofs: [agent-execution]
+    version: "0.7.3"
+    artifacts:
+      CONN_SERVER:
+        url: https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.3/conn-server-0.7.3-linux-x64.tar.gz
+        sha256: 9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08
+  # Install incus-base and incus-client for LTS 7.0. The incus metapackage adds VM tools the container host does not need.
+  # Upstream no longer serves this build, so the URLs use Orbit’s artifact mirror.
+  incus:
+    proofs: [app-roles]
+    version: "7.0.2"
+    artifacts:
+      INCUS_BASE_DEB:
+        url: https://github.com/hardimpactdev/orbit/releases/download/php-build-mirror/incus-base_a64fcd5215ae336785dd762b29dbf2e49f0db8ec4023c95d772158c1403a4b2c.deb
+        sha256: a64fcd5215ae336785dd762b29dbf2e49f0db8ec4023c95d772158c1403a4b2c
+      INCUS_CLIENT_DEB:
+        url: https://github.com/hardimpactdev/orbit/releases/download/php-build-mirror/incus-client_4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128.deb
+        sha256: 4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128
+  # The app-dev mail catcher uses the upstream release tarball, replacing the unpinned instances.mailpit Docker Process.
+  mailpit:
+    proofs: [app-roles]
+    version: "1.34.1"
+    artifacts:
+      MAILPIT_TARBALL:
+        url: https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-linux-amd64.tar.gz
+        sha256: 018fb5d931f8d3725ea46839622fcb89ab2440a104186c7f410a74ada04895cc
+  # The digest pins the image shared with Orbit’s websocket role.
+  reverb:
+    proofs: [websocket]
+    image: ghcr.io/hardimpactdev/orbit-reverb@sha256:74a33f0b4f0a48a54dfbaaabb83887f6646963a25b98dda42de10a0503f7e05b
