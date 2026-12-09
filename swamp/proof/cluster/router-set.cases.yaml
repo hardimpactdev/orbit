@@ -53,11 +53,7 @@ cases:
     timeout: 600
     summary: The active Router serves a multi-label old domain over Fleet TLS and forwards to the same name with the old label removed.
     setup:
-      - api:
-          method: POST
-          path: nodes/app-dev/roles
-          body: {role: vpn}
-          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - clone_vpn_enroll: {}
       - api:
           method: PATCH
           path: vpn

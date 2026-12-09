@@ -306,6 +306,26 @@ def legacy_tls_backend(run, _args):
     return []
 
 
+@registry.step('clone_vpn_enroll', ('setup',), set(), set(), lock='global')
+def clone_vpn_enroll(run, _args):
+    """Enroll the disposable app-dev guest as the VPN hub for a routing case."""
+    if not getattr(run.fleet, 'slice5_clone', False):
+        raise steps.Infra('VPN enrollment requires the disposable slice5 runner')
+    removed = steps.api(run, {
+        'method': 'DELETE',
+        'path': 'nodes/app-dev',
+        'body': {'offline': True, 'force': True},
+        'expect': {'status': 202, 'operation': [{'path': 'status', 'equals': 'succeeded'}]},
+    })
+    if removed:
+        return removed
+    try:
+        run.fleet.enroll_node('app-dev', roles=['vpn'])
+    except fleet_module.FleetError as error:
+        return [f'clone VPN enrollment: {error}']
+    return []
+
+
 @registry.step('bad_agent_pins', ('setup',), set(), set(), lock='global')
 def bad_agent_pins(run, _args):
     node = 'app-dev'
