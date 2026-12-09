@@ -3,11 +3,11 @@
 //!
 //! Publication verifies the signing key before writing. A failed fetch or verification leaves the preference,
 //! keyring and source as they were. Publication limits the preference to the packages Orbit owns, writes the keyring
-//! and the `.sources` file, and reads the repository's package index. The key is downloaded in-process and apt logins are stored in a root-only
-//! `auth.conf.d` file. A downloaded keyring
-//! may hold more primary keys than the recorded one (a vendor publishes the next key next to the current one), and only
-//! the recorded key is exported into the keyring apt trusts; and `Architectures` is written only when the Gateway names
-//! them, so apt uses the node's own architecture otherwise.
+//! and the `.sources` file, and reads the repository's package index. It downloads the key in-process and stores
+//! apt logins in a root-only `auth.conf.d` file. A downloaded keyring may hold more primary keys than the recorded one
+//! when a vendor publishes the next key alongside the current one. The agent exports only the recorded key into the
+//! keyring apt trusts. The agent sets `Architectures` from the Gateway's list when present. Otherwise apt uses the
+//! node's architecture.
 
 use std::fs;
 use std::io::Read as _;

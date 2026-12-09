@@ -6,9 +6,9 @@ Rules for the main orchestrator, every slice/review/docs orchestrator, and every
 
 Optimize for steady, correct slice delivery — **never let verification overhead freeze implementation**:
 
-- Advance slices in panel order (Slices 1 → 6 and Extensions), finishing open blockers in earlier slices first, **without throttling downstream slices behind non-blocking review polish or slow multi-host Swamp proof runs**.
+- Advance slices in panel order (Slices 1 → 6 and Extensions) and finish open blockers in earlier slices first. Keep implementation moving while review polish and fan-out proofs run.
 - A slice's **implementation milestone** is complete when its planned workstreams have landed on `main` through the merge gate and passed **1 blockers-only Charter review pass** (with confirmed blockers fixed).
-- **Swamp proofs run as an asynchronous verification lane**, never as a hard gate freezing the next slice's coding. Update proof clones with fast binary relays (`omega-clone.sh runtime` / `omega-host-copy.sh --runtime`); only run a full `omega-base.sh refresh` when OS packages or base image layers change.
+- **Fan-out proofs run asynchronously** through [`dev/fanout/fanout-proof.sh`](fanout/fanout-proof.sh). Update proof clones with `omega-clone.sh runtime` or `omega-host-copy.sh --runtime`. Run a full `omega-base.sh refresh` only when OS packages or base image layers change.
 - **No mid-slice architectural resets:** `docs/design/architecture-charter.md` is locked. Implement straight through on the Charter stack.
 - **Never hold an orchestrator turn open with an in-session `schedule` cron or polling loop:** Dispatch work to sub-orchestrators or workers and **end your turn cleanly** so Conn can wake you immediately when sub-orchestrators finish or when Nick messages you. Holding a turn open with a recurring native `schedule` watchdog blocks all incoming user messages and subagent completions in the queue.
 
@@ -69,7 +69,7 @@ Reviews catch real bugs on Round 1; multi-round chases destroy velocity. Enforce
 
 ## Proofs and docs
 
-- **Proofs (async lane):** Run Swamp proof suites on fan-out clones (`dev/fanout/`) asynchronously alongside ongoing slice implementation. When a proof finds a real product bug, file a targeted fix card on the relevant slice; when it finds a stale pre-charter YAML case, fix the case in the proofs lane without halting feature slices.
+- **Proofs (async lane):** Run targeted tests on fan-out clones with `dev/fanout/fanout-proof.sh --host <host> <clone> <label> -- cargo test --locked -p <crate> <filter>`. File a targeted fix card on the affected slice for a product bug. Fix outdated proof cases in the proof lane while feature work continues.
 - **Docs (batched):** Docs belong to the docs orchestrator (or a single slice-end docs pass on Nick's Mac). Implementation workers report user-facing API/MCP/behavior changes in their hand-back; do not duplicate doc edits and Mintlify runs inside every code worker.
 
 ## Stop points
