@@ -181,7 +181,7 @@ cases:
           - agent_state: {on: app-prod, state: online}
 
   - id: failing-core-agent-canary-rolls-back-and-holds-peer
-    batch: enrolled-nodes
+    batch: core-canary
     exclusive: true
     covers: [core-agent, canary-first, rollback, hold-peer]
     timeout: 180

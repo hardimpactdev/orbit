@@ -28,10 +28,18 @@ cases:
             json:
               - {path: data.id, equals: '${operation}'}
               - {path: data.poll_after_seconds, type: number, gte: 2, lte: 15}
+      - node_sh:
+          on: app-dev
+          cmd: systemctl kill --kill-whom=main --signal=CONT orbit-agent.service
+    expect:
+      - api:
+          method: GET
+          path: 'operations/${operation}'
+          expect:
+            status: 200
             operation:
               - {path: status, equals: cancelled}
               - {path: poll_after_seconds, is_null: true}
-    expect:
       - api:
           method: POST
           path: 'operations/${operation}/cancel'

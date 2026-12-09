@@ -503,7 +503,7 @@ def command_job(args):
     return 0 if verdict['ok'] else 1
 
 
-def run_files(files, args, *, fleet=None, require_all=False):
+def run_files(files, args, *, fleet=None, require_all=False, scope=None):
     if not files:
         print('no cases files selected', file=sys.stderr)
         return 3
@@ -537,6 +537,10 @@ def run_files(files, args, *, fleet=None, require_all=False):
         'commit': checkout_identity()['commit'],
         'jobs': jobs,
     }
+    if scope:
+        summary.update(scope)
+        summary['counts'] = {key: sum(job[key] for job in jobs)
+                             for key in ('total', 'passed', 'failed', 'unrun', 'pending')}
     if args.verdict:
         write_verdict(Path(args.verdict), summary)
     print(json.dumps(summary, indent=2))
@@ -594,11 +598,18 @@ def slice5_fleet(host):
 
 def command_slice5(args):
     files = slice5_files(args.host)
+    if args.suite:
+        selected = set(args.suite)
+        files = [path for path in files if declared_command(path) in selected]
+        missing = selected - {declared_command(path) for path in files}
+        if missing:
+            raise spec_module.SpecError(f'not assigned to {args.host}: {", ".join(sorted(missing))}')
     if args.plan:
         for path in files:
             print(declared_command(path))
         return 0
-    return run_files(files, args, fleet=slice5_fleet(args.host), require_all=True)
+    return run_files(files, args, fleet=slice5_fleet(args.host), require_all=True,
+                     scope={'host': args.host, 'clone': socket.gethostname(), 'partial': bool(args.suite)})
 
 
 def command_slice(args):
@@ -684,6 +695,7 @@ def main(argv=None):
 
     p_slice5 = commands.add_parser('slice5', help='run the Slice 5 suites on a disposable fan-out clone')
     p_slice5.add_argument('--host', choices=SLICE5_HOSTS, required=True)
+    p_slice5.add_argument('--suite', action='append', metavar='FAMILY:COMMAND', help='rerun an assigned suite')
     p_slice5.add_argument('--plan', action='store_true', help='list this host’s suites without contacting Incus')
     p_slice5.add_argument('--evidence')
     p_slice5.add_argument('--verdict')

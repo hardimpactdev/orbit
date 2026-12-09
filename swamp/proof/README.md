@@ -57,3 +57,28 @@ private repository credential helper checks are reserved for the live proof and 
 
 Swamp workflows in `swamp/workflows/workflow-proof-verify.yaml` and `swamp/workflows/workflow-proof-slice4.yaml`
 wrap these commands for Swamp execution across Beast, Shark and Sabre fan-out clones.
+
+## Slice 5
+
+Run Slice 5 with Python and PyYAML. `slice5.txt` lists the 37 ported suites and the additional Charter contract suites.
+The runner assigns each suite to one of Beast, Sabre, and Shark. Use `--plan` to see the assignment.
+
+Create a fresh `omega-s5-proof-*` fan-out clone on each host. Install the same Gateway and agent revision across the three
+clones. Take `base` snapshots of the inner guests and both attached Instance pools after installing the runtime. The runner
+requires a clone marker, the local Incus remote, and the isolated guest addresses. It checks Ubuntu 26.04 on the outer clone
+and on the two managed app guests. The copied base supplies the inner test Gateway.
+
+For the native updater case, build `orbit-gateway` from the exact clone runtime commit with `ORBIT_GATEWAY_BUILD_COMMIT`
+set to that full SHA. Use the host build wrapper on Beast or Shark. Copy the executable into `/home/agent/s5-gateway-build`
+in the clone assigned `gateway:release:deploy`. The case stages and runs that binary from the clone Gateway's release layout.
+
+From the host checkout, run each shard with the corresponding host and clone name:
+
+```sh
+dev/fanout/fanout-proof.sh --host beast omega-s5-proof-example slice5 -- \
+  python3 swamp/proof/runner/runner.py slice5 --host beast \
+  --evidence /home/agent/slice5-evidence --verdict /home/agent/slice5-evidence/summary.json
+```
+
+Save the summary, per-suite verdicts, and case receipts before disposing of the clones. An `unrun`, `waiting`, or `pending`
+case cannot count as a pass. Use `--suite family:command` on the assigned host for a focused rerun.

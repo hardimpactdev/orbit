@@ -42,3 +42,18 @@ batches:
   standing-fixture:
     summary: "Standing fixture fleet (omega-fixture: enrolled nodes with fixture Project, Instances, databases, websocket apps, Routes, Processes); read-only cases run without reset or setup."
     budget_seconds: 1800
+  core-canary:
+    summary: Enrolled clone nodes with their application roles removed for the core agent rollout.
+    budget_seconds: 900
+    setup:
+      - node_enroll: {nodes: [app-dev, app-prod]}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/roles/app-dev
+          body: {force: true}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: DELETE
+          path: nodes/app-prod/roles/app-prod
+          body: {force: true}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
