@@ -648,6 +648,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ensure_node_access(tx).await?;
     ensure_conn_held_sessions(tx).await?;
     ensure_operation_error_code(tx).await?;
+    ensure_tool_confirmed_intent(tx).await?;
     ensure_gateway_releases(tx).await?;
     tx.query(GATEWAY_RELEASE_AUTOMATION).statement().await?;
     tx.query("INSERT OR IGNORE INTO gateway_release_automation (id) VALUES (1)")
@@ -708,6 +709,21 @@ async fn ensure_clusters(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         )",
     ] {
         tx.query(statement).statement().await?;
+    }
+    Ok(())
+}
+
+/// Keeps the last confirmed Tool intent on new and already-migrated databases.
+async fn ensure_tool_confirmed_intent(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    let present = tx
+        .query("SELECT 1 FROM pragma_table_info('tools') WHERE name = 'confirmed_intent'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if !present {
+        tx.query("ALTER TABLE tools ADD COLUMN confirmed_intent TEXT")
+            .statement()
+            .await?;
     }
     Ok(())
 }

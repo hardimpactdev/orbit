@@ -375,6 +375,7 @@ async fn report(state: &TestState, installed: &[&str]) {
             pki: crate::pki::reported("n").await,
             // The bridge its websocket record and database server bind ([`fleet`]).
             bridge_address: Some("10.253.0.1".into()),
+            apt_repositories: Default::default(),
             firewall: Some(orbit_proto::firewall::FirewallState {
                 mode: orbit_proto::firewall::PolicyMode::Enforce,
                 detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),

@@ -98,6 +98,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
+        apt_repositories: super::packages::apt_repositories(&s.prefix),
     }
 }
 
@@ -169,6 +170,7 @@ fn content(state: &NodeState) -> String {
         &state.tools,
         &state.settings,
         &state.reserved,
+        &state.apt_repositories,
         &state.role_settings,
         &state.firewall,
     ))
@@ -190,6 +192,8 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
     let mut paths = vec![
         super::packages::DPKG_STATUS.to_string(),
         s.role_settings_path(),
+        "/etc/apt/sources.list.d".to_owned(),
+        "/etc/apt/keyrings".to_owned(),
     ];
     for r in role::installed_roles(&s.role_marks()) {
         paths.push(format!("{}/{r}", s.role_marks()));

@@ -199,7 +199,7 @@ pub fn desired_tools(tools: &[db::tools::Tool]) -> Vec<WantedTool> {
 /// What converge compares for a Tool: none for a Tool being removed, or for the agent Tool
 /// before its version is pinned (there is nothing to send it).
 pub fn desired_tool(tool: &db::tools::Tool) -> Option<DesiredTool> {
-    if tool.withdrawn() || tool.status == "removing" || (tool.is_core() && tool.release.is_none()) {
+    if tool.is_removing() || (tool.is_core() && tool.release.is_none()) {
         return None;
     }
     Some(DesiredTool {
@@ -479,6 +479,7 @@ mod tests {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
             bridge_address: None,
+            apt_repositories: Default::default(),
             firewall: None,
             reserved: BTreeMap::new(),
         }

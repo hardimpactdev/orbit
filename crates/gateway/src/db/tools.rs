@@ -43,6 +43,8 @@ pub struct Tool {
     pub error_code: Option<String>,
     /// Orbit installed or adopted the package on this node.
     pub owned: bool,
+    /// The last installed and confirmed [`Intent`] a rolled-back write puts back.
+    pub confirmed_intent: Option<Intent>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -51,6 +53,8 @@ pub struct Tool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Intent {
     pub desired_version: Option<String>,
+    #[serde(default)]
+    pub version_constraint: Option<String>,
     pub apt_repository_id: Option<i64>,
     pub release: Option<Release>,
     pub installed_version: Option<String>,
@@ -61,6 +65,7 @@ impl Tool {
     pub fn intent(&self) -> Intent {
         Intent {
             desired_version: self.desired_version.clone(),
+            version_constraint: self.version_constraint.clone(),
             apt_repository_id: self.apt_repository_id,
             release: self.release.clone(),
             installed_version: self.installed_version.clone(),
@@ -72,9 +77,27 @@ impl Tool {
         self.manager == AGENT_MANAGER
     }
 
+    /// The last installed and confirmed [`Intent`] a rolled-back write can put back.
+    pub fn rollback_intent(&self) -> Option<Intent> {
+        if !self.owned {
+            return None;
+        }
+        if self.status == "installed" {
+            Some(self.intent())
+        } else {
+            self.confirmed_intent.clone()
+        }
+    }
+
     /// A removal that failed: the row only lets `tool:remove` run again, so converge leaves it out.
     pub fn withdrawn(&self) -> bool {
         self.status == "failed" && self.failed_operation.as_deref() == Some("remove")
+    }
+
+    /// A removal is in flight or failed: the Tool is no longer desired and only `tool:remove`
+    /// may finish it.
+    pub fn is_removing(&self) -> bool {
+        self.status == "removing" || self.failed_operation.as_deref() == Some("remove")
     }
 }
 
@@ -84,7 +107,7 @@ macro_rules! tool_select {
         concat!(
             "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
                 t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
-                t.version_constraint
+                t.version_constraint, t.confirmed_intent
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -93,6 +116,7 @@ macro_rules! tool_select {
 
 fn tool_row(r: &Row) -> Result<Tool> {
     let release: Option<String> = r.try_get(7)?;
+    let confirmed_intent: Option<String> = r.try_get(16)?;
     Ok(Tool {
         id: r.try_get(0)?,
         node: r.try_get(1)?,
@@ -111,6 +135,10 @@ fn tool_row(r: &Row) -> Result<Tool> {
         failed_operation: r.try_get(10)?,
         error_code: r.try_get(11)?,
         owned: r.try_get::<i64>(12)? != 0,
+        confirmed_intent: confirmed_intent
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| laravel::Error::msg(format!("stored confirmed_intent: {e}")))?,
         created_at: time(r, 13)?,
         updated_at: time(r, 14)?,
     })
@@ -170,11 +198,22 @@ fn release_text(release: Option<&Release>) -> Option<String> {
     release.map(|r| serde_json::to_string(r).expect("a release serializes"))
 }
 
+fn intent_text(intent: Option<&Intent>) -> Option<String> {
+    intent.map(|i| serde_json::to_string(i).expect("an intent serializes"))
+}
+
 pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
+    let confirmed = (t.status == "installed" && t.owned).then(|| Intent {
+        desired_version: t.desired_version.map(str::to_owned),
+        version_constraint: t.version_constraint.map(str::to_owned),
+        apt_repository_id: t.apt_repository_id,
+        release: t.release.cloned(),
+        installed_version: t.installed_version.map(str::to_owned),
+    });
     let id = sql(
         "INSERT INTO tools (node, manager, package, desired_version, apt_repository_id, release, status,
-             installed_version, owned, created_at, updated_at, version_constraint)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11) RETURNING id",
+             installed_version, owned, created_at, updated_at, version_constraint, confirmed_intent)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12) RETURNING id",
     )?
     .bind(t.node)
     .bind(t.manager)
@@ -187,6 +226,7 @@ pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
     .bind(i64::from(t.owned))
     .bind(ts(now))
     .bind(t.version_constraint)
+    .bind(intent_text(confirmed.as_ref()))
     .insert_returning_id()
     .await?
     .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
@@ -194,6 +234,8 @@ pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
 }
 
 /// Records the intent of an install or update: what the Tool should be, and that work starts.
+/// When a confirmed installed Tool starts a write, its installed intent is kept as
+/// `confirmed_intent` so a retry after a failed write still knows what to roll back to.
 pub async fn set_intent(
     id: i64,
     desired_version: Option<&str>,
@@ -202,15 +244,31 @@ pub async fn set_intent(
     status: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sql("UPDATE tools SET desired_version = ?2, apt_repository_id = ?3, release = ?4, status = ?5, updated_at = ?6 WHERE id = ?1")?
-        .bind(id)
-        .bind(desired_version)
-        .bind(apt_repository_id)
-        .bind(release_text(release))
-        .bind(status)
-        .bind(ts(now))
-        .update()
-        .await?;
+    let confirmed = match get(id).await? {
+        Some(t) if status == "installed" && t.owned => Some(Intent {
+            desired_version: desired_version.map(str::to_owned),
+            version_constraint: t.version_constraint,
+            apt_repository_id,
+            release: release.cloned(),
+            installed_version: t.installed_version,
+        }),
+        Some(t) if t.status == "installed" && t.owned => Some(t.intent()),
+        Some(t) => t.confirmed_intent,
+        None => None,
+    };
+    sql(
+        "UPDATE tools SET desired_version = ?2, apt_repository_id = ?3, release = ?4, status = ?5,
+             confirmed_intent = ?6, updated_at = ?7 WHERE id = ?1",
+    )?
+    .bind(id)
+    .bind(desired_version)
+    .bind(apt_repository_id)
+    .bind(release_text(release))
+    .bind(status)
+    .bind(intent_text(confirmed.as_ref()))
+    .bind(ts(now))
+    .update()
+    .await?;
     Ok(())
 }
 
@@ -226,7 +284,7 @@ pub async fn set_constraint(id: i64, version_constraint: Option<&str>) -> Result
 
 /// Gives up the ownership of a Tool's package: its removal then only forgets the record.
 pub async fn relinquish(id: i64) -> Result<()> {
-    sql("UPDATE tools SET owned = 0 WHERE id = ?1")?
+    sql("UPDATE tools SET owned = 0, confirmed_intent = NULL WHERE id = ?1")?
         .bind(id)
         .update()
         .await?;
@@ -234,7 +292,14 @@ pub async fn relinquish(id: i64) -> Result<()> {
 }
 
 pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE tools SET status = ?2, updated_at = ?3 WHERE id = ?1")?
+    sql(
+        "UPDATE tools SET status = ?2, updated_at = ?3,
+             confirmed_intent = CASE WHEN status = 'installed' AND owned = 1 THEN
+                 json_object('desired_version', desired_version, 'version_constraint', version_constraint,
+                     'apt_repository_id', apt_repository_id, 'release', json(release),
+                     'installed_version', installed_version)
+                 ELSE confirmed_intent END WHERE id = ?1",
+    )?
         .bind(id)
         .bind(status)
         .bind(ts(now))
@@ -243,12 +308,21 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
     Ok(())
 }
 
-/// Records a write the agent finished: installed at `version`, owned, nothing failed.
+/// Records a write the agent finished: installed at `version`, owned, nothing failed, and keeps
+/// this confirmed intent for future rollbacks.
 pub async fn set_installed(id: i64, version: Option<&str>, now: DateTime<Utc>) -> Result<()> {
+    let confirmed = get(id).await?.map(|t| Intent {
+        desired_version: t.desired_version,
+        version_constraint: t.version_constraint,
+        apt_repository_id: t.apt_repository_id,
+        release: t.release,
+        installed_version: version.map(str::to_owned).or(t.installed_version),
+    });
     sql("UPDATE tools SET status = 'installed', installed_version = coalesce(?2, installed_version), owned = 1,
-             failed_operation = NULL, error_code = NULL, updated_at = ?3 WHERE id = ?1")?
+             failed_operation = NULL, error_code = NULL, confirmed_intent = ?3, updated_at = ?4 WHERE id = ?1")?
     .bind(id)
     .bind(version)
+    .bind(intent_text(confirmed.as_ref()))
     .bind(ts(now))
     .update()
     .await?;
@@ -258,15 +332,26 @@ pub async fn set_installed(id: i64, version: Option<&str>, now: DateTime<Utc>) -
 /// Puts back the intent `before` of Tool `id` after the agent rolled the Tool back to it: installed, with `code` kept as
 /// the last error.
 pub async fn restore(id: i64, before: &Intent, code: &str, now: DateTime<Utc>) -> Result<()> {
+    let repo_id = match before.apt_repository_id {
+        Some(rid) if get_repository(rid).await?.is_some() => Some(rid),
+        _ => None,
+    };
+    let restored = Intent {
+        apt_repository_id: repo_id,
+        ..before.clone()
+    };
     sql("UPDATE tools SET desired_version = ?2, apt_repository_id = ?3, release = ?4, status = 'installed',
-             installed_version = ?5, failed_operation = NULL, error_code = ?6, updated_at = ?7 WHERE id = ?1")?
+             installed_version = ?5, failed_operation = NULL, error_code = ?6, confirmed_intent = ?7,
+             updated_at = ?8, version_constraint = ?9 WHERE id = ?1")?
     .bind(id)
-    .bind(&before.desired_version)
-    .bind(before.apt_repository_id)
-    .bind(release_text(before.release.as_ref()))
-    .bind(&before.installed_version)
+    .bind(&restored.desired_version)
+    .bind(restored.apt_repository_id)
+    .bind(release_text(restored.release.as_ref()))
+    .bind(&restored.installed_version)
     .bind(code)
+    .bind(intent_text(Some(&restored)))
     .bind(ts(now))
+    .bind(&restored.version_constraint)
     .update()
     .await?;
     Ok(())
@@ -292,12 +377,20 @@ pub async fn adopt(
     version: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    let confirmed = Intent {
+        desired_version: desired_version.map(str::to_owned),
+        version_constraint: get(id).await?.and_then(|t| t.version_constraint),
+        apt_repository_id,
+        release: None,
+        installed_version: Some(version.to_owned()),
+    };
     sql("UPDATE tools SET status = 'installed', desired_version = ?2, apt_repository_id = ?3, installed_version = ?4,
-             owned = 1, failed_operation = NULL, error_code = NULL, updated_at = ?5 WHERE id = ?1")?
+             owned = 1, failed_operation = NULL, error_code = NULL, confirmed_intent = ?5, updated_at = ?6 WHERE id = ?1")?
     .bind(id)
     .bind(desired_version)
     .bind(apt_repository_id)
     .bind(version)
+    .bind(intent_text(Some(&confirmed)))
     .bind(ts(now))
     .update()
     .await?;
@@ -312,7 +405,21 @@ pub async fn delete(id: i64) -> Result<()> {
     Ok(())
 }
 
-/// The Processes that run this Tool's program.
+/// Whether a `tool.remove` Operation for `tool_id` is still running.
+pub async fn has_open_removal(tool_id: i64) -> Result<bool> {
+    let found = sql("SELECT 1 FROM operations
+         WHERE kind = 'tool.remove'
+           AND status = 'running'
+           AND json_extract(params, '$.tool_id') = ?1
+         LIMIT 1")?
+    .bind(tool_id)
+    .select_one()
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Every Process that names this Tool, whatever its state: `tool:show` lists them and
+/// `tool:remove` refuses while any exists.
 pub async fn dependents(id: i64) -> Result<Vec<i64>> {
     sql("SELECT id FROM processes WHERE tool_id = ?1 ORDER BY id")?
         .bind(id)
@@ -337,7 +444,10 @@ pub async fn dependent_processes(id: i64) -> Result<Vec<Value>> {
         let Some(p) = super::processes::get_process(process).await? else {
             continue;
         };
-        if p.status != "active" || p.desired_state != crate::operations::processes::RUNNING {
+        if p.runtime != "systemd"
+            || p.status != "active"
+            || p.desired_state != crate::operations::processes::RUNNING
+        {
             continue;
         }
         let mut entry = serde_json::json!({"process_id": p.id, "name": p.name});
@@ -389,7 +499,7 @@ pub async fn process_tool(process: i64) -> Result<Option<i64>> {
 /// The owned packages of a repository on its node, `but` left out.
 pub async fn repository_packages(repository_id: i64, but: Option<i64>) -> Result<Vec<String>> {
     sql("SELECT package FROM tools WHERE apt_repository_id = ?1 AND owned = 1 AND (?2 IS NULL OR id != ?2)
-         AND NOT (status = 'failed' AND failed_operation = 'remove') ORDER BY package")?
+         AND status != 'removing' AND coalesce(failed_operation, '') != 'remove' ORDER BY package")?
     .bind(repository_id)
     .bind(but)
     .select()

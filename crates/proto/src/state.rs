@@ -31,6 +31,9 @@ pub struct NodeState {
     /// [`ROLE_OWNED`] for a package a role's steps install, [`PROTECTED`] for one the host needs.
     #[serde(default)]
     pub reserved: BTreeMap<String, String>,
+    /// Evidence for adoption from managed apt repositories, by repository name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub apt_repositories: BTreeMap<String, AptRepositoryState>,
     /// Canonical SHA-256 digest of the Gateway [`crate::RoleSettings`] active on this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_settings: Option<String>,
@@ -44,6 +47,13 @@ pub struct NodeState {
     /// The host firewall policy, its external owner probe, and its transport floor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firewall: Option<crate::firewall::FirewallState>,
+}
+
+/// Observed source and signing key for a managed apt repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AptRepositoryState {
+    pub sources_sha256: String,
+    pub primary_fingerprint: String,
 }
 
 /// The refusal of a Tool write to a package a node role installs.
@@ -119,6 +129,7 @@ mod tests {
             )]),
             settings: "s".into(),
             reserved: BTreeMap::new(),
+            apt_repositories: BTreeMap::new(),
             role_settings: None,
             pki: None,
             bridge_address: None,

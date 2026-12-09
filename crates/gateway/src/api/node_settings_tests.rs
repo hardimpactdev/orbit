@@ -659,6 +659,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         role_settings: None,
         pki: None,
         bridge_address: None,
+        apt_repositories: Default::default(),
         firewall: None,
     };
     // Observed node has not yet applied the new role settings -> converge plans app-dev.
@@ -779,6 +780,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             role_settings: Some(initial.digest()),
             pki: None,
             bridge_address: None,
+            apt_repositories: Default::default(),
             firewall: None,
         };
         state.node_states.record(old_state.clone(), Utc::now());
@@ -895,6 +897,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             role_settings: Some(both.digest()),
             pki: None,
             bridge_address: None,
+            apt_repositories: Default::default(),
             firewall: None,
         };
         state

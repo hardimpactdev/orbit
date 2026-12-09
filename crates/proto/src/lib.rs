@@ -7,6 +7,7 @@ use uuid::Uuid;
 mod action_error;
 pub use action_error::{ACTION_FAILED, ActionError};
 
+pub mod apt_repository;
 pub mod docker;
 pub mod firewall;
 pub mod github_credentials;

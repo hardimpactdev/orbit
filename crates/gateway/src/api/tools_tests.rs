@@ -38,6 +38,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
             bridge_address: None,
+            apt_repositories: Default::default(),
             firewall: Some(orbit_proto::firewall::FirewallState {
                 mode: orbit_proto::firewall::PolicyMode::Enforce,
                 detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
@@ -1174,4 +1175,573 @@ async fn dependent_processes_are_live_ones_with_production_flavor(app: Applicati
             {"process_id": ids[1], "name": "prod-live-worker", "instance_id": prod_live.id, "flavor": "production"},
         ])
     );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn tool_converge_refuses_withdrawn_and_removing_tool_ids(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    let kept = owned("n1", "ripgrep", None).await;
+    let withdrawn = owned("n1", "jq", None).await;
+    let removing = owned("n1", "curl", None).await;
+
+    // Simulate a failed tool:remove (withdrawn) and an in-flight removal.
+    tdb::set_failed(withdrawn.id, "remove", "tool.package_held", Utc::now())
+        .await
+        .unwrap();
+    tdb::set_status(removing.id, "removing", Utc::now())
+        .await
+        .unwrap();
+
+    for ids in [
+        json!([withdrawn.id]),
+        json!([removing.id]),
+        json!([kept.id, withdrawn.id]),
+    ] {
+        let (status, answer) = post(
+            &state,
+            "/api/v1/nodes/n1/tools/converge",
+            json!({"tool_ids": ids}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{ids} -> {answer}"
+        );
+        assert_eq!(answer["error"]["code"], "tool.scope_invalid", "{ids}");
+    }
+
+    // The failed-removal Tool stays withdrawn and is not revived.
+    let still = tdb::get(withdrawn.id).await.unwrap().unwrap();
+    assert_eq!(still.status, "failed");
+    assert_eq!(still.failed_operation.as_deref(), Some("remove"));
+    assert_eq!(still.error_code.as_deref(), Some("tool.package_held"));
+
+    let planned =
+        crate::operations::tools::tools_by_id("n1", &[kept.id, withdrawn.id, removing.id])
+            .await
+            .unwrap();
+    assert_eq!(planned.iter().map(|t| t.id).collect::<Vec<_>>(), [kept.id]);
+
+    // Default converge skips both withdrawn and removing Tools and only selects the desired Tool.
+    let (status, answer) = post(&state, "/api/v1/nodes/n1/tools/converge", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["data"]["input"], json!({"tool_ids": [kept.id]}));
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+}
+
+#[test]
+fn retrying_a_failed_tool_update_rolls_back_to_the_last_confirmed_intent() {
+    use laravel::crypt::{Cipher, Encrypter};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    CALLS.store(0, Ordering::SeqCst);
+    fn answer(kind: &str, _params: &Value) -> Result<Value, orbit_proto::ActionError> {
+        if kind == orbit_proto::action::TOOL_UPDATE {
+            return match CALLS.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(orbit_proto::ActionError::coded(
+                    "tool.download_failed",
+                    "transient mirror error",
+                )),
+                _ => Err(orbit_proto::ActionError::coded(
+                    "tool.upgrade_rolled_back",
+                    "process svc failed check",
+                )),
+            };
+        }
+        Ok(json!({}))
+    }
+    let agent = crate::bus::fake::Agent::new(answer);
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let now = Utc::now();
+        db::insert_node("n1", "10.0.0.1", &[], now).await.unwrap();
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("n1", "0.1.0", now)
+            .await
+            .unwrap();
+
+        let pin_1_0: tdb::Release = serde_json::from_value(release()).unwrap();
+        let mut pin_1_1 = pin_1_0.clone();
+        pin_1_1.sha256 = "b".repeat(64);
+        let tool = tdb::insert(
+            &tdb::NewTool {
+                node: "n1",
+                manager: "release",
+                package: "conn-server",
+                desired_version: Some("1.0.0"),
+                version_constraint: None,
+                apt_repository_id: None,
+                release: Some(&pin_1_0),
+                status: "installed",
+                installed_version: Some("1.0.0"),
+                owned: true,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        db::sql("UPDATE tools SET confirmed_intent = NULL WHERE id = ?1")
+            .unwrap()
+            .bind(tool.id)
+            .update()
+            .await
+            .unwrap();
+
+        // 1. First update to 1.1.0 fails with a non-rollback error: DB holds failed intent 1.1.0.
+        let uri = format!("/api/v1/tools/{}/update", tool.id);
+        let (status, answer) = post(
+            &s,
+            &uri,
+            json!({"desired_version": "1.1.0", "release": pin_1_1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        let op1 = finished(&s, answer["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(op1["status"], "failed");
+        let after_first = tdb::get(tool.id).await.unwrap().unwrap();
+        assert_eq!(after_first.status, "failed");
+        assert_eq!(after_first.desired_version.as_deref(), Some("1.1.0"));
+        assert_eq!(after_first.installed_version.as_deref(), Some("1.0.0"));
+
+        // 2. Retrying the failed update captures 1.0.0 (not 1.1.0) as the rollback target.
+        let (status, answer) = post(&s, &uri, json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(
+            answer["data"]["input"]["previous"]["desired_version"],
+            json!("1.0.0")
+        );
+        assert_eq!(
+            answer["data"]["input"]["previous"]["release"]["sha256"],
+            json!(SHA)
+        );
+        let op2 = finished(&s, answer["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(op2["status"], "failed");
+
+        // On tool.upgrade_rolled_back, restore puts back 1.0.0 and its pin, so there is no drift.
+        let restored = tdb::get(tool.id).await.unwrap().unwrap();
+        assert_eq!(restored.status, "installed");
+        assert_eq!(restored.desired_version.as_deref(), Some("1.0.0"));
+        assert_eq!(restored.release, Some(pin_1_0));
+        assert_eq!(restored.installed_version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            restored.error_code.as_deref(),
+            Some("tool.upgrade_rolled_back")
+        );
+
+        report(&s, "n1", &[("release", "conn-server", "1.0.0")]);
+        let (status, conv) = post(&s, "/api/v1/nodes/n1/converge", json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{conv}");
+        let done = finished(&s, conv["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            done["result"]["nodes"]["n1"]["unchanged"],
+            json!(["tool:release/conn-server"])
+        );
+
+        // 3. A failed-update row with no confirmed_intent (e.g. from before this migration) never
+        //    captures its failed intent as the rollback target.
+        let legacy = tdb::insert(
+            &tdb::NewTool {
+                node: "n1",
+                manager: "release",
+                package: "other-svc",
+                desired_version: Some("1.1.0"),
+                version_constraint: None,
+                apt_repository_id: None,
+                release: Some(&pin_1_1),
+                status: "failed",
+                installed_version: Some("1.0.0"),
+                owned: true,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        tdb::set_failed(legacy.id, "update", "tool.download_failed", now)
+            .await
+            .unwrap();
+        let (status, answer) = post(
+            &s,
+            &format!("/api/v1/tools/{}/update", legacy.id),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(answer["data"]["input"]["previous"], Value::Null);
+        finished(&s, answer["data"]["id"].as_str().unwrap()).await;
+        let after_legacy = tdb::get(legacy.id).await.unwrap().unwrap();
+        assert_eq!(after_legacy.status, "failed");
+        assert_eq!(
+            after_legacy.error_code.as_deref(),
+            Some("tool.upgrade_rolled_back")
+        );
+    }));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_and_manager_eligibility_refuses_unmanaged_and_unsupported_platforms(
+    app: Application,
+) {
+    let state = state(&app).await;
+    node("ipad").await;
+    db::node_settings::set_platform("ipad", "ipados")
+        .await
+        .unwrap();
+    node("mac").await;
+    db::node_settings::set_platform("mac", "macos")
+        .await
+        .unwrap();
+
+    // iPadOS is ineligible for managed Tools (`tool.node_unmanaged`, 409) across all Tool writes.
+    let (status, answer) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "ipad", "manager": "apt", "package": "jq"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+
+    let (status, answer) = post(
+        &state,
+        "/api/v1/tools/adopt",
+        json!({"node": "ipad", "manager": "apt", "package": "jq"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+
+    let (status, answer) = post(&state, "/api/v1/nodes/ipad/tools/converge", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+
+    let (status, answer) = post(
+        &state,
+        "/api/v1/apt-repositories",
+        json!({"node": "ipad", "name": "github-cli", "definition": definition()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+
+    for uri in [
+        "/api/v1/tool-inventory?node=ipad",
+        "/api/v1/tool-managers?node=ipad",
+    ] {
+        let (status, answer) = call(&state, Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+    }
+
+    let ipad_tool = owned("ipad", "jq", None).await;
+    let (status, answer) = post(
+        &state,
+        &format!("/api/v1/tools/{}/update", ipad_tool.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+    let (status, answer) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/tools/{}", ipad_tool.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+
+    // macOS passes node eligibility, but apt, release and agent only run on Linux (`tool.manager_unsupported`, 422).
+    for body in [
+        json!({"node": "mac", "manager": "apt", "package": "jq"}),
+        json!({"node": "mac", "manager": "release", "package": "conn-server", "desired_version": "1.0", "release": release()}),
+    ] {
+        let (status, answer) = post(&state, "/api/v1/tools", body.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body} -> {answer}"
+        );
+        assert_eq!(answer["error"]["code"], "tool.manager_unsupported");
+    }
+    let mac_agent = agent_tool("mac").await;
+    let (status, answer) = post(
+        &state,
+        &format!("/api/v1/tools/{}/update", mac_agent.id),
+        json!({"desired_version": "v2", "release": release()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.manager_unsupported");
+
+    let (status, answer) = post(
+        &state,
+        "/api/v1/apt-repositories",
+        json!({"node": "mac", "name": "github-cli", "definition": definition()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.manager_unsupported");
+
+    let mac_tool = owned("mac", "jq", None).await;
+    let (status, answer) = post(
+        &state,
+        "/api/v1/nodes/mac/tools/converge",
+        json!({"tool_ids": [mac_tool.id]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.manager_unsupported");
+
+    let repo = tdb::upsert_repository("mac", "github-cli", &definition(), None, Utc::now())
+        .await
+        .unwrap();
+    let (status, answer) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/apt-repositories/{}", repo.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.manager_unsupported");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn remove_refuses_unsettled_removals_with_orbits_code(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    let now = Utc::now();
+
+    // 1. A Tool left in `removing` refuses retry with `tool.removal_unsettled`.
+    let stuck = owned("n1", "jq", None).await;
+    tdb::set_status(stuck.id, "removing", now).await.unwrap();
+    let (status, answer) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/tools/{}", stuck.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.removal_unsettled");
+
+    // 2. A Tool with an open running `tool.remove` Operation refuses with `tool.removal_unsettled`.
+    let open = owned("n1", "curl", None).await;
+    let open_op = db::Operation {
+        id: uuid::Uuid::new_v4(),
+        node: "n1".into(),
+        kind: crate::operations::tools::REMOVE.into(),
+        input: json!({"tool_id": open.id, "manager": "apt", "package": "curl"}),
+        status: db::Status::Running,
+        result: None,
+        error: None,
+        error_code: None,
+        created_at: now,
+        finished_at: None,
+    };
+    db::insert_operation(&open_op).await.unwrap();
+    let (status, answer) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/tools/{}", open.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.removal_unsettled");
+
+    // 3. A timed-out `tool.remove` (`operation.timed_out`) refuses retry while outcome is unknown,
+    //    and also while the package is still reported present.
+    let timed_out = owned("n1", "ripgrep", None).await;
+    let failed_at = now - chrono::TimeDelta::seconds(5);
+    tdb::set_failed(timed_out.id, "remove", "operation.timed_out", failed_at)
+        .await
+        .unwrap();
+    let (status, answer) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/tools/{}", timed_out.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.removal_unsettled");
+
+    report(&state, "n1", &[("apt", "ripgrep", "14.1.0")]);
+    let (status, answer) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/tools/{}", timed_out.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.removal_unsettled");
+
+    // Once a post-timeout report confirms the package is absent, retry relinquishes ownership and runs.
+    report(&state, "n1", &[]);
+    let (status, answer) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/tools/{}", timed_out.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+    let after = tdb::get(timed_out.id).await.unwrap().unwrap();
+    assert!(
+        !after.owned,
+        "timed-out removal confirmed absent relinquishes ownership"
+    );
+
+    // 4. A settled failure (`tool.package_held`) is still immediately retryable.
+    let held = owned("n1", "fd-find", None).await;
+    tdb::set_failed(held.id, "remove", "tool.package_held", now)
+        .await
+        .unwrap();
+    let (status, answer) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/tools/{}", held.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn invalid_apt_auth_is_rejected_before_it_is_recorded(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    const SENTINEL: &str = "example-test-value";
+    for (field, invalid) in [
+        ("password", format!("{SENTINEL} with spaces")),
+        ("password", format!("{SENTINEL}\t")),
+        ("login", format!("{SENTINEL}\0")),
+        ("password", SENTINEL.repeat(35)),
+    ] {
+        let mut def = definition();
+        def["auth"] = json!({"login": "user", "password": "valid"});
+        def["auth"][field] = json!(invalid);
+        let (status, body) = post(
+            &state,
+            "/api/v1/apt-repositories",
+            json!({"node": "n1", "name": "github-cli", "definition": def}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], "tool.repository_invalid");
+        assert!(!body.to_string().contains(SENTINEL));
+    }
+    assert!(tdb::list_repositories("n1").await.unwrap().is_empty());
+    assert!(db::running_operations().await.unwrap().is_empty());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn repository_adoption_requires_observed_source_and_key(app: Application) {
+    use orbit_proto::state::AptRepositoryState;
+    use sha2::{Digest, Sha256};
+
+    let state = state(&app).await;
+    node("n1").await;
+    let repo = tdb::upsert_repository("n1", "github-cli", &definition(), None, Utc::now())
+        .await
+        .unwrap();
+    tdb::set_repository_status(repo.id, "ready", None, Utc::now())
+        .await
+        .unwrap();
+    let input =
+        json!({"node": "n1", "manager": "apt", "package": "gh", "repository": "github-cli"});
+    report(&state, "n1", &[("apt", "gh", "2.0")]);
+
+    let (status, body) = post(&state, "/api/v1/tools/adopt", input.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "tool.repository_adoption_mismatch");
+
+    let sources = "Types: deb\nURIs: https://cli.github.com/packages\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/orbit-github-cli.gpg\n";
+    let mut observed = state.node_states.fresh("n1", Utc::now()).unwrap();
+    for (digest, key, expected) in [
+        ("wrong-source".to_owned(), FINGERPRINT, StatusCode::CONFLICT),
+        (
+            format!("{:x}", Sha256::digest(sources)),
+            "wrong-key",
+            StatusCode::CONFLICT,
+        ),
+        (
+            format!("{:x}", Sha256::digest(sources)),
+            FINGERPRINT,
+            StatusCode::CREATED,
+        ),
+    ] {
+        observed.observed_at = Utc::now();
+        observed.apt_repositories.insert(
+            "github-cli".to_owned(),
+            AptRepositoryState {
+                sources_sha256: digest,
+                primary_fingerprint: key.to_owned(),
+            },
+        );
+        state.node_states.record(observed.clone(), Utc::now());
+        let (status, body) = post(&state, "/api/v1/tools/adopt", input.clone()).await;
+        assert_eq!(status, expected, "{body}");
+        if expected == StatusCode::CONFLICT {
+            assert_eq!(body["error"]["code"], "tool.repository_adoption_mismatch");
+        } else {
+            assert_eq!(body["data"]["tool"]["repository"], "github-cli");
+        }
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn failed_tool_writes_can_only_be_retried_by_their_verb(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    let tool = owned("n1", "jq", None).await;
+    let install = json!({"node": "n1", "manager": "apt", "package": "jq"});
+    let update = format!("/api/v1/tools/{}/update", tool.id);
+
+    tdb::set_failed(tool.id, "update", "tool.download_failed", Utc::now())
+        .await
+        .unwrap();
+    let (status, body) = post(&state, "/api/v1/tools", install.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "tool.state_invalid");
+
+    tdb::set_failed(tool.id, "install", "tool.download_failed", Utc::now())
+        .await
+        .unwrap();
+    let (status, body) = post(&state, &update, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "tool.state_invalid");
+
+    tdb::set_failed(tool.id, "remove", "tool.package_held", Utc::now())
+        .await
+        .unwrap();
+    for (uri, payload) in [
+        ("/api/v1/tools", install.clone()),
+        ("/api/v1/tools/adopt", install),
+        (&update, json!({})),
+    ] {
+        let (status, body) = post(&state, uri, payload).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "tool.state_invalid");
+    }
 }

@@ -106,11 +106,11 @@ pub(super) async fn send(
 ) -> Result<ActionResult, JobError> {
     let send = bus.send(node, order, timeout);
     let Ok(run) = STEPS.try_with(|s| Arc::clone(&s.run)) else {
-        return Ok(send.await?);
+        return send.await;
     };
     // Let the job's existing failure path finish its cleanup after it observes cancellation.
     if SETTLING.try_with(|()| ()).is_ok() || run.stopped.load(Ordering::Acquire) {
-        return Ok(send.await?);
+        return send.await;
     }
     tokio::pin!(send);
     let result = tokio::select! {

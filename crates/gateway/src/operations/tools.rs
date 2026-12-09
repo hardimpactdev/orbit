@@ -6,10 +6,9 @@
 //! and an `install_id`; the swap runs after the answer. The job then waits for the heartbeat that
 //! reports that swap's outcome ([`wait_for_swap`], `dev/agent-tool-contract.md`).
 //!
-//! Every job reads its Tool or repository record when it starts, on its first run and after a Gateway restart alike
-//! ([`resume`]): the agent input comes from the records (a repository login from its encrypted column), the Gateway
-//! seals it for the node again, and the job sends the same order id, so the agent answers an order it already ran from
-//! its journal. A resumed agent swap waits for its heartbeat again.
+//! Jobs read the current Tool or repository and keep the node lock through result recording.
+//! Repository logins come from the encrypted column and are sealed for the node.
+//! A Gateway restart fails these short Operations, which callers may retry.
 
 use crate::operations::JobError;
 
@@ -23,10 +22,7 @@ use uuid::Uuid;
 use super::{JobResult, db_err, send_action, send_order, step_order_id};
 use crate::{
     AppState,
-    db::{
-        self,
-        tools::{self as tdb, Intent, Tool},
-    },
+    db::tools::{self as tdb, Intent, Tool},
     locks::Claim,
 };
 
@@ -52,7 +48,7 @@ async fn require_online(state: &AppState, node: &str) -> Result<(), JobError> {
 /// The Tool record uses its manager failure code for errors outside the Tool domain.
 fn error_code(error: &JobError) -> &str {
     let code = error.code();
-    if code.starts_with("tool.") {
+    if code.starts_with("tool.") || code == "operation.timed_out" {
         code
     } else {
         "tool.manager_failed"
@@ -109,16 +105,8 @@ async fn load(id: i64) -> Result<Tool, String> {
 }
 
 /// tool.install and tool.update: sends the Tool and records the answer. `claim` holds the node.
-/// `previous` is the installed Tool's intent before this write changed it (the Operation's input keeps it): when a
-/// Process that runs the Tool fails its check and the agent rolls the Tool back (`tool.upgrade_rolled_back`), the
-/// previous version runs again, so its intent comes back too (`dev/upgrade-contract.md`).
-pub async fn write(
-    state: AppState,
-    id: i64,
-    verb: &'static str,
-    previous: Option<Intent>,
-    claim: Claim,
-) -> JobResult {
+/// When a Process check rolls the Tool back, restore its confirmed intent.
+pub async fn write(state: AppState, id: i64, verb: &'static str, claim: Claim) -> JobResult {
     let tool = load(id).await?;
     let kind = if verb == "install" {
         action::TOOL_INSTALL
@@ -126,22 +114,18 @@ pub async fn write(
         action::TOOL_UPDATE
     };
     let res = match require_online(&state, &tool.node).await {
-        Ok(()) => send_action(&state, &tool.node, kind, input(&tool, false).await?).await,
+        Ok(()) => match input(&tool, false).await {
+            Ok(params) => send_action(&state, &tool.node, kind, params).await,
+            Err(e) => Err(e.into()),
+        },
         Err(e) => Err(e),
     };
     let res = match res {
         Ok(out) => settle_swap(&state, &tool, out).await,
         Err(e) => Err(e),
     };
+    record_write(&tool, verb, tool.rollback_intent().as_ref(), &res).await?;
     drop(claim);
-    match (&res, previous) {
-        (Err(e), Some(before)) if error_code(e) == ROLLED_BACK => {
-            tdb::restore(tool.id, &before, ROLLED_BACK, Utc::now())
-                .await
-                .map_err(db_err)?;
-        }
-        _ => record(&tool, verb, &res).await?,
-    }
     res
 }
 
@@ -234,12 +218,20 @@ pub fn swap_outcome(hb: &Heartbeat, id: Uuid, version: &str) -> Option<Result<()
     }
 }
 
-/// Records a write's outcome on the Tool.
-async fn record(tool: &Tool, verb: &str, res: &JobResult) -> Result<(), String> {
+/// Records a write's result and restores the confirmed intent when the package was rolled back.
+async fn record_write(
+    tool: &Tool,
+    verb: &str,
+    previous: Option<&Intent>,
+    res: &JobResult,
+) -> Result<(), String> {
     let now = Utc::now();
-    match res {
-        Ok(out) => tdb::set_installed(tool.id, out["installed_version"].as_str(), now).await,
-        Err(e) => tdb::set_failed(tool.id, verb, error_code(e), now).await,
+    match (res, previous) {
+        (Err(e), Some(before)) if error_code(e) == ROLLED_BACK => {
+            tdb::restore(tool.id, before, ROLLED_BACK, now).await
+        }
+        (Ok(out), _) => tdb::set_installed(tool.id, out["installed_version"].as_str(), now).await,
+        (Err(e), _) => tdb::set_failed(tool.id, verb, error_code(e), now).await,
     }
     .map_err(db_err)
 }
@@ -249,23 +241,18 @@ async fn record(tool: &Tool, verb: &str, res: &JobResult) -> Result<(), String> 
 pub async fn remove(state: AppState, id: i64, claim: Claim) -> JobResult {
     let tool = load(id).await?;
     let res = match require_online(&state, &tool.node).await {
-        Ok(()) => {
-            send_action(
-                &state,
-                &tool.node,
-                action::TOOL_REMOVE,
-                input(&tool, true).await?,
-            )
-            .await
-        }
+        Ok(()) => match input(&tool, true).await {
+            Ok(params) => send_action(&state, &tool.node, action::TOOL_REMOVE, params).await,
+            Err(e) => Err(e.into()),
+        },
         Err(e) => Err(e),
     };
-    drop(claim);
     match &res {
         Ok(_) => tdb::delete(id).await,
         Err(e) => tdb::set_failed(id, "remove", error_code(e), Utc::now()).await,
     }
     .map_err(db_err)?;
+    drop(claim);
     res
 }
 
@@ -301,6 +288,10 @@ pub async fn converge_tools(
     tools: &[Tool],
     order: String,
 ) -> JobResult {
+    if tools.is_empty() {
+        return Ok(json!({"repositories": [], "tools": [], "changed": 0}));
+    }
+    let params = converge_params(tools).await?;
     for t in tools {
         tdb::set_status(
             t.id,
@@ -314,14 +305,7 @@ pub async fn converge_tools(
         .await
         .map_err(db_err)?;
     }
-    let sent = send_order(
-        state,
-        node,
-        action::TOOL_CONVERGE,
-        converge_params(tools).await?,
-        order,
-    )
-    .await;
+    let sent = send_order(state, node, action::TOOL_CONVERGE, params, order).await;
     let mut out = match sent {
         Ok(out) => out,
         Err(e) => {
@@ -357,7 +341,13 @@ pub async fn converge_tools(
                     failures.push(format!("tool {}/{}: {e}", tool.manager, tool.package));
                 }
             }
-            record(tool, verb_of(tool), &settled).await?;
+            record_write(
+                tool,
+                verb_of(tool),
+                tool.rollback_intent().as_ref(),
+                &settled,
+            )
+            .await?;
         }
     }
     if failures.is_empty() {
@@ -379,15 +369,9 @@ fn verb_of(tool: &Tool) -> &'static str {
 /// tool.converge (`tool:converge`): every chosen Tool, whatever the node reports.
 pub async fn converge(state: AppState, node: String, ids: Vec<i64>, claim: Claim) -> JobResult {
     let order = step_order_id(action::TOOL_CONVERGE, "tools");
-    let mut tools = Vec::new();
-    for id in ids {
-        tools.push(load(id).await?);
-    }
-    let res = match require_online(&state, &node).await {
-        Ok(()) if tools.is_empty() => Ok(json!({"repositories": [], "tools": [], "changed": 0})),
-        Ok(()) => converge_tools(&state, &node, &tools, order).await,
-        Err(e) => Err(e),
-    };
+    let tools = tools_by_id(&node, &ids).await?;
+    require_online(&state, &node).await?;
+    let res = converge_tools(&state, &node, &tools, order).await;
     drop(claim);
     res
 }
@@ -406,7 +390,6 @@ pub async fn apt_repository_add(state: AppState, id: i64, claim: Claim) -> JobRe
         Ok(()) => send_action(&state, &repo.node, action::TOOL_APT_REPOSITORY_ADD, params).await,
         Err(e) => Err(e),
     };
-    drop(claim);
     let (status, code) = match &res {
         Ok(_) => ("ready", None),
         Err(e) => ("failed", Some(error_code(e))),
@@ -414,6 +397,7 @@ pub async fn apt_repository_add(state: AppState, id: i64, claim: Claim) -> JobRe
     tdb::set_repository_status(id, status, code, Utc::now())
         .await
         .map_err(db_err)?;
+    drop(claim);
     res
 }
 
@@ -435,19 +419,25 @@ pub async fn apt_repository_remove(state: AppState, id: i64, claim: Claim) -> Jo
         }
         Err(e) => Err(e),
     };
-    drop(claim);
     match &res {
         Ok(_) => tdb::delete_repository(id).await,
         Err(e) => tdb::set_repository_status(id, "failed", Some(error_code(e)), Utc::now()).await,
     }
     .map_err(db_err)?;
+    drop(claim);
     res
 }
 
-/// A node's Tools that converge sends, by id.
+/// Loads the selected Tools in scope order and drops any that are no longer desired.
 pub async fn tools_by_id(node: &str, ids: &[i64]) -> Result<Vec<Tool>, String> {
-    let all = db::tools::list(node).await.map_err(db_err)?;
-    Ok(all.into_iter().filter(|t| ids.contains(&t.id)).collect())
+    let mut desired: std::collections::HashMap<i64, Tool> = tdb::list(node)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .filter(|t| crate::converge::desired_tool(t).is_some())
+        .map(|t| (t.id, t))
+        .collect();
+    Ok(ids.iter().filter_map(|id| desired.remove(id)).collect())
 }
 
 #[cfg(test)]

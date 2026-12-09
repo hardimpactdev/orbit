@@ -172,7 +172,7 @@ impl Bus {
         node: &str,
         order: &Order,
         wait: Duration,
-    ) -> Result<ActionResult, String> {
+    ) -> Result<ActionResult, orbit_proto::ActionError> {
         let deadline = tokio::time::Instant::now() + wait;
         let rx = self.wait_for(node, &order.id);
         let _forget = Forget(self, &order.id);
@@ -186,15 +186,15 @@ impl Bus {
                     tracing::debug!(%err, %node, order = %order.id, "order not stored yet");
                     tokio::time::sleep(STORE_RETRY).await;
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(err.into()),
             }
         }
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => Err("the receipt waiter was dropped".into()),
-            Err(_) => Err(format!(
-                "node {node} did not answer within {}s",
-                wait.as_secs()
+            Err(_) => Err(orbit_proto::ActionError::coded(
+                "operation.timed_out",
+                format_args!("node {node} did not answer within {}s", wait.as_secs()),
             )),
         }
     }

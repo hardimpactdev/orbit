@@ -250,6 +250,7 @@ mod tests {
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: crate::pki::reported(name).await,
                 bridge_address: None,
+                apt_repositories: Default::default(),
                 firewall: Some(orbit_proto::firewall::FirewallState {
                     mode: orbit_proto::firewall::PolicyMode::Enforce,
                     detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),

@@ -118,33 +118,24 @@ impl Repository {
         {
             return invalid("signing_key.fingerprint");
         }
-        if let Some(auth) = &self.auth {
-            let ok = |v: &str| {
-                !v.is_empty() && v.len() <= 512 && !v.bytes().any(|b| b <= b' ' || b == 127)
-            };
-            if !ok(&auth.login) || !ok(&auth.password) {
-                return invalid("auth");
-            }
+        if let Some(auth) = &self.auth
+            && (!orbit_proto::apt_repository::auth_token(&auth.login)
+                || !orbit_proto::apt_repository::auth_token(&auth.password))
+        {
+            return invalid("auth");
         }
         Ok(())
     }
 
     /// The `.sources` file (deb822).
     pub fn sources(&self, keyring: &Path) -> String {
-        let mut text = format!(
-            "Types: deb\nURIs: {}\nSuites: {}\nComponents: {}\n",
-            self.uris.join(" "),
-            self.suites.join(" "),
-            self.components.join(" ")
-        );
-        if !self.architectures.is_empty() {
-            text.push_str(&format!(
-                "Architectures: {}\n",
-                self.architectures.join(" ")
-            ));
-        }
-        text.push_str(&format!("Signed-By: {}\n", keyring.display()));
-        text
+        orbit_proto::apt_repository::sources(
+            &self.uris,
+            &self.suites,
+            &self.components,
+            &self.architectures,
+            keyring,
+        )
     }
 
     /// The `auth.conf.d` lines: one `machine` entry per URI, without its scheme.

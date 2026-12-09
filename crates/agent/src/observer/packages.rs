@@ -5,9 +5,11 @@
 
 use base64::Engine;
 use orbit_proto::rpc::{ManagerScan, ScanState, ToolScanReply};
+use orbit_proto::state::AptRepositoryState;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
 /// A state or key file larger than this is left out.
@@ -61,6 +63,36 @@ pub fn installed() -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Bounded source and keyring evidence for the managed repositories.
+pub fn apt_repositories(prefix: &str) -> BTreeMap<String, AptRepositoryState> {
+    let source_dir = Path::new("/etc/apt/sources.list.d");
+    let keyring_dir = Path::new("/etc/apt/keyrings");
+    let tag = format!("{prefix}-");
+    let Ok(entries) = std::fs::read_dir(source_dir) else {
+        return BTreeMap::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let stem = file.to_str()?.strip_suffix(".sources")?;
+            let name = stem.strip_prefix(&tag)?;
+            let source = small_file_bytes(&entry.path())?;
+            let keyring = small_file_bytes(&keyring_dir.join(format!("{stem}.gpg")))?;
+            let fingerprints = orbit_proto::apt_repository::openpgp_primary_fingerprints(&keyring);
+            let [primary_fingerprint]: [String; 1] = fingerprints.try_into().ok()?;
+            Some((
+                name.to_owned(),
+                AptRepositoryState {
+                    sources_sha256: format!("{:x}", Sha256::digest(source)),
+                    primary_fingerprint,
+                },
+            ))
+        })
+        .take(MAX_FILES)
+        .collect()
+}
+
 /// The apt fact: installed packages, the source files and the public signing keys, which the Gateway compares with a
 /// Tool's repository.
 pub fn apt() -> Value {
@@ -78,13 +110,24 @@ pub fn apt() -> Value {
     json!({"packages": apt_packages(&status), "sources": sources, "keys": keys})
 }
 
-/// One regular file of at most 64 KiB: its path, sha256 and content as base64.
-fn small_file(path: &Path) -> Option<Value> {
+/// Reads a small file if its directory entry is a regular file.
+fn small_file_bytes(path: &Path) -> Option<Vec<u8>> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > FILE_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= FILE_BYTES).then_some(bytes)
+}
+
+/// One regular file of at most 64 KiB: its path, sha256 and content as base64.
+fn small_file(path: &Path) -> Option<Value> {
+    let bytes = small_file_bytes(path)?;
     Some(json!({
         "path": path.to_string_lossy(),
         "sha256": format!("{:x}", Sha256::digest(&bytes)),

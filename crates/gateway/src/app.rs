@@ -671,6 +671,7 @@ mod tests {
         let mut statements = vec![
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
+            "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite TEXT".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite_known INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE processes ADD COLUMN rendered_projection TEXT".to_owned(),
@@ -887,6 +888,7 @@ mod tests {
                 "DROP TABLE clusters",
                 "DROP TABLE gateway_release_automation",
                 "ALTER TABLE nodes DROP COLUMN lan_ip",
+                "ALTER TABLE tools DROP COLUMN confirmed_intent",
                 "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
             ] {
                 db::sql(statement).unwrap().statement().await.unwrap();

@@ -273,6 +273,8 @@ pub struct AppState {
     pub bus: Arc<bus::Bus>,
     /// The NATS subject prefix shared with every agent.
     pub subject_prefix: Arc<str>,
+    /// The agent file and unit name prefix.
+    pub name_prefix: Arc<str>,
     /// The serving host acts with control-plane authority.
     pub serving_node: Option<Arc<str>>,
     /// Services that stop when a node access grant ends.
@@ -334,6 +336,7 @@ impl AppState {
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
             nats,
             subject_prefix: config.subject_prefix.as_str().into(),
+            name_prefix: config.bootstrap.prefix.as_str().into(),
             serving_node: config.serving.as_ref().map(|s| s.node.as_str().into()),
             access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),
@@ -381,6 +384,7 @@ impl AppState {
             )),
             nats,
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
+            name_prefix: orbit_proto::DEFAULT_NAME_PREFIX.into(),
             serving_node: Some(api::tests::SERVING_NODE.into()),
             access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),
