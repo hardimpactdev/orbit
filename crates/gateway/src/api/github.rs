@@ -542,9 +542,11 @@ pub(crate) async fn show_data() -> ApiResult<Value> {
 }
 
 /// Reads the App's installations from GitHub and stores them. The last list stays when GitHub fails.
-async fn refresh(api: &str) -> Result<usize, ApiError> {
+async fn refresh(state: &AppState) -> Result<usize, ApiError> {
+    // Repository membership can change even when the list of installation IDs stays the same.
+    state.github_reads.clear();
     let credentials = Credentials::stored().await.map_err(github_error)?;
-    let installations = github::installations(api, &credentials)
+    let installations = github::installations(&state.github_api, &credentials)
         .await
         .map_err(github_error)?;
     gdb::observe(credentials.app_id, &installations, Utc::now()).await?;
@@ -553,22 +555,23 @@ async fn refresh(api: &str) -> Result<usize, ApiError> {
 
 /// `github:app:sync`: reads the installations now and answers like `show`.
 async fn sync(state: Inject<AppState>) -> ApiResult {
-    Ok(data(sync_data(&state.github_api).await?))
+    Ok(data(sync_data(&state).await?))
 }
 
-pub(crate) async fn sync_data(api: &str) -> ApiResult<Value> {
-    refresh(api).await?;
+pub(crate) async fn sync_data(state: &AppState) -> ApiResult<Value> {
+    refresh(state).await?;
     Ok(view(stored_app().await?.as_ref(), Utc::now()))
 }
 
 /// `github:app:destroy`: deletes the App's identity, key, webhook secret and installation list from the Gateway.
 /// GitHub offers no API that deletes an App registration, so the answer carries the page where the owner deletes it.
-async fn destroy() -> ApiResult {
-    Ok(data(destroy_data().await?))
+async fn destroy(state: Inject<AppState>) -> ApiResult {
+    Ok(data(destroy_data(&state).await?))
 }
 
-pub(crate) async fn destroy_data() -> ApiResult<Value> {
+pub(crate) async fn destroy_data(state: &AppState) -> ApiResult<Value> {
     let app = gdb::delete_app().await?.ok_or_else(app_missing)?;
+    state.github_reads.clear();
     let mut view = view(Some(&app), Utc::now());
     view["installations"] = json!([]);
     view["installations_status"] = json!("unknown");
@@ -616,7 +619,7 @@ async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> Ap
         return Ok(data(json!({"event": event, "handled": "pong"})).into_response());
     }
     if INSTALLATION_EVENTS.contains(&event.as_str()) {
-        let count = refresh(&state.github_api).await?;
+        let count = refresh(&state).await?;
         return Ok(
             data(json!({"event": event, "handled": "synced", "installations": count}))
                 .into_response(),

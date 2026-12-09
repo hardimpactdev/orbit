@@ -290,7 +290,7 @@ pub async fn deploy(
                     "the Instance has no deployment branch",
                 )
             })?;
-            crate::source::head(&state.github_api, p, branch)
+            crate::source::head(state, p, branch)
                 .await
                 .map_err(|e| JobError::from(format!("source: {e}")).with_code(e.code()))?
         }

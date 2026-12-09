@@ -310,6 +310,7 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    pub(crate) github_reads: github::read_cache::ReadCache,
     /// Committed record events on their way to clients.
     pub events: realtime::Outbox,
     /// Configured ports used by the deny guard and managed list.
@@ -358,6 +359,7 @@ impl AppState {
             realtime_url: config.realtime_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            github_reads: Default::default(),
             events: realtime::Outbox::default(),
             firewall_ports: config.firewall_ports,
             release: gateway_release::Settings::from_config(
@@ -410,6 +412,7 @@ impl AppState {
             realtime_url: None,
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
+            github_reads: Default::default(),
             events: realtime::Outbox::default(),
             firewall_ports: firewall::GatewayPorts::default(),
             release: gateway_release::Settings::from_config("unused.db", "127.0.0.1:8080", 3)

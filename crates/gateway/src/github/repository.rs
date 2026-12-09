@@ -121,7 +121,11 @@ pub async fn repository_installation(
     if response.status() == 404 {
         return Err(GitHubError::NotInstalled);
     }
-    ok_json(&response)?["id"]
+    let installation = ok_json(&response)?;
+    if installation["suspended_at"].is_string() {
+        return Err(GitHubError::NotInstalled);
+    }
+    installation["id"]
         .as_i64()
         .filter(|id| *id > 0)
         .ok_or(GitHubError::Unavailable)

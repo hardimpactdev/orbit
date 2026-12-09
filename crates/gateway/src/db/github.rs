@@ -152,13 +152,16 @@ pub async fn insert_app(
     .await
 }
 
-/// Deletes the App, its observation and any pending registration. Answers the App that was stored.
+/// Deletes the App, its observation and any pending registration when an App is stored. Answers the App that was
+/// stored, or `None` without touching a pending registration.
 pub async fn delete_app() -> Result<Option<App>> {
     crate::db::transaction(async |_| {
-        let app = app().await?;
+        let Some(app) = app().await? else {
+            return Ok(None);
+        };
         sql("DELETE FROM github_app")?.update().await?;
         sql("DELETE FROM github_app_registration")?.update().await?;
-        Ok(app)
+        Ok(Some(app))
     })
     .await
 }

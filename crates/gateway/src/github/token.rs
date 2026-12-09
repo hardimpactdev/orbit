@@ -51,7 +51,7 @@ impl std::fmt::Debug for Token {
 }
 
 /// Decision 10 caps reuse at 45 minutes from the mint.
-const CACHE_TTL: Duration = Duration::from_secs(45 * 60);
+pub(super) const CACHE_TTL: Duration = Duration::from_secs(45 * 60);
 /// Leave time for a caller to use a token before GitHub stops accepting it.
 const EXPIRY_MARGIN: TimeDelta = TimeDelta::minutes(5);
 
@@ -64,14 +64,30 @@ struct CacheKey {
     permissions: BTreeMap<String, String>,
 }
 
-struct CachedToken {
+pub(super) struct CachedToken {
     token: Token,
     valid_until: Instant,
 }
 
 impl CachedToken {
-    fn usable(&self, now: Instant, utc: DateTime<Utc>) -> bool {
+    pub(super) fn new(token: Token) -> Result<Self, GitHubError> {
+        let remaining = (token.expires_at - Utc::now() - EXPIRY_MARGIN)
+            .to_std()
+            .ok()
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(GitHubError::Unavailable)?;
+        Ok(Self {
+            token,
+            valid_until: Instant::now() + CACHE_TTL.min(remaining),
+        })
+    }
+
+    pub(super) fn usable(&self, now: Instant, utc: DateTime<Utc>) -> bool {
         now < self.valid_until && self.token.expires_at - utc > EXPIRY_MARGIN
+    }
+
+    pub(super) fn secret(&self) -> &str {
+        &self.token.token
     }
 }
 
@@ -194,15 +210,7 @@ impl TokenCache {
         }
         *entry = None;
         let token = mint(api, repository, &jwt, installation_id, permissions).await?;
-        let remaining = (token.expires_at - Utc::now() - EXPIRY_MARGIN)
-            .to_std()
-            .ok()
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or(GitHubError::Unavailable)?;
-        *entry = Some(CachedToken {
-            valid_until: Instant::now() + CACHE_TTL.min(remaining),
-            token: token.clone(),
-        });
+        *entry = Some(CachedToken::new(token.clone())?);
         Ok(token)
     }
 
@@ -248,7 +256,7 @@ async fn installation(
     Ok((id, installation))
 }
 
-async fn mint(
+pub(super) async fn mint(
     api: &str,
     repository: &Repository,
     jwt: &str,
