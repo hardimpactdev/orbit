@@ -8,10 +8,7 @@ use tempfile::{Builder, TempDir};
 use crate::Error;
 
 pub(super) fn default_base() -> Option<&'static Path> {
-    #[cfg(target_os = "linux")]
-    return Some(Path::new("/dev/shm"));
-    #[cfg(not(target_os = "linux"))]
-    None
+    cfg!(target_os = "linux").then(|| Path::new("/dev/shm"))
 }
 
 pub(super) fn create(base: &Path) -> Result<TempDir, Error> {
