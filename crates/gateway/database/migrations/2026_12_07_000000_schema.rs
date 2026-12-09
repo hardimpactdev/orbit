@@ -651,6 +651,22 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ensure_tool_confirmed_intent(tx).await?;
     ensure_development_mail(tx).await?;
     ensure_gateway_releases(tx).await?;
+    tx.query(
+        "CREATE TABLE IF NOT EXISTS deployment_rollback_blocks (
+            instance_id INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
+            sha TEXT NOT NULL,
+            PRIMARY KEY (instance_id, sha)
+        )",
+    )
+    .statement()
+    .await?;
+    tx.query(
+        "INSERT OR IGNORE INTO deployment_rollback_blocks (instance_id, sha)
+         SELECT instance_id, from_commit FROM deployments
+         WHERE kind = 'rollback' AND from_commit IS NOT NULL AND from_commit IS NOT target_commit",
+    )
+    .statement()
+    .await?;
     tx.query(GATEWAY_RELEASE_AUTOMATION).statement().await?;
     tx.query("INSERT OR IGNORE INTO gateway_release_automation (id) VALUES (1)")
         .statement()

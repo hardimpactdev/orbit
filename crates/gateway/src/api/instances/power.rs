@@ -95,7 +95,7 @@ pub(super) async fn wake_held(
             db::Status::Failed | db::Status::Cancelled => {
                 return Ok(Err(op.error.unwrap_or_default()));
             }
-            db::Status::Running => {
+            db::Status::Queued | db::Status::Running => {
                 if !ended.next().await {
                     return Ok(Err(format!(
                         "the wake (Operation {op_id}) is still running"

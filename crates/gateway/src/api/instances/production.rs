@@ -364,7 +364,7 @@ async fn clone(
 /// Starts instance.rollback of a production Instance with a retained release.
 async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     super::wait_for_processes(&state, find(&id).await?.id).await?;
-    // The busy check and the record share one transaction, so a rollback cannot pass beside a deploy.
+    // The queued deploy can only claim its job on the other side of this transaction.
     let (id, op) = crate::api::transaction(async || {
         let i = find(&id).await?;
         if !i.is_production() {
@@ -373,10 +373,13 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
                 "only a production Instance rolls back",
             ));
         }
-        if i.status != status::ACTIVE
-            || crate::operations::instances::busy(i.id, &crate::operations::instances::busy_kinds())
-                .await
-        {
+        let queued = db::queued_deploy(i.id).await?;
+        let running = state.locks.operation_holding(
+            &crate::operations::instances::instance_key(i.id),
+            &crate::operations::instances::busy_kinds(),
+            queued.as_ref().map(|op| op.id),
+        );
+        if i.status != status::ACTIVE || running.is_some() {
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("instance {} is {} or busy", i.id, i.status),
@@ -389,6 +392,32 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
             ));
         }
         let op = operations::record(&i.node, ops::ROLLBACK, json!({"instance_id": i.id})).await?;
+        let now = op.created_at;
+        if let Some(mut queued) = queued {
+            queued.status = db::Status::Cancelled;
+            queued.error_code = Some("operation.superseded".into());
+            queued.error = Some(format!(
+                "operation.superseded: superseded by rollback {}",
+                op.id
+            ));
+            queued.result = Some(json!({"superseded_by": op.id, "cancel_requested": true}));
+            queued.finished_at = Some(now);
+            db::finish_operation_in_tx(&queued).await?;
+        }
+        let operation = op.id.to_string();
+        crate::db::deployments::open_rollback(
+            &crate::db::deployments::Start {
+                instance_id: i.id,
+                operation: &operation,
+                kind: crate::db::deployments::kind::ROLLBACK,
+                origin: crate::db::deployments::origin::MANUAL,
+                branch: i.deployment_branch(),
+                commit: i.release_old.as_deref(),
+                from_commit: i.release_live.as_deref(),
+            },
+            now,
+        )
+        .await?;
         Ok((i.id, op))
     })
     .await?;

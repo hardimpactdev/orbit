@@ -30,7 +30,7 @@ pub struct NewActivity {
     pub method: String,
     pub path: String,
     pub status: &'static str,
-    pub http_status: u16,
+    pub http_status: Option<u16>,
     pub error_code: Option<String>,
     pub message: Option<String>,
     /// The node the caller's WireGuard address belongs to, if any.
@@ -136,7 +136,7 @@ pub async fn insert(a: &NewActivity) -> Result<i64> {
     .bind(&a.method)
     .bind(&a.path)
     .bind(a.status)
-    .bind(i64::from(a.http_status))
+    .bind(a.http_status.map(i64::from))
     .bind(&a.error_code)
     .bind(&a.message)
     .bind(&a.caller_ip)

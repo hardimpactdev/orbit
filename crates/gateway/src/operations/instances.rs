@@ -881,6 +881,7 @@ pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: St
     let (i, p) = load(id).await?;
     let run = super::deployments::Run {
         instance_id: i.id,
+        node: &i.node,
         kind: crate::db::deployments::kind::DEPLOY,
         origin: &origin,
         branch: if i.is_production() {

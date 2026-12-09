@@ -469,6 +469,42 @@ async fn a_rollback_is_history_that_pauses_auto_deploy_and_blocks_the_rolled_awa
     assert!(shown["data"]["events"].is_array());
     let (st, _) = call(&s, Method::GET, "/api/v1/deployments/999999", None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+    // An unchanged tick does not repeat Activity or alerts.
+    let now = Utc::now();
+    for minute in [0, 1] {
+        let i = idb::get(id).await.unwrap().unwrap();
+        crate::operations::auto_deploy::tick_one_at(
+            &s,
+            &i,
+            now + chrono::Duration::minutes(minute),
+        )
+        .await
+        .unwrap();
+    }
+    let activities = |command| {
+        format!("/api/v1/activities?command={command}&target_type=instance&target_id={id}")
+    };
+    let (_, logs) = call(&s, Method::GET, &activities("auto_deploy.paused"), None).await;
+    assert_eq!(logs["data"].as_array().unwrap().len(), 1);
+    let (_, logs) = call(&s, Method::GET, &activities("instance.deploy"), None).await;
+    assert_eq!(logs["data"][0]["operation_id"], op.id.to_string());
+    let (_, alerts) = call(&s, Method::GET, &activities("release:alert"), None).await;
+    let alerts = alerts["data"].as_array().unwrap();
+    assert_eq!(alerts.len(), 2);
+    let mut kinds = Vec::new();
+    for row in alerts {
+        let (_, detail) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/activities/{}", row["id"]),
+            None,
+        )
+        .await;
+        kinds.push(detail["data"]["properties"]["kind"].clone());
+    }
+    assert!(kinds.contains(&json!("instance_deploy_failed")));
+    assert!(kinds.contains(&json!("instance_deploy_paused")));
+
     // The rollback paused automatic deployment, and blocks c2 even after a resume.
     let err = crate::operations::auto_deploy::admit(&s, id, &c3)
         .await
@@ -1093,4 +1129,279 @@ async fn clone_refuses_reserved_platform_hostnames_and_invalid_domains(app: Appl
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}: {res}");
         assert_eq!(res["error"]["code"], "validation.failed", "{invalid}");
     }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn rollback_cancels_only_a_queued_deploy_and_preserves_its_block(app: Application) {
+    use crate::operations::{self, auto_deploy, instances::DEPLOY};
+
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    let base = format!("/api/v1/instances/{id}");
+    let c3 = "3".repeat(40);
+    let queued = operations::record_queued_deploy(
+        "prod",
+        json!({"instance_id": id, "commit": c3, "origin": "automatic"}),
+    )
+    .await
+    .unwrap();
+    let (status, shown) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/operations/{}", queued.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["data"]["status"], "queued");
+    assert_eq!(shown["data"]["poll_after_seconds"], 2);
+
+    let (status, spawned) = call(&s, Method::POST, &format!("{base}/rollback"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{spawned}");
+    let (_, shown) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/operations/{}", queued.id),
+        None,
+    )
+    .await;
+    assert_eq!(shown["data"]["status"], "cancelled");
+    assert_eq!(shown["data"]["error_code"], "operation.superseded");
+    assert_eq!(
+        shown["data"]["result"]["superseded_by"],
+        spawned["data"]["id"]
+    );
+    assert!(shown["data"]["poll_after_seconds"].is_null());
+    let (ran, observed) = tokio::sync::oneshot::channel();
+    operations::run(&s, queued, |_| async move {
+        let _ = ran.send(());
+        Ok(json!(null))
+    });
+    assert!(observed.await.is_err(), "a superseded deploy ran");
+    settle(&s, &spawned["data"]).await;
+
+    // The block survives the same history retention that keeps the API list bounded.
+    for index in 0..db::deployments::KEEP {
+        let operation = format!("later-{index}");
+        db::deployments::open(
+            &db::deployments::Start {
+                instance_id: id,
+                operation: &operation,
+                kind: db::deployments::kind::DEPLOY,
+                origin: db::deployments::origin::MANUAL,
+                branch: Some("main"),
+                commit: None,
+                from_commit: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db::deployments::finish(&operation, &Default::default(), Utc::now())
+            .await
+            .unwrap();
+    }
+    assert!(
+        db::deployments::for_instance(id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|d| d.kind != "rollback")
+    );
+    let (status, _) = call(
+        &s,
+        Method::POST,
+        &format!("{base}/auto-deploy/enable"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let blocked = auto_deploy::admit(&s, id, &"2".repeat(40))
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.0, "deployment.commit_blocked");
+
+    let claimed =
+        operations::record_queued_deploy("prod", json!({"instance_id": id, "commit": c3}))
+            .await
+            .unwrap();
+    assert_eq!(claimed.kind, DEPLOY);
+    assert!(db::claim_operation(claimed.id).await.unwrap());
+    let (status, refused) = call(&s, Method::POST, &format!("{base}/rollback"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["error"]["code"], "operation.target_busy");
+}
+
+fn production_source_app() -> Application {
+    crate::app::testing_with(|state| {
+        state.github_api = "https://api.github.test".into();
+        state.release_alert_webhook = Some(crate::release_alerts::WebhookConfig {
+            url: "https://hooks.test/deploy".into(),
+            secret: "test-secret".into(),
+        });
+    })
+}
+
+#[laravel::test(app = production_source_app)]
+async fn a_failed_merge_check_is_rechecked_in_five_minutes_and_pending_checks_can_alert(
+    app: Application,
+) {
+    use crate::operations::auto_deploy::tick_one_at;
+    use chrono::Duration;
+    use laravel::http::client;
+
+    let s = state(&app).await;
+    let id = serving(&s).await;
+    crate::github::token::cache_tests::store_app(crate::github::tests::TEST_KEY).await;
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let check = |status: &str, conclusion: Option<&str>| {
+        json!({"total_count": 1, "check_runs": [{
+            "id": 1, "name": "ci", "head_sha": c3, "app": {"slug": "github-actions"},
+            "status": status, "conclusion": conclusion,
+        }]})
+    };
+    let token = |name: &str| {
+        json!({
+            "token": format!("ghs_{name}"),
+            "expires_at": (Utc::now() + Duration::minutes(59)).to_rfc3339(),
+            "permissions": {name: "read", "metadata": "read"},
+        })
+    };
+    let head_path = "api.github.test/repos/a/shop/git/ref/heads/main";
+    let commits_path = "api.github.test/repos/a/shop/commits?*";
+    let checks_path = "api.github.test/repos/a/shop/commits/*/check-runs?*";
+    let http = client::fake()
+        .with(
+            "api.github.test/repos/a/shop/installation",
+            json!({"id": 8}),
+        )
+        .with(
+            "api.github.test/app/installations/8/access_tokens",
+            client::sequence()
+                .push(token("contents"))
+                .push(token("checks")),
+        )
+        .with(head_path, json!({"object": {"sha": c3, "type": "commit"}}))
+        .with(
+            commits_path,
+            json!([{"sha": c3, "parents": [{"sha": c2}]}, {"sha": c2, "parents": []}]),
+        )
+        .with(
+            "api.github.test/repos/a/shop/compare/*",
+            json!({"status": "ahead"}),
+        )
+        .with(
+            checks_path,
+            client::sequence()
+                .push(check("completed", Some("failure")))
+                .push(check("in_progress", None))
+                .push(check("in_progress", None))
+                .push(check("in_progress", None))
+                .push(check("completed", Some("success"))),
+        )
+        .with("hooks.test/deploy", client::response().status(204))
+        .prevent_stray_requests();
+
+    let base = format!("/api/v1/instances/{id}/auto-deploy");
+    let (status, _) = call(
+        &s,
+        Method::PUT,
+        &format!("{base}/policy"),
+        Some(json!({"merge_check": "ci"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&s, Method::POST, &format!("{base}/enable"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let now = Utc::now();
+    for (offset, expected, reads) in [
+        (0, "gate_failed", 1),
+        (299, "gate_failed", 1),
+        (300, "gate_pending", 2),
+        (2100, "gate_pending", 3),
+        (2160, "gate_pending", 4),
+    ] {
+        let i = idb::get(id).await.unwrap().unwrap();
+        tick_one_at(&s, &i, now + Duration::seconds(offset))
+            .await
+            .unwrap();
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/instances/{id}"), None).await;
+        let last = &shown["data"]["auto_deploy"]["last"];
+        assert_eq!(last["result"], expected, "{last}");
+        assert_eq!(
+            last["gate_recheck_at"].as_str().is_some(),
+            expected == "gate_failed"
+        );
+        assert!(last.get("_internal").is_none());
+        assert_eq!(
+            http.recorded()
+                .iter()
+                .filter(|(request, _)| request.url().contains("check-runs?"))
+                .count(),
+            reads
+        );
+    }
+    let (_, rows) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/activities?command=release:alert&target_type=instance&target_id={id}"),
+        None,
+    )
+    .await;
+    assert_eq!(rows["data"].as_array().unwrap().len(), 1);
+    let (_, alert) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/activities/{}", rows["data"][0]["id"]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        alert["data"]["properties"]["kind"],
+        "instance_deploy_stalled"
+    );
+    assert_eq!(alert["data"]["properties"]["subject"]["sha"], c3);
+    assert_eq!(alert["data"]["properties"]["webhook"]["outcome"], "done");
+    let requests = http.recorded();
+    let mut hooks = requests
+        .iter()
+        .filter(|(request, _)| request.url().contains("hooks.test"));
+    let (hook, _) = hooks.next().expect("signed webhook");
+    assert!(hooks.next().is_none());
+    let body = std::str::from_utf8(hook.body()).unwrap();
+    let timestamp = hook.header("X-Orbit-Timestamp").unwrap().parse().unwrap();
+    let expected = crate::release_alerts::sign(timestamp, body, "test-secret");
+    assert_eq!(
+        hook.header("X-Orbit-Signature").unwrap(),
+        format!("sha256={expected}")
+    );
+    let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["event"], "release.alert");
+    assert_eq!(payload["kind"], "instance_deploy_stalled");
+
+    let source = format!("/api/v1/instances/{id}/deployment-source");
+    let (status, head) = call(&s, Method::GET, &format!("{source}/head"), None).await;
+    assert_eq!(status, StatusCode::OK, "{head}");
+    assert_eq!(head["data"], json!({"head": c3, "branch": "main"}));
+    let (status, commits) = call(
+        &s,
+        Method::GET,
+        &format!("{source}/commits?base={c2}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{commits}");
+    assert_eq!(commits["data"]["head"], c3);
+    assert_eq!(commits["data"]["commits"][0]["descends"], true);
+    let (status, checks) = call(
+        &s,
+        Method::GET,
+        &format!("{source}/checks?commit={c3}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{checks}");
+    assert_eq!(checks["data"]["gate"], "ci");
+    assert_eq!(checks["data"]["state"], "passed");
 }

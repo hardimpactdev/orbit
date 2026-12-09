@@ -1342,7 +1342,7 @@ mod tests {
             method: "PATCH".into(),
             path: "/api/v1/nodes/n2".into(),
             status: "succeeded",
-            http_status: 200,
+            http_status: Some(200),
             error_code: None,
             message: None,
             caller_node: None,

@@ -94,6 +94,17 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 db::instances::set_status(id, db::instances::status::FAILED, now).await?;
             }
         }
+        production::ROLLBACK => {
+            db::deployments::finish(
+                &op.id.to_string(),
+                &db::deployments::Finish {
+                    error_code: Some(CODE.into()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await?;
+        }
         conn::HOLD => {
             if let Some(held) = int("held_id")
                 && cdb::get_held(held)

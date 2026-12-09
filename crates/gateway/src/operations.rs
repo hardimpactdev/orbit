@@ -354,12 +354,26 @@ where
 /// Records a running Operation, so a caller can check and record in one transaction. [`run`]
 /// then starts its job, after the transaction commits.
 pub async fn record(node: &str, kind: &str, input: Value) -> crate::db::Result<Operation> {
+    record_with_status(node, kind, input, Status::Running).await
+}
+
+/// Holds the Instance as soon as its deploy is admitted, leaving it open to supersession until claimed.
+pub(crate) async fn record_queued_deploy(node: &str, input: Value) -> crate::db::Result<Operation> {
+    record_with_status(node, instances::DEPLOY, input, Status::Queued).await
+}
+
+async fn record_with_status(
+    node: &str,
+    kind: &str,
+    input: Value,
+    status: Status,
+) -> crate::db::Result<Operation> {
     let op = Operation {
         id: Uuid::new_v4(),
         node: node.into(),
         kind: kind.into(),
         input,
-        status: Status::Running,
+        status,
         result: None,
         error: None,
         error_code: None,
@@ -401,7 +415,7 @@ pub(crate) fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
 /// admission sees them. A rollback of the transaction that records `op` drops them; its end releases them
 /// ([`db::finish_operation`]).
 pub(crate) async fn hold(op: &Operation) -> crate::db::Result<()> {
-    if op.status != Status::Running {
+    if !op.status.is_open() {
         return Ok(());
     }
     let keys = held_keys(&op.kind, &op.input);
@@ -470,6 +484,16 @@ fn spawn(
 ) {
     let id = op.id;
     spawn_job(state, id, async move {
+        if op.status == Status::Queued {
+            match db::claim_operation(id).await {
+                Ok(true) => op.status = Status::Running,
+                Ok(false) => return,
+                Err(err) => {
+                    finish(&mut op, Err(db_err(err).into())).await;
+                    return;
+                }
+            }
+        }
         finish(&mut op, job.await).await;
     });
 }

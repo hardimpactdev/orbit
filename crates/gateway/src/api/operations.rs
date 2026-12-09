@@ -39,7 +39,7 @@ pub fn poll_after_seconds(
     created_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<u64> {
-    if status != Status::Running {
+    if !status.is_open() {
         return None;
     }
     let elapsed = (now - created_at).num_seconds();
@@ -167,7 +167,7 @@ async fn list_page(q: ListQuery) -> ApiResult {
         Some(s) => Some(Status::parse(s).ok_or_else(|| {
             ApiError::validation(
                 "status",
-                "status must be running, succeeded, failed or cancelled",
+                "status must be queued, running, succeeded, failed or cancelled",
             )
         })?),
     };
@@ -209,14 +209,14 @@ async fn cancel(state: Inject<crate::AppState>, Path(id): Path<String>) -> ApiRe
             "The Operation already finished.",
         )
     };
-    if op.status != Status::Running {
+    if !op.status.is_open() {
         return Err(finished());
     }
     if state.operation_runs.request(op.id) {
         return Ok(accepted(op));
     }
     // The runner may have finished between the first read and the signal.
-    if find(&id).await?.status != Status::Running {
+    if !find(&id).await?.status.is_open() {
         return Err(finished());
     }
     Err(ApiError::conflict(

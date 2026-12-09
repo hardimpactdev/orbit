@@ -137,6 +137,30 @@ pub async fn open(s: &Start<'_>, now: DateTime<Utc>) -> Result<i64> {
         .ok_or_else(|| laravel::Error::msg("deployment row missing"))
 }
 
+/// Records the rollback and its auto-deploy block as part of admission.
+pub(crate) async fn open_rollback(s: &Start<'_>, now: DateTime<Utc>) -> Result<()> {
+    open(s, now).await?;
+    if let Some(commit) = s.from_commit.filter(|commit| Some(*commit) != s.commit) {
+        sql("INSERT OR IGNORE INTO deployment_rollback_blocks (instance_id, sha) VALUES (?1, ?2)")?
+            .bind(s.instance_id)
+            .bind(commit)
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Rolled-away commits still blocked after their deployment history ages out.
+pub(crate) async fn rollback_blocks(instance_id: i64) -> Result<Vec<String>> {
+    sql("SELECT sha FROM deployment_rollback_blocks WHERE instance_id = ?1")?
+        .bind(instance_id)
+        .select()
+        .await?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect()
+}
+
 /// Sets the commit a running deploy resolved (the branch head when the caller named none).
 pub async fn set_commit(operation: &str, commit: &str) -> Result<()> {
     sql("UPDATE deployments SET target_commit = ?2 WHERE operation = ?1")?

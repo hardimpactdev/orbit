@@ -470,12 +470,15 @@ pub async fn set_merge_check(id: i64, merge_check: Option<&str>, now: DateTime<U
 }
 
 /// Stores the last automatic deployment tick's result. It changes no `updated_at`: the tick reads, it changes nothing.
-pub async fn set_auto_deploy_state(id: i64, state: &Value) -> Result<()> {
+pub async fn set_auto_deploy_state(id: i64, state: &Value, public_changed: bool) -> Result<()> {
     sql("UPDATE instances SET auto_deploy_state = ?2 WHERE id = ?1")?
         .bind(id)
         .bind(state.to_string())
         .statement()
         .await?;
+    if public_changed {
+        realtime::updated(Record::Instance(id)).await?;
+    }
     Ok(())
 }
 
