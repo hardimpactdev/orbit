@@ -85,6 +85,16 @@ pub fn routes(route: &mut Router) {
     route.prefix(PREFIX).group(|route| {
         github::public_routes(&mut Api::new(route, &mut operations, PREFIX));
     });
+    // A grant's query string carries a short-lived credential. The download stays outside activity auditing.
+    route
+        .prefix(PREFIX)
+        .middleware(identify_caller)
+        .group(|route| {
+            route.get(
+                orbit_gateway_core::release_assets::DOWNLOAD_ROUTE,
+                crate::gateway_release::agent_assets::download,
+            );
+        });
     route
         .prefix(PREFIX)
         .middleware(identify_caller)

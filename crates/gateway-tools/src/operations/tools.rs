@@ -97,6 +97,12 @@ pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
             .collect::<Vec<_>>(),
     });
     if let Some(release) = &tool.release {
+        let release = if tool.is_core() && !removing {
+            orbit_gateway_core::release_assets::for_order(release)
+                .map_err(|error| error.to_string())?
+        } else {
+            release.clone()
+        };
         out["release"] = json!(release);
     }
     Ok(out)

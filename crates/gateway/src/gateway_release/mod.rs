@@ -1,6 +1,7 @@
 //! Native Gateway releases. The SQLite record admits one Operation, and the old binary's
 //! transient unit owns the switch until it publishes a durable result.
 
+pub(crate) mod agent_assets;
 pub(crate) mod automation;
 mod backup;
 mod install;
@@ -155,23 +156,45 @@ impl ResultRecord {
     }
 }
 
-async fn prepare(settings: &Settings, rec: &records::Record) -> Result<swap::Plan> {
+async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<swap::Plan> {
     ensure!(
         is_hex(&rec.sha, 40) && is_hex(&rec.previous, 40),
         "invalid recorded release commit"
     );
+    let settings = &service.settings;
     let root = settings.root.clone();
     let sha = rec.sha.clone();
-    let trigger = rec.trigger;
-    tokio::task::spawn_blocking(move || match trigger {
-        records::Trigger::Deploy | records::Trigger::Auto => install::stage(&root, &sha),
-        records::Trigger::Rollback => {
-            let version = install::read_version(&root, release_id(&sha))?;
-            ensure!(version.commit == sha, "the rollback version changed");
-            install::verify(&install::binary(&root, &sha), &version.sha256)
+    match rec.trigger {
+        records::Trigger::Deploy | records::Trigger::Auto => {
+            if !tokio::task::spawn_blocking(move || install::stage_local(&root, &sha)).await?? {
+                let download = service
+                    .source
+                    .download(
+                        api,
+                        crate::github::release::Binary::Gateway,
+                        &rec.sha,
+                        &settings.root,
+                    )
+                    .await
+                    .context("download the Gateway release from builds-main")?
+                    .context("no Gateway binary was published for this commit")?;
+                let root = settings.root.clone();
+                let sha = rec.sha.clone();
+                tokio::task::spawn_blocking(move || {
+                    install::stage(&root, &sha, download.file.path(), &download.sha256)
+                })
+                .await??;
+            }
         }
-    })
-    .await??;
+        records::Trigger::Rollback => {
+            tokio::task::spawn_blocking(move || {
+                let version = install::read_version(&root, release_id(&sha))?;
+                ensure!(version.commit == sha, "the rollback version changed");
+                install::verify(&install::binary(&root, &sha), &version.sha256)
+            })
+            .await??;
+        }
+    }
 
     let snapshot = settings
         .root
@@ -202,11 +225,12 @@ async fn prepare(settings: &Settings, rec: &records::Record) -> Result<swap::Pla
     Ok(plan)
 }
 
-async fn release(settings: &Settings, rec: &records::Record) -> ResultRecord {
+async fn release(service: &Service, api: &str, rec: &records::Record) -> ResultRecord {
+    let settings = &service.settings;
     let path = swap::plan_path(&settings.root, rec.operation_id);
     let plan = match install::read_json(&path) {
         Ok(Some(plan)) => plan,
-        Ok(None) => match prepare(settings, rec).await {
+        Ok(None) => match prepare(service, api, rec).await {
             Ok(plan) => plan,
             Err(err) => {
                 return ResultRecord::failed("gateway.release_prepare_failed", format!("{err:#}"));
@@ -302,7 +326,7 @@ pub(crate) fn job(state: &AppState, operation: &db::Operation) -> Job {
         })
         .await
         .map_err(|err| JobError::coded(FAILED, db_err(err)))?;
-        let result = release(&release_service.settings, &rec).await;
+        let result = release(&release_service, &state.github_api, &rec).await;
         serde_json::to_value(result).map_err(|err| JobError::coded(FAILED, err))
     })
 }

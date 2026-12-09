@@ -90,10 +90,35 @@ pub(super) fn verify(file: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-/// Installs only a completely staged and verified version. A commit cannot be replaced with other bytes.
-pub(super) fn stage(root: &Path, commit: &str) -> Result<()> {
+/// Use a manually staged artifact or an already installed version, when present.
+pub(super) fn stage_local(root: &Path, commit: &str) -> Result<bool> {
     let source = root.join("artifacts").join(commit);
-    let expected = fs::read_to_string(source.join("sha256"))?.trim().to_owned();
+    let file = source.join("orbit-gateway");
+    match fs::read_to_string(source.join("sha256")) {
+        Ok(expected) if file.try_exists()? => {
+            stage(root, commit, &file, expected.trim())?;
+            return Ok(true);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let dest = root.join(release_id(commit));
+    if !dest.try_exists()? {
+        return Ok(false);
+    }
+    let version = read_version(root, release_id(commit))?;
+    ensure!(
+        version.commit == commit,
+        "release version already holds another artifact"
+    );
+    verify(&dest.join(BINARY), &version.sha256)?;
+    Ok(true)
+}
+
+/// Installs only a completely staged and verified version. A commit cannot be replaced with other bytes.
+pub(super) fn stage(root: &Path, commit: &str, source: &Path, expected: &str) -> Result<()> {
     let dest = root.join(release_id(commit));
     if dest.symlink_metadata().is_ok() {
         let version = read_version(root, release_id(commit))?;
@@ -101,15 +126,15 @@ pub(super) fn stage(root: &Path, commit: &str) -> Result<()> {
             version.commit == commit && version.sha256 == expected,
             "release version already holds another artifact"
         );
-        return verify(&dest.join(BINARY), &expected);
+        return verify(&dest.join(BINARY), expected);
     }
 
     let stage = tempfile::tempdir_in(root)?;
     let target = stage.path().join(BINARY);
     let bin_dir = target.parent().context("missing binary directory")?;
     fs::create_dir(bin_dir)?;
-    fs::copy(source.join("orbit-gateway"), &target)?;
-    verify(&target, &expected)?;
+    fs::copy(source, &target)?;
+    verify(&target, expected)?;
     fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
     File::open(&target)?.sync_all()?;
     File::open(bin_dir)?.sync_all()?;
@@ -117,7 +142,7 @@ pub(super) fn stage(root: &Path, commit: &str) -> Result<()> {
         &stage.path().join(MANIFEST),
         &Version {
             commit: commit.into(),
-            sha256: expected,
+            sha256: expected.into(),
         },
     )?;
     fs::rename(stage.path(), dest)?;
@@ -205,7 +230,7 @@ mod tests {
         let commit = "a".repeat(40);
         artifact(root.path(), &commit, b"wrong");
         assert!(
-            stage(root.path(), &commit)
+            stage_local(root.path(), &commit)
                 .unwrap_err()
                 .to_string()
                 .contains("SHA-256")
@@ -213,11 +238,11 @@ mod tests {
         assert!(!binary(root.path(), &commit).exists());
 
         artifact(root.path(), &commit, b"abc");
-        stage(root.path(), &commit).unwrap();
+        stage_local(root.path(), &commit).unwrap();
         assert_eq!(digest(&binary(root.path(), &commit)).unwrap(), SHA256_ABC);
         let source = root.path().join("artifacts").join(&commit);
         fs::write(source.join("sha256"), "3".repeat(64)).unwrap();
-        assert!(stage(root.path(), &commit).is_err());
+        assert!(stage_local(root.path(), &commit).is_err());
         assert_eq!(digest(&binary(root.path(), &commit)).unwrap(), SHA256_ABC);
     }
 
@@ -227,7 +252,7 @@ mod tests {
         let [a, b, c, d] = ['a', 'b', 'c', 'd'].map(|c| c.to_string().repeat(40));
         for commit in [&a, &b, &c, &d] {
             artifact(root.path(), commit, b"abc");
-            stage(root.path(), commit).unwrap();
+            stage_local(root.path(), commit).unwrap();
         }
         flip(root.path(), &a).unwrap();
         let missing = "e".repeat(40);
