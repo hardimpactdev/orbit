@@ -89,7 +89,7 @@ async fn find(id: &str) -> ApiResult<Route> {
 
 /// Platform hostnames reserved under the Gateway's private suffix (and `.orbit`), matching Orbit's
 /// `ReservedPrivateHostname`.
-const RESERVED_PLATFORM_LABELS: [&str; 3] = ["gateway", "reverb", "analytics"];
+const RESERVED_PLATFORM_LABELS: [&str; 2] = ["gateway", "reverb"];
 
 /// A single lowercase DNS label: 1 to 63 ASCII lowercase letters, digits or inner hyphens.
 pub(crate) fn valid_dns_label(label: &str) -> bool {

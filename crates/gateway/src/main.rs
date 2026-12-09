@@ -41,6 +41,9 @@ mod vpn;
 mod websocket_apps;
 
 #[cfg(test)]
+#[path = "../tests/support/analytics.rs"]
+mod analytics_tests;
+#[cfg(test)]
 #[path = "../tests/support/metrics.rs"]
 mod metrics_tests;
 

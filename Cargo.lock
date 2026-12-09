@@ -3219,6 +3219,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-ext-analytics"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "laravel-rust",
+ "orbit-extension",
+ "serde",
+ "uuid",
+]
+
+[[package]]
 name = "orbit-ext-conn"
 version = "0.1.0"
 dependencies = [
@@ -3408,6 +3419,7 @@ dependencies = [
  "orbit-agent",
  "orbit-ai-forwarder",
  "orbit-ext-ai-router",
+ "orbit-ext-analytics",
  "orbit-ext-conn",
  "orbit-ext-documents",
  "orbit-ext-factory",

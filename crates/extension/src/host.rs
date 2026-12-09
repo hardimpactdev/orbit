@@ -603,6 +603,12 @@ pub trait Host: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Option<ProcessFacts>>>;
     /// Creates a Docker Process using the core Process family.
     fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Replaces a Docker Process image using the core Process family's health checks and rollback.
+    fn process_update_image(
+        &self,
+        id: i64,
+        image: String,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// Destroys a node-owned Process using the core Process family.
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// The runtime state of a node-owned Docker Process, read directly from the node.

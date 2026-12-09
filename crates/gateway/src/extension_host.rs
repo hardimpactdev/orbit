@@ -708,6 +708,19 @@ impl Host for GatewayHost {
         })
     }
 
+    fn process_update_image(
+        &self,
+        id: i64,
+        image: String,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(operation_facts(
+                api::processes::update_docker_image(&self.state, id, image).await?,
+            ))
+        })
+    }
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
             outside_transaction()?;

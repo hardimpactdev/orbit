@@ -66,6 +66,7 @@ fn compose() -> Registry {
     orbit_ext_factory::register(&mut registry);
     orbit_ext_vault::register(&mut registry);
     orbit_ext_metrics::register(&mut registry);
+    orbit_ext_analytics::register(&mut registry);
     // Test-only extensions that prove the switch.
     #[cfg(test)]
     orbit_ext_probe::register(&mut registry);

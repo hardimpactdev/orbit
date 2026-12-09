@@ -316,6 +316,68 @@ mod tests {
     }
 
     #[test]
+    fn analytics_credentials_and_runtime_secrets_rotate_while_the_extension_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let values = [
+            "fixture-api-key",
+            "fixture-app-secret",
+            "fixture-postgres",
+            "fixture-clickhouse",
+        ];
+        let first = gateway(&path, &old, None);
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            sql("INSERT INTO analytics_credentials (id, api_key) VALUES (1, ?1)")
+                .unwrap()
+                .bind(encrypt(values[0].to_owned()).await.unwrap())
+                .statement()
+                .await
+                .unwrap();
+            sql("INSERT INTO analytics_runtime
+                 (node, version, image, secret_key_base, postgres_password, clickhouse_password)
+                 VALUES ('services', '3.2.1', 'fixture-image', ?1, ?2, ?3)")
+            .unwrap()
+            .bind(encrypt(values[1].to_owned()).await.unwrap())
+            .bind(encrypt(values[2].to_owned()).await.unwrap())
+            .bind(encrypt(values[3].to_owned()).await.unwrap())
+            .statement()
+            .await
+            .unwrap();
+        }));
+
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert!(!db::extensions::is_enabled("analytics").await.unwrap());
+            assert_eq!(reencrypt().await.unwrap(), values.len());
+        }));
+
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            let row = sql(
+                "SELECT api_key, secret_key_base, postgres_password, clickhouse_password
+                           FROM analytics_credentials CROSS JOIN analytics_runtime",
+            )
+            .unwrap()
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
+            for (index, plaintext) in values.into_iter().enumerate() {
+                assert_ne!(row.try_get::<String>(index).unwrap(), plaintext);
+                assert_eq!(
+                    row.try_get::<Encrypted<String>>(index)
+                        .unwrap()
+                        .into_inner(),
+                    plaintext
+                );
+            }
+        }));
+    }
+
+    #[test]
     fn metrics_credentials_rotate_while_the_extension_is_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gateway.db");

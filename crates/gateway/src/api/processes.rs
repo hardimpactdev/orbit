@@ -876,15 +876,37 @@ async fn update(
         );
     }
     e.finish()?;
-    let held = find(process_id(&raw)?).await?;
-    if jobs::busy(&state, held.id) {
+    Ok(accepted(
+        update_operation(&state, process_id(&raw)?, body).await?,
+    ))
+}
+
+/// Replaces the image of a Docker Process through normal Process update and rollback.
+pub(crate) async fn update_docker_image(
+    state: &AppState,
+    id: i64,
+    image: String,
+) -> ApiResult<db::Operation> {
+    let body = Map::from_iter([
+        ("runtime".into(), json!("docker")),
+        ("image".into(), json!(image)),
+    ]);
+    update_operation(state, id, body).await
+}
+
+async fn update_operation(
+    state: &AppState,
+    id: i64,
+    body: Map<String, Value>,
+) -> ApiResult<db::Operation> {
+    let held = find(id).await?;
+    if jobs::busy(state, held.id) {
         return Err(busy());
     }
     if let Some(i) = held.instance_id {
-        wait_for_instance(&state, i).await?;
+        wait_for_instance(state, i).await?;
     }
     let (id, op, payload) = crate::api::transaction(async || {
-        let id = process_id(&raw)?;
         let p = find(id).await?;
         match p.instance_id {
             Some(i) => {
@@ -937,7 +959,7 @@ async fn update(
         if let Some(i) = p.instance_id {
             check_instance_port_conflict(i, Some(p.id), &spec).await?;
         }
-        if jobs::busy(&state, id) {
+        if jobs::busy(state, id) {
             return Err(busy());
         }
         let mut fields: Vec<&String> = body.keys().collect();
@@ -959,8 +981,8 @@ async fn update(
         Ok((p.id, op, payload))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| jobs::update(s, payload, id));
-    Ok(accepted(op))
+    operations::run(state, op.clone(), move |s| jobs::update(s, payload, id));
+    Ok(op)
 }
 
 /// Validates a `health_check` member against the shared [`orbit_proto::HealthCheck`] rule.

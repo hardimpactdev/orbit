@@ -234,6 +234,9 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     ),
     endpoint("POST", "/api/v1/vault/sync", "vault.sync"),
     endpoint("DELETE", "/api/v1/vault", "vault.teardown"),
+    endpoint("POST", "/api/v1/analytics", "analytics.enable"),
+    endpoint("DELETE", "/api/v1/analytics", "analytics.disable"),
+    endpoint("POST", "/api/v1/analytics/update", "analytics.update"),
     endpoint("POST", "/api/v1/metrics", "metrics.enable"),
     endpoint("DELETE", "/api/v1/metrics", "metrics.disable"),
     endpoint(

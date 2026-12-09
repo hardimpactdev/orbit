@@ -13204,6 +13204,257 @@
         }
       }
     },
+    "/api/v1/analytics": {
+      "post": {
+        "operationId": "analytics-enable",
+        "summary": "Deploy the Plausible stack on a node",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Starts PostgreSQL, ClickHouse, and Plausible as Docker Processes and publishes a private Route at analytics.orbit or the configured fleet suffix. The selected node needs Docker, an active Caddy role, and a WireGuard address.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The registered name of the node that will run Analytics."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The Operation was started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The selected node does not exist."
+          },
+          "409": {
+            "description": "The extension is disabled, another Analytics Operation is running, or the stack cannot be placed on the selected node."
+          },
+          "422": {
+            "description": "The node input is invalid."
+          }
+        }
+      },
+      "delete": {
+        "operationId": "analytics-disable",
+        "summary": "Remove the Plausible stack",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Withdraws the private Route and removes the three Docker Processes. The selected node keeps its data volumes. The Gateway keeps the encrypted secrets needed for redeployment.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The Operation was started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or another Analytics Operation is running."
+          }
+        }
+      }
+    },
+    "/api/v1/analytics/credentials": {
+      "get": {
+        "operationId": "analytics-credentials",
+        "summary": "Show Plausible API key status",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "Whether the fleet has a Plausible Stats API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsCredentialStatusEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Analytics extension is disabled."
+          }
+        }
+      },
+      "put": {
+        "operationId": "analytics-credentials-set",
+        "summary": "Set the fleet Plausible Stats API key",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "api_key"
+                ],
+                "properties": {
+                  "api_key": {
+                    "type": "string",
+                    "format": "password",
+                    "minLength": 8,
+                    "maxLength": 512,
+                    "writeOnly": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Whether the fleet has a Plausible Stats API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsCredentialStatusEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Analytics extension is disabled."
+          },
+          "422": {
+            "description": "The API key is invalid."
+          }
+        }
+      },
+      "delete": {
+        "operationId": "analytics-credentials-unset",
+        "summary": "Remove the fleet Plausible Stats API key",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "Whether the fleet has a Plausible Stats API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsCredentialStatusEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Analytics extension is disabled."
+          }
+        }
+      }
+    },
+    "/api/v1/analytics/update": {
+      "post": {
+        "operationId": "analytics-update",
+        "summary": "Update the Plausible Process",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Pins the requested Plausible Community Edition release and updates the existing Process in place. If the replacement fails its health check, the Process update restores the previous container. Analytics keeps the requested pin for retry because database migrations can already have committed.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "string",
+                    "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+                    "description": "The Plausible release as X.Y.Z."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The Operation was started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled, another Analytics Operation is running, or Plausible is unavailable."
+          },
+          "422": {
+            "description": "The version is invalid, unknown, or older than the pinned version."
+          },
+          "502": {
+            "description": "The registry could not confirm the requested version."
+          }
+        }
+      }
+    },
     "/api/v1/metrics": {
       "post": {
         "operationId": "metrics-enable",
@@ -20474,6 +20725,30 @@
       "MetricsProcessStatus": {
         "type": "string",
         "enum": ["running", "stopped", "failed", "pending", "missing", "unknown"]
+      },
+      "AnalyticsCredentialStatusEnvelope": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "configured",
+              "driver"
+            ],
+            "properties": {
+              "configured": {
+                "type": "boolean"
+              },
+              "driver": {
+                "type": "string",
+                "const": "plausible_ce"
+              }
+            }
+          }
+        }
       },
       "OperationEnvelope": {
         "type": "object",

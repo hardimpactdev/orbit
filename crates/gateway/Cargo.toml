@@ -16,6 +16,7 @@ orbit-ext-factory = { path = "../ext-factory" }
 orbit-ext-tasks = { path = "../ext-tasks" }
 orbit-ext-vault = { path = "../ext-vault" }
 orbit-ext-metrics = { path = "../ext-metrics" }
+orbit-ext-analytics = { path = "../ext-analytics" }
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
 reqwest = { workspace = true, features = ["stream"] }
