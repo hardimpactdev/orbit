@@ -175,6 +175,7 @@ pub struct BwRunner {
     expected_sha256: [u8; 32],
     server: Url,
     ram_base: Option<PathBuf>,
+    extra_ca_certs: Option<PathBuf>,
 }
 
 impl fmt::Debug for BwRunner {
@@ -213,6 +214,7 @@ impl BwRunner {
             expected_sha256,
             server,
             ram_base: ram::default_base().map(Path::to_path_buf),
+            extra_ca_certs: None,
         })
     }
 
@@ -223,6 +225,13 @@ impl BwRunner {
     #[must_use]
     pub fn with_ram_base(mut self, base: &Path) -> Self {
         self.ram_base = Some(base.to_path_buf());
+        self
+    }
+
+    /// Supply an extra CA bundle via `NODE_EXTRA_CA_CERTS` for private-CA Vaultwarden endpoints.
+    #[must_use]
+    pub fn with_extra_ca_certs(mut self, path: &Path) -> Self {
+        self.extra_ca_certs = Some(path.to_path_buf());
         self
     }
 
@@ -284,12 +293,16 @@ impl BwRunner {
     }
 
     fn command(&self, directory: &Path, operation: &str) -> Exec {
-        Exec::cmd(&self.binary)
+        let mut command = Exec::cmd(&self.binary)
             .env_clear()
             .env("BITWARDENCLI_APPDATA_DIR", directory)
             .env("HOME", directory)
             .env("TMPDIR", directory)
-            .env("XDG_RUNTIME_DIR", directory)
+            .env("XDG_RUNTIME_DIR", directory);
+        if let Some(ca_certs) = &self.extra_ca_certs {
+            command = command.env("NODE_EXTRA_CA_CERTS", ca_certs);
+        }
+        command
             .cwd(directory)
             .args(["--nointeraction", "--raw", operation])
             .stdin(Redirection::Null)
