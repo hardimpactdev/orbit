@@ -467,7 +467,18 @@ pub async fn identify_caller(mut request: Request, next: Next) -> laravel::http:
     let peer = request
         .extension::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip());
-    if let Some(peer) = peer {
+    if let Some(socket_peer) = peer {
+        let (peer, forwarded) = crate::access::resolve_peer_ip(socket_peer, request.headers());
+        if forwarded {
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    peer, 0,
+                )));
+            request
+                .extensions_mut()
+                .insert(crate::access::TrustedProxyForwarded);
+        }
         match crate::access::wireguard_caller(peer).await {
             Ok(Some(caller)) => {
                 request

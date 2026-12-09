@@ -28,11 +28,12 @@ async fn authenticate(state: Inject<AppState>, request: Request, next: Next) -> 
 }
 
 async fn authorize(state: &AppState, request: &Request) -> HostResult<()> {
-    let peer = request
+    let socket_peer = request
         .extension::<axum::extract::ConnectInfo<SocketAddr>>()
         .ok_or_else(refused)?
         .0
         .ip();
+    let (peer, _) = crate::access::resolve_peer_ip(socket_peer, request.headers());
     let caller = crate::access::wireguard_caller(peer)
         .await
         .map_err(|_| refused())?

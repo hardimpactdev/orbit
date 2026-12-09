@@ -213,7 +213,18 @@ fn browser_origin_allowed(request: &Request) -> bool {
     if !request.headers().contains_key(header::ORIGIN) {
         return true;
     }
-    let scheme = request.uri().scheme_str().unwrap_or("http");
+    let scheme = if request
+        .extension::<crate::access::TrustedProxyForwarded>()
+        .is_some()
+    {
+        match request.header("x-forwarded-proto") {
+            Some(proto) if proto.eq_ignore_ascii_case("https") => "https",
+            Some(proto) if proto.eq_ignore_ascii_case("http") => "http",
+            _ => request.uri().scheme_str().unwrap_or("http"),
+        }
+    } else {
+        request.uri().scheme_str().unwrap_or("http")
+    };
     let host = request
         .header(header::HOST)
         .or_else(|| request.uri().authority().map(|value| value.as_str()));

@@ -125,10 +125,12 @@ pub fn serve(
     let database = sqlite(&config.db_path);
     let serving = config.serving.clone();
     let network = config.wireguard_network;
+    let trusted_proxies = config.trusted_proxies.clone();
     let config = Arc::new(config);
     let builder = configure(&listen, env, database)
         .with_config(move |config, _| {
             config.set(network);
+            config.set(trusted_proxies);
             if let Some(origin) = &asset_origin {
                 config.set(origin.clone());
             }

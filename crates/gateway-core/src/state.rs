@@ -12,6 +12,7 @@ pub struct Config {
     pub db_path: String,
     pub listen: String,
     pub wireguard_network: access::WireGuardNetwork,
+    pub trusted_proxies: access::TrustedProxies,
     /// Gateway and transport ports parsed from the configured addresses.
     pub firewall_ports: firewall::GatewayPorts,
     pub serving: Option<Serving>,
@@ -87,6 +88,7 @@ impl Config {
         let var =
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
         let wireguard_network = access::WireGuardNetwork::from_env()?;
+        let trusted_proxies = access::TrustedProxies::from_env()?;
         let serving = Serving::from_vars(
             std::env::var("ORBIT_SERVING_NODE").ok(),
             std::env::var("ORBIT_SERVING_ADDRESS").ok(),
@@ -134,6 +136,7 @@ impl Config {
             db_path: var("ORBIT_DB", "orbit.db"),
             listen,
             wireguard_network,
+            trusted_proxies,
             firewall_ports,
             serving,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")

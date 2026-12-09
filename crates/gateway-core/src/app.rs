@@ -73,6 +73,7 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
     Application::configure()
         .replace_env(env)
         .with_config(move |config, env| {
+            config.set(crate::access::TrustedProxies::default());
             #[cfg(any(test, feature = "test-fixtures"))]
             config.set(crate::access::WireGuardNetwork::testing());
             for extension in crate::extensions::registry().iter() {

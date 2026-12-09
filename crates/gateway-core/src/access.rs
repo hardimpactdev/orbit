@@ -57,6 +57,75 @@ fn unicast_address(address: IpAddr) -> Option<IpAddr> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireGuardNetwork(IpNet);
 
+/// Local reverse-proxy socket addresses (for example `127.0.0.1` when host Caddy terminates TLS
+/// for `https://gateway.orbit`) allowed to supply the true WireGuard peer via `X-Forwarded-For`
+/// and scheme via `X-Forwarded-Proto`. Empty by default so direct peer calls never trust headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustedProxies(Vec<IpAddr>);
+
+/// Request extension inserted when `identify_caller` resolved the peer through a trusted proxy.
+#[derive(Debug, Clone, Copy)]
+pub struct TrustedProxyForwarded;
+
+impl TrustedProxies {
+    pub fn from_env() -> anyhow::Result<Self> {
+        match std::env::var("ORBIT_TRUSTED_PROXIES") {
+            Ok(value) => Self::parse(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(_) => anyhow::bail!("ORBIT_TRUSTED_PROXIES must be UTF-8"),
+        }
+    }
+
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        let mut ips = Vec::new();
+        for part in value.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ip: IpAddr = trimmed
+                .parse()
+                .with_context(|| format!("ORBIT_TRUSTED_PROXIES contains invalid IP: {trimmed}"))?;
+            ips.push(ip.to_canonical());
+        }
+        Ok(Self(ips))
+    }
+
+    pub fn configured() -> Self {
+        laravel::config().section::<Self>().clone()
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.0.contains(&ip)
+    }
+
+    /// Resolves the caller IP from a socket peer and HTTP headers.
+    /// Returns `(resolved_ip, via_trusted_proxy)`. Fails closed to `0.0.0.0` if a trusted proxy
+    /// omits or sends a malformed `X-Forwarded-For` header.
+    pub fn resolve_peer(
+        &self,
+        socket_ip: IpAddr,
+        headers: &axum::http::HeaderMap,
+    ) -> (IpAddr, bool) {
+        if !self.contains(socket_ip) {
+            return (socket_ip, false);
+        }
+        let forwarded = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.rsplit(',').next())
+            .and_then(|last| last.trim().parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        (forwarded, true)
+    }
+}
+
+pub fn resolve_peer_ip(socket_ip: IpAddr, headers: &axum::http::HeaderMap) -> (IpAddr, bool) {
+    TrustedProxies::configured().resolve_peer(socket_ip, headers)
+}
+
 impl WireGuardNetwork {
     pub fn from_env() -> anyhow::Result<Self> {
         Self::parse(
@@ -139,6 +208,32 @@ pub async fn caller(ip: IpAddr) -> db::Result<Option<Caller>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_proxies_resolves_only_configured_loopback_peers_and_fails_closed() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-forwarded-for", "1.2.3.4, 10.44.0.6".parse().unwrap());
+        let untrusted = TrustedProxies::default();
+        assert_eq!(
+            untrusted.resolve_peer(std::net::Ipv4Addr::LOCALHOST.into(), &headers),
+            (std::net::Ipv4Addr::LOCALHOST.into(), false)
+        );
+        let trusted = TrustedProxies::parse("127.0.0.1, ::1").unwrap();
+        assert_eq!(
+            trusted.resolve_peer(std::net::Ipv4Addr::new(10, 44, 0, 99).into(), &headers),
+            (std::net::Ipv4Addr::new(10, 44, 0, 99).into(), false)
+        );
+        assert_eq!(
+            trusted.resolve_peer(std::net::Ipv4Addr::LOCALHOST.into(), &headers),
+            (std::net::Ipv4Addr::new(10, 44, 0, 6).into(), true)
+        );
+        // Missing or invalid X-Forwarded-For from a trusted proxy fails closed to 0.0.0.0.
+        let empty = axum::http::HeaderMap::new();
+        assert_eq!(
+            trusted.resolve_peer(std::net::Ipv4Addr::LOCALHOST.into(), &empty),
+            (std::net::Ipv4Addr::UNSPECIFIED.into(), true)
+        );
+    }
 
     #[test]
     fn the_wireguard_cidr_must_name_a_network_with_a_prefix() {
