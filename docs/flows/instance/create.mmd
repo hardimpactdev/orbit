@@ -72,19 +72,19 @@ sequenceDiagram
       G->>D: Save container, Processes, seed, attachments, and checkpoint<br/>address · branch · starting_commit · database_connection_targets · create.container
       %%> What it does:
       %%> - saves container metadata, Processes, Conn environment ID, seed, each attachment and its encrypted keys, and records `create.container` in `operation_steps` (without secrets) so a resume skips completed container setup; a Gateway stop mid-attach resends the same order, which continues on the node
+      opt Instance has a reserved Route
+        G->>N: Publish route.caddy_converge order<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
+        N->>A: Converge web server sites
+        A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+        N-->>G: Deliver receipt
+        G->>D: Mark Route active and checkpoint<br/>create.route
+      end
       G->>N: Install Project schedules<br/>schedule.install_instance_definitions · timers disabled
       %%> What it does:
       %%> - records one Schedule per Project schedule that names `development` (timers disabled), sends `schedule.install_instance_definitions` (`<op>.schedule.install-instance-definitions.0`; also when empty, removing any inherited seed Schedules), and checkpoints `create.schedules` in `operation_steps`
       N->>A: Install Schedule timers
       A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
       N-->>G: Deliver receipt
-      opt Instance has a reserved Route
-        G->>N: Publish route.caddy_converge order<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
-        N->>A: Converge web server sites
-        A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
-        N-->>G: Deliver receipt
-        G->>D: Mark Route active
-      end
       G->>D: Mark active and succeed<br/>status: active · Operation succeeded
       %%> Result:
       %%> - sets Instance `status` to `active` and finishes `instance.create` as `succeeded` with phase timings (including `attach`, `schedules`, and `route`)

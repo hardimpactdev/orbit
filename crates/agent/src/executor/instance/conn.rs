@@ -145,8 +145,7 @@ pub fn unit(id: u64, conn: &Conn) -> String {
          Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={CARGO_BUILD_JOBS}\n\
          WorkingDirectory={WORKSPACE}\nOOMPolicy=continue\n\
          ExecStart={BINARY} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
-         ExecStartPost=/usr/bin/curl -q --fail --silent --show-error --output /dev/null --max-time 2 --retry 9 \
-         --retry-connrefused --retry-max-time 55 http://127.0.0.1:{PORT}{ENVIRONMENT_PATH}\nTimeoutStartSec=60\n\
+         ExecStartPost=/bin/sh -c 'i=0; while [ \"$i\" -lt 550 ]; do /usr/bin/curl -q --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:{PORT}{ENVIRONMENT_PATH} && exit 0; sleep 0.1; i=$((i+1)); done; exit 1'\nTimeoutStartSec=60\n\
          Restart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
         state = state_dir(id),
         label = conn.label,
@@ -213,34 +212,72 @@ fn put_file(
         .map_err(incus_error)
 }
 
+/// Starts or converges `conn-server.service` in one container exec: enables lingering if needed, reloads systemd only
+/// when the unit changed or is not yet loaded, enables the unit if unlinked, and restarts only when the unit or
+/// running binary changed.
+const START_SERVICE_SCRIPT: &str = r#"
+set -eu
+changed=$1 pinned=$2 unit=$3 user=$4 linger_dir=$5 wants_dir=$6
+if [ ! -e "$linger_dir/$user" ]; then
+    loginctl enable-linger "$user"
+fi
+if [ "$changed" = 1 ]; then
+    systemctl daemon-reload
+else
+    load_state=$(systemctl show --property=LoadState --value -- "$unit" 2>/dev/null || true)
+    if [ "$load_state" != loaded ]; then
+        systemctl daemon-reload
+    fi
+fi
+if [ ! -L "$wants_dir/$unit" ]; then
+    systemctl enable --quiet -- "$unit"
+fi
+if [ "$changed" = 1 ]; then
+    systemctl restart -- "$unit"
+else
+    props=$(systemctl show --property=ActiveState --property=MainPID -- "$unit")
+    active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
+    pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
+    case "$pid" in
+        ''|*[!0-9]*) printf 'invalid MainPID\n' >&2; exit 2 ;;
+    esac
+    if [ "$pid" -ne 0 ]; then
+        exe=$(readlink -n "/proc/$pid/exe" 2>/dev/null || true)
+        if [ "$exe" != "$pinned" ]; then
+            systemctl restart -- "$unit"
+        elif [ "$active" != active ]; then
+            systemctl start -- "$unit"
+        fi
+    else
+        systemctl start -- "$unit"
+    fi
+fi
+"#;
+
 /// Provision the user manager before Conn starts so agents can run in transient scopes.
 fn start_service(
     unit_changed: bool,
     pinned_binary: &str,
+    linger_dir: &str,
+    wants_dir: &str,
     mut run: impl FnMut(u64, &[&str]) -> Result<String, String>,
 ) -> Result<(), String> {
-    run(30, &["loginctl", "enable-linger", USER])?;
-    run(30, &["systemctl", "daemon-reload"])?;
-    run(30, &["systemctl", "enable", "--quiet", UNIT])?;
-    let restart = if unit_changed {
-        true
-    } else {
-        // A copy can already be running its seed's binary with the correct unit.
-        // Check the process itself so a retry also catches an earlier symlink swap.
-        let pid = run(
-            30,
-            &["systemctl", "show", "--property=MainPID", "--value", UNIT],
-        )?
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| "conn.server_unavailable: systemd returned an invalid MainPID")?;
-        // If the process exited between the reads, restart also brings the unit up.
-        pid != 0
-            && run(15, &["readlink", "-n", &format!("/proc/{pid}/exe")]).as_deref()
-                != Ok(pinned_binary)
-    };
-    let verb = if restart { "restart" } else { "start" };
-    run(65, &["systemctl", verb, UNIT])?;
+    let changed = if unit_changed { "1" } else { "0" };
+    run(
+        65,
+        &[
+            "sh",
+            "-c",
+            START_SERVICE_SCRIPT,
+            "sh",
+            changed,
+            pinned_binary,
+            UNIT,
+            USER,
+            linger_dir,
+            wants_dir,
+        ],
+    )?;
     Ok(())
 }
 
@@ -258,14 +295,36 @@ pub fn start(
     let binary = install(ctx, &client, project, name)?;
     let environment_changed = sync_model_env(ctx, project, name)?;
     let changed = write_unit(&client, project, name, &unit(id, conn))? || environment_changed;
-    start_service(changed, &binary, |secs, argv| {
-        exec(project, name, secs, argv)
-    })?;
+    start_service(
+        changed,
+        &binary,
+        "/var/lib/systemd/linger",
+        "/etc/systemd/system/multi-user.target.wants",
+        |secs, argv| exec(project, name, secs, argv),
+    )?;
     publish(project, name, conn)?;
     let environment = environment_id(conn.address())?;
     if let Some(src) = source.filter(|s| *s != id) {
-        exec(project, name, 60, &["rm", "-rf", "--", &state_dir(src)])?;
-        exec(project, name, 30, &["rm", "-f", "--", &project_mark(src)])?;
+        let src_dir = state_dir(src);
+        let src_mark = project_mark(src);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let has_dir = client
+            .stat_file(
+                FilePath::new(project, name, &src_dir).map_err(incus_error)?,
+                deadline,
+            )
+            .map_err(incus_error)?
+            .is_some();
+        let has_mark = client
+            .stat_file(
+                FilePath::new(project, name, &src_mark).map_err(incus_error)?,
+                deadline,
+            )
+            .map_err(incus_error)?
+            .is_some();
+        if has_dir || has_mark {
+            exec(project, name, 60, &["rm", "-rf", "--", &src_dir, &src_mark])?;
+        }
     }
     let mark_path = project_mark(id);
     let mark = FilePath::new(project, name, &mark_path).map_err(incus_error)?;
@@ -362,23 +421,26 @@ fn install(ctx: &Context, client: &Local, project: &str, name: &str) -> Result<S
         exec(project, name, 15, &["chmod", "-R", "go-w", STAGE])?;
         exec(project, name, 15, &["mv", "-T", STAGE, &release])?;
     }
-    exec(
-        project,
-        name,
-        15,
-        &["ln", "-sfn", version, "/opt/conn-server/current.new"],
-    )?;
-    exec(
-        project,
-        name,
-        15,
-        &[
-            "mv",
-            "-T",
-            "/opt/conn-server/current.new",
-            "/opt/conn-server/current",
-        ],
-    )?;
+    let current_link = FilePath::new(project, name, "/opt/conn-server/current").map_err(incus_error)?;
+    let already_linked = client
+        .read_symlink(current_link, Instant::now() + Duration::from_secs(15))
+        .map_err(incus_error)?
+        .as_deref()
+        == Some(version);
+    if !already_linked {
+        exec(
+            project,
+            name,
+            15,
+            &[
+                "sh",
+                "-c",
+                "ln -sfn -- \"$1\" /opt/conn-server/current.new && mv -T /opt/conn-server/current.new /opt/conn-server/current",
+                "sh",
+                version,
+            ],
+        )?;
+    }
     Ok(binary)
 }
 
@@ -838,59 +900,160 @@ mod tests {
         }
     }
 
-    #[test]
-    fn service_start_enables_lingering_for_the_conn_user_first() {
-        for (changed, verb) in [(true, "restart"), (false, "start")] {
-            let mut commands = Vec::new();
-            start_service(changed, "/opt/conn-server/pin/conn-server", |_, argv| {
-                commands.push(argv.join(" "));
-                Ok(if argv.starts_with(&["systemctl", "show"]) {
-                    "0\n".into()
-                } else {
-                    String::new()
-                })
-            })
-            .unwrap();
-            let mut expected = vec![
-                "loginctl enable-linger agent".to_owned(),
-                "systemctl daemon-reload".to_owned(),
-                "systemctl enable --quiet conn-server.service".to_owned(),
-            ];
-            if !changed {
-                expected
-                    .push("systemctl show --property=MainPID --value conn-server.service".into());
-            }
-            expected.push(format!("systemctl {verb} conn-server.service"));
-            assert_eq!(commands, expected);
+    fn run_start_script(
+        changed: bool,
+        pinned: &str,
+        load_state: &str,
+        active_state: &str,
+        main_pid: &str,
+        exe_target: &str,
+        linger_exists: bool,
+        wants_exists: bool,
+    ) -> Vec<String> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let bin = scratch.path().join("bin");
+        let linger = scratch.path().join("linger");
+        let wants = scratch.path().join("wants");
+        let log = scratch.path().join("log");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&linger).unwrap();
+        std::fs::create_dir_all(&wants).unwrap();
+        if linger_exists {
+            std::fs::write(linger.join(USER), "").unwrap();
         }
+        if wants_exists {
+            std::os::unix::fs::symlink("/etc/systemd/system/conn-server.service", wants.join(UNIT))
+                .unwrap();
+        }
+        let log_path = log.display();
+        for (name, body) in [
+            (
+                "loginctl",
+                format!("#!/bin/sh\nprintf 'loginctl %s\\n' \"$*\" >> '{log_path}'\n"),
+            ),
+            (
+                "systemctl",
+                format!(
+                    "#!/bin/sh\n\
+                     if [ \"$1\" = show ]; then\n\
+                       case \"$*\" in\n\
+                         *LoadState*) printf '%s\\n' '{load_state}' ;;\n\
+                         *) printf 'ActiveState=%s\\nMainPID=%s\\n' '{active_state}' '{main_pid}' ;;\n\
+                       esac\n\
+                       exit 0\n\
+                     fi\n\
+                     printf 'systemctl %s\\n' \"$*\" >> '{log_path}'\n"
+                ),
+            ),
+            (
+                "readlink",
+                format!("#!/bin/sh\nprintf '%s' '{exe_target}'\n"),
+            ),
+        ] {
+            let p = bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        start_service(
+            changed,
+            pinned,
+            linger.to_str().unwrap(),
+            wants.to_str().unwrap(),
+            |_, argv| {
+                let out = std::process::Command::new(argv[0])
+                    .args(&argv[1..])
+                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !out.status.success() {
+                    return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            },
+        )
+        .unwrap();
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn service_start_enables_lingering_first_and_skips_reload_when_unchanged_and_loaded() {
+        let changed_cmds = run_start_script(
+            true,
+            "/opt/conn-server/pin/conn-server",
+            "loaded",
+            "inactive",
+            "0",
+            "",
+            false,
+            false,
+        );
+        assert_eq!(
+            changed_cmds,
+            [
+                "loginctl enable-linger agent",
+                "systemctl daemon-reload",
+                "systemctl enable --quiet -- conn-server.service",
+                "systemctl restart -- conn-server.service",
+            ]
+        );
+
+        let loaded_cmds = run_start_script(
+            false,
+            "/opt/conn-server/pin/conn-server",
+            "loaded",
+            "inactive",
+            "0",
+            "",
+            true,
+            true,
+        );
+        assert_eq!(loaded_cmds, ["systemctl start -- conn-server.service"]);
+
+        let already_running = run_start_script(
+            false,
+            "/opt/conn-server/pin/conn-server",
+            "loaded",
+            "active",
+            "123",
+            "/opt/conn-server/pin/conn-server",
+            true,
+            true,
+        );
+        assert!(
+            already_running.is_empty(),
+            "already-active pinned server needs no reload or start: {already_running:?}"
+        );
     }
 
     #[test]
     fn an_unchanged_unit_restarts_if_its_running_binary_differs_from_the_pin() {
         let pinned = "/opt/conn-server/0.7.2/conn-server";
-        for (running, expected) in [
-            ("/opt/conn-server/0.7.1/conn-server", "restart"),
-            (pinned, "start"),
-        ] {
-            let mut verb = None;
-            start_service(false, pinned, |_, argv| {
-                Ok(match argv {
-                    ["systemctl", "show", "--property=MainPID", "--value", UNIT] => "123\n".into(),
-                    ["readlink", "-n", "/proc/123/exe"] => running.into(),
-                    ["systemctl", action @ ("start" | "restart"), UNIT] => {
-                        verb = Some((*action).to_owned());
-                        String::new()
-                    }
-                    _ => String::new(),
-                })
-            })
-            .unwrap();
-            assert_eq!(
-                verb.as_deref(),
-                Some(expected),
-                "running executable {running}"
-            );
-        }
+        let old = run_start_script(
+            false,
+            pinned,
+            "loaded",
+            "active",
+            "123",
+            "/opt/conn-server/0.7.1/conn-server",
+            true,
+            true,
+        );
+        assert_eq!(old, ["systemctl restart -- conn-server.service"]);
+
+        let not_loaded = run_start_script(false, pinned, "not-found", "inactive", "0", "", true, false);
+        assert_eq!(
+            not_loaded,
+            [
+                "systemctl daemon-reload",
+                "systemctl enable --quiet -- conn-server.service",
+                "systemctl start -- conn-server.service",
+            ]
+        );
     }
 
     #[test]

@@ -156,6 +156,7 @@ pub(super) async fn finish_failed_provision_rollback(
 }
 
 const STEP_CREATE_CONTAINER: &str = "create.container";
+const STEP_CREATE_ROUTE: &str = "create.route";
 const STEP_CREATE_SCHEDULES: &str = "create.schedules";
 
 /// instance.create: makes the container and its checkout, attaches any requested databases (their `.env` keys and
@@ -521,6 +522,19 @@ async fn create_phases(
         .cloned()
         .unwrap_or_default();
 
+    // The Instance's own Route, reserved at admission, goes live as soon as FrankenPHP answers, before installing
+    // disabled Schedule timers. If Schedule installation fails later, the create's rollback withdraws the Route.
+    let t = Instant::now();
+    let route = match load_step(STEP_CREATE_ROUTE).await? {
+        Some(saved) => saved.as_str().map(str::to_owned),
+        None => {
+            let published = publish_routes(state, &i).await?;
+            record_step(STEP_CREATE_ROUTE, &json!(published)).await?;
+            published
+        }
+    };
+    let route_seconds = secs(t);
+
     // As Orbit: the Instance's Schedules come from its Project schedules, timers disabled; the install also removes
     // the Schedules a copy brought from its seed.
     let t = Instant::now();
@@ -531,14 +545,11 @@ async fn create_phases(
         }
     };
     let schedules_seconds = secs(t);
-    // The Instance's own Route, reserved at admission, goes live now that FrankenPHP answers.
-    let t = Instant::now();
-    let route = publish_routes(state, &i).await?;
     let mut phases = container_step["phases"].clone();
-    phases["schedules"] = json!({"state": "done", "seconds": schedules_seconds});
     if route.is_some() {
-        phases["route"] = json!({"state": "done", "seconds": secs(t)});
+        phases["route"] = json!({"state": "done", "seconds": route_seconds});
     }
+    phases["schedules"] = json!({"state": "done", "seconds": schedules_seconds});
     let out = json!({
         "instance_id": i.id,
         "container": container_step["container"],
