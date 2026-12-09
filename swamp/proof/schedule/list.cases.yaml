@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `schedule` family: `schedule:list`.
 # Ported from orbit-omega-panel-old (review/first-pass/schedule/list.json) and aligned with
-# crates/gateway/src/api/schedules.rs (commands omitted from list responses, instance target only).
+# crates/gateway/src/api/schedules.rs (Instance and Node filters, with commands omitted).
 command: schedule:list
 chart: schedule/list
 target: app-dev
@@ -52,12 +52,17 @@ cases:
     batch: fresh-fleet
     read_only: true
     covers: [refused, validation]
-    summary: Filtering schedules with target_type=node returns 422 schedule.target_invalid with no Operation.
+    summary: The Node filter is supported, and an unknown target type returns 422 without an Operation.
     act:
       - api:
           method: GET
           path: schedules
           query: {target_type: node}
+          expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+      - api:
+          method: GET
+          path: schedules
+          query: {target_type: unknown}
           expect: {status: 422, code: schedule.target_invalid, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
