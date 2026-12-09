@@ -26,6 +26,19 @@ case "$1" in
     is-enabled) [ -e "$S/enabled" ] ;;
     enable) touch "$S/enabled" ;;
     disable) rm -f "$S/enabled" "$S/active" ;;
+    reload)
+        [ -e "$S/active" ] || exit 1
+        [ ! -e "$S/start-failure" ] || exit 1
+        conf="$WG/$IF.conf"
+        "$BIN/wg-quick" strip "$conf" > /dev/null || exit 1
+        rm -rf "$S/peers"; mkdir -p "$S/peers"
+        key=""
+        while IFS= read -r line; do
+            case "$line" in
+                "PublicKey = "*) key=${line#PublicKey = } ;;
+                "AllowedIPs = "*) printf '%s\n' "${line#AllowedIPs = }" > "$S/peers/$key" ;;
+            esac
+        done < "$conf" ;;
     start|restart)
         [ ! -e "$S/start-failure" ] || exit 1
         conf="$WG/$IF.conf"

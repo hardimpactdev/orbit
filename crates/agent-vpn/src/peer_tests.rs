@@ -87,7 +87,7 @@ fn renders_the_tunnel_and_the_dns_hook() {
         conf,
         format!(
             "# Managed by Orbit.\n[Interface]\nAddress = 10.6.0.5/24\nPostUp = wg set %i private-key {key}\n\
-             PostUp = resolvectl dns %i 10.6.0.1; resolvectl domain %i \\~orbit \\~test; resolvectl default-route %i no\n\n\
+             PostUp = resolvectl dns %i 10.6.0.1; resolvectl domain %i \\~orbit \\~test; case \"$(resolvectl default-route %i 2>/dev/null)\" in *:no|*\" no\") ;; *) resolvectl default-route %i no ;; esac\n\n\
              [Peer]\nPublicKey = {HUB}\nEndpoint = vpn.example.net:51820\nAllowedIPs = 10.6.0.0/24\nPersistentKeepalive = 25\n",
             key = f.host.key().display()
         )
@@ -112,10 +112,7 @@ fn sets_split_dns_on_the_link_and_writes_the_marker() {
 fn routing_domains_that_match_accounts_never_expand_to_home_directories() {
     let mut policy = input(true).dns.unwrap();
     policy.domains = vec!["root".into()];
-    assert!(
-        super::super::peer_dns::post_up(&policy)
-            .ends_with("resolvectl domain %i \\~root; resolvectl default-route %i no")
-    );
+    assert!(super::super::peer_dns::post_up(&policy).contains("resolvectl domain %i \\~root;"));
 }
 
 #[test]
@@ -317,4 +314,23 @@ fn reads_the_link_of_a_query() {
         Some("orbit")
     );
     assert_eq!(parse_query_link("example.com: 192.0.2.1"), None);
+}
+
+#[test]
+fn reloads_an_active_peer_in_place_without_restarting_the_tunnel() {
+    let f = Fixture::new("orbit");
+    apply(&f.host, &input(true)).unwrap();
+    let mut updated = input(true);
+    updated.dns.as_mut().unwrap().domains.push("prod".into());
+    let out = apply(&f.host, &updated).unwrap();
+    assert_eq!(out["config_changed"], true);
+    assert_eq!(out["restarted"], false);
+    assert!(
+        f.commands()
+            .iter()
+            .any(|cmd| cmd == "systemctl reload wg-quick@orbit.service"),
+        "expected in-place reload, got: {:?}",
+        f.commands()
+    );
+    assert_eq!(f.read("state/resolver/domain").trim(), "~orbit ~prod ~test");
 }

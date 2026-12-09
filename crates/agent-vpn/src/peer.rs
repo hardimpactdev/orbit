@@ -129,12 +129,18 @@ pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Valu
     let was_active = host::active(host);
     let mut restarted = false;
     if config_changed || !was_active {
-        let started = host.succeeds("systemctl", &["enable", &service])
-            && host.succeeds(
-                "systemctl",
-                &[if was_active { "restart" } else { "start" }, &service],
-            )
+        let same_address = was_active && host.address().ok().flatten() == Some(input.address);
+        let reloaded = same_address
+            && host.succeeds("systemctl", &["enable", &service])
+            && host.succeeds("systemctl", &["reload", &service])
             && host::active(host);
+        let started = reloaded
+            || (host.succeeds("systemctl", &["enable", &service])
+                && host.succeeds(
+                    "systemctl",
+                    &[if was_active { "restart" } else { "start" }, &service],
+                )
+                && host::active(host));
         if !started {
             put_back(host, previous.as_deref());
             if was_active {
@@ -144,7 +150,7 @@ pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Valu
             }
             return Err("wireguard.peer_start_failed".into());
         }
-        restarted = true;
+        restarted = !reloaded;
     }
 
     let dns = match &input.dns {

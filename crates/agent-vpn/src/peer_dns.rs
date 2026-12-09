@@ -61,8 +61,8 @@ impl Policy {
 }
 
 /// wg-quick runs hooks in a shell. The route marker is escaped so a domain that names an account never expands to its
-/// home. Orbit's hook sets the server and domains; `default-route no` joins it here, as Orbit's private DNS reference
-/// says the hook does, so the link stays out of public lookups after a reboot too.
+/// home. Orbit's hook sets the server and domains; `default-route no` is checked first and only written when not
+/// already `no`, avoiding `systemd-resolved`'s `Access denied` when a link already defaults to non-default-route.
 pub fn post_up(policy: &Policy) -> String {
     let routed: Vec<String> = policy
         .sorted_domains()
@@ -70,7 +70,7 @@ pub fn post_up(policy: &Policy) -> String {
         .map(|domain| format!("\\~{domain}"))
         .collect();
     format!(
-        "PostUp = resolvectl dns %i {}; resolvectl domain %i {}; resolvectl default-route %i no",
+        "PostUp = resolvectl dns %i {}; resolvectl domain %i {}; case \"$(resolvectl default-route %i 2>/dev/null)\" in *:no|*\" no\") ;; *) resolvectl default-route %i no ;; esac",
         policy.server,
         routed.join(" ")
     )
@@ -165,7 +165,7 @@ pub fn live_matches(host: &Host, policy: &Policy) -> bool {
         && read("default-route").as_deref() == Some("no")
 }
 
-/// Sets the server, the routing domains and `default-route no` on the link.
+/// Sets the server, the routing domains and ensures `default-route no` on the link.
 pub fn apply(host: &Host, policy: &Policy) -> bool {
     let server = policy.server.to_string();
     let routed: Vec<String> = policy
@@ -175,9 +175,18 @@ pub fn apply(host: &Host, policy: &Policy) -> bool {
         .collect();
     let mut domain = vec!["domain", host.interface.as_str()];
     domain.extend(routed.iter().map(String::as_str));
-    host.succeeds("resolvectl", &["dns", &host.interface, &server])
-        && host.succeeds("resolvectl", &domain)
-        && host.succeeds("resolvectl", &["default-route", &host.interface, "no"])
+    if !(host.succeeds("resolvectl", &["dns", &host.interface, &server])
+        && host.succeeds("resolvectl", &domain))
+    {
+        return false;
+    }
+    if host
+        .read("resolvectl", &["default-route", &host.interface])
+        .is_some_and(|out| setting_value(&out) == "no")
+    {
+        return true;
+    }
+    host.succeeds("resolvectl", &["default-route", &host.interface, "no"])
 }
 
 /// The link `resolvectl query` names for an answer (`-- link: <name>`), or `None` when the name does not resolve.
