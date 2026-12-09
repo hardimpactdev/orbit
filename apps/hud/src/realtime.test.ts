@@ -131,7 +131,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 
 describe("createRealtimeClient", () => {
   const now = 1_000_000;
-  const config = { url: "ws://gw:4223", subject: "omega.events.>", events: [] };
+  const config = { url: "ws://gw:4223", subject: "orbit.events.>", events: [] };
 
   function timers() {
     const callbacks = new Map<number, () => void>();
@@ -187,7 +187,7 @@ describe("createRealtimeClient", () => {
       await tick();
       expect(requests).toEqual([["/api/v1/realtime/auth", "POST", "no-store"]]);
       expect(connections).toEqual([["ws://hud/realtime", "grant-1"]]);
-      expect(first.subjects).toEqual(["omega.events.>"]);
+      expect(first.subjects).toEqual(["orbit.events.>"]);
       first.message({ type: "process.updated", id: 42, at: "t", data: { id: 42 } });
       await tick();
 
@@ -196,7 +196,7 @@ describe("createRealtimeClient", () => {
       await tick();
       expect(requests).toHaveLength(2);
       expect(connections.at(-1)).toEqual(["ws://hud/realtime", "grant-2"]);
-      expect(next.subjects).toEqual(["omega.events.>"]);
+      expect(next.subjects).toEqual(["orbit.events.>"]);
       expect(subscribed).toEqual([false, true]);
       next.message({ type: "process.updated", id: 43, at: "t", data: { id: 43 } });
       await tick();

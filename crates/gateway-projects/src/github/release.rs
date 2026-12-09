@@ -11,7 +11,7 @@ use super::checks::{RequiredCheckState, check_runs, valid_check_name, valid_sha}
 use super::repository::{Commit, first_parents, repository_installation, repository_read_token};
 use super::{Credentials, GitHubError, PAGE_SIZE, Repository, Result, ok_json, request, send};
 
-pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit-omega";
+pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit";
 pub const DEFAULT_CHECK: &str = "Required checks";
 pub const BRANCH: &str = "main";
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);

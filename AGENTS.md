@@ -1,5 +1,7 @@
 # Orbit
 
+The canonical repository is `hardimpactdev/orbit`.
+
 - Speed first. Work directly on machines and sync with `dev/`; do not wait on Git pushes, auto-deploys or CI. Proofs follow once things settle.
 - Code and docs use Orbit names. Never touch the running Orbit's files, units or Instances.
 - The Gateway uses SQLite in WAL mode.
@@ -7,18 +9,18 @@
 
 ## Build on what already exists — contract parity, native implementation
 
-This repo migrates Orbit's **operations, HTTP API endpoints, MCP tools, and domain semantics** onto a new stack — it does **not** blindly copy old Orbit's implementation mechanics.
+Orbit preserves the **operations, HTTP API endpoints, MCP tools, and domain semantics** of the archived PHP implementation. Implement those contracts using the stack below.
 
-Before building or modifying any subsystem, read **[docs/design/architecture-charter.md](docs/design/architecture-charter.md)** first. Its locked decisions and hard invariants override any older design notes or old-Orbit code.
+Before building or modifying any subsystem, read **[docs/design/architecture-charter.md](docs/design/architecture-charter.md)** first. Its locked decisions and hard invariants override earlier design notes and code from the archived PHP implementation.
 
 - **Preserve the contracts:** operations, endpoints, MCP tools, and user-facing behavior for each slice.
-- **Optimize natively for Omega's stack:** Rust Gateway (`laravel-rust` + SQLite WAL + `Encrypted<T>`), NATS (JetStream WorkQueues for multi-minute jobs, JetStream KV for presence/state/config sync, Core NATS Request/Reply for fast reads, NATS WebSockets for HUD live events), Incus 7.0.2 on ZFS for app containers, Docker via `bollard` for managed databases / Reverb / user Docker processes, pure netlink nftables (`crates/firewall`), Rust `orbit-proxy`, and Caddy Admin JSON API (`admin.sock`).
+- **Optimize natively for Orbit's stack:** Rust Gateway (`laravel-rust` + SQLite WAL + `Encrypted<T>`), NATS (JetStream WorkQueues for multi-minute jobs, JetStream KV for presence/state/config sync, Core NATS Request/Reply for fast reads, NATS WebSockets for HUD live events), Incus 7.0.2 on ZFS for app containers, Docker via `bollard` for managed databases / Reverb / user Docker processes, pure netlink nftables (`crates/firewall`), Rust `orbit-proxy`, and Caddy Admin JSON API (`admin.sock`).
 - **Reject legacy edge cases that cannot occur here:** never port PHP stateless-request patterns, SQLite outbox triggers, `tokio::time::sleep` polling loops, `ufw`/`nft` CLI wrappers (outside the single ~40-LOC Beast coexistence shim), Squid/Ansible/Swamp workarounds, pre-v1 `agent_features` flags, untyped in-process JSON-RPC wrappers, Caddyfile text rendering / `caddy.adopt`, Gateway-hairpin wake, or shared-host DB paranoia.
 
 Reference sources (read-only; never edit, commit, or push there) — use them to check **expected API contracts, edge semantics, and proof coverage**, not to copy legacy plumbing:
 
-1. **Proofs and specs:** `docs/design/architecture-charter.md` (authoritative), `docs/design/flows/` (contract reference; overridden by the charter where they conflict), and the original proof cases in `hardimpactdev/orbit` (`feat/gateway-rust-migration` / `main`).
-2. **Old Orbit (`hardimpactdev/orbit`, `feat/gateway-rust-migration`):** consult `apps/gateway-rust`, `apps/agent`, and `apps/gateway` only to verify contract details and domain rules — never copy an old workaround without proving it still applies on Omega's stack.
+1. **Proofs and specs:** `docs/design/architecture-charter.md` (authoritative), `docs/design/flows/` (contract reference; overridden by the charter where they conflict), and the original proof cases in `hardimpactdev/orbit-php` (`feat/gateway-rust-migration` / `main`).
+2. **Archived PHP repository (`hardimpactdev/orbit-php`, `feat/gateway-rust-migration`):** Consult `apps/gateway-rust`, `apps/agent`, and `apps/gateway` to verify contract details and domain rules. Copy a workaround only if you can prove it still applies on Orbit’s stack.
 
 Every hand-back notes what contract it satisfies and confirms compliance with the Hard Invariants in `docs/design/architecture-charter.md`.
 

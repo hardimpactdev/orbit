@@ -493,7 +493,7 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Shows whether automatic Gateway releases are enabled or paused, the serving release, and the last check. Automation starts disabled. Once enabled and unpaused, the Gateway checks up to 20 first-parent commits on main every five minutes and submits the newest eligible green commit with a published Gateway asset to the native updater. The serving commit must be an ancestor of the candidate. A commit whose latest release failed is skipped. The source defaults to `hardimpactdev/orbit-omega` and the check defaults to `Required checks`. Override them with `ORBIT_GATEWAY_RELEASE_REPOSITORY` and `ORBIT_GATEWAY_RELEASE_CHECK`. The GitHub App needs contents and checks read access. The native updater verifies the binary against its SHA-256 checksum.",
+        "description": "Shows whether automatic Gateway releases are enabled or paused, the serving release, and the last check. Automation starts disabled. Once enabled and unpaused, the Gateway checks up to 20 first-parent commits on main every five minutes and submits the newest eligible green commit with a published Gateway asset to the native updater. The serving commit must be an ancestor of the candidate. A commit whose latest release failed is skipped. The source defaults to `hardimpactdev/orbit` and the check defaults to `Required checks`. Override them with `ORBIT_GATEWAY_RELEASE_REPOSITORY` and `ORBIT_GATEWAY_RELEASE_CHECK`. The GitHub App needs contents and checks read access. The native updater verifies the binary against its SHA-256 checksum.",
         "responses": {
           "200": {
             "$ref": "#/components/responses/GatewayReleaseAutomation"
@@ -2604,7 +2604,7 @@
         "tags": [
           "Clusters"
         ],
-        "description": "Updates the name, TLD or old Orbit upstream. Omitted fields keep their values. Clearing the TLD also requires clearing any old Orbit upstream. A repeated update returns the current record with meta.skipped. Requires Gateway authority.",
+        "description": "Updates the name, TLD or legacy routing upstream (`old_orbit_upstream`). Omitted fields keep their values. Clear the upstream when you clear the TLD. A repeated update returns the current record with meta.skipped. Requires Gateway authority.",
         "requestBody": {
           "required": true,
           "content": {

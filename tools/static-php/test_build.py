@@ -42,7 +42,7 @@ class StaticPhpBuildTest(unittest.TestCase):
         item = build.definitions(DEFINITION)['8.5']
         self.assertEqual(item['recorded'], {'build': item['build'], 'url': item['url']})
         self.assertEqual(item['tag'], f'static-php-{item["php_version"]}-{item["build"][:12]}')
-        self.assertEqual(item['url'], f'https://github.com/hardimpactdev/orbit-omega/releases/download/{item["tag"]}/{item["tag"]}-linux-x86_64.tar.gz')
+        self.assertEqual(item['url'], f'https://github.com/hardimpactdev/orbit/releases/download/{item["tag"]}/{item["tag"]}-linux-x86_64.tar.gz')
         self.assertNotIn('ffi', item['extensions'])
         self.assertIn('pdo_pgsql', item['extensions'])
         # PCOV is a CLI-only extension: the build makes it shared, so it is no static extension of either binary.

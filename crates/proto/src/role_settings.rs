@@ -38,7 +38,7 @@ pub struct RoleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_pool: Option<String>,
     /// Parent ZFS dataset on which a real node creates `<parent>/<pool>` for the Incus ZFS pool
-    /// (for example `fast` -> `fast/omega-instances`).
+    /// (for example `fast` -> `fast/orbit-instances`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zfs_parent_dataset: Option<String>,
     /// Explicit ZFS ARC maximum in bytes. When absent, the agent applies Orbit's default:
@@ -153,7 +153,7 @@ impl RoleSettings {
         {
             return Err(err(
                 "zfs_parent_dataset",
-                "must be a valid ZFS dataset name (for example fast or fast/omega)".to_owned(),
+                "must be a valid ZFS dataset name (for example fast or fast/orbit)".to_owned(),
             ));
         }
         if let Some(cap) = self.zfs_arc_max

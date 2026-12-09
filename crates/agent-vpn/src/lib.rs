@@ -6,8 +6,8 @@
 //!   its split DNS ([`peer`], [`peer_dns`]). A node without its private key gets a new key pair and reports the public
 //!   key.
 //!
-//! The interface, its files and its unit take the name prefix: `orbit`, or `orbit-omega` on a node shared with the
-//! running Orbit, whose `orbit` interface this never touches.
+//! The interface, its files and its unit take the name prefix, which defaults to `orbit`. Use a separate prefix
+//! on a shared node to keep the other installation’s WireGuard interface intact.
 
 #![cfg(target_os = "linux")]
 #![cfg_attr(
