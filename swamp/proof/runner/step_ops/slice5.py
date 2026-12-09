@@ -311,6 +311,14 @@ def clone_vpn_enroll(run, _args):
     """Enroll the disposable app-dev guest as the VPN hub for a routing case."""
     if not getattr(run.fleet, 'slice5_clone', False):
         raise steps.Infra('VPN enrollment requires the disposable slice5 runner')
+    # This lab uses the same subnet for the physical guests and the VPN.
+    # Keep the existing Gateway and NATS transport on the clone bridge.
+    address = run.fleet.nodes['gateway']['ip']
+    for node in ('app-dev', 'app-prod'):
+        pinned = run.fleet.sh(node, shlex.join(['ip', '-4', 'route', 'replace', f'{address}/32',
+                                               'dev', 'eth0', 'scope', 'link']))
+        if pinned.returncode:
+            return [f'{node}: could not preserve the clone transport route']
     removed = steps.api(run, {
         'method': 'DELETE',
         'path': 'nodes/app-dev',
