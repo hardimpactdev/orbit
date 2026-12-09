@@ -1275,11 +1275,12 @@ impl Releases for Node<'_> {
             self.config_set(&name, &[(&format!("{KEY}role"), "candidate")])?;
         }
         if held.status != "Running" {
-            if !held.config.contains_key("volatile.last_state.power") {
+            let first_start = !held.config.contains_key("volatile.last_state.power");
+            if first_start {
                 own_machine_id(&self.project, &name)?;
             }
-            // Incus preserves the disk ID map on local copies. Its native start handles the ZFS and btrfs mappings.
-            self.start(&name)?;
+            // Restricted Incus projects can drop the snapshot's on-disk ID map when copying it.
+            start_container(&self.project, &name, first_start.then_some(prep.as_str()))?;
         }
         // The copy owns its root disk now: the seal goes, also on a resumed run.
         if incus::instance(&self.project, &prep)?.is_some_and(|p| p.snapshots.contains(&seal)) {
