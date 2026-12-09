@@ -127,9 +127,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::PROJECT_SOURCE => {
             instance::project_source(ctx, &req.params).map_err(ActionError::from)
         }
-        action::INSTANCE_MAILPIT_SETUP => {
-            instance::mailpit_setup(ctx, &req.params).map_err(ActionError::from)
-        }
+        action::INSTANCE_MAILPIT_SETUP => instance::mailpit_setup(ctx, &req.params),
         action::INSTANCE_SLEEP => instance::sleep(ctx, &req.params),
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params).map_err(ActionError::from),
         action::INSTANCE_DEV_ENV => instance::dev_env(ctx, &req.params).map_err(ActionError::from),

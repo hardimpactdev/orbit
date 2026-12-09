@@ -3042,6 +3042,9 @@
                     "description": "Optional registered node name for a `generic` Project. Disallowed for repository types.",
                     "example": "app-dev"
                   },
+                  "mail": {
+                    "$ref": "#/components/schemas/DevelopmentMail"
+                  },
                   "instructions": {
                     "type": [
                       "string",
@@ -3231,6 +3234,9 @@
                     },
                     "additionalProperties": false,
                     "description": "Requires the Tasks extension. Omitted members keep their current values. Use null to reset to the defaults."
+                  },
+                  "mail": {
+                    "$ref": "#/components/schemas/DevelopmentMail"
                   },
                   "instructions": {
                     "type": [
@@ -3757,7 +3763,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.create` Operation that sends one whole `instance.create` order over NATS JetStream: Incus container, checkout, `.env`, setup steps, Processes, FrankenPHP/Process start and, for a `default`, the seed snapshot. A resent order continues from its last finished phase.",
+        "description": "Starts an `instance.create` Operation. Orbit prepares the container and checkout, writes `.env`, configures development mail using the Project's `mail` setting, then runs setup steps. It starts FrankenPHP and Processes and takes a seed snapshot for a `default` Instance. The result includes a `mail` receipt and `phases.mail`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -15922,6 +15928,55 @@
         }
       }
     },
+    "/api/v1/instances/{instance}/mailpit/setup": {
+      "post": {
+        "operationId": "instance-mailpit-setup",
+        "summary": "Set up or repair Mailpit for a development Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.mailpit_setup` Operation on an active, running development container Instance. Orbit starts the node's Mailpit if needed, repairs the container's SMTP proxies, and applies the Project's `mail` setting. The `app-dev` role publishes the node's Mailpit UI as a private Route. The result includes `mailpit`, `proxy`, `mailer`, and `restarted`. Healthy proxies and an already configured mailer stay unchanged on replay. A stopped container or inactive proxy sockets fail with `process.target_inactive`. Missing Mailpit or systemd-socket-proxyd fails with `instance.host_unavailable`. A failed SMTP greeting check reports `instance.mail_unreachable`. Failure to read or write the mailer line reports `env.configuration_invalid`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.mailpit_setup` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance is outside a development container or its node lacks an active `app-dev` role (`instance.host_unavailable`). The Instance is changing (`instance.lifecycle_busy`) or asleep (`process.target_inactive`). An `Idempotency-Key` already used for a different request returns `operation.idempotency_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/seed-archives": {
       "post": {
         "operationId": "seed-archive-create",
@@ -18015,6 +18070,7 @@
           "root",
           "node",
           "instructions",
+          "mail",
           "created_at",
           "updated_at"
         ],
@@ -18082,6 +18138,9 @@
           },
           "task_orchestration": {
             "$ref": "#/components/schemas/TaskOrchestration"
+          },
+          "mail": {
+            "$ref": "#/components/schemas/DevelopmentMail"
           },
           "instructions": {
             "type": [
@@ -18213,6 +18272,15 @@
             ]
           }
         }
+      },
+      "DevelopmentMail": {
+        "type": "string",
+        "enum": [
+          "mailpit",
+          "project"
+        ],
+        "default": "mailpit",
+        "description": "Development Instance mailer policy. Both modes install container proxies to the node's Mailpit. With `mailpit`, Orbit changes the stock `MAIL_MAILER=log` line to `smtp`. With `project`, Orbit keeps the Project's mailer as written."
       },
       "ProjectProcessVolume": {
         "type": "object",

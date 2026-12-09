@@ -36,6 +36,7 @@ async fn project(slug: &str, instructions: Option<&str>) {
             root: Some("public".into()),
             node: None,
             instructions: instructions.map(str::to_owned),
+            mail: orbit_proto::DevelopmentMail::default(),
         },
         Utc::now(),
     )

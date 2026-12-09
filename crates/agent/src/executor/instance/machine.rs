@@ -16,9 +16,9 @@ use super::transfer::{SeedArchive, import_seed_archive, own_seed_workspace, prep
 use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
     checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
-    in_workspace, incus, mail, mail_path, mark_checkout, mirror, own_machine_id, parse, project,
-    pull_file, push_file, remote_head, snapshot, start_container, step_command::StepCommand,
-    valid_branch, valid_seed, wait_active, wait_port, write_env,
+    in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, own_machine_id, parse, project,
+    project_mailer, pull_file, push_file, remote_head, snapshot, start_container,
+    step_command::StepCommand, valid_branch, valid_seed, wait_active, wait_port, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
@@ -860,15 +860,15 @@ impl Machine for Container<'_> {
 
     fn set_up_mail(&mut self) -> Result<Value, ActionError> {
         // Nothing runs yet on a first create; a resumed one restarts its units in the start phase.
-        Ok(mail_path(
-            &self.ctx.roles,
+        let proxy = mail_proxy(&self.ctx.roles, &self.project, &self.name, self.id)?;
+        let (mailer, _) = project_mailer(
             &self.project,
             &self.name,
-            self.id,
             &self.application,
             self.mail,
-        )
-        .map(|(mail, _)| mail)?)
+            &proxy,
+        )?;
+        Ok(json!({"proxy": proxy, "mailer": mailer}))
     }
 
     fn attach(&mut self) -> Result<Value, ActionError> {

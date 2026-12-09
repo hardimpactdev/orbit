@@ -75,7 +75,7 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
             "The vpn Node cannot be removed.",
         )));
     }
-    if owns("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1)").await? {
+    if owns("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND mailpit = 0)").await? {
         return Ok(Some(refusal(
             "node.has_routes",
             "The Node is still referenced by Routes.",
@@ -153,7 +153,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
         .await?
         .unwrap_or(0)
             > 0;
-        let routes = sql("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1)")?
+        let routes = sql("SELECT EXISTS (SELECT 1 FROM routes WHERE node = ?1 AND mailpit = 0)")?
             .bind(node)
             .scalar::<i64>()
             .await?
@@ -208,7 +208,7 @@ pub async fn claimed(node: &str) -> Result<bool> {
     )
 }
 
-/// Deletes `node` with its own configuration (roles, Tools, apt repositories, websocket state, its claim), and for an
+/// Deletes `node` with its own configuration (including its Mailpit Route), and for an
 /// `offline` removal its own Processes, in one transaction. Any other record it still owns refuses the delete.
 pub async fn delete(node: &str, offline: bool) -> Result<bool> {
     crate::db::transaction(async |_| {
@@ -221,6 +221,9 @@ pub async fn delete(node: &str, offline: bool) -> Result<bool> {
             .select()
             .await?;
             realtime::processes_deleted_rows(&gone).await?;
+        }
+        if let Some(route) = super::routes::mailpit_on(node).await? {
+            super::routes::delete(route.id).await?;
         }
         // A rollback (a record the node still owns) drops the queued event with the delete.
         realtime::deleted(Record::Node(node)).await?;

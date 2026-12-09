@@ -12,6 +12,7 @@ mod deployment_source;
 mod deployments;
 mod environment;
 mod logs;
+mod mailpit;
 pub(crate) mod power;
 mod production;
 mod rename;
@@ -59,6 +60,11 @@ pub fn routes(route: &mut super::Api<'_>) {
         "instance:setup",
         "/instances/{instance}/setup",
         setup::start,
+    );
+    route.post(
+        "instance:mailpit:setup",
+        "/instances/{instance}/mailpit/setup",
+        mailpit::start,
     );
     production::routes(route);
     deploy_steps::routes(route);

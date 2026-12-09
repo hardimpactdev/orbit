@@ -42,6 +42,7 @@ async fn create_records_the_project_and_retries_answer_200(app: Application) {
     assert_eq!(p["source_access"], "github_app");
     assert_eq!(p["default_branch"], Value::Null);
     assert_eq!(p["node"], Value::Null);
+    assert_eq!(p["mail"], "mailpit");
     assert!(p.get("repository_identity").is_none());
 
     let (status, again) = create(&s, laravel("orbit")).await;
@@ -53,6 +54,24 @@ async fn create_records_the_project_and_retries_answer_200(app: Application) {
     let (status, body) = create(&s, changed).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(code(&body), "project.identity_conflict");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn project_mail_policy_round_trips_and_rejects_invalid_values(app: Application) {
+    let s = state(&app).await;
+    let mut body = laravel("orbit");
+    body["mail"] = json!("project");
+    let (status, response) = create(&s, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    assert_eq!(response["data"]["mail"], "project");
+    assert_eq!(create(&s, laravel("orbit")).await.0, StatusCode::OK);
+    let (status, response) = patch(&s, "orbit", json!({"mail": "mailpit"})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["data"]["mail"], "mailpit");
+    assert_eq!(create(&s, body).await.0, StatusCode::CONFLICT);
+    let (status, response) = patch(&s, "orbit", json!({"mail": null})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+    assert_eq!(code(&response), "validation.failed");
 }
 
 #[laravel::test(app = crate::app::testing)]

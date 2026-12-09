@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
+use orbit_proto::DevelopmentMail;
 
 use super::{Result, encrypt, json, secret_map, sql, time, ts};
 use serde::Serialize;
@@ -25,6 +26,7 @@ pub struct Project {
     pub node: Option<String>,
     /// Markdown guidance for the agents that work on the Project.
     pub instructions: Option<String>,
+    pub mail: DevelopmentMail,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -45,6 +47,10 @@ fn project_row(r: &Row) -> Result<Project> {
         created_at: time(r, 11)?,
         updated_at: time(r, 12)?,
         instructions: r.try_get(13)?,
+        mail: r
+            .try_get::<String>(14)?
+            .parse()
+            .map_err(laravel::Error::msg)?,
     })
 }
 
@@ -62,6 +68,7 @@ pub struct ProjectFields {
     pub root: Option<String>,
     pub node: Option<String>,
     pub instructions: Option<String>,
+    pub mail: DevelopmentMail,
 }
 
 impl From<&Project> for ProjectFields {
@@ -78,17 +85,18 @@ impl From<&Project> for ProjectFields {
             root: p.root.clone(),
             node: p.node.clone(),
             instructions: p.instructions.clone(),
+            mail: p.mail,
         }
     }
 }
 
 /// The Project with this id.
 pub async fn get_project_by_id(id: i64) -> Result<Option<Project>> {
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions FROM projects WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(project_row).transpose()
+    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail FROM projects WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(project_row).transpose()
 }
 
 pub async fn get_project(slug: &str) -> Result<Option<Project>> {
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions FROM projects WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(project_row).transpose()
+    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail FROM projects WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(project_row).transpose()
 }
 
 /// The slug of the Project that holds `value` in `column`, other than Project `except`.
@@ -139,8 +147,8 @@ pub async fn project_codes() -> Result<Vec<String>> {
 pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Project> {
     sql(
         "INSERT INTO projects (name, slug, code, type, repository_url, repository_identity,
-             source_access, default_branch, root, node, created_at, updated_at, instructions)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
+             source_access, default_branch, root, node, created_at, updated_at, instructions, mail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)",
     )?
     .bind(&f.name)
     .bind(&f.slug)
@@ -154,6 +162,7 @@ pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Pro
     .bind(&f.node)
     .bind(ts(now))
     .bind(&f.instructions)
+    .bind(f.mail.as_str())
     .update()
     .await?;
     Ok(get_project(&f.slug).await?.expect("inserted project"))
@@ -163,7 +172,7 @@ pub async fn update_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> R
     sql(
         "UPDATE projects SET name = ?2, slug = ?3, code = ?4, type = ?5, repository_url = ?6,
              repository_identity = ?7, source_access = ?8, default_branch = ?9, root = ?10,
-             node = ?11, updated_at = ?12, instructions = ?13
+             node = ?11, updated_at = ?12, instructions = ?13, mail = ?14
          WHERE id = ?1",
     )?
     .bind(id)
@@ -179,6 +188,7 @@ pub async fn update_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> R
     .bind(&f.node)
     .bind(ts(now))
     .bind(&f.instructions)
+    .bind(f.mail.as_str())
     .update()
     .await?;
     Ok(get_project(&f.slug).await?.expect("updated project"))
@@ -191,7 +201,7 @@ pub async fn list_projects(
     limit: usize,
 ) -> Result<Vec<Project>> {
     let (name, id) = after.unzip();
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions FROM projects
+    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail FROM projects
          WHERE (?1 IS NULL OR node = ?1)
            AND (?2 IS NULL OR name > ?2 OR (name = ?2 AND id > ?3))
          ORDER BY name, id LIMIT ?4")?.bind(node).bind(name).bind(id).bind(limit as i64).select().await?.iter().map(project_row).collect()
@@ -296,6 +306,7 @@ mod tests {
             root: None,
             node: None,
             instructions: None,
+            mail: orbit_proto::DevelopmentMail::default(),
         }
     }
 

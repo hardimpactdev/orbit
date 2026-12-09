@@ -736,18 +736,10 @@ fn snapshot(project: &str, name: &str, snapshot: &str, state: State) -> Result<u
     .map_err(incus::incus_error)
 }
 
-/// The container's mail path to the node's Mailpit and, with [`mail::Mail::Mailpit`], the stock mailer line (Orbit's
-/// mail phase: the line changes only once the path is ready). Answers `{proxy, mailer}` and whether `.env` changed.
-fn mail_path(
-    s: &Settings,
-    project: &str,
-    name: &str,
-    id: u64,
-    application: &str,
-    setting: mail::Mail,
-) -> Result<(Value, bool), String> {
-    let host = bridge_gateway(s)?;
-    let proxy = mail::proxy(
+/// The container's mail path to the node's Mailpit.
+fn mail_proxy(s: &Settings, project: &str, name: &str, id: u64) -> Result<Value, ActionError> {
+    let host = bridge_gateway(s).map_err(|e| ActionError::coded("instance.host_unavailable", e))?;
+    mail::proxy(
         project,
         name,
         &mail::Target {
@@ -757,13 +749,22 @@ fn mail_path(
             state: &s.state,
             instance_id: id,
         },
-    )?;
-    let (mailer, changed) = match (setting, proxy["status"].as_str()) {
-        (_, Some("skipped")) => (Value::Null, false),
-        (mail::Mail::Project, _) => (json!({"status": "left_to_project"}), false),
-        (mail::Mail::Mailpit, _) => mail::apply_mailer(project, name, application)?,
-    };
-    Ok((json!({"proxy": proxy, "mailer": mailer}), changed))
+    )
+}
+
+/// Projects the mailer after the proxy is ready. Returns the receipt and whether the file changed.
+fn project_mailer(
+    project: &str,
+    name: &str,
+    application: &str,
+    setting: mail::Mail,
+    proxy: &Value,
+) -> Result<(Value, bool), ActionError> {
+    match (setting, proxy["status"].as_str()) {
+        (_, Some("skipped")) => Ok((Value::Null, false)),
+        (mail::Mail::Project, _) => Ok((json!({"status": "left_to_project"}), false)),
+        (mail::Mail::Mailpit, _) => mail::apply_mailer(project, name, application),
+    }
 }
 
 // ---- instance.mailpit_setup ----
@@ -781,7 +782,7 @@ struct MailpitSetupParams {
 /// Mailpit runs, the container's mail proxies are in place and reach it, and with `mail: mailpit` the stock mailer line
 /// points at it. A changed `.env` clears Laravel's cached configuration and restarts the Instance's running units. A
 /// stopped container is refused, not started. Answers `{mailpit: {unit, state}, proxy, mailer, restarted}`.
-pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: MailpitSetupParams = parse(params)?;
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
@@ -790,17 +791,23 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &effective;
     let project = project(s);
     let name = container_name(p.instance_id);
-    let container =
-        incus::instance(&project, &name)?.ok_or_else(|| format!("container {name} not found"))?;
+    let container = incus::instance(&project, &name)?.ok_or_else(|| {
+        ActionError::coded(
+            "instance.host_unavailable",
+            format_args!("container {name} not found"),
+        )
+    })?;
     if container.status != "Running" {
-        return Err(format!(
-            "process.target_inactive: container {name} is not running; mailpit setup does not start it"
+        return Err(ActionError::coded(
+            "process.target_inactive",
+            format_args!("container {name} is not running"),
         ));
     }
     let unit = super::roles::mailpit::unit(s);
     if !Path::new(&format!("/etc/systemd/system/{unit}")).exists() {
-        return Err(format!(
-            "instance.host_unavailable: this node has no {unit}; add the app-dev role first"
+        return Err(ActionError::coded(
+            "instance.host_unavailable",
+            format_args!("this node has no {unit}; add the app-dev role first"),
         ));
     }
     let started = orbit_host::unit_ensure(
@@ -814,10 +821,11 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
     )
     .map_err(incus::host_error)?
     .changed();
-    let (mail, changed) = mail_path(s, &project, &name, p.instance_id, &p.application, p.mail)?;
-    if mail["proxy"]["status"] != "skipped" {
+    let proxy = mail_proxy(s, &project, &name, p.instance_id)?;
+    if proxy["status"] != "skipped" {
         mail::check(&project, &name, 20)?;
     }
+    let (mailer, changed) = project_mailer(&project, &name, &p.application, p.mail, &proxy)?;
     let restarted = if changed {
         attach::refresh(s, &project, &name, &p.application)?
     } else {
@@ -825,8 +833,8 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
     };
     Ok(json!({
         "mailpit": {"unit": unit, "state": if started { "started" } else { "running" }},
-        "proxy": mail["proxy"],
-        "mailer": mail["mailer"],
+        "proxy": proxy,
+        "mailer": mailer,
         "restarted": restarted,
     }))
 }
@@ -1049,7 +1057,7 @@ mod tests {
             &json!({"instance_id": 1, "application": "/etc", "mail": "mailpit"}),
         )
         .unwrap_err();
-        assert!(err.contains("inside the workspace"), "{err}");
+        assert!(err.message().contains("inside the workspace"), "{err}");
     }
 
     #[test]

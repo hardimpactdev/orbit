@@ -18,7 +18,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use orbit_proto::ActionError;
+pub(super) use orbit_proto::DevelopmentMail as Mail;
 use serde_json::{Value, json};
 
 use super::incus::{self, exec, push_file};
@@ -29,17 +30,6 @@ pub const PORTS: [u16; 2] = [1025, 2525];
 pub const MARKER: &str = "# Managed by Orbit: development mail.\n";
 const PROXYD: &str = "/usr/lib/systemd/systemd-socket-proxyd";
 const WANTS: &str = "/etc/systemd/system/sockets.target.wants";
-
-/// What an Instance does with its `.env` mailer (the Project's `mail` setting).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mail {
-    /// The stock mailer line points at Mailpit.
-    #[default]
-    Mailpit,
-    /// `.env`'s mailer stays as the Project wrote it.
-    Project,
-}
 
 /// `<prefix>-mail-<port>`.
 pub fn unit_base(prefix: &str, port: u16) -> String {
@@ -230,9 +220,12 @@ pub struct Target<'a> {
 
 /// Sets up the mail path in a running container. Answers `{status, units}`: `applied` or `unchanged` with the units it
 /// wrote, or `skipped` with a `reason` (`mail_unit_conflict`, `mail_port_in_use`) and nothing changed.
-pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, String> {
+pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, ActionError> {
     if exec(project, name, 30, &["test", "-x", PROXYD]).is_err() {
-        return Err(format!("instance.host_unavailable: {name} has no {PROXYD}"));
+        return Err(ActionError::coded(
+            "instance.host_unavailable",
+            format_args!("{name} has no {PROXYD}"),
+        ));
     }
     let wanted = units(t.prefix, t.host, t.smtp_port);
     let mut changed = Vec::new();
@@ -408,8 +401,9 @@ pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, String> {
             now = show(&names)?;
         }
         if !PORTS.iter().all(|p| ready(&now, t.prefix, *p)) {
-            return Err(format!(
-                "process.target_inactive: the mail sockets of {name} do not listen"
+            return Err(ActionError::coded(
+                "process.target_inactive",
+                format_args!("the mail sockets of {name} do not listen"),
             ));
         }
     }
@@ -423,7 +417,7 @@ pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, String> {
 
 /// Checks that each proxy reaches an SMTP server: its greeting starts with `220`. Retries for up to `secs` seconds, so a
 /// Mailpit that just started has time to listen.
-pub fn check(project: &str, name: &str, secs: u64) -> Result<(), String> {
+pub fn check(project: &str, name: &str, secs: u64) -> Result<(), ActionError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     for port in PORTS {
         let port = port.to_string();
@@ -445,8 +439,9 @@ pub fn check(project: &str, name: &str, secs: u64) -> Result<(), String> {
                 break;
             }
             if std::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "instance.mail_unreachable: 127.0.0.1:{port} in {name} does not reach Mailpit"
+                return Err(ActionError::coded(
+                    "instance.mail_unreachable",
+                    format_args!("127.0.0.1:{port} in {name} does not reach Mailpit"),
                 ));
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -632,9 +627,20 @@ const INSPECT: &str = "if [ -L \"$1\" ]; then printf link; elif [ ! -e \"$1\" ];
 
 /// Applies [`mailer_line`] to `<application>/.env` in the container, keeping its owner and mode. Answers the report and
 /// whether the file changed. No content enters an argument, a log or an error.
-pub fn apply_mailer(project: &str, name: &str, application: &str) -> Result<(Value, bool), String> {
+pub fn apply_mailer(
+    project: &str,
+    name: &str,
+    application: &str,
+) -> Result<(Value, bool), ActionError> {
     let path = format!("{application}/.env");
-    let kind = exec(project, name, 30, &["sh", "-c", INSPECT, "sh", &path])?;
+    let failed = |verb| {
+        ActionError::coded(
+            "env.configuration_invalid",
+            format_args!("cannot {verb} {path}"),
+        )
+    };
+    let kind = exec(project, name, 30, &["sh", "-c", INSPECT, "sh", &path])
+        .map_err(|_| failed("inspect"))?;
     match kind.as_str() {
         "absent" => return Ok((Line::NotPresent.report(), false)),
         "file" => {}
@@ -649,8 +655,8 @@ pub fn apply_mailer(project: &str, name: &str, application: &str) -> Result<(Val
             ));
         }
     }
-    let Some((bytes, owner)) = incus::pull_file(project, name, &path)
-        .map_err(|e| format!("env.configuration_invalid: {path}: {e}"))?
+    let Some((bytes, owner)) =
+        incus::pull_file(project, name, &path).map_err(|_| failed("read"))?
     else {
         return Ok((Line::NotPresent.report(), false));
     };
@@ -665,7 +671,7 @@ pub fn apply_mailer(project: &str, name: &str, application: &str) -> Result<(Val
             &owner.mode,
             content,
         )
-        .map_err(|e| format!("env.configuration_invalid: {path}: {e}"))?;
+        .map_err(|_| failed("write"))?;
         return Ok((line.report(), true));
     }
     Ok((line.report(), false))

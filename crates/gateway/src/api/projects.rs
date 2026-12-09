@@ -23,6 +23,7 @@ use axum::{
 };
 use chrono::Utc;
 use orbit_extension::Extension;
+use orbit_proto::DevelopmentMail;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
@@ -143,6 +144,13 @@ struct CreateBody {
     node: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     instructions: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    mail: Option<Value>,
+}
+
+fn check_mail(e: &mut Errors, value: &Option<Value>) -> Option<DevelopmentMail> {
+    e.optional_str("mail", value)
+        .and_then(|mail| e.parse("mail", mail))
 }
 
 /// Validates a create body into the Project's fields (code still optional).
@@ -173,6 +181,7 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
         .nullable_str("instructions", &b.instructions)
         .flatten()
         .filter(|i| rules::check_instructions(&mut e, i));
+    let mail = check_mail(&mut e, &b.mail).unwrap_or_default();
     let generic = kind == Some(ProjectType::Generic);
     let mut repository_url = None;
     let mut source_access = rules::GITHUB_APP;
@@ -236,6 +245,7 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
             root: root.map(str::to_owned),
             node: node.map(str::to_owned),
             instructions: instructions.map(str::to_owned),
+            mail,
         },
         code.is_some(),
     ))
@@ -258,6 +268,9 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
             }
             if fields.instructions.is_none() {
                 same.instructions = None;
+            }
+            if body.mail.is_none() {
+                fields.mail = same.mail;
             }
             if same != fields {
                 return Err(ApiError::conflict(
@@ -401,6 +414,8 @@ struct UpdateBody {
     root: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     instructions: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    mail: Option<Value>,
 }
 
 impl UpdateBody {
@@ -423,6 +438,7 @@ impl UpdateBody {
             && self.code.is_none()
             && self.name.is_none()
             && self.instructions.is_none()
+            && self.mail.is_none()
     }
 }
 
@@ -431,6 +447,9 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
     let mut e = Errors::default();
     let mut f = ProjectFields::from(p);
     let stored_kind: ProjectType = p.kind.parse().expect("stored type is valid");
+    if let Some(mail) = check_mail(&mut e, &b.mail) {
+        f.mail = mail;
+    }
 
     if let Some(c) = e.optional_str("code", &b.code) {
         if rules::valid_code(c) {

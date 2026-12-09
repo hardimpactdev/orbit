@@ -296,6 +296,7 @@ mod tests {
             root: None,
             node: None,
             instructions: None,
+            mail: orbit_proto::DevelopmentMail::default(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

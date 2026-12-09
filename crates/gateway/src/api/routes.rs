@@ -43,6 +43,8 @@ use crate::{
     operations::{self, JobResult},
 };
 
+pub(crate) mod mailpit;
+
 /// Operation kinds.
 pub mod kind {
     pub const CREATE: &str = "route.create";
@@ -113,15 +115,16 @@ pub fn normalize_domain(domain: &str) -> Option<String> {
 /// Whether a normalized domain is a reserved platform hostname (`gateway.`, `metrics.`, `reverb.`,
 /// or `analytics.` under `suffix` or `.orbit`), matching Orbit's `ReservedPrivateHostname`.
 pub fn is_reserved_domain(domain: &str, suffix: &str) -> bool {
-    RESERVED_PLATFORM_LABELS.iter().any(|label| {
-        let under = |s: &str| {
-            domain.len() == label.len() + 1 + s.len()
-                && domain.starts_with(label)
-                && domain.as_bytes()[label.len()] == b'.'
-                && domain.ends_with(s)
-        };
-        under(suffix) || (suffix != "orbit" && under("orbit"))
-    })
+    mailpit::reserved_domain(domain, suffix)
+        || RESERVED_PLATFORM_LABELS.iter().any(|label| {
+            let under = |s: &str| {
+                domain.len() == label.len() + 1 + s.len()
+                    && domain.starts_with(label)
+                    && domain.as_bytes()[label.len()] == b'.'
+                    && domain.ends_with(s)
+            };
+            under(suffix) || (suffix != "orbit" && under("orbit"))
+        })
 }
 
 /// Refuses a reserved platform hostname with `409 route.domain_conflict`.
@@ -620,6 +623,7 @@ async fn destroy_operation(
     DestroyBody { force }: DestroyBody,
 ) -> ApiResult<db::Operation> {
     let route = find(id).await?;
+    assert_user_managed(&route)?;
     if route.status == "removing" {
         return Err(ApiError::conflict(
             "operation.target_busy",
@@ -637,6 +641,7 @@ async fn destroy_operation(
     // and another Operation on the Route cannot slip past admission.
     let (route, previous, op) = super::transaction(async || {
         let route = find(id).await?;
+        assert_user_managed(&route)?;
         if route.status == "removing" {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -680,6 +685,16 @@ async fn assert_detachable(route: &Route) -> ApiResult<()> {
                 "active instance {id} must remain associated with route {}",
                 route.id
             ),
+        ));
+    }
+    Ok(())
+}
+
+fn assert_user_managed(route: &Route) -> ApiResult<()> {
+    if route.mailpit {
+        return Err(ApiError::conflict(
+            "route.target_conflict",
+            "The app-dev role manages this Mailpit Route.",
         ));
     }
     Ok(())
@@ -770,6 +785,7 @@ pub(crate) async fn start_update(
     domain: String,
     publication: String,
 ) -> ApiResult<db::Operation> {
+    assert_user_managed(&route)?;
     if publication == "private" && !domain.ends_with(&format!(".{}", state.domain_suffix)) {
         return Err(ApiError::validation(
             "domain",
@@ -783,6 +799,7 @@ pub(crate) async fn start_update(
         let route = rdb::get(route.id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
+        assert_user_managed(&route)?;
         require_active(&route)?;
         ensure_ingress_free(&route.node).await?;
         ensure_route_free(state, route.id)?;
@@ -1236,9 +1253,14 @@ async fn converge_with(
     candidate: Option<&Route>,
     step: Option<&str>,
 ) -> JobResult {
+    let _send = claim_send(state, node).await?;
+    converge_locked(state, node, publishing, candidate, step).await
+}
+
+async fn claim_send(state: &AppState, node: &str) -> Result<crate::locks::Claim, JobError> {
     // One send to the node at a time, computed under the same claim: the node applies the sets in the order they were
     // computed. Held only for this send.
-    let _send = state
+    state
         .locks
         .claim([Key::new(ResourceKind::RouteSend, node)], None)
         .await
@@ -1247,7 +1269,17 @@ async fn converge_with(
                 "route.send_failed",
                 format_args!("{} stayed held", busy.name()),
             )
-        })?;
+        })
+}
+
+/// Sends the projection while the caller holds the node's RouteSend claim.
+async fn converge_locked(
+    state: &AppState,
+    node: &str,
+    publishing: &[i64],
+    candidate: Option<&Route>,
+    step: Option<&str>,
+) -> JobResult {
     let current = operations::current_operation();
     let (sites, keep) = {
         let all = rdb::on_node(node).await.map_err(db_err)?;
@@ -1650,6 +1682,7 @@ mod tests {
             status: status.into(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            mailpit: false,
         };
         let routes = vec![route(1, "active"), route(2, "pending"), route(3, "pending")];
         let ids = |rs: Vec<Route>| rs.into_iter().map(|r| r.id).collect::<Vec<_>>();
@@ -1878,6 +1911,7 @@ mod tests {
             status: "active".into(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            mailpit: false,
         };
         assert_eq!(
             site(&r, None).unwrap(),

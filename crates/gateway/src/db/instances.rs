@@ -733,6 +733,7 @@ pub(crate) mod tests {
             root: Some("public".into()),
             node: None,
             instructions: None,
+            mail: orbit_proto::DevelopmentMail::default(),
         };
         insert_project(&f, Utc::now()).await.unwrap().id
     }

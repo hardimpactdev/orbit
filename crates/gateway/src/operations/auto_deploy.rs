@@ -497,6 +497,7 @@ mod tests {
             root: None,
             node: None,
             instructions: None,
+            mail: orbit_proto::DevelopmentMail::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

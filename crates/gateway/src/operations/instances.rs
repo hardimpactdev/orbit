@@ -550,6 +550,7 @@ async fn create_phases(
                 "source": source,
                 "application": application(&i, &p),
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
+                "mail": p.mail,
                 "steps": steps,
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records),
@@ -610,6 +611,7 @@ async fn create_phases(
                 "processes": made["started"],
                 "conn_environment_id": environment,
                 "databases": attachments.summaries,
+                "mail": made["mail"],
                 "phases": made["phases"],
             });
             record_step(STEP_CREATE_CONTAINER, &saved).await?;
@@ -652,6 +654,7 @@ async fn create_phases(
         "units": container_step["units"],
         "processes": container_step["processes"],
         "databases": attached_databases,
+        "mail": container_step["mail"],
         "conn": {"environment_id": container_step["conn_environment_id"], "url": conn_url(id).await?},
         "schedules": schedules["installed"],
         "route": route,
@@ -915,6 +918,7 @@ pub fn holding_kinds() -> Vec<&'static str> {
         super::environment::KIND,
         super::relocate::KIND,
         crate::api::instances::setup::SETUP,
+        action::INSTANCE_MAILPIT_SETUP,
     ];
     kinds.extend(attach::kind::ALL);
     kinds.extend(super::schedules::ALL);
@@ -1160,6 +1164,7 @@ mod tests {
             root: root.map(str::to_owned),
             node: None,
             instructions: None,
+            mail: orbit_proto::DevelopmentMail::default(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

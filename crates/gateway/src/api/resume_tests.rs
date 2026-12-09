@@ -581,6 +581,7 @@ fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
         crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         fleet(&agent).await;
+        crate::api::routes::mailpit::seed_ready_route(&state, "n").await;
         // A Gateway that stopped right after it recorded the Operation.
         let op = crate::operations::record(
             "n",

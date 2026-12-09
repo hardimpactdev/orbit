@@ -325,6 +325,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
     let schema = |name| &listed.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
     for (name, required) in [
         ("instance-create", &["project", "node", "name"][..]),
+        ("instance-mailpit-setup", &["instance"]),
         ("instance-database-add", &["instance", "database"]),
         ("instance-websocket-add", &["instance", "app"]),
         ("instance-clone", &["instance", "node", "name", "domain"]),
@@ -385,6 +386,12 @@ async fn tools_list_advertises_http_arguments(app: Application) {
     assert_eq!(update["ports"]["items"]["type"], "string");
     assert_eq!(update["tool"]["type"], json!(["string", "null"]));
     assert_eq!(schema("project-update")["additionalProperties"], true);
+    for tool in ["project-create", "project-update"] {
+        assert_eq!(
+            schema(tool)["properties"]["mail"]["enum"],
+            json!(["mailpit", "project"])
+        );
+    }
     let node = schema("tool-list")["required"][0].as_str().unwrap();
     let (status, reply) = rpc(
         &app,

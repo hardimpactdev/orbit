@@ -145,9 +145,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::PROCESS_UPDATE => DOCKER_PROCESS_ACTION_TIMEOUT,
         action::INSTANCE_SLEEP | action::INSTANCE_WAKE => POWER_ACTION_TIMEOUT,
         // Restarting the Instance's units may take up to 2 minutes.
-        action::INSTANCE_CONNECTION_ENVIRONMENT | action::INSTANCE_SYNC_ENVIRONMENT => {
-            ATTACH_ACTION_TIMEOUT
-        }
+        action::INSTANCE_CONNECTION_ENVIRONMENT
+        | action::INSTANCE_SYNC_ENVIRONMENT
+        | action::INSTANCE_MAILPIT_SETUP => ATTACH_ACTION_TIMEOUT,
         action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
         action::DATABASE_WRITE => DATABASE_SQL_ACTION_TIMEOUT,
         action::DATABASE_IMPORT => DATABASE_IMPORT_ACTION_TIMEOUT,
@@ -1004,6 +1004,12 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
                 None => out = json!({"role": out, "bridge": rebound}),
             }
         }
+        if role == "app-dev" {
+            let record = load_node(node).await?.ok_or("node was removed")?;
+            crate::api::routes::mailpit::Desired::new(state, &record)?
+                .publish(state, "mailpit-publish")
+                .await?;
+        }
         Ok(out)
     }
     .await;
@@ -1152,6 +1158,12 @@ pub async fn role_remove(
         }
         Err(e) => (Err(e), true),
     };
+    let res = match res {
+        Ok(out) if role == "app-dev" => crate::api::routes::mailpit::withdraw(&state, &node, &out)
+            .await
+            .map(|()| out),
+        res => res,
+    };
     match &res {
         Ok(_) => db::delete_role(&node, &role).await.map_err(db_err)?,
         Err(_) if unchanged => db::set_role(&node, &role, &previous, Utc::now())
@@ -1290,6 +1302,9 @@ async fn remove_online_node(
             role_remove_params(role, false),
         )
         .await?;
+        if role == "app-dev" {
+            crate::api::routes::mailpit::withdraw(state, node, &out).await?;
+        }
         crate::db::transaction(async |_| {
             db::delete_role(node, role).await?;
             if let Some(op) = operation {

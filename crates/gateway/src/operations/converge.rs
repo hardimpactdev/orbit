@@ -36,6 +36,7 @@ use super::{
 };
 use crate::{
     AppState,
+    api::routes::mailpit,
     converge::{Desired, MetTool, Plan, desired_tool, desired_tools, plan},
     db::{self, Operation},
     locks::Claim,
@@ -84,6 +85,7 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
             roles: step_order_id(action::NODE_CONVERGE, &format!("node-{i}")),
             tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
             registry: step_order_id(action::WEBSOCKET_LISTENER, &format!("node-{i}")),
+            mailpit: format!("mailpit-node-{i}"),
         })
         .collect();
     let mut prepared = plans(&state, &targets, full).await?;
@@ -183,6 +185,7 @@ struct Orders {
     roles: String,
     tools: String,
     registry: String,
+    mailpit: String,
 }
 
 /// A node's work, decided before anything is sent.
@@ -334,9 +337,23 @@ async fn apply(
         WebsocketActivation::Immediate
     };
     let rebind = Rebind::of(state, target).await?;
+    let mailpit = if target.roles.iter().any(|(role, _)| role == "app-dev") {
+        let node = db::get_node(&target.node)
+            .await
+            .map_err(db_err)?
+            .ok_or("node was removed")?;
+        let desired = mailpit::Desired::new(state, &node)?;
+        if work.roles.iter().any(|role| role == "app-dev") || desired.needs_converge().await? {
+            Some(desired)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     record_roles(target, &work.unchanged, None, ws_activation).await?;
     settle_tools(&target.node, &work.met_tools).await?;
-    if work.is_empty() && !websocket && rebind.is_empty() {
+    if work.is_empty() && !websocket && rebind.is_empty() && mailpit.is_none() {
         if state.presence.is_online(&target.node) {
             out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
         }
@@ -391,6 +408,9 @@ async fn apply(
             rebound.push(crate::api::databases::rebind_server(state, server).await?);
         }
         out["database_servers"] = json!(rebound);
+    }
+    if let Some(mailpit) = mailpit {
+        mailpit.publish(state, &orders.mailpit).await?;
     }
     if !work.tools.is_empty() {
         let ids: Vec<i64> = work.tools.iter().map(|t| t.id).collect();

@@ -254,6 +254,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("DELETE", "/api/v1/instances/{}", "instance.destroy"),
     endpoint("POST", "/api/v1/instances/{}/deploy", "instance.deploy"),
     endpoint("POST", "/api/v1/instances/{}/setup", "instance.setup"),
+    endpoint(
+        "POST",
+        "/api/v1/instances/{}/mailpit/setup",
+        orbit_proto::action::INSTANCE_MAILPIT_SETUP,
+    ),
     endpoint("POST", "/api/v1/instances/{}/clone", "instance.clone"),
     endpoint("POST", "/api/v1/instances/{}/rollback", "instance.rollback"),
     endpoint("POST", "/api/v1/instances/{}/sleep", "instance.sleep"),

@@ -62,6 +62,7 @@ pub(crate) async fn instance_on(node: &str, slug: &str, kind: &str, status: &str
         root: Some("public".into()),
         node: None,
         instructions: None,
+        mail: orbit_proto::DevelopmentMail::default(),
     };
     let p = crate::db::projects::insert_project(&f, Utc::now())
         .await
@@ -626,6 +627,7 @@ fn default_names_resolve() {
         root: None,
         node: None,
         instructions: None,
+        mail: orbit_proto::DevelopmentMail::default(),
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
@@ -770,7 +772,8 @@ fn answering_agent() -> Application {
                     "commit": "0123456789abcdef0123456789abcdef01234567",
                     "seed": {"snapshot": "seed-0123456789abcdef0123456789abcdef01234567"},
                     "conn": {"environment_id": "env-1", "version": "0.7.2"},
-                    "phases": {}, "started": []})
+                    "mail": {"proxy": {"status": "applied"}, "mailer": {"status": "changed"}},
+                    "phases": {"mail": {"state": "done"}}, "started": []})
             } else {
                 json!({"steps": []})
             })
@@ -862,6 +865,8 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         i.environment
     );
     assert_eq!(i.status, status::ACTIVE);
+    assert_eq!(op["result"]["mail"]["mailer"]["status"], "changed");
+    assert_eq!(op["result"]["phases"]["mail"]["state"], "done");
     let runs = s.bus.agent().unwrap().runs();
     let made = runs
         .iter()
@@ -869,6 +874,7 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         .unwrap();
     assert_eq!(&made.params["seed_archive"], archive);
     assert_eq!(made.params["seed"], true);
+    assert_eq!(made.params["mail"], "mailpit");
     // The archive went to the node's in-bucket before the create, and left both buckets once the create succeeded.
     let name = archive["name"].as_str().unwrap();
     let p = &s.subject_prefix;
@@ -890,7 +896,18 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
             .contains(&json!("APP_KEY"))
     );
 
-    // A copy of the adopted seed renders no key: it keeps the seed's.
+    // A copy keeps the seed's key and applies the Project's current mail policy.
+    assert_eq!(
+        call(
+            &s,
+            Method::PATCH,
+            "/api/v1/projects/shop",
+            Some(json!({"mail": "project"}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     let (st, body) = create(
         &s,
         json!({"project": "shop", "node": "dev", "name": "feature"}),
@@ -903,6 +920,12 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         .unwrap()
         .unwrap();
     assert!(!copy.environment.contains_key("APP_KEY"));
+    let runs = s.bus.agent().unwrap().runs();
+    let made = runs
+        .iter()
+        .rfind(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
+        .unwrap();
+    assert_eq!(made.params["mail"], "project");
 }
 
 #[laravel::test(app = crate::app::testing)]

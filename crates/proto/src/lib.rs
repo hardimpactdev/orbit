@@ -8,7 +8,9 @@ mod action_error;
 pub use action_error::{ACTION_FAILED, ActionError};
 
 pub mod apt_repository;
+mod development_mail;
 pub mod docker;
+pub use development_mail::DevelopmentMail;
 pub mod firewall;
 pub mod github_credentials;
 pub mod health_check;

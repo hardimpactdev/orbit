@@ -26,6 +26,9 @@ pub struct Route {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Whether the app-dev role owns this Route.
+    #[serde(skip)]
+    pub mailpit: bool,
 }
 
 fn row(r: &Row) -> Result<Route> {
@@ -40,6 +43,7 @@ fn row(r: &Row) -> Result<Route> {
         status: r.try_get(7)?,
         created_at: time(r, 8)?,
         updated_at: time(r, 9)?,
+        mailpit: r.try_get::<i64>(10)? != 0,
     })
 }
 
@@ -72,24 +76,85 @@ macro_rules! reserved_by_update {
 
 /// Inserts a pending Route. Returns None when the domain is taken or a running route.update reserves it.
 pub async fn insert(r: &NewRoute, now: DateTime<Utc>) -> Result<Option<i64>> {
+    insert_route(r, now, false).await
+}
+
+pub(crate) async fn insert_mailpit(r: &NewRoute, now: DateTime<Utc>) -> Result<Option<i64>> {
+    insert_route(r, now, true).await
+}
+
+async fn insert_route(r: &NewRoute, now: DateTime<Utc>, mailpit: bool) -> Result<Option<i64>> {
     let id = sql(concat!(
-        "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7 WHERE NOT ",
+        "INSERT INTO routes (domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7, ?9 WHERE NOT ",
         reserved_by_update!("8"),
         " ON CONFLICT (domain) DO NOTHING RETURNING id"
-    ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).insert_returning_id().await?;
+    ))?.bind(&r.domain).bind(&r.publication).bind(&r.node).bind(r.instance_id).bind(&r.web_root).bind(&r.upstream).bind(ts(now)).bind(None::<i64>).bind(i64::from(mailpit)).insert_returning_id().await?;
     if let Some(id) = id {
         realtime::created(Record::Route(id)).await?;
     }
     Ok(id)
 }
 
+/// Keeps the projections that decode a Route in the same column order.
+macro_rules! select_routes {
+    ($tail:literal) => {
+        concat!(
+            "SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit FROM routes ",
+            $tail
+        )
+    };
+}
+
 pub async fn get(id: i64) -> Result<Option<Route>> {
-    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(row).transpose()
+    sql(select_routes!("WHERE id = ?1"))?
+        .bind(id)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(row)
+        .transpose()
+}
+
+/// The private UI Route that the node's app-dev role owns.
+pub(crate) async fn mailpit_on(node: &str) -> Result<Option<Route>> {
+    sql(select_routes!("WHERE node = ?1 AND mailpit = 1"))?
+        .bind(node)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(row)
+        .transpose()
+}
+
+/// Records a managed Route after Caddy acknowledges the site.
+pub(crate) async fn activate_mailpit(r: &Route, now: DateTime<Utc>) -> Result<()> {
+    crate::db::transaction(async |_| {
+        if let Some(previous) = get(r.id).await?
+            && previous.status == "active"
+            && previous.domain != r.domain
+        {
+            super::vpn::retire_route_answer(&previous.domain).await?;
+        }
+        sql("UPDATE routes SET domain = ?2, upstream = ?3 WHERE id = ?1 AND mailpit = 1")?
+            .bind(r.id)
+            .bind(&r.domain)
+            .bind(&r.upstream)
+            .update()
+            .await?;
+        set_status(r.id, "active", now).await
+    })
+    .await
 }
 
 pub async fn by_domain(domain: &str) -> Result<Option<Route>> {
-    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE domain = ?1")?.bind(domain).select_one().await?.as_ref().map(row).transpose()
+    sql(select_routes!("WHERE domain = ?1"))?
+        .bind(domain)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(row)
+        .transpose()
 }
 
 /// Newest first, starting below `before`.
@@ -100,21 +165,34 @@ pub async fn list(
     before: Option<i64>,
     limit: usize,
 ) -> Result<Vec<Route>> {
-    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes
-         WHERE (?1 IS NULL OR id < ?1) AND (?3 IS NULL OR node = ?3) AND (?4 IS NULL OR instance_id = ?4)
-         ORDER BY id DESC LIMIT ?2")?.bind(before).bind(limit as i64).bind(node).bind(instance).select().await?.iter().map(row).collect()
+    sql(select_routes!("WHERE (?1 IS NULL OR id < ?1) AND (?3 IS NULL OR node = ?3) AND (?4 IS NULL OR instance_id = ?4)
+         ORDER BY id DESC LIMIT ?2"))?.bind(before).bind(limit as i64).bind(node).bind(instance).select().await?.iter().map(row).collect()
 }
 
 /// The Routes a node's Caddy serves: every Route on the node that is not being removed and
 /// did not fail, by domain.
 #[cfg(test)]
 pub async fn served_on(node: &str) -> Result<Vec<Route>> {
-    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE node = ?1 AND status IN ('pending', 'active') ORDER BY domain")?.bind(node).select().await?.iter().map(row).collect()
+    sql(select_routes!(
+        "WHERE node = ?1 AND status IN ('pending', 'active') ORDER BY domain"
+    ))?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
 }
 
 /// Every Route on `node`, whatever its status.
 pub async fn on_node(node: &str) -> Result<Vec<Route>> {
-    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at FROM routes WHERE node = ?1 ORDER BY domain")?.bind(node).select().await?.iter().map(row).collect()
+    sql(select_routes!("WHERE node = ?1 ORDER BY domain"))?
+        .bind(node)
+        .select()
+        .await?
+        .iter()
+        .map(row)
+        .collect()
 }
 
 /// A Route operation changing either node's publication.
@@ -278,14 +356,13 @@ pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
 
 /// Every Route that serves the Instance.
 pub async fn for_instance(instance_id: i64) -> Result<Vec<Route>> {
-    sql("SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at
-         FROM routes WHERE instance_id = ?1 ORDER BY id")?
-    .bind(instance_id)
-    .select()
-    .await?
-    .iter()
-    .map(row)
-    .collect()
+    sql(select_routes!("WHERE instance_id = ?1 ORDER BY id"))?
+        .bind(instance_id)
+        .select()
+        .await?
+        .iter()
+        .map(row)
+        .collect()
 }
 
 pub async fn delete(id: i64) -> Result<()> {

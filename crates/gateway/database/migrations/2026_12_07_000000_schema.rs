@@ -649,6 +649,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ensure_conn_held_sessions(tx).await?;
     ensure_operation_error_code(tx).await?;
     ensure_tool_confirmed_intent(tx).await?;
+    ensure_development_mail(tx).await?;
     ensure_gateway_releases(tx).await?;
     tx.query(GATEWAY_RELEASE_AUTOMATION).statement().await?;
     tx.query("INSERT OR IGNORE INTO gateway_release_automation (id) VALUES (1)")
@@ -657,6 +658,31 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ensure_clusters(tx).await?;
     ensure_vpn(tx).await?;
     ensure_audit_scrub(tx).await
+}
+
+/// Adds the Project policy and the app-dev role's managed Route to the recorded schema.
+async fn ensure_development_mail(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    let columns = [
+        (
+            "SELECT 1 FROM pragma_table_info('projects') WHERE name = 'mail'",
+            "ALTER TABLE projects ADD COLUMN mail TEXT NOT NULL DEFAULT 'mailpit' CHECK (mail IN ('mailpit', 'project'))",
+        ),
+        (
+            "SELECT 1 FROM pragma_table_info('routes') WHERE name = 'mailpit'",
+            "ALTER TABLE routes ADD COLUMN mailpit INTEGER NOT NULL DEFAULT 0 CHECK (mailpit IN (0, 1))",
+        ),
+    ];
+    for (check, add) in columns {
+        if tx.query(check).scalar::<i64>().await?.is_none() {
+            tx.query(add).statement().await?;
+        }
+    }
+    tx.query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS routes_mailpit_node ON routes (node) WHERE mailpit = 1",
+    )
+    .statement()
+    .await?;
+    Ok(())
 }
 
 pub(crate) const GATEWAY_RELEASE_AUTOMATION: &str =

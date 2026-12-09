@@ -880,6 +880,9 @@ mod tests {
             db::insert_node("existing", "10.0.0.8", &[], chrono::Utc::now())
                 .await
                 .unwrap();
+            db::sql("INSERT INTO projects (name, slug, code, type, source_access, created_at, updated_at)
+                     VALUES ('Existing', 'existing', 'EXI', 'generic', 'github_app', 't', 't')")
+                .unwrap().statement().await.unwrap();
             for statement in [
                 "DROP TABLE vpn_cluster_answers",
                 "DROP TABLE private_dns_records",
@@ -891,11 +894,17 @@ mod tests {
                 "DROP TABLE gateway_release_automation",
                 "ALTER TABLE nodes DROP COLUMN lan_ip",
                 "ALTER TABLE tools DROP COLUMN confirmed_intent",
+                "ALTER TABLE projects DROP COLUMN mail",
+                "DROP INDEX routes_mailpit_node",
+                "ALTER TABLE routes DROP COLUMN mailpit",
                 "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
             ] {
                 db::sql(statement).unwrap().statement().await.unwrap();
             }
             migrate().await.unwrap();
+            let mail = db::sql("SELECT mail FROM projects WHERE slug = 'existing'")
+                .unwrap().scalar::<String>().await.unwrap();
+            assert_eq!(mail.as_deref(), Some("mailpit"));
             let initial = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
                 .unwrap()
                 .scalar::<i64>()
