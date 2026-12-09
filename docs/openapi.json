@@ -1762,6 +1762,47 @@
         }
       }
     },
+    "/api/v1/nodes/{node}/doctor": {
+      "get": {
+        "operationId": "doctor",
+        "summary": "Check node health",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Returns the node's latest health report, drift, and reboot requirement.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Node"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/api/v1/nodes/{node}/settings": {
       "patch": {
         "operationId": "node-settings",
@@ -21064,6 +21105,13 @@
           "settings"
         ],
         "properties": {
+          "reboot_required": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the latest report saw that installed updates need a reboot. Null before the first report."
+          },
           "name": {
             "type": "string",
             "description": "Unique node name."

@@ -8,7 +8,7 @@ mod accounts;
 pub mod bus;
 pub mod calls;
 mod cancellation;
-mod converge;
+pub(crate) mod converge;
 mod database;
 pub mod firewall;
 pub(crate) mod instance;

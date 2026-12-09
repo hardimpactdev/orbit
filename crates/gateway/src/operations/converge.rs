@@ -369,7 +369,7 @@ async fn apply(
     let mut rebind = rebind;
     out["status"] = json!("converged");
     let mut role_outcomes = None;
-    if !work.roles.is_empty() || work.firewall {
+    if !work.roles.is_empty() || work.firewall || work.unattended_apt {
         let params = role_params(target, &work.roles, full, &state.domain_suffix).await?;
         let res = send_order(
             state,

@@ -325,6 +325,8 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         transport_ports: None,
     };
     let mut observed = orbit_proto::state::NodeState {
+        apt_auto_upgrades_disabled: None,
+        reboot_required: false,
         wireguard_peer: None,
         instance_power: Default::default(),
         metrics: None,
@@ -401,4 +403,47 @@ async fn node_add_and_show_round_trip_an_explicit_lan_ip(app: Application) {
     .await;
     assert_eq!(status, StatusCode::OK, "{shown}");
     assert_eq!(shown["data"]["lan_ip"], "192.168.6.10");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) {
+    let test = state(&app).await;
+    node("beast", &[]).await;
+    let observed = orbit_proto::state::NodeState {
+        apt_auto_upgrades_disabled: None,
+        reboot_required: true,
+        wireguard_peer: None,
+        instance_power: Default::default(),
+        metrics: None,
+        node: "beast".into(),
+        observed_at: Utc::now(),
+        roles: std::collections::BTreeMap::from([(
+            "app-dev".into(),
+            orbit_proto::state::RoleState {
+                planned: "a".into(),
+                applied: Some("a".into()),
+                drift: vec![],
+            },
+        )]),
+        tools: std::collections::BTreeMap::new(),
+        settings: "s".into(),
+        reserved: std::collections::BTreeMap::new(),
+        role_settings: None,
+        pki: None,
+        bridge_address: None,
+        apt_repositories: Default::default(),
+        firewall: None,
+    };
+
+    let gateway = app.resolve::<crate::AppState>().await;
+    for flag in [true, false] {
+        let mut report = observed.clone();
+        report.reboot_required = flag;
+        gateway.node_states.record(report, Utc::now());
+        for path in ["/api/v1/nodes/beast", "/api/v1/nodes/beast/doctor"] {
+            let (status, reply) = call(&test, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_eq!(reply["data"]["reboot_required"], flag);
+        }
+    }
 }

@@ -456,6 +456,8 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         // Even if the node's last state report still claims the old 8480 digest and in-sync role,
         // drift detection and converge planning must see a mismatch against the empty digest.
         let old_state = orbit_proto::state::NodeState {
+            apt_auto_upgrades_disabled: None,
+            reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
             metrics: None,
@@ -566,6 +568,8 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         assert_eq!(res["data"]["settings"], json!({"caddy_http_port": 8480}));
 
         let prev_both_state = orbit_proto::state::NodeState {
+            apt_auto_upgrades_disabled: None,
+            reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
             metrics: None,
