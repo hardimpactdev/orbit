@@ -1,6 +1,0 @@
-{"slug":"treadmill-website","instance":"production","node":"app-prod","branch":"main","shared_paths":["storage"],"steps":["build"],"processes":[],"schedules":[]}
-{"slug":"horizon-new-dawn-website","instance":"production","node":"app-prod","branch":"release/site","shared_paths":["site/storage","public/uploads"],"steps":["build","migrate"],"processes":["queue"],"schedules":["framework"]}
-{"slug":"nckrtl","instance":"production","node":"app-prod","branch":"main","shared_paths":[],"never_sleep":false,"steps":["build","warm"],"processes":[],"schedules":[]}
-{"slug":"mealou","instance":"production","node":"app-prod","branch":"production","shared_paths":["storage"],"steps":["build","migrate","warm"],"processes":["queue"],"schedules":["framework"],"service":"powersync-mealou","port":8080}
-{"slug":"hauzer","instance":"production","node":"app-prod","branch":"stable","shared_paths":["storage"],"never_sleep":true,"steps":["migrate"],"processes":["queue"],"schedules":["framework"],"service":"powersync-hauzer","port":8081}
-{"slug":"recall","instance":"production","node":"services","branch":"main","shared_paths":["storage","data/uploads"],"never_sleep":true,"steps":["migrate","warm"],"processes":["queue","worker"],"schedules":["framework","prune"]}

@@ -2,6 +2,7 @@ use axum::http::{Method, StatusCode};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use laravel::Application;
+use orbit_gateway_test_support::seed_private_dns_record;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
@@ -14,16 +15,7 @@ use crate::{
 
 const VPN: &str = "/api/v1/vpn";
 
-const IMPORT: &str = "/api/v1/vpn/import";
-
 const CONVERGE: &str = "/api/v1/vpn/converge";
-
-fn snapshot() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../gateway/tests/fixtures/vpn-import/body.json"
-    ))
-    .unwrap()
-}
 
 fn key(byte: u8) -> String {
     STANDARD.encode([byte; 32])
@@ -39,6 +31,32 @@ async fn node(name: &str, address: &str, role: Option<&str>) {
             .await
             .unwrap();
     }
+}
+
+async fn seed_existing_vpn() {
+    store::set_settings(
+        &store::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: Some("vpn.example.net:51820".into()),
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec!["executor.nckrtl.com".into()],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    seed_private_dns_record("record", "gateway.orbit", "10.44.0.2", "").await;
+    seed_private_dns_record("record", "executor.nckrtl.com", "10.44.0.5", "").await;
+    seed_private_dns_record("record", "shop.example.com", "10.44.0.5", "").await;
+    seed_private_dns_record("suffix", "test", "10.44.0.5", "").await;
+    seed_private_dns_record("record", "shop.example.com", "192.168.6.20", "beast").await;
+    seed_private_dns_record("suffix", "test", "192.168.6.20", "beast").await;
 }
 
 fn vpn_agent() -> Application {
@@ -60,7 +78,7 @@ fn vpn_agent() -> Application {
 }
 
 #[laravel::test(app = vpn_agent)]
-async fn imports_then_applies_the_complete_zone_and_a_rekey(app: Application) {
+async fn applies_stored_private_dns_and_a_peer_rekey(app: Application) {
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     node("vpn", "10.44.0.1", Some("vpn")).await;
@@ -71,15 +89,20 @@ async fn imports_then_applies_the_complete_zone_and_a_rekey(app: Application) {
             .unwrap();
     }
 
-    let (status, report) = call(&s, Method::POST, IMPORT, Some(snapshot())).await;
-    assert_eq!(status, StatusCode::OK, "{report}");
-    assert_eq!(report["data"]["nodes_matched"], json!(["beast", "vpn"]));
-    assert_eq!(report["data"]["hub_peers"], 3);
-    assert_eq!(report["data"]["dns_overrides"], 2);
-    assert!(
-        agent.runs().is_empty(),
-        "import stages without contacting agents"
-    );
+    seed_existing_vpn().await;
+    db::node_settings::set_wireguard_key("beast", &key(5))
+        .await
+        .unwrap();
+    store::insert_peer(
+        &store::Peer {
+            name: "prod-1".into(),
+            address: "10.44.0.6".parse().unwrap(),
+            public_key: key(6),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         vpn::converge_node(&s, "beast", vpn::PeerConverge::IfChanged)
             .await
@@ -99,12 +122,16 @@ async fn imports_then_applies_the_complete_zone_and_a_rekey(app: Application) {
     assert_eq!(outcome["status"], "succeeded", "{outcome}");
     let runs = agent.runs();
     assert_eq!(runs[0].kind, action::VPN_CONVERGE);
-    assert_eq!(runs[0].params["peers"].as_array().unwrap().len(), 4);
+    assert_eq!(runs[0].params["peers"].as_array().unwrap().len(), 2);
     assert_eq!(runs[0].params["transport_ports"]["wireguard"], 51820);
     assert_eq!(runs[0].params["dns"]["suffixes"]["test"], "10.44.0.5");
     assert_eq!(
         runs[0].params["dns"]["records"]["gateway.orbit"],
         "10.44.0.2"
+    );
+    assert_eq!(
+        runs[0].params["dns"]["records"]["executor.nckrtl.com"],
+        "10.44.0.5"
     );
 
     vpn::converge_node(&s, "beast", vpn::PeerConverge::IfChanged)
@@ -161,22 +188,12 @@ async fn imports_then_applies_the_complete_zone_and_a_rekey(app: Application) {
         runs[3].params["hub"]["endpoint"],
         "vpn-next.example.net:51820"
     );
-
-    let (status, reply) = call(&s, Method::POST, IMPORT, Some(snapshot())).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(reply["error"]["code"], "vpn.import_closed");
-}
-
-#[laravel::test(app = crate::app::testing)]
-async fn import_rolls_back_settings_peers_and_dns_on_an_address_conflict(app: Application) {
-    let s = state(&app).await;
-    node("reserved", "10.44.0.6", None).await;
-    let (status, reply) = call(&s, Method::POST, IMPORT, Some(snapshot())).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-    assert_eq!(reply["error"]["code"], "vpn.import_conflict");
-    assert!(store::settings().await.unwrap().is_none());
-    assert!(store::peers().await.unwrap().is_empty());
-    assert!(store::imported().await.unwrap().is_empty());
+    assert!(
+        runs[3].params["dns"]["domains"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("executor.nckrtl.com"))
+    );
 }
 
 #[laravel::test(app = vpn_agent)]
@@ -184,11 +201,11 @@ async fn cluster_dns_switch_waits_for_the_hub_and_withdraw_restores_the_zone(app
     let s = state(&app).await;
     let agent = s.bus.agent().unwrap();
     node("vpn", "10.44.0.1", Some("vpn")).await;
+    node("beast", "10.44.0.5", None).await;
     db::record_seal_key("vpn", &agent.seal_key("vpn"))
         .await
         .unwrap();
-    let (status, _) = call(&s, Method::POST, IMPORT, Some(snapshot())).await;
-    assert_eq!(status, StatusCode::OK);
+    seed_existing_vpn().await;
     let (_, reply) = call(&s, Method::POST, CONVERGE, None).await;
     assert_eq!(
         finished(&s, reply["data"]["id"].as_str().unwrap()).await["status"],
@@ -231,8 +248,7 @@ async fn cluster_dns_switch_waits_for_the_hub_and_withdraw_restores_the_zone(app
 async fn removing_a_managed_private_route_does_not_restore_its_imported_answer(app: Application) {
     let s = state(&app).await;
     node("beast", "10.44.0.5", Some("app-dev")).await;
-    let (status, report) = call(&s, Method::POST, IMPORT, Some(snapshot())).await;
-    assert_eq!(status, StatusCode::OK, "{report}");
+    seed_existing_vpn().await;
     let id = db::routes::insert(
         &db::routes::NewRoute {
             domain: "shop.example.com".into(),

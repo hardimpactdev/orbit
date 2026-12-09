@@ -46,7 +46,7 @@ A Project also owns shared [Project processes](/concepts/processes#project-proce
 A Project can carry optional Markdown guidance in its `instructions` field for every agent working on it, outside the Git repository. Because instructions belong to the Project in the Gateway rather than any branch or Instance, updates apply across branches without a commit and work for every Project type, including `generic`.
 
 - **Limits:** `1` to `32,768` bytes (`32 KiB`) of UTF-8 text with no control characters other than tabs (`\t`) and line ends (`\n`, `\r`). Empty strings are refused; send `null` on [`project:update`](/api/project/update) to clear them. Skills are not stored in `instructions`.
-- **Editing and importing:** Set `instructions` on [`project:create`](/api/project/create), update or clear it on [`project:update`](/api/project/update) (omitting `instructions` keeps the stored text), or copy instructions from another Orbit Gateway with [Import project instructions](/guides/import-project-instructions).
+- **Editing:** Set `instructions` on [`project:create`](/api/project/create). Update or clear it on [`project:update`](/api/project/update). Omitting `instructions` keeps the stored text.
 - **How agents read them:** Agents and tools read `instructions` from the Project record returned by [`project:show`](/api/project/show) and [`project:list`](/api/project/list) (over the HTTP API or MCP), alongside any `AGENTS.md` in the repository itself. Automatic placement of Project instructions into a development container's `default` seed snapshot (under `/home/agent/.config/orbit/agent`, linked for Claude Code and Codex so clones inherit them) is being built.
 
 ## Instances

@@ -1,7 +1,6 @@
 //! WireGuard peer and private DNS state sent by the Gateway to the fleet.
 
 mod address;
-pub mod import;
 pub use orbit_gateway_core::vpn_zone as zone;
 
 use std::collections::BTreeSet;
@@ -22,10 +21,10 @@ use crate::{
     operations::{self, JobError, JobResult, db_err},
 };
 pub use address::HubAddress;
+pub(crate) use address::valid_endpoint;
 
 pub const KIND: &str = "vpn.converge";
 pub const MAX_PEERS: usize = 4096;
-pub const MAX_DNS_RECORDS: usize = 100_000;
 pub const MAX_DOMAINS: usize = 512;
 
 struct Hub {

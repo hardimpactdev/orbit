@@ -72,6 +72,21 @@ pub async fn record_serving() {
     seed_serving().await.expect("seed the serving node");
 }
 
+/// Seeds a private DNS answer already stored by an earlier Gateway.
+pub async fn seed_private_dns_record(kind: &str, name: &str, address: &str, requester: &str) {
+    db::sql(
+        "INSERT INTO private_dns_records (kind, name, address, requester) VALUES (?1, ?2, ?3, ?4)",
+    )
+    .expect("prepare a private DNS fixture")
+    .bind(kind)
+    .bind(name)
+    .bind(address)
+    .bind(requester)
+    .statement()
+    .await
+    .expect("seed a private DNS record");
+}
+
 /// A well-formed host key pin.
 pub const FP: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 

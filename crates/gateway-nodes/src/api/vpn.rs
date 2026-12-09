@@ -3,20 +3,19 @@
 use axum::{body::Bytes, response::Response};
 use chrono::Utc;
 use laravel::container::Inject;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 
 use super::{Api, ApiError, ApiResult, accepted, data, transaction};
 use crate::{
     AppState,
-    db::{self, node_settings, vpn as store},
-    vpn::{self, HubAddress, import, zone},
+    db::vpn as store,
+    vpn::{self, HubAddress, valid_endpoint, zone},
 };
 
 pub fn routes(route: &mut Api<'_>) {
     route.get("vpn:show", "/vpn", show);
     route.patch("vpn:update", "/vpn", update);
     route.post("vpn:converge", "/vpn/converge", converge);
-    route.post("vpn:import", "/vpn/import", import_records);
 }
 
 async fn show() -> ApiResult {
@@ -91,7 +90,7 @@ async fn update(state: Inject<AppState>, body: Bytes) -> ApiResult<Response> {
         .endpoint
         .as_ref()
         .and_then(Option::as_deref)
-        .is_some_and(|endpoint| !import::valid_endpoint(endpoint))
+        .is_some_and(|endpoint| !valid_endpoint(endpoint))
     {
         return Err(ApiError::validation("endpoint", "Use host:port or null."));
     }
@@ -155,154 +154,6 @@ async fn converge(state: Inject<AppState>) -> ApiResult<Response> {
             "vpn.hub_missing",
             "Configure a VPN and enroll its hub Node.",
         )
-    })
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ImportReport {
-    pub hub_node: String,
-    pub nodes_matched: Vec<String>,
-    pub hub_peers: usize,
-    pub dns_records: usize,
-    pub dns_suffixes: usize,
-    pub dns_overrides: usize,
-    pub skipped: Vec<String>,
-}
-
-async fn import_records(state: Inject<AppState>, body: Bytes) -> ApiResult {
-    let body: import::Body = parse(&body)?;
-    let plan = import::plan(&body).map_err(|message| {
-        ApiError::new(
-            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-            "vpn.import_invalid",
-            message,
-        )
-    })?;
-    if !vpn::address_matches_network(plan.hub_address) {
-        return Err(ApiError::validation(
-            "hub.address",
-            "The source VPN network must match ORBIT_WIREGUARD_CIDR.",
-        ));
-    }
-    let _claim = vpn::claim(&state).await;
-    let report = transaction(async || stage(&state, plan).await).await?;
-    Ok(data(report))
-}
-
-async fn stage(state: &AppState, plan: import::Plan) -> ApiResult<ImportReport> {
-    let current = store::settings().await?;
-    if current.as_ref().is_some_and(|s| s.converged_at.is_some()) {
-        return Err(ApiError::conflict(
-            "vpn.import_closed",
-            "The VPN has already converged.",
-        ));
-    }
-    if store::active_hub()
-        .await?
-        .is_some_and(|hub| hub != plan.hub_node)
-    {
-        return Err(ApiError::conflict(
-            "vpn.import_conflict",
-            "Another Node already holds the vpn role.",
-        ));
-    }
-    let mut next = current.unwrap_or_else(|| settings(state, plan.hub_address.to_string()));
-    next.address = plan.hub_address.to_string();
-    next.listen_port = plan.listen_port;
-    next.endpoint = Some(plan.endpoint);
-    next.hub_node = Some(plan.hub_node.clone());
-    next.imported_domains = plan.domains;
-    store::set_settings(&next, Utc::now()).await?;
-    store::delete_peers().await?;
-
-    let mut matched = Vec::new();
-    let mut hub_peers = 0;
-    let assignments = plan
-        .peers
-        .iter()
-        .map(|p| (p.name.as_str(), p.address, Some(p.public_key.as_str())))
-        .chain([(
-            plan.hub_node.as_str(),
-            plan.hub_address.address,
-            plan.hub_public_key.as_deref(),
-        )]);
-    for (name, address, key) in assignments {
-        let conflict = || {
-            ApiError::conflict(
-                "vpn.import_conflict",
-                format!(
-                    "The recorded address or public key conflicts with the source entry for {name}."
-                ),
-            )
-        };
-        if store::node_by_wireguard_ip(address)
-            .await?
-            .is_some_and(|owner| owner != name)
-        {
-            return Err(conflict());
-        }
-        if let Some(key) = key
-            && node_settings::node_by_wireguard_key(key)
-                .await?
-                .is_some_and(|owner| owner != name)
-        {
-            return Err(conflict());
-        }
-        if let Some(node) = db::get_node(name).await? {
-            let ip = address.to_string();
-            if node
-                .wireguard_ip
-                .as_ref()
-                .is_some_and(|existing| existing != &ip)
-                || key
-                    .zip(node.wireguard_public_key.as_deref())
-                    .is_some_and(|(a, b)| a != b)
-                || db::node_removal::claimed(name).await?
-            {
-                return Err(conflict());
-            }
-            if node.wireguard_ip.is_none() {
-                store::set_wireguard_ip(name, Some(address)).await?;
-            }
-            if let Some(key) = key.filter(|_| node.wireguard_public_key.is_none()) {
-                node_settings::set_wireguard_key(name, key).await?;
-            }
-            matched.push(name.to_owned());
-        } else if let Some(key) = key.filter(|_| name != plan.hub_node) {
-            store::insert_peer(
-                &store::Peer {
-                    name: name.to_owned(),
-                    address,
-                    public_key: key.to_owned(),
-                },
-                Utc::now(),
-            )
-            .await?;
-            hub_peers += 1;
-        }
-    }
-    store::replace_imported(&plan.records).await?;
-    for route in store::private_routes().await? {
-        store::retire_route_answer(&route.domain).await?;
-    }
-    let count = |kind: &str| {
-        plan.records
-            .iter()
-            .filter(|r| r.kind == kind && r.requester.is_empty())
-            .count()
-    };
-    Ok(ImportReport {
-        hub_node: plan.hub_node,
-        nodes_matched: matched,
-        hub_peers,
-        dns_records: count("record"),
-        dns_suffixes: count("suffix"),
-        dns_overrides: plan
-            .records
-            .iter()
-            .filter(|r| !r.requester.is_empty())
-            .count(),
-        skipped: plan.skipped,
     })
 }
 
