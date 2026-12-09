@@ -88,8 +88,12 @@ impl Extension for Factory {
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async {
-            let (rounds, runners) = futures::join!(routine::reconcile(), runners::reconcile());
-            rounds.and(runners)
+            laravel::task::spawn(async {
+                if let Err(error) = runners::reconcile().await {
+                    tracing::warn!(%error, "factory runner reconciliation failed");
+                }
+            });
+            routine::reconcile().await
         })
     }
 
