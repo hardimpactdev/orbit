@@ -92,7 +92,7 @@ cases:
             source: conn-server
         code: tool.release_invalid
       - {name: constraint-on-release, body: {node: app-dev, manager: release, package: conn-server, desired_version: "1.0.0", version_constraint: "^1.0", release: {url: "https://example.com/c.tar.gz", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", source: conn-server}}, code: tool.constraint_invalid}
-      - {name: desired-version-outside-constraint, body: {node: app-dev, manager: apt, package: tree, desired_version: "1.0.0", version_constraint: ">=2.0"}, code: tool.version_constraint_blocked}
+      - {name: desired-version-outside-constraint, body: {node: app-dev, manager: apt, package: slice5-constraint-test, desired_version: "1.0.0", version_constraint: ">=2.0"}, code: tool.version_constraint_blocked}
       - {name: missing-apt-repository, body: {node: app-dev, manager: apt, package: gh, repository: no-such-repo}, code: tool.repository_missing}
     summary: Invalid manager, package, release pin, constraint, or missing apt repository returns 422 with no Operation.
     act:

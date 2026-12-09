@@ -54,15 +54,15 @@ cases:
     summary: The active Router serves a multi-label old domain over Fleet TLS and forwards to the same name with the old label removed.
     setup:
       - api:
-          method: PATCH
-          path: vpn
-          body: {address: 10.232.2.12/24}
-          expect: {status: 200}
-      - api:
           method: POST
           path: nodes/app-dev/roles
           body: {role: vpn}
           expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: PATCH
+          path: vpn
+          body: {address: 10.232.2.12/24}
+          expect: {status: 200}
       - api:
           method: POST
           path: vpn/converge
