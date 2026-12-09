@@ -1,9 +1,10 @@
-//! Fleet Plausible stack, API credentials, and production Instance tracking.
+//! Fleet Plausible stack, API credentials, and production Instance tracking and stats.
 
 mod api;
 mod image;
 mod plausible;
 mod stack;
+mod stats;
 mod store;
 mod tracking;
 mod workload;
@@ -46,6 +47,11 @@ impl Extension for Analytics {
         route.delete("analytics:disable", "/analytics", api::disable);
         route.post("analytics:update", "/analytics/update", api::update);
         route.get("instance:analytics:show", TRACKING_PATH, tracking::show);
+        route.get(
+            "instance:analytics:stats",
+            "/instances/{instance}/analytics/stats",
+            stats::show,
+        );
         route.post("instance:analytics:enable", TRACKING_PATH, tracking::enable);
         route.delete(
             "instance:analytics:disable",

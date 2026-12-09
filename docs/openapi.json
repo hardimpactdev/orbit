@@ -17448,6 +17448,137 @@
         }
       }
     },
+    "/api/v1/instances/{instance}/analytics/stats": {
+      "get": {
+        "operationId": "instance-analytics-stats",
+        "summary": "Read Instance analytics stats",
+        "tags": [
+          "Extensions"
+        ],
+        "description": "Reads live visitors, visitor and pageview totals, and top pages for the Instance's tracked site directly from the Plausible Stats API. The stored key must have Stats API access to the site. Each upstream request has a five-second timeout. An Instance without active tracking or a published Plausible service Route returns `available: false`. If Plausible cannot provide the report or the stored key is missing, `readable` is false and all counts and pages are omitted.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "name": "period",
+            "in": "query",
+            "description": "Limits totals and top pages to one period. `day` is today in the Plausible site's timezone. Omit for totals across all three periods and top pages for `30d`. Live visitors always use Plausible's realtime window.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "day",
+                "7d",
+                "30d"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The report or a reason it could not be read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": ["available"],
+                      "properties": {
+                        "available": {
+                          "type": "boolean"
+                        },
+                        "readable": {
+                          "type": "boolean",
+                          "description": "Whether the complete report could be read. Present when available."
+                        },
+                        "driver": {
+                          "type": "string",
+                          "const": "plausible_ce"
+                        },
+                        "site_domain": {
+                          "type": "string",
+                          "description": "The Instance's domain registered in Plausible."
+                        },
+                        "live_visitors": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "visitors": {
+                          "$ref": "#/components/schemas/AnalyticsPeriodCounts"
+                        },
+                        "pageviews": {
+                          "$ref": "#/components/schemas/AnalyticsPeriodCounts"
+                        },
+                        "pages": {
+                          "type": "array",
+                          "maxItems": 10,
+                          "description": "Top pages by visitors for the requested period, or the last 30 days by default.",
+                          "items": {
+                            "type": "object",
+                            "required": ["path", "visitors", "pageviews"],
+                            "properties": {
+                              "path": {
+                                "type": "string",
+                                "maxLength": 500
+                              },
+                              "visitors": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "pageviews": {
+                                "type": "integer",
+                                "minimum": 0
+                              }
+                            }
+                          }
+                        },
+                        "error_code": {
+                          "type": "string",
+                          "description": "Present when readable is false. `analytics.stats_key_missing` means the key is unconfigured. `analytics.stats_unauthorized` means Plausible denied access to the site. `analytics.stats_site_missing` covers upstream 404 responses. `analytics.stats_refused` covers other upstream 4xx responses. `analytics.stats_unavailable` covers upstream 5xx responses. `analytics.stats_timeout` identifies a timeout. `analytics.stats_unreadable` means Plausible could not be reached or its response could not be read."
+                        },
+                        "error": {
+                          "type": "string",
+                          "description": "A safe explanation when readable is false."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The analytics extension is disabled (`extension.disabled`) or the Plausible service Route conflicts with another Route (`analytics.route_taken`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The period filter is invalid (`validation.failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instances/{instance}/mailpit/setup": {
       "post": {
         "operationId": "instance-mailpit-setup",
@@ -21262,6 +21393,25 @@
       "MetricsProcessStatus": {
         "type": "string",
         "enum": ["running", "stopped", "failed", "pending", "missing", "unknown"]
+      },
+      "AnalyticsPeriodCounts": {
+        "type": "object",
+        "description": "Includes all three totals when period is omitted, or the selected total when period is supplied.",
+        "properties": {
+          "past_24h": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Plausible's `day` period, starting at midnight in the site's timezone."
+          },
+          "past_7d": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "past_30d": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
       },
       "AnalyticsCredentialStatusEnvelope": {
         "type": "object",

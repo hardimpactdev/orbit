@@ -76,19 +76,13 @@ pub(super) async fn credentials_configured(db: &Connection) -> HostResult<bool> 
         .is_some())
 }
 
-pub(super) async fn api_key(db: &Connection) -> HostResult<Secret> {
-    let row = db
-        .query("SELECT api_key FROM analytics_credentials WHERE id = 1")
+pub(super) async fn api_key(db: &Connection) -> HostResult<Option<Secret>> {
+    db.query("SELECT api_key FROM analytics_credentials WHERE id = 1")
         .select_one()
         .await
         .map_err(|_| storage_error())?
-        .ok_or_else(|| {
-            Refusal::conflict(
-                "analytics.credentials_missing",
-                "Configure a Plausible API key with access to manage sites.",
-            )
-        })?;
-    secret(&row, 0)
+        .map(|row| secret(&row, 0))
+        .transpose()
 }
 
 pub(super) async fn set_credentials(db: &Connection, api_key: String) -> HostResult<()> {

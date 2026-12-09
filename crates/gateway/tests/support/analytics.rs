@@ -13,6 +13,9 @@ use crate::{
     db,
 };
 
+#[path = "analytics_stats.rs"]
+mod stats;
+
 const STACK: &str = "/api/v1/analytics";
 const CREDENTIALS: &str = "/api/v1/analytics/credentials";
 const UPDATE: &str = "/api/v1/analytics/update";
@@ -312,27 +315,17 @@ struct PlausibleSites {
     reject_create: bool,
 }
 
-async fn mock_plausible(
-    app: &Application,
-    sites: Arc<std::sync::Mutex<PlausibleSites>>,
-) -> tokio::task::JoinHandle<()> {
+fn plausible_sites(sites: Arc<std::sync::Mutex<PlausibleSites>>) -> axum::Router {
     use axum::{
         Json, Router,
         extract::{Path, State},
-        http::{HeaderMap, StatusCode, header},
+        http::{HeaderMap, StatusCode},
         response::IntoResponse,
         routing::{get, post},
     };
-    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 
     type Sites = State<Arc<std::sync::Mutex<PlausibleSites>>>;
-    fn authorized(headers: &HeaderMap) -> bool {
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            == Some(concat!("Bearer ", "plausible-fixture-api-key"))
-    }
-    let router = Router::new()
+    Router::new()
         .route(
             "/api/v1/sites",
             post(
@@ -374,7 +367,20 @@ async fn mock_plausible(
                 },
             ),
         )
-        .with_state(sites);
+        .with_state(sites)
+}
+
+fn authorized(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        == Some(API_KEY)
+}
+
+async fn mock_plausible(app: &Application, router: axum::Router) -> tokio::task::JoinHandle<()> {
+    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+
     let certificate = rcgen::generate_simple_self_signed(vec!["analytics.orbit".into()]).unwrap();
     let config = ServerConfig::builder()
         .with_no_client_auth()
@@ -406,16 +412,43 @@ async fn mock_plausible(
     )
 }
 
-#[laravel::test(app = testing)]
-async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: Application) {
+async fn seed_production_instance(domain: &str) -> (i64, i64) {
     use crate::api::instances::tests::instance_on;
 
+    let dev = instance_on(NODE, "development", "laravel-app", "active").await;
+    let production = instance_on(NODE, "shop", "laravel-app", "active").await;
+    let now = Utc::now();
+    db::instances::set_production(production, dev, "main", "abc1234", now)
+        .await
+        .unwrap();
+    db::instances::set_domain(production, Some(domain), now)
+        .await
+        .unwrap();
+    let route = db::routes::insert(
+        &db::routes::NewRoute {
+            domain: domain.into(),
+            publication: "private".into(),
+            node: NODE.into(),
+            instance_id: Some(production),
+            web_root: None,
+            upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::routes::set_status(route, "active", now).await.unwrap();
+    (dev, production)
+}
+
+#[laravel::test(app = testing)]
+async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: Application) {
     const DOMAIN: &str = "shop.orbit";
     const TRACKER: &str = "analytics.shop.orbit";
     record_serving().await;
     seed_stack_node(&app).await;
-    let dev = instance_on(NODE, "development", "laravel-app", "active").await;
-    let production = instance_on(NODE, "shop", "laravel-app", "active").await;
+    let (dev, production) = seed_production_instance(DOMAIN).await;
     let url = format!("/api/v1/instances/{production}/analytics");
     for method in [Method::GET, Method::POST, Method::DELETE] {
         app.request(method, &url)
@@ -439,29 +472,6 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
         .await
         .assert_status(409)
         .assert_json_path("error.code", "analytics.production_required");
-    let now = Utc::now();
-    db::instances::set_production(production, dev, "main", "abc1234", now)
-        .await
-        .unwrap();
-    db::instances::set_domain(production, Some(DOMAIN), now)
-        .await
-        .unwrap();
-    let route = db::routes::insert(
-        &db::routes::NewRoute {
-            domain: DOMAIN.into(),
-            publication: "private".into(),
-            node: NODE.into(),
-            instance_id: Some(production),
-            web_root: None,
-            upstream: None,
-        },
-        now,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    db::routes::set_status(route, "active", now).await.unwrap();
-
     app.request(Method::PUT, CREDENTIALS)
         .json(json!({"api_key": API_KEY}))
         .await
@@ -470,7 +480,7 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
     started.assert_status(202);
     wait_for(&app, &started.json()["data"], "analytics.enable").await;
     let sites = Arc::new(std::sync::Mutex::new(PlausibleSites::default()));
-    let server = mock_plausible(&app, Arc::clone(&sites)).await;
+    let server = mock_plausible(&app, plausible_sites(Arc::clone(&sites))).await;
     let instance_args = json!({"instance": production});
     let enable = || app.post(&url).header("Idempotency-Key", "track-shop");
     let started = enable().await;

@@ -67,7 +67,7 @@ pub(super) async fn show(
         {
             let script_url = format!("https://{}{SCRIPT_PATH}", route.domain);
             let event_url = format!("https://{}{EVENT_PATH}", route.domain);
-            status.enabled = tracking.provisioned && route.status == "active";
+            status.enabled = enabled(&tracking, &route);
             if status.enabled {
                 status.snippet = Some(format!(
                     "<script defer data-domain=\"{}\" data-api=\"{event_url}\" src=\"{script_url}\"></script>",
@@ -258,10 +258,14 @@ fn instance_lock_key(id: i64) -> String {
     format!("instance:{id}")
 }
 
-async fn instance(host: &dyn Host, id: i64) -> HostResult<InstanceFacts> {
+pub(super) async fn instance(host: &dyn Host, id: i64) -> HostResult<InstanceFacts> {
     host.instance(id)
         .await?
         .ok_or_else(|| Refusal::new(404, "not_found", format!("Instance {id} not found.")))
+}
+
+pub(super) fn enabled(tracking: &Tracking, route: &orbit_extension::RouteFacts) -> bool {
+    tracking.provisioned && route.status == "active" && route.restricted_proxy.is_some()
 }
 
 async fn connect(host: &dyn Host, db: &Connection) -> HostResult<(Stack, Plausible)> {
@@ -280,6 +284,12 @@ async fn connect(host: &dyn Host, db: &Connection) -> HostResult<(Stack, Plausib
             "Publish the Plausible service Route before managing Instance tracking.",
         ));
     }
-    let plausible = Plausible::connect(host, &placement, store::api_key(db).await?).await?;
+    let key = store::api_key(db).await?.ok_or_else(|| {
+        Refusal::conflict(
+            "analytics.credentials_missing",
+            "Configure a Plausible API key with access to manage sites.",
+        )
+    })?;
+    let plausible = Plausible::connect(host, &placement, key).await?;
     Ok((placement, plausible))
 }

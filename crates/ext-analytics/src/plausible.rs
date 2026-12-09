@@ -1,3 +1,5 @@
+pub(super) mod stats;
+
 use std::{net::SocketAddr, time::Duration};
 
 use orbit_extension::{Host, HostResult, Refusal, Secret};
