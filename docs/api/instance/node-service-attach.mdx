@@ -1,0 +1,28 @@
+---
+title: "instance:node-service:attach"
+sidebarTitle: "instance:node-service:attach"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/node-service-targets"
+description: "Attach an Instance to a host Node service target."
+---
+
+Attach an Instance to a host Node service target. Instances with attached Node services default to `never_sleep`.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/instances/12/node-service-targets" \
+  -H "Content-Type: application/json" \
+  -d '{ "target": "metrics" }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-node-service-attach`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | Instance not found. |
+| `409` | `conflict` | Instance lifecycle busy or attachment conflict. |
+| `422` | `validation.failed` | Invalid Node service target payload. |

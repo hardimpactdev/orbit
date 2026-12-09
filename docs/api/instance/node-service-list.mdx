@@ -1,0 +1,24 @@
+---
+title: "instance:node-service:list"
+sidebarTitle: "instance:node-service:list"
+openapi: "/openapi.json GET /api/v1/instances/{instance}/node-service-targets"
+description: "List Node service targets attached to an Instance."
+---
+
+List all host Node service targets currently attached to an Instance.
+
+```bash
+curl -s "$GATEWAY/api/v1/instances/12/node-service-targets"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-node-service-list`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | Instance not found. |

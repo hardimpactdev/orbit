@@ -1,0 +1,26 @@
+---
+title: "instance:node-service:detach"
+sidebarTitle: "instance:node-service:detach"
+openapi: "/openapi.json DELETE /api/v1/instances/{instance}/node-service-targets/{target}"
+description: "Detach an Instance from a host Node service target via an instance.node_service_detach Operation."
+---
+
+Detach an Instance from a host Node service target, enforcing Process guards and running an `instance.node_service_detach` Operation.
+
+```bash
+curl -s -X DELETE "$GATEWAY/api/v1/instances/12/node-service-targets/metrics"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running `instance.node_service_detach` Operation and `poll_after_seconds`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-node-service-detach`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | Instance or Node service attachment not found. |
+| `409` | `operation.target_busy` or Process guard conflict | Another Operation holds the Instance, or an active Process still depends on the target. |
