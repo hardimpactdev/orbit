@@ -41,7 +41,7 @@ use container::Container;
 use render::{DEFAULT_RESTART_POLICY, Placement, Spec};
 use unit::{
     Control, Desired, Files, Local, Node, Output, ProcessError, Programs, System, converge_failed,
-    invalid, logs_failed, marked, unit_name, valid_process_name,
+    invalid, logs_failed, marked, unit_name,
 };
 
 /// Where systemd reads units the agent writes, on the node and in a container.
@@ -675,7 +675,7 @@ pub fn dependent_targets(
     let mut releases: std::collections::HashMap<u64, std::sync::Arc<instance::Live>> =
         std::collections::HashMap::new();
     for p in processes {
-        p.validate(&ctx.roles.prefix)?;
+        p.validate()?;
         let unit =
             unit_name(&ctx.roles.prefix, p.process_id, &p.name).map_err(|e| e.to_string())?;
         let health_check = p.health_check.clone();
@@ -818,7 +818,7 @@ fn installed_units<P: Programs, F: Files>(
         let Some(id) = id.parse::<u64>().ok().filter(|id| *id > 0) else {
             continue;
         };
-        if !valid_process_name(process_name) {
+        if !orbit_proto::is_process_name(process_name) {
             continue;
         }
         let text = node

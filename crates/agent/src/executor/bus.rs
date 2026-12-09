@@ -20,6 +20,7 @@ use std::time::Duration;
 use async_nats::jetstream::{self, AckKind};
 use chrono::Utc;
 use futures::StreamExt as _;
+use orbit_agent_tools::agent_install;
 use orbit_incus::OutputCancel;
 use orbit_proto::seal::SealKey;
 use orbit_proto::{
@@ -28,7 +29,7 @@ use orbit_proto::{
 use uuid::Uuid;
 
 use super::{
-    Context, agent_install, cancellation, dispatch,
+    Context, cancellation, dispatch,
     journal::{Entry, Journal},
     node_remove, progress,
 };
@@ -314,7 +315,10 @@ async fn start_swap(bus: &Bus, ctx: &Arc<Context>, swap: Option<agent_install::s
     if let Some(plan) = swap {
         let _ = bus.client.flush().await;
         let ctx = Arc::clone(ctx);
-        let _ = tokio::task::spawn_blocking(move || agent_install::start(&ctx, &plan)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            agent_install::start(&super::tools::install_node(&ctx), &plan)
+        })
+        .await;
     }
 }
 

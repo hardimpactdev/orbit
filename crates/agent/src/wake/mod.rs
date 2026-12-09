@@ -5,6 +5,8 @@
 //! shares one wake per Instance; [`Node`] runs that wake through the same power path as the Gateway's `instance.wake`
 //! (resume, `instance.env`, web check, sites swapped back) and then tells the Gateway, which only records it.
 
+#[cfg(test)]
+mod caddy_tests;
 pub(crate) mod calendar;
 pub mod idle;
 pub mod server;
@@ -16,8 +18,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use orbit_proto::{PowerNotice, PowerNoticeReply, PowerState, subject};
 
-use crate::caddy::{self, Dial};
 use crate::executor::Context;
+use orbit_caddy::{self as caddy, Dial};
 use server::{Backend, Flavor, Target};
 
 /// How long the Gateway may take to answer one notice.
@@ -46,7 +48,10 @@ impl Backend for Node {
     fn resolve(&self, host: &str) -> BoxFuture<'_, Option<Target>> {
         let host = host.to_owned();
         async move {
-            let held = caddy::node(&self.ctx.roles).hold().await.ok()?;
+            let held = crate::executor::roles::caddy::node(&self.ctx.roles)
+                .hold()
+                .await
+                .ok()?;
             let site = held
                 .state()
                 .sites
@@ -88,7 +93,9 @@ impl Backend for Node {
 
 /// Where Instance `instance_id`'s visits go once it is awake: its development site's container, or its live release.
 async fn upstream(ctx: &Context, instance_id: u64) -> Result<Option<String>, String> {
-    let held = caddy::node(&ctx.roles).hold().await?;
+    let held = crate::executor::roles::caddy::node(&ctx.roles)
+        .hold()
+        .await?;
     let state = held.state();
     if let Some(live) = state.releases.get(&instance_id) {
         return Ok(Some(live.address.clone()));
@@ -170,7 +177,7 @@ pub async fn run(ctx: Arc<Context>, settings: idle::Settings) -> anyhow::Result<
     let waker = Arc::new(server::Waker::new(Arc::new(Node::new(Arc::clone(&ctx)))));
     tokio::select! {
         result = server::serve(listener, Arc::clone(&waker)) => result?,
-        result = calendar::run(caddy::node(&ctx.roles), waker) => result?,
+        result = calendar::run(crate::executor::roles::caddy::node(&ctx.roles), waker) => result?,
         () = idle::run(Arc::clone(&ctx), settings) => {}
     }
     Ok(())

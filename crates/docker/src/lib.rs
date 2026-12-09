@@ -1,5 +1,7 @@
 //! Typed Docker Engine operations over its Unix socket.
 
+pub mod reconcile;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::IpAddr;

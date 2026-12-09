@@ -1,0 +1,34 @@
+[package]
+name = "orbit-caddy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+test-util = ["dep:tempfile", "tokio/process"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+chrono.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+orbit-host = { path = "../host" }
+orbit-proto = { path = "../proto" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util", "sync"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+hyper = { version = "1", features = ["server"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }
+
+# Safety lints are scoped to production code in the crate root.
+[lints]

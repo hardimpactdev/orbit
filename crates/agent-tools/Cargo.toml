@@ -1,0 +1,20 @@
+[package]
+name = "orbit-agent-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+chrono.workspace = true
+libc.workspace = true
+orbit-host = { path = "../host" }
+orbit-proto = { path = "../proto" }
+orbit-redact = { path = "../redact" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+# Safety lints are scoped to production code in the crate root.
+[lints]

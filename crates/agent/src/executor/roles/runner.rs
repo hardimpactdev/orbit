@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use orbit_agent_database::server as database_server;
 use orbit_host::{FileEnsure, ManagerEnsure, NodeSystem, Owner, UnitEnsure, UnitState};
 use orbit_proto::ActionError;
 use serde_json::{Value, json};
@@ -179,9 +180,9 @@ impl Run {
                 Ok(written || !live)
             }
             Step::DatabaseServersRunning { prefix, active } => {
-                match super::database::read_active(active)? {
+                match database_server::read_active(active)? {
                     Some(active) => {
-                        super::database::start_stopped(&super::database::Docker, prefix, &active)
+                        database_server::start_stopped(&database_server::Docker, prefix, &active)
                     }
                     // No converge or server create named the active servers yet: none is known to be live.
                     None => Ok(false),
@@ -247,7 +248,7 @@ impl Run {
                 Ok(changed)
             }
             Step::InstanceImage(img) => super::instances::build_image(img),
-            Step::DatabaseRemove { prefix, purge } => super::database::remove_all(prefix, *purge),
+            Step::DatabaseRemove { prefix, purge } => database_server::remove_all(prefix, *purge),
             Step::WaitHttp { url, secs } => wait_http(url, *secs).map(|()| false),
             Step::Release {
                 prefix,
@@ -490,7 +491,7 @@ fn release(
     source: &str,
 ) -> Result<(String, bool), ActionError> {
     use crate::executor::processes::check::Clock;
-    use crate::executor::tools::{
+    use orbit_agent_tools::{
         ToolInput,
         apt::{Apt, Kind},
         release,
@@ -534,13 +535,13 @@ fn release(
 /// A role's release Tool has no Processes to restart after a write: its unit is a role step.
 struct NoProcesses(crate::executor::processes::check::Clock);
 
-impl crate::executor::tools::Checks for NoProcesses {
+impl orbit_agent_tools::Checks for NoProcesses {
     fn targets(
         &self,
         processes: &[crate::executor::processes::check::Dependent],
     ) -> Result<
         Vec<Box<dyn crate::executor::processes::check::Checked + '_>>,
-        crate::executor::tools::ToolError,
+        orbit_agent_tools::ToolError,
     > {
         debug_assert!(processes.is_empty());
         Ok(Vec::new())
@@ -694,7 +695,7 @@ pub(super) fn run_script(body: &str, args: &[String], user: Option<&str>) -> Res
 /// How long one pinned download may take.
 /// Installs a checked artifact beside the destination, then renames it into place.
 fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String> {
-    use crate::executor::agent_install::runtime::sha256_file;
+    use orbit_agent_tools::agent_install::runtime::sha256_file;
     use orbit_host::download::{Download, Transport};
 
     if sha256_file(dest).is_ok_and(|found| found == sha256) {
@@ -883,7 +884,7 @@ mod tests {
         let dest = dir.path().join("cache/a.deb");
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::write(&dest, b"pinned").unwrap();
-        let digest = crate::executor::agent_install::runtime::sha256_file(&dest).unwrap();
+        let digest = orbit_agent_tools::agent_install::runtime::sha256_file(&dest).unwrap();
         // The URL is never read: the file already holds the pin.
         assert_eq!(
             fetch("https://invalid.invalid/a.deb", &digest, &dest),

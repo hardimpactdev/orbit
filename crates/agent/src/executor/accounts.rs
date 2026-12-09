@@ -26,10 +26,10 @@ pub(crate) fn user(name: &str) -> io::Result<Option<User>> {
         |record, buffer, size, found| unsafe {
             libc::getpwnam_r(name.as_ptr(), record, buffer, size, found)
         },
-        // SAFETY: a found record's strings point into the live buffer.
         |pw: &libc::passwd| User {
             uid: pw.pw_uid,
             gid: pw.pw_gid,
+            // SAFETY: a found record's strings point into the live lookup buffer.
             home: unsafe { text(pw.pw_dir) },
         },
     )

@@ -23,7 +23,9 @@ use std::process::{Command, ExitCode, Stdio};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Context, agent_install, tools};
+use orbit_agent_tools::agent_install::under_systemd;
+
+use super::{Context, tools};
 
 /// The argument that runs this binary in its transient unit to finish `node.remove`:
 /// `orbit-agent node-remove-finish <plan>`.
@@ -100,13 +102,8 @@ pub fn node_remove(ctx: &Context, _params: &Value) -> Result<Value, String> {
     Ok(json!({"systemd": systemd, "unit": ctx.agent_unit, "stopping": systemd}))
 }
 
-/// systemd sets `INVOCATION_ID` for every unit it starts.
-pub fn under_systemd() -> bool {
-    std::env::var_os("INVOCATION_ID").is_some()
-}
-
 fn swap_active(ctx: &Context) -> bool {
-    let swap_unit = agent_install::Node::of(ctx).swap_unit;
+    let swap_unit = tools::install_node(ctx).swap_unit;
     Command::new("systemctl")
         .args(["is-active", "--quiet", "--", &swap_unit])
         .stdin(Stdio::null())
@@ -217,7 +214,7 @@ fn stop_self_with(
             return;
         }
     };
-    if let Err(err) = tools::write_file(&path, &body, 0o600) {
+    if let Err(err) = orbit_agent_tools::write_file(&path, &body, 0o600) {
         tracing::error!(%err, path = %path.display(), "cannot write node removal plan; keeping agent state intact");
         return;
     }
@@ -443,7 +440,8 @@ mod tests {
                 journal: journal_dir,
                 lib_dir,
             };
-            tools::write_file(&plan_file, &serde_json::to_vec(&plan).unwrap(), 0o600).unwrap();
+            orbit_agent_tools::write_file(&plan_file, &serde_json::to_vec(&plan).unwrap(), 0o600)
+                .unwrap();
 
             Self {
                 root,
@@ -647,7 +645,8 @@ mod tests {
         assert_eq!(order.open("n1", &seal).unwrap(), json!({}));
 
         // Retrying finish once stop succeeds cleans up everything.
-        tools::write_file(&f.plan_file, &serde_json::to_vec(&f.plan).unwrap(), 0o600).unwrap();
+        orbit_agent_tools::write_file(&f.plan_file, &serde_json::to_vec(&f.plan).unwrap(), 0o600)
+            .unwrap();
         let mut retry_host = FakeHost::healthy(vec![f.seal_path.clone(), f.plan.journal.clone()]);
         finish(&f.plan, &f.plan_file, &mut retry_host).unwrap();
         assert!(!f.plan.state.exists());

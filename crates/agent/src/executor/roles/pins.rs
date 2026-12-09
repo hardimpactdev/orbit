@@ -49,24 +49,6 @@ pub const VP_CLI: Artifact = Artifact {
     sha256: "992558abc9621384434a22d80e06e117615680f14a3e17a58eb287fd30a07694",
 };
 
-/// PostgreSQL 18 (`postgres:18`), pinned to its multi-platform index digest.
-pub const POSTGRES_IMAGE: &str =
-    "postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328";
-/// The major version [`POSTGRES_IMAGE`] runs.
-pub const POSTGRES_MAJOR: &str = "18";
-
-/// MySQL 8.4 (`mysql:8.4`), pinned to its multi-platform index digest.
-pub const MYSQL_IMAGE: &str =
-    "mysql@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5";
-/// The release tag [`MYSQL_IMAGE`] runs.
-pub const MYSQL_TAG: &str = "8.4";
-
-/// Valkey 8.1 (`valkey/valkey:8.1`), pinned to its multi-platform index digest.
-pub const VALKEY_IMAGE: &str =
-    "valkey/valkey@sha256:640c5e62cea04b6d6f2084232651d0cc70362d31f4f805e7be94dbed6855e8f2";
-/// The release tag [`VALKEY_IMAGE`] runs.
-pub const VALKEY_TAG: &str = "8.1";
-
 /// The Conn Server every development Instance runs: its release archive holds `conn-server-<version>-linux-x64/` with the
 /// `conn-server` binary and the `sdk-host` it runs Claude's Agent SDK with.
 pub const CONN_SERVER_VERSION: &str = "0.7.2";

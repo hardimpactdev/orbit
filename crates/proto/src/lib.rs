@@ -116,6 +116,15 @@ pub fn is_name_prefix(prefix: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// Whether `name` is a Process name: 1 to 63 lowercase letters, digits or inner hyphens.
+pub fn is_process_name(name: &str) -> bool {
+    let lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (1..=63).contains(&name.len())
+        && name.bytes().next().is_some_and(lower)
+        && name.bytes().last().is_some_and(lower)
+        && name.bytes().all(|b| lower(b) || b == b'-')
+}
+
 /// Whether `user` can be a node's login user (`node.setup`): a Linux user name other than root.
 pub fn is_login_user(user: &str) -> bool {
     user != "root"

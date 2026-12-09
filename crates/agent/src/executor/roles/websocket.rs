@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use orbit_docker::{Client, ContainerMeta, Failure, Mount, MountKind, Port, Restart, Spec};
 
-use crate::executor::docker;
+use orbit_docker::reconcile as docker;
 
 use super::{Owned, Settings, Step, caddy};
 

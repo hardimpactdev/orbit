@@ -1,0 +1,30 @@
+[package]
+name = "orbit-agent-vpn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+test-util = ["dep:uuid"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-trait = "0.1"
+hickory-server = { version = "0.26.4", default-features = false }
+libc.workspace = true
+orbit-firewall = { path = "../firewall" }
+orbit-host = { path = "../host" }
+orbit-proto = { path = "../proto" }
+regex.workspace = true
+rustix = { version = "1", features = ["fs", "net"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
+tracing.workspace = true
+uuid = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+uuid.workspace = true
+
+# Safety lints are scoped to production code in the crate root.
+[lints]

@@ -1,4 +1,4 @@
-//! The node's Routes, served by its Caddy through the admin socket ([`crate::caddy`]).
+//! The node's Routes, served by its Caddy through the admin socket ([`orbit_caddy`]).
 //!
 //! `route.caddy_converge` `{"sites": [...], "keep": [...]}`: the node serves exactly these sites, and the sites in
 //! `keep` (Routes another running Operation changes) as it serves them now. A Route whose only change is its target is
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::Context;
-use crate::caddy::{self, Applied, Site};
+use orbit_caddy::{self as caddy, Applied, Site};
 
 mod ingress;
 pub(super) use ingress::watch;
@@ -47,7 +47,8 @@ fn answer(applied: Applied, sites: &[i64]) -> Value {
 pub fn converge(ctx: &Context, p: &Value) -> Result<Value, String> {
     let Converge { sites, keep } = params(p)?;
     let ids: Vec<i64> = sites.iter().map(|s| s.id).collect();
-    let applied = caddy::block_on(caddy::node(&ctx.roles).reconcile(sites, &keep))??;
+    let applied =
+        caddy::block_on(crate::executor::roles::caddy::node(&ctx.roles).reconcile(sites, &keep))??;
     Ok(answer(applied, &ids))
 }
 
@@ -73,7 +74,7 @@ pub fn change(ctx: &Context, p: &Value) -> Result<Value, String> {
         return Err("ingress cutover checks need concrete public hostnames".into());
     }
     let ids: Vec<i64> = sites.iter().map(|s| s.id).collect();
-    let caddy = caddy::node(&ctx.roles);
+    let caddy = crate::executor::roles::caddy::node(&ctx.roles);
     let applied = caddy::block_on(async {
         let Some(check) = check else {
             return caddy.change_sites(sites, &remove, None).await;
@@ -89,7 +90,7 @@ pub fn change(ctx: &Context, p: &Value) -> Result<Value, String> {
 /// Changes the upstream of one proxy Route without loading Caddy's entire configuration.
 pub fn switch(ctx: &Context, p: &Value) -> Result<Value, String> {
     let orbit_proto::ingress::Switch { id, upstream } = params(p)?;
-    let caddy = caddy::node(&ctx.roles);
+    let caddy = crate::executor::roles::caddy::node(&ctx.roles);
     let applied = caddy::block_on(caddy.switch_proxy(id, upstream))??;
     Ok(answer(applied, &[id]))
 }
@@ -97,7 +98,7 @@ pub fn switch(ctx: &Context, p: &Value) -> Result<Value, String> {
 /// Saves a Cluster's routing and source rules alongside the node's ordinary Routes.
 pub fn configure_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
     let config: orbit_proto::cluster::Configure = params(p)?;
-    let caddy = caddy::node(&ctx.roles);
+    let caddy = crate::executor::roles::caddy::node(&ctx.roles);
     let applied = caddy::block_on(caddy.configure_cluster(config))??;
     Ok(json!({"applied": applied}))
 }

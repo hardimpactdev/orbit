@@ -3,13 +3,13 @@
 //! The agent takes the binary out of Caddy's pinned Debian package and runs it as `<prefix>-caddy.service`, with its
 //! admin API on a Unix socket only, so it never touches a node's own Caddy. Caddy starts from the configuration it
 //! saved last (`--resume`), or from the role's base configuration on its first start; the agent then loads the
-//! node's whole configuration through the admin socket ([`crate::caddy`]).
+//! node's whole configuration through the admin socket ([`orbit_caddy`]).
 
 use std::collections::HashSet;
 
 use super::{Owned, Secret, Settings, Step, fetch, pins, render, script};
-use crate::caddy::config::KeyPair;
-use crate::caddy::{self, Authority, Base, State};
+use orbit_caddy::config::KeyPair;
+use orbit_caddy::{self as caddy, Authority, Base, State};
 
 const UNIT: &str = include_str!("../../../../../node/systemd/caddy.service");
 const BINARY: &str = include_str!("../../../../../node/scripts/caddy-binary.sh");
@@ -112,6 +112,12 @@ impl Target {
     fn node(&self) -> &'static caddy::Caddy {
         caddy::node_at(&self.admin_socket, (*self.base).clone(), &self.state)
     }
+}
+
+/// The process-wide Caddy client for this node's effective role settings.
+pub fn node(s: &Settings) -> &'static caddy::Caddy {
+    let target = Target::of(s);
+    caddy::node_at(&target.admin_socket, *target.base, &target.state)
 }
 
 /// A change a role makes to the node's Caddy through its admin socket.

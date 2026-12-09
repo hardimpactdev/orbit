@@ -19,7 +19,7 @@ struct Listener {
     address: Ipv4Addr,
 }
 
-/// Serves Reverb's listener for Instances through the node's Caddy ([`crate::caddy::Listener`]) and answers its
+/// Serves Reverb's listener for Instances through the node's Caddy ([`orbit_caddy::Listener`]) and answers its
 /// addresses.
 fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String> {
     let s = &ctx.roles;
@@ -32,19 +32,19 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
     let bridge = access::bridge_gateway(s)?;
     let mut binds = vec![listener.address];
     binds.extend(bridge.filter(|b| *b != listener.address));
-    let applied = crate::caddy::block_on(crate::caddy::node(s).set_listener(Some(
-        crate::caddy::Listener {
+    let applied = orbit_caddy::block_on(crate::executor::roles::caddy::node(s).set_listener(
+        Some(orbit_caddy::Listener {
             hostname: listener.hostname.clone(),
             binds: binds.clone(),
             port: access::INSTANCE_REVERB_PORT,
             upstream: s.websocket_port,
-        },
-    )))??;
+        }),
+    ))??;
     Ok(json!({
         "hostname": listener.hostname, "port": access::INSTANCE_REVERB_PORT,
         "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridge_address": bridge.map(|b| b.to_string()),
-        "changed": applied != crate::caddy::Applied::Unchanged,
+        "changed": applied != orbit_caddy::Applied::Unchanged,
     }))
 }
 

@@ -30,8 +30,8 @@ use super::unit::{
     Control, Files as _, Local, Output, ProcessError, converge_failed, invalid, logs_failed,
     remove_failed, restart_failed, start_failed, stop_failed, unit_name,
 };
-use crate::executor::docker as engine;
 use crate::executor::logs::docker::{self as docker_logs, Piece};
+use orbit_docker::reconcile as engine;
 
 /// The labels that mark a container as a Process's own, as the old Orbit agent set them.
 pub const MANAGED: &str = "orbit.managed";

@@ -13,7 +13,7 @@ use tokio::time::{self, Instant};
 use uuid::Uuid;
 
 use super::params;
-use crate::caddy::{self, Dial, Site, build};
+use orbit_caddy::{self as caddy, Dial, Site, build};
 
 const RESOLVER: &str = "https://cloudflare-dns.com/dns-query";
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);

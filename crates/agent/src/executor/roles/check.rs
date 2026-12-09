@@ -13,6 +13,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use orbit_agent_database::server as database_server;
 use sha2::{Digest, Sha256};
 
 use super::{Owned, Step, runner};
@@ -56,7 +57,7 @@ pub struct Facts {
     /// ([`super::instances::address_problems`]).
     pub address_problems: BTreeMap<String, BTreeMap<String, String>>,
     /// The containers of the active database servers of each `DatabaseServersRunning` step's prefix
-    /// ([`super::database::server_containers`]): whether each runs, by slug. Empty while no file names the active
+    /// ([`database_server::server_containers`]): whether each runs, by slug. Empty while no file names the active
     /// servers; `None` when the file or Docker could not be read.
     pub database_servers: BTreeMap<String, Option<BTreeMap<String, bool>>>,
     /// The clocks when the units were read, to compare file times with start times.
@@ -149,10 +150,10 @@ impl Facts {
             .collect();
         let mut database_servers = BTreeMap::new();
         for (prefix, active) in database_prefixes {
-            let running = super::database::read_active(active)
+            let running = database_server::read_active(active)
                 .map(Option::unwrap_or_default)
                 .and_then(|active| {
-                    super::database::server_containers(&super::database::Docker, prefix, &active)
+                    database_server::server_containers(&database_server::Docker, prefix, &active)
                 })
                 .map_err(|error| tracing::warn!(%error, "read the database server containers"))
                 .ok()
