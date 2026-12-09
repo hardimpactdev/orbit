@@ -666,6 +666,7 @@ mod tests {
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
             "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
             "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
+            "ALTER TABLE instance_deploy_steps DROP COLUMN inputs".to_owned(),
             "DROP TABLE node_maintenance_receipts".to_owned(),
             "ALTER TABLE routes DROP COLUMN restricted_proxy".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite TEXT".to_owned(),
