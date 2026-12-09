@@ -1,0 +1,132 @@
+# Swamp proof cases for `activity` family: `activity:list` and `activity:show`.
+command: activity:list
+commands:
+  - activity:show
+chart: activity/list
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: validation-and-not-found-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation, not-found]
+    summary: Invalid activity list filters return 422 validation.failed and missing or non-positive activity IDs return 404 not_found with no Operation.
+    act:
+      - api:
+          method: GET
+          path: activities
+          query: {limit: "0"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: activities
+          query: {target_type: planet}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: activities
+          query: {target_id: "1"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: activities
+          query: {status: done}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: activities
+          query: {request_id: not-a-uuid}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: activities/999999999
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: activities/0
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: access-required
+    batch: no-grant
+    read_only: true
+    covers: [auth, refused]
+    summary: Listing activities from app-prod without a Gateway grant returns 403 node_access.required.
+    act:
+      - api:
+          method: GET
+          path: activities
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: records-changes-and-failures-with-filters-pagination-and-full-show
+    batch: fresh-fleet
+    covers: [main, succeeded, filters, pagination, redaction, mcp]
+    summary: >-
+      Activity records capture mutations and failures newest first, support command/status/request_id/include_reads
+      filters and cursor pagination, and activity:show returns the full record with redacted properties.
+    act:
+      - api:
+          method: GET
+          path: nodes/no-such-activity-node
+          headers: {X-Orbit-Request-Id: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+            headers: {x-orbit-request-id: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"}
+      - api:
+          method: GET
+          path: activities
+          query:
+            request_id: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"
+            status: failed
+          save:
+            data.0.id: activity_id
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 1}
+              - {path: data.0.command, equals: "node:show"}
+              - {path: data.0.status, equals: failed}
+              - {path: data.0.error_code, equals: not_found}
+              - {path: data.0.target_type, equals: node}
+              - {path: data.0.target_id, equals: no-such-activity-node}
+      - api:
+          method: GET
+          path: "activities/${activity_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${activity_id}"}
+              - {path: data.command, equals: "node:show"}
+              - {path: data.request_id, equals: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"}
+              - {path: data.properties.method, equals: GET}
+      - mcp:
+          tool: activity-list
+          arguments: {limit: 5, status: failed, include_reads: false}
+          is_error: false
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+      - mcp:
+          tool: activity-show
+          arguments: {activity: "${activity_id}"}
+          is_error: false
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${activity_id}"}
+    expect:
+      - unchanged: {since: act, what: [operations]}

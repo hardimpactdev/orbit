@@ -1,0 +1,63 @@
+# Swamp proof cases for `node` family: `node:action` (`POST /api/v1/nodes/{node}/actions`).
+command: node:action
+chart: node/action
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: non-debug-kinds-secrets-and-unknown-node-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, validation, not-found, secret]
+    summary: >-
+      POST /api/v1/nodes/{node}/actions refuses non-debug kinds and params containing secrets with 422 validation.failed,
+      and returns 404 not_found for an unknown node without starting an Operation.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/actions
+          body: {kind: node.remove, params: {}}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes/app-dev/actions
+          body: {kind: role.add, params: {role: database}}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes/app-dev/actions
+          body: {kind: ping, params: {password: "secret-proof-value"}}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes/no-such-node/actions
+          body: {kind: ping}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: ping-debug-action-succeeds
+    batch: enrolled-nodes
+    covers: [main, succeeded]
+    timeout: 120
+    summary: POST /api/v1/nodes/app-dev/actions with kind ping starts a node.action Operation that succeeds over NATS.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/actions
+          body: {kind: ping}
+          operation_seconds: 60
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: node.action}
+              - {path: data.node, equals: app-dev}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: nodes/app-dev
+          expect: {status: 200, request: none, json: [{path: data.online, equals: true}]}

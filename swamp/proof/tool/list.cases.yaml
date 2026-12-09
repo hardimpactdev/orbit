@@ -1,0 +1,50 @@
+# Proof cases for Slice 5 `tool` family: `tool:list`.
+# Ported from archived Orbit contract specs and aligned with
+# crates/gateway/src/api/tools.rs (every enrolled node carries the core orbit-agent Tool).
+command: tool:list
+chart: tool/list
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-node-tools-includes-core-agent
+    batch: enrolled-nodes
+    read_only: true
+    covers: [main, core-agent]
+    summary: GET /api/v1/tools?node=app-dev lists the node's Tools including the core orbit-agent Tool with no Operation.
+    act:
+      - api:
+          method: GET
+          path: tools
+          query: {node: app-dev}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, min_len: 1}
+              - {path: data.0.node, equals: app-dev}
+              - {path: data.0.manager, equals: agent}
+              - {path: data.0.package, equals: orbit-agent}
+              - {path: data.0.core, equals: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: missing-query-or-unknown-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation]
+    summary: Omitting node returns 422 validation.failed and naming an unknown node returns 404 not_found.
+    act:
+      - api:
+          method: GET
+          path: tools
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: tools
+          query: {node: no-such-node}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

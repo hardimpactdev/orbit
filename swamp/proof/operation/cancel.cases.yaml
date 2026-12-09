@@ -1,0 +1,59 @@
+command: operation:cancel
+chart: operation/cancel
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: accepts-cancellation-and-reports-client-wait
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [accepted, retry-hint, terminal, repeat]
+    summary: A pending converge can be cancelled by its Operation ID and the terminal Operation has no next-read hint.
+    setup:
+      - pause_agent: {on: app-dev}
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {full: true}
+          save: {data.id: operation}
+          expect: {status: 202}
+      - api:
+          method: POST
+          path: 'operations/${operation}/cancel'
+          expect:
+            status: 202
+            json:
+              - {path: data.id, equals: '${operation}'}
+              - {path: data.poll_after_seconds, type: number, gte: 2, lte: 15}
+      - node_sh:
+          on: app-dev
+          cmd: systemctl kill --kill-whom=main --signal=CONT orbit-agent.service
+    expect:
+      - api:
+          method: GET
+          path: 'operations/${operation}'
+          expect:
+            status: 200
+            operation:
+              - {path: status, equals: cancelled}
+              - {path: poll_after_seconds, is_null: true}
+      - api:
+          method: POST
+          path: 'operations/${operation}/cancel'
+          expect: {status: 409, code: operation.already_finished, request: none}
+
+  - id: unknown-operation-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [not-found]
+    summary: An unknown Operation ID returns 404.
+    act:
+      - api:
+          method: POST
+          path: operations/00000000-0000-4000-8000-000000000099/cancel
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

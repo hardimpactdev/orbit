@@ -19,7 +19,7 @@ Before building or modifying any subsystem, read **[docs/design/architecture-cha
 
 Reference sources (read-only; never edit, commit, or push there) — use them to check **expected API contracts, edge semantics, and proof coverage**, not to copy legacy plumbing:
 
-1. **Proofs and specs:** `docs/design/architecture-charter.md` (authoritative), `docs/design/flows/` (contract reference; overridden by the charter where they conflict), and the original proof cases in `hardimpactdev/orbit-php` (`feat/gateway-rust-migration` / `main`).
+1. **Proofs and specs:** `docs/design/architecture-charter.md` (authoritative), `swamp/proof/<family>/*.cases.yaml` in this repository (live declarative operation & endpoint proofs), `docs/design/flows/` (contract reference; overridden by the charter where they conflict), and the archived proof cases in `hardimpactdev/orbit-php` (`feat/gateway-rust-migration` / `main`).
 2. **Archived PHP repository (`hardimpactdev/orbit-php`, `feat/gateway-rust-migration`):** Consult `apps/gateway-rust`, `apps/agent`, and `apps/gateway` to verify contract details and domain rules. Copy a workaround only if you can prove it still applies on Orbit’s stack.
 
 Every hand-back notes what contract it satisfies and confirms compliance with the Hard Invariants in `docs/design/architecture-charter.md`.
@@ -33,6 +33,7 @@ Never ask questions and never end on a question. When a decision is needed, foll
 - Keep secrets out of logs, errors, and command arguments.
 - Follow the `rust-best-practices` skill when writing Rust. For slice/family reviews, follow the blockers-only Charter review bar in `docs/design/architecture-charter.md` and `dev/orchestration.md` (use `rust-review` only when explicitly asked for a deep style/API audit).
 - **Focused, deterministic tests — no bloat:** Every behavior change gets a concise regression test covering the changed behavior (unit test or in-process fake). Do not pad test files with redundant helper permutations. Any test that spawns external daemons (`caddy`, `nats-server`, Incus, Docker) or relies on wall-clock timing must be opt-in (`ORBIT_TEST_*` env var or `#[ignore]`) so `cargo test` stays fast and flake-free under load.
+- **Swamp proofs are permanent and mandatory:** `swamp/` holds Orbit's declarative operation & endpoint proofs (`swamp/proof/<family>/*.cases.yaml`, `swamp/proof/runner/`, `swamp/workflows/`). Swamp does not operate the fleet — it proves and debugs Orbit operations. **NEVER delete `swamp/` proofs during cleanup or refactoring.** Every new or modified Orbit operation (core or extension) MUST add or update corresponding Swamp proof cases so `python3 swamp/proof/runner/runner.py validate` maintains 100% coverage of `docs/openapi.json` with zero obsolete commands.
 - **Docs are batched, not inline per worker:** Implementation workers do **not** edit Mintlify `docs/` or run `npx mint validate` unless their task brief explicitly owns docs or OpenAPI updates. Instead, list any user-facing contract change in the hand-back for the docs pass (using Orbit's own terminology per the `writing-documentation` skill).
 
 ## Build, test and lint
@@ -66,6 +67,13 @@ Only when `apps/hud/` changed:
 
 ```sh
 bun install --frozen-lockfile && bun run typecheck && bun test && bun run build
+```
+
+Only when `swamp/` or `docs/openapi.json` changed:
+
+```sh
+python3 -m unittest discover -s swamp/proof/runner/tests
+python3 swamp/proof/runner/runner.py validate
 ```
 
 Only when `docs/` changed:

@@ -1,0 +1,96 @@
+# Swamp proof cases for Slice 6 production pipeline: `instance:release:list` and `instance:update`.
+# Proves GET /api/v1/instances/{id}/releases (empty on default/un-deployed, live-first ordering after
+# deploys) and PATCH /api/v1/instances/{id} (`branch` and `shared_paths` validation and persistence).
+command: instance:release:list
+chart: instance/release-list
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: release-list-and-instance-update-on-production
+    batch: prod-fleet
+    exclusive: true
+    covers: [main, succeeded, update, refused]
+    timeout: 900
+    summary: >-
+      Default dev Instance returns empty releases; freshly cloned production Instance returns empty
+      releases; after 1st deploy returns 1 selected release; PATCH /api/v1/instances/{id} validates
+      and updates branch and shared_paths and resets shared_paths with null.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+    act:
+      - api:
+          method: GET
+          path: "instances/${cand.id}/releases"
+          expect:
+            status: 200
+            json:
+              - {path: data.releases, len: 0}
+              - {path: data.selected_release, is_null: true}
+      - api:
+          method: GET
+          path: "instances/${prod_id}/releases"
+          expect:
+            status: 200
+            json:
+              - {path: data.releases, len: 0}
+              - {path: data.selected_release, is_null: true}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: "instances/${prod_id}/releases"
+          expect:
+            status: 200
+            json:
+              - {path: data.releases, len: 1}
+              - {path: data.releases.0.commit, equals: "${cand.commit0}"}
+              - {path: data.releases.0.selected, equals: true}
+              - {path: data.selected_release, not_null: true}
+      - api:
+          method: PATCH
+          path: "instances/${prod_id}"
+          body: {shared_paths: ["storage", "var/uploads"]}
+          expect:
+            status: 200
+            json:
+              - {path: data.shared_paths, equals: ["storage", "var/uploads"]}
+      - api:
+          method: PATCH
+          path: "instances/${prod_id}"
+          body: {shared_paths: [".env"]}
+          expect: {status: 422, request: none}
+      - api:
+          method: PATCH
+          path: "instances/${prod_id}"
+          body: {shared_paths: null}
+          expect:
+            status: 200
+            json:
+              - {path: data.shared_paths, equals: ["storage"]}
+    expect:
+      - prod_route_probe:
+          on: app-prod
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 200
+          contains: ["release=${cand.commit0}"]

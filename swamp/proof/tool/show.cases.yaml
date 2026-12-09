@@ -1,0 +1,54 @@
+# Proof cases for Slice 5 `tool` family: `tool:show`.
+# Ported from archived Orbit contract specs and aligned with
+# crates/gateway/src/api/tools.rs (includes dependent processes list).
+command: tool:show
+chart: tool/show
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: show-tool-includes-processes-and-core-flag
+    batch: enrolled-nodes
+    read_only: true
+    covers: [main]
+    summary: GET /api/v1/tools/{tool} returns the Tool record with its dependent processes list and no Operation.
+    act:
+      - api:
+          method: GET
+          path: tools
+          query: {node: app-dev}
+          save: {data.0.id: agent_tool_id}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: "tools/${agent_tool_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${agent_tool_id}"}
+              - {path: data.node, equals: app-dev}
+              - {path: data.manager, equals: agent}
+              - {path: data.core, equals: true}
+              - {path: data.processes, type: array}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-or-unknown-tool-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation]
+    summary: Reading an invalid or nonexistent Tool id returns 422 validation.failed or 404 not_found.
+    act:
+      - api:
+          method: GET
+          path: tools/not-an-id
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: tools/999999
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

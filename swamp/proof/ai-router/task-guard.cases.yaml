@@ -1,0 +1,82 @@
+# Write or remove per-Instance AI Router model allowlists and request quotas via
+# POST /api/v1/ai-router/task-guard (Operation ai_router.task_guard).
+command: ai-router:task-guard
+chart: ai-router/task-guard
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: write-and-remove-task-guard-on-dev-instance
+    batch: prod-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/ai-router/task-guard writes a task model allowlist and request quota through Operation ai_router.task_guard"
+      - "POST /api/v1/ai-router/task-guard with remove: true clears the guard cleanly"
+    summary: Write a task guard onto an active development Instance and remove it through ai_router.task_guard.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-guard}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: guard-dev}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: ai-router/task-guard
+              body:
+                instance_id: "${inst.id}"
+                allowed_models: [claude-sonnet-4-5]
+                max_requests: 50
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: ai_router.task_guard}
+                  - {path: status, equals: succeeded}
+        expect: []
+      - act:
+          - api:
+              method: POST
+              path: ai-router/task-guard
+              body:
+                instance_id: "${inst.id}"
+                remove: true
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: ai_router.task_guard}
+                  - {path: status, equals: succeeded}
+        expect: []
+
+  - id: task-guard-validates-inputs-and-missing-instance
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/ai-router/task-guard refuses malformed payloads and remove+policy combinations with 422 validation_failed"
+      - "POST /api/v1/ai-router/task-guard returns 404 resource.not_found when the Instance does not exist"
+    summary: Task guard refuses invalid input shapes and unknown Instance IDs without starting an Operation.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: ai-router/task-guard
+          body:
+            instance_id: 1
+            remove: true
+            allowed_models: [claude-sonnet-4-5]
+          expect:
+            status: 422
+            code: validation_failed
+            request: none
+      - api:
+          method: POST
+          path: ai-router/task-guard
+          body:
+            instance_id: 999999
+            allowed_models: [claude-sonnet-4-5]
+          expect:
+            status: 404
+            code: resource.not_found
+            request: none
+    expect: []

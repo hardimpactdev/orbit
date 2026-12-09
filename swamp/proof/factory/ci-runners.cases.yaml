@@ -1,0 +1,96 @@
+# Factory CI runner pool: list configured CI runner places via GET /api/v1/ci/runners and
+# reconcile per-node runner places via PUT /api/v1/ci/runners/{node} (Operation ci.runners_reconcile).
+command: ci:runners
+commands:
+  - ci:runners:reconcile
+chart: factory/ci-runners
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-and-reconcile-proof-only-places
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "GET /api/v1/ci/runners returns the list of configured CI places"
+      - "PUT /api/v1/ci/runners/{node} with null proof-only places reconciles through Operation ci.runners_reconcile"
+      - "PUT /api/v1/ci/runners/{node} with an empty list clears the node's places"
+    summary: Configure a proof-only CI place on app-dev, verify it in ci:runners, then reconcile back to empty.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: 200}}
+    stages:
+      - act:
+          - api:
+              method: PUT
+              path: ci/runners/app-dev
+              body: {projects: [null]}
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: ci.runners_reconcile}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: ci/runners
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 1}
+                  - {path: data.0.node, equals: app-dev}
+                  - {path: data.0.place, equals: 1}
+                  - {path: data.0.runner, is_null: true}
+      - act:
+          - api:
+              method: PUT
+              path: ci/runners/app-dev
+              body: {projects: []}
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: ci.runners_reconcile}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: ci/runners
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 0}
+
+  - id: reconcile-validates-inputs-and-unknown-node
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "PUT /api/v1/ci/runners/{node} refuses non-positive Project IDs with 422 validation.failed"
+      - "PUT /api/v1/ci/runners/{node} returns 404 not_found for an unknown node"
+    summary: Invalid CI runner project IDs fail validation and unknown nodes return 404.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: PUT
+          path: ci/runners/app-dev
+          body: {projects: [0]}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: PUT
+          path: ci/runners/no-such-node
+          body: {projects: []}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+    expect: []

@@ -1,0 +1,174 @@
+# Swamp proof cases for Slice 6 production pipeline: `instance:auto-deploy:{enable,disable,policy:update}`
+# and rollback pause + enable resume semantics.
+command: instance:auto-deploy:enable
+commands:
+  - instance:auto-deploy:disable
+  - instance:auto-deploy:policy:update
+chart: instance/auto-deploy
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: auto-deploy-enable-disable-and-policy-update
+    batch: prod-fleet
+    exclusive: true
+    covers: [main, refused, policy]
+    timeout: 600
+    summary: >-
+      Dev Instance refuses auto-deploy endpoints with 409 deployment_config.unavailable. Production
+      Instance toggles enabled on/off, emits ungated warning when merge_check is null, updates and
+      clears merge_check via PUT /auto-deploy/policy, and rejects invalid merge_check values with 422.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: "instances/${cand.id}/auto-deploy/enable"
+          expect: {status: 409, code: deployment_config.unavailable, request: none}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/auto-deploy/enable"
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: true}
+              - {path: data.auto_deploy.merge_check, is_null: true}
+              - {path: data.warning, contains: merge check}
+      - api:
+          method: PUT
+          path: "instances/${prod_id}/auto-deploy/policy"
+          body: {merge_check: "Required checks"}
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.merge_check, equals: "Required checks"}
+      - api:
+          method: PUT
+          path: "instances/${prod_id}/auto-deploy/policy"
+          body: {merge_check: ""}
+          expect: {status: 422, request: none}
+      - api:
+          method: PUT
+          path: "instances/${prod_id}/auto-deploy/policy"
+          body: {merge_check: null}
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.merge_check, is_null: true}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/auto-deploy/disable"
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: false}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${prod_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: false}
+              - {path: data.auto_deploy.merge_check, is_null: true}
+
+  - id: auto-deploy-pauses-on-rollback-and-resumes-on-enable
+    batch: prod-fleet
+    exclusive: true
+    covers: [pause, resume, rollback]
+    timeout: 1200
+    summary: >-
+      Enabling auto-deploy records resumed_after at the newest deployment; a subsequent rollback
+      records a rollback deployment after resumed_after (pausing automatic deployment and blocking
+      the rolled-away commit); enabling auto-deploy again advances resumed_after past the rollback
+      deployment to resume.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit1}"}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod_id}/auto-deploy/enable"
+          save:
+            data.auto_deploy.resumed_after: resumed_before_rb
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: true}
+              - {path: data.auto_deploy.resumed_after, gte: 1}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/rollback"
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.live, equals: "${cand.commit0}"}
+              - {path: result.old, equals: "${cand.commit1}"}
+      - api:
+          method: GET
+          path: "instances/${prod_id}/deployments"
+          save:
+            data.0.id: rollback_dep_id
+          expect:
+            status: 200
+            json:
+              - {path: data.0.kind, equals: rollback}
+              - {path: data.0.status, equals: succeeded}
+              - {path: data.0.from_commit, equals: "${cand.commit1}"}
+              - {path: data.0.commit, equals: "${cand.commit0}"}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/auto-deploy/enable"
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: true}
+              - {path: data.auto_deploy.resumed_after, equals: "${rollback_dep_id}"}
+    expect:
+      - api:
+          method: POST
+          path: "instances/${prod_id}/auto-deploy/disable"
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: false}

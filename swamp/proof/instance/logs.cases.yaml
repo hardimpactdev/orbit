@@ -1,0 +1,82 @@
+# Read the newest Laravel log lines for an Instance via GET /api/v1/instances/{instance}/logs,
+# with stored .env secrets redacted and line-count bounds enforced.
+command: instance:logs
+chart: instance/logs
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: read-instance-logs-and-redact-secrets
+    batch: prod-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/instances/{instance}/logs returns the newest log lines from the active container"
+      - "Stored Instance .env secret values are redacted from returned log text"
+      - "MCP instance-logs answers the same log payload"
+    summary: Read logs from a running development Instance and verify .env secret redaction.
+    setup:
+      - project_fixture: {as: proj, slug: proof-logs}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: logs-dev}
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/environment/PROOF_LOG_SECRET"
+          body: {value: super-secret-log-value-9876}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: GET
+          path: "instances/${inst.id}/logs"
+          query: {lines: 50}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${inst.id}"}
+              - {path: data.lines, equals: 50}
+              - {path: data.logs, type: string, not_contains: super-secret-log-value-9876}
+    expect:
+      - mcp:
+          tool: instance-logs
+          arguments: {instance: "${inst.id}", lines: 20}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.lines, equals: 20}
+              - {path: data.logs, type: string}
+
+  - id: logs-validates-line-bounds-and-missing-instance
+    batch: enrolled-nodes
+    read_only: true
+    covers:
+      - "GET /api/v1/instances/{instance}/logs refuses lines outside 1..1000 with 422 validation.failed"
+      - "GET /api/v1/instances/{instance}/logs returns 404 not_found for an unknown Instance"
+    summary: Out-of-range line counts fail validation and missing Instances return 404.
+    act:
+      - api:
+          method: GET
+          path: instances/999999/logs
+          query: {lines: 0}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: GET
+          path: instances/999999/logs
+          query: {lines: 1001}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: GET
+          path: instances/999999/logs
+          query: {lines: 50}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+    expect: []

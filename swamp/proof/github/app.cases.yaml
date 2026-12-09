@@ -1,0 +1,142 @@
+# GitHub App manifest registration, browser callback, adoption, status show, installation sync,
+# teardown, and HMAC-authenticated webhook receiver.
+command: github:app:show
+commands:
+  - github:app:install
+  - github:app:register
+  - github:app:callback
+  - github:app:sync
+  - github:app:adopt
+  - github:app:destroy
+  - github:webhook
+chart: github/app
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: show-sync-destroy-and-webhook-refuse-when-unconfigured
+    batch: fresh-fleet
+    read_only: true
+    covers:
+      - "GET /api/v1/github/app returns 404 github.app_missing when no App or pending registration exists"
+      - "POST /api/v1/github/app/sync and DELETE /api/v1/github/app return 404 github.app_missing when unconfigured"
+      - "POST /api/v1/github/webhook returns 404 github.webhook_unconfigured when no webhook secret is stored"
+    summary: Unconfigured GitHub App endpoints return explicit 404 errors without starting Operations.
+    act:
+      - api:
+          method: GET
+          path: github/app
+          expect:
+            status: 404
+            code: github.app_missing
+            request: none
+      - api:
+          method: POST
+          path: github/app/sync
+          expect:
+            status: 404
+            code: github.app_missing
+            request: none
+      - api:
+          method: DELETE
+          path: github/app
+          expect:
+            status: 404
+            code: github.app_missing
+            request: none
+      - api:
+          method: POST
+          path: github/webhook
+          body: {zen: proof}
+          expect:
+            status: 404
+            code: github.webhook_unconfigured
+            request: none
+    expect: []
+
+  - id: install-starts-pending-registration-and-serves-manifest
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/github/app/install begins a pending registration and returns the Gateway manifest redirect URL"
+      - "GET /api/v1/github/app shows status pending while a registration awaits GitHub's callback"
+      - "GET /api/v1/github/app/register serves HTML with the App manifest form for a valid pending state"
+      - "GET /api/v1/github/app/register and /callback refuse unknown or missing registration states with 422 github.registration_invalid"
+    summary: Start a GitHub App registration, verify pending status, and verify register/callback state validation.
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: github/app/install
+              body:
+                name: Orbit Proof App
+                gateway_url: "https://gateway.${gateway.domain_suffix}"
+              save:
+                data.url: register_url
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.step, equals: register}
+                  - {path: data.url, contains: "/api/v1/github/app/register?state="}
+                  - {path: data.accounts, equals: []}
+        expect:
+          - api:
+              method: GET
+              path: github/app
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: pending}
+                  - {path: data.webhook_configured, equals: false}
+      - act:
+          - api:
+              method: GET
+              path: github/app/register
+              query: {state: invalid-registration-state}
+              expect:
+                status: 422
+                code: github.registration_invalid
+                request: none
+          - api:
+              method: GET
+              path: github/app/callback
+              query: {state: invalid-registration-state, code: badcode}
+              expect:
+                status: 422
+                code: github.registration_invalid
+                request: none
+        expect: []
+
+  - id: install-and-adopt-validate-inputs
+    batch: fresh-fleet
+    read_only: true
+    covers:
+      - "POST /api/v1/github/app/install refuses invalid App names and non-HTTPS webhook URLs with 422 validation.failed"
+      - "POST /api/v1/github/app/adopt refuses invalid app_id or non-PEM private_key without echoing secrets"
+    summary: Invalid install and adopt payloads fail validation cleanly before touching GitHub.
+    act:
+      - api:
+          method: POST
+          path: github/app/install
+          body:
+            name: "-invalid-name-"
+            gateway_url: "https://gateway.${gateway.domain_suffix}"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: github/app/adopt
+          body:
+            app_id: 12345
+            private_key: not-a-pem-key
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+    expect: []

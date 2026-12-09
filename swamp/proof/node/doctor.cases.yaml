@@ -1,0 +1,46 @@
+# Swamp proof cases for `node` family: `doctor` (`GET /api/v1/nodes/{node}/doctor`).
+command: doctor
+chart: node/doctor
+target: app-dev
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-node-and-access-refused
+    batch: no-grant
+    read_only: true
+    covers: [refused, not-found, auth]
+    summary: GET /api/v1/nodes/{node}/doctor returns 404 for unknown nodes and 403 without access.
+    act:
+      - api:
+          method: GET
+          path: nodes/no-such-node/doctor
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: nodes/app-dev/doctor
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: enrolled-node-doctor-health-and-drift
+    batch: enrolled-nodes
+    read_only: true
+    covers: [main, succeeded]
+    summary: GET /api/v1/nodes/app-dev/doctor returns node health, agent presence, and drift details without starting an Operation.
+    act:
+      - api:
+          method: GET
+          path: nodes/app-dev/doctor
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: app-dev}
+              - {path: data.online, equals: true}
+              - {path: data.health, type: string}
+              - {path: data.drift, type: object}
+    expect:
+      - unchanged: {since: act, what: [operations]}

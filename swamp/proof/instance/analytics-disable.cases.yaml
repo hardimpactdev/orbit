@@ -1,0 +1,107 @@
+# Swamp proof cases for `instance:analytics:*` (served by the `analytics` extension).
+command: instance:analytics:disable
+commands:
+  - instance:analytics:show
+  - instance:analytics:enable
+  - instance:analytics:stats
+chart: instance/analytics-disable
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: disabled-extension-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, extension-switch]
+    summary: Instance analytics endpoints return 409 extension.disabled while the analytics extension is off.
+    act:
+      - api:
+          method: GET
+          path: instances/1/analytics
+          expect: {status: 409, code: extension.disabled, request: none}
+      - api:
+          method: POST
+          path: instances/1/analytics
+          expect: {status: 409, code: extension.disabled, request: none}
+      - api:
+          method: DELETE
+          path: instances/1/analytics
+          expect: {status: 409, code: extension.disabled, request: none}
+      - api:
+          method: GET
+          path: instances/1/analytics/stats
+          expect: {status: 409, code: extension.disabled, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: show-stats-enable-refusal-and-idempotent-disable
+    batch: service-fleet
+    exclusive: true
+    timeout: 600
+    covers: [main, show, stats, enable-refused, disable, not-found, validation]
+    summary: >-
+      With analytics enabled, show returns enabled=false for an untracked Instance, stats returns available=false and
+      rejects invalid periods with 422, enable refuses dev Instances with 409 analytics.production_required, unknown
+      Instances return 404, and DELETE starts an idempotent instance_analytics.disable Operation.
+    setup:
+      - api:
+          method: POST
+          path: extensions/analytics/enable
+          expect: {status: 200, request: none, json: [{path: data.enabled, equals: true}]}
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - api:
+          method: GET
+          path: instances/999999/analytics
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: "instances/${inst.id}/analytics"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.instance_id, equals: "${inst.id}"}
+              - {path: data.enabled, equals: false}
+              - {path: data.hosts, equals: []}
+      - api:
+          method: GET
+          path: "instances/${inst.id}/analytics/stats"
+          query: {period: 99d}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: "instances/${inst.id}/analytics/stats"
+          query: {period: 7d}
+          expect:
+            status: 200
+            request: none
+            headers: {cache-control: no-store}
+            json:
+              - {path: data.available, equals: false}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/analytics"
+          expect: {status: 409, code: analytics.production_required, request: none}
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/analytics"
+          operation_seconds: 120
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance_analytics.disable}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${inst.id}/analytics"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.enabled, equals: false}

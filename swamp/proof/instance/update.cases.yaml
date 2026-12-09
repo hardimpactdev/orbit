@@ -1,0 +1,78 @@
+# Update an Instance's never_sleep flag or a production Instance's deployment branch and shared_paths
+# via PATCH /api/v1/instances/{instance}.
+command: instance:update
+chart: instance/update
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: update-never-sleep-and-refuse-deployment-fields-on-dev
+    batch: prod-fleet
+    exclusive: true
+    covers:
+      - "PATCH /api/v1/instances/{instance} updates never_sleep on a development Instance without touching the node"
+      - "PATCH /api/v1/instances/{instance} refuses branch or shared_paths on a non-production Instance"
+    summary: Toggle never_sleep on a development Instance and confirm deployment-only fields are refused.
+    setup:
+      - project_fixture: {as: proj, slug: proof-inst-upd}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: upd-dev}
+    stages:
+      - act:
+          - api:
+              method: PATCH
+              path: "instances/${inst.id}"
+              body: {never_sleep: true}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${inst.id}"}
+                  - {path: data.never_sleep, equals: true}
+        expect:
+          - api:
+              method: PATCH
+              path: "instances/${inst.id}"
+              body: {never_sleep: null}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${inst.id}"}
+      - act:
+          - api:
+              method: PATCH
+              path: "instances/${inst.id}"
+              body: {branch: main}
+              expect:
+                status: 409
+                code: deployment_config.unavailable
+                request: none
+        expect: []
+
+  - id: update-validates-body-and-missing-instance
+    batch: enrolled-nodes
+    read_only: true
+    covers:
+      - "PATCH /api/v1/instances/{instance} refuses an empty body with 422 validation.failed"
+      - "PATCH /api/v1/instances/{instance} returns 404 not_found for an unknown Instance"
+    summary: Empty PATCH bodies fail validation and unknown Instances return 404.
+    act:
+      - api:
+          method: PATCH
+          path: instances/999999
+          body: {}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: PATCH
+          path: instances/999999
+          body: {never_sleep: true}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+    expect: []

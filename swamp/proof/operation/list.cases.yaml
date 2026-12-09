@@ -1,0 +1,127 @@
+# Swamp proof cases for Slice 1 `operation` family: `operation:list`.
+# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/gateway/src/api/operations.rs.
+# Verifies slim OperationSummary rows (no input/result/progress), filtering, cursor pagination, and validation.
+command: operation:list
+chart: operation/list
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 2
+
+cases:
+  - id: list-slim-summary-shape
+    batch: standing-fixture
+    read_only: true
+    covers: [main, slim-summary]
+    summary: GET /api/v1/operations returns slim OperationSummary rows without input, result, or progress.
+    act:
+      - api:
+          method: GET
+          path: operations
+          query: {limit: 5}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0, has_keys: [id, node, kind, status, error, created_at, finished_at, poll_after_seconds]}
+              - {path: data.0, lacks_keys: [input, result, progress]}
+              - {path: meta, has_keys: [next_cursor]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: filter-by-node-and-status
+    batch: standing-fixture
+    read_only: true
+    covers: [filter]
+    summary: Filtering GET /api/v1/operations by node and status returns matching Operations only.
+    act:
+      - api:
+          method: GET
+          path: operations
+          query: {node: app-dev, status: succeeded, limit: 5}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0.node, equals: app-dev}
+              - {path: data.0.status, equals: succeeded}
+              - {path: data.0.poll_after_seconds, is_null: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pagination-limit-and-cursor
+    batch: standing-fixture
+    read_only: true
+    covers: [pagination]
+    summary: GET /api/v1/operations paginates cleanly with limit=1 and the returned opaque next_cursor.
+    act:
+      - api:
+          method: GET
+          path: operations
+          query: {limit: 1}
+          save:
+            data.0.id: first_id
+            meta.next_cursor: cursor
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 1}
+              - {path: meta.next_cursor, not_null: true}
+      - api:
+          method: GET
+          path: operations
+          query: {limit: 1, cursor: "${cursor}"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 1}
+              - {path: data.0.id, not_equals: "${first_id}"}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-query-params-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: Invalid status, out-of-range limit, or malformed cursor returns 422 validation.failed.
+    act:
+      - api:
+          method: GET
+          path: operations
+          query: {status: bogus}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: operations
+          query: {limit: 0}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: operations
+          query: {limit: 201}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: operations
+          query: {cursor: not-hex-z}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: access-required
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, auth]
+    summary: GET /api/v1/operations from app-prod without access returns 403 node_access.required.
+    act:
+      - api:
+          method: GET
+          path: operations
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

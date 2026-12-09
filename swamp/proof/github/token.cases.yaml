@@ -1,0 +1,68 @@
+# Swamp proof cases for Slice 4 `github` family: `github:token`.
+# Ported from archived Orbit contract specs and scripts/check/endpoints/github_token.ts,
+# aligned with Slice 4 decisions (data/slice-4.json): Orbit uses Orbit's GitHub App key to mint short-lived tokens
+# for dev Instances and Conn branch/PR listing.
+command: github:token
+chart: github/token
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unconfigured-app-refused-cleanly
+    batch: fresh-fleet
+    covers: [refused, unconfigured]
+    summary: On a clean Gateway with no GitHub App key configured, GET /api/v1/github/token?project=… returns 503 cleanly with no Operation.
+    setup:
+      - project_fixture: {as: proj}
+    act:
+      - api:
+          method: GET
+          path: github/token
+          query: {project: '${proj.slug}'}
+          expect:
+            status: 503
+            code: github_token.unconfigured
+            request: none
+            json:
+              - {path: error.code, not_null: true}
+              - {path: data.token, absent: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: access-required
+    batch: fresh-fleet
+    read_only: true
+    covers: [auth, refused]
+    summary: GET /api/v1/github/token from app-prod without a Gateway grant returns 403 node_access.required and exposes no token.
+    act:
+      - api:
+          method: GET
+          path: github/token
+          as: app-prod
+          query: {project: missing-proof-project}
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+            json:
+              - {path: data.token, absent: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: installed-app-mints-repository-scoped-token
+    batch: fresh-fleet
+    covers: [main, repository-scope]
+    summary: Check the token scope for an installed GitHub App.
+    pending: Live proof requires a real GitHub App installed on a repository.
+    act: []
+    expect: []
+
+  - id: private-repository-credential-helper
+    batch: enrolled-nodes
+    covers: [credential-helper, on-demand]
+    summary: Fetch a private repository from a dev Instance using its on-demand credential helper.
+    pending: Live proof requires a private repository and a GitHub App with access to it.
+    act: []
+    expect: []

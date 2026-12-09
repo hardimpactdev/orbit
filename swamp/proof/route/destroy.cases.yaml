@@ -1,0 +1,93 @@
+# Swamp proof cases for Slice 2 `route` family: `route:destroy`.
+# Ported from hardimpactdev/orbit swamp/proof/route/destroy.cases.yaml
+# and archived Orbit contract specs
+# Adapted to Orbit: DELETE /api/v1/routes/{route} over NATS -> agent Caddy;
+# drops Swamp fallback, signed-order withdrawal, and 31s VPN DNS grace.
+command: route:destroy
+chart: route/destroy
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-route-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: DELETE /api/v1/routes/{route} for an unknown Route returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: routes/999999
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: attached-instance-route-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, conflict]
+    summary: Deleting an active Route owned by a running Instance returns 409 route.target_conflict with no Operation.
+    act:
+      - api:
+          method: GET
+          path: instances
+          query: {project: fixture, node: app-dev}
+          save: {data.0.id: inst_id}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: routes
+          query: {instance: "${inst_id}"}
+          save:
+            data.0.id: inst_route_id
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+      - api:
+          method: DELETE
+          path: "routes/${inst_route_id}"
+          expect: {status: 409, code: route.target_conflict, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: destroy-custom-upstream-route
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 300
+    summary: Creating and destroying a custom upstream Route withdraws it from Caddy and removes its Gateway record.
+    setup:
+      - api:
+          method: POST
+          path: routes
+          body:
+            domain: "proof-drop.${gateway.domain_suffix}"
+            publication: private
+            node: app-dev
+            upstream: "http://127.0.0.1:18081"
+          operation_seconds: 180
+          save:
+            data.input.route_id: drop_route_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: DELETE
+          path: "routes/${drop_route_id}"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: route.destroy}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "routes/${drop_route_id}"
+          expect: {status: 404, code: not_found, request: none}

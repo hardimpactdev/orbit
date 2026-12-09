@@ -1,0 +1,151 @@
+# Swamp proof cases for Slice 2 `route` family: `route:create`.
+# Ported from hardimpactdev/orbit swamp/proof/route/create.cases.yaml
+# and archived Orbit contract specs
+# Adapted to Orbit: GET/POST /api/v1/routes and POST /api/v1/routes/converge over NATS -> agent Caddy;
+# drops Swamp fallback, signed-order executor, host-checkout ACL comparison, and VPN DNS grace.
+command: route:create
+commands:
+  - route:list
+  - route:show
+  - route:converge
+chart: route/create
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-and-show-routes
+    batch: standing-fixture
+    read_only: true
+    covers: [read, list, show]
+    summary: GET /api/v1/routes and show return active fixture Routes with domain, publication, node, status, and targets.
+    act:
+      - api:
+          method: GET
+          path: routes
+          save:
+            data.0.id: route_id
+            data.0.domain: route_domain
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0, has_keys: [id, domain, publication, node, status, created_at, updated_at, targets]}
+              - {path: data.0.publication, in: [private, public]}
+      - api:
+          method: GET
+          path: "routes/${route_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${route_id}"}
+              - {path: data.domain, equals: "${route_domain}"}
+              - {path: data.status, equals: active}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-route-and-missing-instance-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: Unknown route show and creating a route for an unknown Instance return 404 not_found with no Operation.
+    act:
+      - api:
+          method: GET
+          path: routes/999999
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: routes
+          body: {domain: missing-inst.orbit, instance_id: 999999}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-domain-target-and-unknown-field-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: Bad domain, missing target/upstream pairing, web_root without instance_id, and unknown fields return 422.
+    act:
+      - api:
+          method: POST
+          path: routes
+          body: {domain: "not a domain!", node: app-dev, upstream: "http://127.0.0.1:9999"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: routes
+          body: {domain: no-target.orbit}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: routes
+          body: {domain: missing-upstream.orbit, node: app-dev}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: routes
+          body: {domain: missing-node.orbit, upstream: "http://127.0.0.1:9999"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: routes
+          body: {domain: bad-root.orbit, web_root: public}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: routes
+          body: {domain: extra.orbit, node: app-dev, upstream: "http://127.0.0.1:9999", extra: 1}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: create-custom-upstream-route-and-converge
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, converge]
+    timeout: 300
+    summary: Creating a private upstream Route publishes it to Caddy over NATS and POST /api/v1/routes/converge succeeds.
+    act:
+      - api:
+          method: POST
+          path: routes
+          body:
+            domain: "proof-upstream.${gateway.domain_suffix}"
+            publication: private
+            node: app-dev
+            upstream: "http://127.0.0.1:18080"
+          operation_seconds: 180
+          save:
+            data.input.route_id: created_route_id
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: route.create}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: routes/converge
+          body: {node: app-dev}
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: route.caddy_converge}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "routes/${created_route_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.domain, equals: "proof-upstream.${gateway.domain_suffix}"}
+              - {path: data.status, equals: active}

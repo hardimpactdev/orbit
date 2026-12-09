@@ -1,0 +1,88 @@
+# Swamp proof cases for `vpn` family: `vpn:show`, `vpn:update`, and `vpn:converge`.
+command: vpn:show
+commands:
+  - vpn:update
+  - vpn:converge
+chart: vpn/manage
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: show-validation-and-converge-without-hub
+    batch: fresh-fleet
+    read_only: true
+    covers: [main, refused, validation, conflict]
+    summary: >-
+      GET /api/v1/vpn returns the VPN view; PATCH /api/v1/vpn rejects invalid port/endpoint/domain values with 422;
+      POST /api/v1/vpn/converge without an enrolled hub returns 409 vpn.hub_missing with no Operation.
+    act:
+      - api:
+          method: GET
+          path: vpn
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: object}
+      - api:
+          method: PATCH
+          path: vpn
+          body: {listen_port: 0}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: vpn
+          body: {endpoint: "not-a-host-port"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: vpn
+          body: {domain: "BAD DOMAIN!"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: vpn/converge
+          expect: {status: 409, code: vpn.hub_missing, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: configure-and-converge-with-hub
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 600
+    covers: [main, succeeded, converge]
+    summary: Configuring the VPN settings and enrolling a hub Node allows POST /api/v1/vpn/converge to succeed cleanly.
+    setup:
+      - clone_vpn_enroll: {}
+    act:
+      - api:
+          method: PATCH
+          path: vpn
+          body:
+            address: "${app-dev.ip}/24"
+            listen_port: 51820
+            domain: "${gateway.domain_suffix}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.listen_port, equals: 51820}
+      - api:
+          method: POST
+          path: vpn/converge
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: vpn
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.hub_node, equals: app-dev}

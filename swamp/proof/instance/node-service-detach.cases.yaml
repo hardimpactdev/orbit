@@ -1,0 +1,29 @@
+# Swamp proof cases for `instance:node-service:detach`.
+# DELETE /api/v1/instances/{instance}/node-service-targets/{target}.
+command: instance:node-service:detach
+chart: instance/node-service-detach
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-instance-or-target-not-found
+    batch: service-fleet
+    timeout: 600
+    covers: [refused, not-found]
+    summary: Detaching a node service target from an unknown Instance or with an unknown target ID returns 404 not_found with no Operation.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - api:
+          method: DELETE
+          path: instances/999999/node-service-targets/1
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/node-service-targets/999999"
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

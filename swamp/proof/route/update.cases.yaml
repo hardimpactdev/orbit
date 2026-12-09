@@ -1,0 +1,112 @@
+# Swamp proof cases for Slice 2 `route` family: `route:update`.
+# Ported from hardimpactdev/orbit swamp/proof/route/update.cases.yaml
+# and archived Orbit contract specs
+# Adapted to Orbit: PATCH /api/v1/routes/{route} and PUT /api/v1/routes/{route}/target over NATS -> agent Caddy;
+# drops Swamp fallback, signed-order cutover, and 31s VPN DNS grace.
+command: route:update
+commands:
+  - route:target:set
+chart: route/update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-route-and-target-set-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: PATCH /api/v1/routes/999999 and PUT /api/v1/routes/999999/target return 404 not_found with no Operation.
+    act:
+      - api:
+          method: PATCH
+          path: routes/999999
+          body: {domain: moved.orbit}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: PUT
+          path: routes/999999/target
+          body: {instance_id: 1}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: empty-body-unknown-field-and-web-root-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: Empty PATCH body, unknown field, non-null web_root, or invalid domain returns 422 validation.failed.
+    act:
+      - api:
+          method: GET
+          path: routes
+          save:
+            data.0.id: route_id
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: "routes/${route_id}"
+          body: {}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: "routes/${route_id}"
+          body: {unknown_member: true}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: "routes/${route_id}"
+          body: {web_root: public}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: "routes/${route_id}"
+          body: {domain: "bad domain!"}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: update-custom-route-domain
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, domain-change]
+    timeout: 300
+    summary: PATCH /api/v1/routes/{route} updates a custom Route's domain and re-converges Caddy over NATS.
+    setup:
+      - api:
+          method: POST
+          path: routes
+          body:
+            domain: "proof-before.${gateway.domain_suffix}"
+            publication: private
+            node: app-dev
+            upstream: "http://127.0.0.1:18082"
+          operation_seconds: 180
+          save:
+            data.input.route_id: upd_route_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: PATCH
+          path: "routes/${upd_route_id}"
+          body: {domain: "proof-after.${gateway.domain_suffix}"}
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: route.update}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "routes/${upd_route_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.domain, equals: "proof-after.${gateway.domain_suffix}"}
+              - {path: data.status, equals: active}

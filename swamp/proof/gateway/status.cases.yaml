@@ -1,0 +1,108 @@
+# Swamp proof cases for Slice 1 `gateway` family: `gateway:status`.
+# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/gateway/src/api/gateway.rs.
+# Drops old Orbit PHP/Reverb/WireGuard hub checks; verifies /health and GET /api/v1/gateway/status.
+command: gateway:status
+commands:
+  - gateway:health
+chart: gateway/status
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 2
+
+cases:
+  - id: health-unauthenticated
+    batch: standing-fixture
+    read_only: true
+    covers: [health, unauthenticated]
+    summary: GET /health answers 200 {"status":"ok"} from app-prod without a Gateway grant and starts no Operation.
+    act:
+      - api:
+          method: GET
+          path: /health
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: status, equals: ok}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: status-authenticated-shape
+    batch: standing-fixture
+    read_only: true
+    covers: [main, succeeded]
+    summary: GET /api/v1/gateway/status returns version, uptime, database_ok, nats_connected, and node counts.
+    act:
+      - api:
+          method: GET
+          path: gateway/status
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, has_keys: [version, started_at, uptime_secs, nats_connected, database_ok, nodes]}
+              - {path: data.version, type: string, min_len: 1}
+              - {path: data.uptime_secs, type: number, gte: 0}
+              - {path: data.nats_connected, equals: true}
+              - {path: data.database_ok, equals: true}
+              - {path: data.nodes.total, type: number, gte: 0}
+              - {path: data.nodes.online, type: number, gte: 0}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: status-repeat-read
+    batch: standing-fixture
+    read_only: true
+    covers: [repeat, idempotent]
+    summary: Repeating GET /api/v1/gateway/status is side-effect free and reports non-decreasing uptime.
+    act:
+      - api:
+          method: GET
+          path: gateway/status
+          save:
+            data.version: v1
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.database_ok, equals: true}
+              - {path: data.nats_connected, equals: true}
+      - api:
+          method: GET
+          path: gateway/status
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.version, equals: "${v1}"}
+              - {path: data.database_ok, equals: true}
+              - {path: data.nats_connected, equals: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: status-access-and-origin-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, auth]
+    summary: GET /api/v1/gateway/status refuses a peer without a Gateway grant and refuses a cross-origin request.
+    act:
+      - api:
+          method: GET
+          path: gateway/status
+          as: app-prod
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+      - api:
+          method: GET
+          path: gateway/status
+          headers: {Sec-Fetch-Site: cross-site}
+          expect:
+            status: 403
+            code: peer.origin_forbidden
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}

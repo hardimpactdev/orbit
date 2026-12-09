@@ -1,0 +1,61 @@
+# Proof cases for Slice 5 `schedule` family: `schedule:show`.
+# Ported from archived Orbit contract specs and aligned with
+# crates/gateway/src/api/schedules.rs (show returns decrypted command).
+command: schedule:show
+chart: schedule/show
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: show-returns-schedule-with-command
+    batch: enrolled-nodes
+    covers: [main]
+    timeout: 600
+    summary: GET /api/v1/schedules/{schedule} returns the Schedule record including its command.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: schedules
+          body: {target_type: instance, target_id: "${inst.id}", name: show-check, calendar: daily, command: "echo shown-cmd", start: false}
+          save: {data.input.schedule_id: sched_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: GET
+          path: "schedules/${sched_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${sched_id}"}
+              - {path: data.name, equals: show-check}
+              - {path: data.command, equals: "echo shown-cmd"}
+              - {path: data.status, equals: active}
+    expect:
+      - api:
+          method: DELETE
+          path: "schedules/${sched_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: unknown-schedule-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Reading a nonexistent Schedule UUID returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: GET
+          path: schedules/00000000-0000-4000-8000-000000000099
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

@@ -1,0 +1,120 @@
+# Catalog and read-only SQL use synchronous requests.
+command: database:query
+commands:
+  - database:tables
+chart: database/query
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-database-and-bad-params-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, not-found, validation]
+    summary: Unknown database returns 404; bad tables include param, invalid write flag, or unknown field returns 422 with no Operation.
+    act:
+      - api:
+          method: GET
+          path: database-connections/no-such-db/tables
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: database-connections/no-such-db/query
+          body: {sql: "SELECT 1"}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: database-connections/fixture-dev/tables
+          query: {include: indexes}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: database-connections/fixture-dev/query
+          body: {sql: "SELECT 1", write: "yes"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: database-connections/fixture-dev/query
+          body: {sql: "SELECT 1", extra: true}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pgsql-query-and-catalog
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, catalog]
+    timeout: 600
+    summary: Read-only SQL and both table catalog views return 200 without creating Operations. Write SQL without the write flag returns 422.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-q, server: proof-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections/proof-q/query
+          body: {sql: "CREATE TABLE proof_items (id INT PRIMARY KEY)", write: true}
+          operation_seconds: 120
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: database-connections/proof-q/query
+          body: {sql: "SELECT 1 AS ok", write: false}
+          expect:
+            status: 200
+            json:
+              - {path: data.columns, equals: [ok]}
+              - {path: data.rows, equals: [{ok: "1"}]}
+              - {path: data.row_count, equals: 1}
+              - {path: data.truncated, equals: false}
+      - api:
+          method: GET
+          path: database-connections/proof-q/tables
+          expect:
+            status: 200
+            json:
+              - {path: data.tables, equals: [proof_items]}
+      - api:
+          method: GET
+          path: database-connections/proof-q/tables
+          query: {include: columns}
+          expect:
+            status: 200
+            json:
+              - {path: data.tables, len: 1}
+              - {path: data.tables.0.name, equals: proof_items}
+              - {path: data.tables.0.columns, len: 1}
+              - {path: data.tables.0.columns.0, equals: {name: id, type: integer, nullable: false, default: null, primary: true}}
+      - api:
+          method: POST
+          path: database-connections/proof-q/query
+          body: {sql: "CREATE TABLE denied(id int)"}
+          expect: {status: 422, code: database.write_required}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: database-connections/proof-q
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}

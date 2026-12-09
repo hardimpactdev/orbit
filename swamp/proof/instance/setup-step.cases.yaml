@@ -1,0 +1,131 @@
+# Manage a Project's ordered development Instance setup steps: list, create, update, reorder, and destroy
+# via /api/v1/projects/{project}/setup-steps.
+command: instance:setup-step:list
+commands:
+  - instance:setup-step:create
+  - instance:setup-step:update
+  - instance:setup-step:destroy
+chart: instance/setup-step
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: crud-and-reorder-setup-steps
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/projects/{project}/setup-steps creates an ordered setup step with timeout and inputs"
+      - "GET /api/v1/projects/{project}/setup-steps lists steps in execution order"
+      - "PATCH /api/v1/projects/{project}/setup-steps/{step} updates command, timeout, and placement"
+      - "DELETE /api/v1/projects/{project}/setup-steps/{step} removes a step and returns 404 setup_step.not_found when absent"
+    summary: Create, list, update, reorder, and delete Project setup steps.
+    setup:
+      - project_fixture: {as: proj, slug: proof-setup-steps}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/setup-steps"
+              body:
+                name: install-deps
+                command: composer install --no-interaction
+                timeout_seconds: 180
+                inputs: [composer.json, composer.lock]
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: install-deps}
+                  - {path: data.timeout_seconds, equals: 180}
+          - api:
+              method: POST
+              path: "projects/${proj.slug}/setup-steps"
+              body:
+                name: build-assets
+                command: npm run build
+                after: install-deps
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: build-assets}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/setup-steps"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 2}
+                  - {path: data.0.name, equals: install-deps}
+                  - {path: data.1.name, equals: build-assets}
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}/setup-steps/build-assets"
+              body:
+                timeout_seconds: 120
+                before: install-deps
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: build-assets}
+                  - {path: data.timeout_seconds, equals: 120}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}/setup-steps"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.name, equals: build-assets}
+                  - {path: data.1.name, equals: install-deps}
+      - act:
+          - api:
+              method: DELETE
+              path: "projects/${proj.slug}/setup-steps/build-assets"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: build-assets}
+        expect:
+          - api:
+              method: DELETE
+              path: "projects/${proj.slug}/setup-steps/build-assets"
+              expect:
+                status: 404
+                code: setup_step.not_found
+                request: none
+
+  - id: setup-step-validates-name-and-timeout
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/projects/{project}/setup-steps refuses invalid names and out-of-range timeouts with 422 validation.failed"
+    summary: Invalid setup step names and timeouts fail validation without persisting changes.
+    setup:
+      - project_fixture: {as: proj, slug: proof-setup-val}
+    act:
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/setup-steps"
+          body: {name: Invalid_Name, command: "echo hi"}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/setup-steps"
+          body: {name: valid-name, command: "echo hi", timeout_seconds: 901}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+    expect: []

@@ -1,0 +1,135 @@
+# Conn extension shared settings profiles: create and list profiles, bind a calling node via
+# conn:me / conn:me:profile, and read/patch versioned settings sections with optimistic concurrency.
+command: conn:profile:list
+commands:
+  - conn:profile:create
+  - conn:me
+  - conn:me:profile
+  - conn:profile:settings:show
+  - conn:profile:settings:patch
+chart: conn/profile
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: profile-lifecycle-binding-and-section-concurrency
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/conn/profiles creates a profile at settings_version 1"
+      - "GET /api/v1/conn/profiles lists the created profile"
+      - "PUT /api/v1/conn/me/profile binds the calling node and GET /api/v1/conn/me returns the bound profile"
+      - "GET and PATCH /api/v1/conn/profiles/{profile}/settings enforce per-section optimistic versions (409 conn.settings_version_conflict on stale version)"
+    summary: Enable conn, create a profile, bind the calling node, patch a section, and verify stale-version refusal.
+    setup:
+      - api: {method: POST, path: extensions/conn/enable, expect: {status: 200}}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: conn/profiles
+              body: {name: proof-conn-profile}
+              save:
+                data.id: profile_id
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.name, equals: proof-conn-profile}
+                  - {path: data.settings_version, equals: 1}
+        expect:
+          - api:
+              method: GET
+              path: conn/profiles
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, min_len: 1}
+      - act:
+          - api:
+              method: PUT
+              path: conn/me/profile
+              body: {profile_id: "${profile_id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: gateway}
+                  - {path: data.profile.id, equals: "${profile_id}"}
+        expect:
+          - api:
+              method: GET
+              path: conn/me
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: gateway}
+                  - {path: data.profile.name, equals: proof-conn-profile}
+      - act:
+          - api:
+              method: PATCH
+              path: "conn/profiles/${profile_id}/settings"
+              body:
+                sections:
+                  sidebarHiddenThreads:
+                    version: 0
+                    value: {schema: 1, threads: []}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.profile_id, equals: "${profile_id}"}
+                  - {path: data.sections.sidebarHiddenThreads.version, equals: 1}
+        expect:
+          - api:
+              method: GET
+              path: "conn/profiles/${profile_id}/settings"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.profile_id, equals: "${profile_id}"}
+                  - {path: data.sections.sidebarHiddenThreads.version, equals: 1}
+          - api:
+              method: PATCH
+              path: "conn/profiles/${profile_id}/settings"
+              body:
+                sections:
+                  sidebarHiddenThreads:
+                    version: 0
+                    value: {schema: 1, threads: []}
+              expect:
+                status: 409
+                code: conn.settings_version_conflict
+                request: none
+
+  - id: profile-missing-and-invalid-section-refused
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/conn/profiles/{profile}/settings returns 404 not_found for an unknown profile"
+      - "POST /api/v1/conn/profiles refuses an empty name with 422 validation.failed"
+    summary: Unknown profiles return 404 and invalid profile names fail validation.
+    setup:
+      - api: {method: POST, path: extensions/conn/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: GET
+          path: conn/profiles/no-such-profile/settings
+          expect:
+            status: 404
+            code: not_found
+            request: none
+      - api:
+          method: POST
+          path: conn/profiles
+          body: {name: ""}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+    expect: []

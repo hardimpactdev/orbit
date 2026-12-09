@@ -1,0 +1,145 @@
+# Extension switch registry: list registered extensions, enforce dependency order on enable and disable,
+# gate extension routes with 409 extension.disabled while off, and expose MCP tools accordingly.
+command: extension:list
+commands:
+  - extension:enable
+  - extension:disable
+chart: extension/manage
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-registered-extensions
+    batch: fresh-fleet
+    read_only: true
+    covers:
+      - "GET /api/v1/extensions lists every compiled extension with name, description, dependencies, and enabled switch"
+      - "MCP extension-list answers the same extension catalog"
+    summary: List extensions over HTTP and MCP on a fresh fleet.
+    act:
+      - api:
+          method: GET
+          path: extensions
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0, has_keys: [name, description, dependencies, enabled]}
+    expect:
+      - mcp:
+          tool: extension-list
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+
+  - id: enable-disable-lifecycle-and-dependency-order
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "POST /api/v1/extensions/{extension}/enable refuses 409 extension.dependency_disabled when a required dependency is off"
+      - "Enabling ai-router then tasks enables both; disabling ai-router while tasks is on refuses 409 extension.required"
+      - "Disabling tasks then ai-router restores disabled state and re-gates extension routes with 409 extension.disabled"
+    summary: Prove dependency ordering across ai-router -> tasks -> factory and verify disabled route gating.
+    setup:
+      - api: {method: POST, path: extensions/factory/disable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/disable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/ai-router/disable, expect: {status: 200}}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: extensions/tasks/enable
+              expect:
+                status: 409
+                code: extension.dependency_disabled
+                request: none
+        expect:
+          - api:
+              method: GET
+              path: ai-router
+              expect:
+                status: 409
+                code: extension.disabled
+                request: none
+      - act:
+          - api:
+              method: POST
+              path: extensions/ai-router/enable
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: ai-router}
+                  - {path: data.enabled, equals: true}
+          - api:
+              method: POST
+              path: extensions/tasks/enable
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: tasks}
+                  - {path: data.enabled, equals: true}
+        expect:
+          - api:
+              method: POST
+              path: extensions/ai-router/disable
+              expect:
+                status: 409
+                code: extension.required
+                request: none
+      - act:
+          - api:
+              method: POST
+              path: extensions/tasks/disable
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: tasks}
+                  - {path: data.enabled, equals: false}
+          - api:
+              method: POST
+              path: extensions/ai-router/disable
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: ai-router}
+                  - {path: data.enabled, equals: false}
+        expect:
+          - api:
+              method: GET
+              path: tasks
+              expect:
+                status: 409
+                code: extension.disabled
+                request: none
+
+  - id: unknown-extension-refused
+    batch: fresh-fleet
+    read_only: true
+    covers:
+      - "POST /api/v1/extensions/{extension}/enable and /disable refuse unknown extension slugs with 422 validation.failed"
+    summary: Enabling or disabling an unknown extension slug returns 422 validation.failed.
+    act:
+      - api:
+          method: POST
+          path: extensions/no-such-extension/enable
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: extensions/no-such-extension/disable
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+    expect: []

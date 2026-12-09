@@ -32,6 +32,7 @@ jobs:
       docs: ${{ steps.plan.outputs.docs }}
       hud: ${{ steps.plan.outputs.hud }}
       proof: ${{ steps.plan.outputs.proof }}
+      swamp: ${{ steps.plan.outputs.swamp }}
       releases: ${{ steps.plan.outputs.releases }}
       gateway_changed: ${{ steps.plan.outputs.gateway_changed }}
       agent_changed: ${{ steps.plan.outputs.agent_changed }}
@@ -156,9 +157,30 @@ jobs:
       - run: mint validate
       - run: mint broken-links
 
+  swamp:
+    name: Swamp proofs validation
+    needs: plan
+    if: needs.plan.outputs.swamp == 'true' && needs.plan.outputs.proved != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure PyYAML is available
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+      - name: Run Swamp proof runner unit tests
+        run: python3 -m unittest discover -s swamp/proof/runner/tests -v
+      - name: Validate Swamp proof specs and OpenAPI operation coverage
+        run: python3 swamp/proof/runner/runner.py validate
+
   release-binaries:
     name: Build ${{ matrix.binary }}
-    needs: [plan, rust, hud, docs]
+    needs: [plan, rust, hud, docs, swamp]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success'
@@ -166,6 +188,7 @@ jobs:
       && (needs.rust.result == 'success' || needs.rust.result == 'skipped')
       && (needs.hud.result == 'success' || needs.hud.result == 'skipped')
       && (needs.docs.result == 'success' || needs.docs.result == 'skipped')
+      && (needs.swamp.result == 'success' || needs.swamp.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -239,7 +262,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, rust, hud, docs, release-binaries, publish]
+    needs: [plan, rust, hud, docs, swamp, release-binaries, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -249,13 +272,14 @@ jobs:
           RUST: ${{ needs.rust.result }}
           HUD: ${{ needs.hud.result }}
           DOCS: ${{ needs.docs.result }}
+          SWAMP: ${{ needs.swamp.result }}
           RELEASE: ${{ needs.release-binaries.result }}
           PUBLISH: ${{ needs.publish.result }}
           PUBLISH_EXPECTED: ${{ github.event_name == 'push' && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true') }}
         run: |
           set -euo pipefail
           [[ "$PLAN" == success ]]
-          for result in "$RUST" "$HUD" "$DOCS" "$RELEASE" "$PUBLISH"; do
+          for result in "$RUST" "$HUD" "$DOCS" "$SWAMP" "$RELEASE" "$PUBLISH"; do
             [[ "$result" == success || "$result" == skipped ]]
           done
           # Pushes with binaries must publish before this check can pass.

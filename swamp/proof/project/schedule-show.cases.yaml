@@ -1,0 +1,51 @@
+# Proof cases for Slice 5 `project` family: `project:schedule:show`.
+# Ported from archived Orbit contract specs
+# and aligned with crates/gateway/src/api/projects/schedules.rs.
+command: project:schedule:show
+chart: project-schedule/show
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: show-returns-full-spec-with-command
+    batch: fresh-fleet
+    covers: [main]
+    summary: GET /api/v1/projects/{project}/schedules/{schedule} returns the Project schedule including spec.command.
+    setup:
+      - project_fixture: {as: proj, type: generic}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/schedules"
+          body: {name: digest, environments: [development], spec: {command: "php artisan schedule:run", calendar: minutely, timeout_seconds: 60}}
+          expect: {status: 201}
+    act:
+      - api:
+          method: GET
+          path: "projects/${proj.slug}/schedules/digest"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: digest}
+              - {path: data.environments, equals: [development]}
+              - {path: data.spec.command, equals: "php artisan schedule:run"}
+              - {path: data.spec.calendar, equals: minutely}
+              - {path: data.spec.timeout_seconds, equals: 60}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-schedule-refused
+    batch: fresh-fleet
+    covers: [refused]
+    summary: Reading a nonexistent Project schedule returns 404 not_found with no Operation.
+    setup:
+      - project_fixture: {as: proj, type: generic}
+    act:
+      - api:
+          method: GET
+          path: "projects/${proj.slug}/schedules/no-such-schedule"
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

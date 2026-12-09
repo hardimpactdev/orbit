@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run one proof in an Omega fan-out clone, in the foreground, from the Mac (or the clone's host).
 #
+#   dev/fanout/fanout-proof.sh --host beast omega-beast-1 proof-mcp -- python3 swamp/proof/runner/runner.py job mcp:tools
 #   dev/fanout/fanout-proof.sh --host beast omega-beast-1 node-bootstrap -- cargo test --locked -p orbit-gateway node_add_bootstraps_over_ssh
 #   dev/fanout/fanout-proof.sh --host shark --reset omega-shark-1 gateway-api -- cargo test --locked -p orbit-gateway
 #

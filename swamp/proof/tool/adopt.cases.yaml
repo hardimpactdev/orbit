@@ -1,0 +1,95 @@
+# Proof cases for Slice 5 `tool` family: `tool:adopt`.
+# Ported from archived Orbit contract specs and aligned with
+# crates/gateway/src/api/tools.rs (adopts observed apt packages without contacting the node).
+command: tool:adopt
+chart: tool/adopt
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: adopt-observed-apt-package-and-repeat
+    batch: enrolled-nodes
+    covers: [main, adopt, repeat]
+    timeout: 300
+    summary: >-
+      POST /api/v1/tools/adopt records ownership of an installed apt package reported by the node (201 applied),
+      a repeat reports unchanged, and no Operation is started.
+    setup:
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tree >/dev/null &&
+            date -u +%Y-%m-%dT%H:%M:%S.%NZ &&
+            systemctl restart orbit-agent.service
+          save_stdout: installed_at
+      - agent_observation: {on: app-dev, after: "${installed_at}"}
+    act:
+      - api:
+          method: POST
+          path: tools/adopt
+          body: {node: app-dev, manager: apt, package: tree}
+          save: {data.tool.id: tool_id}
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.tool.manager, equals: apt}
+              - {path: data.tool.package, equals: tree}
+              - {path: data.tool.status, equals: installed}
+              - {path: data.tool.owned, equals: true}
+              - {path: data.tool.outcome, equals: applied}
+              - {path: data.agent.online, equals: true}
+      - api:
+          method: POST
+          path: tools/adopt
+          body: {node: app-dev, manager: apt, package: tree}
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.tool.id, equals: "${tool_id}"}
+              - {path: data.tool.outcome, equals: unchanged}
+    expect:
+      - api:
+          method: DELETE
+          path: "tools/${tool_id}"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+
+  - id: adoption-guards-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused]
+    variants:
+      - {name: agent-manager, body: {node: app-dev, manager: agent, package: orbit-agent}, code: tool.core}
+      - {name: release-manager, body: {node: app-dev, manager: release, package: conn-server}, code: tool.adoption_unsupported}
+      - {name: protected-package, body: {node: app-dev, manager: apt, package: openssh-server}, code: tool.adoption_unsupported}
+      - {name: role-owned-package, body: {node: app-dev, manager: apt, package: caddy}, code: tool.package_role_owned}
+      - {name: absent-package, body: {node: app-dev, manager: apt, package: no-such-apt-pkg}, code: tool.package_absent}
+    summary: Adopting core, non-apt, protected, role-owned, or absent packages returns 409 with no Operation.
+    act:
+      - api:
+          method: POST
+          path: tools/adopt
+          body: "${body}"
+          expect: {status: 409, code: "${code}", request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-node-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Adopting a Tool on an unknown node returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: POST
+          path: tools/adopt
+          body: {node: no-such-node, manager: apt, package: tree}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

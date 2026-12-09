@@ -1,0 +1,94 @@
+# Swamp proof cases for `instance:database:add` and `instance:database:remove`.
+command: instance:database:add
+commands:
+  - instance:database:remove
+chart: instance/database-add
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-instance-or-database-and-bad-prefix-refused
+    batch: service-fleet
+    timeout: 600
+    covers: [refused, not-found, validation]
+    summary: Attaching or detaching an unknown Instance or unknown database returns 404 not_found; an invalid env prefix returns 422 validation.failed.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - api:
+          method: PUT
+          path: instances/999999/database-connections/fixture-dev
+          body: {}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/database-connections/no-such-db"
+          body: {}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: PUT
+          path: instances/999999/database-connections/fixture-dev
+          body: {prefix: "bad-prefix!"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: DELETE
+          path: instances/999999/database-connections/fixture-dev
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: attach-and-detach-database-on-dev-instance
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded, database]
+    timeout: 900
+    summary: Attaching a PostgreSQL database runs instance.database_add, detaching runs instance.database_remove, and a repeat detach returns 404 database.attachment_missing.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-pg, node: app-dev}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-attach-db, server: proof-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", name: default}
+    act:
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/database-connections/proof-attach-db"
+          body: {}
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.database_add}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/database-connections/proof-attach-db"
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.database_remove}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: DELETE
+          path: "instances/${inst.id}/database-connections/proof-attach-db"
+          expect: {status: 404, code: database.attachment_missing, request: none}

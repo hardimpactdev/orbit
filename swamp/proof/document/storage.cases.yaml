@@ -1,0 +1,67 @@
+# Project Documents S3 storage configuration: inspect status and cleanup state via
+# GET /api/v1/project-document-storage and validate updates via PUT /api/v1/project-document-storage.
+command: project:document-storage:show
+commands:
+  - project:document-storage:update
+chart: document/storage
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: show-unconfigured-storage-and-validate-update
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/project-document-storage returns configured: false and cleanup_state before S3 setup"
+      - "PUT /api/v1/project-document-storage refuses non-HTTPS endpoints, missing credentials, and invalid bucket names with 422 validation.failed"
+      - "MCP project-document-storage-show answers the same unconfigured storage view"
+    summary: Enable documents, inspect unconfigured storage over HTTP and MCP, and confirm update validation rules.
+    setup:
+      - api: {method: POST, path: extensions/documents/enable, expect: {status: 200}}
+    act:
+      - api:
+          method: GET
+          path: project-document-storage
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.configured, equals: false}
+              - {path: data.credentials_configured, equals: false}
+              - {path: data.pending_cleanup_count, equals: 0}
+      - api:
+          method: PUT
+          path: project-document-storage
+          body:
+            endpoint: "http://not-https.example.test"
+            region: us-east-1
+            bucket: proof-docs
+            access_key_id: proof-key
+            secret_access_key: proof-secret
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: PUT
+          path: project-document-storage
+          body:
+            endpoint: "https://s3.example.test"
+            region: us-east-1
+            bucket: BAD_BUCKET_NAME
+            access_key_id: proof-key
+            secret_access_key: proof-secret
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+    expect:
+      - mcp:
+          tool: project-document-storage-show
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.configured, equals: false}

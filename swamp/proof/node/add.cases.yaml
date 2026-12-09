@@ -1,0 +1,147 @@
+# Swamp proof cases for Slice 1 `node` family: `node:add`.
+# Adapted from Orbit slice-1 plan (data/slice-1.json) and crates/gateway/src/api/nodes.rs.
+# Covers SSH bootstrap admission validation, duplicate node conflict, and enrollment of a fresh inner guest.
+command: node:add
+chart: node/add
+target: app-dev
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: invalid-fields-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: POST /api/v1/nodes refuses bad node names, bad SSH host fingerprints, root login_user, and invalid proxy URLs with 422.
+    act:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: "bad name!"
+            host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: test-bad-fp
+            host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
+            ssh_host_fingerprint: not-a-fingerprint
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: test-root-login
+            host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            login_user: root
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: test-bad-proxy
+            host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            instance_proxy: "https://proxy.example/path"
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: existing-node-conflict
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, conflict]
+    summary: POST /api/v1/nodes with an already-enrolled node name returns 409 node.exists and starts no Operation.
+    act:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: app-dev
+            host: "10.232.2.12"
+            wireguard_ip: "10.232.2.12"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          expect: {status: 409, code: node.exists, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: access-required
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, auth]
+    summary: POST /api/v1/nodes from app-prod without access returns 403 node_access.required.
+    act:
+      - api:
+          method: POST
+          path: nodes
+          as: app-prod
+          body:
+            name: unauth-node
+            host: "10.232.2.99"
+            wireguard_ip: "10.232.2.99"
+            ssh_host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          expect: {status: 403, code: node_access.required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: enroll-fresh-node-and-heartbeat
+    batch: fresh-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 300
+    summary: Re-enrolling app-prod after offline removal runs node.add over SSH and the node reports online via NATS heartbeat.
+    setup:
+      - node_enroll: {nodes: [app-prod]}
+      - node_sh: {on: app-prod, cmd: "systemctl stop orbit-agent.service"}
+      - api:
+          method: DELETE
+          path: nodes/app-prod
+          body: {force: true, offline: true}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - node_sh:
+          on: app-prod
+          cmd: "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'"
+          save_stdout: fp
+    act:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: app-prod
+            host: "${app-prod.ip}"
+            wireguard_ip: "${app-prod.ip}"
+            ssh_host_fingerprint: "${fp}"
+            ssh_user: orbit
+            harden_ssh: false
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: node.add}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: nodes/app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: app-prod}
+              - {path: data.online, equals: true}
+              - {path: data.nats_key, not_null: true}
+              - {path: data.seal_key, not_null: true}

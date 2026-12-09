@@ -1,0 +1,158 @@
+# Swamp proof cases for Slice 2 `websocket` family: `websocket:app:create`.
+# Ported from hardimpactdev/orbit swamp/proof/websocket/app-create.cases.yaml
+# and archived Orbit contract specs
+# POST /api/v1/websocket-apps publishes app changes to JetStream KV.
+command: websocket:app:create
+commands:
+  - websocket:app:list
+  - websocket:app:show
+  - websocket:registry:show
+chart: websocket/app-create
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: list-and-show-apps
+    batch: standing-fixture
+    read_only: true
+    covers: [read, list, show]
+    summary: GET /api/v1/websocket-apps and show return recorded apps with app_id, key, credential_generation, and no secret.
+    act:
+      - api:
+          method: GET
+          path: websocket-apps
+          save:
+            data.0.name: app_name
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0, has_keys: [id, name, app_id, key, credential_generation, created_at, instance_ids]}
+              - {path: data.0, lacks_keys: [secret]}
+              - {path: data.0.credential_generation, gte: 1}
+      - api:
+          method: GET
+          path: "websocket-apps/${app_name}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: "${app_name}"}
+              - {path: data, lacks_keys: [secret]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-app-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: GET /api/v1/websocket-apps/{app} for an unknown app returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: GET
+          path: websocket-apps/no-such-ws-app
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-reserved-and-taken-names-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: Invalid slug, reserved name `gateway`, unknown field, and already-taken name return 422 validation.failed.
+    act:
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: "BAD_NAME"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: gateway}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: proof-extra, extra: true}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: fixture-dev}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: create-succeeds
+    batch: service-fleet
+    exclusive: true
+    covers: [main, succeeded]
+    timeout: 300
+    summary: Creating a WebSocket app advances the registry revision and succeeds after JetStream acknowledges the change.
+    setup:
+      - api:
+          method: GET
+          path: websocket-registry
+          save: {data.revision: previous_revision}
+          expect: {status: 200, request: none}
+    act:
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: proof-chat}
+          operation_seconds: 180
+          save: {operation.result.revision: published_revision}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: websocket.app_create}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: websocket-registry
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.revision, equals: "${published_revision}", not_equals: "${previous_revision}"}
+              - {path: data.pending, equals: []}
+      - api:
+          method: GET
+          path: websocket-apps/proof-chat
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: proof-chat}
+              - {path: data.credential_generation, equals: 1}
+              - {path: data, lacks_keys: [secret]}
+
+  - id: no-runtime-refused
+    batch: service-fleet
+    exclusive: true
+    covers: [refused, no-runtime]
+    timeout: 600
+    summary: Creating a websocket app when no online node holds the active websocket role returns 409 websocket.runtime_unavailable.
+    setup:
+      - api:
+          method: DELETE
+          path: nodes/app-dev/roles/websocket
+          body: {force: true}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: proof-no-runtime}
+          expect: {status: 409, code: websocket.runtime_unavailable, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

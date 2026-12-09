@@ -1,0 +1,85 @@
+# Swamp proof cases for `node` family: `node:maintenance:run` and `node:maintenance:receipts`.
+command: node:maintenance:run
+commands:
+  - node:maintenance:receipts
+chart: node/maintenance
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-node-and-unmanaged-device-refused
+    batch: fresh-fleet
+    covers: [refused, not-found, conflict]
+    summary: >-
+      Maintenance endpoints return 404 not_found for unknown nodes; starting maintenance on an agentless
+      operator device returns 409 node.maintenance_unmanaged with no Operation.
+    setup:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: proof-ipad-maint
+            agent: false
+            platform: ipados
+            wireguard_ip: "10.232.2.211"
+          expect: {status: 201, request: none}
+    act:
+      - api:
+          method: POST
+          path: nodes/no-such-node/maintenance/run
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: nodes/no-such-node/maintenance/receipts
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: nodes/proof-ipad-maint/maintenance/run
+          expect: {status: 409, code: node.maintenance_unmanaged, request: none}
+      - api:
+          method: GET
+          path: nodes/proof-ipad-maint/maintenance/receipts
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: []}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: run-maintenance-and-record-receipt
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 600
+    covers: [main, succeeded, receipts]
+    summary: >-
+      POST /api/v1/nodes/app-dev/maintenance/run runs a node.maintenance Operation (apt upgrade, tool updates,
+      doctor verification) and persists a completed receipt readable through GET /api/v1/nodes/app-dev/maintenance/receipts.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/maintenance/run
+          operation_seconds: 480
+          save:
+            data.id: maint_op
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: node.maintenance}
+              - {path: data.node, equals: app-dev}
+            operation:
+              - {path: status, in: [succeeded, failed]}
+    expect:
+      - api:
+          method: GET
+          path: nodes/app-dev/maintenance/receipts
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+              - {path: data.0.id, equals: "${maint_op}"}
+              - {path: data.0.node_id, equals: app-dev}
+              - {path: data.0.completed_at, not_null: true}

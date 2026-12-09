@@ -1,0 +1,73 @@
+# Proof cases for Slice 5 `tool` family: `tool:remove` (`tool.remove`).
+# Ported from archived Orbit contract specs and aligned with
+# crates/gateway/src/api/tools.rs and dev/agent-tool-contract.md (core agent Tool cannot be removed).
+command: tool:remove
+chart: tool/remove
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: remove-installed-apt-tool
+    batch: enrolled-nodes
+    covers: [main, remove]
+    timeout: 300
+    summary: DELETE /api/v1/tools/{tool} runs tool.remove, uninstalls the owned apt package, and deletes the Tool record.
+    setup:
+      - api:
+          method: POST
+          path: tools
+          body: {node: app-dev, manager: apt, package: tree}
+          save: {data.input.tool_id: tool_id}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: DELETE
+          path: "tools/${tool_id}"
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: tool.remove}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: "tools/${tool_id}"
+          expect: {status: 404, code: not_found, request: none}
+
+  - id: remove-core-agent-tool-refused
+    batch: enrolled-nodes
+    read_only: true
+    covers: [refused, core-agent]
+    summary: Deleting the core orbit-agent Tool returns 409 tool.core and starts no Operation.
+    act:
+      - api:
+          method: GET
+          path: tools
+          query: {node: app-dev}
+          save: {data.0.id: agent_tool_id}
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: "tools/${agent_tool_id}"
+          expect: {status: 409, code: tool.core, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: unknown-tool-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: Deleting a nonexistent Tool returns 404 not_found with no Operation.
+    act:
+      - api:
+          method: DELETE
+          path: tools/999999
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

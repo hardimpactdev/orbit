@@ -1,0 +1,97 @@
+command: project:source
+chart: project/source
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: missing-project-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused]
+    summary: A valid source request for a missing Project returns 404 before starting an Operation.
+    act:
+      - api:
+          method: POST
+          path: projects/missing-proof-proj/source
+          body: {node: app-dev}
+          expect: {status: 404, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: invalid-source-payload-refused
+    batch: fresh-fleet
+    covers: [refused, validation]
+    summary: The source reader refuses a short commit ID and leaves the Operation list unchanged.
+    setup:
+      - project_fixture: {as: proj}
+    act:
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/source"
+          body: {node: app-dev, commit: abc}
+          expect: {status: 422, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: source-requires-repository
+    batch: fresh-fleet
+    covers: [refused, project.detect]
+    summary: A generic Project cannot start a source read because it has no repository.
+    setup:
+      - project_fixture: {as: proj, type: generic}
+    act:
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/source"
+          body: {node: app-dev}
+          expect: {status: 409, code: project.repository_required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: source-reads-and-classifies-repository
+    batch: enrolled-nodes
+    covers: [main, project.detect, succeeded]
+    timeout: 300
+    summary: A source read returns branch and Laravel source facts through project.detect.
+    setup:
+      - project_fixture:
+          as: proj
+          type: laravel-app
+          repository_url: https://github.com/laravel/laravel.git
+          default_branch: 12.x
+          root: public
+    act:
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/source"
+          body: {node: app-dev}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: project.detect}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.branch, equals: 12.x}
+              - {path: result.head, matches: '^[0-9a-f]{40}$'}
+              - {path: result.laravel, equals: true}
+              - {path: result.detected_type, equals: laravel-app}
+              - {path: result.type_matches, equals: true}
+              - {path: result.template, equals: true}
+              - {path: result.files, absent: true}
+          save: {operation.result.head: source_head}
+      - api:
+          method: POST
+          path: "projects/${proj.slug}/source"
+          body: {node: app-dev, commit: '${source_head}'}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.head, equals: '${source_head}'}
+    expect:
+      - api:
+          method: GET
+          path: 'projects/${proj.slug}'
+          expect: {status: 200, json: [{path: data.default_branch, equals: 12.x}]}

@@ -1,0 +1,158 @@
+# Swamp proof cases for `cluster` family lifecycle: create, list, show, update, node add/remove, activate/deactivate, destroy.
+command: cluster:create
+commands:
+  - cluster:list
+  - cluster:show
+  - cluster:update
+  - cluster:destroy
+  - cluster:node:add
+  - cluster:node:remove
+  - cluster:activate
+  - cluster:deactivate
+chart: cluster/create
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: validation-and-not-found-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, validation, not-found]
+    summary: Invalid Cluster fields return 422 validation.failed and missing Clusters return 404 not_found without starting Operations.
+    act:
+      - api:
+          method: POST
+          path: clusters
+          body: {name: ""}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: clusters
+          body: {name: bad-tld-cluster, tld: orbit}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: clusters/999999
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: PATCH
+          path: clusters/999999
+          body: {name: renamed}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: DELETE
+          path: clusters/999999
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: cluster-full-lifecycle-without-router
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [main, succeeded, lifecycle, membership, activate, deactivate, destroy]
+    summary: >-
+      Creating a Cluster, listing, showing, updating its name, adding a member Node, activating, deactivating,
+      removing the Node with force: true, and destroying the empty Cluster all succeed cleanly.
+    act:
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-cluster}
+          save:
+            data.id: cluster_id
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.name, equals: proof-cluster}
+              - {path: data.status, equals: inactive}
+              - {path: data.nodes, equals: []}
+      - api:
+          method: GET
+          path: clusters
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, type: array, min_len: 1}
+      - api:
+          method: GET
+          path: "clusters/${cluster_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${cluster_id}"}
+              - {path: data.name, equals: proof-cluster}
+      - api:
+          method: PATCH
+          path: "clusters/${cluster_id}"
+          body: {name: proof-cluster-renamed}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: proof-cluster-renamed}
+      - api:
+          method: PATCH
+          path: "clusters/${cluster_id}"
+          body: {name: proof-cluster-renamed}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: meta.skipped, equals: true}
+      - api:
+          method: PUT
+          path: "clusters/${cluster_id}/nodes/app-dev"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.nodes, contains: app-dev}
+      - api:
+          method: POST
+          path: "clusters/${cluster_id}/activate"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}
+      - api:
+          method: POST
+          path: "clusters/${cluster_id}/deactivate"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: inactive}
+      - api:
+          method: DELETE
+          path: "clusters/${cluster_id}/nodes/app-dev"
+          body: {force: false}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: DELETE
+          path: "clusters/${cluster_id}/nodes/app-dev"
+          body: {force: true}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.nodes, equals: []}
+      - api:
+          method: DELETE
+          path: "clusters/${cluster_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.id, equals: "${cluster_id}"}
+    expect:
+      - api:
+          method: GET
+          path: "clusters/${cluster_id}"
+          expect: {status: 404, code: not_found, request: none}
+      - unchanged: {since: act, what: [operations]}

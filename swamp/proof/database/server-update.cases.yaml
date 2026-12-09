@@ -1,0 +1,113 @@
+# Swamp proof cases for Slice 2 `database` family: `database:server:update`.
+# Ported from hardimpactdev/orbit swamp/proof/database/server-update.cases.yaml.
+# Adapted to Orbit: PATCH /api/v1/database-servers/{slug} validates require_password=true, refuses
+# non-redis servers with 422 database.driver_unsupported, and confirms password authentication on managed Valkey.
+command: database:server:update
+chart: database/server-update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: missing-require-password-and-unknown-field-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: PATCH /api/v1/database-servers/{slug} refuses missing or false require_password and unknown fields with validation.failed.
+    act:
+      - api:
+          method: PATCH
+          path: database-servers/app-dev-pg
+          body: {}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: error.details.require_password, type: array, min_len: 1}
+      - api:
+          method: PATCH
+          path: database-servers/app-dev-pg
+          body: {require_password: false}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: error.details.require_password, type: array, min_len: 1}
+      - api:
+          method: PATCH
+          path: database-servers/app-dev-pg
+          body: {require_password: true, extra: 1}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: missing-server-not-found
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, not-found]
+    summary: PATCH /api/v1/database-servers/{slug} with require_password=true for an unknown server returns 404 not_found.
+    act:
+      - api:
+          method: PATCH
+          path: database-servers/no-such-server
+          body: {require_password: true}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: pgsql-driver-unsupported
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, driver]
+    summary: Requiring a password on a PostgreSQL server returns 422 database.driver_unsupported with no Operation.
+    act:
+      - api:
+          method: PATCH
+          path: database-servers/app-dev-pg
+          body: {require_password: true}
+          expect: {status: 422, code: database.driver_unsupported, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: valkey-confirms-password-authentication
+    batch: service-fleet
+    exclusive: true
+    covers: [valkey, require-password, succeeded]
+    timeout: 600
+    summary: PATCH confirms that a managed Valkey server requires authentication and creates no Operation.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-valkey, node: app-dev, driver: redis}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: PATCH
+          path: database-servers/proof-valkey
+          body: {require_password: true}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-valkey}
+              - {path: data.default_open, equals: false}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: database-servers/proof-valkey
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-valkey}
+              - {path: data.driver, equals: redis}
+              - {path: data.status, equals: active}
+              - {path: data.default_open, equals: false}
