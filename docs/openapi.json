@@ -12035,6 +12035,578 @@
         }
       }
     },
+    "/api/v1/projects/{project}/documents": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectSlug"
+        }
+      ],
+      "get": {
+        "operationId": "project-document-list",
+        "summary": "List a Project Document folder",
+        "description": "Returns one page of immediate children, folders first, then by name.",
+        "tags": [
+          "Extensions"
+        ],
+        "parameters": [
+          {
+            "name": "parent_id",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Folder ID. Defaults to the Project root."
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "archived",
+                "all"
+              ],
+              "default": "active"
+            },
+            "description": "Filter by effective archive state, including archived ancestors."
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "folder",
+                "file"
+              ]
+            },
+            "description": "Filter by entry kind."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "description": "Continue a list with the same Project, folder and filters."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            },
+            "description": "Maximum number of entries to return."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project Document entries and the next cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ProjectDocumentEntry"
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "next_cursor"
+                      ],
+                      "properties": {
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "project-document-create",
+        "summary": "Create a Project Document",
+        "description": "Create a folder or a file with its first version. Files require exactly one content field and folders accept neither content nor media_type. Sibling names are unique.",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "folder",
+                      "file"
+                    ]
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "A single name of up to 255 UTF-8 bytes."
+                  },
+                  "parent_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1
+                  },
+                  "content_text": {
+                    "type": "string",
+                    "description": "UTF-8 text, up to 1 MiB. Defaults to text/plain."
+                  },
+                  "content_base64": {
+                    "type": "string",
+                    "contentEncoding": "base64",
+                    "description": "Canonical base64 for up to 10 MiB of decoded bytes. Defaults to application/octet-stream."
+                  },
+                  "media_type": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 127,
+                    "description": "Lowercase media type without parameters."
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The created entry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectDocumentEntry"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "413": {
+            "description": "Document content exceeds 10 MiB."
+          },
+          "502": {
+            "description": "The stored document body is missing or corrupt."
+          },
+          "503": {
+            "description": "Private document storage is unavailable."
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/documents/{entry}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectSlug"
+        },
+        {
+          "name": "entry",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Entry ID within the Project."
+        }
+      ],
+      "get": {
+        "operationId": "project-document-show",
+        "summary": "Show a Project Document",
+        "description": "Returns entry metadata and its current version, if any.",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "Project Document entry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectDocumentEntry"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "project-document-update",
+        "summary": "Rename or move a Project Document",
+        "description": "Supply the current entry revision and at least one of name or parent_id. A stale revision returns project_documents.revision_conflict.",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "expected_revision"
+                ],
+                "properties": {
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255
+                  },
+                  "parent_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "description": "Destination folder. Set null to move to the Project root."
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated entry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectDocumentEntry"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/documents/{entry}/content": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectSlug"
+        },
+        {
+          "name": "entry",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Entry ID within the Project."
+        }
+      ],
+      "get": {
+        "operationId": "project-document-read",
+        "summary": "Read Project Document text",
+        "description": "Reads up to 1 MiB of editable UTF-8 text. Use download for other file content.",
+        "tags": [
+          "Extensions"
+        ],
+        "parameters": [
+          {
+            "name": "version",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Version ID within the file. Defaults to the current version."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File version and inline text.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "entry_id",
+                        "revision",
+                        "version",
+                        "content_text"
+                      ],
+                      "properties": {
+                        "entry_id": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "version": {
+                          "$ref": "#/components/schemas/ProjectDocumentVersion"
+                        },
+                        "content_text": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "413": {
+            "description": "Document content exceeds 10 MiB."
+          },
+          "502": {
+            "description": "The stored document body is missing or corrupt."
+          },
+          "503": {
+            "description": "Private document storage is unavailable."
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/documents/{entry}/download": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectSlug"
+        },
+        {
+          "name": "entry",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Entry ID within the Project."
+        }
+      ],
+      "get": {
+        "operationId": "project-document-download",
+        "summary": "Download a Project Document",
+        "description": "Streams bytes from private storage through the Gateway. Send Accept: application/json for base64 content. MCP returns that JSON within the Gateway tool response limit.",
+        "tags": [
+          "Extensions"
+        ],
+        "parameters": [
+          {
+            "name": "version",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Version ID within the file. Defaults to the current version."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File body as a streamed attachment or a JSON envelope with base64 content when requested by Accept: application/json. MCP uses JSON.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "entry_id",
+                        "revision",
+                        "version",
+                        "content_base64"
+                      ],
+                      "properties": {
+                        "entry_id": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "version": {
+                          "$ref": "#/components/schemas/ProjectDocumentVersion"
+                        },
+                        "content_base64": {
+                          "type": "string",
+                          "contentEncoding": "base64"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "Content-Disposition": {
+                "description": "The attachment filename for the binary response.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Accept"
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "413": {
+            "description": "Document content exceeds 10 MiB."
+          },
+          "502": {
+            "description": "The stored document body is missing or corrupt."
+          },
+          "503": {
+            "description": "Private document storage is unavailable."
+          }
+        }
+      }
+    },
     "/api/v1/project-document-storage": {
       "get": {
         "operationId": "project-document-storage-show",
@@ -16119,6 +16691,128 @@
               "null"
             ],
             "description": "Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end, or null when the Project has none."
+          }
+        }
+      },
+      "ProjectDocumentEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "kind",
+          "parent_id",
+          "name",
+          "revision",
+          "archived_at",
+          "created_at",
+          "updated_at",
+          "path",
+          "is_archived",
+          "current_version"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "project_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "folder",
+              "file"
+            ]
+          },
+          "parent_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "name": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "archived_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "path": {
+            "type": "string"
+          },
+          "is_archived": {
+            "type": "boolean"
+          },
+          "current_version": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectDocumentVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ProjectDocumentVersion": {
+        "type": "object",
+        "required": [
+          "id",
+          "number",
+          "media_type",
+          "size_bytes",
+          "sha256",
+          "created_at",
+          "created_by_node"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by_node": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

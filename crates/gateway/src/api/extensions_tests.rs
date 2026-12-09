@@ -141,6 +141,174 @@ async fn documents_storage_routes_and_tools_share_the_switch_and_redaction(app: 
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]
+async fn project_documents_routes_tools_and_destroy_share_the_tree(app: Application) {
+    const PATH: &str = "/api/v1/projects/library/documents";
+    let s = state(&app).await;
+    let (status, project) = call(
+        &s,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"slug":"library", "type":"generic"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let project = project["data"]["id"].as_i64().unwrap();
+    let (status, disabled) = call(&s, Method::GET, PATH, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&disabled), "extension.disabled");
+    assert_eq!(switch(&s, "documents", "enable").await.0, StatusCode::OK);
+    let listed = tool_names(&s).await;
+    for verb in ["create", "list", "show", "read", "download", "update"] {
+        assert!(listed.contains(&format!("project-document-{verb}")));
+    }
+
+    let (status, root) = call(
+        &s,
+        Method::POST,
+        PATH,
+        Some(json!({"kind":"folder", "name":"notes"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{root}");
+    let root = root["data"]["id"].as_i64().unwrap();
+    let (child, error) = tool(
+        &s,
+        "project-document-create",
+        json!({"project":"library", "kind":"folder", "name":"design", "parent_id":root}),
+    )
+    .await;
+    assert!(!error, "{child}");
+    let child = child["data"]["id"].as_i64().unwrap();
+    let entry_path = format!("{PATH}/{child}");
+    let (body, error) = tool(
+        &s,
+        "project-document-show",
+        json!({"project":"library", "entry":child}),
+    )
+    .await;
+    assert!(!error, "{body}");
+    assert_eq!(body["data"]["path"], "notes/design");
+    let (status, body) = call(&s, Method::GET, &format!("{PATH}?parent_id={root}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (mcp, error) = tool(
+        &s,
+        "project-document-list",
+        json!({"project":"library", "parent_id":root}),
+    )
+    .await;
+    assert!(!error, "{mcp}");
+    assert_eq!(mcp, body);
+    for verb in ["read", "download"] {
+        let (body, error) = tool(
+            &s,
+            &format!("project-document-{verb}"),
+            json!({"project":"library", "entry":child}),
+        )
+        .await;
+        assert!(error, "{body}");
+        assert_eq!(code(&body), "project_documents.not_file");
+    }
+    let (moved, error) = tool(
+        &s,
+        "project-document-update",
+        json!({"project":"library", "entry":child, "expected_revision":1, "parent_id":null}),
+    )
+    .await;
+    assert!(!error, "{moved}");
+    assert_eq!(moved["data"]["path"], "design");
+    assert_eq!(moved["data"]["revision"], 2);
+    let (status, listed) = call(&s, Method::GET, &format!("{PATH}?limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["data"][0]["path"], "design");
+    let cursor = listed["meta"]["next_cursor"].as_str().unwrap();
+    let (status, second) = call(
+        &s,
+        Method::GET,
+        &format!("{PATH}?limit=1&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["data"][0]["path"], "notes");
+    assert!(second["meta"]["next_cursor"].is_null());
+
+    assert_eq!(switch(&s, "documents", "disable").await.0, StatusCode::OK);
+    let (status, removed) = call(&s, Method::DELETE, "/api/v1/projects/library", None).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    let remaining =
+        crate::db::sql("SELECT count(*) FROM project_document_entries WHERE project_id = ?1")
+            .unwrap()
+            .bind(project)
+            .scalar::<i64>()
+            .await
+            .unwrap();
+    assert_eq!(remaining, Some(0));
+    assert_eq!(switch(&s, "documents", "enable").await.0, StatusCode::OK);
+    let (status, missing) = call(&s, Method::GET, &entry_path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn project_documents_http_accepts_a_project_node_grant(app: Application) {
+    let s = state(&app).await;
+    assert_eq!(switch(&s, "documents", "enable").await.0, StatusCode::OK);
+    let (status, project) = call(
+        &s,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"slug":"library", "type":"generic"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let project = project["data"]["id"].as_i64().unwrap();
+    let now = chrono::Utc::now();
+    for node in ["operator", "alpha", "beta"] {
+        crate::db::insert_node(node, "ssh.example.com", &[], now)
+            .await
+            .unwrap();
+    }
+    let peer = [10, 44, 0, 40];
+    crate::db::access::set_address("operator", Some("10.44.0.40"))
+        .await
+        .unwrap();
+    for node in ["alpha", "beta"] {
+        crate::db::sql(
+            "INSERT INTO instances (project_id, node, name, status, created_at, updated_at)
+                        VALUES (?1, ?2, ?2, 'active', ?3, ?3)",
+        )
+        .unwrap()
+        .bind(project)
+        .bind(node)
+        .bind(crate::db::ts(now))
+        .insert()
+        .await
+        .unwrap();
+    }
+    let request = || app.get("/api/v1/projects/library/documents").with_ip(peer);
+    assert_eq!(request().await.status(), StatusCode::FORBIDDEN);
+    let rpc = || {
+        app.post("/mcp").with_ip(peer).json(json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+                "name":"project-document-list", "arguments":{"project":"library"}
+            }
+        }))
+    };
+    assert_eq!(rpc().await.status(), StatusCode::FORBIDDEN);
+
+    crate::db::access::add_grant("operator", "beta", now)
+        .await
+        .unwrap();
+    assert_eq!(request().await.status(), StatusCode::OK);
+    // MCP's connection still requires its usual Gateway grant before dispatching tools.
+    assert_eq!(rpc().await.status(), StatusCode::FORBIDDEN);
+    crate::db::access::add_grant("operator", crate::api::tests::SERVING_NODE, now)
+        .await
+        .unwrap();
+    let allowed: Value = serde_json::from_str(&rpc().await.text()).unwrap();
+    assert_eq!(allowed["result"]["isError"], false, "{allowed}");
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
 async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
     let s = state(&app).await;
     let names = tool_names(&s).await;

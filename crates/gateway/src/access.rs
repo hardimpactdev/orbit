@@ -244,6 +244,8 @@ pub enum Scope<'a> {
     Nodes(&'a [&'a str]),
     /// One Instance: a grant to the node it lives on.
     Instance(i64),
+    /// A Project-scoped extension route requires access to a node hosting one of its Instances.
+    Project(String),
     /// A hold Operation can be read by the consumer that started it.
     Operation(uuid::Uuid),
     /// One Conn environment: its own node or a consumer with a direct grant to it.
@@ -354,6 +356,27 @@ pub async fn admit(
             } else {
                 Err(Refused { serving: None })
             });
+        }
+        Scope::Project(slug) => {
+            let node = db::sql(
+                "SELECT i.node, EXISTS (SELECT 1 FROM node_access a WHERE a.consumer = ?2 AND a.serving = i.node) AS allowed
+                 FROM instances i JOIN projects p ON p.id = i.project_id WHERE p.slug = ?1
+                 ORDER BY allowed DESC, i.node LIMIT 1",
+            )?
+            .bind(slug)
+            .bind(consumer)
+            .select_one()
+            .await?;
+            if let Some(node) = node {
+                return Ok(if node.try_get::<bool>(1)? {
+                    Ok(())
+                } else {
+                    Err(Refused {
+                        serving: Some(node.try_get(0)?),
+                    })
+                });
+            }
+            None
         }
         Scope::Operation(id) => {
             if let Some(op) = db::get_operation(*id).await?

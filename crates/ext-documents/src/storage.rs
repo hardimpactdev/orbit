@@ -15,16 +15,63 @@ use url::Url;
 
 use crate::s3::{self, Credentials, Destination, S3};
 
-const LOCK_KEY: &str = "storage";
+pub(super) const LOCK_KEY: &str = "storage";
 const MAX_ENDPOINT: usize = 255;
 const MAX_REGION: usize = 63;
 const MAX_BUCKET: usize = 63;
 const MAX_CREDENTIAL: usize = 1024;
-const VERSIONS_EXIST: &str = "SELECT EXISTS (SELECT 1 FROM project_document_versions)";
+const BODIES_EXIST: &str = "SELECT EXISTS (SELECT 1 FROM project_document_versions)
+                                     OR EXISTS (SELECT 1 FROM project_document_cleanup)";
+
+pub(super) struct Config {
+    destination: Destination,
+    access_key_id: Encrypted<String>,
+    secret_access_key: Encrypted<String>,
+}
+
+impl Config {
+    pub(super) async fn load(db: &Connection) -> HostResult<Self> {
+        let row = db
+            .query(
+                "SELECT endpoint, region, bucket, access_key_id, secret_access_key
+                            FROM project_document_storages WHERE id = 1",
+            )
+            .select_one()
+            .await
+            .map_err(database_error)?
+            .ok_or_else(|| {
+                Refusal::conflict(
+                    "project_documents.storage_not_configured",
+                    "Document storage is not configured.",
+                )
+            })?;
+        let endpoint: String = row.try_get(0).map_err(database_error)?;
+        Ok(Self {
+            destination: Destination {
+                endpoint: https_origin(&endpoint).map_err(|_| storage_unavailable())?,
+                region: row.try_get(1).map_err(database_error)?,
+                bucket: row.try_get(2).map_err(database_error)?,
+            },
+            access_key_id: row.try_get(3).map_err(|_| storage_unavailable())?,
+            secret_access_key: row.try_get(4).map_err(|_| storage_unavailable())?,
+        })
+    }
+
+    pub(super) fn s3<'a>(&'a self, http: &'a reqwest::Client) -> S3<'a> {
+        S3::new(
+            http,
+            &self.destination,
+            Credentials {
+                access_key_id: self.access_key_id.as_ref(),
+                secret_access_key: self.secret_access_key.as_ref(),
+            },
+        )
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Update {
+pub(super) struct Update {
     #[serde(default, deserialize_with = "present_string")]
     endpoint: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
@@ -42,7 +89,7 @@ fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<S
 }
 
 impl Update {
-    fn parse(body: &[u8]) -> HostResult<Self> {
+    pub(super) fn parse(body: &[u8]) -> HostResult<Self> {
         if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
             return Err(invalid("body", "Send a JSON object."));
         }
@@ -148,7 +195,7 @@ pub(super) fn update_schema() -> Value {
 }
 
 #[derive(Default, Serialize)]
-struct Status {
+pub(super) struct Status {
     configured: bool,
     endpoint: Option<String>,
     region: Option<String>,
@@ -177,7 +224,7 @@ impl Status {
         })
     }
 
-    fn response(self) -> Response {
+    fn response(self, count: u64, oldest: Option<String>) -> Response {
         #[derive(Serialize)]
         struct Data {
             #[serde(flatten)]
@@ -195,14 +242,13 @@ impl Status {
             data: Data,
         }
 
-        // Document body cleanup starts with the later lifecycle card.
         let data = Data {
             status: self,
             cleanup_state: "paused",
             cleanup_generation: None,
             reconciliation_report_id: None,
-            pending_cleanup_count: 0,
-            oldest_pending_cleanup_at: None,
+            pending_cleanup_count: count,
+            oldest_pending_cleanup_at: oldest,
             last_cleanup_error_code: None,
         };
         (
@@ -214,23 +260,39 @@ impl Status {
 }
 
 pub(super) async fn show(host: Inject<dyn Host>) -> HostResult<Response> {
-    Ok(Status::load(&host.database()?).await?.response())
+    let db = host.database()?;
+    let (count, oldest) = cleanup_status(&db).await?;
+    Ok(Status::load(&db).await?.response(count, oldest))
 }
 
-pub(super) async fn update(host: Inject<dyn Host>, body: Bytes) -> HostResult<Response> {
+async fn cleanup_status(db: &Connection) -> HostResult<(u64, Option<String>)> {
+    let row = db
+        .query("SELECT count(*), min(created_at) FROM project_document_cleanup")
+        .select_one()
+        .await
+        .map_err(database_error)?
+        .ok_or_else(storage_unavailable)?;
+    Ok((
+        row.try_get(0).map_err(database_error)?,
+        row.try_get(1).map_err(database_error)?,
+    ))
+}
+
+pub(super) async fn update(
+    host: Inject<dyn Host>,
+    http: Inject<s3::ClientService>,
+    body: Bytes,
+) -> HostResult<Response> {
     let input = Update::parse(&body)?;
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
     let db = host.database()?;
-    Ok(configure(
-        &db,
-        input,
-        &s3::http_client().map_err(|_| storage_unavailable())?,
-    )
-    .await?
-    .response())
+    let status = configure(&db, input, &http.0).await?;
+    let _ = crate::cleanup::drain(&db, &http.0).await;
+    let (count, oldest) = cleanup_status(&db).await?;
+    Ok(status.response(count, oldest))
 }
 
-async fn configure(
+pub(super) async fn configure(
     db: &Connection,
     mut input: Update,
     http: &reqwest::Client,
@@ -247,7 +309,7 @@ async fn configure(
         Some(&destination.region),
         Some(&destination.bucket),
     ) && db
-        .query(VERSIONS_EXIST)
+        .query(BODIES_EXIST)
         .scalar::<i64>()
         .await
         .map_err(database_error)?
@@ -276,7 +338,8 @@ async fn configure(
             "INSERT INTO project_document_storages
                 (id, endpoint, region, bucket, access_key_id, secret_access_key, updated_at)
              SELECT 1, ?1, ?2, ?3, ?4, ?5, ?6
-             WHERE NOT EXISTS (SELECT 1 FROM project_document_versions)
+             WHERE (NOT EXISTS (SELECT 1 FROM project_document_versions)
+                    AND NOT EXISTS (SELECT 1 FROM project_document_cleanup))
                 OR EXISTS (SELECT 1 FROM project_document_storages
                            WHERE id = 1 AND endpoint = ?1 AND region = ?2 AND bucket = ?3)
              ON CONFLICT (id) DO UPDATE SET

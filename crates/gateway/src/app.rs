@@ -703,6 +703,7 @@ mod tests {
             "DROP TABLE task_project_settings".to_owned(),
             "DROP TABLE vault_items".to_owned(),
             "DROP TABLE vault_setups".to_owned(),
+            "DROP TABLE project_document_cleanup".to_owned(),
             "DROP TABLE project_document_versions".to_owned(),
             "DROP TABLE project_document_entries".to_owned(),
             "DROP TABLE project_document_storages".to_owned(),

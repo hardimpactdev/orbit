@@ -34,18 +34,25 @@ pub(super) struct Credentials<'a> {
 }
 
 // Keep provider responses, URLs and request headers out of the error path.
-#[derive(Debug)]
-pub(super) struct Unavailable;
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Unavailable {
+    Transport,
+    Response,
+}
+
+pub(super) struct ClientService(pub(super) Client);
 
 pub(super) fn http_client() -> Result<Client, Unavailable> {
-    http_client_builder().build().map_err(|_| Unavailable)
+    http_client_builder()
+        .build()
+        .map_err(|_| Unavailable::Transport)
 }
 
 fn http_client_builder() -> reqwest::ClientBuilder {
     laravel_core::tls::install_crypto_provider();
     Client::builder()
         .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
 }
@@ -77,7 +84,7 @@ impl<'a> S3<'a> {
             let actual = self.get(&key, payload.len()).await?;
             (actual.as_slice() == payload.as_slice())
                 .then_some(())
-                .ok_or(Unavailable)
+                .ok_or(Unavailable::Response)
         }
         .await;
         // Even a failed PUT may have reached S3. Delete only this probe's generated key.
@@ -85,24 +92,28 @@ impl<'a> S3<'a> {
         verified.and(deleted)
     }
 
-    async fn get(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>, Unavailable> {
-        let mut response = self.request(&Method::GET, key, Bytes::new()).await?;
+    pub(super) async fn get(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>, Unavailable> {
+        let mut response = self.open(key).await?;
         let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable)? {
+        while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable::Transport)? {
             if chunk.len() > max_bytes - data.len() {
-                return Err(Unavailable);
+                return Err(Unavailable::Response);
             }
             data.extend_from_slice(&chunk);
         }
         Ok(data)
     }
 
-    async fn put(&self, key: &str, body: Bytes) -> Result<(), Unavailable> {
+    pub(super) async fn open(&self, key: &str) -> Result<Response, Unavailable> {
+        self.request(&Method::GET, key, Bytes::new()).await
+    }
+
+    pub(super) async fn put(&self, key: &str, body: Bytes) -> Result<(), Unavailable> {
         self.request(&Method::PUT, key, body).await?;
         Ok(())
     }
 
-    async fn delete(&self, key: &str) -> Result<(), Unavailable> {
+    pub(super) async fn delete(&self, key: &str) -> Result<(), Unavailable> {
         self.request(&Method::DELETE, key, Bytes::new()).await?;
         Ok(())
     }
@@ -114,7 +125,7 @@ impl<'a> S3<'a> {
         body: Bytes,
     ) -> Result<Response, Unavailable> {
         if key.is_empty() || key.split('/').any(|part| matches!(part, "." | "..")) {
-            return Err(Unavailable);
+            return Err(Unavailable::Response);
         }
         let path = utf8_percent_encode(key, OBJECT_PATH);
         let mut url = self.destination.endpoint.clone();
@@ -131,21 +142,26 @@ impl<'a> S3<'a> {
             self.destination,
             &self.credentials,
         )
-        .map_err(|_| Unavailable)?;
+        .map_err(|_| Unavailable::Transport)?;
         let response = self
             .http
             .request(method.clone(), url)
+            .timeout(Duration::from_secs(30))
             .header(AUTHORIZATION, authorization)
             .header("x-amz-date", timestamp)
             .header("x-amz-content-sha256", payload_hash)
             .body(body)
             .send()
             .await
-            .map_err(|_| Unavailable)?;
+            .map_err(|_| Unavailable::Transport)?;
         if response.status().is_success() {
             Ok(response)
         } else {
-            Err(Unavailable)
+            Err(if response.status() == reqwest::StatusCode::NOT_FOUND {
+                Unavailable::Response
+            } else {
+                Unavailable::Transport
+            })
         }
     }
 }

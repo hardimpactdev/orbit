@@ -1,10 +1,16 @@
-//! Project Document storage configuration and the Gateway's private S3 client.
+//! Project Document folders, files and private S3 storage.
 
+mod cleanup;
+mod documents;
+mod entries;
 mod s3;
 mod storage;
 
-use laravel::db::Migrations;
-use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, Registry, ToolInput};
+use futures::future::BoxFuture;
+use laravel::{container::Registrar, db::Migrations};
+use orbit_extension::{
+    Api, EncryptedColumn, EncryptedTable, Extension, HostResult, Registry, ToolInput,
+};
 use serde_json::json;
 
 const SLUG: &str = "documents";
@@ -28,6 +34,8 @@ impl Extension for Documents {
         const UPDATE: &str = "project:document-storage:update";
         const PATH: &str = "/project-document-storage";
 
+        documents::routes(route);
+
         route.get(SHOW, PATH, storage::show);
         route.tool_input(
             SHOW,
@@ -48,6 +56,23 @@ impl Extension for Documents {
                 schema: storage::update_schema,
             },
         );
+    }
+
+    fn services(&self, services: &mut Registrar) {
+        services.singleton(|_| async {
+            let client = s3::http_client().map_err(|_| {
+                laravel::Error::msg("Could not initialize document storage HTTP client")
+            })?;
+            Ok(s3::ClientService(client))
+        });
+    }
+
+    fn destroying_project(&self, project_id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(cleanup::destroying_project(project_id))
+    }
+
+    fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(cleanup::reconcile())
     }
 
     fn migrations(&self) -> Migrations {

@@ -9,16 +9,20 @@ description = "Gateway-owned Project Documents and private S3 storage."
 [dependencies]
 orbit-extension = { path = "../extension" }
 axum.workspace = true
+base64.workspace = true
+futures.workspace = true
 chrono.workspace = true
 hex = "0.4"
 hmac.workspace = true
 laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
 laravel-rust.workspace = true
 percent-encoding = "2"
+regex.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+unicode-normalization = "0.1"
 url = "2"
 uuid.workspace = true
 

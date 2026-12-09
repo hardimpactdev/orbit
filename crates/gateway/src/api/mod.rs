@@ -211,7 +211,14 @@ async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> 
     let scope = request
         .current_route()
         .map_or(access::Scope::Gateway, |route| {
-            access::scope(request.method(), route.uri(), route.params())
+            if operation(request.method(), route.uri()).is_some_and(|op| op.extension.is_some())
+                && let Some((_, project)) =
+                    route.params().iter().find(|(name, _)| name == "project")
+            {
+                access::Scope::Project(project.clone())
+            } else {
+                access::scope(request.method(), route.uri(), route.params())
+            }
         });
     require_access(state, caller, &scope).await
 }
