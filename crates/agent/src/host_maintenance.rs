@@ -1,6 +1,7 @@
 //! Host package maintenance and reboot reporting.
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::{ErrorKind, Write},
     path::Path,
@@ -94,6 +95,7 @@ pub(crate) fn upgrade(params: &Value) -> Result<Value, String> {
     run_upgrade(
         std::env::consts::OS,
         &input,
+        core_deb_packages(),
         Path::new("/etc/apt/preferences"),
         |seconds, argv| {
             let exit = NodeSystem::new().exec(seconds, argv, None)?;
@@ -107,35 +109,43 @@ pub(crate) fn upgrade(params: &Value) -> Result<Value, String> {
     )
 }
 
+#[cfg(target_os = "linux")]
+fn core_deb_packages() -> impl Iterator<Item = &'static str> {
+    crate::executor::roles::pins::DEB_PACKAGES
+        .iter()
+        .map(|&(_, name)| name)
+}
+
 fn run_upgrade(
     platform: &str,
     input: &AptUpgrade,
+    core_packages: impl IntoIterator<Item = &'static str>,
     preferences: &Path,
     mut run: impl FnMut(u32, &[String]) -> Result<(), String>,
 ) -> Result<Value, String> {
     if platform != "linux" {
         return Err("OS package upgrades require Linux".into());
     }
-    let mut scoped = None;
-    if !input.managed_packages.is_empty() {
-        let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-        for package in &input.managed_packages {
-            // Specific rules come first and forbid candidate versions during this one command.
-            // Each managed package is updated separately, with its normal Tool policy.
-            write!(
-                file,
-                "Package: {package}:any\nPin: version /.+/\nPin-Priority: -1\n\n"
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        match fs::read(preferences) {
-            Ok(existing) => file
-                .write_all(&existing)
-                .map_err(|error| error.to_string())?,
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
-        scoped = Some(file);
+    let mut packages: BTreeSet<_> = input.managed_packages.iter().map(String::as_str).collect();
+    for package in core_packages {
+        packages.insert(package);
+    }
+    let mut scoped = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+    for package in packages {
+        // Put these rules before the host's preferences. Only the Core recipe or Tool policy
+        // may upgrade these packages.
+        write!(
+            scoped,
+            "Package: {package}:any\nPin: version /.+/\nPin-Priority: -1\n\n"
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    match fs::read(preferences) {
+        Ok(existing) => scoped
+            .write_all(&existing)
+            .map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
     }
 
     let command = |verb: &str| {
@@ -164,14 +174,12 @@ fn run_upgrade(
         "-o".into(),
         "DPkg::Lock::Timeout=60".into(),
         "-o".into(),
+        "Dpkg::Options::=--force-confdef".into(),
+        "-o".into(),
         "Dpkg::Options::=--force-confold".into(),
+        "-o".into(),
+        format!("Dir::Etc::preferences={}", scoped.path().display()),
     ]);
-    if let Some(file) = &scoped {
-        upgrade.extend([
-            "-o".into(),
-            format!("Dir::Etc::preferences={}", file.path().display()),
-        ]);
-    }
     run(1_380, &upgrade)?;
     Ok(Value::Null)
 }
@@ -232,15 +240,47 @@ mod tests {
     }
 
     #[test]
+    fn os_upgrade_protects_core_deb_pins_without_gateway_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let preferences = dir.path().join("preferences");
+        let input = AptUpgrade {
+            managed_packages: Vec::new(),
+        };
+        #[cfg(target_os = "linux")]
+        let packages = core_deb_packages();
+        #[cfg(not(target_os = "linux"))]
+        let packages = ["caddy", "incus-base", "incus-client"];
+        let mut verified = false;
+        run_upgrade("linux", &input, packages, &preferences, |_, argv| {
+            if argv[8] == "upgrade" {
+                let path = argv
+                    .iter()
+                    .find_map(|s| s.strip_prefix("Dir::Etc::preferences="))
+                    .expect("OS upgrade must pass the scoped preferences");
+                let content = fs::read_to_string(path).unwrap();
+                for package in ["caddy", "incus-base", "incus-client"] {
+                    assert!(content.contains(&format!(
+                        "Package: {package}:any\nPin: version /.+/\nPin-Priority: -1\n"
+                    )));
+                }
+                verified = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(verified);
+    }
+
+    #[test]
     fn os_update_precedes_upgrade_and_keeps_managed_packages_out() {
         let dir = tempfile::tempdir().unwrap();
         let preferences = dir.path().join("preferences");
         fs::write(&preferences, "existing policy").unwrap();
         let input = AptUpgrade {
-            managed_packages: vec!["jq".into()],
+            managed_packages: vec!["jq".into(), "caddy".into()],
         };
         let mut verbs = Vec::new();
-        run_upgrade("linux", &input, &preferences, |_, argv| {
+        run_upgrade("linux", &input, ["caddy"], &preferences, |_, argv| {
             assert_eq!(
                 &argv[..4],
                 ["/usr/bin/flock", "-w", "60", "/var/lib/apt/daily_lock"]
@@ -251,10 +291,22 @@ mod tests {
                 .find_map(|s| s.strip_prefix("Dir::Etc::preferences="))
             {
                 let content = fs::read_to_string(path).unwrap();
-                assert!(
-                    content.starts_with("Package: jq:any\nPin: version /.+/\nPin-Priority: -1")
+                assert_eq!(
+                    content,
+                    concat!(
+                        "Package: caddy:any\nPin: version /.+/\nPin-Priority: -1\n\n",
+                        "Package: jq:any\nPin: version /.+/\nPin-Priority: -1\n\n",
+                        "existing policy",
+                    )
                 );
-                assert!(content.ends_with("existing policy"));
+                assert!(
+                    argv.iter()
+                        .any(|arg| arg == "Dpkg::Options::=--force-confdef")
+                );
+                assert!(
+                    argv.iter()
+                        .any(|arg| arg == "Dpkg::Options::=--force-confold")
+                );
             }
             Ok(())
         })
@@ -262,14 +314,14 @@ mod tests {
         assert_eq!(verbs, ["update", "upgrade"]);
         assert_eq!(fs::read_to_string(&preferences).unwrap(), "existing policy");
         assert!(
-            run_upgrade("macos", &input, &preferences, |_, _| panic!(
+            run_upgrade("macos", &input, [], &preferences, |_, _| panic!(
                 "ran apt on macOS"
             ))
             .is_err()
         );
         let mut attempts = 0;
         assert!(
-            run_upgrade("linux", &input, &preferences, |_, _| {
+            run_upgrade("linux", &input, ["caddy"], &preferences, |_, _| {
                 attempts += 1;
                 Err("update failed".into())
             })
