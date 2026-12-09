@@ -589,15 +589,8 @@ fn checkout(
                 .map_err(git_error)?
         }
         None => {
-            let read = orbit_git::worktree_read(
-                &system,
-                &orbit_git::WorktreeInput::counts(WORKSPACE, Some(at.clone()))
-                    .map_err(git_error)?,
-            )
-            .map_err(git_error)?;
-            let orbit_git::Worktree::Counted {
-                head: Some(head), ..
-            } = read
+            let Some(head) =
+                orbit_git::head_commit(&system, WORKSPACE, Some(at.clone())).map_err(git_error)?
             else {
                 return Err("the seed's workspace has no commit".into());
             };

@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 pub use bundle::{bundle_ensure, verify_checkout, BundleInput};
-pub use checkout::{checkout, init_worktree, CheckedOut, CheckoutInput};
+pub use checkout::{checkout, head_commit, init_worktree, CheckedOut, CheckoutInput};
 pub use fetch::{askpass_env, fetch, remote_head, FetchInput, Fetched};
 pub use history::{history_read, Answer, History, HistoryInput, Query as HistoryQuery};
 pub use read::{worktree_read, ReadInput as WorktreeInput, Worktree};

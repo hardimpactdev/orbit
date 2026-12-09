@@ -405,6 +405,16 @@ struct Container<'a> {
     config_cache: Option<(Vec<u8>, incus::Owner)>,
     /// Whether stale step records in [`STEP_RECORDS`] have already been pruned during this action.
     step_records_pruned: bool,
+    /// Host mirror fetch started concurrently with container creation so the network round-trip overlaps boot.
+    prefetched: Option<std::thread::JoinHandle<Result<Option<String>, String>>>,
+}
+
+impl Drop for Container<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.prefetched.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl<'a> Container<'a> {
@@ -433,6 +443,7 @@ impl<'a> Container<'a> {
             attachments: None,
             config_cache: None,
             step_records_pruned: false,
+            prefetched: None,
         }
     }
 
@@ -716,6 +727,18 @@ impl Machine for Container<'_> {
     }
 
     fn make_container(&mut self) -> Result<String, ActionError> {
+        // Overlap the host-side remote fetch with container cloning and systemd boot when the target branch is known.
+        if self.prefetched.is_none()
+            && let Some(branch) = self.branch.clone()
+        {
+            let mirror = self.mirror.clone();
+            let url = self.url.clone();
+            let required = self.source.is_none();
+            let token = self.token.clone();
+            self.prefetched = Some(std::thread::spawn(move || {
+                fetch(&mirror, &url, &branch, required, token.as_deref())
+            }));
+        }
         let from = match (&self.source, &self.seed_archive) {
             (None, Some(archive)) => {
                 import_seed_archive(self.ctx, &self.project, &self.name, archive)?
@@ -850,13 +873,18 @@ impl Machine for Container<'_> {
         };
         // An adopted seed's workspace holds its old checkout, which moves to the branch as a copy's does.
         let fresh = self.source.is_none() && self.seed_archive.is_none();
-        let fetched = fetch(
-            &self.mirror,
-            &self.url,
-            &branch,
-            self.source.is_none(),
-            self.token.as_deref(),
-        )?;
+        let fetched = match self.prefetched.take() {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| ActionError::from("mirror fetch thread panicked"))??,
+            None => fetch(
+                &self.mirror,
+                &self.url,
+                &branch,
+                self.source.is_none(),
+                self.token.as_deref(),
+            )?,
+        };
         let commit = checkout(
             &self.project,
             &self.name,
