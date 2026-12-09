@@ -208,12 +208,12 @@ cases:
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
-          body: {action: allow, port: "019420:19425", protocol: tcp, source: "10.232.2.13"}
+          body: {action: allow, port: "01942:01945", protocol: tcp, source: "10.232.2.13"}
           save: {data.input.rule_id: range_id}
           expect:
             status: 202
             json:
-              - {path: data.input.port, equals: "19420:19425"}
+              - {path: data.input.port, equals: "1942:1945"}
             operation:
               - {path: status, equals: succeeded}
       - api:
